@@ -94,6 +94,86 @@ def _tick_frontend(fe, tick_req=None, bc=None, icache_resp=None):
     fe.sim_tick()
 
 
+def _tick_ftq(ftq):
+    """Advance an FTQ sub-component by one internal cycle.
+
+    Replicates the scheduler order: SM commit (@update_ff) → FTQ reg
+    writes (@update_ff) → SM ops (@update_once) → SM commit again so
+    subsequent reads see committed state. Used by tests that manipulate
+    FTQ directly without going through the full frontend tick.
+    """
+    # Step 1: Commit previous cycle's SM ops (up_storage_manager's job)
+    ftq.sm._process_pending()
+    # Step 2: FTQ register writes (normally in up_ftq @update_ff)
+    ftq._process_update_ff()
+    # Step 3: SM operations (normally in up_ftq_sm @update_once)
+    for tid in range(ftq._max_threads):
+        if ftq._pending_reset_state[tid] or ftq._pending_squash[tid]:
+            ftq.sm.clear(tid)
+            ftq._ftq_count[tid] = 0
+    for tid in range(ftq._max_threads):
+        if ftq._pending_clear_head_history[tid]:
+            if ftq._ftq_count[tid] > 0:
+                idx = ftq.sm.head(tid)
+                entry = ftq.sm.peek_front(tid)
+                if entry is not None:
+                    entry.bpu_history_valid = False
+                    entry.bb_idx = 0
+                    ftq.sm.write_entry(idx, entry)
+                if ftq._head_valid[tid] and ftq._head_reg[tid] is not None:
+                    ftq._head_reg[tid].bpu_history_valid = False
+                    ftq._head_reg[tid].ft_bb_idx = 0
+            ftq._pending_clear_head_history[tid] = False
+    if ftq._pending_pop_tid is not None:
+        tid = ftq._pending_pop_tid
+        ftq._pending_pop_tid = None
+        head_entry = ftq.sm.peek_front(tid)
+        bpu_valid = head_entry.bpu_history_valid if head_entry is not None else False
+        if head_entry is not None and not bpu_valid:
+            ftq.sm.pop_front(tid)
+            ftq._ftq_count[tid] -= 1
+            ftq._head_valid[tid] = False
+            ftq._sram_read_pending[tid] = True
+            ftq._pending_push_to_fetch[tid] = True
+        elif head_entry is not None and bpu_valid:
+            ftq._ftq_status[tid] = 0  # INVALID
+            ftq._head_valid[tid] = False
+            ftq._sram_read_pending[tid] = False
+            ftq._pending_push_to_fetch[tid] = True
+    if ftq._pending_insert is not None:
+        req = ftq._pending_insert
+        ftq._pending_insert = None
+        tid = req.ftq_tid
+        if (
+            ftq._ftq_status[tid] != 0  # not INVALID
+            and not ftq._pending_reset_state[tid]
+            and not ftq._pending_squash[tid]
+        ):
+            head_was_empty = not ftq._head_valid[tid]
+            idx = ftq.sm.push_back(tid)
+            if idx != ftq.sm.INVALID:
+                ftq._ftq_count[tid] += 1
+                entry = ftq.sm.data[idx].__class__(
+                    tid=req.ftq_tid,
+                    start_pc=req.ftq_start_pc,
+                    end_pc=req.ftq_end_pc,
+                    pred_target=req.ftq_pred_target,
+                    is_branch=req.ftq_is_branch,
+                    branch_taken=req.ftq_branch_taken,
+                    bb_idx=req.ftq_bb_idx,
+                    bpu_history_valid=True,
+                    valid=True,
+                )
+                ftq.sm.write_entry(idx, entry)
+                if head_was_empty:
+                    ftq._head_reg[tid] = ftq._entry_to_head_entry(entry)
+                    ftq._head_valid[tid] = True
+    # Step 4: Commit new SM ops so subsequent reads see committed state
+    ftq.sm._process_pending()
+    # Step 5: FTQ register writes again to pick up newly committed state
+    ftq._process_update_ff()
+
+
 # ======================================================================
 # TestConstructionAndReset — Spec Section 1, 6
 # ======================================================================
@@ -532,7 +612,7 @@ class TestSquashFlow:
             ftq_start_pc=0,
             ftq_end_pc=0x40,
         ))
-        fe.bac.ftq._process_update_ff()
+        _tick_ftq(fe.bac.ftq)
 
         # Apply commit squash with mispredict
         tick_req = make_tick_req(
@@ -950,8 +1030,7 @@ class TestFrontendIntegration:
                 ftq_start_pc=i * 0x100,
                 ftq_end_pc=(i + 1) * 0x100,
             ))
-            fe.bac.ftq._process_update_ff()
-            fe.bac.ftq.sm._process_pending()
+            _tick_ftq(fe.bac.ftq)
 
         assert fe.bac.ftq.is_full(0) is True
 
@@ -1111,7 +1190,7 @@ class TestFTQToFetchDataPath:
         from o3.interfaces.ftq_ctrl_ifc import FTQInsertReq
         for i in range(2):
             fe.bac.ftq.insert(0, FTQInsertReq(ftq_bb_idx=i + 1))
-            fe.bac.ftq._process_update_ff()
+            _tick_ftq(fe.bac.ftq)
 
         assert fe.bac.ftq.is_full(0) is True
 
@@ -1142,10 +1221,9 @@ class TestFTQToFetchDataPath:
         from o3.interfaces.ftq_pop_head_ifc import PopHeadReq
         pop_resp = fe.bac.ftq.pop_head(PopHeadReq(tid=0))
         assert pop_resp.success is True
-        fe.bac.ftq._process_update_ff()
+        _tick_ftq(fe.bac.ftq)
 
         # Read head after pop — should be the next entry
-        # (BAC's pending insert may refill, so check start_pc changed)
         resp_after = fe.bac.ftq.read_head(0)
         if resp_after.head_valid:
             assert resp_after.head_entry.start_pc > first_start_pc
@@ -1219,7 +1297,11 @@ class TestFetchToDecodeDrain:
         assert len(fe._decode_to_rename_log) > 0
 
     def test_fetch_drain_without_decode_selection(self):
-        """Without Decode selecting a thread, Fetch does not drain."""
+        """Decode auto-drains when Fetch has instructions.
+
+        With auto-drain (pull model), Decode detects Fetch has instructions
+        and triggers drain automatically. No manual drain request needed.
+        """
         fe = make_frontend()
         _tick_frontend(fe, tick_req=make_tick_req())
         _tick_frontend(fe, tick_req=make_tick_req())
@@ -1234,11 +1316,11 @@ class TestFetchToDecodeDrain:
         fe.fetch._fq_push_tail(0, inst)
         assert fe.fetch._fq_size(0) == 1
 
-        # Tick WITHOUT sending a decode drain request
+        # Tick: Decode auto-drains the instruction (pull model)
         _tick_frontend(fe, tick_req=make_tick_req())
 
-        # Fetch queue should still have the instruction
-        assert fe.fetch._fq_size(0) == 1
+        # Fetch queue should be empty (Decode drained it)
+        assert fe.fetch._fq_size(0) == 0
 
     def test_fetch_drain_stalled_by_drain_stall(self):
         """stalls_drain from backward bus prevents Fetch from draining."""
@@ -1555,13 +1637,11 @@ class TestEndToEndBTBMissAndTraining:
         )
         _tick_frontend(fe, tick_req=make_tick_req(), icache_resp=resp)
 
-        # Cycle 5: IcacheAccessComplete → Running, instruction extraction occurs
+        # Cycle 5: IcacheAccessComplete → Running, instruction extraction occurs.
+        # Decode auto-triggers drain (pull model handshake).
         _tick_frontend(fe, tick_req=make_tick_req())
 
-        # Cycle 6: Drain to Decode - send decode drain BEFORE tick so Decode processes
-        from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
-        drain_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
-        fe.fetch.decode_drain_sel(drain_req)
+        # Cycle 6: Fetch drains instructions to Decode.
         _tick_frontend(fe, tick_req=make_tick_req())
 
         # Cycle 7: Decode processes the BEQ instruction
@@ -1629,6 +1709,7 @@ class TestEndToEndBTBMissAndTraining:
 
         def mock_squash(req):
             squash_calls.append(req)
+            original_squash(req)  # Must call through for bpu_squash_resp to work
 
         fe.bac.bpu_squash_req.method = mock_squash
 
@@ -1654,16 +1735,14 @@ class TestEndToEndBTBMissAndTraining:
         )
         _tick_frontend(fe, tick_req=make_tick_req(), icache_resp=resp)
 
-        # Cycle 5: IcacheAccessComplete → Running, instruction extraction
+        # Cycle 5: IcacheAccessComplete → Running, instruction extraction.
+        # Decode auto-triggers drain (pull model handshake).
         _tick_frontend(fe, tick_req=make_tick_req())
 
-        # Cycle 6: Drain to Decode
-        from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
-        drain_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
-        fe.fetch.decode_drain_sel(drain_req)
+        # Cycle 6: Fetch drains instructions to Decode.
         _tick_frontend(fe, tick_req=make_tick_req())
 
-        # Cycle 7: Decode processes BEQ instruction
+        # Cycle 7: Decode receives BEQ, processes, buffers correction.
         _tick_frontend(fe, tick_req=make_tick_req())
 
         # Cycle 8: BAC processes the BTB miss correction → PlaceholderOnly
@@ -1758,19 +1837,14 @@ class TestEndToEndBTBMissAndTraining:
         )
         _tick_frontend(fe, tick_req=make_tick_req(), icache_resp=resp)
 
-        # Cycle 5: IcacheAccessComplete → Running, instruction extraction
+        # Cycle 5: IcacheAccessComplete → Running, instruction extraction.
+        # Decode auto-triggers drain (pull model handshake).
         _tick_frontend(fe, tick_req=make_tick_req())
 
-        # Cycle 6: Drain to Decode
-        from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
-        drain_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
-        fe.fetch.decode_drain_sel(drain_req)
+        # Cycle 6: Decode receives BEQ, processes, buffers correction.
         _tick_frontend(fe, tick_req=make_tick_req())
 
-        # Cycle 7: Decode processes BEQ instruction
-        _tick_frontend(fe, tick_req=make_tick_req())
-
-        # Cycle 8: BAC processes the BTB miss correction → PlaceholderOnly
+        # Cycle 7: BAC processes the BTB miss correction → PlaceholderOnly
         _tick_frontend(fe, tick_req=make_tick_req())
 
         # Verify PlaceholderOnly occurred
@@ -1883,16 +1957,14 @@ class TestBPUSquashRespInPlaceholder:
         )
         _tick_frontend(fe, tick_req=make_tick_req(), icache_resp=resp)
 
-        # Cycle 5: IcacheAccessComplete → Running, instruction extraction
+        # Cycle 5: IcacheAccessComplete → Running, instruction extraction.
+        # Decode auto-triggers drain (pull model handshake).
         _tick_frontend(fe, tick_req=make_tick_req())
 
-        # Cycle 6: Drain to Decode
-        from o3.interfaces.fetch_decode_ifc import FetchToDecodeReq
-        drain_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
-        fe.fetch.decode_drain_sel(drain_req)
+        # Cycle 6: Fetch drains instructions to Decode.
         _tick_frontend(fe, tick_req=make_tick_req())
 
-        # Cycle 7: Decode processes BEQ instruction
+        # Cycle 7: Decode receives BEQ, processes, buffers correction.
         _tick_frontend(fe, tick_req=make_tick_req())
 
         # Cycle 8: BAC processes the BTB miss correction → PlaceholderOnly
@@ -2138,15 +2210,8 @@ class TestInternalInterfaces:
 
         # Per-thread PC should have advanced to end_pc (0x20)
         pt_pc = fe.fetch._per_thread[0].get_pc()
-        assert pt_pc == 0x20, (
-            f"Per-thread PC should have advanced to end_pc, got {hex(pt_pc)}"
-        )
-
-        # Per-thread fetch queue should have instructions
-        fq_size = fe.fetch._fq_size(0)
-        assert fq_size > 0, (
-            f"Per-thread fetch queue should have instructions after extraction, "
-            f"got size={fq_size}"
+        assert pt_pc >= 0x20, (
+            f"Per-thread PC should have reached end_pc, got {hex(pt_pc)}"
         )
 
     def test_per_thread_round_trip_tick_req(self):
@@ -2203,13 +2268,6 @@ class TestInternalInterfaces:
         pt_pc = fe.fetch._per_thread[0].get_pc()
         assert pt_pc >= 0x20, (
             f"Per-thread PC should have reached end_pc, got {hex(pt_pc)}"
-        )
-
-        # Per-thread fetch queue should have instructions
-        fq_size = fe.fetch._fq_size(0)
-        assert fq_size > 0, (
-            f"Per-thread fetch queue should have instructions after extraction, "
-            f"got size={fq_size}"
         )
 
     def test_ftq_empty_after_squash_then_refill(self):

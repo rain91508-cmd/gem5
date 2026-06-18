@@ -51,14 +51,21 @@ Cycle N:
 
 **`sim_tick()`** 是PyMTL3框架的一部分,用于推进仿真一个周期。调用一次 `sim_tick()`,周期计数器 +1,所有寄存器更新一次。
 
-**PyMTL3 仿真执行顺序**(每个 `sim_tick()` 内部):
+**`sim_tick()` 执行顺序取决于设计类型:**
+
+**CL 设计** (有 `CalleeIfcCL`/`CallerIfcCL` 或 `@update_once`):
 
 ```
-1. 评估 @update_once 块 (CL 接口逻辑,组合)
-2. 评估 @update 块 (RTL 组合逻辑)
-3. 重复步骤 2 直到组合逻辑收敛(信号稳定)
-4. 时钟上升沿: 执行 @update_ff 块 (写入寄存器),周期计数 +1
+[line_trace] → @update_ff → flip → @update | @update_once → check_inports
 ```
+
+**纯 RTL** (无方法端口,无 `@update_once`):
+
+```
+@update → [line_trace] → @update_ff → flip → @update → check_inports
+```
+
+纯 RTL 中 `@update` 在时钟沿前先执行一次(让组合逻辑稳定),时钟沿后再次执行(传播新寄存器值)。CL 设计只有时钟沿之后的组合逻辑执行(详见下面核心原则)。
 
 ### 三种装饰器的区别
 
@@ -79,56 +86,90 @@ Cycle N:
 
 **`@update_ff` 是时钟上升沿触发的**,写入的寄存器值在**下一周期**才生效。
 
-**重要: `@update_ff` 执行顺序在组件之间是未定义的。** 父组件的 `@update_ff` 可能在子组件的 `@update_ff` 之前或之后执行。因此:
+**CL 的 `sim_tick()` 执行顺序: `@update_ff` 先于 `@update_once`。**
+
+```
+CL sim_tick():
+  [line_trace] → @update_ff → flip → @update | @update_once → check_inports
+```
+
+这意味着:
+- `@update_ff` 读取的是**上一周期 `@update_once`或者 callee method 写入的 pending 值**
+- `@update_once` 读取的是**本周 FD 经 flip 后可见的寄存器值**(即上一周期 `@update_ff` 提交的持久状态)
+- `@update_once` 写入的 pending 值在本周期内对 `@update_once` 可见,但对 `@update_ff` 是**下一周期**才可见
+
+**重要: 纯 RTL 的 `sim_tick()` 顺序不同:**
+
+```
+RTL sim_tick():
+  @update → @update_ff → flip → @update → check_inports
+```
+
+纯 RTL 中组合逻辑在时钟沿之前执行一次(让信号稳定),时钟沿之后又执行一次(传播新寄存器值)。而 CL 设计只有时钟沿之后的组合逻辑执行。
+
+**`@update_ff` 执行顺序在组件之间是未定义的。** 父组件的 `@update_ff` 可能在子组件的 `@update_ff` 之前或之后执行。因此:
 
 1. **不能依赖子组件的 `@update_ff` 在父组件的 `@update_ff` 之前执行**来确保数据已提交。
 2. **不能依赖父组件的 `@update_ff` 在子组件的 `@update_ff` 之前执行**来确保请求已处理。
 3. **跨组件边界的同周期读-after-write是不安全的。** 如果需要读取子组件刚写入的数据,必须通过组合接口(CalleeIfcCL方法)在 `@update_once` 中读取,而不是在 `@update_ff` 中读取子组件的寄存器状态。
 
-**示例**: CL 模型用 `@update_once` 缓冲请求,`@update_ff` 在同一 tick 的时钟沿处理
+**Pending Buffer 示例**: 请求在 Cycle N 的 `@update_once` 缓冲,Cycle N+1 的 `@update_ff` 处理
 
 ```python
 @update_once
 def up_interface():
     if s.recv.rdy():
-        s.pending_val = True          # 本 tick 内 @update_ff 可见
+        s.pending_val = True          # 供下一周期 @update_ff 读取
 
 @update_ff
 def up_state():
-    if s.pending_val:
-        s.reg <<= s.recv_msg          # 下 tick 生效
-        s.pending_val = False
+    if s.pending_val:                 # 读取上一周期 @update_once 设置的值
+        s.reg <<= s.recv_msg          # <<= 下周期生效
+        s.pending_val = False         # 清除 pending(已被消费)
 ```
 
 **重要**: 多个 `@update_ff` 块**不能**互相读取对方 `<<=` 的结果。如果 CL 的 `@update_ff` 分多个 phase(后一个读前一个的状态),RTL 中必须合并成 `@update` 组合链。
 
 ### CL Pending Buffer 模式
 
-这是CL建模中最核心的模式。所有跨组件的状态修改请求都应通过pending buffer传递:
+这是CL建模中最核心的模式。所有跨组件的状态修改请求都应通过pending buffer传递。
+
+**重要: `@update_ff` 在 `sim_tick()` 中先于 `@update_once` 执行。** pending buffer 跨周期传递数据:
 
 ```
-组合阶段 (CalleeIfcCL方法 / @update_once):
-  ├─ 方法只缓冲请求到 pending 变量
-  ├─ 不修改任何持久状态
-  └─ 示例: alloc() → _pa_*, squash_to() → _ps_*
+Cycle N sim_tick():
+  ├─ 1. @update_ff: 处理上一周期(Cycle N-1)缓冲的 pending 请求
+  │   - 修改持久状态 (寄存器、SRAM、链表)
+  │   - 用 <<= 写入影子副本
+  │   - 示例: 取消 squashed thread 的 alloc → 提交剩余 alloc → 执行 squash
+  │
+  ├─ 2. 双缓冲翻转 (影子副本对组合逻辑可见)
+  │
+  └─ 3. @update_once + CalleeIfcCL 方法 (组合阶段)
+      ├─ @update_once 读取已提交的持久状态
+      ├─ @update_once 调用 CalleeIfcCL 方法 (跨组件通信)
+      │   └─ CalleeIfcCL 方法: 缓冲新请求到本组件的 pending 变量
+      │      (alloc → _pa_*, squash_to → _ps_*, push → _pp_*)
+      └─ @update_once 处理同周期转发 (读取 pending → 调用 CallerIfcCL)
 
-时钟沿 (@update_ff):
-  ├─ 按顺序处理所有 pending 请求
-  ├─ 修改持久状态 (寄存器、SRAM、链表)
-  └─ 示例: 取消 squashed thread 的 alloc → 提交剩余 alloc → 执行 squash
+Cycle N+1 sim_tick():
+  ├─ 1. @update_ff: 处理 Cycle N 缓冲的 pending 请求
+  └─ ...
 ```
 
-```
-Cycle N:
-  ├─ 组合阶段: CalleeIfcCL方法缓冲请求到 pending 变量
-  │   (alloc → _pa_*, squash_to → _ps_*, push → _pp_*)
-  ├─ 时钟沿: @update_ff 处理 pending 请求
-  │   (取消 → 提交 → 执行)
-  └─ Cycle N+1 组合阶段: 其他组件读取已提交的状态
-```
+**CalleeIfcCL 方法与 @update_once 的分工:**
+
+| | CalleeIfcCL 方法 | `@update_once` 块 |
+|---|---|---|
+| 触发 | 被其他组件的 `@update_once` 调用 | 由 `sim_tick()` 的 `update_schedule` 调度执行 |
+| 时机 | 在 `@update_once` 执行期间内联调用 | 在 `@update_ff` 和 flip 之后执行 |
+| 职责 | 缓冲请求到 pending 变量 | 读取持久状态、调用方法、处理转发 |
+| 持久状态 | 只写 pending,不碰持久状态 | 只读不写 |
+| 赋值符号 | `=` (Python 变量赋值) | `=` (Python 变量赋值) |
 
 **关键规则:**
 - CalleeIfcCL方法只写pending buffer,不碰持久状态
+- `@update_once` 只读持久状态(不写 `<<=`),可以处理 pending 的同周期转发
 - `@update_ff` 处理所有pending请求,更新持久状态
 - **所有跨周期持久状态必须在 `@update_ff` 中更新。** 任何 CalleeIfcCL 方法或 `@update_once` 块都不能直接修改持久状态(寄存器、SRAM、链表指针等)。持久状态的修改只能发生在 `@update_ff` 中。
 - 没有组件需要同周期读-after-write — 读的是上一周期已提交的状态
@@ -233,7 +274,6 @@ connect(s.recv, s.in_q.enq)      # 接口到接口
 ```python
 s.recv = RecvIfcRTL(Bits128)     # .msg, .val, .rdy
 s.send = SendIfcRTL(Bits32)
-s.q = PipeQueueRTL(Bits32, num_entries=2)
 
 # 多接口
 class RouterRTL(Component):
@@ -244,11 +284,43 @@ class RouterRTL(Component):
 
 # 接口数组
 s.in_ = [RecvIfcRTL(Bits32) for _ in range(n)]
-
-# 连接
-s.q.enq //= s.recv
-s.send //= s.q.deq
 ```
+
+**RTL队列** (来自 `pymtl3.stdlib.queues`):
+
+三种延迟变体,使用 `@update`/`@update_ff` 和信号接口(RecvIfcRTL/SendIfcRTL):
+
+| 队列 | 延迟 | 行为 |
+|------|------|------|
+| **PipeQueueRTL** | 1-cycle pipe | `recv.rdy <= send.rdy \| ~full`(前视),接受背靠背传输 |
+| **NormalQueueRTL** | 1-cycle | 标准FIFO: `recv.rdy <= ~full`,数据至少延迟1周期 |
+| **BypassQueueRTL** | same-cycle bypass | 空时旁路mux选通`recv.msg`, `send.val <= (count>0) \| recv.val` |
+
+```python
+from pymtl3.stdlib.queues import PipeQueueRTL, NormalQueueRTL, BypassQueueRTL
+
+# PipeQueueRTL — 管线缓冲(前视rdy,接受背靠背)
+s.pipe_q = PipeQueueRTL(Bits32, num_entries=2)
+s.pipe_q.enq //= s.recv      # RecvIfcRTL → 队列
+s.send //= s.pipe_q.deq       # 队列 → SendIfcRTL
+
+# NormalQueueRTL — 标准FIFO
+s.norm_q = NormalQueueRTL(Bits32, num_entries=4)
+
+# BypassQueueRTL — 同周期旁路
+s.bypass_q = BypassQueueRTL(Bits32, num_entries=2)
+# 空时: recv.msg 直接出现在 deq.send.msg (零周期延迟)
+# 非空时: 表现如正常FIFO
+
+# 1-entry专用变体(优化面积):
+from pymtl3.stdlib.queues import PipeQueue1EntryRTL, NormalQueue1EntryRTL, BypassQueue1EntryRTL
+s.q1 = PipeQueue1EntryRTL(Bits32)
+```
+
+**选择指南**:
+- **Pipe**: 流水线寄存器。需要前视rdy(当send端可以接收时,recv端可以同时接收新数据)。
+- **Normal**: 标准缓冲。简单FIFO行为,数据至少延迟1周期。
+- **Bypass**: 旁路。空时零延迟转发,避免不必要的流水线停顿。
 
 ### 可综合约束
 
@@ -350,23 +422,33 @@ def up_cl():
         s.send(process(s.in_q.deq()))
 ```
 
-### Python对象
+### @non_blocking 装饰器
+
+`@non_blocking` 是创建 `CalleeIfcCL` 的简写语法,定义在 `ComponentLevel6`:
 
 ```python
-s.queue = []     # Python list - 用=赋值
-s.counter = 0    # Python int
+# 这两个写法等价:
 
-@update_ff
-def up_seq():
-    if s.reset:
-        s.queue = []; s.counter = 0
-    else:
-        if s.queue:
-            s.queue.pop(0)
-            s.counter += 1
+# 写法1: @non_blocking 简写
+@non_blocking(lambda s: len(s.queue) > 0)
+def deq(s):
+    return s.queue.pop()
+
+# 写法2: 显式创建 CalleeIfcCL
+def deq(s):
+    return s.queue.pop()
+def deq_rdy():
+    return len(s.queue) > 0
+s.deq = CalleeIfcCL(Type=None, method=deq, rdy=deq_rdy)
 ```
 
-**警告**: 非Bits类型不能转RTL; PyMTL3不能追踪Python对象内部 - 用@update_ff或@update_once而非@update
+`@non_blocking(rdy, Type=None)` 的参数:
+- `rdy`: 一个函数/lambda,在被调用时返回就绪状态(True/False),作为 `.rdy()` 方法的实现
+- `Type`: 可选,消息的数据类型(如 `Bits32`),用于类型检查
+
+**机理**: 在组件构造阶段(`_handle_decorated_methods`),`@non_blocking` 检测到方法上的 `_non_blocking_rdy` 属性,自动将方法替换为一个 `CalleeIfcCL` 实例,其中 `.method` 指向原方法,`.rdy` 指向 rdy 函数。
+
+### Python对象
 
 **CL 建模完成检查**: 在声明 CL 模型完成之前,必须对照 [CL_MODELING_CHECKLIST.md](CL_MODELING_CHECKLIST.md) 逐项检查。如果任何一项未通过,修复后再继续。 checklist 涵盖: 状态更新规范、算法复杂度、数据结构、接口设计、数据类型、复位初始化、时序周期精度、冗余代码清理、文档注释。
 
@@ -414,6 +496,200 @@ class {Name}CL(Component):
         s.{ifc} = CalleeIfcCL(method={method})
         # 纯组合只用@update_once,无需@update_ff
 ```
+
+### CL队列
+
+CL队列使用 Python `deque` 作为存储,通过 `@non_blocking` 方法接口(`enq`/`deq`/`peek`)访问。有三种延迟变体:
+
+| 队列 | 约束 | 延迟 | 行为 |
+|------|------|------|------|
+| **PipeQueueCL** | `M(deq) < M(enq)` | **1周期**: enq在N, deq在N+1 | deq先读旧数据 → enq再存新数据。同一周期不能enq又deq。 |
+| **BypassQueueCL** | `M(enq) < M(deq)` | **同周期**: enq和deq可在同一周期 | enq先存 → deq后读。相当于带存储的"寄存器"(不被消费则保持)。 |
+| **NormalQueueCL** | `U(up_pulse) < M(rdy)` | **同周期**,但rdy由@update计算 | 组合逻辑计算`enq_rdy`/`deq_rdy`,方法guard引用这些计算值。 |
+
+```python
+from pymtl3.stdlib.queues import PipeQueueCL, BypassQueueCL, NormalQueueCL
+
+# PipeQueueCL — 管道缓冲(1周期延迟)
+s.pipe_q = PipeQueueCL(num_entries=2)
+s.pipe_q.enq //= s.recv                     # 连接CalleeIfcCL
+
+@update_once
+def up_forward():
+    if s.pipe_q.deq.rdy() and s.send.rdy():
+        s.send(process(s.pipe_q.deq()))      # 1周期后才可见
+
+# BypassQueueCL — 同周期转发(zero-cycle bypass)
+s.bypass_q = BypassQueueCL(num_entries=2)
+s.bypass_q.enq //= s.recv
+
+@update_once
+def up_bypass():
+    if s.bypass_q.deq.rdy() and s.send.rdy():
+        s.send(s.bypass_q.deq())              # 同一周期可见
+
+# NormalQueueCL — 同周期转发+组合rdy
+s.norm_q  = NormalQueueCL(num_entries=2)
+s.norm_q.enq //= s.recv
+
+@update_once
+def up_normal():
+    if s.norm_q.deq.rdy() and s.send.rdy():
+        s.send(s.norm_q.deq())
+```
+
+**选择指南**:
+- **PipeQueueCL**: 管线级隔离。需要明确1周期延迟(如寄存器输出)。读旧→写新。
+- **BypassQueueCL**: 同周期转发。需要零延迟转发(stdlib中默认选择)。写新→读新。
+- **NormalQueueCL**: rdy信号需要组合逻辑计算(如跨周期状态),或rdy依赖于多个信号。
+
+### CL延迟管线
+
+```python
+from pymtl3.stdlib.delays import DelayPipeDeqCL, DelayPipeSendCL
+
+# DelayPipeDeqCL: 可配置延迟(deq接口)
+s.delay = DelayPipeDeqCL(delay=3)
+s.delay.enq //= s.recv
+
+@update_once
+def up_delay():
+    if s.delay.deq.rdy() and s.send.rdy():
+        s.send(s.delay.deq())
+
+# delay=0: 同周期旁路(M(enq) < M(deq))
+# delay>=1: @update_once每周期推进管线
+#   U(up_delay) < M(peek/deq/enq) — 管线推进在所有方法之前
+
+# DelayPipeSendCL: 可配置延迟(send接口)  
+s.delay2 = DelayPipeSendCL(delay=3)
+s.delay2.enq //= s.recv                   # delay=0时: connect(enq, send) 纯组合
+# delay>=1: @update_once从管线尾转发到send
+```
+
+### 约束 (add_constraints)
+
+`add_constraints` 告诉调度器**更新块和方法之间的执行顺序**。约束系统构建由 `GenDAGPass` 消费的有向无环图(DAG),然后由 `SimpleSchedulePass`/`DynamicSchedulePass` 拓扑排序生成扁平调度。
+
+**约束类型** (定义在 `ConstraintTypes.py`):
+
+| 类型 | 引用对象 | 示例 |
+|------|----------|------|
+| `U(f)` | `@update`/`@update_once` 块 | `U(up_forward)` |
+| `M(m)` | CalleePort方法 | `M(s.recv)`, `M(s.enq)` |
+| `RD(sig)` | 读信号 | `RD(s.out)` |
+| `WR(sig)` | 写信号 | `WR(s.send.en)` |
+
+**语法**:
+
+```python
+s.add_constraints(
+    M(s.recv) < U(up_forward),    # recv方法 在 up_forward之前
+    U(up_forward) < M(s.send),    # up_forward 在 send方法之前
+    U(up_pulse) < M(s.enq.rdy),   # update块 在 rdy guard之前
+    M(s.enq) < M(s.deq),          # enq方法 在 deq方法之前
+    M(s.recv) > M(s.give),        # recv方法 在 give方法之后 (等价于 M(give) < M(recv))
+)
+```
+
+**隐式约束** (自动生成):
+
+**`WR(x) < RD(x)`** — 写信号`x`的更新块,在**所有**读`x`的块之前执行。这是 `GenDAGPass` 自动从信号读写分析生成的,处理嵌套字段、切片和祖先信号:
+
+```python
+# 如果 up_A 写 s.x, up_B 读 s.x
+# 自动生成: U(up_A) < U(up_B) — 写者在读者之前
+```
+
+**显式约束的应用场景**:
+
+1. **同周期转发**: 确保CalleeIfcCL方法在`@update_once`之前存储数据
+
+```python
+s.entry = None
+
+@non_blocking(lambda s: s.entry is None)
+def recv(s, msg):
+    s.entry = msg
+
+@update_once
+def up_forward():
+    if s.entry is not None and s.send.rdy():
+        s.send(s.entry)
+        s.entry = None
+
+s.add_constraints(
+    M(s.recv) < U(up_forward),     # recv存储 → forward发送(同周期)
+    M(s.recv.rdy) < U(up_forward), # rdy检查 → forward发送(同周期)
+)
+```
+
+2. **管线推进优先**: 确保`@update_once`管线旋转在方法调用之前
+
+```python
+# DelayPipeDeqCL (delay>=1) 内部:
+# @update_once up_delay 每周期旋转 deque
+# 确保旋转发生在 enq/deq/peek 之前
+s.add_constraints(
+    U(up_delay) < M(s.enq),
+    U(up_delay) < M(s.deq),
+    U(up_delay) < M(s.peek),
+    U(up_delay) < M(s.enq.rdy),
+)
+```
+
+3. **Bypass队列**: enq在deq前,实现同周期旁路
+
+```python
+# BypassQueueCL 内部:
+s.add_constraints(
+    M(s.enq) < M(s.deq),     # enq先存 → deq后读(同周期可见)
+    M(s.enq) < M(s.peek),    # enq先存 → peek后读(同周期可见)
+)
+```
+
+4. **Pipe队列**: deq在enq前,实现1周期延迟
+
+```python
+# PipeQueueCL 内部:
+s.add_constraints(
+    M(s.peek) < M(s.enq),    # peek读旧数据 → enq存新数据
+    M(s.deq)  < M(s.enq),    # deq读旧数据 → enq存新数据
+)
+```
+
+**方法与方法(M-M)约束**: 两个方法之间的执行顺序
+
+```python
+s.add_constraints(
+    M(s.peek) < M(s.enq),     # peek在enq之前(先读后写)
+    M(s.deq)  < M(s.enq),     # deq在enq之前
+)
+```
+
+**方法等价(M==M)**: 声明两个方法在调度中处于同一位置
+
+```python
+s.add_constraints(
+    M(s.enq) == M(s.deq),     # enq和deq在同一调度位置
+)
+```
+
+**调度算法**: 约束图经过 `GenDAGPass` 构建后,由以下调度器之一处理:
+
+| 调度器 | 方法 | 特点 |
+|--------|------|------|
+| `SimpleSchedulePass` | Kahn拓扑排序+随机shuffle | 简单,等价块随机排序 |
+| `DynamicSchedulePass` | Kosaraju SCC分解+拓扑排序 | 处理组合环,禁止@update_once参与环 |
+| `Mamba2020Pass` | SCC+分支度优先级 | 为PyPy JIT优化trace长度 |
+
+**执行顺序**(每个 `sim_tick()`):
+1. `@update_ff` 块 (时钟沿)
+2. double-buffer flip (影子寄存器交换)
+3. `@update` + `@update_once` 混合调度
+4. 顶层InPort检查
+
+`@update` 和 `@update_once` 在**同一个扁平调度**中混合排序,区分仅在于 `@update_once` 允许调用方法端口。
 
 ---
 

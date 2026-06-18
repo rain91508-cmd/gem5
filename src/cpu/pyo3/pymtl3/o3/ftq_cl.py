@@ -126,6 +126,9 @@ class FTQCL(Component):
 
         # --- Per-thread FTQ status ---
         s._ftq_status = [FTQCL.VALID] * max_threads
+        # FTQ's own per-thread count (updated immediately by up_ftq_sm,
+        # not subject to SM's 1-cycle alloc/commit delay)
+        s._ftq_count = [0] * max_threads
 
         # --- Per-thread registered head buffer (Section 2.3.1) ---
         s._head_reg = [None] * max_threads  # FTQHeadEntry or None
@@ -199,13 +202,13 @@ class FTQCL(Component):
             """
             head_ready = (
                 s._ftq_status[tid] != FTQCL.INVALID
-                and s.sm.count(tid) > 0
+                and s._ftq_count[tid] > 0
             )
             req = FtqToFetchReq(
                 ftq_head_valid=s._head_valid[tid],
                 ftq_head_entry=s._head_reg[tid],
                 ftq_head_ready=head_ready,
-                ftq_entry_count=s.sm.count(tid),
+                ftq_entry_count=s._ftq_count[tid],
                 ftq_tid=tid,
             )
             # Only push if ftq_to_fetch CallerIfcCL is wired (standalone
@@ -231,9 +234,9 @@ class FTQCL(Component):
                 s._head_valid[tid] and s._ftq_status[tid] != FTQCL.INVALID
             )
             head_ready = (
-                s._ftq_status[tid] != FTQCL.INVALID and s.sm.count(tid) > 0
+                s._ftq_status[tid] != FTQCL.INVALID and s._ftq_count[tid] > 0
             )
-            entry_count = s.sm.count(tid)
+            entry_count = s._ftq_count[tid]
             return ReadHeadResp(
                 head_valid=head_valid,
                 head_entry=s._head_reg[tid],
@@ -249,7 +252,7 @@ class FTQCL(Component):
             Per-thread fullness based on _sm.count[tid].
             Spec reference: Section 2.8, Section 3.6.
             """
-            return s.sm.count(tid) >= s._ftq_entries
+            return s._ftq_count[tid] >= s._ftq_entries
 
         s.is_full = CalleeIfcCL(method=is_full_method)
 
@@ -268,7 +271,7 @@ class FTQCL(Component):
             Returns True if status != INVALID and there are entries for tid.
             Spec reference: Section 2.8.
             """
-            return s._ftq_status[tid] != FTQCL.INVALID and s.sm.count(tid) > 0
+            return s._ftq_status[tid] != FTQCL.INVALID and s._ftq_count[tid] > 0
 
         s.is_head_ready = CalleeIfcCL(method=is_head_ready_method)
 
@@ -277,17 +280,17 @@ class FTQCL(Component):
 
             Spec reference: Section 2.8.
             """
-            return s.sm.count(tid)
+            return s._ftq_count[tid]
 
         s.size = CalleeIfcCL(method=size_method)
 
         def num_free_entries_method(tid):
             """Number of free entries for a given thread.
 
-            Per-thread based on _sm.count[tid].
+            Per-thread based on _ftq_count[tid].
             Spec reference: Section 2.8.
             """
-            return s._ftq_entries - s.sm.count(tid)
+            return s._ftq_entries - s._ftq_count[tid]
 
         s.num_free_entries = CalleeIfcCL(method=num_free_entries_method)
 
@@ -296,7 +299,7 @@ class FTQCL(Component):
 
             Spec reference: Section 2.8.
             """
-            return s.sm.count(tid) == 0
+            return s._ftq_count[tid] == 0
 
         s.is_empty = CalleeIfcCL(method=is_empty_method)
 
@@ -315,7 +318,7 @@ class FTQCL(Component):
             return True
 
         def insert_rdy():
-            return not s.sm.is_full()
+            return not s.sm.is_full() and s._pending_insert is None
 
         s.insert = CalleeIfcCL(method=insert_method, rdy=insert_rdy)
 
@@ -325,25 +328,27 @@ class FTQCL(Component):
             Spec reference: Section 2.3.2.
             Returns PopHeadResp indicating success/failure.
             fail_reason is 1-bit: 0=bpu_history_valid (only failure case).
+            Uses FTQ's _head_valid/_head_reg instead of SM peek_front/count,
+            because SM allocs from up_ftq_sm (@update_once) are committed
+            by up_storage_manager (@update_ff) one cycle later. CalleeIfcCL
+            methods run before @update blocks, so SM state may be stale.
             """
             tid = req.tid
             s._pending_pop_tid = tid
-            # Return immediate response based on current state
-            if s.sm.count(tid) == 0:
-                return PopHeadResp(valid=True, success=False, fail_reason=0)
-            head_entry = s.sm.peek_front(tid)
-            if head_entry is None:
+            # Use FTQ's own head registers (updated immediately by up_ftq_sm)
+            if not s._head_valid[tid] or s._head_reg[tid] is None:
                 return PopHeadResp(valid=True, success=False, fail_reason=0)
             # Failure Case 1: bpu_history_valid=1 -> set INVALID, entry NOT removed
             # Check _pending_clear_head_history: if clear_head_history was called
             # before pop_head in the same cycle, treat bpu_history_valid as cleared.
-            if head_entry.bpu_history_valid and not s._pending_clear_head_history[tid]:
+            # Scheduling constraint: M(s.clear_head_history) < M(s.pop_head).
+            if s._head_reg[tid].bpu_history_valid and not s._pending_clear_head_history[tid]:
                 return PopHeadResp(valid=True, success=False, fail_reason=0)
             # Success
             return PopHeadResp(valid=True, success=True, fail_reason=0)
 
         def pop_head_rdy():
-            return True
+            return s._pending_pop_tid is None
 
         s.pop_head = CalleeIfcCL(method=pop_head_method, rdy=pop_head_rdy)
 
@@ -406,16 +411,16 @@ class FTQCL(Component):
         s.get_oldest_bpu_anchor = CalleeIfcCL(method=get_oldest_bpu_anchor_method)
 
         # ------------------------------------------------------------------
-        # @update — process pending state updates + dispatch to Fetch
+        # @update_ff — sequential FTQ state updates
         # ------------------------------------------------------------------
-        # CL discipline: @update (edge-triggered, blocking) is used instead of
-        # @update_ff because _process_update_ff() calls SM CalleeIfcCL methods
-        # (clear, pop_front, push_back). CalleeIfcCL calls are not legal in
-        # @update_ff. @update also ensures the block runs on every clock edge.
-        # The SM's own @update_ff commits pending allocs after this block.
+        # CL discipline: @update_ff writes FTQ registers only.
+        # SM CalleeIfcCL calls (clear, pop_front, push_back) are done in
+        # @update_once below. _process_update_ff() handles all SM reads
+        # (peek_front, count, head, is_full) and FTQ register writes,
+        # and sets _pending_sm_* flags for SM mutations.
 
-        @update
-        def up_ftq_process():
+        @update_ff
+        def up_ftq():
             if s.reset:
                 # Reset FTQ state — SM handles its own reset.
                 for tid in range(s._max_threads):
@@ -431,17 +436,111 @@ class FTQCL(Component):
                 s._pending_pop_tid = None
             else:
                 s._process_update_ff()
-                # Commit pending SM operations immediately (_process_pending is NOT
-                # a CalleeIfcCL method — it's a plain internal helper, so calling it
-                # from @update is CL-discipline compliant). SM's own @update_ff also
-                # runs but may execute before this @update block, so explicit commit
-                # ensures correct ordering regardless of PyMTL3 scheduler.
-                s.sm._process_pending()
-                # Dispatch pending head pushes to Fetch
-                for tid in range(s._max_threads):
-                    if s._pending_push_to_fetch[tid]:
-                        s._pending_push_to_fetch[tid] = False
-                        _push_ftq_to_fetch(tid)
+
+        # ------------------------------------------------------------------
+        # @update_once — SM operations + dispatch to Fetch
+        # ------------------------------------------------------------------
+
+        @update_once
+        def up_ftq_sm():
+            """Execute SM operations based on pending flags.
+
+            Reads _pending_reset_state, _pending_squash, _pending_pop_tid,
+            and _pending_insert directly (set by CalleeIfcCL methods).
+            Clears flags after consuming them. up_ftq (@update_ff) runs
+            before this block and reads the same flags without clearing them.
+            """
+            # SM's @update_ff (up_storage_manager) runs before this
+            # @update_once in the same cycle, so previous cycle's allocs
+            # are already committed. However, push_back/pop_front/clear
+            # called here buffer for NEXT cycle's up_storage_manager.
+            # We call _process_pending() after SM ops to commit them
+            # immediately so peek_front/count/head see valid state.
+            # Process control signals: clear(tid) for reset_state or squash
+            for tid in range(s._max_threads):
+                if s._pending_reset_state[tid] or s._pending_squash[tid]:
+                    s.sm.clear(tid)
+                    s._ftq_count[tid] = 0
+                    if s._pending_reset_state[tid]:
+                        s._pending_reset_state[tid] = False
+                    if s._pending_squash[tid]:
+                        s._pending_squash[tid] = False
+            # Process clear_head_history before pop_head
+            # Save which tids had clear_head_history for pop_head check
+            _cleared_tids = set()
+            for tid in range(s._max_threads):
+                if s._pending_clear_head_history[tid]:
+                    _cleared_tids.add(tid)
+                    if s.sm.count(tid) > 0:
+                        idx = s.sm.head(tid)
+                        # Read current entry, modify fields, write back via CalleeIfcCL
+                        entry = s.sm.peek_front(tid)
+                        if entry is not None:
+                            entry.bpu_history_valid = False
+                            entry.bb_idx = 0
+                            s.sm.write_entry(idx, entry)
+                        if s._head_valid[tid] and s._head_reg[tid] is not None:
+                            s._head_reg[tid].bpu_history_valid = False
+                            s._head_reg[tid].ft_bb_idx = 0
+                    s._pending_clear_head_history[tid] = False
+            # Process pop_head: pop_front(tid) on success path
+            if s._pending_pop_tid is not None:
+                tid = s._pending_pop_tid
+                s._pending_pop_tid = None
+                head_entry = s.sm.peek_front(tid)
+                bpu_valid = head_entry.bpu_history_valid if head_entry is not None else False
+                if bpu_valid and tid in _cleared_tids:
+                    bpu_valid = False
+                if head_entry is not None and not bpu_valid:
+                    s.sm.pop_front(tid)
+                    s._ftq_count[tid] -= 1
+                    s._head_valid[tid] = False
+                    s._sram_read_pending[tid] = True
+                    s._pending_push_to_fetch[tid] = True
+                elif head_entry is not None and bpu_valid:
+                    s._ftq_status[tid] = FTQCL.INVALID
+                    s._head_valid[tid] = False
+                    s._sram_read_pending[tid] = False
+                    s._pending_push_to_fetch[tid] = True
+            # Process insert: push_back(tid, req) — SM operation + data write.
+            # Only insert if FTQ is VALID for this tid (not INVALID).
+            # SM's push_back uses _pa_data[slot]=None, so _process_pending()
+            # does NOT overwrite s.sm.data[idx]. Writing here is safe.
+            if s._pending_insert is not None:
+                req = s._pending_insert
+                s._pending_insert = None  # Consumed by up_ftq_sm
+                tid = req.ftq_tid
+                if (
+                    s._ftq_status[tid] != FTQCL.INVALID
+                    and not s._pending_reset_state[tid]
+                    and not s._pending_squash[tid]
+                ):
+                    head_was_empty = not s._head_valid[tid]
+                    idx = s.sm.push_back(tid)
+                    if idx != StorageManagerCL.INVALID:
+                        s._ftq_count[tid] += 1
+                        # Use write_entry CalleeIfcCL instead of direct s.sm.data[idx]
+                        entry = s.sm.data[idx].__class__(
+                            tid=req.ftq_tid,
+                            start_pc=req.ftq_start_pc,
+                            end_pc=req.ftq_end_pc,
+                            pred_target=req.ftq_pred_target,
+                            is_branch=req.ftq_is_branch,
+                            branch_taken=req.ftq_branch_taken,
+                            bb_idx=req.ftq_bb_idx,
+                            bpu_history_valid=True,
+                            valid=True,
+                        )
+                        s.sm.write_entry(idx, entry)
+                        if head_was_empty:
+                            s._head_reg[tid] = _entry_to_head_entry(entry)
+                            s._head_valid[tid] = True
+                            s._pending_push_to_fetch[tid] = True
+            # Dispatch pending head pushes to Fetch
+            for tid in range(s._max_threads):
+                if s._pending_push_to_fetch[tid]:
+                    s._pending_push_to_fetch[tid] = False
+                    _push_ftq_to_fetch(tid)
 
         # ------------------------------------------------------------------
         # _process_update_ff — resolve pending state updates
@@ -473,34 +572,22 @@ class FTQCL(Component):
                     s._pending_push_to_fetch[tid] = True
 
             # --- Phase 1b: Process pending clear_head_history ---
-            # Must run before pop_head (Phase 3) since pop checks bpu_history_valid.
-            # Also before control signals (Phase 2) since reset/squash clear all entries.
-            # Bounded by max_threads (small constant, power of 2)
-            for tid in range(s._max_threads):
-                if s._pending_clear_head_history[tid]:
-                    s._pending_clear_head_history[tid] = False
-                    if s.sm.count(tid) > 0:
-                        idx = s.sm.head(tid)
-                        s.sm.data[idx].bpu_history_valid = False
-                        s.sm.data[idx].bb_idx = 0
-                        # Also update head_reg if it matches
-                        if s._head_valid[tid] and s._head_reg[tid] is not None:
-                            s._head_reg[tid].bpu_history_valid = False
-                            s._head_reg[tid].ft_bb_idx = 0
+            # Moved to up_ftq_sm (@update_once) because it needs committed
+            # SM state (s.sm.head(tid)), which is only available after
+            # up_storage_manager (@update_ff) has run. @update_once runs
+            # after all @update_ff blocks, guaranteeing committed state.
+            pass
 
             # --- Phase 2: Apply pending control signals ---
             # Arbitration priority: reset_state > squash
             # Track which tids had control signals so insert can be skipped
+            # NOTE: flags are NOT cleared here — up_ftq_sm (@update_once)
+            # clears them after consuming.
             _control_signal_tids = set()
             # Bounded by max_threads (small constant, power of 2)
             for tid in range(s._max_threads):
                 if s._pending_reset_state[tid]:
                     _control_signal_tids.add(tid)
-                    s._pending_reset_state[tid] = False
-                    # reset_state supersedes all other pending signals
-                    s._pending_squash[tid] = False
-                    # Clear all entries for tid, set VALID
-                    s.sm.clear(tid)
                     s._ftq_status[tid] = FTQCL.VALID
                     s._head_valid[tid] = False
                     s._sram_read_pending[tid] = False
@@ -509,73 +596,36 @@ class FTQCL(Component):
                     s._pending_push_to_fetch[tid] = True
                 elif s._pending_squash[tid]:
                     _control_signal_tids.add(tid)
-                    s._pending_squash[tid] = False
-                    # Clear all entries for tid, set VALID
-                    s.sm.clear(tid)
                     s._ftq_status[tid] = FTQCL.VALID
                     s._head_valid[tid] = False
                     s._sram_read_pending[tid] = False
                     s._head_reg[tid] = None
                     s._pending_push_to_fetch[tid] = True
 
-            # --- Phase 3: Process pending pop_head ---
+            # --- Phase 3: Process pending pop_head (FTQ register updates) ---
+            # pop_head SM operations (pop_front, FTQ status updates) are done
+            # in up_ftq_sm (@update_once). _process_update_ff only reads
+            # the pending flag without clearing it.
             if s._pending_pop_tid is not None:
-                tid = s._pending_pop_tid
-                s._pending_pop_tid = None
-                head_entry = s.sm.peek_front(tid)
-                if head_entry is not None:
-                    # Failure Case 1: bpu_history_valid=1
-                    # -> set INVALID, entry NOT removed
-                    # Spec reference: Section 2.3.2 Failure Case 1.
-                    if head_entry.bpu_history_valid:
-                        s._ftq_status[tid] = FTQCL.INVALID
-                        s._head_valid[tid] = False
-                        s._sram_read_pending[tid] = False
-                        s._pending_push_to_fetch[tid] = True
-                    # Success: remove entry, set _sram_read_pending
-                    else:
-                        s.sm.pop_front(tid)
-                        s._head_valid[tid] = False
-                        s._sram_read_pending[tid] = True
-                        # Head will be updated in Phase 1 of next cycle
-                        s._pending_push_to_fetch[tid] = True
+                pass  # consumed by up_ftq_sm
 
-            # --- Phase 4: Process pending insert ---
-            # Insert is skipped for tids that had control signals
-            # (priority: squash > popHead > insert)
-            if s._pending_insert is not None:
-                req = s._pending_insert
-                s._pending_insert = None
-                tid = req.ftq_tid
-                if tid not in _control_signal_tids:
-                    if (
-                        s._ftq_status[tid] != FTQCL.INVALID
-                        and not s.sm.is_full()
-                    ):
-                        idx = s.sm.push_back(tid)
-                        if idx != StorageManagerCL.INVALID:
-                            entry = s.sm.data[idx]
-                            entry.tid = req.ftq_tid
-                            entry.start_pc = req.ftq_start_pc
-                            entry.end_pc = req.ftq_end_pc
-                            entry.pred_target = req.ftq_pred_target
-                            entry.is_branch = req.ftq_is_branch
-                            entry.branch_taken = req.ftq_branch_taken
-                            entry.bb_idx = req.ftq_bb_idx
-                            # bpu_history_valid is implicit True at insertion
-                            # (Spec Section 2.1)
-                            entry.bpu_history_valid = True
-                            entry.valid = True
-                            # If inserting into empty queue for this tid,
-                            # forward data to _head_reg immediately
-                            if (
-                                s.sm.count(tid) == 1
-                                and not s._head_valid[tid]
-                            ):
-                                s._head_reg[tid] = _entry_to_head_entry(
-                                    entry
-                                )
-                                s._head_valid[tid] = True
-                                s._pending_push_to_fetch[tid] = True
+            # --- Phase 4: Process pending insert (FTQ register updates) ---
+            # Entry data is written in up_ftq_sm. Nothing to do here.
+            pass
 
         s._process_update_ff = _process_update_ff
+
+        # ------------------------------------------------------------------
+        # Scheduling constraints
+        # ------------------------------------------------------------------
+        # CalleeIfcCL methods set _pending_* flags. up_ftq_sm reads them
+        # and calls SM operations. up_ftq clears flags and writes FTQ regs.
+        # @update_once (up_ftq_sm) naturally runs before @update_ff (up_ftq)
+        # in PyMTL3's scheduler. Constraints ensure CalleeIfcCL methods run
+        # before up_ftq_sm in the same cycle.
+        s.add_constraints(
+            M(s.insert) < U(up_ftq_sm),
+            M(s.pop_head) < U(up_ftq_sm),
+            M(s.squash) < U(up_ftq_sm),
+            M(s.reset_state) < U(up_ftq_sm),
+        )

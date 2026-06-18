@@ -348,6 +348,19 @@ class FetchCL(Component):
             method=decode_drain_sel_method, rdy=lambda: True
         )
 
+        # Decode→Fetch: per-thread not_empty query (pull model bootstrap)
+        def get_fd_tid_not_empty_method(tid):
+            """Return True if thread tid's fetch queue has entries.
+            
+            Pure combinational read. Used by Decode to decide which thread
+            to drain (pull model), independent of the FetchToDecodeReq flow.
+            """
+            return s._fq_not_empty(tid)
+
+        s.get_fd_tid_not_empty = CalleeIfcCL(
+            method=get_fd_tid_not_empty_method, rdy=lambda: True
+        )
+
         # Decode→Fetch squash (Decode Block Spec Section 1.4)
         def decode_squash_to_fetch_method(req):
             """Receive DecodeSquashToFetchReq from Decode.  Buffer into pending wire.

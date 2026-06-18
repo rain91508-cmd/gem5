@@ -105,15 +105,86 @@ def make_ftq_insert_req(**kwargs):
 def tick_ftq(ftq):
     """Advance FTQ by one cycle (processes pending operations).
 
-    Calls ftq.sm._process_pending() before and after
-    _process_update_ff() to commit deferred allocations from
-    push_back/alloc (which update _head/_tail/_next_ptr).
-    First commit handles pending allocs from previous cycle;
-    second commit handles allocs from push_back in this cycle.
+    FTQ is a sub-component of BAC (no sim_tick). Replicates the
+    scheduler order: SM commit → FTQ reg writes → SM ops → SM commit
+    → FTQ reg writes, so reads see committed state.
     """
+    # Step 1: Commit previous cycle's SM ops
     ftq.sm._process_pending()
+    # Step 2: FTQ register writes (normally in up_ftq @update_ff)
     ftq._process_update_ff()
+    # Step 3: SM operations (normally in up_ftq_sm @update_once)
+    # Save which tids had clear_head_history for pop_head check
+    _cleared_tids = set()
+    for tid in range(ftq._max_threads):
+        if ftq._pending_reset_state[tid] or ftq._pending_squash[tid]:
+            ftq.sm.clear(tid)
+            ftq._ftq_count[tid] = 0
+    for tid in range(ftq._max_threads):
+        if ftq._pending_clear_head_history[tid]:
+            _cleared_tids.add(tid)
+            if ftq._ftq_count[tid] > 0:
+                idx = ftq.sm.head(tid)
+                entry = ftq.sm.peek_front(tid)
+                if entry is not None:
+                    entry.bpu_history_valid = False
+                    entry.bb_idx = 0
+                    ftq.sm.write_entry(idx, entry)
+                if ftq._head_valid[tid] and ftq._head_reg[tid] is not None:
+                    ftq._head_reg[tid].bpu_history_valid = False
+                    ftq._head_reg[tid].ft_bb_idx = 0
+            ftq._pending_clear_head_history[tid] = False
+    if ftq._pending_pop_tid is not None:
+        tid = ftq._pending_pop_tid
+        ftq._pending_pop_tid = None
+        head_entry = ftq.sm.peek_front(tid)
+        bpu_valid = head_entry.bpu_history_valid if head_entry is not None else False
+        if bpu_valid and tid in _cleared_tids:
+            bpu_valid = False
+        if head_entry is not None and not bpu_valid:
+            ftq.sm.pop_front(tid)
+            ftq._ftq_count[tid] -= 1
+            ftq._head_valid[tid] = False
+            ftq._sram_read_pending[tid] = True
+            ftq._pending_push_to_fetch[tid] = True
+        elif head_entry is not None and bpu_valid:
+            ftq._ftq_status[tid] = 0  # INVALID
+            ftq._head_valid[tid] = False
+            ftq._sram_read_pending[tid] = False
+            ftq._pending_push_to_fetch[tid] = True
+    if ftq._pending_insert is not None:
+        req = ftq._pending_insert
+        ftq._pending_insert = None
+        tid = req.ftq_tid
+        if (
+            ftq._ftq_status[tid] != 0  # not INVALID
+            and not ftq._pending_reset_state[tid]
+            and not ftq._pending_squash[tid]
+        ):
+            head_was_empty = not ftq._head_valid[tid]
+            idx = ftq.sm.push_back(tid)
+            if idx != ftq.sm.INVALID:
+                ftq._ftq_count[tid] += 1
+                entry = ftq.sm.data[idx].__class__(
+                    tid=req.ftq_tid,
+                    start_pc=req.ftq_start_pc,
+                    end_pc=req.ftq_end_pc,
+                    pred_target=req.ftq_pred_target,
+                    is_branch=req.ftq_is_branch,
+                    branch_taken=req.ftq_branch_taken,
+                    bb_idx=req.ftq_bb_idx,
+                    bpu_history_valid=True,
+                    valid=True,
+                )
+                ftq.sm.write_entry(idx, entry)
+                if head_was_empty:
+                    ftq._head_reg[tid] = ftq._entry_to_head_entry(entry)
+                    ftq._head_valid[tid] = True
+                    ftq._pending_push_to_fetch[tid] = True
+    # Step 4: Commit new SM ops so subsequent reads see committed state
     ftq.sm._process_pending()
+    # Step 5: FTQ register writes again to pick up newly committed state
+    ftq._process_update_ff()
 
 
 def make_resteer_req(**kwargs):

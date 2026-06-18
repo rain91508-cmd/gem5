@@ -13,10 +13,24 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
   - If a method needs to modify state, buffer it through a pending variable (modeled as a wire) and process in `@update_ff`
 
 - [ ] **Pending buffer pattern for cross-component state modification**
+  - **Who can process pending variables:**
+    - `@update_ff` — for **persistent state updates** (registers, SRAM, queues). The `<<=` write takes effect next cycle, so other components see committed state.
+    - `@update_once` — for **transitory forwarding** (same-cycle read → forward → clear). Requires explicit constraint `M(method) < U(update_once)` to ensure the method stores before the update block reads.
   - CalleeIfcCL methods only buffer requests to pending variables (e.g., `_pa_*`, `_ps_*`)
-  - `@update_ff` processes all pending requests in order: cancel → commit → execute
-  - No explicit `_commit_pending_allocs()` calls from host components
-  - No same-cycle read-after-write across component boundaries
+  - Processing order example: cancel → commit → execute (for `@update_ff`); or read → forward → clear (for `@update_once`)
+  - **`rdy()` guard must check pending buffer availability** — otherwise unprocessed data is silently overwritten:
+    ```python
+    # ✅ Correct: rdy checks pending slot is free
+    @non_blocking(lambda s: s.pending_var is None)
+    def recv(s, msg):
+        s.pending_var = msg
+
+    # ❌ Wrong: no guard — second call overwrites first
+    @non_blocking(lambda s: True)
+    def recv(s, msg):
+        s.pending_var = msg
+    ```
+  - **Clear consumed entries immediately** — set `s.pending_var = None` (or equivalent) in the processing block after the data is consumed, so the `rdy()` guard can accept new data next cycle
 
 - [ ] **`@update_ff` execution order between components is undefined**
   - Cannot rely on child `@update_ff` running before parent `@update_ff`
@@ -26,9 +40,6 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
 - [ ] **No multi-phase dependencies within `@update_ff`**
   - Phase 2 cannot read state modified by Phase 1 in the same cycle
   - If needed, restructure to combinational chaining in `@update` or use explicit FSM
-
-- [ ] **Temporary variables are set to `None`/`0` after consumption**
-  - Variables that don't persist across cycles should be modeled as wires, not state
 
 - [ ] **PyMTL3 Component Does not directly define tick function**
   - if a tick function exist, it should be broken into sequential and combinational parts. And use update_once/update/update_ff blocks to implement the related logic. And it should not be considered as a interface function, as tick is supposed to be called by framework, not other components.

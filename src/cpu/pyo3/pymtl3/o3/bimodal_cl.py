@@ -115,7 +115,7 @@ class BimodalCL(Component):
             depth=hist_depth,
             num_threads=num_threads,
             entry_factory=lambda: BimodalChkptEntry(),
-            max_allocs_per_cycle=hist_depth,
+            max_allocs_per_cycle=1,
         )
 
         # --- Buffered operations for @update_ff (fixed-size arrays) ---

@@ -248,7 +248,7 @@ class BPredUnitCL(Component):
             depth=max_hist_depth,
             num_threads=num_threads,
             entry_factory=_make_hist_entry,
-            max_allocs_per_cycle=max_hist_depth,
+            max_allocs_per_cycle=2,
             max_inserts_per_cycle=1,
         )
 

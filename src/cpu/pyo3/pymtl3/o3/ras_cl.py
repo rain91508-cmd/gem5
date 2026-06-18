@@ -99,7 +99,7 @@ class RASCL(Component):
             depth=hist_depth,
             num_threads=num_threads,
             entry_factory=_ckpt_entry,
-            max_allocs_per_cycle=hist_depth,
+            max_allocs_per_cycle=2,
         )
 
         # Deferred request buffers for @update_ff processing (fixed-size arrays)

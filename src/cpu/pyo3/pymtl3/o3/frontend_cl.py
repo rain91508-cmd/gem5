@@ -147,6 +147,10 @@ class FrontendCL(Component):
         # ------------------------------------------------------------------
         s.decode.decode_drain_sel //= s.fetch.decode_drain_sel
 
+        # Decode needs to query Fetch's per-thread not_empty for drain decision.
+        # Pass a direct reference to Fetch's CalleeIfcCL.
+        s.decode._fetch_tid_not_empty = s.fetch.get_fd_tid_not_empty
+
         # ------------------------------------------------------------------
         # Pending buffer wires — written by CalleeIfcCL methods,
         # consumed by @update_once
@@ -287,7 +291,7 @@ class FrontendCL(Component):
 
             # --- 1. Decode BPU correction is merged by _bac_backward_ctrl_method ---
             # in the next cycle when bac_backward_ctrl is called externally.
-            # Do NOT forward here — BAC's up_tick has already run (it runs
+            # Do NOT forward here — BAC's up_bac has already run (it runs
             # before Decode's up_dispatch in @update_once ordering), so
             # calling bac.backward_ctrl() here would store the correction
             # for the next cycle, where _bac_backward_ctrl_method would

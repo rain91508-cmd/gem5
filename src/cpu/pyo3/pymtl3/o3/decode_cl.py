@@ -410,6 +410,9 @@ class DecodeCL(Component):
         # Decode → Fetch drain selection buffer (Spec Change 7: pull model)
         s._caller_decode_drain_sel_req = None
         s._caller_decode_drain_sel_valid = False
+        # Fetch's get_fd_tid_not_empty CalleeIfcCL (wired by frontend_cl.py).
+        # None in standalone tests; set to a CalleeIfcCL in the integrated frontend.
+        s._fetch_tid_not_empty = None
 
         # ===================================================================
         # CalleeIfcCL — incoming interfaces
@@ -965,21 +968,29 @@ class DecodeCL(Component):
 
         # ===================================================================
         # _select_drain_thread() — Spec Change 7: pull model
-        # Select which thread to drain from Fetch based on per-thread status
+        # Select which thread to drain from Fetch based on per-thread status.
+        # Uses _fetch_tid_not_empty (wired from Fetch's get_fd_tid_not_empty
+        # in frontend_cl.py) to query Fetch's per-thread fetch queue directly.
+        # This breaks the chicken-and-egg problem: Decode can decide which
+        # thread to drain without waiting for a FetchToDecodeReq.
         # ===================================================================
 
-        def _select_drain_thread(fetch_req):
+        def _select_drain_thread():
             """Select which thread to drain next (Spec Change 7: pull model).
 
-            Round-robin among threads with data (fd_tid_not_empty).
+            Uses _fetch_tid_not_empty CalleeIfcCL (wired from Fetch) to query
+            per-thread fetch queue status directly. Round-robin among threads
+            with data, preload buffer capacity, DR buffer capacity, rename
+            not stalled, and not squashing.
             Returns (tid, valid) tuple.
             """
-            if fetch_req is None:
-                return 0, False
             for i in range(s._max_threads):
                 tid = (s._next_rr_ptr + i) % s._max_threads
                 if (
-                    fetch_req.fd_tid_not_empty[tid]
+                    s._fetch_tid_not_empty is not None
+                    and s._fetch_tid_not_empty(tid)
+                    and _pb_not_full(tid)
+                    and _dr_not_full(tid)
                     and not s._next_stalls_rename[tid]
                     and s._next_decode_status[tid] != DecodeStatus.Squashing
                 ):
@@ -1206,6 +1217,22 @@ class DecodeCL(Component):
                         dr_size=count,
                     )
                     s._caller_decode_to_rename_valid = True
+
+            # -----------------------------------------------------------------
+            # Decode -> Fetch: drain thread selection (Spec Change 7: pull model)
+            # Every cycle, Decode checks if Fetch has instructions and Decode
+            # has capacity. If so, it selects a thread to drain via the
+            # decode_drain_sel CallerIfcCL. This triggers Fetch's
+            # _drain_fetch_queues, which sends a FetchToDecodeReq back.
+            # -----------------------------------------------------------------
+            if s._fetch_tid_not_empty is not None:
+                drain_tid, drain_valid = _select_drain_thread()
+                if drain_valid:
+                    s._caller_decode_drain_sel_req = FetchToDecodeReq(
+                        fd_tid_sel=drain_tid,
+                        fd_tid_sel_valid=True,
+                    )
+                    s._caller_decode_drain_sel_valid = True
 
             # -----------------------------------------------------------------
             # Drive internal Frontend squash signals (Spec Sections 1.4, 1.5)
