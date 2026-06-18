@@ -12,6 +12,17 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
   - No state mutation outside `@update_ff` (e.g., in methods called by other components)
   - If a method needs to modify state, buffer it through a pending variable (modeled as a wire) and process in `@update_ff`
 
+- [ ] **Pending buffer pattern for cross-component state modification**
+  - CalleeIfcCL methods only buffer requests to pending variables (e.g., `_pa_*`, `_ps_*`)
+  - `@update_ff` processes all pending requests in order: cancel → commit → execute
+  - No explicit `_commit_pending_allocs()` calls from host components
+  - No same-cycle read-after-write across component boundaries
+
+- [ ] **`@update_ff` execution order between components is undefined**
+  - Cannot rely on child `@update_ff` running before parent `@update_ff`
+  - Cannot rely on parent `@update_ff` running before child `@update_ff`
+  - Cross-component data dependencies must go through combinational interfaces (CalleeIfcCL), not `@update_ff` ordering
+
 - [ ] **No multi-phase dependencies within `@update_ff`**
   - Phase 2 cannot read state modified by Phase 1 in the same cycle
   - If needed, restructure to combinational chaining in `@update` or use explicit FSM

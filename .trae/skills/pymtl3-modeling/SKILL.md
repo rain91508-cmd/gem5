@@ -49,18 +49,16 @@ Cycle N:
   └─ 时钟上升沿: 将计算结果写入寄存器,成为下一周期的初始状态
 ```
 
-**`sim_tick()`** 是PyMTL3框架的一部分，用于推进仿真一个周期。调用一次 `sim_tick()`,周期计数器 +1,所有寄存器更新一次。PyMTL3 model中通常不直接定义tick函数，
+**`sim_tick()`** 是PyMTL3框架的一部分,用于推进仿真一个周期。调用一次 `sim_tick()`,周期计数器 +1,所有寄存器更新一次。
 
 **PyMTL3 仿真执行顺序**(每个 `sim_tick()` 内部):
 
 ```
-1. 评估 @update_once 块 (CL 接口逻辑)
+1. 评估 @update_once 块 (CL 接口逻辑,组合)
 2. 评估 @update 块 (RTL 组合逻辑)
 3. 重复步骤 2 直到组合逻辑收敛(信号稳定)
 4. 时钟上升沿: 执行 @update_ff 块 (写入寄存器),周期计数 +1
 ```
-
-**`sim_tick()`** PyMTL3 component中不直接定义tick函数，而是通过tick调用各种update块来实现相关的时序和组合逻辑功能。
 
 ### 三种装饰器的区别
 
@@ -74,6 +72,18 @@ Cycle N:
 | 用途 | RTL 组合逻辑 | 状态寄存器 | CL 接口逻辑 |
 
 **核心区别**: `@update`/`@update_once` 计算的是**本周期**的组合输出;`@update_ff` 的 `<<=` 在**下周期**才生效。
+
+### CL 核心原则: @update_once vs @update_ff
+
+**`@update_once` 是组合逻辑**,所有 `@update_once` 块在本周期内收敛。写入的变量在本周期内对其他 `@update_once` 块可见。
+
+**`@update_ff` 是时钟上升沿触发的**,写入的寄存器值在**下一周期**才生效。
+
+**重要: `@update_ff` 执行顺序在组件之间是未定义的。** 父组件的 `@update_ff` 可能在子组件的 `@update_ff` 之前或之后执行。因此:
+
+1. **不能依赖子组件的 `@update_ff` 在父组件的 `@update_ff` 之前执行**来确保数据已提交。
+2. **不能依赖父组件的 `@update_ff` 在子组件的 `@update_ff` 之前执行**来确保请求已处理。
+3. **跨组件边界的同周期读-after-write是不安全的。** 如果需要读取子组件刚写入的数据,必须通过组合接口(CalleeIfcCL方法)在 `@update_once` 中读取,而不是在 `@update_ff` 中读取子组件的寄存器状态。
 
 **示例**: CL 模型用 `@update_once` 缓冲请求,`@update_ff` 在同一 tick 的时钟沿处理
 
@@ -91,6 +101,37 @@ def up_state():
 ```
 
 **重要**: 多个 `@update_ff` 块**不能**互相读取对方 `<<=` 的结果。如果 CL 的 `@update_ff` 分多个 phase(后一个读前一个的状态),RTL 中必须合并成 `@update` 组合链。
+
+### CL Pending Buffer 模式
+
+这是CL建模中最核心的模式。所有跨组件的状态修改请求都应通过pending buffer传递:
+
+```
+组合阶段 (CalleeIfcCL方法 / @update_once):
+  ├─ 方法只缓冲请求到 pending 变量
+  ├─ 不修改任何持久状态
+  └─ 示例: alloc() → _pa_*, squash_to() → _ps_*
+
+时钟沿 (@update_ff):
+  ├─ 按顺序处理所有 pending 请求
+  ├─ 修改持久状态 (寄存器、SRAM、链表)
+  └─ 示例: 取消 squashed thread 的 alloc → 提交剩余 alloc → 执行 squash
+```
+
+```
+Cycle N:
+  ├─ 组合阶段: CalleeIfcCL方法缓冲请求到 pending 变量
+  │   (alloc → _pa_*, squash_to → _ps_*, push → _pp_*)
+  ├─ 时钟沿: @update_ff 处理 pending 请求
+  │   (取消 → 提交 → 执行)
+  └─ Cycle N+1 组合阶段: 其他组件读取已提交的状态
+```
+
+**关键规则:**
+- CalleeIfcCL方法只写pending buffer,不碰持久状态
+- `@update_ff` 处理所有pending请求,更新持久状态
+- 没有组件需要同周期读-after-write — 读的是上一周期已提交的状态
+- Pending buffer必须是固定大小的数组,有最大容量限制(协议约束,溢出是调用方bug)
 
 ---
 
