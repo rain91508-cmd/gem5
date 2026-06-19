@@ -228,8 +228,8 @@ class TestGetFetchingThread:
     def test_f32_no_eligible_thread(self):
         """F-32: Returns InvalidThreadID when no thread eligible."""
         fetch = make_fetch(max_threads=1)
-        fetch._per_thread[0]._next_status = FetchStatus.FtqWait
-        fetch._thread_skip[0] = False  # Reset skip flag from sim_reset
+        fetch._per_thread[0]._next_status = FetchStatus.Squashing  # FtqWait is now eligible
+        fetch._thread_skip[0] = False
         tid = fetch.get_fetching_thread()
         assert tid == InvalidThreadID
 
@@ -248,7 +248,7 @@ class TestGetFetchingThread:
         assert tid1 != tid2
 
     def test_f34_eligible_states(self):
-        """F-34: Only Running, IcacheAccessComplete, Idle are eligible."""
+        """F-34: Running, IcacheAccessComplete, Idle, FtqWait are eligible."""
         fetch = make_fetch(max_threads=1)
         # Running
         fetch._per_thread[0]._next_status = FetchStatus.Running
@@ -264,6 +264,11 @@ class TestGetFetchingThread:
         # Idle
         fetch._per_thread[0]._next_status = FetchStatus.Idle
         assert fetch.get_fetching_thread() == 0
+        # Reset skip flag for next test
+        fetch._thread_skip[0] = False
+        # FtqWait (added: FTQ-dependent fetch wait is an eligible/active state)
+        fetch._per_thread[0]._next_status = FetchStatus.FtqWait
+        assert fetch.get_fetching_thread() == 0
 
     def test_f35_ineligible_states(self):
         """F-35: Wait states are not eligible for selection."""
@@ -276,7 +281,7 @@ class TestGetFetchingThread:
             # REMOVED: FetchStatus.ItlbWait — ITLB handling moved to I-cache
             # REMOVED: FetchStatus.IcacheWaitResponse — I-cache wait now external
             # REMOVED: FetchStatus.IcacheWaitRetry — I-cache retry now external
-            FetchStatus.FtqWait,
+            # FtqWait was removed from here — it is now an eligible/active state
             FetchStatus.NoGoodAddr,
         ]:
             fetch._per_thread[0]._next_status = status
@@ -314,11 +319,13 @@ class TestUpdateFetchStatus:
         assert fetch._next_global_status == FetchGlobalStatus.Inactive
 
     def test_f43_inactive_when_all_ftq_wait(self):
-        """F-43: Global status is Inactive when all threads are in wait states."""
+        """F-43: Global status is Active when all threads are FtqWait
+        (FtqWait is an eligible/active state — FTQ-dependent fetch wait
+        counts as fetching to prevent stalls)."""
         fetch = make_fetch()
         fetch._per_thread[0]._next_status = FetchStatus.FtqWait
         fetch.update_fetch_status()
-        assert fetch._next_global_status == FetchGlobalStatus.Inactive
+        assert fetch._next_global_status == FetchGlobalStatus.Active
 
 
 # ======================================================================
@@ -425,9 +432,10 @@ class TestCountFetchingThreads:
     """F-80 through F-85: _count_fetching_threads() tests."""
 
     def test_f80_zero_when_all_waiting(self):
-        """F-80: Returns 0 when all threads in wait states."""
+        """F-80: Returns 0 when all threads in truly inactive wait states
+        (FtqWait counts as fetching)."""
         fetch = make_fetch()
-        fetch._per_thread[0]._next_status = FetchStatus.FtqWait
+        fetch._per_thread[0]._next_status = FetchStatus.Squashing  # truly inactive
         assert fetch._count_fetching_threads() == 0
 
     def test_f81_one_when_running(self):
@@ -437,12 +445,13 @@ class TestCountFetchingThreads:
         assert fetch._count_fetching_threads() == 1
 
     def test_f82_counts_eligible_states(self):
-        """F-82: Counts Running, IcacheAccessComplete, Idle threads."""
-        fetch = make_fetch(max_threads=3)
+        """F-82: Counts Running, IcacheAccessComplete, Idle, FtqWait threads."""
+        fetch = make_fetch(max_threads=4)
         fetch._per_thread[0]._next_status = FetchStatus.Running
         fetch._per_thread[1]._next_status = FetchStatus.IcacheAccessComplete
         fetch._per_thread[2]._next_status = FetchStatus.Idle
-        assert fetch._count_fetching_threads() == 3
+        fetch._per_thread[3]._next_status = FetchStatus.FtqWait
+        assert fetch._count_fetching_threads() == 4
 
 
 # ======================================================================

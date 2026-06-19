@@ -676,10 +676,18 @@ class PerThreadFetchCL(Component):
                     s._next_delayed_commit = False
                 return True
 
-        # Priority 7: FtqWait -> Running (if FTQ non-empty)
+        # Priority 7: FtqWait -> Running (if FTQ head covers current PC)
         # Spec reference: Section 2.11 Priority 7
+        # Only transition when a valid FTQ head entry is available AND the
+        # current PC falls within the FTQ range.  This prevents a premature
+        # BAC resteer when the FTQ pop from the previous extraction hasn't
+        # been committed yet (1-cycle latency through @update_ff).
         if s._next_status == FetchStatus.FtqWait:
-            if not tick_req.pt_stalls_drain:
+            if (
+                not tick_req.pt_stalls_drain
+                and tick_req.pt_ftq_head_valid
+                and s._next_pc < tick_req.pt_ftq_end_pc
+            ):
                 s._next_status = FetchStatus.Running
                 return True
 
@@ -917,6 +925,11 @@ class PerThreadFetchCL(Component):
             ):
                 s._resp.pt_ftq_pop_req = True
                 s._resp.pt_ftq_clear_head_history = True
+                # Go to FtqWait — the FTQ entry was consumed and pop was
+                # requested.  Stay FtqWait until a new FTQ head with a
+                # range covering the current PC is available, preventing
+                # a premature BAC resteer on the next fetch cycle.
+                s._next_status = FetchStatus.FtqWait
 
         s._resp.pt_new_num_inst = insts_fetched
 

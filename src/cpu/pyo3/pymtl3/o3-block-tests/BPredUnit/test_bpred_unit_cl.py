@@ -555,7 +555,8 @@ class TestBTBUpdateAtSquash:
         )
         bpu.squash_req(squash_req)
         bpu.sim_tick()  # Process squash, buffers BTB update
-        bpu.sim_tick()  # Process buffered BTB update
+        bpu.sim_tick()  # @update_once processes BTB update → _next_entries
+        bpu.sim_tick()  # @update_ff commits _next_entries → entries
 
         # BTB should now have an entry for 0x1000 → 0x3000
         btb_resp = bpu.btb.access_req(
@@ -1469,7 +1470,8 @@ class TestPlaceholderAllocation:
             )
         )
         bpu.sim_tick()  # process squash (buffer insert, BTB update)
-        bpu.sim_tick()  # commit pending insert
+        bpu.sim_tick()  # @update_once processes BTB update → _next_entries
+        bpu.sim_tick()  # @update_ff commits _next_entries → entries
 
         # Verify BTB now has an entry for 0x2000
         btb_resp = bpu.btb.access_req(
