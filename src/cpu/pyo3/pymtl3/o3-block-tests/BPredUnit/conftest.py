@@ -60,16 +60,40 @@ if _o3_dir not in sys.path:
 #         prevent o3/__init__.py from importing O3CoreCL (which triggers
 #         the full pipeline import chain). The __path__ attribute allows
 #         Python to find sub-modules like o3.bimodal_cl.
+#
+#         Guard: if 'o3' is already in sys.modules with the correct
+#         __path__, reuse it instead of overwriting.  This avoids
+#         destroying sub-module attributes set by earlier conftest
+#         files when tests from different directories run in the same
+#         pytest session.
 # ---------------------------------------------------------------------------
 
-_o3_module = types.ModuleType("o3")
-_o3_module.__path__ = [os.path.join(_o3_dir, "o3")]
-_o3_module.__package__ = "o3"
-sys.modules["o3"] = _o3_module
+_o3_path = os.path.join(_o3_dir, "o3")
+if "o3" in sys.modules:
+    _existing = sys.modules["o3"]
+    _existing_path = getattr(_existing, "__path__", None)
+    if _existing_path is None or _existing_path != [_o3_path]:
+        _existing.__path__ = [_o3_path]
+    if not hasattr(_existing, "__package__") or _existing.__package__ != "o3":
+        _existing.__package__ = "o3"
+else:
+    _o3_module = types.ModuleType("o3")
+    _o3_module.__path__ = [_o3_path]
+    _o3_module.__package__ = "o3"
+    sys.modules["o3"] = _o3_module
 
-_o3_interfaces = types.ModuleType("o3.interfaces")
-_o3_interfaces.__path__ = [os.path.join(_o3_dir, "o3", "interfaces")]
-_o3_interfaces.__package__ = "o3.interfaces"
-sys.modules["o3.interfaces"] = _o3_interfaces
+_o3_interfaces_path = os.path.join(_o3_dir, "o3", "interfaces")
+if "o3.interfaces" in sys.modules:
+    _existing = sys.modules["o3.interfaces"]
+    _existing_path = getattr(_existing, "__path__", None)
+    if _existing_path is None or _existing_path != [_o3_interfaces_path]:
+        _existing.__path__ = [_o3_interfaces_path]
+    if not hasattr(_existing, "__package__") or _existing.__package__ != "o3.interfaces":
+        _existing.__package__ = "o3.interfaces"
+else:
+    _o3_interfaces = types.ModuleType("o3.interfaces")
+    _o3_interfaces.__path__ = [_o3_interfaces_path]
+    _o3_interfaces.__package__ = "o3.interfaces"
+    sys.modules["o3.interfaces"] = _o3_interfaces
 
 import pytest

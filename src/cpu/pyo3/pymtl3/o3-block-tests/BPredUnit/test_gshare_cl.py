@@ -383,7 +383,7 @@ class TestGshareTrainSquashed:
         )
         idx = resp.cPred_lookup_bb_idx
         # Record counter value before squashed train
-        counter_idx = gshare._compute_index(0x100, 0)
+        counter_idx = gshare._compute_index(0x100, gshare.ghr[0])
         counter_before = gshare.counters[counter_idx]
         # Train with squashed=True (corrective squash) — should NOT update counter
         gshare.train_req(

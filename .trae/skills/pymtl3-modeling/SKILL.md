@@ -287,14 +287,14 @@ Cycle N+1 sim_tick():
 
 ### Inline StorageManager — Pending-Ops Buffer Variant
 
-For large linked-list state (fetch queues, preload/decode buffers), a full `_next_`/`_reg_` copy would be wasteful.  Instead, buffer the **operations**:
+For large linked-list state (fetch queues, preload/decode buffers), a full `_next_`/`_state_` copy would be wasteful.  Instead, buffer the **operations**:
 
 ```
 Layer 4 (@update_once):  push/pop/flush → pending_op_*  (tracks count, no state mutation)
 Layer 5 (@update_ff):    reads pending_op_*, applies to state_*
 ```
 
-Same invariant as the scalar `_next_`/`_reg_` pattern: **only `@update_ff` modifies `state_*`**.
+Same invariant as the scalar `_next_`/`_state_` pattern: **only `@update_ff` modifies `state_*`**.
 
 ```python
 # Layer 4 — buffer operations (no state mutation)
@@ -351,7 +351,7 @@ if s._fq_count[tid] > pending:
 
 | Pattern | State shape | Cost | Use when |
 |---------|-----------|------|----------|
-| `_next_`/`_reg_` copy | Scalar/small arrays | Copy entire state every cycle | Counters, GHR, FSM status, BTB entries (small) |
+| `_next_`/`_state_` copy | Scalar/small arrays | Copy entire state every cycle | Counters, GHR, FSM status, BTB entries (small) |
 | `pending_op_*` buffer | Large linked-list arrays | Only buffer operations | Fetch queue, preload buffer, decode buffer |
 
 ---

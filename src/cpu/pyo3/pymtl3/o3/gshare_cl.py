@@ -213,10 +213,10 @@ class GshareCL(Component):
     # Index computation
     # ------------------------------------------------------------------
 
-    def _compute_index(s, pc, tid):
+    def _compute_index(s, pc, ghr):
         """index = ((pc >> inst_shift) ^ ghr) % num_counters"""
         shifted_pc = pc >> s.inst_shift
-        return (shifted_pc ^ s.ghr[tid]) % s.num_counters
+        return (shifted_pc ^ ghr) % s.num_counters
 
     # ------------------------------------------------------------------
     # Combinational operations
@@ -231,7 +231,7 @@ class GshareCL(Component):
             )
 
         tid = req.cPred_lookup_tid
-        idx = s._compute_index(req.cPred_lookup_pc, tid)
+        idx = s._compute_index(req.cPred_lookup_pc, s.ghr[tid])
         taken = s.counters[idx] >= 2
 
         # Allocate checkpoint saving current GHR
@@ -381,7 +381,7 @@ class GshareCL(Component):
 
             # Step 2: Train counter with predict-time GHR
             s._next_ghr[tid] = chkpt_ghr
-            idx = s._compute_index(req.cPred_train_pc, tid)
+            idx = s._compute_index(req.cPred_train_pc, chkpt_ghr)
             counter = s._next_counters[idx]
             if req.cPred_train_taken:
                 s._next_counters[idx] = min(counter + 1, 3)
