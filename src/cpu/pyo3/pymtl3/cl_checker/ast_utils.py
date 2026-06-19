@@ -1,0 +1,841 @@
+"""AST extraction utilities for the CL static checker.
+
+Provides functions to:
+- Discover Component subclasses
+- Extract decorated update blocks (@update, @update_ff, @update_once)
+- Extract CalleeIfcCL / CallerIfcCL interface declarations
+- Extract variable declarations and classify by prefix
+- Extract signal reads/writes from function bodies
+- Extract add_constraints calls
+- Check suppression comments
+"""
+
+import ast
+import re
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Set, Tuple
+
+
+# ---------------------------------------------------------------------------
+# Data structures
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CalleeInfo:
+    port_name: str           # e.g. "insert" (no s. prefix)
+    method_func_name: str    # name of local function passed as method=
+    rdy_func_name: str       # name of rdy function, or "" if lambda, or None if absent
+    rdy_is_lambda: bool
+    rdy_lambda_node: Optional[ast.Lambda]
+    rdy_always_true: bool
+    type_arg: str            # Type= argument as string, or "None"
+    node: ast.Assign
+    line: int
+
+
+@dataclass
+class CallerInfo:
+    port_name: str           # e.g. "ftq_to_fetch"
+    type_arg: str
+    node: ast.Assign
+    line: int
+    is_connected: bool = False
+    is_called: bool = False
+
+
+@dataclass
+class VarInfo:
+    name: str                # e.g. "_pending_insert", "_state_ftq_count"
+    base_name: str           # without leading underscores
+    prefix: str              # "pending" | "next" | "state" | "other"
+    is_array: bool
+    init_node: ast.expr
+    line: int
+
+
+@dataclass
+class ConstraintInfo:
+    raw: str                 # Raw string representation
+    line: int
+
+
+@dataclass
+class ComponentInfo:
+    name: str
+    node: ast.ClassDef
+    file: str
+
+    update_ff_funcs: List[ast.FunctionDef] = field(default_factory=list)
+    update_once_funcs: List[ast.FunctionDef] = field(default_factory=list)
+    update_funcs: List[ast.FunctionDef] = field(default_factory=list)
+
+    callee_ifcs: Dict[str, CalleeInfo] = field(default_factory=dict)
+    caller_ifcs: Dict[str, CallerInfo] = field(default_factory=dict)
+
+    variables: Dict[str, VarInfo] = field(default_factory=dict)
+    constraints: List[ConstraintInfo] = field(default_factory=list)
+
+    # Maps local function name -> (FunctionDef, callee port_name or "")
+    local_methods: Dict[str, Tuple[ast.FunctionDef, str]] = field(default_factory=dict)
+
+    # Sub-component assignments: {attr_name: class_name}
+    sub_components: Dict[str, str] = field(default_factory=dict)
+
+    # List of statements in the construct method body
+    construct_body: List[ast.stmt] = field(default_factory=list)
+
+# Only these prefixes are recognized for R_VAR
+RECOGNIZED_PREFIXES = ("pending_", "next_", "state_")
+
+
+def classify_prefix(base_name: str) -> str:
+    """Classify a variable's base name (no leading underscores) by prefix.
+
+    Returns: "pending" | "next" | "state" | "other"
+    """
+    for prefix in RECOGNIZED_PREFIXES:
+        if base_name.startswith(prefix):
+            return prefix.rstrip("_")
+    return "other"
+
+
+# ---------------------------------------------------------------------------
+# Suppression checking
+# ---------------------------------------------------------------------------
+
+def is_suppressed(source_lines: List[str], line_no: int, rule: str) -> bool:
+    """Check if a violation at line_no is suppressed by # cl_check: allow.
+
+    line_no is 1-based. Returns True if suppressed.
+    """
+    if line_no < 1 or line_no > len(source_lines):
+        return False
+    line_text = source_lines[line_no - 1]
+    # Check for general suppression
+    if "# cl_check: allow" in line_text:
+        # Check for rule-specific suppression
+        match = re.search(r"# cl_check: allow=([A-Za-z0-9_,]+)", line_text)
+        if match:
+            allowed_rules = match.group(1).split(",")
+            return rule in allowed_rules
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# AST helpers
+# ---------------------------------------------------------------------------
+
+def _is_attribute_s(node: ast.AST, attr: str) -> bool:
+    """Check if node is `s.<attr>`."""
+    return (isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "s"
+            and node.attr == attr)
+
+
+def _get_s_attr_name(node: ast.AST) -> Optional[str]:
+    """If node is `s.XXX`, return 'XXX'. Otherwise None."""
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "s":
+        return node.attr
+    return None
+
+
+def _get_call_func_name(node: ast.Call) -> Optional[str]:
+    """Get the simple name of a call's function. E.g. s.foo() -> 'foo'."""
+    if isinstance(node.func, ast.Attribute):
+        return node.func.attr
+    if isinstance(node.func, ast.Name):
+        return node.func.id
+    return None
+
+
+def _get_call_receiver_name(node: ast.Call) -> Optional[str]:
+    """For s.foo.bar(), return 'foo'. For s.foo(), return None."""
+    if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Attribute):
+        inner = node.func.value
+        if isinstance(inner.value, ast.Name) and inner.value.id == "s":
+            return inner.attr
+    return None
+
+
+def _decorator_names(func_node: ast.FunctionDef) -> Set[str]:
+    """Get the set of decorator names on a FunctionDef."""
+    names = set()
+    for dec in func_node.decorator_list:
+        if isinstance(dec, ast.Name):
+            names.add(dec.id)
+        elif isinstance(dec, ast.Attribute):
+            names.add(dec.attr)
+    return names
+
+
+# ---------------------------------------------------------------------------
+# Signal access extraction
+# ---------------------------------------------------------------------------
+
+@dataclass
+class SignalAccess:
+    name: str   # attribute name on s (e.g. "pending_insert")
+    line: int
+    col: int
+
+
+def extract_writes(body: ast.AST) -> List[SignalAccess]:
+    """Extract all s.XXX write targets from an AST body.
+
+    Detects: s.XXX = ..., s.XXX[idx] = ..., s.XXX <<= ..., s.XXX @= ...
+    """
+    writes = []
+
+    class WriteVisitor(ast.NodeVisitor):
+        def visit_Assign(self, node):
+            for target in node.targets:
+                self._check_target(target, node.lineno, node.col_offset)
+
+        def visit_AugAssign(self, node):
+            self._check_target(node.target, node.lineno, node.col_offset)
+            self.generic_visit(node)
+
+        def _check_target(self, target, line, col):
+            # s.XXX = ...
+            attr_name = _get_s_attr_name(target)
+            if attr_name:
+                writes.append(SignalAccess(attr_name, line, col))
+            # s.XXX[idx] = ...
+            if isinstance(target, ast.Subscript):
+                attr_name = _get_s_attr_name(target.value)
+                if attr_name:
+                    writes.append(SignalAccess(attr_name, line, col))
+            # s.XXX.y = ... (nested attribute write)
+            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Attribute):
+                outer = _get_s_attr_name(target.value)
+                if outer:
+                    writes.append(SignalAccess(outer, line, col))
+
+    WriteVisitor().visit(body)
+    return writes
+
+
+def extract_reads(body: ast.AST) -> List[SignalAccess]:
+    """Extract all s.XXX read accesses from an AST body.
+
+    Excludes write targets (handled by extract_writes).
+    """
+    reads = []
+    # Collect write targets to exclude
+    write_names = {(w.name, w.line) for w in extract_writes(body)}
+
+    class ReadVisitor(ast.NodeVisitor):
+        def visit_Attribute(self, node):
+            attr_name = _get_s_attr_name(node)
+            if attr_name:
+                # Skip if this is the target of an assignment (handled by extract_writes)
+                reads.append(SignalAccess(attr_name, node.lineno, node.col_offset))
+            self.generic_visit(node)
+
+    ReadVisitor().visit(body)
+    return reads
+
+
+def extract_calls_on_s(body: ast.AST) -> List[Tuple[str, str, int]]:
+    """Extract s.XXX(...) calls from an AST body.
+
+    Returns list of (port_name, full_call_str, line).
+    """
+    calls = []
+
+    class CallVisitor(ast.NodeVisitor):
+        def visit_Call(self, node):
+            # s.port_name(...)
+            if isinstance(node.func, ast.Attribute):
+                if isinstance(node.func.value, ast.Name) and node.func.value.id == "s":
+                    port = node.func.attr
+                    calls.append((port, f"s.{port}(...)", node.lineno))
+            self.generic_visit(node)
+
+    CallVisitor().visit(body)
+    return calls
+
+
+def extract_subscript_writes(body: ast.AST) -> List[Tuple[str, int]]:
+    """Extract s.XXX[idx] = ... patterns. Returns [(attr_name, line)]."""
+    results = []
+
+    class Visitor(ast.NodeVisitor):
+        def visit_Assign(self, node):
+            for target in node.targets:
+                if isinstance(target, ast.Subscript):
+                    attr = _get_s_attr_name(target.value)
+                    if attr:
+                        results.append((attr, node.lineno))
+            self.generic_visit(node)
+
+        def visit_AugAssign(self, node):
+            if isinstance(node.target, ast.Subscript):
+                attr = _get_s_attr_name(node.target.value)
+                if attr:
+                    results.append((attr, node.lineno))
+            self.generic_visit(node)
+
+    Visitor().visit(body)
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Component extraction
+# ---------------------------------------------------------------------------
+
+def extract_components(tree: ast.Module, filepath: str) -> List[ComponentInfo]:
+    """Extract all Component subclasses from a module AST."""
+    components = []
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        # Check if class inherits from Component or ComponentLevel6
+        is_component = False
+        for base in node.bases:
+            base_name = None
+            if isinstance(base, ast.Name):
+                base_name = base.id
+            elif isinstance(base, ast.Attribute):
+                base_name = base.attr
+            if base_name in ("Component", "ComponentLevel6"):
+                is_component = True
+                break
+        if not is_component:
+            continue
+
+        comp = ComponentInfo(name=node.name, node=node, file=filepath)
+        _extract_from_class(comp, node, filepath)
+        components.append(comp)
+
+    return components
+
+
+def _extract_from_class(comp: ComponentInfo, class_node: ast.ClassDef, filepath: str):
+    """Extract all information from a Component class."""
+    # Find construct method
+    for item in class_node.body:
+        if isinstance(item, ast.FunctionDef) and item.name == "construct":
+            _extract_from_construct(comp, item, filepath)
+            break
+
+
+def _extract_from_construct(comp: ComponentInfo, construct_node: ast.FunctionDef, filepath: str):
+    """Extract all information from the construct() method body."""
+    # Store the construct body for rules that need to inspect it (e.g., R30)
+    comp.construct_body = list(construct_node.body)
+
+    # First pass: collect all top-level FunctionDefs and their decorators
+    func_defs = {}  # name -> FunctionDef
+    for stmt in construct_node.body:
+        if isinstance(stmt, ast.FunctionDef):
+            func_defs[stmt.name] = stmt
+
+    # Classify decorated functions
+    for name, func_node in func_defs.items():
+        decs = _decorator_names(func_node)
+        if "update_ff" in decs:
+            comp.update_ff_funcs.append(func_node)
+        elif "update_once" in decs:
+            comp.update_once_funcs.append(func_node)
+        elif "update" in decs:
+            comp.update_funcs.append(func_node)
+        if "non_blocking" in decs:
+            # @non_blocking creates a CalleeIfcCL
+            _extract_non_blocking(comp, func_node, filepath)
+
+    # Second pass: walk all statements for interface/variable declarations
+    for stmt in construct_node.body:
+        _extract_statement(comp, stmt, func_defs, filepath)
+
+    # Third pass: find //= connections and caller usage
+    _find_connections_and_usage(comp, construct_node)
+
+
+def _extract_non_blocking(comp: ComponentInfo, func_node: ast.FunctionDef, filepath: str):
+    """Extract @non_blocking decorated method as a CalleeIfcCL."""
+    # @non_blocking(rdy_func) or @non_blocking(lambda s: ...)
+    rdy_always_true = False
+    rdy_is_lambda = False
+    rdy_lambda_node = None
+
+    for dec in func_node.decorator_list:
+        if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Name) and dec.func.id == "non_blocking":
+            if dec.args:
+                rdy_arg = dec.args[0]
+                if isinstance(rdy_arg, ast.Lambda):
+                    rdy_is_lambda = True
+                    rdy_lambda_node = rdy_arg
+                    # Check if lambda: True
+                    if isinstance(rdy_arg.body, ast.Constant) and rdy_arg.body.value is True:
+                        rdy_always_true = True
+
+    info = CalleeInfo(
+        port_name=func_node.name,
+        method_func_name=func_node.name,
+        rdy_func_name="",
+        rdy_is_lambda=rdy_is_lambda,
+        rdy_lambda_node=rdy_lambda_node,
+        rdy_always_true=rdy_always_true,
+        type_arg="None",
+        node=None,
+        line=func_node.lineno,
+    )
+    comp.callee_ifcs[func_node.name] = info
+    comp.local_methods[func_node.name] = (func_node, func_node.name)
+
+
+def _extract_statement(comp: ComponentInfo, stmt: ast.stmt, func_defs: dict, filepath: str):
+    """Extract information from a single statement in construct()."""
+    # Handle s.XXX = CalleeIfcCL(...) / CallerIfcCL(...)
+    if isinstance(stmt, ast.Assign):
+        for target in stmt.targets:
+            attr_name = _get_s_attr_name(target)
+            if attr_name and isinstance(stmt.value, ast.Call):
+                call = stmt.value
+                func_name = _get_call_func_name(call)
+                if func_name == "CalleeIfcCL":
+                    _extract_callee_ifc(comp, attr_name, call, stmt, func_defs)
+                elif func_name == "CallerIfcCL":
+                    _extract_caller_ifc(comp, attr_name, call, stmt)
+                elif func_name and func_name[0].isupper():
+                    # Sub-component instantiation: s.sub = SomeComponent(...)
+                    comp.sub_components[attr_name] = func_name
+                else:
+                    # Variable declaration: s._var = ...
+                    _extract_variable(comp, attr_name, stmt, func_defs)
+            elif attr_name:
+                # Could be variable or sub-component without args
+                if isinstance(stmt.value, ast.Call):
+                    func_name = _get_call_func_name(stmt.value)
+                    if func_name and func_name[0].isupper():
+                        comp.sub_components[attr_name] = func_name
+                    else:
+                        _extract_variable(comp, attr_name, stmt, func_defs)
+                else:
+                    _extract_variable(comp, attr_name, stmt, func_defs)
+
+    # Handle setattr(s, name, CalleeIfcCL/CallerIfcCL)
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        call = stmt.value
+        if (isinstance(call.func, ast.Name) and call.func.id == "setattr"
+                and len(call.args) >= 3):
+            # setattr(s, f"name_{i}", CallerIfcCL(...))
+            if isinstance(call.args[0], ast.Name) and call.args[0].id == "s":
+                value = call.args[2]
+                if isinstance(value, ast.Call):
+                    func_name = _get_call_func_name(value)
+                    if func_name == "CalleeIfcCL":
+                        # Dynamic CalleeIfcCL - record with a synthetic name
+                        pass  # TODO: handle dynamic ports
+                    elif func_name == "CallerIfcCL":
+                        # Dynamic CallerIfcCL
+                        type_arg = _extract_keyword(value, "Type")
+                        # We can't resolve the dynamic name statically,
+                        # but we can record the pattern
+                        pass
+
+    # Handle s.add_constraints(...)
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        call = stmt.value
+        if isinstance(call.func, ast.Attribute):
+            attr = _get_s_attr_name(call.func)
+            if attr == "add_constraints":
+                comp.constraints.append(ConstraintInfo(
+                    raw=ast.dump(call),
+                    line=call.lineno,
+                ))
+
+
+def _extract_callee_ifc(comp: ComponentInfo, port_name: str, call: ast.Call,
+                        assign: ast.Assign, func_defs: dict):
+    """Extract CalleeIfcCL declaration details."""
+    method_name = ""
+    rdy_func_name = None
+    rdy_is_lambda = False
+    rdy_lambda_node = None
+    rdy_always_true = False
+    type_arg = "None"
+
+    for kw in call.keywords:
+        if kw.arg == "method":
+            if isinstance(kw.value, ast.Name):
+                method_name = kw.value.id
+            elif isinstance(kw.value, ast.Attribute):
+                # method=s.method_name (bound method reference)
+                # Extract the attribute name: s.recv_method -> recv_method
+                method_name = kw.value.attr
+            elif isinstance(kw.value, ast.Lambda):
+                # Inline lambda method
+                method_name = f"<lambda@{kw.value.lineno}>"
+                rdy_is_lambda = True
+        elif kw.arg == "rdy":
+            if isinstance(kw.value, ast.Name):
+                rdy_func_name = kw.value.id
+                rdy_is_lambda = False
+            elif isinstance(kw.value, ast.Lambda):
+                rdy_is_lambda = True
+                rdy_lambda_node = kw.value
+                # Check if lambda: True
+                if isinstance(kw.value.body, ast.Constant) and kw.value.body.value is True:
+                    rdy_always_true = True
+        elif kw.arg == "Type":
+            if isinstance(kw.value, ast.Name):
+                type_arg = kw.value.id
+            elif isinstance(kw.value, ast.Constant):
+                type_arg = str(kw.value.value)
+
+    info = CalleeInfo(
+        port_name=port_name,
+        method_func_name=method_name,
+        rdy_func_name=rdy_func_name or "",
+        rdy_is_lambda=rdy_is_lambda,
+        rdy_lambda_node=rdy_lambda_node,
+        rdy_always_true=rdy_always_true,
+        type_arg=type_arg,
+        node=assign,
+        line=assign.lineno,
+    )
+    comp.callee_ifcs[port_name] = info
+
+    # Register the method function
+    if method_name in func_defs:
+        comp.local_methods[method_name] = (func_defs[method_name], port_name)
+    # Also register the rdy function if it's a named function
+    if rdy_func_name and rdy_func_name in func_defs:
+        comp.local_methods[rdy_func_name] = (func_defs[rdy_func_name], "")
+
+
+def _extract_caller_ifc(comp: ComponentInfo, port_name: str, call: ast.Call,
+                        assign: ast.Assign):
+    """Extract CallerIfcCL declaration details."""
+    type_arg = "None"
+    for kw in call.keywords:
+        if kw.arg == "Type":
+            if isinstance(kw.value, ast.Name):
+                type_arg = kw.value.id
+            elif isinstance(kw.value, ast.Constant):
+                type_arg = str(kw.value.value)
+
+    info = CallerInfo(
+        port_name=port_name,
+        type_arg=type_arg,
+        node=assign,
+        line=assign.lineno,
+    )
+    comp.caller_ifcs[port_name] = info
+
+
+def _extract_variable(comp: ComponentInfo, attr_name: str, assign: ast.Assign,
+                      func_defs: dict = None):
+    """Extract a variable declaration s.XXX = ..."""
+    # Skip if already registered as interface or sub-component
+    if attr_name in comp.callee_ifcs or attr_name in comp.caller_ifcs:
+        return
+    if attr_name in comp.sub_components:
+        return
+    # Skip function references (s.method_name = CalleeIfcCL(method=func_name))
+    # where the RHS is a Name referring to a local function
+    if isinstance(assign.value, ast.Name):
+        rhs_name = assign.value.id
+        if rhs_name in comp.local_methods:
+            return
+        # Check if the RHS name is a function defined in construct
+        if func_defs and rhs_name in func_defs:
+            return
+        # Skip assignments that reference decorated functions (update blocks)
+        if rhs_name.startswith("up_"):
+            return
+    # Skip if the value is a CalleeIfcCL/CallerIfcCL constructor (already handled)
+    if isinstance(assign.value, ast.Call):
+        func_name = _get_call_func_name(assign.value)
+        if func_name in ("CalleeIfcCL", "CallerIfcCL", "RecvIfcRTL", "SendIfcRTL",
+                         "InPort", "OutPort", "Wire"):
+            return
+    # Skip names without leading underscore that look like method references
+    # (public attributes on s are typically interfaces or methods, not state)
+    if not attr_name.startswith("_"):
+        # Public s.XXX assignments are typically interfaces or config, not state vars
+        # Only flag private s._XXX as variables for R_VAR
+        return
+
+    # Strip leading underscores for base_name
+    base_name = attr_name.lstrip("_")
+    prefix = classify_prefix(base_name)
+
+    # Check if initialized with a list (array)
+    is_array = isinstance(assign.value, ast.List)
+
+    comp.variables[attr_name] = VarInfo(
+        name=attr_name,
+        base_name=base_name,
+        prefix=prefix,
+        is_array=is_array,
+        init_node=assign.value,
+        line=assign.lineno,
+    )
+
+
+def _extract_keyword(call: ast.Call, keyword: str) -> Optional[str]:
+    """Extract a keyword argument value as string."""
+    for kw in call.keywords:
+        if kw.arg == keyword:
+            if isinstance(kw.value, ast.Name):
+                return kw.value.id
+            elif isinstance(kw.value, ast.Constant):
+                return str(kw.value.value)
+    return None
+
+
+def _find_connections_and_usage(comp: ComponentInfo, construct_node: ast.FunctionDef):
+    """Find //= connections and CallerIfcCL call usage in the construct body."""
+    source = ast.dump(construct_node)
+
+    # Walk all calls to find s.port_name(...) and s.port_name //= ...
+    class UsageVisitor(ast.NodeVisitor):
+        def visit_Call(self, node):
+            # s.port_name(...)
+            if isinstance(node.func, ast.Attribute):
+                if isinstance(node.func.value, ast.Name) and node.func.value.id == "s":
+                    port = node.func.attr
+                    if port in comp.caller_ifcs:
+                        comp.caller_ifcs[port].is_called = True
+            self.generic_visit(node)
+
+        def visit_AugAssign(self, node):
+            # s.port_name //= ...
+            if isinstance(node.op, ast.MatMult):  # //= is MatMult in AST
+                attr = _get_s_attr_name(node.target)
+                if attr and attr in comp.caller_ifcs:
+                    comp.caller_ifcs[attr].is_connected = True
+                if attr and attr in comp.callee_ifcs:
+                    # CalleeIfcCL being connected
+                    pass
+            self.generic_visit(node)
+
+    UsageVisitor().visit(construct_node)
+
+
+# ---------------------------------------------------------------------------
+# Reset branch extraction
+# ---------------------------------------------------------------------------
+
+def extract_reset_branches(func_node: ast.FunctionDef) -> Tuple[Set[str], Set[str]]:
+    """Extract variable names written in reset vs else branches of @update_ff.
+
+    Returns (reset_vars, else_vars) where each is a set of attr names.
+    """
+    reset_vars = set()
+    else_vars = set()
+
+    for stmt in func_node.body:
+        if isinstance(stmt, ast.If):
+            # Check if this is `if s.reset:`
+            if _is_attribute_s(stmt.test, "reset"):
+                # Collect writes from the reset branch
+                for var in extract_writes(stmt):
+                    reset_vars.add(var.name)
+                # Collect writes from the else branch
+                if stmt.orelse:
+                    # orelse is a list of stmts — wrap in ast.Module for visiting
+                    for else_stmt in stmt.orelse:
+                        for var in extract_writes(else_stmt):
+                            else_vars.add(var.name)
+            else:
+                # Not a reset if — collect all writes
+                for var in extract_writes(stmt):
+                    else_vars.add(var.name)
+        else:
+            # Non-if statement in @update_ff body
+            for var in extract_writes(stmt):
+                else_vars.add(var.name)
+
+    return reset_vars, else_vars
+
+
+# ---------------------------------------------------------------------------
+# Lambda body analysis
+# ---------------------------------------------------------------------------
+
+def lambda_references_var(lambda_node: ast.Lambda, var_name: str) -> bool:
+    """Check if a lambda body references s.<var_name>."""
+    found = False
+
+    class Visitor(ast.NodeVisitor):
+        nonlocal found
+        def visit_Attribute(self, node):
+            nonlocal found
+            attr = _get_s_attr_name(node)
+            if attr == var_name or attr == f"_{var_name}":
+                found = True
+            self.generic_visit(node)
+
+    Visitor().visit(lambda_node)
+    return found
+
+
+def func_references_var(func_node: ast.FunctionDef, var_name: str) -> bool:
+    """Check if a function body references s.<var_name>."""
+    found = False
+
+    class Visitor(ast.NodeVisitor):
+        nonlocal found
+        def visit_Attribute(self, node):
+            nonlocal found
+            attr = _get_s_attr_name(node)
+            if attr == var_name or attr == f"_{var_name}":
+                found = True
+            self.generic_visit(node)
+
+    Visitor().visit(func_node)
+    return found
+
+
+# ---------------------------------------------------------------------------
+# While / For loop detection
+# ---------------------------------------------------------------------------
+
+def contains_while(node: ast.AST) -> List[int]:
+    """Return line numbers of all While nodes in the AST."""
+    lines = []
+
+    class Visitor(ast.NodeVisitor):
+        def visit_While(self, node):
+            lines.append(node.lineno)
+            self.generic_visit(node)
+
+    Visitor().visit(node)
+    return lines
+
+
+def contains_non_range_for(node: ast.AST) -> List[Tuple[int, str]]:
+    """Return (line, iter_desc) for For loops that don't iterate over range()."""
+    results = []
+
+    class Visitor(ast.NodeVisitor):
+        def visit_For(self, node):
+            # Check if iterator is range(...)
+            is_range = False
+            if isinstance(node.iter, ast.Call):
+                func_name = _get_call_func_name(node.iter)
+                if func_name == "range":
+                    is_range = True
+
+            if not is_range:
+                # Describe the iterator
+                iter_desc = ast.dump(node.iter)
+                if isinstance(node.iter, ast.Name):
+                    iter_desc = node.iter.id
+                elif isinstance(node.iter, ast.Attribute):
+                    attr = _get_s_attr_name(node.iter)
+                    if attr:
+                        iter_desc = f"s.{attr}"
+                elif isinstance(node.iter, ast.Call):
+                    func_name = _get_call_func_name(node.iter)
+                    if func_name:
+                        iter_desc = f"{func_name}()"
+                results.append((node.lineno, iter_desc))
+
+            self.generic_visit(node)
+
+    Visitor().visit(node)
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Recursion detection
+# ---------------------------------------------------------------------------
+
+def detect_recursion(func_defs: Dict[str, ast.FunctionDef]) -> List[Tuple[str, str, int]]:
+    """Detect recursive calls among local functions.
+
+    Returns [(caller, callee, line)] for each recursive call found.
+    """
+    # Build call graph
+    calls = {}  # func_name -> set of (called_name, line)
+    for name, func_node in func_defs.items():
+        called = set()
+        class CallVisitor(ast.NodeVisitor):
+            def visit_Call(self, node):
+                if isinstance(node.func, ast.Name) and node.func.id in func_defs:
+                    called.add((node.func.id, node.lineno))
+                self.generic_visit(node)
+        CallVisitor().visit(func_node)
+        calls[name] = called
+
+    # Detect direct recursion
+    results = []
+    for name, called_set in calls.items():
+        for called_name, line in called_set:
+            if called_name == name:
+                results.append((name, called_name, line))
+
+    # Detect indirect recursion (cycles in call graph)
+    def find_cycles(start, current, visited, path):
+        if current in visited:
+            # Found a cycle
+            cycle_start = path.index(current) if current in path else -1
+            if cycle_start >= 0:
+                return True
+            return False
+        visited.add(current)
+        path.append(current)
+        for next_name, _ in calls.get(current, set()):
+            if next_name == start and len(path) > 1:
+                results.append((start, next_name, 0))
+            elif find_cycles(start, next_name, visited, path):
+                return True
+        path.pop()
+        return False
+
+    for name in func_defs:
+        find_cycles(name, name, set(), [])
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Dynamic allocation detection
+# ---------------------------------------------------------------------------
+
+def extract_dynamic_allocations(node: ast.AST) -> List[Tuple[str, str, int]]:
+    """Detect dynamic list/dict operations.
+
+    Returns [(method, target_desc, line)].
+    """
+    results = []
+
+    class Visitor(ast.NodeVisitor):
+        def visit_Call(self, node):
+            # s.list.append(...), s.list.extend(...), s.list.insert(...)
+            if isinstance(node.func, ast.Attribute):
+                method = node.func.attr
+                if method in ("append", "extend", "insert"):
+                    target = _get_s_attr_name(node.func.value)
+                    if target:
+                        results.append((method, f"s.{target}", node.lineno))
+                    elif isinstance(node.func.value, ast.Attribute):
+                        inner = _get_s_attr_name(node.func.value)
+                        if inner:
+                            results.append((method, f"s.{inner}", node.lineno))
+
+                # list.pop(0) — O(N)
+                if method == "pop":
+                    if node.args:
+                        first_arg = node.args[0]
+                        if isinstance(first_arg, ast.Constant) and first_arg.value == 0:
+                            target = _get_s_attr_name(node.func.value)
+                            if target:
+                                results.append(("pop(0)", f"s.{target}", node.lineno))
+
+            self.generic_visit(node)
+
+        def visit_Subscript(self, node):
+            # dict[key] = val — detected via Assign target
+            pass  # Handled in extract_writes
+
+    Visitor().visit(node)
+    return results
