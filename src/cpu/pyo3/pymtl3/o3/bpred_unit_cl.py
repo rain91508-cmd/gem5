@@ -248,7 +248,7 @@ class BPredUnitCL(Component):
             depth=max_hist_depth,
             num_threads=num_threads,
             entry_factory=_make_hist_entry,
-            max_allocs_per_cycle=2,
+            max_allocs_per_cycle=8,
             max_inserts_per_cycle=1,
         )
 
@@ -256,7 +256,7 @@ class BPredUnitCL(Component):
         # One slot per thread: at most one update per thread per cycle.
         s._pu_req = [None] * num_threads
         s._pu_count = 0
-        s._ps_req = [None] * 1
+        s._ps_req = [None] * 2
         s._ps_count = 0
 
         # --- Update FSM (multi-cycle commit walk) ---
@@ -294,7 +294,7 @@ class BPredUnitCL(Component):
             method=s._buffer_update, rdy=lambda: True, Type=None
         )
         s.squash_req = CalleeIfcCL(
-            method=s._buffer_squash, rdy=lambda: s._ps_count == 0, Type=None
+            method=s._buffer_squash, rdy=lambda: s._ps_count < len(s._ps_req), Type=None
         )
         s.squash_resp = CalleeIfcCL(
             method=lambda: s._squash_resp, rdy=lambda: True, Type=BPUSquashResp
@@ -313,6 +313,71 @@ class BPredUnitCL(Component):
         )
 
         # ------------------------------------------------------------------
+        # @update_once — commit FSM (runs before @update_ff so StorageManager
+        # operations queued here are committed by up_storage_manager in the
+        # same cycle).  Fires AFTER combinational methods (predict, squash,
+        # update) have buffered their operations, due to the constraints
+        # below.
+        # ------------------------------------------------------------------
+
+        @update_once
+        def up_commit_fsm():
+            """Process squashes and commit FSM steps (runs before @update_ff).
+
+            On reset: no-op — reset is handled by up_bpu (@update_ff).
+            On normal cycle: process squashes, start FSM walks from pending
+            updates, then step each active FSM walk by one entry.
+
+            StorageManager CalleeIfcCL calls made here (release_head,
+            squash_to, train_req, etc.) buffer their operations in the
+            StorageManager's pending arrays.  The StorageManager's own
+            @update_ff (up_storage_manager) fires after this block and
+            commits them in the same cycle.
+            """
+            if s.reset:
+                return
+            # Process squashes (they may remove entries that updates would commit)
+            for i in range(s._ps_count):
+                s._do_squash(s._ps_req[i])
+                # Cancel active FSM walk for squashed thread
+                tid = s._ps_req[i].bpu_squash_tid
+                s._update_fsm_active[tid] = False
+            s._ps_count = 0
+
+            # Start new FSM walks from pending updates
+            for i in range(s._pu_count):
+                req = s._pu_req[i]
+                if req.bpu_update_valid:
+                    tid = req.bpu_update_tid
+                    if not s._update_fsm_active[tid]:
+                        # Start new walk
+                        s._update_fsm_active[tid] = True
+                        s._update_fsm_bb_idx[tid] = req.bpu_update_bb_idx
+                    else:
+                        # Extend ongoing walk to new bb_idx boundary
+                        s._update_fsm_bb_idx[tid] = req.bpu_update_bb_idx
+            s._pu_count = 0
+
+            # Step each active FSM walk by one entry
+            for tid in range(s.num_threads):
+                if s._update_fsm_active[tid]:
+                    done = s._do_update_step(tid)
+                    if done:
+                        s._update_fsm_active[tid] = False
+
+        s.up_commit_fsm = up_commit_fsm
+
+        # Constraint: caller @update_once runs after its dependency callee
+        # methods complete (squash_req/update_req buffer pending_ requests,
+        # hist_buf.alloc stores pending_ alloc data from predict).
+        s.add_constraints(
+            M(s.squash_req) < U(up_commit_fsm),
+            M(s.update_req) < U(up_commit_fsm),
+            M(s.hist_buf.alloc) < U(up_commit_fsm),
+            M(s.cpred.chkpt.alloc) < U(up_commit_fsm),
+        )
+
+        # ------------------------------------------------------------------
         # @update_ff — sequential state updates driven by sim_tick()
         # ------------------------------------------------------------------
 
@@ -320,14 +385,16 @@ class BPredUnitCL(Component):
         def up_bpu():
             """Process all buffered @update_ff operations.
 
-            Invoked automatically by sim_tick(). On reset, clears all
-            BPU-internal state. Sub-component @update_ff blocks (s.btb.up_btb,
-            s.cpred.up_*, s.ras.up_ras, s.ipred.up_ipred) are invoked
-            automatically by the framework — do NOT call them manually.
+            Handles reset, pipeline register commit, and performance counter
+            flush.  Squash/update/FSM processing is handled by up_commit_fsm
+            (@update_once) which runs before this block.
             """
             if s.reset:
-                # Reset history buffer (StorageManager)
-                s._do_reset_hist_buf()
+                # hist_buf StorageManager reset is handled by its own
+                # @update_ff (up_storage_manager) when s.reset=True.
+                # Do NOT call s._do_reset_hist_buf() here — it would
+                # buffer a redundant reset that gets processed AFTER
+                # pending allocs in _process_pending(), undoing them.
 
                 # Clear all pending buffers
                 s._pu_count = 0
@@ -355,11 +422,6 @@ class BPredUnitCL(Component):
                 s._next_pipe_resp = BPUPredictResp()
                 s._next_pipe_stage1 = None
             else:
-                # Commit pending StorageManager allocations before processing
-                # operations that read from the history buffer.
-                # This ensures that allocations from the combinational phase
-                # (e.g., predict, insert_after) are committed to SRAM before
-                # @update_ff operations (squash, update) try to read them.
                 # Commit next-state pipeline registers
                 s._reg_pipe_occupied = s._next_pipe_occupied
                 s._reg_pipe_resp = s._next_pipe_resp
@@ -388,40 +450,9 @@ class BPredUnitCL(Component):
                     )
                     s._next_pipe_stage1 = None
 
-                # Process squashes (they may remove entries that updates would commit)
-                for i in range(s._ps_count):
-                    s._do_squash(s._ps_req[i])
-                    # Cancel active FSM walk for squashed thread
-                    tid = s._ps_req[i].bpu_squash_tid
-                    s._update_fsm_active[tid] = False
-                s._ps_count = 0
-
-                # Start new FSM walks from pending updates
-                for i in range(s._pu_count):
-                    req = s._pu_req[i]
-                    if req.bpu_update_valid:
-                        tid = req.bpu_update_tid
-                        if not s._update_fsm_active[tid]:
-                            # Start new walk
-                            s._update_fsm_active[tid] = True
-                            s._update_fsm_bb_idx[tid] = req.bpu_update_bb_idx
-                        else:
-                            # Extend ongoing walk to new bb_idx boundary
-                            s._update_fsm_bb_idx[tid] = req.bpu_update_bb_idx
-                s._pu_count = 0
-
-                # Step each active FSM walk by one entry
-                for tid in range(s.num_threads):
-                    if s._update_fsm_active[tid]:
-                        done = s._do_update_step(tid)
-                        if done:
-                            s._update_fsm_active[tid] = False
-
                 # Flush buffered performance counters to state
                 s.perf_branches += s._pending_perf_branches
                 s._pending_perf_branches = 0
-
-        s.up_bpu = up_bpu
 
         def _do_reset_hist_buf():
             s.hist_buf.reset_storage()

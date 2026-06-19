@@ -99,8 +99,8 @@ class TestTAGELookup:
         assert t.chkpt.head(0) != t.chkpt.INVALID
         # The checkpoint should store the current GHR (0) and path_hist (0)
         entry = t.chkpt.get_by_index(resp.cPred_lookup_bb_idx)
-        assert entry["ghr"] == 0
-        assert entry["path_hist"] == 0
+        assert entry.ghr == 0
+        assert entry.path_hist == 0
 
 
 # ---------------------------------------------------------------------------

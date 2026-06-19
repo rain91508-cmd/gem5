@@ -99,13 +99,16 @@ class RASCL(Component):
             depth=hist_depth,
             num_threads=num_threads,
             entry_factory=_ckpt_entry,
-            max_allocs_per_cycle=2,
+            max_allocs_per_cycle=8,
         )
 
         # Deferred request buffers for @update_ff processing (fixed-size arrays)
         s._ps_type = [""] * max_squash_per_cycle
         s._ps_req = [None] * max_squash_per_cycle
         s._ps_count = 0
+        # Saved checkpoint data read during combinational phase
+        s._saved_tos = [0] * max_squash_per_cycle
+        s._saved_used = [0] * max_squash_per_cycle
         s._pc_type = [""] * max_commits_per_cycle
         s._pc_req = [None] * max_commits_per_cycle
         s._pc_count = 0
@@ -147,7 +150,6 @@ class RASCL(Component):
                     for i in range(s.depth):
                         s.stack[tid][i] = 0
                 s._pw_count = 0
-                s._do_reset_ckpt_sram()
                 s._ps_count = 0
                 s._pc_count = 0
             else:
@@ -303,50 +305,78 @@ class RASCL(Component):
 
         Spec reference: Frontend Block Spec Section 3.5.2.
         O(1) bulk squash — restores RAS tos/used from checkpoint.
+
+        StorageManager operation (squash_to) and checkpoint data read
+        happen NOW during combinational phase.
         """
         if req.ras_squash_to_valid:
-            assert s._ps_count < len(s._ps_type), (
+            slot = s._ps_count
+            assert slot < len(s._ps_type), (
                 f"RASCL: pending squash buffer full "
                 f"(max={len(s._ps_type)})"
             )
-            s._ps_type[s._ps_count] = "squash_to"
-            s._ps_req[s._ps_count] = req
-            s._ps_count += 1
+            tid = req.ras_squash_to_tid
+            bb_idx = req.ras_squash_to_bb_idx
+
+            # Read checkpoint data NOW (combinational) and save for @update_ff
+            if 0 <= bb_idx < s.ckpt_sram.depth():
+                entry = s.ckpt_sram.get_by_index(bb_idx)
+                if entry.valid:
+                    s._saved_tos[slot] = entry.tos
+                    s._saved_used[slot] = entry.used
+                else:
+                    s._saved_tos[slot] = s.tos[tid]
+                    s._saved_used[slot] = s.used[tid]
+                # Buffer squash_to on StorageManager NOW (combinational)
+                s.ckpt_sram.squash_to(tid, bb_idx)
+            else:
+                s._saved_tos[slot] = s.tos[tid]
+                s._saved_used[slot] = s.used[tid]
+
+            s._ps_type[slot] = "squash_to"
+            s._ps_req[slot] = req
+            s._ps_count = slot + 1
 
     def _do_squash_to(s, req):
-        """Bulk squash: restore RAS state from checkpoint, invalidate from bb_idx to tail.
+        """Bulk squash: restore RAS state from saved checkpoint data.
 
         Spec reference: Frontend Block Spec Section 3.5.2.
+        squash_to already buffered in combinational _squash_to_req_method.
         """
         tid = req.ras_squash_to_tid
-        bb_idx = req.ras_squash_to_bb_idx
-        if bb_idx < 0 or bb_idx >= s.ckpt_sram.depth():
-            return
-        entry = s.ckpt_sram.get_by_index(bb_idx)
-        if entry.valid:
-            s.tos[tid] = entry.tos
-            s.used[tid] = entry.used
-        s.ckpt_sram.squash_to(tid, bb_idx)
+        # Find the saved data by scanning for matching tid
+        # The saved data is indexed by loop position in up_ras
+        idx = -1
+        for i in range(s._ps_count):
+            if s._ps_req[i] is req:
+                idx = i
+                break
+        if idx >= 0:
+            s.tos[tid] = s._saved_tos[idx]
+            s.used[tid] = s._saved_used[idx]
 
     # Commit (deferred — buffers for @update_ff processing)
 
     def _commit_req_method(s, req):
-        """Buffer a commit request for @update_ff."""
+        """Buffer a commit request for @update_ff.
+
+        StorageManager operation (release_head) buffered NOW during
+        combinational phase.
+        """
         if req.ras_commit_valid:
             assert s._pc_count < len(s._pc_type), (
                 f"RASCL: pending commit buffer full "
                 f"(max={len(s._pc_type)})"
             )
+            # Buffer release_head on StorageManager NOW (combinational)
+            s.ckpt_sram.release_head(req.ras_commit_tid)
             s._pc_type[s._pc_count] = "commit"
             s._pc_req[s._pc_count] = req
             s._pc_count += 1
 
     def _do_commit_impl(s, req):
-        """Process a commit request: release checkpoint.
+        """Process a commit request: no-op in @update_ff.
 
-        1. Release the oldest checkpoint for this thread (release_head)
+        release_head already buffered in combinational _commit_req_method.
         """
-        tid = req.ras_commit_tid
-
-        # Release the oldest checkpoint for this thread
-        s.ckpt_sram.release_head(tid)
+        pass

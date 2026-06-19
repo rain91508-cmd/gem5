@@ -402,11 +402,20 @@ class FTQCL(Component):
         def get_oldest_bpu_anchor_method(tid):
             """Return bb_idx of oldest entry with bpu_history_valid=True.
 
-            Returns INVALID (-1) if none found.
-            Pure combinational read (no state mutation).
+            Uses FTQ's own head register (_head_valid/_head_reg) instead of
+            SM's head pointer, because SM state (head, peek_front) is
+            committed 1 cycle after @update_once SM operations. The head
+            register is updated immediately by up_ftq_sm on insert, so it
+            reflects the current state without 1-cycle staleness.
+
+            Non-branch entries inherit the most recent branch entry's bb_idx,
+            so head entry's bb_idx is always the oldest anchor.
+            Returns INVALID (-1) if no valid head entry.
             Spec reference: Section 2.11 - get_oldest_bpu_anchor.
             """
-            return s.sm.find_oldest_bpu_anchor(tid)
+            if s._head_valid[tid] and s._head_reg[tid] is not None:
+                return s._head_reg[tid].ft_bb_idx
+            return -1
 
         s.get_oldest_bpu_anchor = CalleeIfcCL(method=get_oldest_bpu_anchor_method)
 
@@ -425,6 +434,7 @@ class FTQCL(Component):
                 # Reset FTQ state — SM handles its own reset.
                 for tid in range(s._max_threads):
                     s._ftq_status[tid] = FTQCL.VALID
+                    s._ftq_count[tid] = 0
                     s._head_reg[tid] = None
                     s._head_valid[tid] = False
                     s._sram_read_pending[tid] = False
@@ -449,18 +459,46 @@ class FTQCL(Component):
             and _pending_insert directly (set by CalleeIfcCL methods).
             Clears flags after consuming them. up_ftq (@update_ff) runs
             before this block and reads the same flags without clearing them.
+
+            Phase order:
+              1. Resolve SRAM read bubble (after SM @update_ff has committed
+                 pop_front from the previous cycle, guaranteeing committed
+                 SM state for peek_front)
+              2. Apply control signals (squash, reset_state)
+              3. Process clear_head_history
+              4. Process pop_head
+              5. Process insert
             """
-            # SM's @update_ff (up_storage_manager) runs before this
-            # @update_once in the same cycle, so previous cycle's allocs
-            # are already committed. However, push_back/pop_front/clear
-            # called here buffer for NEXT cycle's up_storage_manager.
-            # We call _process_pending() after SM ops to commit them
-            # immediately so peek_front/count/head see valid state.
-            # Process control signals: clear(tid) for reset_state or squash
+            # --- Phase 1: Resolve SRAM read bubble ---
+            # SM's @update_ff (up_storage_manager) has already run this
+            # cycle, so pending pop_front/clear from the previous cycle
+            # are committed.  peek_front() thus sees the correct head.
+            for tid in range(s._max_threads):
+                if s._sram_read_pending[tid]:
+                    s._sram_read_pending[tid] = False
+                    head_entry = s.sm.peek_front(tid)
+                    if head_entry is not None:
+                        s._head_reg[tid] = _entry_to_head_entry(head_entry)
+                        s._head_valid[tid] = True
+                    else:
+                        s._head_reg[tid] = None
+                        s._head_valid[tid] = False
+                    s._pending_push_to_fetch[tid] = True
+
+            # --- Phase 2: Control signals (squash, reset_state) ---
+            _squash_or_reset_tids = set()
             for tid in range(s._max_threads):
                 if s._pending_reset_state[tid] or s._pending_squash[tid]:
+                    _squash_or_reset_tids.add(tid)
                     s.sm.clear(tid)
                     s._ftq_count[tid] = 0
+                    # Clear head register: _process_update_ff (@update_ff)
+                    # also handles this but cannot see the pending flags
+                    # because we clear them below before @update_ff runs.
+                    s._head_valid[tid] = False
+                    s._sram_read_pending[tid] = False
+                    s._head_reg[tid] = None
+                    s._pending_push_to_fetch[tid] = True
                     if s._pending_reset_state[tid]:
                         s._pending_reset_state[tid] = False
                     if s._pending_squash[tid]:
@@ -512,8 +550,7 @@ class FTQCL(Component):
                 tid = req.ftq_tid
                 if (
                     s._ftq_status[tid] != FTQCL.INVALID
-                    and not s._pending_reset_state[tid]
-                    and not s._pending_squash[tid]
+                    and tid not in _squash_or_reset_tids
                 ):
                     head_was_empty = not s._head_valid[tid]
                     idx = s.sm.push_back(tid)
@@ -555,28 +592,15 @@ class FTQCL(Component):
             for that tid (priority: squash > popHead > insert).
 
             Spec reference: Section 2.10 - control signal arbitration priority.
-            """
-            # --- Phase 1: Resolve SRAM read bubble ---
-            # Bounded by max_threads (small constant, power of 2)
-            for tid in range(s._max_threads):
-                if s._sram_read_pending[tid]:
-                    s._sram_read_pending[tid] = False
-                    head_entry = s.sm.peek_front(tid)
-                    if head_entry is not None:
-                        s._head_reg[tid] = _entry_to_head_entry(head_entry)
-                        s._head_valid[tid] = True
-                    else:
-                        s._head_reg[tid] = None
-                        s._head_valid[tid] = False
-                    # Push updated head to Fetch in next @update_once
-                    s._pending_push_to_fetch[tid] = True
 
-            # --- Phase 1b: Process pending clear_head_history ---
-            # Moved to up_ftq_sm (@update_once) because it needs committed
-            # SM state (s.sm.head(tid)), which is only available after
-            # up_storage_manager (@update_ff) has run. @update_once runs
-            # after all @update_ff blocks, guaranteeing committed state.
-            pass
+            NOTE: Phase 1 (SRAM read bubble resolution) has been moved to
+            up_ftq_sm (@update_once) because it reads SM state via
+            peek_front(), which requires committed SM state.  @update_once
+            runs after all @update_ff units (including SM's
+            up_storage_manager), guaranteeing that pending SM operations
+            (pop_front, clear) are committed before the bubble reads the
+            new head entry from SRAM.
+            """
 
             # --- Phase 2: Apply pending control signals ---
             # Arbitration priority: reset_state > squash

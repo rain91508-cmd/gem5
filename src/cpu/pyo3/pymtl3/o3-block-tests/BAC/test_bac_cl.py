@@ -1368,7 +1368,7 @@ class TestBPUSMTAndValidation:
         ), f"Global hist_buf count should be 2, got {_count_entries(bpu.hist_buf)}"
 
     def test_bpu_update_checks_valid(self):
-        """BPU-VALID: _do_update with valid=False causes no state change."""
+        """BPU-VALID: update_req with valid=False causes no state change."""
         bpu = make_bpu(num_threads=1, max_hist_depth=64)
 
         # Allocate a history entry manually
@@ -1390,6 +1390,9 @@ class TestBPUSMTAndValidation:
         )
         assert idx >= 0
 
+        # Commit pending alloc before measuring baseline
+        bpu.sim_tick()
+
         count_before = _count_entries(bpu.hist_buf)
 
         # Call update with valid=False
@@ -1398,7 +1401,8 @@ class TestBPUSMTAndValidation:
             bpu_update_bb_idx=idx,
             bpu_update_tid=0,
         )
-        bpu._do_update(req)
+        bpu.update_req(req)
+        bpu.sim_tick()
 
         # State should be unchanged
         assert (

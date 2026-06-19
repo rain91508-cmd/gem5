@@ -461,7 +461,6 @@ class PerThreadFetchCL(Component):
         """CalleeIfcCL dispatch for tick(). Merges _check_signals_and_update + tick + _pipeline_icache_accesses."""
         s._check_signals_and_update(tick_req)
         resp = s.tick(tick_req)
-        s._pipeline_icache_accesses()
         return resp
 
     def _squash_dispatch(s, squash_req):
@@ -578,6 +577,10 @@ class PerThreadFetchCL(Component):
 
         if s._status != s._next_status:
             resp.pt_status_change = True
+
+        # Issue pipelined I-cache accesses (Section 2.12)
+        # Must run before s._resp is cleared below.
+        s._pipeline_icache_accesses()
 
         # Clear per-cycle temporaries
         s._resp = None
@@ -1509,17 +1512,27 @@ class PerThreadFetchCL(Component):
     # ==================================================================
 
     def set_interrupt_pending(s, val):
-        """Set the interrupt pending flag (buffered to next-state wire).
+        """Set the interrupt pending flag.
 
         Spec reference: Section 2.11 Priority 3.
+        Writes directly to _interrupt_pending for same-cycle visibility
+        (consistent with _check_signals_and_update Priority 3 which also
+        writes directly to _trap_pending), and to _next_interrupt_pending
+        for @update_ff commit.
         """
+        s._interrupt_pending = val
         s._next_interrupt_pending = val
 
     def set_trap_pending(s, val):
-        """Set the trap pending flag (buffered to next-state wire).
+        """Set the trap pending flag.
 
         Spec reference: Section 2.11 Priority 3.
+        Writes directly to _trap_pending for same-cycle visibility
+        (consistent with _check_signals_and_update Priority 3 which also
+        writes directly to _trap_pending), and to _next_trap_pending
+        for @update_ff commit.
         """
+        s._trap_pending = val
         s._next_trap_pending = val
 
     def set_predicted_branch(s, val):

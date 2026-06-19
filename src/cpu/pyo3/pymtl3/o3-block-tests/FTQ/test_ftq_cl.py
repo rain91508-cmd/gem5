@@ -564,7 +564,9 @@ class TestSquashOperations:
             ftq.sim_tick()
 
         ftq.squash(0)
-        ftq.sim_tick()
+        ftq.sim_tick()  # Tick 1: FTQ processes squash, calls sm.clear(tid) (buffered)
+        ftq.sim_tick()  # Tick 2: SM @update_ff commits the clear
+
         assert ftq.sm.head(0) == -1  # StorageManagerCL.INVALID
         assert ftq.sm.tail(0) == -1  # StorageManagerCL.INVALID
         assert ftq.sm.count(0) == 0

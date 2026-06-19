@@ -83,7 +83,7 @@ class TestGshareLookup:
         assert g.chkpt.head(0) != g.chkpt.INVALID
         # The checkpoint should store the current GHR (0)
         entry = g.chkpt.get_by_index(resp.cPred_lookup_bb_idx)
-        assert entry["ghr"] == 0
+        assert entry.ghr == 0
 
     def test_lookup_invalid_returns_default(self):
         """Invalid lookup request returns default (not-taken) response."""

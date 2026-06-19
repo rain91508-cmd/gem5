@@ -311,7 +311,6 @@ class StorageManagerCL(Component):
             allocs -> execute squashes -> execute release_heads ->
             execute pop_fronts -> execute clears -> execute resets.
             """
-
             # --- Step 0: Cancel allocs/inserts for squashed threads ---
             for si in range(s._ps_count):
                 squashed_tid = s._ps_tid[si]
@@ -589,8 +588,18 @@ class StorageManagerCL(Component):
         def get_by_index_method(idx):
             """Read entry at index (O(1) direct access).
 
+            Checks pending alloc/insert data first for same-cycle visibility,
+            since data writes are deferred to @update_ff per CL discipline.
             Spec reference: Section 2.2.2 get_by_index(idx)
             """
+            # Search pending allocs for a same-cycle write to this index
+            for i in range(s._pa_count):
+                if s._pa_idx[i] == idx and s._pa_data[i] is not None:
+                    return s._pa_data[i]
+            # Search pending inserts for a same-cycle write to this index
+            for i in range(s._pi_count):
+                if s._pi_idx[i] == idx and s._pi_data[i] is not None:
+                    return s._pi_data[i]
             return s.data[idx]
 
         s.get_by_index = CalleeIfcCL(method=get_by_index_method)
@@ -680,7 +689,9 @@ class StorageManagerCL(Component):
 
             CL discipline: This method only reserves the index and buffers
             the allocation. The actual SRAM write happens in @update_ff
-            (auto-commit).
+            (auto-commit).  However, the data is written immediately to
+            s.data[idx] so that combinational reads (same-cycle) see the
+            correct payload.
 
             Raises RuntimeError if no free entry available or buffer full.
             """
@@ -693,6 +704,11 @@ class StorageManagerCL(Component):
                 f"StorageManager: alloc buffer full "
                 f"(max_allocs_per_cycle={s._max_allocs})"
             )
+
+            # NOTE: data write is deferred to _process_pending Step 1
+            # (@update_ff), following CL discipline that persistent state
+            # is only modified inside @update_ff blocks.
+            # Same-cycle readers will see the old entry until the next cycle.
 
             s._add_reserved(free_idx)
             slot = s._pa_count

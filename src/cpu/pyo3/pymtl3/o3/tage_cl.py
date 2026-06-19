@@ -176,7 +176,7 @@ class TAGECL(Component):
             depth=hist_depth,
             num_threads=num_threads,
             entry_factory=lambda: TAGEChkptEntry(),
-            max_allocs_per_cycle=1,
+            max_allocs_per_cycle=8,
         )
 
         # --- Buffered operations for @update_ff (fixed-size arrays) ---
@@ -232,9 +232,6 @@ class TAGECL(Component):
                 for tid in range(s.num_threads):
                     s.ghr[tid] = 0
                     s.path_hist[tid] = 0
-
-                # Reset checkpoint SRAM
-                s._do_reset_chkpt()
 
                 # Clear pending operations
                 s._pu_count = 0

@@ -170,7 +170,7 @@ class SimpleIndirectPredictorCL(Component):
             depth=hist_depth,
             num_threads=num_threads,
             entry_factory=_ckpt_entry,
-            max_allocs_per_cycle=1,
+            max_allocs_per_cycle=8,
         )
 
         # Buffered operations for @update_ff (fixed-size arrays)
@@ -206,20 +206,56 @@ class SimpleIndirectPredictorCL(Component):
         )
 
         # ------------------------------------------------------------------
-        # @update_ff — sequential state updates (driven by sim_tick/sim_reset)
+        # @update_once — caller block (runs before @update_ff so StorageManager
+        # operations queued here are committed by up_storage_manager in the
+        # same cycle).  Per pattern: reads pending_ buffered by callee methods
+        # (spec_update_req, correct_req, squash_to_req, commit_req), processes
+        # them, and calls external StorageManager interfaces.
+        # ------------------------------------------------------------------
+
+        @update_once
+        def up_ipred():
+            if s.reset:
+                return  # reset is handled by dedicated @update_ff
+            # Process all buffered operations
+            for i in range(s._pu_count):
+                op_type = s._pu_type[i]
+                req = s._pu_req[i]
+                if op_type == "spec_update":
+                    s._do_spec_update(req)
+                elif op_type == "correct":
+                    s._do_correct(req)
+                elif op_type == "squash_to":
+                    s._do_squash_to(req)
+                elif op_type == "commit":
+                    s._do_commit(req)
+            s._pu_count = 0
+
+        s.up_ipred = up_ipred
+
+        # Constraint: caller @update_once runs after callee methods that
+        # buffer the pending_ requests, and after allocs that populate
+        # checkpoint data read by _do_correct / _do_squash_to.
+        s.add_constraints(
+            M(s.spec_update_req) < U(up_ipred),
+            M(s.correct_req) < U(up_ipred),
+            M(s.squash_to_req) < U(up_ipred),
+            M(s.commit_req) < U(up_ipred),
+            M(s.ckpt_sram.alloc) < U(up_ipred),
+        )
+
+        # ------------------------------------------------------------------
+        # @update_ff — commit next_ variables to state_ on clock edge.
+        # No interface calls, no complex processing.  Handles reset.
         # ------------------------------------------------------------------
 
         @update_ff
-        def up_ipred():
+        def up_ipred_ff():
             if s.reset:
                 # Reset target cache
                 for set_idx in range(s.num_sets):
                     for way_idx in range(s.assoc):
-                        s.target_cache[set_idx][way_idx] = {
-                            "valid": False,
-                            "tag": 0,
-                            "target": 0,
-                        }
+                        s.target_cache[set_idx][way_idx] = IPredTargetEntry()
                 # Reset LRU
                 for set_idx in range(s.num_sets):
                     for way_idx in range(s.assoc):
@@ -228,27 +264,11 @@ class SimpleIndirectPredictorCL(Component):
                 for tid in range(s.num_threads):
                     s.ghr[tid] = 0
                     s.path_hist[tid] = 0
-                # Reset checkpoint SRAM
-                s._do_reset_ckpt_sram()
                 # Clear pending updates
                 s._pu_count = 0
-            else:
-                # StorageManager's @update_ff auto-commits pending allocs.
-                # Process all buffered operations
-                for i in range(s._pu_count):
-                    op_type = s._pu_type[i]
-                    req = s._pu_req[i]
-                    if op_type == "spec_update":
-                        s._do_spec_update(req)
-                    elif op_type == "correct":
-                        s._do_correct(req)
-                    elif op_type == "squash_to":
-                        s._do_squash_to(req)
-                    elif op_type == "commit":
-                        s._do_commit(req)
-                s._pu_count = 0
+            # else: no state commit needed (next_ variables not used yet)
 
-        s.up_ipred = up_ipred
+        s.up_ipred_ff = up_ipred_ff
 
         def _do_reset_ckpt_sram():
             s.ckpt_sram.reset_storage()

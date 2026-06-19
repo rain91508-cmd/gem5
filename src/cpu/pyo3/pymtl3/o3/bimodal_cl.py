@@ -115,7 +115,7 @@ class BimodalCL(Component):
             depth=hist_depth,
             num_threads=num_threads,
             entry_factory=lambda: BimodalChkptEntry(),
-            max_allocs_per_cycle=1,
+            max_allocs_per_cycle=8,
         )
 
         # --- Buffered operations for @update_ff (fixed-size arrays) ---
@@ -154,7 +154,6 @@ class BimodalCL(Component):
             if s.reset:
                 # Reset all state
                 s.counters = [0] * s.num_entries
-                s._do_reset_chkpt()
                 s._pu_count = 0
             else:
                 # StorageManager's @update_ff auto-commits pending allocs
@@ -222,8 +221,17 @@ class BimodalCL(Component):
         pass
 
     def _train_req_method(s, req):
-        """Buffer a training request for @update_ff."""
+        """Buffer a training request for @update_ff.
+
+        StorageManager operations (release_head) are buffered NOW during
+        the combinational phase so that both alloc (from lookup) and
+        release (from train) are processed together in @update_ff.
+        """
         if req.cPred_train_valid:
+            # Buffer release_head on StorageManager NOW (combinational)
+            bb_idx = req.cPred_train_bb_idx
+            if 0 <= bb_idx < s.chkpt.depth():
+                s.chkpt.release_head(req.cPred_train_tid)
             assert s._pu_count < len(s._pu_type), (
                 f"BimodalCL: pending update buffer full "
                 f"(max={len(s._pu_type)})"
@@ -237,8 +245,15 @@ class BimodalCL(Component):
 
         Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
         O(1) bulk squash — invalidates from bb_idx to tail.
+
+        StorageManager operation (squash_to) is buffered NOW during
+        the combinational phase.
         """
         if req.cPred_squash_to_valid:
+            # Buffer squash_to on StorageManager NOW (combinational)
+            bb_idx = req.cPred_squash_to_bb_idx
+            if 0 <= bb_idx < s.chkpt.depth():
+                s.chkpt.squash_to(req.cPred_squash_to_tid, bb_idx)
             assert s._pu_count < len(s._pu_type), (
                 f"BimodalCL: pending update buffer full "
                 f"(max={len(s._pu_type)})"
@@ -266,42 +281,26 @@ class BimodalCL(Component):
         """Train counter table and consume checkpoint.
 
         When squashed=True (corrective squash):
-          1. Release checkpoint from head (bimodal has no GHR to restore)
-          2. DO NOT update counter tables
+          1. DO NOT update counter tables
+          (release_head already buffered in combinational _train_req_method)
 
         When squashed=False (commit):
           1. Train counter tables with ground-truth direction
-          2. Release checkpoint from head
+          (release_head already buffered in combinational _train_req_method)
         """
-        tid = req.cPred_train_tid
-        bb_idx = req.cPred_train_bb_idx
-
-        if req.cPred_train_squashed:
-            # Corrective squash: release checkpoint per BPredUnit Block Spec Section 3.5.2, do NOT update counter
-            if bb_idx < s.chkpt.depth():
-                s.chkpt.release_head(tid)
-        else:
-            # Normal commit: update counter, release checkpoint from head
+        if not req.cPred_train_squashed:
+            # Normal commit: update counter
             idx = s._compute_index(req.cPred_train_pc)
             counter = s.counters[idx]
             if req.cPred_train_taken:
                 s.counters[idx] = min(counter + 1, 3)
             else:
                 s.counters[idx] = max(counter - 1, 0)
-            if bb_idx < s.chkpt.depth():
-                s.chkpt.release_head(tid)
 
     def _do_squash_to(s, req):
-        """Bulk squash: invalidate all checkpoint entries from bb_idx to tail.
+        """Bulk squash: no-op in @update_ff.
 
-        Spec reference: Frontend Block Spec Section 3.5.2.
-        O(1) for prediction restart — tail pointer update.
-        Bimodal has no GHR, so no state restoration needed — only
-        checkpoint release is performed.
+        Bimodal has no GHR to restore.  squash_to was already buffered
+        in combinational _squash_to_req_method.
         """
-        tid = req.cPred_squash_to_tid
-        bb_idx = req.cPred_squash_to_bb_idx
-        if bb_idx < 0 or bb_idx >= s.chkpt.depth():
-            return
-        # No GHR to restore in bimodal
-        s.chkpt.squash_to(tid, bb_idx)
+        pass

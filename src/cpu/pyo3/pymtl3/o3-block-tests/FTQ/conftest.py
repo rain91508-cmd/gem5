@@ -2,6 +2,17 @@
 
 Uses real PyMTL3 (v3.1+) for simulation with DefaultPassGroup(),
 sim_reset(), and sim_tick().
+
+Module caching strategy:
+  Multiple conftest files in o3-block-tests/*/ all need to create
+  dummy 'o3' and 'o3.interfaces' package modules to bypass
+  o3/__init__.py (which imports O3CoreCL).  When tests from different
+  modules run in the same pytest session, the LAST conftest to load
+  would overwrite sys.modules['o3'], causing stale references in
+  already-imported sub-modules.
+
+  Fix: check if 'o3' is already in sys.modules with the correct
+  __path__.  If so, reuse it instead of overwriting.
 """
 
 import os
@@ -17,16 +28,36 @@ _o3_dir = os.path.abspath(_o3_dir)
 if _o3_dir not in sys.path:
     sys.path.insert(0, _o3_dir)
 
-# Step 3: Create dummy 'o3' and 'o3.interfaces' package modules
-_o3_module = types.ModuleType("o3")
-_o3_module.__path__ = [os.path.join(_o3_dir, "o3")]
-_o3_module.__package__ = "o3"
-sys.modules["o3"] = _o3_module
+# Step 3: Create dummy 'o3' package module — with guard against overwriting
+#         an existing module that already has the correct __path__.
+_o3_path = os.path.join(_o3_dir, "o3")
+if "o3" in sys.modules:
+    _existing = sys.modules["o3"]
+    _existing_path = getattr(_existing, "__path__", None)
+    if _existing_path is None or _existing_path != [_o3_path]:
+        _existing.__path__ = [_o3_path]
+    if not hasattr(_existing, "__package__") or _existing.__package__ != "o3":
+        _existing.__package__ = "o3"
+else:
+    _o3_module = types.ModuleType("o3")
+    _o3_module.__path__ = [_o3_path]
+    _o3_module.__package__ = "o3"
+    sys.modules["o3"] = _o3_module
 
-_o3_interfaces = types.ModuleType("o3.interfaces")
-_o3_interfaces.__path__ = [os.path.join(_o3_dir, "o3", "interfaces")]
-_o3_interfaces.__package__ = "o3.interfaces"
-sys.modules["o3.interfaces"] = _o3_interfaces
+# Step 4: Create dummy 'o3.interfaces' package module — same guard.
+_o3_interfaces_path = os.path.join(_o3_dir, "o3", "interfaces")
+if "o3.interfaces" in sys.modules:
+    _existing = sys.modules["o3.interfaces"]
+    _existing_path = getattr(_existing, "__path__", None)
+    if _existing_path is None or _existing_path != [_o3_interfaces_path]:
+        _existing.__path__ = [_o3_interfaces_path]
+    if not hasattr(_existing, "__package__") or _existing.__package__ != "o3.interfaces":
+        _existing.__package__ = "o3.interfaces"
+else:
+    _o3_interfaces = types.ModuleType("o3.interfaces")
+    _o3_interfaces.__path__ = [_o3_interfaces_path]
+    _o3_interfaces.__package__ = "o3.interfaces"
+    sys.modules["o3.interfaces"] = _o3_interfaces
 
 import pytest
 from pymtl3 import DefaultPassGroup

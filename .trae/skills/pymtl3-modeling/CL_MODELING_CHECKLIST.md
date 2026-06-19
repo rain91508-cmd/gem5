@@ -32,6 +32,21 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
     ```
   - **Clear consumed entries immediately** — set `s.pending_var = None` (or equivalent) in the processing block after the data is consumed, so the `rdy()` guard can accept new data next cycle
 
+- [ ] **CL 5-layer decomposition followed**
+  - CalleeIfcCL methods (Layer 1) only write to `pending_*` variables, only read `state_*` variables
+  - `rdy()` guard checks `pending_*` availability before accepting new requests
+  - `@update_once` processing blocks (Layers 2-4):
+    - Layer 2 (input processing): reads `pending_*` → writes `next_*`
+    - Layer 3 (intermediate): reads `next_*` from other blocks → writes `next_*`
+    - Layer 4 (caller): reads `pending_*` or `next_*`, makes external CalleeIfcCL calls
+  - `s.add_constraints(M(callee_method) < U(update_once_block))` for each producer/consumer pair
+  - `@update_ff` (Layer 5):
+    - Resets all `state_*` variables on `s.reset`
+    - Commits `next_*` → `state_*` on normal cycles
+    - No interface calls inside @update_ff
+    - No complex processing — only state assignment
+  - Layer ordering maintained by constraints: `M(callee) < U(input) < U(caller)` — @update_ff ordering is guaranteed by the scheduler (separate phase)
+
 - [ ] **`@update_ff` execution order between components is undefined**
   - Cannot rely on child `@update_ff` running before parent `@update_ff`
   - Cannot rely on parent `@update_ff` running before child `@update_ff`

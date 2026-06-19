@@ -101,14 +101,20 @@ class GshareCL(Component):
             depth=hist_depth,
             num_threads=num_threads,
             entry_factory=lambda: GshareChkptEntry(),
-            max_allocs_per_cycle=1,
+            max_allocs_per_cycle=8,
             max_inserts_per_cycle=1,
+            max_squashes_per_cycle=2,
         )
 
         # --- Buffered operations for @update_ff (fixed-size arrays) ---
         s._pu_type = [""] * max_pending_updates
         s._pu_req = [None] * max_pending_updates
         s._pu_count = 0
+
+        # Saved checkpoint data read during combinational phase
+        # (used in @update_ff to avoid ordering dependency with StorageManager)
+        s._saved_chkpt_ghr = [0] * max_pending_updates
+        s._saved_chkpt_entry = [None] * max_pending_updates
 
         # --- Interfaces ---
         s.lookup_req = CalleeIfcCL(
@@ -152,8 +158,6 @@ class GshareCL(Component):
                 # Reset all GHRs to zero
                 for tid in range(s.num_threads):
                     s.ghr[tid] = 0
-                # Reset checkpoint SRAM
-                s._do_reset_chkpt()
                 # Clear pending updates
                 s._pu_count = 0
             else:
@@ -165,9 +169,9 @@ class GshareCL(Component):
                     if op_type == "update_hist":
                         s._do_update_hist(req)
                     elif op_type == "train":
-                        s._do_train(req)
+                        s._do_train(req, i)
                     elif op_type == "squash_to":
-                        s._do_squash_to(req)
+                        s._do_squash_to(req, i)
                 s._pu_count = 0
 
         s.up_gshare = up_gshare
@@ -229,29 +233,82 @@ class GshareCL(Component):
             s._pu_count += 1
 
     def _train_req_method(s, req):
-        """Buffer a training request for @update_ff."""
+        """Buffer a training request for @update_ff.
+
+        StorageManager operations (release_head / squash_to) are buffered
+        NOW during combinational phase so alloc and release are processed
+        together in @update_ff.  Checkpoint GHR is saved for @update_ff use.
+        """
         if req.cPred_train_valid:
-            assert s._pu_count < len(s._pu_type), (
+            bb_idx = req.cPred_train_bb_idx
+            tid = req.cPred_train_tid
+            slot = s._pu_count
+            assert slot < len(s._pu_type), (
                 f"GshareCL: pending update buffer full "
                 f"(max={len(s._pu_type)})"
             )
-            s._pu_type[s._pu_count] = "train"
-            s._pu_req[s._pu_count] = req
-            s._pu_count += 1
+            # Read checkpoint GHR now (combinational) and save for @update_ff
+            if 0 <= bb_idx < s.chkpt.depth():
+                entry = s.chkpt.get_by_index(bb_idx)
+                if entry.valid:
+                    s._saved_chkpt_ghr[slot] = entry.ghr
+                else:
+                    s._saved_chkpt_ghr[slot] = s.ghr[tid]
+            else:
+                s._saved_chkpt_ghr[slot] = s.ghr[tid]
+
+            # Buffer StorageManager operation now (combinational phase)
+            if 0 <= bb_idx < s.chkpt.depth():
+                if req.cPred_train_squashed:
+                    s.chkpt.squash_to(tid, bb_idx)
+                else:
+                    s.chkpt.release_head(tid)
+
+            s._pu_type[slot] = "train"
+            s._pu_req[slot] = req
+            s._pu_count = slot + 1
 
     def _squash_to_req_method(s, req):
         """Buffer a bulk squash_to request for @update_ff.
 
         Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
+
+        StorageManager operations are buffered NOW during combinational
+        phase.  Checkpoint data is saved for @update_ff use.
         """
         if req.cPred_squash_to_valid:
-            assert s._pu_count < len(s._pu_type), (
+            bb_idx = req.cPred_squash_to_bb_idx
+            tid = req.cPred_squash_to_tid
+            slot = s._pu_count
+            assert slot < len(s._pu_type), (
                 f"GshareCL: pending update buffer full "
                 f"(max={len(s._pu_type)})"
             )
-            s._pu_type[s._pu_count] = "squash_to"
-            s._pu_req[s._pu_count] = req
-            s._pu_count += 1
+
+            if 0 <= bb_idx < s.chkpt.depth():
+                entry = s.chkpt.get_by_index(bb_idx)
+
+                if req.cPred_squash_to_clone:
+                    # Clone mode: save full entry, buffer insert_after
+                    if entry.valid:
+                        s._saved_chkpt_entry[slot] = entry
+                        s.chkpt.insert_after(
+                            tid, bb_idx,
+                            GshareChkptEntry(valid=True, tid=tid, ghr=entry.ghr),
+                        )
+                    else:
+                        s._saved_chkpt_entry[slot] = None
+                else:
+                    # Normal squash: save GHR, buffer squash_to
+                    if entry.valid:
+                        s._saved_chkpt_ghr[slot] = entry.ghr
+                    else:
+                        s._saved_chkpt_ghr[slot] = s.ghr[tid]
+                    s.chkpt.squash_to(tid, bb_idx)
+
+            s._pu_type[slot] = "squash_to"
+            s._pu_req[slot] = req
+            s._pu_count = slot + 1
 
     # ------------------------------------------------------------------
     # @update_ff implementations
@@ -275,47 +332,39 @@ class GshareCL(Component):
         taken = req.cPred_update_hist_taken
         s.ghr[tid] = ((s.ghr[tid] << 1) | (1 if taken else 0)) & s._ghr_mask
 
-    def _do_train(s, req):
+    def _do_train(s, req, slot_idx=0):
         """Train counter table and consume checkpoint.
 
         When squashed=True (corrective squash):
-          1. Restore GHR from checkpoint at bb_idx
-          2. Release younger entries (squash_to keeps bb_idx, frees younger)
-          3. Spec reference: BPredUnit Block Spec Section 2.12 — speculativeHistUpdate gates cPred GHR replay
-          4. DO NOT update counter tables
+          1. Restore GHR from saved checkpoint GHR
+          (squash_to already buffered in combinational _train_req_method)
+          2. Spec reference: BPredUnit Block Spec Section 2.12
+          3. DO NOT update counter tables
 
         When squashed=False (commit):
-          1. Restore predict-time GHR from checkpoint
+          1. Restore predict-time GHR from saved checkpoint GHR
           2. Train counter tables at prediction-time index
           3. Replay actual outcome into GHR
-          4. Release checkpoint from head
+          (release_head already buffered in combinational _train_req_method)
         """
-        # Note: cPred_train_target unused by gshare (target does not affect counter training)
+        # Note: cPred_train_target unused by gshare
         tid = req.cPred_train_tid
         bb_idx = req.cPred_train_bb_idx
 
         if req.cPred_train_squashed:
-            # Step 1: Restore GHR from checkpoint
-            if bb_idx < s.chkpt.depth():
-                entry = s.chkpt.get_by_index(bb_idx)
-                if entry.valid:
-                    s.ghr[tid] = entry.ghr
-                # Step 2: squash_to — bulk release younger entries (keeps bb_idx, frees younger) per Frontend Block Spec Section 3.5.2
-                s.chkpt.squash_to(tid, bb_idx)
-            # Step 3: Replay correct direction into GHR
+            # Step 1: Restore GHR from saved checkpoint data
+            if 0 <= bb_idx < s.chkpt.depth():
+                s.ghr[tid] = s._saved_chkpt_ghr[slot_idx]
+            # Step 2: Replay correct direction into GHR
             s.ghr[tid] = (
                 (s.ghr[tid] << 1) | (1 if req.cPred_train_taken else 0)
             ) & s._ghr_mask
-            # Step 4: DO NOT update counter tables
+            # Step 3: DO NOT update counter tables
         else:
-            # Step 1: Restore predict-time GHR from checkpoint
-            # The counter must be trained at the prediction-time index,
-            # not the post-replay GHR index.
+            # Step 1: Restore predict-time GHR from saved checkpoint data
             chkpt_ghr = s.ghr[tid]
-            if bb_idx < s.chkpt.depth():
-                entry = s.chkpt.get_by_index(bb_idx)
-                if entry.valid:
-                    chkpt_ghr = entry.ghr
+            if 0 <= bb_idx < s.chkpt.depth():
+                chkpt_ghr = s._saved_chkpt_ghr[slot_idx]
 
             # Step 2: Train counter with predict-time GHR
             s.ghr[tid] = chkpt_ghr
@@ -331,40 +380,25 @@ class GshareCL(Component):
                 (chkpt_ghr << 1) | (1 if req.cPred_train_taken else 0)
             ) & s._ghr_mask
 
-            # Step 4: Release checkpoint
-            if bb_idx < s.chkpt.depth():
-                s.chkpt.release_head(tid)
-
-    def _do_squash_to(s, req):
-        """Bulk squash: restore GHR from checkpoint, invalidate from bb_idx to tail.
+    def _do_squash_to(s, req, slot_idx=0):
+        """Bulk squash: restore GHR from saved checkpoint data.
 
         Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
-        O(1) for prediction restart — read checkpoint, restore GHR,
-        update tail pointer.
 
-        When clone=True: read checkpoint at bb_idx, insert a copy after it
-        (for placeholder allocation). No GHR restore, no invalidation.
+        When clone=True: insert_after already buffered in combinational
+        _squash_to_req_method.  No squash, no GHR restore.
+        When clone=False: restore GHR from saved checkpoint data.
+        squash_to already buffered in combinational _squash_to_req_method.
         """
         tid = req.cPred_squash_to_tid
         bb_idx = req.cPred_squash_to_bb_idx
         if bb_idx < 0 or bb_idx >= s.chkpt.depth():
             return
 
-        # Clone mode: read checkpoint, insert copy after it
         if req.cPred_squash_to_clone:
-            entry = s.chkpt.get_by_index(bb_idx)
-            if not entry.valid:
-                return
-            s.chkpt.insert_after(
-                tid,
-                bb_idx,
-                GshareChkptEntry(valid=True, tid=tid, ghr=entry.ghr),
-            )
+            # Clone mode: no GHR restore, no squash
+            # insert_after already buffered in combinational phase
             return
 
-        # Normal squash_to: read checkpoint and restore GHR
-        entry = s.chkpt.get_by_index(bb_idx)
-        if entry.valid:
-            s.ghr[tid] = entry.ghr
-        # Invalidate all entries from bb_idx to tail
-        s.chkpt.squash_to(tid, bb_idx)
+        # Normal squash_to: restore GHR from saved checkpoint data
+        s.ghr[tid] = s._saved_chkpt_ghr[slot_idx]

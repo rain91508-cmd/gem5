@@ -215,7 +215,8 @@ class TestIPredCommit:
             iPred_commit_bb_idx=bb_idx,
         )
         ipred.commit_req(commit_req)
-        ipred.sim_tick()
+        ipred.sim_tick()  # Tick 1: up_ipred buffers release_head on ckpt_sram
+        ipred.sim_tick()  # Tick 2: up_storage_manager commits release_head
 
         # Checkpoint should be released
         assert ipred.ckpt_sram.head(0) == ipred.ckpt_sram.INVALID

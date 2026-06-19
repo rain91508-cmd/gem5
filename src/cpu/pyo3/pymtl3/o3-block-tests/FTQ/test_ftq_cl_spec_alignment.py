@@ -205,15 +205,21 @@ class TestPerThreadStorageManager:
         )
 
     def test_sm_head_valid_after_insert(self):
-        """After insert, sm.head[0] should be a valid index (>= 0).
+        """After insert, _head_valid[0] should be True (FTQ's head register
+        is updated immediately by up_ftq_sm, before SM commits the alloc).
+
+        Note: sm.head(tid) is stale by 1 cycle because SM push_back is
+        buffered and committed in the next cycle's @update_ff. Use FTQ's
+        own _head_valid[tid] which is set by up_ftq_sm on insert.
 
         Spec reference: Section 9.6 - head points to first entry after insert.
         """
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
         ftq.sim_tick()
-        assert ftq.sm.head(0) >= 0, (
-            "sm.head(0) should be a valid index after insert"
+        assert ftq._head_valid[0], (
+            "_head_valid[0] should be True after insert (head register "
+            "updated immediately by up_ftq_sm)"
         )
 
     def test_sm_count_after_one_insert(self):
@@ -407,13 +413,17 @@ class TestControlSignalPriority:
 
         Spec reference: Section 2.10 - priority: squash > insert.
 
-        In the current implementation, insert is processed in Phase 4
-        after control signals in Phase 2. When squash is pending for a tid,
-        the insert is skipped entirely.
+        In the current implementation, up_ftq_sm processes control signals
+        (squash/reset_state) first, then checks _squash_or_reset_tids before
+        processing insert. If the tid was squashed, the insert is skipped.
 
-        We verify this by checking sm.count[0]: if the insert was
-        processed, sm.count[0] would be 1. If squash correctly takes
-        priority, sm.count[0] should remain 0.
+        We verify this by checking _ftq_count[0]: if the insert was
+        processed, _ftq_count[0] would be 1. If squash correctly takes
+        priority, _ftq_count[0] should remain 0.
+
+        Note: sm.count(tid) is stale by 1 cycle (SM allocs committed in
+        next cycle's @update_ff), so we use _ftq_count[tid] which is
+        updated immediately by up_ftq_sm.
         """
         ftq = make_ftq()
         ftq.insert(
@@ -426,10 +436,11 @@ class TestControlSignalPriority:
         ftq.sim_tick()
 
         # Spec: insert not processed when squash is pending,
-        # so sm.count[0] should remain 0
-        assert ftq.sm.count(0) == 0, (
-            "Insert should not increment sm.count when squash is pending "
-            "(priority: squash > insert)."
+        # so _ftq_count[0] should remain 0
+        assert ftq._ftq_count[0] == 0, (
+            "Insert should not increment _ftq_count when squash is pending "
+            "(priority: squash > insert). up_ftq_sm now checks "
+            "_squash_or_reset_tids before processing insert."
         )
 
 

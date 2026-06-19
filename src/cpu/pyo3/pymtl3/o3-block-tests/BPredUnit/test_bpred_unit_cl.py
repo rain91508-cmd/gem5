@@ -401,7 +401,8 @@ class TestSquash:
             bpu_squash_tid=0,
         )
         bpu.squash_req(squash_req)
-        bpu.sim_tick()
+        bpu.sim_tick()  # Tick 1: up_commit_fsm buffers squash_to on StorageManager
+        bpu.sim_tick()  # Tick 2: up_storage_manager commits squash_to
 
         # Only the anchor entry should remain
         assert _count_entries(bpu.hist_buf) == 1
@@ -502,7 +503,8 @@ class TestUpdate:
             bpu_update_tid=0,
         )
         bpu.update_req(update_req)
-        bpu.sim_tick()
+        bpu.sim_tick()  # Tick 1: up_commit_fsm processes FSM → buffers release_head
+        bpu.sim_tick()  # Tick 2: up_storage_manager commits release_head
 
         # Only the second entry should remain
         assert _count_entries(bpu.hist_buf) == 1
@@ -1208,7 +1210,8 @@ class TestBPUSquashTo:
                 bpu_squash_tid=0,
             )
         )
-        bpu.sim_tick()
+        bpu.sim_tick()  # Tick 1: up_commit_fsm buffers squash_to on StorageManager
+        bpu.sim_tick()  # Tick 2: up_storage_manager commits squash_to
 
         # Only the anchor entry should remain
         assert _count_entries(bpu.hist_buf) == 1

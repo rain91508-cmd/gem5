@@ -97,13 +97,13 @@ class TestRASPush:
         ras.sim_tick()
         # Checkpoint should exist at the returned hist_idx
         ckpt = ras.ckpt_sram.get_by_index(resp.ras_push_bb_idx)
-        assert ckpt["valid"] is True
-        assert ckpt["tid"] == 0
-        assert ckpt["pushed"] is True
-        assert ckpt["poped"] is False
+        assert ckpt.valid is True
+        assert ckpt.tid == 0
+        assert ckpt.pushed is True
+        assert ckpt.poped is False
         # PRE-push state: tos was 0, used was 0
-        assert ckpt["tos"] == 0
-        assert ckpt["used"] == 0
+        assert ckpt.tos == 0
+        assert ckpt.used == 0
 
 
 # ===========================================================================
@@ -292,7 +292,7 @@ class TestRASCommit:
         ras.sim_tick()
         # Verify checkpoint is valid
         ckpt = ras.ckpt_sram.get_by_index(hist_idx)
-        assert ckpt["valid"] is True
+        assert ckpt.valid is True
         # Commit
         commit_req = RASCommitReq(
             ras_commit_valid=True,
@@ -303,7 +303,7 @@ class TestRASCommit:
         ras.sim_tick()
         # Checkpoint should be invalidated
         ckpt = ras.ckpt_sram.get_by_index(hist_idx)
-        assert ckpt["valid"] is False
+        assert ckpt.valid is False
 
     def test_commit_preserves_ras_state(self):
         """Commit should not change the RAS stack state."""

@@ -130,6 +130,93 @@ def up_state():
 
 **重要**: 多个 `@update_ff` 块**不能**互相读取对方 `<<=` 的结果。如果 CL 的 `@update_ff` 分多个 phase(后一个读前一个的状态),RTL 中必须合并成 `@update` 组合链。
 
+### CL 5-Layer Design Pattern
+
+CL components follow a strict 5-layer decomposition.  Each layer has a distinct responsibility,
+variable naming convention, and execution phase.  Violating these boundaries is the #1 source
+of CL timing bugs.
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ Layer 1: Callee methods (combinational, called by test/blocks)│
+│   Stores into: pending_* variables                           │
+│   Reads from:  state_* variables only                        │
+│   rdy() guard: checks pending_* slot availability            │
+├──────────────────────────────────────────────────────────────┤
+│ Layer 2-4: @update_once blocks (run in update phase)         │
+│                                                              │
+│   Layer 2 (input processing):  pending_* → next_*            │
+│   Layer 3 (intermediate):      next_*    → next_*            │
+│   Layer 4 (caller):            pending_*/next_* → ext calls  │
+├──────────────────────────────────────────────────────────────┤
+│ Layer 5: @update_ff block (runs at clock edge)               │
+│   s.reset: clears all state_* variables                      │
+│   Normal:  commits next_* → state_* ( <<= or direct write )  │
+│   No interface calls, no complex logic                       │
+└──────────────────────────────────────────────────────────────┘
+```
+
+**Key timing** (CL mode: `@update_ff` runs before `@update_once`):
+
+1. **Cycle N, @update_ff phase** → Layer 5 commits previous layers' `next_*` → `state_*`
+2. **Cycle N, @update_once phase** → Layers 2-4 read committed `state_*`, write new `pending_*`/`next_*`
+3. **Cycle N, combinational** → Layer 1 (callee methods) stores into `pending_*`
+4. **Cycle N+1, @update_ff phase** → Layer 5 commits this cycle's `next_*`
+
+**Constraint pattern** — each `@update_once` block must declare its dependencies:
+
+```python
+# Layer 2 (input processing): runs after callee methods store pending_*
+@update_once
+def up_process():
+    if s.pending_req is not None:
+        s.next_val = s.pending_req + 1
+        s.pending_req = None          # consumed
+
+s.add_constraints(
+    M(s.recv_req) < U(up_process),   # recv stores before process reads
+    M(s.recv_req.rdy) < U(up_process),
+)
+
+# Layer 4 (caller): runs after its input dependencies
+@update_once
+def up_caller():
+    if s.next_val is not None:
+        s.send(s.next_val)
+        s.next_val = None
+
+s.add_constraints(
+    U(up_process) < U(up_caller),    # process produces before caller consumes
+)
+
+# Layer 5 (state commit): no interface calls, no complex logic
+@update_ff
+def up_state():
+    if s.reset:
+        s.state_val = 0
+    else:
+        s.state_val <<= s.next_val   # or s.state_val = s.next_val
+```
+
+**Variable naming conventions:**
+
+| Prefix | Written by | Read by | Persistence |
+|--------|-----------|---------|-------------|
+| `pending_*` | Callee methods (Layer 1) | @update_once (Layers 2-4) | 1 cycle (until consumed) |
+| `next_*`    | @update_once (Layers 2-3) | @update_ff (Layer 5) | 1 cycle (committed at clock edge) |
+| `state_*`   | @update_ff (Layer 5) | Callee methods, @update_once | Across cycles |
+
+**Common violations:**
+
+| Violation | Symptom | Fix |
+|-----------|---------|-----|
+| Callee writes `state_*` | Persistent state modified outside @update_ff | Buffer through `pending_*` |
+| @update_once calls external interface without constraint | Interface call order non-deterministic | Add `M(callee) < U(update_once)` |
+| @update_ff contains interface calls | @update_ff ordering undefined across components | Move to @update_once caller |
+| @update_ff has complex processing | RTL conversion harder, timing unclear | Move to processing @update_once |
+| Multiple layers in one @update_once | Dependency ordering lost | Split into separate @update_once + constraints |
+
+
 ### CL Pending Buffer 模式
 
 这是CL建模中最核心的模式。所有跨组件的状态修改请求都应通过pending buffer传递。
