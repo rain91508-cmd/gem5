@@ -94,7 +94,8 @@ class TestTAGELookup:
             cPred_lookup_tid=0,
         )
         resp = t.lookup_req(req)
-        t.sim_tick()
+        t.sim_tick()  # @update_once processes pending → _next_chkpt
+        t.sim_tick()  # @update_ff commits _next_chkpt → state
         # A checkpoint should have been allocated
         assert t.chkpt.head(0) != t.chkpt.INVALID
         # The checkpoint should store the current GHR (0) and path_hist (0)
@@ -121,7 +122,8 @@ class TestTAGEUpdateHist:
             cPred_update_hist_taken=True,
         )
         t.update_hist_req(req)
-        t.sim_tick()
+        t.sim_tick()  # @update_once processes pending → _next_ghr, _next_path_hist
+        t.sim_tick()  # @update_ff commits _next_* → state
         # GHR was 0, shifted left | 1 = 1
         assert t.ghr[0] == 1
 
@@ -135,7 +137,8 @@ class TestTAGEUpdateHist:
             cPred_update_hist_taken=True,
         )
         t.update_hist_req(req)
-        t.sim_tick()
+        t.sim_tick()  # @update_once processes pending → _next_ghr, _next_path_hist
+        t.sim_tick()  # @update_ff commits _next_* → state
         # Path history should have been shifted and updated with PC bits
         # path_hist = (path_hist << 1) | ((pc >> inst_shift) & 1)
         expected = (0 << 1) | ((0x100 >> 2) & 1)
@@ -160,12 +163,16 @@ class TestTAGESquash:
             cPred_lookup_tid=0,
         )
         resp = t.lookup_req(lookup_req)
-        t.sim_tick()  # commit deferred checkpoint allocation
+        t.sim_tick()  # @update_once processes lookup → _next_chkpt
+        t.sim_tick()  # @update_ff commits _next_chkpt → state
         bb_idx = resp.cPred_lookup_bb_idx
 
         # Mutate GHR and path_hist speculatively
+        # Must set both state and _next for 5-layer pattern
         t.ghr[0] = 0xFF
+        t._next_ghr[0] = 0xFF
         t.path_hist[0] = 0xFF
+        t._next_path_hist[0] = 0xFF
 
         # Squash should restore GHR and path_hist from checkpoint
         squash_req = CPredSquashToReq(
@@ -174,7 +181,8 @@ class TestTAGESquash:
             cPred_squash_to_bb_idx=bb_idx,
         )
         t.squash_to_req(squash_req)
-        t.sim_tick()
+        t.sim_tick()  # @update_once processes squash → _next_ghr, _next_path_hist
+        t.sim_tick()  # @update_ff commits _next_* → state
         assert t.ghr[0] == 0
         assert t.path_hist[0] == 0
 
@@ -187,7 +195,8 @@ class TestTAGESquash:
             cPred_lookup_tid=0,
         )
         resp = t.lookup_req(lookup_req)
-        t.sim_tick()
+        t.sim_tick()  # @update_once allocates checkpoint in _next_chkpt
+        t.sim_tick()  # @update_ff commits _next_chkpt → state
         bb_idx = resp.cPred_lookup_bb_idx
         assert t.chkpt.head(0) != t.chkpt.INVALID
 
@@ -197,7 +206,8 @@ class TestTAGESquash:
             cPred_squash_to_bb_idx=bb_idx,
         )
         t.squash_to_req(squash_req)
-        t.sim_tick()
+        t.sim_tick()  # @update_once processes squash → _next_chkpt
+        t.sim_tick()  # @update_ff commits _next_chkpt → state
         # Anchor entry is kept by squash_to; it will be released during commit
         assert t.chkpt.head(0) != t.chkpt.INVALID
 
@@ -223,8 +233,11 @@ class TestTAGETrainSquashed:
         )
         idx = resp.cPred_lookup_bb_idx
         # Speculatively update GHR and path_hist
+        # Must set both state and _next for 5-layer pattern
         t.ghr[0] = 0xFF
+        t._next_ghr[0] = 0xFF
         t.path_hist[0] = 0xFF
+        t._next_path_hist[0] = 0xFF
         # Train with squashed=True (corrective squash)
         t.train_req(
             CPredTrainReq(
@@ -237,7 +250,8 @@ class TestTAGETrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        t.sim_tick()
+        t.sim_tick()  # @update_once processes train → _next_ghr, _next_path_hist
+        t.sim_tick()  # @update_ff commits _next_* → state
         # GHR should be restored from checkpoint (0) then updated with correct direction
         # After restore: GHR=0, after replay taken: GHR = (0 << 1) | 1 = 1
         assert t.ghr[0] == 1
@@ -257,8 +271,11 @@ class TestTAGETrainSquashed:
             )
         )
         idx = resp.cPred_lookup_bb_idx
+        # Must set both state and _next for 5-layer pattern
         t.ghr[0] = 0xFF
+        t._next_ghr[0] = 0xFF
         t.path_hist[0] = 0xFF
+        t._next_path_hist[0] = 0xFF
         t.train_req(
             CPredTrainReq(
                 cPred_train_valid=True,
@@ -270,7 +287,8 @@ class TestTAGETrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        t.sim_tick()
+        t.sim_tick()  # @update_once processes train → _next_ghr
+        t.sim_tick()  # @update_ff commits _next_ghr → state
         # After restore: GHR=0, after replay not-taken: GHR = (0 << 1) | 0 = 0
         assert t.ghr[0] == 0
 
@@ -298,7 +316,8 @@ class TestTAGETrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        tage.sim_tick()
+        tage.sim_tick()  # @update_once processes train → _next_base_table
+        tage.sim_tick()  # @update_ff commits _next_base_table → state
         assert tage.base_table[base_idx] == counter_before
 
     def test_train_squashed_releases_checkpoint(self):
@@ -311,7 +330,8 @@ class TestTAGETrainSquashed:
                 cPred_lookup_tid=0,
             )
         )
-        t.sim_tick()
+        t.sim_tick()  # @update_once allocates checkpoint in _next_chkpt
+        t.sim_tick()  # @update_ff commits _next_chkpt → state
         idx = resp.cPred_lookup_bb_idx
         assert t.chkpt.head(0) != t.chkpt.INVALID
         t.train_req(
@@ -325,6 +345,7 @@ class TestTAGETrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        t.sim_tick()
+        t.sim_tick()  # @update_once processes train → _next_chkpt
+        t.sim_tick()  # @update_ff commits _next_chkpt → state
         # squash_to keeps the anchor; it will be released during commit
         assert t.chkpt.head(0) != t.chkpt.INVALID

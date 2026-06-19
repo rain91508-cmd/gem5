@@ -78,7 +78,8 @@ class TestGshareLookup:
             cPred_lookup_tid=0,
         )
         resp = g.lookup_req(req)
-        g.sim_tick()
+        g.sim_tick()  # @update_once processes pending → _next_chkpt
+        g.sim_tick()  # @update_ff commits _next_chkpt → state
         # A checkpoint should have been allocated
         assert g.chkpt.head(0) != g.chkpt.INVALID
         # The checkpoint should store the current GHR (0)
@@ -116,7 +117,8 @@ class TestGshareUpdateHist:
             cPred_update_hist_taken=True,
         )
         g.update_hist_req(req)
-        g.sim_tick()
+        g.sim_tick()  # @update_once processes pending → _next_ghr
+        g.sim_tick()  # @update_ff commits _next_ghr → state
         # GHR was 0, shifted left | 1 = 1
         assert g.ghr[0] == 1
 
@@ -124,7 +126,10 @@ class TestGshareUpdateHist:
         """On not-taken, GHR shifts left by 1 and LSB is set to 0."""
         g = make_gshare(ghr_width=4)
         # Set GHR to something non-zero first
+        # Must set both state and _next for 5-layer pattern
+        # (@update_ff overwrites state with _next before @update_once runs)
         g.ghr[0] = 0b1010
+        g._next_ghr[0] = 0b1010
         req = CPredUpdateHistReq(
             cPred_update_hist_valid=True,
             cPred_update_hist_pc=0x100,
@@ -132,7 +137,8 @@ class TestGshareUpdateHist:
             cPred_update_hist_taken=False,
         )
         g.update_hist_req(req)
-        g.sim_tick()
+        g.sim_tick()  # @update_once processes pending → _next_ghr
+        g.sim_tick()  # @update_ff commits _next_ghr → state
         # GHR was 0b1010, shifted left = 0b10100, masked to 4 bits = 0b0100
         assert g.ghr[0] == 0b0100
 
@@ -140,7 +146,9 @@ class TestGshareUpdateHist:
         """GHR is masked to ghr_width bits after shift."""
         g = make_gshare(ghr_width=4)
         # Set GHR to max value
+        # Must set both state and _next for 5-layer pattern
         g.ghr[0] = 0b1111
+        g._next_ghr[0] = 0b1111
         req = CPredUpdateHistReq(
             cPred_update_hist_valid=True,
             cPred_update_hist_pc=0x100,
@@ -148,7 +156,8 @@ class TestGshareUpdateHist:
             cPred_update_hist_taken=True,
         )
         g.update_hist_req(req)
-        g.sim_tick()
+        g.sim_tick()  # @update_once processes pending → _next_ghr
+        g.sim_tick()  # @update_ff commits _next_ghr → state
         # GHR was 0b1111, shifted left = 0b11110, | 1 = 0b11111, masked to 4 bits = 0b1111
         assert g.ghr[0] == 0b1111
 
@@ -173,14 +182,17 @@ class TestGshareTrain:
             cPred_train_taken=True,
         )
         g.train_req(req)
-        g.sim_tick()
+        g.sim_tick()  # @update_once processes pending → _next_counters
+        g.sim_tick()  # @update_ff commits _next_counters → state
         assert g.counters[idx] == 1
 
     def test_train_decrements_counter_on_not_taken(self):
         """On not-taken, counter is decremented (floored at 0)."""
         g = make_gshare()
         idx = ((0x100 >> 2) ^ 0) % 16
+        # Must set both state and _next for 5-layer pattern
         g.counters[idx] = 2
+        g._next_counters[idx] = 2
         req = CPredTrainReq(
             cPred_train_valid=True,
             cPred_train_pc=0x100,
@@ -188,7 +200,8 @@ class TestGshareTrain:
             cPred_train_taken=False,
         )
         g.train_req(req)
-        g.sim_tick()
+        g.sim_tick()  # @update_once processes pending → _next_counters
+        g.sim_tick()  # @update_ff commits _next_counters → state
         assert g.counters[idx] == 1
 
     def test_train_consumes_checkpoint(self):
@@ -201,7 +214,8 @@ class TestGshareTrain:
             cPred_lookup_tid=0,
         )
         resp = g.lookup_req(lookup_req)
-        g.sim_tick()
+        g.sim_tick()  # @update_once allocates checkpoint in _next_chkpt
+        g.sim_tick()  # @update_ff commits _next_chkpt → state
         bb_idx = resp.cPred_lookup_bb_idx
         assert g.chkpt.head(0) != g.chkpt.INVALID
 
@@ -214,7 +228,8 @@ class TestGshareTrain:
             cPred_train_bb_idx=bb_idx,
         )
         g.train_req(train_req)
-        g.sim_tick()
+        g.sim_tick()  # @update_once processes train → _next_chkpt
+        g.sim_tick()  # @update_ff commits _next_chkpt → state
         # Checkpoint should be consumed (released from head)
         assert g.chkpt.head(0) == g.chkpt.INVALID
 
@@ -237,11 +252,14 @@ class TestGshareSquash:
             cPred_lookup_tid=0,
         )
         resp = g.lookup_req(lookup_req)
-        g.sim_tick()  # commit deferred checkpoint allocation
+        g.sim_tick()  # @update_once processes lookup → _next_chkpt
+        g.sim_tick()  # @update_ff commits _next_chkpt → state
         bb_idx = resp.cPred_lookup_bb_idx
 
         # Mutate GHR speculatively
+        # Must set both state and _next for 5-layer pattern
         g.ghr[0] = 0b1111
+        g._next_ghr[0] = 0b1111
 
         # Squash should restore GHR from checkpoint
         squash_req = CPredSquashToReq(
@@ -250,7 +268,8 @@ class TestGshareSquash:
             cPred_squash_to_bb_idx=bb_idx,
         )
         g.squash_to_req(squash_req)
-        g.sim_tick()
+        g.sim_tick()  # @update_once processes squash → _next_ghr, _next_chkpt
+        g.sim_tick()  # @update_ff commits _next_* → state
         assert g.ghr[0] == 0
 
     def test_squash_releases_checkpoint(self):
@@ -262,7 +281,8 @@ class TestGshareSquash:
             cPred_lookup_tid=0,
         )
         resp = g.lookup_req(lookup_req)
-        g.sim_tick()
+        g.sim_tick()  # @update_once allocates checkpoint in _next_chkpt
+        g.sim_tick()  # @update_ff commits _next_chkpt → state
         bb_idx = resp.cPred_lookup_bb_idx
         assert g.chkpt.head(0) != g.chkpt.INVALID
 
@@ -272,7 +292,8 @@ class TestGshareSquash:
             cPred_squash_to_bb_idx=bb_idx,
         )
         g.squash_to_req(squash_req)
-        g.sim_tick()
+        g.sim_tick()  # @update_once processes squash → _next_chkpt
+        g.sim_tick()  # @update_ff commits _next_chkpt → state
         # Anchor entry is kept by squash_to; it will be released during commit
         assert g.chkpt.head(0) != g.chkpt.INVALID
 
@@ -298,7 +319,9 @@ class TestGshareTrainSquashed:
         )
         idx = resp.cPred_lookup_bb_idx
         # Speculatively update GHR to 0xFF
+        # Must set both state and _next for 5-layer pattern
         gshare.ghr[0] = 0xFF
+        gshare._next_ghr[0] = 0xFF
         # Train with squashed=True (corrective squash)
         gshare.train_req(
             CPredTrainReq(
@@ -311,7 +334,8 @@ class TestGshareTrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        gshare.sim_tick()
+        gshare.sim_tick()  # @update_once processes train → _next_ghr
+        gshare.sim_tick()  # @update_ff commits _next_ghr → state
         # GHR should be restored from checkpoint (0) then updated with correct direction
         # After restore: GHR=0, after replay taken: GHR = (0 << 1) | 1 = 1
         assert gshare.ghr[0] == 1
@@ -327,7 +351,9 @@ class TestGshareTrainSquashed:
             )
         )
         idx = resp.cPred_lookup_bb_idx
+        # Must set both state and _next for 5-layer pattern
         gshare.ghr[0] = 0xFF
+        gshare._next_ghr[0] = 0xFF
         gshare.train_req(
             CPredTrainReq(
                 cPred_train_valid=True,
@@ -339,7 +365,8 @@ class TestGshareTrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        gshare.sim_tick()
+        gshare.sim_tick()  # @update_once processes train → _next_ghr
+        gshare.sim_tick()  # @update_ff commits _next_ghr → state
         # After restore: GHR=0, after replay not-taken: GHR = (0 << 1) | 0 = 0
         assert gshare.ghr[0] == 0
 
@@ -370,7 +397,8 @@ class TestGshareTrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        gshare.sim_tick()
+        gshare.sim_tick()  # @update_once processes train → _next_counters
+        gshare.sim_tick()  # @update_ff commits _next_counters → state
         # Counter should NOT have changed
         assert gshare.counters[counter_idx] == counter_before
 
@@ -384,7 +412,8 @@ class TestGshareTrainSquashed:
                 cPred_lookup_tid=0,
             )
         )
-        gshare.sim_tick()
+        gshare.sim_tick()  # @update_once allocates checkpoint in _next_chkpt
+        gshare.sim_tick()  # @update_ff commits _next_chkpt → state
         idx = resp.cPred_lookup_bb_idx
         assert gshare.chkpt.head(0) != gshare.chkpt.INVALID
         gshare.train_req(
@@ -398,6 +427,7 @@ class TestGshareTrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        gshare.sim_tick()
+        gshare.sim_tick()  # @update_once processes train → _next_chkpt
+        gshare.sim_tick()  # @update_ff commits _next_chkpt → state
         # squash_to keeps the anchor; it will be released during commit
         assert gshare.chkpt.head(0) != gshare.chkpt.INVALID

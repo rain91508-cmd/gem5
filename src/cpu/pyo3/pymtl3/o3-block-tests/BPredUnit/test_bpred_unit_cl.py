@@ -223,7 +223,8 @@ class TestRAS:
         assert bpu.ras.tos[0] == 1
         assert bpu.ras.used[0] == 1
         # The pushed address should be pc+4 = 0x1004
-        bpu.sim_tick()  # commit pending stack writes
+        bpu.sim_tick()  # up_process: buffers stack write → _next_stack
+        bpu.sim_tick()  # up_ras: commits _next_stack → stack
         assert bpu.ras.stack[0][0] == 0x1004
 
     def test_predict_return_pops_ras(self):

@@ -118,10 +118,13 @@ class BimodalCL(Component):
             max_allocs_per_cycle=8,
         )
 
-        # --- Buffered operations for @update_ff (fixed-size arrays) ---
+        # --- Buffered operations for @update_once (fixed-size arrays) ---
         s._pu_type = [""] * max_pending_updates
         s._pu_req = [None] * max_pending_updates
         s._pu_count = 0
+
+        # --- Next-state wires (written by @update_once, committed by @update_ff) ---
+        s._next_counters = [0] * num_entries
 
         # --- Interfaces ---
         s.lookup_req = CalleeIfcCL(
@@ -146,27 +149,46 @@ class BimodalCL(Component):
         )
 
         # ------------------------------------------------------------------
-        # @update_ff — sequential state updates driven by sim_tick()
+        # @update_once — dispatch logic (Layer 4)
+        # ------------------------------------------------------------------
+
+        @update_once
+        def up_process():
+            """Dispatch pending operations (Layer 4)."""
+            # 1. Initialise _next_* from committed state
+            for i in range(s.num_entries):
+                s._next_counters[i] = s.counters[i]
+
+            # 2. Process all buffered operations
+            for i in range(s._pu_count):
+                op_type = s._pu_type[i]
+                req = s._pu_req[i]
+                if op_type == "train":
+                    s._do_train(req)
+                elif op_type == "squash_to":
+                    s._do_squash_to(req)
+            s._pu_count = 0
+
+        s.up_process = up_process
+
+        # ------------------------------------------------------------------
+        # @update_ff — state commit (Layer 5)
         # ------------------------------------------------------------------
 
         @update_ff
         def up_bimodal():
             if s.reset:
-                # Reset all state
                 s.counters = [0] * s.num_entries
                 s._pu_count = 0
             else:
-                # StorageManager's @update_ff auto-commits pending allocs
-                # before this block runs (no explicit commit needed).
-                # Process all buffered operations
-                for i in range(s._pu_count):
-                    op_type = s._pu_type[i]
-                    req = s._pu_req[i]
-                    if op_type == "train":
-                        s._do_train(req)
-                    elif op_type == "squash_to":
-                        s._do_squash_to(req)
-                s._pu_count = 0
+                # Commit _next_* → state_*
+                for i in range(s.num_entries):
+                    s.counters[i] = s._next_counters[i]
+                # NOTE: Layer 5 (@update_ff) MUST NOT clear _pu_count here.
+                # Layer 4 (@update_once) already handles clearing _pu_count
+                # after processing.  Clearing here would destroy pending
+                # operations set by CalleeIfcCL methods between ticks, since
+                # @update_ff runs BEFORE @update_once in the CL schedule.
 
         s.up_bimodal = up_bimodal
 
@@ -263,7 +285,7 @@ class BimodalCL(Component):
             s._pu_count += 1
 
     # ------------------------------------------------------------------
-    # @update_ff implementations
+    # @update_once implementations (write to _next_*)
     # ------------------------------------------------------------------
 
     def checkpoint_count(s, tid):
@@ -278,29 +300,15 @@ class BimodalCL(Component):
         return count
 
     def _do_train(s, req):
-        """Train counter table and consume checkpoint.
-
-        When squashed=True (corrective squash):
-          1. DO NOT update counter tables
-          (release_head already buffered in combinational _train_req_method)
-
-        When squashed=False (commit):
-          1. Train counter tables with ground-truth direction
-          (release_head already buffered in combinational _train_req_method)
-        """
+        """Train counter table (writes to _next_counters)."""
         if not req.cPred_train_squashed:
-            # Normal commit: update counter
             idx = s._compute_index(req.cPred_train_pc)
-            counter = s.counters[idx]
+            counter = s._next_counters[idx]
             if req.cPred_train_taken:
-                s.counters[idx] = min(counter + 1, 3)
+                s._next_counters[idx] = min(counter + 1, 3)
             else:
-                s.counters[idx] = max(counter - 1, 0)
+                s._next_counters[idx] = max(counter - 1, 0)
 
     def _do_squash_to(s, req):
-        """Bulk squash: no-op in @update_ff.
-
-        Bimodal has no GHR to restore.  squash_to was already buffered
-        in combinational _squash_to_req_method.
-        """
+        """Bulk squash: no-op. squash_to already buffered in Layer 1."""
         pass

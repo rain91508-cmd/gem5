@@ -312,10 +312,13 @@ class TestPreloadBuffer:
         inst = make_addi_inst()
         req = make_fetch_req([inst])
         dut.fetch_from(req)
+        # Tick 1: @update_once processes pending_fetch → _next_pb (instruction in _next_pb)
         dut.sim_tick()
-        # After tick, instruction should be in preload buffer (or decoded)
-        # With no rename stall and DR buffer not full, it gets decoded
-        # and moved to DR buffer. Check that the instruction was processed.
+        # Tick 2: @update_ff commits _next_pb → pb state. @update_once decodes pb→_next_dr
+        dut.sim_tick()
+        # Tick 3: @update_ff commits _next_dr → dr state
+        dut.sim_tick()
+        # After ticks, instruction should be decoded and moved to DR buffer
         assert dut.get_preload_count(0) == 0  # consumed by decode
         assert dut.get_dr_count(0) == 1  # moved to DR buffer
 
@@ -331,6 +334,8 @@ class TestPreloadBuffer:
         inst = make_addi_inst()
         req = make_fetch_req([inst])
         dut.fetch_from(req)
+        dut.sim_tick()
+        # Commit pending PB push (Layer 4 → Layer 5)
         dut.sim_tick()
         # Preload buffer should hold the instruction
         assert dut.get_preload_count(0) == 1
@@ -348,11 +353,15 @@ class TestPreloadBuffer:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending PB push (Layer 4 → Layer 5)
+        dut.sim_tick()
         assert dut.get_preload_count(0) == 1
 
         # Unblock rename
         bc = make_backward_ctrl(bc_rename_unblock=[True])
         dut.backward_ctrl(bc)
+        dut.sim_tick()
+        # Commit pending PB pop and DR push (Layer 4 → Layer 5)
         dut.sim_tick()
         # Instruction should be decoded and moved to DR buffer
         assert dut.get_preload_count(0) == 0
@@ -366,7 +375,7 @@ class TestPreloadBuffer:
         dut.backward_ctrl(bc)
         dut.sim_tick()
 
-        # Push instructions
+        # Push instructions (batch of 3 — direct PB push works for batch now)
         insts = [make_addi_inst(seqnum=i+1) for i in range(3)]
         req = make_fetch_req(insts)
         dut.fetch_from(req)
@@ -376,6 +385,8 @@ class TestPreloadBuffer:
         # Commit squash
         bc = make_backward_ctrl(bc_fetch_squash=[True])
         dut.backward_ctrl(bc)
+        dut.sim_tick()
+        # Commit pending PB flush
         dut.sim_tick()
         assert dut.get_preload_count(0) == 0
 
@@ -476,6 +487,8 @@ class TestDecodeRenameBuffer:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending DR push (Layer 4 → Layer 5)
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 1
 
     def test_dr_buffer_count_increments(self):
@@ -487,6 +500,8 @@ class TestDecodeRenameBuffer:
             req = make_fetch_req([inst])
             dut.fetch_from(req)
             dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 3
 
     def test_dr_buffer_flush_on_squash(self):
@@ -496,11 +511,15 @@ class TestDecodeRenameBuffer:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 1
 
         # Commit squash
         bc = make_backward_ctrl(bc_fetch_squash=[True])
         dut.backward_ctrl(bc)
+        dut.sim_tick()
+        # Commit pending DR flush
         dut.sim_tick()
         assert dut.get_dr_count(0) == 0
 
@@ -513,6 +532,8 @@ class TestDecodeRenameBuffer:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
         assert dut._dr_count[0] > 0
 
     def test_dr_buffer_not_full(self):
@@ -524,6 +545,8 @@ class TestDecodeRenameBuffer:
             req = make_fetch_req([inst])
             dut.fetch_from(req)
             dut.sim_tick()
+        # Commit pending DR pushes
+        dut.sim_tick()
         # DR buffer should be at or near capacity
         assert dut._dr_count[0] >= 4
 
@@ -542,6 +565,8 @@ class TestDecodeRenameBuffer:
         dut.fetch_from(req1)
         dut.sim_tick()
 
+        # Commit pending DR pushes
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 1
         assert dut.get_dr_count(1) == 1
 
@@ -566,6 +591,8 @@ class TestThreadSelection:
         inst = make_addi_inst()
         req = make_fetch_req([inst])
         dut.fetch_from(req)
+        dut.sim_tick()
+        # Commit pending DR push
         dut.sim_tick()
         # Instruction should be decoded (thread was selected)
         assert dut.get_dr_count(0) == 1
@@ -602,6 +629,8 @@ class TestThreadSelection:
         # After selection, rr_ptr advances to 1
         # Second tick: rr_ptr=1, selects thread 1
         # Both threads should have been decoded
+        # Commit pending DR pushes
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 1 or dut.get_dr_count(1) == 1
 
     def test_skip_thread_with_rename_stall(self):
@@ -642,12 +671,16 @@ class TestThreadSelection:
             req = make_fetch_req([inst])
             dut.fetch_from(req)
             dut.sim_tick()
+        # Commit pending DR pushes
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 2
 
         # Send another instruction — DR buffer is full
         inst = make_addi_inst(seqnum=3, pc=0x1008)
         req = make_fetch_req([inst])
         dut.fetch_from(req)
+        dut.sim_tick()
+        # Commit pending PB push
         dut.sim_tick()
         # Preload buffer should hold the instruction since DR is full
         assert dut.get_preload_count(0) >= 1
@@ -721,6 +754,8 @@ class TestInstructionDecode:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
 
         # Check that DR buffer has the decoded instruction
         assert dut.get_dr_count(0) == 1
@@ -744,6 +779,8 @@ class TestInstructionDecode:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
 
         assert dut.get_dr_count(0) == 1
         dr_idx = dut._dr_head[0]
@@ -761,6 +798,8 @@ class TestInstructionDecode:
         inst = make_addi_inst()
         req = make_fetch_req([inst])
         dut.fetch_from(req)
+        dut.sim_tick()
+        # Commit pending DR push
         dut.sim_tick()
 
         assert dut.get_dr_count(0) == 1
@@ -786,6 +825,8 @@ class TestInstructionDecode:
         )
         req = make_fetch_req([inst])
         dut.fetch_from(req)
+        dut.sim_tick()
+        # Commit pending DR push
         dut.sim_tick()
 
         assert dut.get_dr_count(0) == 1
@@ -816,6 +857,8 @@ class TestInstructionDecode:
         )
         req = make_fetch_req([inst])
         dut.fetch_from(req)
+        dut.sim_tick()
+        # Commit pending DR push
         dut.sim_tick()
 
         assert dut.get_dr_count(0) == 1
@@ -881,6 +924,8 @@ class TestInstructionDecode:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
 
         assert dut.get_dr_count(0) == 1
         dr_idx = dut._dr_head[0]
@@ -908,9 +953,10 @@ class TestEarlyMispredict:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
-
-        # Thread should be in Squashing state
+        # Thread should be in Squashing state (next-state, set in @update_once)
         assert dut.get_status(0) == DecodeStatus.Squashing
+        # Commit pending flush ops before checking buffer state
+        dut.sim_tick()
         # DR buffer should be empty (flushed)
         assert dut.get_dr_count(0) == 0
         # Preload buffer should be empty (flushed)
@@ -972,6 +1018,8 @@ class TestEarlyMispredict:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
 
         # Should NOT detect mispredict
         assert dut.get_status(0) != DecodeStatus.Squashing
@@ -1012,6 +1060,8 @@ class TestEarlyMispredict:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending flush
+        dut.sim_tick()
 
         # Preload buffer should be flushed
         assert dut.get_preload_count(0) == 0
@@ -1024,6 +1074,8 @@ class TestEarlyMispredict:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 1
 
         # Now send a mispredicted instruction
@@ -1031,7 +1083,10 @@ class TestEarlyMispredict:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
-
+        # Thread should be Squashing and flush ops pending
+        assert dut.get_status(0) == DecodeStatus.Squashing
+        # Commit pending DR flush
+        dut.sim_tick()
         # DR buffer should be flushed
         assert dut.get_dr_count(0) == 0
 
@@ -1127,6 +1182,8 @@ class TestEarlyMispredict:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
 
         # Should not squash
         assert dut.get_status(0) != DecodeStatus.Squashing
@@ -1190,6 +1247,10 @@ class TestSquashFromCommit:
         bc = make_backward_ctrl(bc_fetch_squash=[True])
         dut.backward_ctrl(bc)
         dut.sim_tick()
+        # Thread should be Squashing (next-state)
+        assert dut.get_status(0) == DecodeStatus.Squashing
+        # Commit pending flushes
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 0
         assert dut.get_preload_count(0) == 0
 
@@ -1214,6 +1275,8 @@ class TestSquashFromCommit:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 1
 
         # Send another instruction AND commit squash in same cycle
@@ -1223,10 +1286,13 @@ class TestSquashFromCommit:
         dut.fetch_from(req2)
         dut.backward_ctrl(bc)
         dut.sim_tick()
+        # Thread should be Squashing (next-state)
+        assert dut.get_status(0) == DecodeStatus.Squashing
+        # Commit pending flush
+        dut.sim_tick()
 
         # DR buffer should be flushed
         assert dut.get_dr_count(0) == 0
-        assert dut.get_status(0) == DecodeStatus.Squashing
 
     def test_commit_squash_multi_thread(self):
         """Commit squash only affects the specified thread."""
@@ -1248,6 +1314,8 @@ class TestSquashFromCommit:
         # Squash only thread 0
         bc = make_backward_ctrl(num_threads=2, bc_fetch_squash=[True, False])
         dut.backward_ctrl(bc)
+        dut.sim_tick()
+        # Commit pending flush
         dut.sim_tick()
 
         assert dut.get_dr_count(0) == 0
@@ -1316,6 +1384,8 @@ class TestBackpressure:
         bc = make_backward_ctrl(bc_rename_unblock=[True])
         dut.backward_ctrl(bc)
         dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
 
         # Instruction should now be decoded
         assert dut.get_dr_count(0) == 1
@@ -1379,6 +1449,8 @@ class TestBackpressure:
         bc = make_backward_ctrl(bc_rename_unblock=[True])
         dut.backward_ctrl(bc)
         dut.sim_tick()
+        # Commit pending DR pushes
+        dut.sim_tick()
         # Instructions should be decoded
         assert dut.get_dr_count(0) > 0
 
@@ -1398,6 +1470,8 @@ class TestFullPipeline:
         inst = make_addi_inst(seqnum=1, pc=0x1000)
         req = make_fetch_req([inst])
         dut.fetch_from(req)
+        dut.sim_tick()
+        # Commit pending DR push
         dut.sim_tick()
 
         # Instruction should be in DR buffer
@@ -1426,6 +1500,8 @@ class TestFullPipeline:
         # Cycle 2: Unblock rename
         bc = make_backward_ctrl(bc_rename_unblock=[True])
         dut.backward_ctrl(bc)
+        dut.sim_tick()
+        # Commit pending DR push
         dut.sim_tick()
         # Now decoded
         assert dut.get_dr_count(0) == 1
@@ -1458,6 +1534,8 @@ class TestFullPipeline:
         bc = make_backward_ctrl(num_threads=2, bc_rename_unblock=[True, True])
         dut.backward_ctrl(bc)
         dut.sim_tick()
+        # Commit pending DR pushes
+        dut.sim_tick()
 
         # At least one thread should have been decoded
         total_decoded = dut.get_dr_count(0) + dut.get_dr_count(1)
@@ -1484,6 +1562,8 @@ class TestFullPipeline:
         bc = make_backward_ctrl(bc_rename_unblock=[True])
         dut.backward_ctrl(bc)
         dut.sim_tick()
+        # Commit pending DR pushes
+        dut.sim_tick()
 
         # Some instructions should be decoded
         assert dut.get_dr_count(0) > 0
@@ -1497,6 +1577,8 @@ class TestFullPipeline:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 1
 
         # Commit squash
@@ -1504,6 +1586,8 @@ class TestFullPipeline:
         dut.backward_ctrl(bc)
         dut.sim_tick()
         assert dut.get_status(0) == DecodeStatus.Squashing
+        # Commit pending flush
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 0
 
         # Next cycle: Squashing → Running/Idle
@@ -1514,6 +1598,8 @@ class TestFullPipeline:
         inst2 = make_addi_inst(seqnum=2, pc=0x2000)
         req2 = make_fetch_req([inst2])
         dut.fetch_from(req2)
+        dut.sim_tick()
+        # Commit pending DR push
         dut.sim_tick()
         assert dut.get_dr_count(0) == 1
 
@@ -1529,13 +1615,14 @@ class TestFullPipeline:
         dut.fetch_from(req)
         dut.sim_tick()
 
-        # Cycle N: Squashing state, buffers flushed
+        # Cycle N: Squashing state (next-state), buffers flushed (pending)
         assert dut.get_status(0) == DecodeStatus.Squashing
+        # Squash signals driven (set in Phase 3, visible before Phase 5 reset)
+        assert dut._caller_decode_squash_to_fetch_req is not None
+        # Commit pending flush ops
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 0
         assert dut.get_preload_count(0) == 0
-
-        # Squash signals driven (request object persists after Phase 5)
-        assert dut._caller_decode_squash_to_fetch_req is not None
 
         # Cycle N+1: Squashing → Running/Idle
         dut.sim_tick()
@@ -1545,6 +1632,8 @@ class TestFullPipeline:
         inst2 = make_addi_inst(seqnum=2, pc=0x1004)
         req2 = make_fetch_req([inst2])
         dut.fetch_from(req2)
+        dut.sim_tick()
+        # Commit pending DR push
         dut.sim_tick()
         assert dut.get_dr_count(0) == 1
 
@@ -1568,6 +1657,8 @@ class TestFullPipeline:
         # Unblock
         bc = make_backward_ctrl(bc_rename_unblock=[True])
         dut.backward_ctrl(bc)
+        dut.sim_tick()
+        # Commit pending DR pushes
         dut.sim_tick()
 
         # All 3 should be decoded in one cycle (decode_width=4)
@@ -1620,6 +1711,8 @@ class TestFullPipeline:
         req1 = make_fetch_req([inst1])
         dut.fetch_from(req1)
         dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 1
 
         # Step 2: Decode a mispredicted instruction
@@ -1628,6 +1721,8 @@ class TestFullPipeline:
         dut.fetch_from(req2)
         dut.sim_tick()
         assert dut.get_status(0) == DecodeStatus.Squashing
+        # Commit pending flush
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 0  # DR buffer flushed
 
         # Step 3: Squashing → Running/Idle
@@ -1659,6 +1754,8 @@ class TestFullPipeline:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
 
         # Should not squash (not predicted taken, so no mispredict check)
         assert dut.get_status(0) != DecodeStatus.Squashing
@@ -1679,8 +1776,9 @@ class TestFullPipeline:
         inst = make_addi_inst()
         req = make_fetch_req([inst])
         dut.fetch_from(req)
-        # After one tick, the instruction should be in the DR buffer
-        # (not still in the preload buffer)
+        # After one tick, instruction decoded (PB push direct, DR push pending)
+        dut.sim_tick()
+        # Commit pending DR push
         dut.sim_tick()
         assert dut.get_dr_count(0) == 1  # In DR buffer already
         assert dut.get_preload_count(0) == 0  # Not stuck in preload buffer
@@ -1787,12 +1885,16 @@ class TestDRBufferInterface:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 1
         # Pop via the interface
         pop_req = DecodeRenamePopReq(tid=0, count=1)
         resp = dut.dr_pop(pop_req)
         assert resp.count == 1
         assert len(resp.insts) == 1
+        # Pop pending — commit via @update_ff
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 0
 
     def test_dr_tid_count_exposed(self):
@@ -1803,6 +1905,8 @@ class TestDRBufferInterface:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
         assert dut.get_dr_tid_count(0) == 1
 
     def test_dr_tid_not_empty_exposed(self):
@@ -1812,6 +1916,8 @@ class TestDRBufferInterface:
         inst = make_addi_inst()
         req = make_fetch_req([inst])
         dut.fetch_from(req)
+        dut.sim_tick()
+        # Commit pending DR push
         dut.sim_tick()
         assert dut.get_dr_tid_not_empty(0) is True
 
@@ -1825,6 +1931,8 @@ class TestDRBufferInterface:
             req = make_fetch_req([inst])
             dut.fetch_from(req)
             dut.sim_tick()
+        # Commit pending DR pushes
+        dut.sim_tick()
         assert dut.get_dr_tid_not_full(0) is False
 
     def test_rename_width_limits_pop(self):
@@ -1836,11 +1944,15 @@ class TestDRBufferInterface:
             req = make_fetch_req([inst])
             dut.fetch_from(req)
             dut.sim_tick()
+        # Commit pending DR pushes
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 4
         # Pop with count=4, but rename_width=2 should limit to 2
         pop_req = DecodeRenamePopReq(tid=0, count=4)
         resp = dut.dr_pop(pop_req)
         assert resp.count == 2
+        # Commit pending DR pops
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 2
 
 
@@ -1859,6 +1971,8 @@ class TestNewFields:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
         dr_idx = dut._dr_head[0]
         dr_inst = dut._dr_data[dr_idx]
         # ADDI: op_class should be IntAluOp (1)
@@ -1872,6 +1986,8 @@ class TestNewFields:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
         dr_idx = dut._dr_head[0]
         dr_inst = dut._dr_data[dr_idx]
         assert dr_inst.dr_inst_can_issue is True
@@ -1884,6 +2000,8 @@ class TestNewFields:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
         dr_idx = dut._dr_head[0]
         dr_inst = dut._dr_data[dr_idx]
         assert dr_inst.dr_inst_can_issue is False
@@ -1895,6 +2013,8 @@ class TestNewFields:
         inst = make_addi_inst()
         req = make_fetch_req([inst])
         dut.fetch_from(req)
+        dut.sim_tick()
+        # Commit pending DR push
         dut.sim_tick()
         dr_idx = dut._dr_head[0]
         dr_inst = dut._dr_data[dr_idx]
@@ -1920,6 +2040,8 @@ class TestSquashedInstruction:
         squashed.fd_inst_squashed = True
         req = make_fetch_req([normal, squashed])
         dut.fetch_from(req)
+        dut.sim_tick()
+        # Commit pending DR push
         dut.sim_tick()
         # Only the non-squashed instruction should be in DR buffer
         assert dut.get_dr_count(0) == 1

@@ -396,6 +396,39 @@ class DecodeCL(Component):
         s._pending_reset_stage = False
 
         # ===================================================================
+        # Pending Preload Buffer (PB) operation buffers
+        # Written by @update_once, consumed by @update_ff
+        # ===================================================================
+
+        # Pending PB push operations (at most 1 per thread per cycle)
+        s._pending_pb_push_tid = [0] * max_threads
+        s._pending_pb_push_inst = [None] * max_threads
+        s._pending_pb_push_valid = [False] * max_threads
+        # Pending PB pop operations (multiple pops per cycle tracked by count)
+        s._pending_pb_pop_count = [0] * max_threads
+        s._pending_pb_pop_valid = [False] * max_threads
+        # Pending PB flush operations
+        s._pending_pb_flush_tid = [0] * max_threads
+        s._pending_pb_flush_valid = [False] * max_threads
+
+        # ===================================================================
+        # Pending Decode-to-Rename (DR) buffer operation buffers
+        # Written by @update_once or CalleeIfcCL, consumed by @update_ff
+        # ===================================================================
+
+        # Pending DR push operations
+        s._pending_dr_push_tid = [0] * max_threads
+        s._pending_dr_push_inst = [None] * max_threads
+        s._pending_dr_push_valid = [False] * max_threads
+        # Pending DR pop operations (from _dr_pop_method CalleeIfcCL)
+        s._pending_dr_pop_tid = [0] * max_threads
+        s._pending_dr_pop_count = [0] * max_threads
+        s._pending_dr_pop_valid = [False] * max_threads
+        # Pending DR flush operations
+        s._pending_dr_flush_tid = [0] * max_threads
+        s._pending_dr_flush_valid = [False] * max_threads
+
+        # ===================================================================
         # CallerIfcCL request buffers — written by @update_once,
         # dispatched with rdy() checks
         # ===================================================================
@@ -504,55 +537,51 @@ class DecodeCL(Component):
             s._pb_free_next[idx] = 0
 
         def _pb_push_tail(tid, inst):
-            """Push DynInstFetchDecode at thread's tail (Spec Section 2.1)."""
-            idx = _pb_alloc_index()
-            if idx == 0:
+            """Push an instruction to the preload buffer (direct state mutate).
+            
+            Directly mutates PB state for same-cycle visibility (Phase 2 → Phase 3).
+            Multiple calls within one @update_once cycle all take effect.
+            Returns True if capacity available.
+            """
+            if s._pb_count[tid] >= s._preload_buf_size:
                 return False
-            s._pb_data[idx] = inst
-            s._pb_valid[idx] = True
-            s._pb_next[idx] = 0
-            if s._pb_count[tid] > 0:
-                s._pb_next[s._pb_tail[tid]] = idx
-            else:
-                s._pb_head[tid] = idx
-            s._pb_tail[tid] = idx
-            s._pb_count[tid] += 1
+            idx = _pb_alloc_index()
+            if idx != 0:
+                s._pb_data[idx] = inst
+                s._pb_valid[idx] = True
+                s._pb_next[idx] = 0
+                if s._pb_count[tid] > 0:
+                    s._pb_next[s._pb_tail[tid]] = idx
+                else:
+                    s._pb_head[tid] = idx
+                s._pb_tail[tid] = idx
+                s._pb_count[tid] += 1
             return True
 
         def _pb_pop_head(tid):
-            """Pop DynInstFetchDecode from thread's head (Spec Section 2.1)."""
-            if s._pb_count[tid] == 0:
+            """Buffer a pop operation and return the Nth item (Layer 4).
+            
+            Uses pending pop count to correctly walk forward in the
+            committed linked list for same-cycle multi-pop visibility.
+            State mutation deferred to @update_ff (up_decode).
+            """
+            pending = s._pending_pb_pop_count[tid]
+            if s._pb_count[tid] <= pending:
                 return None
             idx = s._pb_head[tid]
-            inst = s._pb_data[idx]
-            s._pb_data[idx] = None
-            s._pb_valid[idx] = False
-            s._pb_head[tid] = s._pb_next[idx]
-            s._pb_next[idx] = 0
-            _pb_free_index(idx)
-            s._pb_count[tid] -= 1
-            if s._pb_count[tid] == 0:
-                s._pb_tail[tid] = 0
-            return inst
+            for _ in range(pending):
+                idx = s._pb_next[idx]
+            s._pending_pb_pop_count[tid] = pending + 1
+            s._pending_pb_pop_valid[tid] = True
+            return s._pb_data[idx]
 
         def _pb_flush_all(tid):
-            """Clear all entries for thread on squash (Spec Section 2.1).
-            Bounded iteration over the full preload buffer size — RTL
-            convertibility requires compile-time constant loop bounds.
+            """Buffer a PB flush operation (Layer 4 — writes to pending_*).
+            
+            State mutation deferred to @update_ff (up_decode).
             """
-            idx = s._pb_head[tid]
-            for _ in range(s._preload_buf_size):
-                if idx == 0:
-                    break
-                next_idx = s._pb_next[idx]
-                s._pb_data[idx] = None
-                s._pb_valid[idx] = False
-                s._pb_next[idx] = 0
-                _pb_free_index(idx)
-                idx = next_idx
-            s._pb_head[tid] = 0
-            s._pb_tail[tid] = 0
-            s._pb_count[tid] = 0
+            s._pending_pb_flush_tid[tid] = tid
+            s._pending_pb_flush_valid[tid] = True
 
         def _pb_not_empty(tid):
             return s._pb_count[tid] > 0
@@ -586,55 +615,50 @@ class DecodeCL(Component):
             s._dr_free_next[idx] = 0
 
         def _dr_push_tail(tid, inst):
-            """Push DynInstDecodeRename at thread's tail (Spec Section 2.2)."""
-            idx = _dr_alloc_index()
-            if idx == 0:
+            """Push a decoded instruction to DR buffer (direct state mutate).
+            
+            Directly mutates DR state for same-cycle multi-push visibility.
+            Multiple calls within one @update_once cycle all take effect.
+            Returns True if capacity available.
+            """
+            if s._dr_count[tid] >= s._decode_rename_buf_size:
                 return False
-            s._dr_data[idx] = inst
-            s._dr_valid[idx] = True
-            s._dr_next[idx] = 0
-            if s._dr_count[tid] > 0:
-                s._dr_next[s._dr_tail[tid]] = idx
-            else:
-                s._dr_head[tid] = idx
-            s._dr_tail[tid] = idx
-            s._dr_count[tid] += 1
+            idx = _dr_alloc_index()
+            if idx != 0:
+                s._dr_data[idx] = inst
+                s._dr_valid[idx] = True
+                s._dr_next[idx] = 0
+                if s._dr_count[tid] > 0:
+                    s._dr_next[s._dr_tail[tid]] = idx
+                else:
+                    s._dr_head[tid] = idx
+                s._dr_tail[tid] = idx
+                s._dr_count[tid] += 1
             return True
 
         def _dr_pop_head(tid):
-            """Pop DynInstDecodeRename from thread's head (Spec Section 2.2)."""
-            if s._dr_count[tid] == 0:
+            """Buffer a DR pop operation and return the next item (Layer 1/4).
+            
+            Uses pending pop count for same-cycle multi-pop visibility.
+            State mutation deferred to @update_ff (up_decode).
+            """
+            pending = s._pending_dr_pop_count[tid]
+            if s._dr_count[tid] <= pending:
                 return None
             idx = s._dr_head[tid]
-            inst = s._dr_data[idx]
-            s._dr_data[idx] = None
-            s._dr_valid[idx] = False
-            s._dr_head[tid] = s._dr_next[idx]
-            s._dr_next[idx] = 0
-            _dr_free_index(idx)
-            s._dr_count[tid] -= 1
-            if s._dr_count[tid] == 0:
-                s._dr_tail[tid] = 0
-            return inst
+            for _ in range(pending):
+                idx = s._dr_next[idx]
+            s._pending_dr_pop_count[tid] = pending + 1
+            s._pending_dr_pop_valid[tid] = True
+            return s._dr_data[idx]
 
         def _dr_flush_all(tid):
-            """Clear all entries for thread on squash (Spec Section 2.2).
-            Bounded iteration over the full decode-rename buffer size — RTL
-            convertibility requires compile-time constant loop bounds.
+            """Buffer a DR flush operation (Layer 4 — writes to pending_*).
+            
+            State mutation deferred to @update_ff (up_decode).
             """
-            idx = s._dr_head[tid]
-            for _ in range(s._decode_rename_buf_size):
-                if idx == 0:
-                    break
-                next_idx = s._dr_next[idx]
-                s._dr_data[idx] = None
-                s._dr_valid[idx] = False
-                s._dr_next[idx] = 0
-                _dr_free_index(idx)
-                idx = next_idx
-            s._dr_head[tid] = 0
-            s._dr_tail[tid] = 0
-            s._dr_count[tid] = 0
+            s._pending_dr_flush_tid[tid] = tid
+            s._pending_dr_flush_valid[tid] = True
 
         def _dr_not_empty(tid):
             return s._dr_count[tid] > 0
@@ -1380,6 +1404,17 @@ class DecodeCL(Component):
                 s._caller_decode_drain_sel_valid = False
                 s._caller_decode_drain_sel_req = None
                 s._pending_reset_stage = False
+
+                # Reset pending PB/DR operation buffers
+                for tid in range(s._max_threads):
+                    s._pending_pb_push_valid[tid] = False
+                    s._pending_pb_pop_valid[tid] = False
+                    s._pending_pb_pop_count[tid] = 0
+                    s._pending_pb_flush_valid[tid] = False
+                    s._pending_dr_push_valid[tid] = False
+                    s._pending_dr_pop_valid[tid] = False
+                    s._pending_dr_pop_count[tid] = 0
+                    s._pending_dr_flush_valid[tid] = False
             else:
                 # Process pending reset_stage
                 if s._pending_reset_stage:
@@ -1428,6 +1463,17 @@ class DecodeCL(Component):
                     s._pending_bc_valid = False
                     s._pending_bc = None
 
+                    # Reset pending PB/DR operation buffers
+                    for tid in range(s._max_threads):
+                        s._pending_pb_push_valid[tid] = False
+                        s._pending_pb_pop_valid[tid] = False
+                        s._pending_pb_pop_count[tid] = 0
+                        s._pending_pb_flush_valid[tid] = False
+                        s._pending_dr_push_valid[tid] = False
+                        s._pending_dr_pop_valid[tid] = False
+                        s._pending_dr_pop_count[tid] = 0
+                        s._pending_dr_flush_valid[tid] = False
+
                     # Reset CallerIfcCL buffers
                     s._caller_decode_to_rename_valid = False
                     s._caller_decode_to_rename_req = None
@@ -1444,6 +1490,84 @@ class DecodeCL(Component):
                 s._reg_wrote_to_time_buffer = s._next_wrote_to_time_buffer
                 s._reg_tid_sel = s._next_tid_sel
                 s._reg_tid_sel_valid = s._next_tid_sel_valid
+
+                # --- Process pending PB operations ---
+                for tid in range(s._max_threads):
+                    # Flush has highest priority
+                    if s._pending_pb_flush_valid[tid]:
+                        idx = s._pb_head[tid]
+                        for _ in range(s._preload_buf_size):
+                            if idx == 0:
+                                break
+                            next_idx = s._pb_next[idx]
+                            s._pb_data[idx] = None
+                            s._pb_valid[idx] = False
+                            s._pb_next[idx] = 0
+                            _pb_free_index(idx)
+                            idx = next_idx
+                        s._pb_head[tid] = 0
+                        s._pb_tail[tid] = 0
+                        s._pb_count[tid] = 0
+                        s._pending_pb_flush_valid[tid] = False
+                        s._pending_pb_push_valid[tid] = False
+                        s._pending_pb_pop_valid[tid] = False
+                        s._pending_pb_pop_count[tid] = 0
+
+                    # Pop
+                    if s._pending_pb_pop_valid[tid]:
+                        for _ in range(s._pending_pb_pop_count[tid]):
+                            idx = s._pb_head[tid]
+                            if idx == 0:
+                                break
+                            s._pb_data[idx] = None
+                            s._pb_valid[idx] = False
+                            s._pb_head[tid] = s._pb_next[idx]
+                            s._pb_next[idx] = 0
+                            _pb_free_index(idx)
+                            s._pb_count[tid] -= 1
+                            if s._pb_count[tid] == 0:
+                                s._pb_tail[tid] = 0
+                        s._pending_pb_pop_valid[tid] = False
+                        s._pending_pb_pop_count[tid] = 0
+
+                # --- Process pending DR operations ---
+                for tid in range(s._max_threads):
+                    # Flush has highest priority
+                    if s._pending_dr_flush_valid[tid]:
+                        idx = s._dr_head[tid]
+                        for _ in range(s._decode_rename_buf_size):
+                            if idx == 0:
+                                break
+                            next_idx = s._dr_next[idx]
+                            s._dr_data[idx] = None
+                            s._dr_valid[idx] = False
+                            s._dr_next[idx] = 0
+                            _dr_free_index(idx)
+                            idx = next_idx
+                        s._dr_head[tid] = 0
+                        s._dr_tail[tid] = 0
+                        s._dr_count[tid] = 0
+                        s._pending_dr_flush_valid[tid] = False
+                        s._pending_dr_push_valid[tid] = False
+                        s._pending_dr_pop_valid[tid] = False
+                        s._pending_dr_pop_count[tid] = 0
+
+                    # Pop
+                    if s._pending_dr_pop_valid[tid]:
+                        for _ in range(s._pending_dr_pop_count[tid]):
+                            idx = s._dr_head[tid]
+                            if idx == 0:
+                                break
+                            s._dr_data[idx] = None
+                            s._dr_valid[idx] = False
+                            s._dr_head[tid] = s._dr_next[idx]
+                            s._dr_next[idx] = 0
+                            _dr_free_index(idx)
+                            s._dr_count[tid] -= 1
+                            if s._dr_count[tid] == 0:
+                                s._dr_tail[tid] = 0
+                        s._pending_dr_pop_valid[tid] = False
+                        s._pending_dr_pop_count[tid] = 0
 
         # Expose update blocks
         s.up_dispatch = up_dispatch

@@ -106,15 +106,19 @@ class GshareCL(Component):
             max_squashes_per_cycle=2,
         )
 
-        # --- Buffered operations for @update_ff (fixed-size arrays) ---
+        # --- Buffered operations for @update_once (fixed-size arrays) ---
         s._pu_type = [""] * max_pending_updates
         s._pu_req = [None] * max_pending_updates
         s._pu_count = 0
 
         # Saved checkpoint data read during combinational phase
-        # (used in @update_ff to avoid ordering dependency with StorageManager)
+        # (used in @update_once to avoid ordering dependency with StorageManager)
         s._saved_chkpt_ghr = [0] * max_pending_updates
         s._saved_chkpt_entry = [None] * max_pending_updates
+
+        # --- Next-state wires (written by @update_once, committed by @update_ff) ---
+        s._next_counters = [0] * num_counters
+        s._next_ghr = [0] * num_threads
 
         # --- Interfaces ---
         s.lookup_req = CalleeIfcCL(
@@ -139,40 +143,64 @@ class GshareCL(Component):
         )
 
         # ------------------------------------------------------------------
-        # @update_ff — sequential state updates (driven by sim_tick/sim_reset)
+        # @update_once — dispatch logic (Layer 4)
+        # ------------------------------------------------------------------
+
+        @update_once
+        def up_process():
+            """Dispatch pending operations (Layer 4).
+
+            Runs after @update_ff in CL mode.  Initialises _next_* from
+            committed state, then processes buffered operations by writing
+            to _next_*.  @update_ff commits _next_* → state_* next cycle.
+            """
+            # 1. Initialise _next_* from committed state
+            for i in range(s.num_counters):
+                s._next_counters[i] = s.counters[i]
+            for tid in range(s.num_threads):
+                s._next_ghr[tid] = s.ghr[tid]
+
+            # 2. Process all pending operations in order
+            for i in range(s._pu_count):
+                op_type = s._pu_type[i]
+                req = s._pu_req[i]
+                if op_type == "update_hist":
+                    s._do_update_hist(req)
+                elif op_type == "train":
+                    s._do_train(req, i)
+                elif op_type == "squash_to":
+                    s._do_squash_to(req, i)
+            s._pu_count = 0
+
+        s.up_process = up_process
+
+        # ------------------------------------------------------------------
+        # @update_ff — state commit (Layer 5)
         # ------------------------------------------------------------------
 
         @update_ff
         def up_gshare():
-            """Process all buffered operations (sequential logic).
+            """Commit _next_* to state, or reset.
 
-            On reset (s.reset): clear counters, GHR, checkpoints, and
-            pending updates.
-            On normal cycle: process all pending update_hist, train, and
-            squash_to operations, then clear the pending buffer.
+            Layer 5: no interface calls, no complex logic.
             """
             if s.reset:
-                # Reset all counters to zero
                 for i in range(s.num_counters):
                     s.counters[i] = 0
-                # Reset all GHRs to zero
                 for tid in range(s.num_threads):
                     s.ghr[tid] = 0
-                # Clear pending updates
                 s._pu_count = 0
             else:
-                # StorageManager's @update_ff auto-commits pending allocs.
-                # Process all pending operations in order
-                for i in range(s._pu_count):
-                    op_type = s._pu_type[i]
-                    req = s._pu_req[i]
-                    if op_type == "update_hist":
-                        s._do_update_hist(req)
-                    elif op_type == "train":
-                        s._do_train(req, i)
-                    elif op_type == "squash_to":
-                        s._do_squash_to(req, i)
-                s._pu_count = 0
+                # Commit _next_* → state_*
+                for i in range(s.num_counters):
+                    s.counters[i] = s._next_counters[i]
+                for tid in range(s.num_threads):
+                    s.ghr[tid] = s._next_ghr[tid]
+                # NOTE: Layer 5 (@update_ff) MUST NOT clear _pu_count here.
+                # Layer 4 (@update_once) already handles clearing _pu_count
+                # after processing.  Clearing here would destroy pending
+                # operations set by CalleeIfcCL methods between ticks, since
+                # @update_ff runs BEFORE @update_once in the CL schedule.
 
         s.up_gshare = up_gshare
 
@@ -311,7 +339,7 @@ class GshareCL(Component):
             s._pu_count = slot + 1
 
     # ------------------------------------------------------------------
-    # @update_ff implementations
+    # @update_once implementations (write to _next_*)
     # ------------------------------------------------------------------
 
     def checkpoint_count(s, tid):
@@ -326,79 +354,53 @@ class GshareCL(Component):
         return count
 
     def _do_update_hist(s, req):
-        """Speculative GHR update: ghr = (ghr << 1) | taken, masked to width."""
-        # Note: pc, uncond, target, idx unused by gshare; only tid and taken needed for GHR update
+        """Speculative GHR update: _next_ghr = (_next_ghr << 1) | taken, masked."""
         tid = req.cPred_update_hist_tid
         taken = req.cPred_update_hist_taken
-        s.ghr[tid] = ((s.ghr[tid] << 1) | (1 if taken else 0)) & s._ghr_mask
+        s._next_ghr[tid] = ((s._next_ghr[tid] << 1) | (1 if taken else 0)) & s._ghr_mask
 
     def _do_train(s, req, slot_idx=0):
-        """Train counter table and consume checkpoint.
-
-        When squashed=True (corrective squash):
-          1. Restore GHR from saved checkpoint GHR
-          (squash_to already buffered in combinational _train_req_method)
-          2. Spec reference: BPredUnit Block Spec Section 2.12
-          3. DO NOT update counter tables
-
-        When squashed=False (commit):
-          1. Restore predict-time GHR from saved checkpoint GHR
-          2. Train counter tables at prediction-time index
-          3. Replay actual outcome into GHR
-          (release_head already buffered in combinational _train_req_method)
-        """
-        # Note: cPred_train_target unused by gshare
+        """Train counter table and consume checkpoint (writes to _next_*)."""
         tid = req.cPred_train_tid
         bb_idx = req.cPred_train_bb_idx
 
         if req.cPred_train_squashed:
             # Step 1: Restore GHR from saved checkpoint data
             if 0 <= bb_idx < s.chkpt.depth():
-                s.ghr[tid] = s._saved_chkpt_ghr[slot_idx]
+                s._next_ghr[tid] = s._saved_chkpt_ghr[slot_idx]
             # Step 2: Replay correct direction into GHR
-            s.ghr[tid] = (
-                (s.ghr[tid] << 1) | (1 if req.cPred_train_taken else 0)
+            s._next_ghr[tid] = (
+                (s._next_ghr[tid] << 1) | (1 if req.cPred_train_taken else 0)
             ) & s._ghr_mask
             # Step 3: DO NOT update counter tables
         else:
             # Step 1: Restore predict-time GHR from saved checkpoint data
-            chkpt_ghr = s.ghr[tid]
+            chkpt_ghr = s._next_ghr[tid]
             if 0 <= bb_idx < s.chkpt.depth():
                 chkpt_ghr = s._saved_chkpt_ghr[slot_idx]
 
             # Step 2: Train counter with predict-time GHR
-            s.ghr[tid] = chkpt_ghr
+            s._next_ghr[tid] = chkpt_ghr
             idx = s._compute_index(req.cPred_train_pc, tid)
-            counter = s.counters[idx]
+            counter = s._next_counters[idx]
             if req.cPred_train_taken:
-                s.counters[idx] = min(counter + 1, 3)
+                s._next_counters[idx] = min(counter + 1, 3)
             else:
-                s.counters[idx] = max(counter - 1, 0)
+                s._next_counters[idx] = max(counter - 1, 0)
 
             # Step 3: Replay actual outcome into GHR
-            s.ghr[tid] = (
+            s._next_ghr[tid] = (
                 (chkpt_ghr << 1) | (1 if req.cPred_train_taken else 0)
             ) & s._ghr_mask
 
     def _do_squash_to(s, req, slot_idx=0):
-        """Bulk squash: restore GHR from saved checkpoint data.
-
-        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
-
-        When clone=True: insert_after already buffered in combinational
-        _squash_to_req_method.  No squash, no GHR restore.
-        When clone=False: restore GHR from saved checkpoint data.
-        squash_to already buffered in combinational _squash_to_req_method.
-        """
+        """Bulk squash: restore GHR from saved checkpoint data. (writes to _next_*)"""
         tid = req.cPred_squash_to_tid
         bb_idx = req.cPred_squash_to_bb_idx
         if bb_idx < 0 or bb_idx >= s.chkpt.depth():
             return
 
         if req.cPred_squash_to_clone:
-            # Clone mode: no GHR restore, no squash
-            # insert_after already buffered in combinational phase
             return
 
-        # Normal squash_to: restore GHR from saved checkpoint data
-        s.ghr[tid] = s._saved_chkpt_ghr[slot_idx]
+        s._next_ghr[tid] = s._saved_chkpt_ghr[slot_idx]

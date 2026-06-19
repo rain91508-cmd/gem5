@@ -82,7 +82,7 @@ class RASCL(Component):
         if max_commits_per_cycle is None:
             max_commits_per_cycle = hist_depth + 4
 
-        # Per-thread RAS state
+        # Per-thread RAS state (committed state — only written in @update_ff)
         s.stack = [[0] * depth for _ in range(num_threads)]
 
         # Registered state (only written in @update_ff)
@@ -94,6 +94,9 @@ class RASCL(Component):
         s.tos = [0] * num_threads
         s.used = [0] * num_threads
 
+        # Next-state copies for stack (written by @update_once, committed by @update_ff)
+        s._next_stack = [[0] * depth for _ in range(num_threads)]
+
         # Checkpoint SRAM (unified StorageManager)
         s.ckpt_sram = StorageManager(
             depth=hist_depth,
@@ -102,7 +105,7 @@ class RASCL(Component):
             max_allocs_per_cycle=8,
         )
 
-        # Deferred request buffers for @update_ff processing (fixed-size arrays)
+        # Deferred request buffers for @update_once processing (fixed-size arrays)
         s._ps_type = [""] * max_squash_per_cycle
         s._ps_req = [None] * max_squash_per_cycle
         s._ps_count = 0
@@ -113,7 +116,7 @@ class RASCL(Component):
         s._pc_req = [None] * max_commits_per_cycle
         s._pc_count = 0
 
-        # Buffered stack writes — processed in @update_ff
+        # Buffered stack writes — processed in @update_once
         s._pw_tid = [0] * max_stack_writes_per_cycle
         s._pw_idx = [0] * max_stack_writes_per_cycle
         s._pw_val = [0] * max_stack_writes_per_cycle
@@ -137,10 +140,45 @@ class RASCL(Component):
             Type=RASCommitReq,
         )
 
-        # @update_ff — sequential state updates (driven by sim_tick/sim_reset)
+        # ------------------------------------------------------------------
+        # @update_once — dispatch logic (Layer 4)
+        # ------------------------------------------------------------------
+
+        @update_once
+        def up_process():
+            """Dispatch pending operations (Layer 4)."""
+            # 1. Initialise _next_stack from committed state
+            for tid in range(s.num_threads):
+                for i in range(s.depth):
+                    s._next_stack[tid][i] = s.stack[tid][i]
+
+            # 2. Process buffered stack writes
+            for i in range(s._pw_count):
+                s._next_stack[s._pw_tid[i]][s._pw_idx[i]] = s._pw_val[i]
+            s._pw_count = 0
+
+            # 3. Process pending squash_to (writes to next-state wires tos/used)
+            for i in range(s._ps_count):
+                s._do_squash_to(s._ps_req[i])
+            s._ps_count = 0
+
+            # 4. Process pending commits (release checkpoints — no state write)
+            for i in range(s._pc_count):
+                s._do_commit_impl(s._pc_req[i])
+            s._pc_count = 0
+
+        s.up_process = up_process
+
+        # ------------------------------------------------------------------
+        # @update_ff — state commit (Layer 5)
+        # ------------------------------------------------------------------
 
         @update_ff
         def up_ras():
+            """Commit next-state to registered state, or reset.
+
+            Layer 5: no interface calls, no complex logic.
+            """
             if s.reset:
                 for tid in range(s.num_threads):
                     s._reg_tos[tid] = 0
@@ -149,32 +187,19 @@ class RASCL(Component):
                     s.used[tid] = 0
                     for i in range(s.depth):
                         s.stack[tid][i] = 0
+                        s._next_stack[tid][i] = 0
                 s._pw_count = 0
                 s._ps_count = 0
                 s._pc_count = 0
             else:
-                # StorageManager's @update_ff auto-commits pending allocs.
-                # 1. Process buffered stack writes
-                for i in range(s._pw_count):
-                    s.stack[s._pw_tid[i]][s._pw_idx[i]] = s._pw_val[i]
-                s._pw_count = 0
-
-                # 2. Process pending squash_to BEFORE committing tos/used
-                #    so that _reg_ reflects the post-squash state
-                for i in range(s._ps_count):
-                    s._do_squash_to(s._ps_req[i])
-                s._ps_count = 0
-
-                # 3. Commit next-state to registered state
-                #    (after squash_to so _reg_ has the restored values)
+                # Commit _next_stack → stack
+                for tid in range(s.num_threads):
+                    for i in range(s.depth):
+                        s.stack[tid][i] = s._next_stack[tid][i]
+                # Commit next-state wires to registered state
                 for tid in range(s.num_threads):
                     s._reg_tos[tid] = s.tos[tid]
                     s._reg_used[tid] = s.used[tid]
-
-                # 4. Process pending commits (release checkpoints)
-                for i in range(s._pc_count):
-                    s._do_commit_impl(s._pc_req[i])
-                s._pc_count = 0
 
         s.up_ras = up_ras
 

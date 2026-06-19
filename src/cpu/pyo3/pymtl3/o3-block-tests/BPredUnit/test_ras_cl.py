@@ -65,8 +65,9 @@ class TestRASPush:
             ras_push_return_addr=addr,
         )
         ras.push_req(req)
-        # Stack writes are buffered — must tick to commit
-        ras.sim_tick()
+        # Stack writes are buffered — must tick twice to commit
+        ras.sim_tick()  # @update_once processes pending → _next_stack
+        ras.sim_tick()  # @update_ff commits _next_stack → state
         # The address should be at the bottom of the stack (tos was 0 before push)
         assert ras.stack[0][0] == addr
 
@@ -93,8 +94,9 @@ class TestRASPush:
             ras_push_return_addr=0x1000,
         )
         resp = ras.push_req(req)
-        # alloc only reserves — must tick to commit to SRAM
-        ras.sim_tick()
+        # alloc only reserves — must tick twice to commit to SRAM
+        ras.sim_tick()  # @update_once allocates checkpoint in _next_ckpt
+        ras.sim_tick()  # @update_ff commits _next_ckpt → state
         # Checkpoint should exist at the returned hist_idx
         ckpt = ras.ckpt_sram.get_by_index(resp.ras_push_bb_idx)
         assert ckpt.valid is True
@@ -218,7 +220,8 @@ class TestRASSquash:
             ras_squash_to_bb_idx=hist_idx,
         )
         ras.squash_to_req(squash_req)
-        ras.sim_tick()
+        ras.sim_tick()  # @update_once processes squash → _next_tos, _next_used
+        ras.sim_tick()  # @update_ff commits _next_* → state
         # State should be restored to PRE-push
         assert ras.tos[0] == 0
         assert ras.used[0] == 0
@@ -255,7 +258,8 @@ class TestRASSquash:
             ras_squash_to_bb_idx=push_b_resp.ras_push_bb_idx,
         )
         ras.squash_to_req(squash_req)
-        ras.sim_tick()
+        ras.sim_tick()  # @update_once processes squash → _next_tos, _next_used
+        ras.sim_tick()  # @update_ff commits _next_* → state
         # State should be back to after Push A: tos=1, used=1
         assert ras.tos[0] == 1
         assert ras.used[0] == 1
@@ -288,8 +292,9 @@ class TestRASCommit:
             )
         )
         hist_idx = push_resp.ras_push_bb_idx
-        # alloc only reserves — must tick to commit to SRAM
-        ras.sim_tick()
+        # alloc only reserves — must tick twice to commit to SRAM
+        ras.sim_tick()  # @update_once processes pending → _next_ckpt
+        ras.sim_tick()  # @update_ff commits _next_ckpt → state
         # Verify checkpoint is valid
         ckpt = ras.ckpt_sram.get_by_index(hist_idx)
         assert ckpt.valid is True
@@ -300,7 +305,8 @@ class TestRASCommit:
             ras_commit_bb_idx=hist_idx,
         )
         ras.commit_req(commit_req)
-        ras.sim_tick()
+        ras.sim_tick()  # @update_once processes commit → _next_ckpt
+        ras.sim_tick()  # @update_ff commits _next_ckpt → state
         # Checkpoint should be invalidated
         ckpt = ras.ckpt_sram.get_by_index(hist_idx)
         assert ckpt.valid is False
@@ -326,7 +332,8 @@ class TestRASCommit:
             ras_commit_bb_idx=push_resp.ras_push_bb_idx,
         )
         ras.commit_req(commit_req)
-        ras.sim_tick()
+        ras.sim_tick()  # @update_once processes commit → _next_ckpt
+        ras.sim_tick()  # @update_ff commits _next_ckpt → state
         # State should be unchanged
         assert ras.tos[0] == tos_before
         assert ras.used[0] == used_before

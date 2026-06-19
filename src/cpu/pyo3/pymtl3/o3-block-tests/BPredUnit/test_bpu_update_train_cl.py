@@ -195,7 +195,8 @@ class TestCleanCommit:
         for _ in range(14):
             train_taken_cycle(bpu, pc=0, tid=0, target_pc=target_pc)
 
-        # Direct counter verification
+        # Direct counter verification (after one more tick to commit _next → state)
+        bpu.sim_tick()
         assert bpu.cpred.counters[4095] == 2, (
             f"expected counter[4095]=2 after bootstrap, got {bpu.cpred.counters[4095]}"
         )

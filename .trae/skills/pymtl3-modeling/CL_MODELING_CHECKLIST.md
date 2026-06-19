@@ -14,10 +14,12 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
 
 - [ ] **Pending buffer pattern for cross-component state modification**
   - **Who can process pending variables:**
-    - `@update_ff` — for **persistent state updates** (registers, SRAM, queues). The `<<=` write takes effect next cycle, so other components see committed state.
+    - `@update_ff` — for **persistent state updates** (registers, SRAM, queues) when it is the last consumer of `pending_op_*` arrays. Clears `pending_*` after applying.
     - `@update_once` — for **transitory forwarding** (same-cycle read → forward → clear). Requires explicit constraint `M(method) < U(update_once)` to ensure the method stores before the update block reads.
+  - **The last consumer clears `pending_*`** — whoever reads it last is responsible for clearing it. This is NOT tied to a specific layer number.
+  - **`@update_ff` MUST NOT clear `pending_*` that Layer 4 consumes** — in CL mode `@update_ff` runs BEFORE `@update_once`, so clearing would destroy pending ops before Layer 4 can process them.
   - CalleeIfcCL methods only buffer requests to pending variables (e.g., `_pa_*`, `_ps_*`)
-  - Processing order example: cancel → commit → execute (for `@update_ff`); or read → forward → clear (for `@update_once`)
+  - Processing order examples: cancel → commit → squash (for `@update_ff`); or read pending → compute `_next_*` → clear pending (for `@update_once`)
   - **`rdy()` guard must check pending buffer availability** — otherwise unprocessed data is silently overwritten:
     ```python
     # ✅ Correct: rdy checks pending slot is free
@@ -43,6 +45,8 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
   - `@update_ff` (Layer 5):
     - Resets all `state_*` variables on `s.reset`
     - Commits `next_*` → `state_*` on normal cycles
+    - Commits `pending_op_*` → `state_*` when it is the last consumer (clears after apply)
+    - **MUST NOT clear `pending_*` consumed by Layer 4** — `@update_ff` runs before `@update_once`
     - No interface calls inside @update_ff
     - No complex processing — only state assignment
   - Layer ordering maintained by constraints: `M(callee) < U(input) < U(caller)` — @update_ff ordering is guaranteed by the scheduler (separate phase)
@@ -183,6 +187,9 @@ Before declaring CL model complete:
 | Violation | CL Pattern | Why It Fails RTL |
 |-----------|-----------|------------------|
 | Immediate state mutation | `def method(): s.state = x` outside `@update_ff` | State updates must be in single `@update_ff` |
+| `@update_ff` clears `pending_*` consumed by Layer 4 | `s.pending_var = None` in `@update_ff` | `@update_ff` runs before `@update_once` — destroys pending ops silently |
+| CalleeIfcCL mutates `state_*` | `def method(): s.state = x` in CalleeIfcCL | Persistent state modified outside `@update_ff` |
+| `@update_once` mutates inline linked-list state | `s._fq_data[idx] = x` in `@update_once` | Queue state changed in update phase; should buffer to `pending_op_*` |
 | O(N) common-case | Compaction/scan on every pop | Flag to user; may need CL restructuring |
 | Unbounded loop | `while` with variable termination | Not synthesizable |
 | Signal-indexed array | `array[signal]` | RTL conversion handles via MUX or SRAM |

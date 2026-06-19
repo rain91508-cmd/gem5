@@ -258,6 +258,23 @@ class FetchCL(Component):
         s._pending_decode_drain_req_valid = False
 
         # ===================================================================
+        # Pending FetchQueue (FQ) operation buffers
+        # Written by @update_once (up_dispatch), consumed by @update_ff (up_fetch)
+        # ===================================================================
+
+        # Pending push operations
+        s._pending_fq_push_tid = [0] * max_threads
+        s._pending_fq_push_inst = [None] * max_threads
+        s._pending_fq_push_valid = [False] * max_threads
+        # Pending pop operations
+        s._pending_fq_pop_tid = [0] * max_threads
+        s._pending_fq_pop_valid = [False] * max_threads
+        s._pending_fq_pop_count = [0] * max_threads
+        # Pending flush operations
+        s._pending_fq_flush_tid = [0] * max_threads
+        s._pending_fq_flush_valid = [False] * max_threads
+
+        # ===================================================================
         # CalleeIfcCL --- incoming interfaces (buffer into pending wires)
         # ===================================================================
 
@@ -970,9 +987,11 @@ class FetchCL(Component):
                 s._next_wrote_to_time_buffer = True
 
             # Update per-thread status after draining
+            # Account for pending pops that haven't been committed yet.
             for i in range(s._max_threads):
-                fd_tid_not_empty[i] = s._fq_not_empty(i)
-                fd_tid_count[i] = s._fq_size(i)
+                effective_count = s._fq_count[i] - s._pending_fq_pop_count[i]
+                fd_tid_not_empty[i] = effective_count > 0
+                fd_tid_count[i] = effective_count
                 fd_tid_not_full[i] = s._fq_not_full(i)
 
             # Buffer fetch_to_decode request for @update_once dispatch
@@ -1018,64 +1037,53 @@ class FetchCL(Component):
         s._fq_free_index = _fq_free_index
 
         def _fq_push_tail(tid, inst):
-            """Push DynInst at thread's tail."""
-            idx = _fq_alloc_index()
-            if idx == 0:
-                return False  # Full
-            s._fq_data[idx] = inst
-            s._fq_valid[idx] = True
-            s._fq_next[idx] = 0
-            if s._fq_count[tid] > 0:
-                s._fq_next[s._fq_tail[tid]] = idx
-            else:
-                s._fq_head[tid] = idx
-            s._fq_tail[tid] = idx
-            s._fq_count[tid] += 1
+            """Buffer a push operation (Layer 4 — writes to pending_*).
+            
+            State mutation deferred to @update_ff (up_fetch).
+            Returns True if capacity available (based on committed state).
+            """
+            if s._fq_count[tid] >= s._fetch_queue_size:
+                return False
+            s._pending_fq_push_tid[tid] = tid
+            s._pending_fq_push_inst[tid] = inst
+            s._pending_fq_push_valid[tid] = True
             return True
 
         s._fq_push_tail = _fq_push_tail
 
         def _fq_pop_head(tid):
-            """Pop DynInst from thread's head."""
-            if s._fq_count[tid] == 0:
+            """Buffer a pop operation (Layer 4 — writes to pending_*).
+            
+            Uses pending pop count to correctly walk forward in the
+            committed linked list for same-cycle multi-pop visibility.
+            State mutation deferred to @update_ff (up_fetch).
+            Returns None if queue is empty (accounting for pending pops).
+            """
+            pending = s._pending_fq_pop_count[tid]
+            if s._fq_count[tid] <= pending:
                 return None
             idx = s._fq_head[tid]
-            inst = s._fq_data[idx]
-            s._fq_data[idx] = None
-            s._fq_valid[idx] = False
-            s._fq_head[tid] = s._fq_next[idx]
-            s._fq_next[idx] = 0
-            _fq_free_index(idx)
-            s._fq_count[tid] -= 1
-            if s._fq_count[tid] == 0:
-                s._fq_tail[tid] = 0
-            return inst
+            for _ in range(pending):
+                idx = s._fq_next[idx]
+            s._pending_fq_pop_count[tid] = pending + 1
+            s._pending_fq_pop_valid[tid] = True
+            s._pending_fq_pop_tid[tid] = tid
+            return s._fq_data[idx]
 
         s._fq_pop_head = _fq_pop_head
 
         def _fq_flush_all(tid):
-            """Clear all entries for thread on squash.
-            Bounded by fq_total_size (compile-time constant) for RTL
-            convertibility.
+            """Buffer a flush operation (Layer 4 — writes to pending_*).
+            
+            State mutation deferred to @update_ff (up_fetch).
             """
-            idx = s._fq_head[tid]
-            for _ in range(s._fq_total_size):
-                if idx == 0:
-                    break
-                next_idx = s._fq_next[idx]
-                s._fq_data[idx] = None
-                s._fq_valid[idx] = False
-                s._fq_next[idx] = 0
-                _fq_free_index(idx)
-                idx = next_idx
-            s._fq_head[tid] = 0
-            s._fq_tail[tid] = 0
-            s._fq_count[tid] = 0
+            s._pending_fq_flush_tid[tid] = tid
+            s._pending_fq_flush_valid[tid] = True
 
         s._fq_flush_all = _fq_flush_all
 
         def _fq_peek_head(tid):
-            """Peek at head without removing."""
+            """Peek at head without removing (reads committed state)."""
             if s._fq_count[tid] == 0:
                 return None
             return s._fq_data[s._fq_head[tid]]
@@ -1176,6 +1184,13 @@ class FetchCL(Component):
                 s._pending_decode_drain_req = None
                 s._pending_decode_drain_req_valid = False
 
+                # Reset pending FQ operation buffers
+                for tid in range(s._max_threads):
+                    s._pending_fq_push_valid[tid] = False
+                    s._pending_fq_pop_valid[tid] = False
+                    s._pending_fq_pop_count[tid] = 0
+                    s._pending_fq_flush_valid[tid] = False
+
                 # Reset shared fetchQueue StorageManager (B2)
                 total_size = s._fetch_queue_size * s._max_threads
                 s._fq_data = [None] * (total_size + 1)
@@ -1230,6 +1245,64 @@ class FetchCL(Component):
                     s._issue_pipelined_ifetch[tid] = (
                         s._next_issue_pipelined_ifetch[tid]
                     )
+
+                # --- Process pending FQ operations ---
+                # These run after _next_* → state_* commit so they operate
+                # on the freshly committed state.
+                for tid in range(s._max_threads):
+                    # Flush has highest priority (overrides push/pop)
+                    if s._pending_fq_flush_valid[tid]:
+                        idx = s._fq_head[tid]
+                        for _ in range(s._fq_total_size):
+                            if idx == 0:
+                                break
+                            next_idx = s._fq_next[idx]
+                            s._fq_data[idx] = None
+                            s._fq_valid[idx] = False
+                            s._fq_next[idx] = 0
+                            _fq_free_index(idx)
+                            idx = next_idx
+                        s._fq_head[tid] = 0
+                        s._fq_tail[tid] = 0
+                        s._fq_count[tid] = 0
+                        s._pending_fq_flush_valid[tid] = False
+                        # Flush clears this thread's push/pop
+                        s._pending_fq_push_valid[tid] = False
+                        s._pending_fq_pop_valid[tid] = False
+                        s._pending_fq_pop_count[tid] = 0
+
+                    # Pop next (applied before push so head is correct)
+                    if s._pending_fq_pop_valid[tid]:
+                        for _ in range(s._pending_fq_pop_count[tid]):
+                            idx = s._fq_head[tid]
+                            if idx == 0:
+                                break
+                            s._fq_data[idx] = None
+                            s._fq_valid[idx] = False
+                            s._fq_head[tid] = s._fq_next[idx]
+                            s._fq_next[idx] = 0
+                            _fq_free_index(idx)
+                            s._fq_count[tid] -= 1
+                            if s._fq_count[tid] == 0:
+                                s._fq_tail[tid] = 0
+                        s._pending_fq_pop_valid[tid] = False
+                        s._pending_fq_pop_count[tid] = 0
+
+                    # Push last (after pop so tail pointer is correct)
+                    if s._pending_fq_push_valid[tid]:
+                        idx = _fq_alloc_index()
+                        if idx != 0:
+                            inst = s._pending_fq_push_inst[tid]
+                            s._fq_data[idx] = inst
+                            s._fq_valid[idx] = True
+                            s._fq_next[idx] = 0
+                            if s._fq_count[tid] > 0:
+                                s._fq_next[s._fq_tail[tid]] = idx
+                            else:
+                                s._fq_head[tid] = idx
+                            s._fq_tail[tid] = idx
+                            s._fq_count[tid] += 1
+                        s._pending_fq_push_valid[tid] = False
 
                 # Per-thread state is committed by PerThreadFetchCL's own
                 # @update_ff up_per_thread_fetch, which is automatically

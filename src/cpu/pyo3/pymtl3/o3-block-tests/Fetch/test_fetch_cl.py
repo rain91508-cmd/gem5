@@ -714,6 +714,8 @@ class TestDrainFetchQueues:
             insts = pt.drain_fetch_queue(1)
             for inst in insts:
                 fetch._fq_push_tail(0, inst)
+            # Commit pending FQ push before next iteration (Layer 4 → 5)
+            fetch.up_fetch()
         decode_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
         fetch._drain_fetch_queues(decode_req)
         # Check the buffered request (dispatched by up_dispatch)
@@ -736,6 +738,8 @@ class TestDrainFetchQueues:
             insts = pt.drain_fetch_queue(1)
             for inst in insts:
                 fetch._fq_push_tail(0, inst)
+            # Commit pending FQ push before next iteration (Layer 4 → 5)
+            fetch.up_fetch()
         decode_req = FetchToDecodeReq(fd_tid_sel=0, fd_tid_sel_valid=True)
         fetch._drain_fetch_queues(decode_req)
         assert fetch._caller_fetch_to_decode_valid is True
@@ -799,6 +803,8 @@ class TestDrainFetchQueuesPullModel:
             insts = pt.drain_fetch_queue(1)
             for inst in insts:
                 fetch._fq_push_tail(tid, inst)
+            # Commit pending FQ push before next iteration (Layer 4 → 5)
+            fetch.up_fetch()
 
     def test_f160_no_drain_without_tid_sel_valid(self):
         """F-160: No drain when fd_tid_sel_valid is False (pull model)."""

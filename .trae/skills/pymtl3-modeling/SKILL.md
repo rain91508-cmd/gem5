@@ -152,6 +152,8 @@ of CL timing bugs.
 │ Layer 5: @update_ff block (runs at clock edge)               │
 │   s.reset: clears all state_* variables                      │
 │   Normal:  commits next_* → state_* ( <<= or direct write )  │
+│   ⚠  MUST NOT clear pending_* — set by Layer 1,              │
+│       consumed by the last consumer (Layer 2-4 or Layer 5)   │
 │   No interface calls, no complex logic                       │
 └──────────────────────────────────────────────────────────────┘
 ```
@@ -162,6 +164,19 @@ of CL timing bugs.
 2. **Cycle N, @update_once phase** → Layers 2-4 read committed `state_*`, write new `pending_*`/`next_*`
 3. **Cycle N, combinational** → Layer 1 (callee methods) stores into `pending_*`
 4. **Cycle N+1, @update_ff phase** → Layer 5 commits this cycle's `next_*`
+
+**Who clears `pending_*`** — **the last consumer clears it.**  There is no fixed layer assignment:
+
+| Scenario | Written by | Last consumer | Cleared by |
+|----------|-----------|--------------|------------|
+| Callee method → @update_once → _next_* | Layer 1 | Layer 4 (@update_once) reads, processes, and clears `pending_*` | Layer 4 |
+| Callee method → pending_op_* → @update_ff applies | Layer 1 or Layer 4 | Layer 5 (@update_ff) reads, applies to state_*, and clears `pending_*` | Layer 5 |
+
+**Critical**: the clearing layer runs AFTER the writing layer in the CL schedule
+(`@update_ff` → flip → `@update_once`).  If `@update_once` is the consumer,
+it's safe for it to clear because it runs after `@update_ff`.  But if
+`@update_ff` is the consumer, it MUST NOT clear `pending_*` that Layer 1
+sets for Layer 4 — `@update_ff` runs FIRST and would destroy them.
 
 **Constraint pattern** — each `@update_once` block must declare its dependencies:
 
@@ -200,11 +215,16 @@ def up_state():
 
 **Variable naming conventions:**
 
-| Prefix | Written by | Read by | Persistence |
-|--------|-----------|---------|-------------|
-| `pending_*` | Callee methods (Layer 1) | @update_once (Layers 2-4) | 1 cycle (until consumed) |
-| `next_*`    | @update_once (Layers 2-3) | @update_ff (Layer 5) | 1 cycle (committed at clock edge) |
-| `state_*`   | @update_ff (Layer 5) | Callee methods, @update_once | Across cycles |
+| Prefix | Written by | Read by | Persistence | Cleared by |
+|--------|-----------|---------|-------------|-----------|
+| `pending_*` | Layer 1 (CalleeIfcCL) or Layer 4 (@update_once) | Layers 2-4 (@update_once) or Layer 5 (@update_ff) | 1 cycle (until consumed) | Last consumer |
+| `next_*`    | @update_once (Layers 2-4) | @update_ff (Layer 5) | 1 cycle (committed at clock edge) | (overwritten next cycle) |
+| `state_*`   | @update_ff (Layer 5) | Callee methods, @update_once | Across cycles | (never, persists) |
+
+**Key rule for `pending_*`**: the last consumer always clears. This is NOT tied to a specific layer number — it depends on consumption order.
+
+When `pending_*` is consumed by @update_once → Layer 4 clears it (e.g., `s.pending_req = None`).
+When `pending_*` is consumed by @update_ff → Layer 5 clears it after applying (e.g., `s._pending_fq_push_valid[tid] = False`).
 
 **Common violations:**
 
@@ -215,6 +235,9 @@ def up_state():
 | @update_ff contains interface calls | @update_ff ordering undefined across components | Move to @update_once caller |
 | @update_ff has complex processing | RTL conversion harder, timing unclear | Move to processing @update_once |
 | Multiple layers in one @update_once | Dependency ordering lost | Split into separate @update_once + constraints |
+| **@update_ff clears pending_*** | **Pending ops silently lost (runs before Layer 4)** | **Consumer clears; if Layer 4 is consumer, Layer 5 MUST NOT touch pending_*** |
+| **CalleeIfcCL mutates state_*** | **Persistent state modified outside @update_ff** | **Buffer through pending_* → @update_once → next_* → @update_ff** |
+| **@update_once mutates inline linked-list state** | **Queue/buffer state changed in update phase** | **Buffer ops to pending_* arrays; @update_ff applies them** |
 
 
 ### CL Pending Buffer 模式
@@ -261,6 +284,75 @@ Cycle N+1 sim_tick():
 - **所有跨周期持久状态必须在 `@update_ff` 中更新。** 任何 CalleeIfcCL 方法或 `@update_once` 块都不能直接修改持久状态(寄存器、SRAM、链表指针等)。持久状态的修改只能发生在 `@update_ff` 中。
 - 没有组件需要同周期读-after-write — 读的是上一周期已提交的状态
 - Pending buffer必须是固定大小的数组,有最大容量限制(协议约束,溢出是调用方bug)
+
+### Inline StorageManager — Pending-Ops Buffer Variant
+
+For large linked-list state (fetch queues, preload/decode buffers), a full `_next_`/`_reg_` copy would be wasteful.  Instead, buffer the **operations**:
+
+```
+Layer 4 (@update_once):  push/pop/flush → pending_op_*  (tracks count, no state mutation)
+Layer 5 (@update_ff):    reads pending_op_*, applies to state_*
+```
+
+Same invariant as the scalar `_next_`/`_reg_` pattern: **only `@update_ff` modifies `state_*`**.
+
+```python
+# Layer 4 — buffer operations (no state mutation)
+@update_once
+def up_process():
+    if s._fq_count[tid] < max_size:
+        s._pending_fq_push_tid[tid] = tid       # buffer push
+        s._pending_fq_push_inst[tid] = inst
+        s._pending_fq_push_valid[tid] = True
+
+    if s._fq_count[tid] > 0:
+        inst = s._fq_data[s._fq_head[tid]]       # peek (read committed state)
+        s._pending_fq_pop_tid[tid] = tid         # buffer pop
+        s._pending_fq_pop_valid[tid] = True
+        return inst
+
+# Layer 5 — apply buffered operations to state (only state_* mutation site)
+@update_ff
+def up_commit():
+    if s.reset:
+        for tid in range(num_threads):           # reset state_*
+            s._fq_head[tid] = 0
+            s._fq_tail[tid] = 0
+            s._fq_count[tid] = 0
+    else:
+        for tid in range(num_threads):
+            if s._pending_fq_pop_valid[tid]:     # apply pop (Layer 5 clears)
+                idx = s._fq_head[tid]
+                s._fq_head[tid] = s._fq_next[idx]
+                s._fq_count[tid] -= 1
+                s._pending_fq_pop_valid[tid] = False
+            if s._pending_fq_push_valid[tid]:    # apply push (Layer 5 clears)
+                idx = s._fq_free_head
+                s._fq_data[idx] = s._pending_fq_push_inst[tid]
+                ...
+                s._pending_fq_push_valid[tid] = False
+```
+
+**Multi-pop same-cycle visibility**: when Layer 4 pops N items from the same
+thread in one cycle, a pending-pop counter tracks progress through the linked
+list without mutating committed state:
+
+```python
+pending = s._pending_fq_pop_count[tid]
+if s._fq_count[tid] > pending:
+    idx = s._fq_head[tid]
+    for _ in range(pending):       # walk forward by already-buffered pops
+        idx = s._fq_next[idx]
+    s._pending_fq_pop_count[tid] = pending + 1
+    return s._fq_data[idx]         # return Nth item, state untouched
+```
+
+**Selection guide:**
+
+| Pattern | State shape | Cost | Use when |
+|---------|-----------|------|----------|
+| `_next_`/`_reg_` copy | Scalar/small arrays | Copy entire state every cycle | Counters, GHR, FSM status, BTB entries (small) |
+| `pending_op_*` buffer | Large linked-list arrays | Only buffer operations | Fetch queue, preload buffer, decode buffer |
 
 ---
 

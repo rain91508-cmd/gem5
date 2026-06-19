@@ -179,10 +179,18 @@ class TAGECL(Component):
             max_allocs_per_cycle=8,
         )
 
-        # --- Buffered operations for @update_ff (fixed-size arrays) ---
+        # --- Buffered operations for @update_once (fixed-size arrays) ---
         s._pu_type = [""] * max_pending_updates
         s._pu_req = [None] * max_pending_updates
         s._pu_count = 0
+
+        # --- Next-state wires (written by @update_once, committed by @update_ff) ---
+        s._next_base_table = [0] * base_size
+        s._next_tagged_tables = []
+        for _ in range(num_tables):
+            s._next_tagged_tables.append([TAGETaggedEntry() for _ in range(tagged_size)])
+        s._next_ghr = [0] * num_threads
+        s._next_path_hist = [0] * num_threads
 
         # --- Interfaces ---
         s.lookup_req = CalleeIfcCL(
@@ -207,38 +215,23 @@ class TAGECL(Component):
         )
 
         # ------------------------------------------------------------------
-        # @update_ff block — all state mutation happens here
+        # @update_once — dispatch logic (Layer 4)
         # ------------------------------------------------------------------
 
-        @update_ff
-        def up_tage():
-            """Process all buffered operations (sequential logic).
+        @update_once
+        def up_process():
+            """Dispatch pending operations (Layer 4)."""
+            # 1. Initialise _next_* from committed state
+            for i in range(s.base_size):
+                s._next_base_table[i] = s.base_table[i]
+            for t in range(s.num_tables):
+                for i in range(s.tagged_size):
+                    s._next_tagged_tables[t][i] = s.tagged_tables[t][i]
+            for tid in range(s.num_threads):
+                s._next_ghr[tid] = s.ghr[tid]
+                s._next_path_hist[tid] = s.path_hist[tid]
 
-            On reset (s.reset): clear all predictor state.
-            On normal cycle: process pending update_hist / train / squash_to
-            operations, then clear the pending buffer.
-            """
-            if s.reset:
-                # Reset base table to all zeros
-                for i in range(s.base_size):
-                    s.base_table[i] = 0
-
-                # Reset tagged tables to default entries
-                for t in range(s.num_tables):
-                    for i in range(s.tagged_size):
-                        s.tagged_tables[t][i] = TAGETaggedEntry()
-
-                # Reset GHR and path history
-                for tid in range(s.num_threads):
-                    s.ghr[tid] = 0
-                    s.path_hist[tid] = 0
-
-                # Clear pending operations
-                s._pu_count = 0
-                return
-
-            # Normal cycle: process all pending operations
-            # StorageManager's @update_ff auto-commits pending allocs.
+            # 2. Process all pending operations
             for i in range(s._pu_count):
                 op_type = s._pu_type[i]
                 req = s._pu_req[i]
@@ -249,6 +242,45 @@ class TAGECL(Component):
                 elif op_type == "squash_to":
                     s._do_squash_to(req)
             s._pu_count = 0
+
+        s.up_process = up_process
+
+        # ------------------------------------------------------------------
+        # @update_ff — state commit (Layer 5)
+        # ------------------------------------------------------------------
+
+        @update_ff
+        def up_tage():
+            """Commit _next_* to state, or reset.
+
+            Layer 5: no interface calls, no complex logic.
+            """
+            if s.reset:
+                for i in range(s.base_size):
+                    s.base_table[i] = 0
+                for t in range(s.num_tables):
+                    for i in range(s.tagged_size):
+                        s.tagged_tables[t][i] = TAGETaggedEntry()
+                for tid in range(s.num_threads):
+                    s.ghr[tid] = 0
+                    s.path_hist[tid] = 0
+                s._pu_count = 0
+                return
+
+            # Commit _next_* → state_*
+            for i in range(s.base_size):
+                s.base_table[i] = s._next_base_table[i]
+            for t in range(s.num_tables):
+                for i in range(s.tagged_size):
+                    s.tagged_tables[t][i] = s._next_tagged_tables[t][i]
+            for tid in range(s.num_threads):
+                s.ghr[tid] = s._next_ghr[tid]
+                s.path_hist[tid] = s._next_path_hist[tid]
+            # NOTE: Layer 5 (@update_ff) MUST NOT clear _pu_count here.
+            # Layer 4 (@update_once) already handles clearing _pu_count
+            # after processing.  Clearing here would destroy pending
+            # operations set by CalleeIfcCL methods between ticks, since
+            # @update_ff runs BEFORE @update_once in the CL schedule.
 
         s.up_tage = up_tage
 
@@ -389,7 +421,7 @@ class TAGECL(Component):
             s._pu_count += 1
 
     # ------------------------------------------------------------------
-    # @update_ff implementations
+    # @update_once implementations (write to _next_*)
     # ------------------------------------------------------------------
 
     def checkpoint_count(s, tid):
@@ -404,105 +436,76 @@ class TAGECL(Component):
         return count
 
     def _do_update_hist(s, req):
-        """Speculative GHR and path history update."""
+        """Speculative GHR and path history update (writes to _next_*)."""
         tid = req.cPred_update_hist_tid
         taken = req.cPred_update_hist_taken
         pc = req.cPred_update_hist_pc
 
-        # Update GHR: shift left by 1, LSB = taken
-        s.ghr[tid] = ((s.ghr[tid] << 1) | (1 if taken else 0)) & s._ghr_mask
-
-        # Update path history: shift left by 1, LSB = (pc >> inst_shift) & 1
+        s._next_ghr[tid] = ((s._next_ghr[tid] << 1) | (1 if taken else 0)) & s._ghr_mask
         pc_bit = (pc >> s.inst_shift) & 1
-        s.path_hist[tid] = (
-            (s.path_hist[tid] << 1) | pc_bit
+        s._next_path_hist[tid] = (
+            (s._next_path_hist[tid] << 1) | pc_bit
         ) & s._path_hist_mask
 
     def _do_train(s, req):
-        """Train base table and tagged tables, consume checkpoint.
-
-        When squashed=True (corrective squash):
-          1. Restore GHR and path_hist from checkpoint at bb_idx
-          2. Release the checkpoint (squash_to — corrective action)
-          3. If speculative_hist_update: replay correct direction into GHR and path_hist
-          4. DO NOT update counter tables (base or tagged)
-
-        When squashed=False (commit):
-          1. Train counter tables with ground-truth direction
-          2. Release checkpoint from head
-        """
-        # Note: cPred_train_target unused by TAGE (direction-only predictor)
+        """Train base and tagged tables, consume checkpoint (writes to _next_*)."""
         tid = req.cPred_train_tid
         pc = req.cPred_train_pc
         taken = req.cPred_train_taken
         bb_idx = req.cPred_train_bb_idx
 
         if req.cPred_train_squashed:
-            # Step 1: Restore GHR and path_hist from checkpoint
+            # Restore GHR and path_hist from checkpoint
             if bb_idx >= 0 and bb_idx < s.chkpt.depth():
                 entry = s.chkpt.get_by_index(bb_idx)
                 if entry.valid:
-                    s.ghr[tid] = entry.ghr
-                    s.path_hist[tid] = entry.path_hist
-                # Step 2: Release checkpoint (squash_to — Frontend Block Spec Section 3.5.2)
+                    s._next_ghr[tid] = entry.ghr
+                    s._next_path_hist[tid] = entry.path_hist
                 s.chkpt.squash_to(tid, bb_idx)
-            # Step 3: If speculative_hist_update (BPredUnit Block Spec Section 2.12), replay correct direction
+            # Replay correct direction if speculative
             if s.speculative_hist_update:
-                s.ghr[tid] = (
-                    (s.ghr[tid] << 1) | (1 if taken else 0)
+                s._next_ghr[tid] = (
+                    (s._next_ghr[tid] << 1) | (1 if taken else 0)
                 ) & s._ghr_mask
                 pc_bit = (pc >> s.inst_shift) & 1
-                s.path_hist[tid] = (
-                    (s.path_hist[tid] << 1) | pc_bit
+                s._next_path_hist[tid] = (
+                    (s._next_path_hist[tid] << 1) | pc_bit
                 ) & s._path_hist_mask
-            # Step 4: DO NOT update counter tables
         else:
-            # Normal commit: train counter tables, release checkpoint from head
             # Train base table
             base_idx = s._compute_base_index(pc)
-            counter = s.base_table[base_idx]
+            counter = s._next_base_table[base_idx]
             if taken:
-                s.base_table[base_idx] = min(counter + 1, 3)
+                s._next_base_table[base_idx] = min(counter + 1, 3)
             else:
-                s.base_table[base_idx] = max(counter - 1, 0)
+                s._next_base_table[base_idx] = max(counter - 1, 0)
 
-            # Train tagged tables: update counter and useful bits for matching entries
-            # Order doesn't matter: all tagged tables are updated independently
+            # Train tagged tables
             for t in range(s.num_tables):
                 idx = s._compute_tagged_index(pc, tid, t)
-                entry = s.tagged_tables[t][idx]
+                entry = s._next_tagged_tables[t][idx]
                 if entry.tag == s._compute_tag(pc):
-                    # Update counter
                     ctr = entry.counter
                     if taken:
                         entry.counter = min(ctr + 1, 3)
                     else:
                         entry.counter = max(ctr - 1, 0)
-                    # Update useful bits (increment on correct, decrement on wrong)
                     max_useful = (1 << s.useful_bits) - 1
                     if (ctr >= 2) == taken:
                         entry.useful = min(entry.useful + 1, max_useful)
                     else:
                         entry.useful = max(entry.useful - 1, 0)
 
-            # Release checkpoint from head
             s.chkpt.release_head(tid)
 
     def _do_squash_to(s, req):
-        """Bulk squash: restore GHR and path_hist from checkpoint, invalidate from bb_idx to tail.
-
-        Spec reference: Frontend Block Spec Section 3.5.2.
-        O(1) for prediction restart — read checkpoint, restore GHR and
-        path_hist, update tail pointer.
-        """
+        """Bulk squash: restore GHR and path_hist from checkpoint (writes to _next_*)."""
         tid = req.cPred_squash_to_tid
         bb_idx = req.cPred_squash_to_bb_idx
         if bb_idx < 0 or bb_idx >= s.chkpt.depth():
             return
-        # Read checkpoint and restore GHR and path_hist
         entry = s.chkpt.get_by_index(bb_idx)
         if entry.valid:
-            s.ghr[tid] = entry.ghr
-            s.path_hist[tid] = entry.path_hist
-        # Invalidate all entries from bb_idx to tail
+            s._next_ghr[tid] = entry.ghr
+            s._next_path_hist[tid] = entry.path_hist
         s.chkpt.squash_to(tid, bb_idx)

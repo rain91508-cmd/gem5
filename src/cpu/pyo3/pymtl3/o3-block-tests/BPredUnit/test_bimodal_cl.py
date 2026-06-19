@@ -110,14 +110,18 @@ class TestBimodalTrain:
             cPred_train_taken=True,
         )
         b.train_req(req)
-        b.sim_tick()
+        b.sim_tick()  # @update_once processes pending → _next_*
+        b.sim_tick()  # @update_ff commits _next_* → state_*
         assert b.counters[idx] == 1
 
     def test_train_decrements_counter_on_not_taken(self):
         """On not-taken, counter is decremented (floored at 0)."""
         b = make_bimodal()
         idx = (0x100 >> 2) % 16
+        # Must set both state and _next for 5-layer pattern
+        # (@update_ff overwrites state with _next before @update_once runs)
         b.counters[idx] = 2
+        b._next_counters[idx] = 2
         req = CPredTrainReq(
             cPred_train_valid=True,
             cPred_train_pc=0x100,
@@ -125,7 +129,8 @@ class TestBimodalTrain:
             cPred_train_taken=False,
         )
         b.train_req(req)
-        b.sim_tick()
+        b.sim_tick()  # @update_once processes pending → _next_*
+        b.sim_tick()  # @update_ff commits _next_* → state_*
         assert b.counters[idx] == 1
 
 
@@ -147,7 +152,8 @@ class TestBimodalSquash:
             cPred_lookup_tid=0,
         )
         resp = b.lookup_req(lookup_req)
-        b.sim_tick()
+        b.sim_tick()  # @update_once allocates checkpoint in _next_chkpt
+        b.sim_tick()  # @update_ff commits _next_chkpt → state
         bb_idx = resp.cPred_lookup_bb_idx
         assert b.chkpt.head(0) != b.chkpt.INVALID
 
@@ -158,7 +164,8 @@ class TestBimodalSquash:
             cPred_squash_to_bb_idx=bb_idx,
         )
         b.squash_to_req(squash_req)
-        b.sim_tick()
+        b.sim_tick()  # @update_once processes squash → _next_chkpt
+        b.sim_tick()  # @update_ff commits _next_chkpt → state
         # Anchor entry is kept by squash_to; it will be released during commit
         assert b.chkpt.head(0) != b.chkpt.INVALID
 
@@ -195,7 +202,8 @@ class TestBimodalTrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        bimodal.sim_tick()
+        bimodal.sim_tick()  # @update_once processes train → _next_counters
+        bimodal.sim_tick()  # @update_ff commits _next_counters → state
         assert bimodal.counters[counter_idx] == counter_before
 
     def test_train_squashed_releases_checkpoint(self):
@@ -208,7 +216,8 @@ class TestBimodalTrainSquashed:
                 cPred_lookup_tid=0,
             )
         )
-        b.sim_tick()
+        b.sim_tick()  # @update_once allocates checkpoint
+        b.sim_tick()  # @update_ff commits checkpoint
         bb_idx = resp.cPred_lookup_bb_idx
         assert b.chkpt.head(0) != b.chkpt.INVALID
         b.train_req(
@@ -222,5 +231,6 @@ class TestBimodalTrainSquashed:
                 cPred_train_target=0x200,
             )
         )
-        b.sim_tick()
+        b.sim_tick()  # @update_once processes train → _next_chkpt
+        b.sim_tick()  # @update_ff commits _next_chkpt → state
         assert b.chkpt.head(0) == b.chkpt.INVALID

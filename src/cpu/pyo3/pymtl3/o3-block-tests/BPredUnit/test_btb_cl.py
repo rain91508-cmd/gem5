@@ -66,7 +66,9 @@ class TestBTBAccess:
             btb_update_inst_size=4,
         )
         btb.update_req(update_req)
-        # Process the buffered update (simulate @update_ff)
+        # Tick 1: @update_once processes pending → _next_* (entry in _next, not state)
+        btb.sim_tick()
+        # Tick 2: @update_ff commits _next_* → state_* (entry now visible to access)
         btb.sim_tick()
 
         # Now access should hit
@@ -96,6 +98,7 @@ class TestBTBAccess:
             btb_update_inst_size=4,
         )
         btb.update_req(update_req)
+        btb.sim_tick()
         btb.sim_tick()
 
         access_req = BTBAccessReq(
@@ -165,6 +168,9 @@ class TestBTBUpdate:
         assert resp.btb_access_hit is False
 
         # After tick(), the entry should be visible
+        # First tick: @update_once processes pending → _next_*
+        btb.sim_tick()
+        # Second tick: @update_ff commits _next_* → state_*
         btb.sim_tick()
         resp = btb.access_req(access_req)
         assert resp.btb_access_hit is True
@@ -187,7 +193,8 @@ class TestBTBFlush:
                 btb_update_type=1,
             )
             btb.update_req(update_req)
-            btb.sim_tick()
+            btb.sim_tick()  # @update_once processes pending → _next_*
+            btb.sim_tick()  # @update_ff commits _next_* → state_*
 
         # Verify both entries are present before flush
         for pc in [0x1000, 0x5000]:
@@ -202,7 +209,8 @@ class TestBTBFlush:
 
         # Flush the BTB
         btb.flush_req()
-        btb.sim_tick()  # Process flush in @update_ff
+        btb.sim_tick()  # @update_once processes flush → _next_* invalid
+        btb.sim_tick()  # @update_ff commits _next_* → state_* invalid
 
         # Both entries should now miss
         for pc in [0x1000, 0x5000]:
