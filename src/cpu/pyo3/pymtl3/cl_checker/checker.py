@@ -30,6 +30,7 @@ from .rules.r29_no_unused_ports import R29NoUnusedPorts
 from .rules.r37_callback_warn import R37CallbackWarn
 from .rules.r_var_prefix import RVarPrefix
 from .rules.r30_interface_composition import R30InterfaceComposition
+from .rules.r31_cfg_prefix import R31CfgPrefix
 
 
 ALL_RULES = {
@@ -52,6 +53,7 @@ ALL_RULES = {
     "R28": R28DataclassTypes,
     "R29": R29NoUnusedPorts,
     "R30": R30InterfaceComposition,
+    "R31": R31CfgPrefix,
     "R37": R37CallbackWarn,
     "R_VAR": RVarPrefix,
 }

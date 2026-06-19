@@ -170,6 +170,20 @@ TEST_CASES: Dict[str, Tuple[List[str], List[str]]] = {
         ["R14", "R14a", "R14b", "R15", "R16", "R17", "R18",
          "R19", "R21", "R22", "R23", "R24", "R26"],
     ),
+
+    # --- R31: component parameters without cfg prefix ---
+    "bad_r31_cfg_prefix.py": (
+        ["R31"],  # Primary target
+        ["R14", "R14a", "R14b", "R15", "R16", "R17", "R18",
+         "R19", "R21", "R22", "R23", "R24", "R26"],
+    ),
+
+    # --- R31: good case (parameters have cfg prefix) ---
+    "good_r31_cfg_prefix.py": (
+        [],  # No R31 violations expected
+        ["R14", "R14a", "R14b", "R15", "R16", "R17", "R18",
+         "R19", "R21", "R22", "R23", "R24", "R26"],
+    ),
 }
 
 
