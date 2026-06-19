@@ -78,6 +78,9 @@ class ComponentInfo:
     # Maps local function name -> (FunctionDef, callee port_name or "")
     local_methods: Dict[str, Tuple[ast.FunctionDef, str]] = field(default_factory=dict)
 
+    # All functions defined in construct() (including undecorated helpers)
+    all_construct_funcs: Dict[str, ast.FunctionDef] = field(default_factory=dict)
+
     # Sub-component assignments: {attr_name: class_name}
     sub_components: Dict[str, str] = field(default_factory=dict)
 
@@ -85,7 +88,7 @@ class ComponentInfo:
     construct_body: List[ast.stmt] = field(default_factory=list)
 
 # Only these prefixes are recognized for R_VAR
-RECOGNIZED_PREFIXES = ("pending_", "next_", "state_")
+RECOGNIZED_PREFIXES = ("pending_", "next_", "state_", "cfg_", "_cfg_")
 
 
 def classify_prefix(base_name: str) -> str:
@@ -217,6 +220,48 @@ def extract_writes(body: ast.AST) -> List[SignalAccess]:
     return writes
 
 
+def _is_none_value(node: ast.expr) -> bool:
+    """Check if an AST node represents the value None."""
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def extract_writes_with_values(body: ast.AST) -> List[Tuple[str, int, bool]]:
+    """Extract all s.XXX write targets with a flag indicating if RHS is None.
+
+    Returns list of (attr_name, line, is_none) tuples.
+    """
+    writes = []
+
+    class WriteVisitor(ast.NodeVisitor):
+        def visit_Assign(self, node):
+            for target in node.targets:
+                self._check_target(target, node.lineno, node.col_offset, node.value)
+
+        def visit_AugAssign(self, node):
+            # AugAssign can't be None assignment (e.g., s.x += None is invalid)
+            self._check_target(node.target, node.lineno, node.col_offset, None)
+            self.generic_visit(node)
+
+        def _check_target(self, target, line, col, value):
+            attr_name = _get_s_attr_name(target)
+            if attr_name:
+                is_none = _is_none_value(value) if value else False
+                writes.append((attr_name, line, is_none))
+            if isinstance(target, ast.Subscript):
+                attr_name = _get_s_attr_name(target.value)
+                if attr_name:
+                    is_none = _is_none_value(value) if value else False
+                    writes.append((attr_name, line, is_none))
+            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Attribute):
+                outer = _get_s_attr_name(target.value)
+                if outer:
+                    is_none = _is_none_value(value) if value else False
+                    writes.append((outer, line, is_none))
+
+    WriteVisitor().visit(body)
+    return writes
+
+
 def extract_reads(body: ast.AST) -> List[SignalAccess]:
     """Extract all s.XXX read accesses from an AST body.
 
@@ -283,6 +328,91 @@ def extract_subscript_writes(body: ast.AST) -> List[Tuple[str, int]]:
 
 
 # ---------------------------------------------------------------------------
+# Call graph traversal for helper functions
+# ---------------------------------------------------------------------------
+
+def extract_local_calls(body: ast.AST) -> List[Tuple[str, int]]:
+    """Extract calls to local functions defined in construct().
+
+    Returns list of (function_name, line) for simple function calls.
+    Does not include s.XXX() interface calls.
+    """
+    calls = []
+
+    class CallVisitor(ast.NodeVisitor):
+        def visit_Call(self, node):
+            # Check for simple function call: func_name(...)
+            if isinstance(node.func, ast.Name):
+                # This is a call to a local function (e.g., _helper())
+                calls.append((node.func.id, node.lineno))
+            self.generic_visit(node)
+
+    CallVisitor().visit(body)
+    return calls
+
+
+def extract_all_writes_recursive(
+    func_node: ast.AST,
+    all_funcs: Dict[str, ast.FunctionDef],
+    visited: Optional[Set[str]] = None
+) -> List[Tuple[str, int, bool]]:
+    """Extract all s.XXX writes from a function and its called helpers recursively.
+
+    Args:
+        func_node: The starting function to analyze
+        all_funcs: Dict mapping function names to their AST nodes (from construct)
+        visited: Set of already-visited function names (for cycle detection)
+
+    Returns:
+        List of (attr_name, line, is_none) tuples for all writes found
+    """
+    if visited is None:
+        visited = set()
+
+    all_writes = []
+
+    def traverse(node: ast.AST, func_name: str):
+        """Recursively traverse a function and its called helpers."""
+        if func_name in visited:
+            return
+        visited.add(func_name)
+
+        # Extract writes from this function
+        writes = extract_writes_with_values(node)
+        all_writes.extend(writes)
+
+        # Find and traverse calls to other local functions
+        local_calls = extract_local_calls(node)
+        for callee_name, _ in local_calls:
+            if callee_name in all_funcs:
+                traverse(all_funcs[callee_name], callee_name)
+
+    traverse(func_node, getattr(func_node, 'name', '<anonymous>'))
+    return all_writes
+
+
+def extract_all_writes_for_functions(
+    func_nodes: List[ast.FunctionDef],
+    all_funcs: Dict[str, ast.FunctionDef]
+) -> Dict[str, List[Tuple[str, int, bool]]]:
+    """Extract all writes from multiple functions (with helper traversal).
+
+    Args:
+        func_nodes: List of decorated functions to check
+        all_funcs: Dict mapping function names to their AST nodes
+
+    Returns:
+        Dict mapping function name to list of (attr_name, line, is_none) writes
+    """
+    result = {}
+    for func_node in func_nodes:
+        func_name = func_node.name if hasattr(func_node, 'name') else '<anon>'
+        visited = set()
+        result[func_name] = extract_all_writes_recursive(func_node, all_funcs, visited)
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Component extraction
 # ---------------------------------------------------------------------------
 
@@ -333,6 +463,9 @@ def _extract_from_construct(comp: ComponentInfo, construct_node: ast.FunctionDef
     for stmt in construct_node.body:
         if isinstance(stmt, ast.FunctionDef):
             func_defs[stmt.name] = stmt
+
+    # Store ALL functions (including undecorated helpers) for call graph traversal
+    comp.all_construct_funcs = dict(func_defs)
 
     # Classify decorated functions
     for name, func_node in func_defs.items():

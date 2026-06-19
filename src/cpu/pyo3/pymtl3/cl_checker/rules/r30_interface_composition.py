@@ -31,6 +31,9 @@ class R30InterfaceComposition(Rule):
         exposed = self._build_exposure_map(comp.construct_body)
 
         # For each sub-component, check its interfaces
+        if not comp.sub_components:
+            return violations
+        
         for sub_attr, sub_class_name in sorted(comp.sub_components.items()):
             sub_ifcs = self._extract_sub_component_interfaces(
                 comp.file, sub_class_name
@@ -38,24 +41,45 @@ class R30InterfaceComposition(Rule):
             if sub_ifcs is None:
                 continue  # Could not resolve sub-component class
 
+            # Find the line where this sub-component is instantiated
+            sub_inst_line = self._find_sub_component_line(comp, sub_attr)
+
             for port_name, port_line in sub_ifcs:
                 if port_name not in exposed:
-                    if is_suppressed(source_lines, port_line, "R30"):
+                    # Check suppression at sub-component instantiation site
+                    if is_suppressed(source_lines, sub_inst_line, "R30"):
                         continue
                     violations.append(Violation(
                         rule="R30",
                         severity="warning",
                         file=comp.file,
-                        line=port_line,
+                        line=sub_inst_line,
                         col=0,
                         message=(
                             f"Sub-component '{sub_attr}' ({sub_class_name}) "
                             f"interface '{port_name}' is not exposed at parent level. "
-                            f"Connect it via //= or export it."
+                            f"Connect it via //= or export it. "
+                            f"Add '# cl_check: allow R30' at instantiation to suppress."
                         ),
                     ))
 
         return violations
+
+    def _find_sub_component_line(self, comp: ComponentInfo, sub_attr: str) -> int:
+        """Find the line number where a sub-component is instantiated.
+        
+        Returns the END line of the assignment (where suppression comment would be).
+        """
+        for stmt in comp.construct_body:
+            if isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    attr = self._get_target_attr_name(target)
+                    if attr == sub_attr:
+                        # Return end_lineno if available (Python 3.8+), else lineno
+                        if hasattr(stmt, 'end_lineno') and stmt.end_lineno:
+                            return stmt.end_lineno
+                        return stmt.lineno
+        return 1  # Default to line 1 if not found
 
     def _build_exposure_map(
         self, construct_body: List[ast.stmt]
@@ -133,48 +157,61 @@ class R30InterfaceComposition(Rule):
     ) -> Optional[List[Tuple[str, int]]]:
         """Extract CalleeIfcCL/CallerIfcCL interface names from a sub-component class.
 
-        Searches in the same directory as parent_filepath and sys.path.
+        Searches in the parent file first, then in the same directory and sys.path.
         Returns: [(port_name, line_no), ...] or None if class not found.
         """
         interfaces: List[Tuple[str, int]] = []
         sub_class: Optional[ast.ClassDef] = None
 
-        # Try to find the sub-component class:
-        # 1. Same directory as parent file (most common for gem5-style code)
-        # 2. Parent's parent directory (for o3/ sub-components)
-        # 3. sys.path directories (for installed packages)
-        parent_dir = Path(parent_filepath).parent
-        search_dirs = [parent_dir, parent_dir.parent] + [
-            Path(p) for p in sys.path if Path(p).exists()
-        ]
+        # First, check the parent file itself for the sub-component class
+        try:
+            source = Path(parent_filepath).read_text(encoding="utf-8", errors="ignore")
+            tree = ast.parse(source, filename=parent_filepath)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ClassDef) and node.name == class_name:
+                    sub_class = node
+                    break
+        except (OSError, IOError, SyntaxError):
+            pass
 
-        for search_dir in search_dirs:
-            if not search_dir.exists():
-                continue
-            try:
-                candidates = list(search_dir.glob("*.py"))
-            except (OSError, IOError):
-                continue
+        # If not found in parent file, search other directories
+        if sub_class is None:
+            # Try to find the sub-component class:
+            # 1. Same directory as parent file (most common for gem5-style code)
+            # 2. Parent's parent directory (for o3/ sub-components)
+            # 3. sys.path directories (for installed packages)
+            parent_dir = Path(parent_filepath).parent
+            search_dirs = [parent_dir, parent_dir.parent] + [
+                Path(p) for p in sys.path if Path(p).exists()
+            ]
 
-            for candidate in candidates:
+            for search_dir in search_dirs:
+                if not search_dir.exists():
+                    continue
                 try:
-                    source = candidate.read_text(encoding="utf-8", errors="ignore")
+                    candidates = list(search_dir.glob("*.py"))
                 except (OSError, IOError):
                     continue
-                try:
-                    tree = ast.parse(source, filename=str(candidate))
-                except SyntaxError:
-                    continue
 
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.ClassDef) and node.name == class_name:
-                        if node.lineno > 0:
-                            sub_class = node
-                            break
+                for candidate in candidates:
+                    try:
+                        source = candidate.read_text(encoding="utf-8", errors="ignore")
+                    except (OSError, IOError):
+                        continue
+                    try:
+                        tree = ast.parse(source, filename=str(candidate))
+                    except SyntaxError:
+                        continue
+
+                    for node in ast.walk(tree):
+                        if isinstance(node, ast.ClassDef) and node.name == class_name:
+                            if node.lineno > 0:
+                                sub_class = node
+                                break
+                    if sub_class:
+                        break
                 if sub_class:
                     break
-            if sub_class:
-                break
 
         if sub_class is None:
             return None
@@ -210,4 +247,11 @@ class R30InterfaceComposition(Rule):
             return node.id
         elif isinstance(node, ast.Attribute):
             return node.attr
+        return ""
+
+    def _get_target_attr_name(self, node: ast.AST) -> str:
+        """Get the attribute name from an assignment target."""
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id == "s":
+                return node.attr
         return ""

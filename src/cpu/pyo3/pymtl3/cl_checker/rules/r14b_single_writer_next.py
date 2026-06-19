@@ -4,11 +4,20 @@ from typing import List
 
 from . import Rule as BaseRule
 from ..violations import Violation
-from ..ast_utils import ComponentInfo, extract_writes, is_suppressed, classify_prefix
+from ..ast_utils import (
+    ComponentInfo,
+    extract_writes,
+    extract_all_writes_recursive,
+    is_suppressed,
+    classify_prefix,
+)
 
 
 class R14bSingleWriterNext(BaseRule):
-    """R14b: Each next var updated in exactly one @update_once."""
+    """R14b: Each next var updated in exactly one @update_once.
+    
+    This rule tracks writes through helper function calls recursively.
+    """
 
     def check(self, comp: ComponentInfo, source_lines: List[str]) -> List[Violation]:
         violations: List[Violation] = []
@@ -16,14 +25,15 @@ class R14bSingleWriterNext(BaseRule):
         # Build mapping: var_name -> [(func_name, line)]
         writer_map: dict = {}
         for func_node in comp.update_once_funcs:
-            writes = extract_writes(func_node)
-            for w in writes:
-                base_name = w.name.lstrip("_")
+            # Recursively extract writes through helper function calls
+            writes = extract_all_writes_recursive(func_node, comp.all_construct_funcs)
+            for var_name, line, _ in writes:
+                base_name = var_name.lstrip("_")
                 prefix = classify_prefix(base_name)
                 if prefix == "next":
-                    if w.name not in writer_map:
-                        writer_map[w.name] = []
-                    writer_map[w.name].append((func_node.name, w.line))
+                    if var_name not in writer_map:
+                        writer_map[var_name] = []
+                    writer_map[var_name].append((func_node.name, line))
 
         # Check for multiple writers (same var in DIFFERENT @update_once blocks)
         for var_name, writers in writer_map.items():

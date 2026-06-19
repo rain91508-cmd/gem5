@@ -3,6 +3,8 @@
 State variables (prefix 'state_' or unrecognized prefix) must only be
 written inside @update_ff blocks.  Pending_ and next_ writes are allowed
 in their respective contexts (callee methods and @update_once).
+
+This rule tracks writes through helper function calls recursively.
 """
 
 import ast
@@ -13,6 +15,7 @@ from ..violations import Violation
 from ..ast_utils import (
     ComponentInfo,
     extract_writes,
+    extract_all_writes_recursive,
     classify_prefix,
     is_suppressed,
 )
@@ -50,12 +53,12 @@ class R15NoStateOutsideFF(BaseRule):
         context: str,
         violations: List[Violation],
     ):
-        writes = extract_writes(func_node)
-        for w in writes:
-            base_name = w.name.lstrip("_")
+        # Recursively extract writes through helper function calls
+        writes = extract_all_writes_recursive(func_node, comp.all_construct_funcs)
+        for var_name, line, _ in writes:
+            base_name = var_name.lstrip("_")
             prefix = classify_prefix(base_name)
             if prefix in ("state", "other"):
-                line = w.line
                 if is_suppressed(source_lines, line, "R15"):
                     continue
                 violations.append(
@@ -63,13 +66,13 @@ class R15NoStateOutsideFF(BaseRule):
                         rule="R15",
                         severity="error",
                         message=(
-                            f"State variable 's.{w.name}' is written in {context} "
+                            f"State variable 's.{var_name}' is written in {context} "
                             f"({func_node.name}, line {line}). Persistent state must "
                             f"only be modified in @update_ff. If this is intentional, "
                             f"add '# cl_check: allow' comment."
                         ),
                         file=comp.file,
                         line=line,
-                        col=w.col,
+                        col=0,
                     )
                 )

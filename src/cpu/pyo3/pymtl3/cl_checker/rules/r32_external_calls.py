@@ -1,0 +1,171 @@
+"""R32: No calls to methods defined outside construct().
+
+Calls to functions defined outside construct() (including imports and class methods)
+should be avoided in decorated functions. Use local helper functions defined in
+construct() or component interfaces instead.
+
+Built-in functions (range, len, zip, enumerate, etc.) are allowed.
+
+This ensures proper CL discipline where all state mutations go through tracked paths.
+"""
+
+import ast
+from typing import List, Set
+
+from . import Rule as BaseRule
+from ..violations import Violation
+from ..ast_utils import (
+    ComponentInfo,
+    extract_local_calls,
+    is_suppressed,
+)
+
+# Python built-in functions that are safe to use
+BUILTIN_FUNCTIONS = {
+    'range', 'len', 'zip', 'enumerate', 'map', 'filter', 'reversed',
+    'sorted', 'any', 'all', 'sum', 'min', 'max', 'abs', 'round',
+    'list', 'dict', 'set', 'tuple', 'str', 'int', 'float', 'bool',
+    'isinstance', 'issubclass', 'hasattr', 'getattr', 'setattr',
+    'print', 'hex', 'bin', 'oct', 'ord', 'chr', 'slice',
+}
+
+
+class R32ExternalCalls(BaseRule):
+    """R32: No calls to external methods.
+
+    Warns about function calls in decorated functions that don't reference
+    local helpers defined in construct(). This includes:
+    - Calls to imported functions
+    - Calls to class methods defined elsewhere
+    - Calls to methods on sub-components not tracked by R26
+    - Built-in function calls that may have side effects
+
+    Note: Component interface calls (s.ifc_name()) are checked by other rules.
+    """
+
+    def check(self, comp: ComponentInfo, source_lines: List[str]) -> List[Violation]:
+        violations: List[Violation] = []
+
+        # Get set of all local function names
+        local_funcs = set(comp.all_construct_funcs.keys())
+
+        # Check all decorated functions
+        functions_to_check = (
+            list(comp.update_ff_funcs) +
+            list(comp.update_once_funcs) +
+            list(comp.update_funcs)
+        )
+
+        # Also check CalleeIfcCL methods
+        for func_name, (func_node, callee_port) in comp.local_methods.items():
+            if callee_port != "":  # Only CalleeIfcCL methods
+                functions_to_check.append(func_node)
+
+        for func_node in functions_to_check:
+            self._check_function(
+                comp, source_lines, func_node,
+                local_funcs, violations
+            )
+
+        return violations
+
+    def _check_function(
+        self,
+        comp: ComponentInfo,
+        source_lines: List[str],
+        func_node: ast.FunctionDef,
+        local_funcs: Set[str],
+        violations: List[Violation],
+    ):
+        """Check a function for external calls."""
+        func_name = func_node.name if hasattr(func_node, 'name') else '<anonymous>'
+
+        # Extract local calls (simple function calls like _helper())
+        local_calls = extract_local_calls(func_node)
+
+        # Also check for method calls that might be external
+        external_calls = self._find_external_calls(func_node)
+
+        for callee_name, line in local_calls:
+            # Skip if it's a local helper defined in construct
+            if callee_name in local_funcs:
+                continue
+
+            # Skip if it's a built-in function (safe to use)
+            if callee_name in BUILTIN_FUNCTIONS:
+                continue
+
+            # Skip if suppressed
+            if is_suppressed(source_lines, line, "R32"):
+                continue
+
+            # It's an external call - report it
+            violations.append(Violation(
+                rule="R32",
+                severity="warning",
+                message=(
+                    f"External function call '{callee_name}()' at line {line} in "
+                    f"'{func_name}'. Use local helper functions defined in construct() "
+                    f"or component interfaces instead."
+                ),
+                file=comp.file,
+                line=line,
+                col=0,
+            ))
+
+        for call_info in external_calls:
+            callee_name, line, call_type = call_info
+            if is_suppressed(source_lines, line, "R32"):
+                continue
+
+            violations.append(Violation(
+                rule="R32",
+                severity="warning",
+                message=(
+                    f"External {call_type} call '{callee_name}' at line {line} in "
+                    f"'{func_name}'. Use local helper functions defined in construct() "
+                    f"or component interfaces instead."
+                ),
+                file=comp.file,
+                line=line,
+                col=0,
+            ))
+
+    def _find_external_calls(self, func_node: ast.FunctionDef) -> List[tuple]:
+        """Find method calls and attribute calls that might be external.
+
+        Returns list of (name, line, call_type) tuples.
+        """
+        external = []
+
+        class CallVisitor(ast.NodeVisitor):
+            def visit_Call(self, node):
+                # Skip simple function calls (handled by extract_local_calls)
+                if isinstance(node.func, ast.Name):
+                    self.generic_visit(node)
+                    return
+
+                # Check for method calls on objects
+                if isinstance(node.func, ast.Attribute):
+                    # Skip s.XXX interface calls (handled elsewhere)
+                    if (isinstance(node.func.value, ast.Name) and
+                        node.func.value.id == 's'):
+                        self.generic_visit(node)
+                        return
+
+                    # Check for method calls like self.method() or obj.method()
+                    if isinstance(node.func.value, ast.Name):
+                        obj_name = node.func.value.id
+                        method_name = node.func.attr
+
+                        # self.method() calls
+                        if obj_name == 'self':
+                            external.append((f"self.{method_name}", node.lineno, "method"))
+
+                    self.generic_visit(node)
+                    return
+
+                self.generic_visit(node)
+
+        CallVisitor().visit(func_node)
+        return external

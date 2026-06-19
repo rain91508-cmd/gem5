@@ -8,6 +8,7 @@ from ..violations import Violation
 from ..ast_utils import (
     ComponentInfo,
     extract_writes,
+    extract_all_writes_recursive,
     classify_prefix,
     is_suppressed,
 )
@@ -18,6 +19,8 @@ class R19CalleeOnlyPending(BaseRule):
 
     CalleeIfcCL methods receive external requests and should buffer them
     into pending_* variables. Processing should happen in @update_ff.
+    
+    This rule tracks writes through helper function calls recursively.
     """
 
     def check(self, comp: ComponentInfo, source_lines: List[str]) -> List[Violation]:
@@ -29,10 +32,11 @@ class R19CalleeOnlyPending(BaseRule):
             if callee_port == "":
                 continue
 
-            writes = extract_writes(func_node)
+            # Recursively extract writes through helper function calls
+            writes = extract_all_writes_recursive(func_node, comp.all_construct_funcs)
 
-            for write in writes:
-                base_name = write.name.lstrip("_")
+            for var_name, line, _ in writes:
+                base_name = var_name.lstrip("_")
                 prefix = classify_prefix(base_name)
 
                 if prefix == "other" or prefix == "state":
@@ -43,7 +47,7 @@ class R19CalleeOnlyPending(BaseRule):
                     # prefix == "pending" — allowed
                     continue
 
-                if is_suppressed(source_lines, write.line, "R19"):
+                if is_suppressed(source_lines, line, "R19"):
                     continue
 
                 violations.append(Violation(
@@ -51,14 +55,14 @@ class R19CalleeOnlyPending(BaseRule):
                     severity=severity,
                     message=(
                         f"CalleeIfcCL method '{method_name}' writes to "
-                        f"'s.{write.name}' (line {write.line}). "
+                        f"'s.{var_name}' (line {line}). "
                         f"CalleeIfcCL methods must only write to pending_* "
                         f"variables. Buffer the request through pending_* "
                         f"and process in @update_ff."
                     ),
                     file=comp.file,
-                    line=write.line,
-                    col=write.col,
+                    line=line,
+                    col=0,
                 ))
 
         return violations

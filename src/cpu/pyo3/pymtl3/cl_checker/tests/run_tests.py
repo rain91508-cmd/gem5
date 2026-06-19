@@ -156,6 +156,13 @@ TEST_CASES: Dict[str, Tuple[List[str], List[str]]] = {
          "R19", "R20", "R21", "R22", "R23", "R24", "R26"],
     ),
 
+    # --- R29: exported interfaces should not trigger R29 ---
+    "good_r29_exported.py": (
+        [],  # No violations expected (exported interfaces)
+        ["R14", "R14a", "R14b", "R15", "R16", "R17", "R18",
+         "R19", "R20", "R21", "R22", "R23", "R24", "R26"],
+    ),
+
     # --- R30: sub-component interfaces not exposed ---
     "bad_r30_interface_composition.py": (
         ["R30"],  # Primary target
@@ -183,6 +190,49 @@ TEST_CASES: Dict[str, Tuple[List[str], List[str]]] = {
         [],  # No R31 violations expected
         ["R14", "R14a", "R14b", "R15", "R16", "R17", "R18",
          "R19", "R21", "R22", "R23", "R24", "R26"],
+    ),
+
+    # --- R32: external function calls ---
+    "bad_r32_external_calls.py": (
+        ["R17", "R31", "R32"],  # Primary target plus expected violations
+        ["R14", "R14a", "R14b", "R15", "R16", "R18",
+         "R19", "R21", "R22", "R23", "R24", "R26"],
+    ),
+
+    # --- Helper function test cases ---
+    # R14: State written through helper in multiple @update_ff
+    "bad_r14_helper_multi_writer.py": (
+        ["R14", "R17", "R31"],  # Primary target plus expected violations
+        ["R14a", "R14b", "R15", "R16", "R18",
+         "R19", "R21", "R22", "R23", "R24", "R26"],
+    ),
+
+    # R14: State written through multi-level helper chain
+    "bad_r14_helper_chain.py": (
+        ["R14", "R17", "R31"],  # Primary target plus expected violations
+        ["R14a", "R14b", "R15", "R16", "R18",
+         "R19", "R21", "R22", "R23", "R24", "R26"],
+    ),
+
+    # R15: State written in helper from @update_once
+    "bad_r15_helper_outside_ff.py": (
+        ["R14", "R15", "R17", "R27", "R31"],  # Primary target plus expected violations
+        ["R14a", "R14b", "R16", "R18",
+         "R19", "R21", "R22", "R23", "R24", "R26"],
+    ),
+
+    # R19: Non-pending var written in helper from CalleeIfcCL
+    "bad_r19_helper_in_callee.py": (
+        ["R15", "R17", "R19", "R27"],  # Primary target plus expected violations
+        ["R14", "R14a", "R14b", "R16", "R18",
+         "R21", "R22", "R23", "R24", "R26", "R31"],
+    ),
+
+    # Good: Proper helper usage
+    "good_helper_usage.py": (
+        ["R17", "R27", "R31"],  # Expected: multiple rules flagged
+        ["R14", "R14a", "R14b", "R15", "R16", "R18", "R19", "R21",
+         "R22", "R23", "R24", "R26"],
     ),
 }
 
