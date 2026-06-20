@@ -2,11 +2,13 @@
 
 Use this checklist before declaring a CL model complete and ready for RTL conversion. Each item must pass before proceeding.
 
+Items marked with `[x] (R{rule})` are automatically checked by the CL static checker (`cl_checker`).
+
 ---
 
 ## 1. State Update Discipline
 
-- [ ] **Each state variable is updated in exactly one `@update_ff` block**
+- [x] (R14) **Each state variable is updated in exactly one `@update_ff` block**
   - Different state variables can be in different `@update_ff` blocks
   - The same state variable must not be updated in multiple `@update_ff` or `@update` blocks
   - No state mutation outside `@update_ff` (e.g., in methods called by other components)
@@ -18,9 +20,9 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
     - `@update_once` — for **transitory forwarding** (same-cycle read → forward → clear). Requires explicit constraint `M(method) < U(update_once)` to ensure the method stores before the update block reads.
   - **The last consumer clears `pending_*`** — whoever reads it last is responsible for clearing it. This is NOT tied to a specific layer number.
   - **`@update_ff` MUST NOT clear `pending_*` that Layer 4 consumes** — in CL mode `@update_ff` runs BEFORE `@update_once`, so clearing would destroy pending ops before Layer 4 can process them.
-  - CalleeIfcCL methods only buffer requests to pending variables (e.g., `_pa_*`, `_ps_*`)
+  - [x] (R19) CalleeIfcCL methods only buffer requests to pending variables (e.g., `_pa_*`, `_ps_*`)
   - Processing order examples: cancel → commit → squash (for `@update_ff`); or read pending → compute `_next_*` → clear pending (for `@update_once`)
-  - **`rdy()` guard must check pending buffer availability** — otherwise unprocessed data is silently overwritten:
+  - [x] (R20) **`rdy()` guard must check pending buffer availability** — otherwise unprocessed data is silently overwritten:
     ```python
     # ✅ Correct: rdy checks pending slot is free
     @non_blocking(lambda s: s.pending_var is None)
@@ -35,19 +37,19 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
   - **Clear consumed entries immediately** — set `s.pending_var = None` (or equivalent) in the processing block after the data is consumed, so the `rdy()` guard can accept new data next cycle
 
 - [ ] **CL 5-layer decomposition followed**
-  - CalleeIfcCL methods (Layer 1) only write to `pending_*` variables, only read `state_*` variables
-  - `rdy()` guard checks `pending_*` availability before accepting new requests
+  - [x] (R19) CalleeIfcCL methods (Layer 1) only write to `pending_*` variables, only read `state_*` variables
+  - [x] (R20) `rdy()` guard checks `pending_*` availability before accepting new requests
   - `@update_once` processing blocks (Layers 2-4):
     - Layer 2 (input processing): reads `pending_*` → writes `next_*`
     - Layer 3 (intermediate): reads `next_*` from other blocks → writes `next_*`
     - Layer 4 (caller): reads `pending_*` or `next_*`, makes external CalleeIfcCL calls
   - `s.add_constraints(M(callee_method) < U(update_once_block))` for each producer/consumer pair
   - `@update_ff` (Layer 5):
-    - Resets all `state_*` variables on `s.reset`
+    - [x] (R17) Resets all `state_*` variables on `s.reset`
     - Commits `next_*` → `state_*` on normal cycles
     - Commits `pending_op_*` → `state_*` when it is the last consumer (clears after apply)
     - **MUST NOT clear `pending_*` consumed by Layer 4** — `@update_ff` runs before `@update_once`
-    - No interface calls inside @update_ff
+    - [x] (R16, R18) No interface calls inside @update_ff
     - No complex processing — only state assignment
   - Layer ordering maintained by constraints: `M(callee) < U(input) < U(caller)` — @update_ff ordering is guaranteed by the scheduler (separate phase)
 
@@ -70,10 +72,10 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
   - Full-array scans, compaction, repacking on every transaction should be flagged to user
   - Exception: if the CL file contains a comment explicitly confirming the parallel scan is desired (e.g., `# Parallel scan: OK for small N`), accept it
 
-- [ ] **Iteration is bounded and explicit**
-  - All loops use `for i in range(N)` with compile-time constant N
-  - No `while` loops with variable termination
-  - No recursive algorithms
+- [x] (R23, R05, R21, R22) **Iteration is bounded and explicit**
+  - [x] (R23) All loops use `for i in range(N)` with compile-time constant N
+  - [x] (R05, R21) No `while` loops with variable termination
+  - [x] (R22) No recursive algorithms
 
 - [ ] **Iteration order is intentional**
   - If iterating tail→head (youngest→oldest), document why
@@ -81,7 +83,7 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
 
 ## 3. Data Structures
 
-- [ ] **Fixed-size arrays only**
+- [x] (R24) **Fixed-size arrays only**
   - No dynamically growing/shrinking Python lists or dicts
   - Pre-allocate to maximum size; use valid flags for occupancy
 
@@ -96,12 +98,12 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
 
 ## 4. Interfaces
 
-- [ ] **Cross-component calls use `CalleeIfcCL`/`CallerIfcCL`**
+- [x] (R26) **Cross-component calls use `CalleeIfcCL`/`CallerIfcCL`**
   - No direct method calls between components
-  - All interfaces have proper `rdy()` methods
+  - [x] (R27) All interfaces have proper `rdy()` methods
 
-- [ ] **Callback or function pointer patterns are intentional**
-  - `for_all_entries(tid, func)` is valid in CL; RTL conversion will inline per-caller or add iterator interface. No action needed in CL.  
+- [x] (R37) **Callback or function pointer patterns are intentional**
+  - `for_all_entries(tid, func)` is valid in CL; RTL conversion will inline per-caller or add iterator interface. No action needed in CL.
   - if callback is used in interface function, the callback function may access or change state in both caller and callee component. it's not allowed, and need to break the callback functionality into caller and callee component.
 
 - [ ] **Handshake-only interfaces (`Type=None`) are truly data-less**
@@ -109,7 +111,7 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
 
 ## 5. Data Types
 
-- [ ] **All message and internal data structure types use `@dataclass`**
+- [x] (R28) **All message and internal data structure types use `@dataclass`**
   - No plain dicts or tuples passed across interfaces
   - Optional fields use explicit `Optional[T]` with `None` default
   - If class is defined using `__slots__`, convert it to `@dataclass`
@@ -121,7 +123,7 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
 
 ## 6. Reset and Initialization
 
-- [ ] **All state has explicit reset value**
+- [x] (R17) **All state has explicit reset value**
   - Every variable in `@update_ff` is assigned in the `if s.reset:` branch
   - No implicit Python defaults (e.g., `s.count = 0` is explicit; `[]` is not)
 
@@ -142,7 +144,7 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
 
 ## 8. Dead Code and Redundancy
 
-- [ ] **All interfaces are used**
+- [x] (R29) **All interfaces are used**
   - No unused `CallerIfcCL` or `CalleeIfcCL` ports
   - If an interface exists for future use, document it
 
@@ -175,24 +177,26 @@ Use this checklist before declaring a CL model complete and ready for RTL conver
 
 Before declaring CL model complete:
 
-1. Run `pytest` — all tests pass
-2. Run with `linetrace=True` — waveforms match expected behavior
-3. Review this checklist — all items checked
-4. **Trigger RTL-designer skill for conversion review**
+1. [x] Run `python -m cl_checker <path>` — all violations reviewed and resolved
+2. [ ] Run `pytest` — all tests pass
+3. [ ] Run with `linetrace=True` — waveforms match expected behavior
+4. [ ] Review this checklist — all items checked
+5. [ ] **Trigger RTL-designer skill for conversion review**
 
 ---
 
-## Common Violations Summary
+## Additional Checker Rules (Beyond Checklist)
 
-| Violation | CL Pattern | Why It Fails RTL |
-|-----------|-----------|------------------|
-| Immediate state mutation | `def method(): s.state = x` outside `@update_ff` | State updates must be in single `@update_ff` |
-| `@update_ff` clears `pending_*` consumed by Layer 4 | `s.pending_var = None` in `@update_ff` | `@update_ff` runs before `@update_once` — destroys pending ops silently |
-| CalleeIfcCL mutates `state_*` | `def method(): s.state = x` in CalleeIfcCL | Persistent state modified outside `@update_ff` |
-| `@update_once` mutates inline linked-list state | `s._fq_data[idx] = x` in `@update_once` | Queue state changed in update phase; should buffer to `pending_op_*` |
-| O(N) common-case | Compaction/scan on every pop | Flag to user; may need CL restructuring |
-| Unbounded loop | `while` with variable termination | Not synthesizable |
-| Signal-indexed array | `array[signal]` | RTL conversion handles via MUX or SRAM |
-| Non-power-of-2 buffer | `% N` where N not power of 2 | Flag to user; confirm intent or use comparator wrap |
-| Callback pattern | `for_all(tid, func)` | RTL conversion inlines or adds iterator |
-| Dynamic allocation | `list.append()` / `dict[key] = val` | No dynamic memory in hardware |
+The CL static checker also enforces rules not explicitly listed above:
+
+| Rule | Description | Severity |
+|------|-------------|----------|
+| [x] (R14a) | Each pending var updated in exactly one callee method | error |
+| [x] (R14b) | Each next var updated in exactly one @update_once | error |
+| [x] (R18) | Interface calls only in allowed locations | error |
+| [x] (R30) | Sub-component interfaces must be exposed at parent level | error |
+| [x] (R31) | Config variables must have cfg_ prefix | warning |
+| [x] (R32) | No external function/method calls not defined in construct | warning |
+| [x] (R33) | String literals should use Enum instead | warning |
+| [x] (R34) | CalleeIfcCL methods must be defined inside construct() | warning |
+| [x] (R_VAR) | Variables must have pending_/next_/state_ prefix | error |

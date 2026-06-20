@@ -75,7 +75,12 @@ from o3.interfaces.ftq_read_head_ifc import ReadHeadReq
 
 def make_ftq(**kwargs):
     """Create an FTQCL DUT with real pymtl3 simulation setup."""
-    defaults = dict(ftq_entries=8, max_threads=1)
+    defaults = dict(cfg_ftq_entries=8, cfg_max_threads=1)
+    # Convert legacy parameter names
+    if "max_threads" in kwargs:
+        kwargs["cfg_max_threads"] = kwargs.pop("max_threads")
+    if "ftq_entries" in kwargs:
+        kwargs["cfg_ftq_entries"] = kwargs.pop("ftq_entries")
     defaults.update(kwargs)
     ftq = FTQCL(**defaults)
     ftq.apply(DefaultPassGroup())
@@ -100,3 +105,21 @@ def make_pop_head_req(**kwargs):
 def make_read_head_req(**kwargs):
     """Create a ReadHeadReq with default values."""
     return ReadHeadReq(**kwargs)
+
+
+def tick_commit(ftq, n=1):
+    """Perform 2*n ticks to commit state changes via shadow register pattern.
+
+    CL shadow register pattern:
+      - Cycle N: @update_once writes _next_* (processing pending requests)
+      - Cycle N+1: @update_ff commits _next_* to _state_* (state visible)
+
+    After a state-modifying operation (insert, pop_head, squash, reset_state),
+    call tick_commit() to wait for the state to be committed and visible.
+
+    Args:
+        ftq: The FTQCL component
+        n: Number of commit cycles (default 1 = 2 ticks)
+    """
+    for _ in range(2 * n):
+        ftq.sim_tick()

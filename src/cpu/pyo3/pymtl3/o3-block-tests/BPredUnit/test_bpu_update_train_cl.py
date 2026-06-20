@@ -32,41 +32,41 @@ from pymtl3 import DefaultPassGroup
 
 
 def make_bpu(
-    cpred_type="gshare",
-    ipred_type=None,
-    bpu_latency=1,
-    btb_entries=64,
-    btb_ways=4,
-    btb_tag_bits=16,
-    ras_depth=8,
-    gshare_ghr_width=20,
-    gshare_num_counters=4096,
-    ipred_num_entries=64,
-    ipred_assoc=4,
-    max_hist_depth=64,
-    num_threads=1,
-    requiresBTBHit=True,
-    updateBTBAtSquash=True,
-    speculativeHistUpdate=True,
+    cfg_cpred_type="gshare",
+    cfg_ipred_type=None,
+    cfg_bpu_latency=1,
+    cfg_btb_entries=64,
+    cfg_btb_ways=4,
+    cfg_btb_tag_bits=16,
+    cfg_ras_depth=8,
+    cfg_gshare_ghr_width=20,
+    cfg_gshare_num_counters=4096,
+    cfg_ipred_num_entries=64,
+    cfg_ipred_assoc=4,
+    cfg_max_hist_depth=64,
+    cfg_num_threads=1,
+    cfg_requiresBTBHit=True,
+    cfg_updateBTBAtSquash=True,
+    cfg_speculativeHistUpdate=True,
 ):
     """Create a BPredUnitCL DUT with real pymtl3 simulation setup."""
     dut = BPredUnitCL(
-        cpred_type=cpred_type,
-        ipred_type=ipred_type,
-        bpu_latency=bpu_latency,
-        btb_entries=btb_entries,
-        btb_ways=btb_ways,
-        btb_tag_bits=btb_tag_bits,
-        ras_depth=ras_depth,
-        gshare_ghr_width=gshare_ghr_width,
-        gshare_num_counters=gshare_num_counters,
-        ipred_num_entries=ipred_num_entries,
-        ipred_assoc=ipred_assoc,
-        max_hist_depth=max_hist_depth,
-        num_threads=num_threads,
-        requiresBTBHit=requiresBTBHit,
-        updateBTBAtSquash=updateBTBAtSquash,
-        speculativeHistUpdate=speculativeHistUpdate,
+        cfg_cpred_type=cfg_cpred_type,
+        cfg_ipred_type=cfg_ipred_type,
+        cfg_bpu_latency=cfg_bpu_latency,
+        cfg_btb_entries=cfg_btb_entries,
+        cfg_btb_ways=cfg_btb_ways,
+        cfg_btb_tag_bits=cfg_btb_tag_bits,
+        cfg_ras_depth=cfg_ras_depth,
+        cfg_gshare_ghr_width=cfg_gshare_ghr_width,
+        cfg_gshare_num_counters=cfg_gshare_num_counters,
+        cfg_ipred_num_entries=cfg_ipred_num_entries,
+        cfg_ipred_assoc=cfg_ipred_assoc,
+        cfg_max_hist_depth=cfg_max_hist_depth,
+        cfg_num_threads=cfg_num_threads,
+        cfg_requiresBTBHit=cfg_requiresBTBHit,
+        cfg_updateBTBAtSquash=cfg_updateBTBAtSquash,
+        cfg_speculativeHistUpdate=cfg_speculativeHistUpdate,
     )
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
@@ -226,7 +226,7 @@ class TestCleanCommit:
         bpu.sim_tick()
 
         # Verify drain_complete — all queues should be empty
-        assert bpu.drain_complete_req(True) is True, (
+        assert bpu.drain_complete_req(True).complete is True, (
             "BPU should be quiescent after clean commit"
         )
         # Counter should be 3 after commit

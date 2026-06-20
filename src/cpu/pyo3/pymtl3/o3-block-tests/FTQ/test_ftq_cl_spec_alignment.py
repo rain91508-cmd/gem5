@@ -12,6 +12,7 @@ from .conftest import (
     make_ftq_insert_req,
     make_pop_head_req,
     make_read_head_req,
+    tick_commit,
 )
 from o3.ftq_cl import FTQCL
 from o3.interfaces.ftq_ctrl_ifc import FTQInsertReq
@@ -117,7 +118,7 @@ class TestBbIdxRename:
             ftq_tid=0, ftq_start_pc=0x1000, ftq_bb_idx=42
         )
         ftq.insert(0, req)
-        ftq.sim_tick()
+        tick_commit(ftq)
 
         resp = ftq.read_head(0)
         assert resp.head_valid is True
@@ -205,20 +206,20 @@ class TestPerThreadStorageManager:
         )
 
     def test_sm_head_valid_after_insert(self):
-        """After insert, _head_valid[0] should be True (FTQ's head register
+        """After insert, _state_head_valid[0] should be True (FTQ's head register
         is updated immediately by up_ftq_sm, before SM commits the alloc).
 
         Note: sm.head(tid) is stale by 1 cycle because SM push_back is
         buffered and committed in the next cycle's @update_ff. Use FTQ's
-        own _head_valid[tid] which is set by up_ftq_sm on insert.
+        own _state_head_valid[tid] which is set by up_ftq_sm on insert.
 
         Spec reference: Section 9.6 - head points to first entry after insert.
         """
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
-        assert ftq._head_valid[0], (
-            "_head_valid[0] should be True after insert (head register "
+        tick_commit(ftq)
+        assert ftq._state_head_valid[0], (
+            "_state_head_valid[0] should be True after insert (head register "
             "updated immediately by up_ftq_sm)"
         )
 
@@ -229,7 +230,7 @@ class TestPerThreadStorageManager:
         """
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
+        tick_commit(ftq)
         assert ftq.sm.count(0) == 1, (
             "sm.count(0) should be 1 after one insert"
         )
@@ -271,14 +272,14 @@ class TestClearHeadHistory:
         ftq = make_ftq()
         # bpu_history_valid is implicit True at insertion (Section 2.1)
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
+        tick_commit(ftq)
 
         # Verify bpu_history_valid is True before clearing
         resp = ftq.read_head(0)
         assert resp.head_entry.bpu_history_valid is True
 
         ftq.clear_head_history(0)
-        ftq.sim_tick()
+        tick_commit(ftq)
 
         resp = ftq.read_head(0)
         assert resp.head_entry.bpu_history_valid is False, (
@@ -295,10 +296,10 @@ class TestClearHeadHistory:
         ftq.insert(
             0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000, ftq_bb_idx=42)
         )
-        ftq.sim_tick()
+        tick_commit(ftq)
 
         ftq.clear_head_history(0)
-        ftq.sim_tick()
+        tick_commit(ftq)
 
         resp = ftq.read_head(0)
         assert resp.head_entry.ft_bb_idx == 0, (
@@ -342,7 +343,7 @@ class TestGetOldestBpuAnchor:
         ftq.insert(
             0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000, ftq_bb_idx=10)
         )
-        ftq.sim_tick()
+        tick_commit(ftq)
 
         result = ftq.get_oldest_bpu_anchor(0)
         assert result == 10, (
@@ -417,12 +418,12 @@ class TestControlSignalPriority:
         (squash/reset_state) first, then checks _squash_or_reset_tids before
         processing insert. If the tid was squashed, the insert is skipped.
 
-        We verify this by checking _ftq_count[0]: if the insert was
-        processed, _ftq_count[0] would be 1. If squash correctly takes
-        priority, _ftq_count[0] should remain 0.
+        We verify this by checking the size: if the insert was
+        processed, size would be 1. If squash correctly takes
+        priority, size should remain 0.
 
         Note: sm.count(tid) is stale by 1 cycle (SM allocs committed in
-        next cycle's @update_ff), so we use _ftq_count[tid] which is
+        next cycle's @update_ff), so we use ftq.size(tid) which is
         updated immediately by up_ftq_sm.
         """
         ftq = make_ftq()
@@ -433,12 +434,12 @@ class TestControlSignalPriority:
             ),
         )
         ftq.squash(0)
-        ftq.sim_tick()
+        tick_commit(ftq)
 
         # Spec: insert not processed when squash is pending,
-        # so _ftq_count[0] should remain 0
-        assert ftq._ftq_count[0] == 0, (
-            "Insert should not increment _ftq_count when squash is pending "
+        # so size should remain 0
+        assert ftq.size(0) == 0, (
+            "Insert should not increment size when squash is pending "
             "(priority: squash > insert). up_ftq_sm now checks "
             "_squash_or_reset_tids before processing insert."
         )
@@ -480,12 +481,12 @@ class TestIsFullPerThread:
         Currently is_full() uses global count, so it returns True for
         all threads when the shared buffer is full.
         """
-        ftq = make_ftq(ftq_entries=2, max_threads=2)
+        ftq = make_ftq(cfg_ftq_entries=2, max_threads=2)
         # Fill both slots with tid=0 entries
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
+        tick_commit(ftq)
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x2000))
-        ftq.sim_tick()
+        tick_commit(ftq)
 
         # tid=0 is full (2 entries for tid=0 in a 2-entry buffer)
         assert ftq.is_full(0) is True, "is_full(0) should be True"
@@ -568,7 +569,7 @@ class TestResetStateNoReReadHead:
     """
 
     def test_reset_state_head_valid_unconditionally_false(self):
-        """After reset_state, _head_valid[0] should be False unconditionally.
+        """After reset_state, _state_head_valid[0] should be False unconditionally.
 
         Spec reference: Section 2.9 - reset_state clears head_valid
         without re-reading head.
@@ -584,35 +585,35 @@ class TestResetStateNoReReadHead:
         """
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
-        assert ftq._head_valid[0] is True
+        tick_commit(ftq)
+        assert ftq._state_head_valid[0] is True
 
         ftq.reset_state(0)
-        ftq.sim_tick()
+        tick_commit(ftq)
 
-        # _head_valid should be False unconditionally (no re-read)
-        assert ftq._head_valid[0] is False, (
-            "_head_valid[0] should be False after reset_state, "
+        # _state_head_valid should be False unconditionally (no re-read)
+        assert ftq._state_head_valid[0] is False, (
+            "_state_head_valid[0] should be False after reset_state, "
             "unconditionally. Currently the implementation re-reads "
-            "head after reset, which may set _head_valid to True."
+            "head after reset, which may set _state_head_valid to True."
         )
 
     def test_reset_state_no_head_reg_after_reset(self):
-        """After reset_state, _head_reg[0] should be None (no re-read).
+        """After reset_state, _state_head_reg[0] should be None (no re-read).
 
         Spec reference: Section 2.9 - reset_state clears head_reg
         without re-populating.
         """
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
-        assert ftq._head_reg[0] is not None
+        tick_commit(ftq)
+        assert ftq._state_head_reg[0] is not None
 
         ftq.reset_state(0)
-        ftq.sim_tick()
+        tick_commit(ftq)
 
-        assert ftq._head_reg[0] is None, (
-            "_head_reg[0] should be None after reset_state, "
+        assert ftq._state_head_reg[0] is None, (
+            "_state_head_reg[0] should be None after reset_state, "
             "unconditionally. Currently the implementation may "
             "re-populate head_reg after reset."
         )

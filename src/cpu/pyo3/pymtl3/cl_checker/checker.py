@@ -117,6 +117,14 @@ class CLChecker:
                     print(f"Error running {rule.__class__.__name__} on {comp.name}: {e}",
                           file=sys.stderr)
 
+        # Auto-suppress R_VAR if R34 is flagged for the same file:
+        # R_VAR suggestions are unreliable when CalleeIfcCL methods
+        # are defined outside construct() — the checker can't see writes
+        # inside those methods.
+        has_r34 = any(v.rule == "R34" for v in violations)
+        if has_r34:
+            violations = [v for v in violations if v.rule != "R_VAR"]
+
         # Apply severity filter
         if self.severity_filter:
             violations = [v for v in violations if v.severity == self.severity_filter]

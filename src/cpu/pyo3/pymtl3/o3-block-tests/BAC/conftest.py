@@ -90,6 +90,11 @@ def make_bac(**kwargs):
         "max_ft_per_cycle": 4,
         "max_taken_pred_per_cycle": 1,
     }
+    # Convert FTQ parameter names for BAC (BAC expects ftq_entries, passes to FTQCL)
+    if "cfg_ftq_entries" in kwargs:
+        kwargs["ftq_entries"] = kwargs.pop("cfg_ftq_entries")
+    if "cfg_max_threads" in kwargs:
+        kwargs["num_threads"] = kwargs.pop("cfg_max_threads")
     defaults.update(kwargs)
     bac = BACCL(**defaults)
     bac.apply(DefaultPassGroup())
@@ -102,7 +107,7 @@ def make_ftq(**kwargs):
 
     Applies DefaultPassGroup(), then calls sim_reset().
     """
-    defaults = {"ftq_entries": 8, "max_threads": 1}
+    defaults = {"cfg_ftq_entries": 8, "cfg_max_threads": 1}
     defaults.update(kwargs)
     ftq = FTQCL(**defaults)
     ftq.apply(DefaultPassGroup())
@@ -134,23 +139,23 @@ def tick_ftq(ftq):
     # Step 3: SM operations (normally in up_ftq_sm @update_once)
     # Save which tids had clear_head_history for pop_head check
     _cleared_tids = set()
-    for tid in range(ftq._max_threads):
+    for tid in range(ftq._cfg_max_threads):
         if ftq._pending_reset_state[tid] or ftq._pending_squash[tid]:
             ftq.sm.clear(tid)
-            ftq._ftq_count[tid] = 0
-    for tid in range(ftq._max_threads):
+            ftq._state_ftq_count[tid] = 0
+    for tid in range(ftq._cfg_max_threads):
         if ftq._pending_clear_head_history[tid]:
             _cleared_tids.add(tid)
-            if ftq._ftq_count[tid] > 0:
+            if ftq._state_ftq_count[tid] > 0:
                 idx = ftq.sm.head(tid)
                 entry = ftq.sm.peek_front(tid)
                 if entry is not None:
                     entry.bpu_history_valid = False
                     entry.bb_idx = 0
                     ftq.sm.write_entry(idx, entry)
-                if ftq._head_valid[tid] and ftq._head_reg[tid] is not None:
-                    ftq._head_reg[tid].bpu_history_valid = False
-                    ftq._head_reg[tid].ft_bb_idx = 0
+                if ftq._state_head_valid[tid] and ftq._state_head_reg[tid] is not None:
+                    ftq._state_head_reg[tid].bpu_history_valid = False
+                    ftq._state_head_reg[tid].ft_bb_idx = 0
             ftq._pending_clear_head_history[tid] = False
     if ftq._pending_pop_tid is not None:
         tid = ftq._pending_pop_tid
@@ -161,28 +166,28 @@ def tick_ftq(ftq):
             bpu_valid = False
         if head_entry is not None and not bpu_valid:
             ftq.sm.pop_front(tid)
-            ftq._ftq_count[tid] -= 1
-            ftq._head_valid[tid] = False
-            ftq._sram_read_pending[tid] = True
+            ftq._state_ftq_count[tid] -= 1
+            ftq._state_head_valid[tid] = False
+            ftq._state_sram_read_pending[tid] = True
             ftq._pending_push_to_fetch[tid] = True
         elif head_entry is not None and bpu_valid:
-            ftq._ftq_status[tid] = 0  # INVALID
-            ftq._head_valid[tid] = False
-            ftq._sram_read_pending[tid] = False
+            ftq._state_ftq_status[tid] = 0  # INVALID
+            ftq._state_head_valid[tid] = False
+            ftq._state_sram_read_pending[tid] = False
             ftq._pending_push_to_fetch[tid] = True
     if ftq._pending_insert is not None:
         req = ftq._pending_insert
         ftq._pending_insert = None
         tid = req.ftq_tid
         if (
-            ftq._ftq_status[tid] != 0  # not INVALID
+            ftq._state_ftq_status[tid] != 0  # not INVALID
             and not ftq._pending_reset_state[tid]
             and not ftq._pending_squash[tid]
         ):
-            head_was_empty = not ftq._head_valid[tid]
+            head_was_empty = not ftq._state_head_valid[tid]
             idx = ftq.sm.push_back(tid)
             if idx != ftq.sm.INVALID:
-                ftq._ftq_count[tid] += 1
+                ftq._state_ftq_count[tid] += 1
                 entry = ftq.sm.data[idx].__class__(
                     tid=req.ftq_tid,
                     start_pc=req.ftq_start_pc,
@@ -196,8 +201,34 @@ def tick_ftq(ftq):
                 )
                 ftq.sm.write_entry(idx, entry)
                 if head_was_empty:
-                    ftq._head_reg[tid] = ftq._entry_to_head_entry(entry)
-                    ftq._head_valid[tid] = True
+                    ftq._state_head_reg[tid] = ftq._entry_to_head_entry(entry)
+                    ftq._state_head_valid[tid] = True
+                    ftq._pending_push_to_fetch[tid] = True
+    # Process bac_to_ftq insert (after regular insert)
+    if ftq._pending_bac_insert is not None:
+        req = ftq._pending_bac_insert
+        ftq._pending_bac_insert = None
+        tid = req.ftq_tid
+        if ftq._state_ftq_status[tid] != 0:  # not INVALID
+            head_was_empty = not ftq._state_head_valid[tid]
+            idx = ftq.sm.push_back(tid)
+            if idx != ftq.sm.INVALID:
+                ftq._state_ftq_count[tid] += 1
+                entry = ftq.sm.data[idx].__class__(
+                    tid=req.ftq_tid,
+                    start_pc=req.ftq_start_pc,
+                    end_pc=req.ftq_end_pc,
+                    pred_target=req.ftq_pred_target,
+                    is_branch=req.ftq_is_branch,
+                    branch_taken=req.ftq_branch_taken,
+                    bb_idx=req.ftq_bb_idx,
+                    bpu_history_valid=True,
+                    valid=True,
+                )
+                ftq.sm.write_entry(idx, entry)
+                if head_was_empty:
+                    ftq._state_head_reg[tid] = ftq._entry_to_head_entry(entry)
+                    ftq._state_head_valid[tid] = True
                     ftq._pending_push_to_fetch[tid] = True
     # Step 4: Commit new SM ops so subsequent reads see committed state
     ftq.sm._process_pending()
@@ -238,7 +269,7 @@ def make_fetch(**kwargs):
 
     defaults = {
         "fetch_width": 8,
-        "max_threads": 1,
+        "cfg_max_threads": 1,
         "fetch_queue_size": 32,
         "fetch_buffer_size": 16,
         "cache_blk_size": 64,
@@ -259,7 +290,7 @@ def make_bpu(**kwargs):
     """
     from o3.bpred_unit_cl import BPredUnitCL
 
-    defaults = {"num_threads": 1, "max_hist_depth": 64}
+    defaults = {"cfg_num_threads": 1, "cfg_max_hist_depth": 64}
     defaults.update(kwargs)
     bpu = BPredUnitCL(**defaults)
     bpu.apply(DefaultPassGroup())

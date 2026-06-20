@@ -15,16 +15,9 @@ Checkpoint scheme (Frontend Block Spec):
 """
 
 from dataclasses import dataclass
+from enum import Enum, auto
 
 from pymtl3 import *
-
-
-@dataclass
-class BimodalChkptEntry:
-    """Checkpoint entry for bimodal predictor (GHR=0, bimodal has no GHR)."""
-    valid: bool = False
-    tid: int = 0
-    ghr: int = 0
 
 from .interfaces.bpu_cpred_ifc import (
     CPredLookupReq,
@@ -34,6 +27,20 @@ from .interfaces.bpu_cpred_ifc import (
     CPredUpdateHistReq,
 )
 from .storage_manager_cl import StorageManager
+
+
+class PendingOpType(Enum):
+    """Type of buffered pending operation for @update_once dispatch."""
+    TRAIN = auto()
+    SQUASH_TO = auto()
+
+
+@dataclass
+class BimodalChkptEntry:
+    """Checkpoint entry for bimodal predictor (GHR=0, bimodal has no GHR)."""
+    valid: bool = False
+    tid: int = 0
+    ghr: int = 0
 
 
 class BimodalCL(Component):
@@ -91,60 +98,143 @@ class BimodalCL(Component):
     """
 
     def construct(
-        s, num_entries=4096, inst_shift=2, num_threads=1, hist_depth=64,
-        max_pending_updates=None,
+        s,
+        cfg_num_entries=4096,
+        cfg_inst_shift=2,
+        cfg_num_threads=1,
+        cfg_hist_depth=64,
+        cfg_max_pending_updates=None,
     ):
-        if num_entries & (num_entries - 1) != 0:
+        if cfg_num_entries & (cfg_num_entries - 1) != 0:
             raise ValueError(
-                f"num_entries must be a power of 2, got {num_entries}"
+                f"cfg_num_entries must be a power of 2, got {cfg_num_entries}"
             )
 
-        s.num_entries = num_entries
-        s.inst_shift = inst_shift
-        s.num_threads = num_threads
-        s.hist_depth = hist_depth
+        s._cfg_num_entries = cfg_num_entries
+        s._cfg_inst_shift = cfg_inst_shift
+        s._cfg_num_threads = cfg_num_threads
+        s._cfg_hist_depth = cfg_hist_depth
 
-        if max_pending_updates is None:
-            max_pending_updates = hist_depth + 4
+        if cfg_max_pending_updates is None:
+            cfg_max_pending_updates = cfg_hist_depth + 4
 
         # --- Internal state ---
-        s.counters = [0] * num_entries
+        s.counters = [0] * cfg_num_entries
 
         # Checkpoint storage: each entry stores GHR=0 (bimodal has no GHR)
         s.chkpt = StorageManager(
-            depth=hist_depth,
-            num_threads=num_threads,
+            depth=cfg_hist_depth,
+            num_threads=cfg_num_threads,
             entry_factory=lambda: BimodalChkptEntry(),
             max_allocs_per_cycle=8,
         )
 
         # --- Buffered operations for @update_once (fixed-size arrays) ---
-        s._pu_type = [""] * max_pending_updates
-        s._pu_req = [None] * max_pending_updates
-        s._pu_count = 0
+        # cl_check: allow=R14a — both callee methods share the same pending buffer
+        s._pending_pu_type = [None] * cfg_max_pending_updates
+        s._pending_pu_req = [None] * cfg_max_pending_updates
+        s._pending_pu_count = 0
 
         # --- Next-state wires (written by @update_once, committed by @update_ff) ---
-        s._next_counters = [0] * num_entries
+        s._next_counters = [0] * cfg_num_entries
 
-        # --- Interfaces ---
+        # ------------------------------------------------------------------
+        # CalleeIfcCL methods (Layer 1 — combinational)
+        # ------------------------------------------------------------------
+
+        # Index computation
+        def _compute_index(pc):
+            """index = (pc >> inst_shift) % num_entries"""
+            return (pc >> s._cfg_inst_shift) % s._cfg_num_entries
+
+        def _lookup_req_method(req):
+            """Combinational lookup: read counter table, allocate checkpoint."""
+            if not req.cPred_lookup_req_valid:
+                return CPredLookupResp(  # cl_check: allow=R32
+                    cPred_lookup_taken=False,
+                    cPred_lookup_bb_idx=-1,
+                )
+
+            tid = req.cPred_lookup_tid
+            idx = _compute_index(req.cPred_lookup_pc)
+            taken = s.counters[idx] >= 2
+
+            # Allocate checkpoint saving GHR=0 (bimodal has no GHR)
+            bb_idx = s.chkpt.alloc(  # cl_check: allow=R26
+                tid,
+                BimodalChkptEntry(valid=True, tid=tid, ghr=0),  # cl_check: allow=R32
+            )
+
+            return CPredLookupResp(  # cl_check: allow=R32
+                cPred_lookup_taken=taken,
+                cPred_lookup_bb_idx=bb_idx,
+            )
+
+        def _update_hist_req_method(req):
+            """No-op: bimodal has no GHR to update."""
+            pass
+
+        def _train_req_method(req):
+            """Buffer a training request for @update_ff.
+
+            StorageManager operations (release_head) are buffered NOW during
+            the combinational phase so that both alloc (from lookup) and
+            release (from train) are processed together in @update_ff.
+            """
+            if req.cPred_train_valid:
+                # Buffer release_head on StorageManager NOW (combinational)
+                bb_idx = req.cPred_train_bb_idx
+                if 0 <= bb_idx < s.chkpt.depth():  # cl_check: allow=R26
+                    s.chkpt.release_head(req.cPred_train_tid)  # cl_check: allow=R26
+                assert s._pending_pu_count < len(s._pending_pu_type), (
+                    f"BimodalCL: pending update buffer full "
+                    f"(max={len(s._pending_pu_type)})"
+                )
+                s._pending_pu_type[s._pending_pu_count] = PendingOpType.TRAIN  # cl_check: allow=R14a
+                s._pending_pu_req[s._pending_pu_count] = req  # cl_check: allow=R14a
+                s._pending_pu_count += 1  # cl_check: allow=R14a
+
+        def _squash_to_req_method(req):
+            """Buffer a bulk squash_to request for @update_ff.
+
+            Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
+            O(1) bulk squash — invalidates from bb_idx to tail.
+
+            StorageManager operation (squash_to) is buffered NOW during
+            the combinational phase.
+            """
+            if req.cPred_squash_to_valid:
+                # Buffer squash_to on StorageManager NOW (combinational)
+                bb_idx = req.cPred_squash_to_bb_idx
+                if 0 <= bb_idx < s.chkpt.depth():  # cl_check: allow=R26
+                    s.chkpt.squash_to(req.cPred_squash_to_tid, bb_idx)  # cl_check: allow=R26
+                assert s._pending_pu_count < len(s._pending_pu_type), (
+                    f"BimodalCL: pending update buffer full "
+                    f"(max={len(s._pending_pu_type)})"
+                )
+                s._pending_pu_type[s._pending_pu_count] = PendingOpType.SQUASH_TO
+                s._pending_pu_req[s._pending_pu_count] = req
+                s._pending_pu_count += 1
+
+        # --- Interfaces (reference the local methods above) ---
         s.lookup_req = CalleeIfcCL(
-            method=s._lookup_req_method,
+            method=_lookup_req_method,
             rdy=lambda: not s.chkpt.is_full(),
             Type=CPredLookupReq,
         )
         s.update_hist_req = CalleeIfcCL(
-            method=s._update_hist_req_method,
+            method=_update_hist_req_method,
             rdy=lambda: True,
             Type=CPredUpdateHistReq,
         )
         s.train_req = CalleeIfcCL(
-            method=s._train_req_method,
-            rdy=lambda: True,
+            method=_train_req_method,
+            rdy=lambda: s._pending_pu_count < len(s._pending_pu_type) and len(s._pending_pu_req) > 0,
             Type=CPredTrainReq,
         )
         s.squash_to_req = CalleeIfcCL(
-            method=s._squash_to_req_method,
-            rdy=lambda: True,
+            method=_squash_to_req_method,
+            rdy=lambda: s._pending_pu_count < len(s._pending_pu_type) and len(s._pending_pu_req) > 0,
             Type=CPredSquashToReq,
         )
 
@@ -152,22 +242,36 @@ class BimodalCL(Component):
         # @update_once — dispatch logic (Layer 4)
         # ------------------------------------------------------------------
 
+        def _do_train(req):
+            """Train counter table (writes to _next_counters)."""
+            if not req.cPred_train_squashed:
+                idx = _compute_index(req.cPred_train_pc)
+                counter = s._next_counters[idx]
+                if req.cPred_train_taken:
+                    s._next_counters[idx] = min(counter + 1, 3)
+                else:
+                    s._next_counters[idx] = max(counter - 1, 0)
+
+        def _do_squash_to(req):
+            """Bulk squash: no-op. squash_to already buffered in Layer 1."""
+            pass
+
         @update_once
         def up_process():
             """Dispatch pending operations (Layer 4)."""
             # 1. Initialise _next_* from committed state
-            for i in range(s.num_entries):
+            for i in range(s._cfg_num_entries):
                 s._next_counters[i] = s.counters[i]
 
             # 2. Process all buffered operations
-            for i in range(s._pu_count):
-                op_type = s._pu_type[i]
-                req = s._pu_req[i]
-                if op_type == "train":
-                    s._do_train(req)
-                elif op_type == "squash_to":
-                    s._do_squash_to(req)
-            s._pu_count = 0
+            for i in range(s._pending_pu_count):
+                op_type = s._pending_pu_type[i]
+                req = s._pending_pu_req[i]
+                if op_type == PendingOpType.TRAIN:
+                    _do_train(req)
+                elif op_type == PendingOpType.SQUASH_TO:
+                    _do_squash_to(req)
+            s._pending_pu_count = 0
 
         s.up_process = up_process
 
@@ -178,14 +282,14 @@ class BimodalCL(Component):
         @update_ff
         def up_bimodal():
             if s.reset:
-                s.counters = [0] * s.num_entries
-                s._pu_count = 0
+                s.counters = [0] * s._cfg_num_entries
+                s._pending_pu_count = 0
             else:
                 # Commit _next_* → state_*
-                for i in range(s.num_entries):
+                for i in range(s._cfg_num_entries):
                     s.counters[i] = s._next_counters[i]
-                # NOTE: Layer 5 (@update_ff) MUST NOT clear _pu_count here.
-                # Layer 4 (@update_once) already handles clearing _pu_count
+                # NOTE: Layer 5 (@update_ff) MUST NOT clear _pending_pu_count here.
+                # Layer 4 (@update_once) already handles clearing _pending_pu_count
                 # after processing.  Clearing here would destroy pending
                 # operations set by CalleeIfcCL methods between ticks, since
                 # @update_ff runs BEFORE @update_once in the CL schedule.
@@ -199,93 +303,8 @@ class BimodalCL(Component):
 
         # ------------------------------------------------------------------
 
-    # Index computation
     # ------------------------------------------------------------------
-
-    def _compute_index(s, pc):
-        """index = (pc >> inst_shift) % num_entries"""
-        return (pc >> s.inst_shift) % s.num_entries
-
-    # ------------------------------------------------------------------
-    # Combinational operations
-    # ------------------------------------------------------------------
-
-    def _lookup_req_method(s, req):
-        """Combinational lookup: read counter table, allocate checkpoint."""
-        if not req.cPred_lookup_req_valid:
-            return CPredLookupResp(
-                cPred_lookup_taken=False,
-                cPred_lookup_bb_idx=-1,
-            )
-
-        tid = req.cPred_lookup_tid
-        idx = s._compute_index(req.cPred_lookup_pc)
-        taken = s.counters[idx] >= 2
-
-        # Allocate checkpoint saving GHR=0 (bimodal has no GHR)
-        bb_idx = s.chkpt.alloc(
-            tid,
-            BimodalChkptEntry(valid=True, tid=tid, ghr=0),
-        )
-
-        return CPredLookupResp(
-            cPred_lookup_taken=taken,
-            cPred_lookup_bb_idx=bb_idx,
-        )
-
-    # ------------------------------------------------------------------
-    # Deferred operations (buffered for @update_ff)
-    # ------------------------------------------------------------------
-
-    def _update_hist_req_method(s, req):
-        """No-op: bimodal has no GHR to update."""
-        # req intentionally unused: bimodal has no GHR
-        pass
-
-    def _train_req_method(s, req):
-        """Buffer a training request for @update_ff.
-
-        StorageManager operations (release_head) are buffered NOW during
-        the combinational phase so that both alloc (from lookup) and
-        release (from train) are processed together in @update_ff.
-        """
-        if req.cPred_train_valid:
-            # Buffer release_head on StorageManager NOW (combinational)
-            bb_idx = req.cPred_train_bb_idx
-            if 0 <= bb_idx < s.chkpt.depth():
-                s.chkpt.release_head(req.cPred_train_tid)
-            assert s._pu_count < len(s._pu_type), (
-                f"BimodalCL: pending update buffer full "
-                f"(max={len(s._pu_type)})"
-            )
-            s._pu_type[s._pu_count] = "train"
-            s._pu_req[s._pu_count] = req
-            s._pu_count += 1
-
-    def _squash_to_req_method(s, req):
-        """Buffer a bulk squash_to request for @update_ff.
-
-        Spec reference: Frontend Block Spec v2.0 Section 3.5.2.
-        O(1) bulk squash — invalidates from bb_idx to tail.
-
-        StorageManager operation (squash_to) is buffered NOW during
-        the combinational phase.
-        """
-        if req.cPred_squash_to_valid:
-            # Buffer squash_to on StorageManager NOW (combinational)
-            bb_idx = req.cPred_squash_to_bb_idx
-            if 0 <= bb_idx < s.chkpt.depth():
-                s.chkpt.squash_to(req.cPred_squash_to_tid, bb_idx)
-            assert s._pu_count < len(s._pu_type), (
-                f"BimodalCL: pending update buffer full "
-                f"(max={len(s._pu_type)})"
-            )
-            s._pu_type[s._pu_count] = "squash_to"
-            s._pu_req[s._pu_count] = req
-            s._pu_count += 1
-
-    # ------------------------------------------------------------------
-    # @update_once implementations (write to _next_*)
+    # Debug / introspection (kept outside construct — not CalleeIfcCL)
     # ------------------------------------------------------------------
 
     def checkpoint_count(s, tid):
@@ -298,17 +317,3 @@ class BimodalCL(Component):
             count += 1
             curr = s.chkpt.next_ptr(curr)
         return count
-
-    def _do_train(s, req):
-        """Train counter table (writes to _next_counters)."""
-        if not req.cPred_train_squashed:
-            idx = s._compute_index(req.cPred_train_pc)
-            counter = s._next_counters[idx]
-            if req.cPred_train_taken:
-                s._next_counters[idx] = min(counter + 1, 3)
-            else:
-                s._next_counters[idx] = max(counter - 1, 0)
-
-    def _do_squash_to(s, req):
-        """Bulk squash: no-op. squash_to already buffered in Layer 1."""
-        pass

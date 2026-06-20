@@ -67,11 +67,11 @@ def make_frontend(**kwargs):
     from o3.frontend_cl import FrontendCL
     
     defaults = {
-        "max_threads": 1,
+        "cfg_max_threads": 1,
         "fetch_width": 8,
         "decode_width": 8,
         "rename_width": 8,
-        "ftq_entries": 8,
+        "cfg_ftq_entries": 8,
         "fetch_queue_size": 32,
         "fetch_buffer_size": 16,
         "cache_blk_size": 64,

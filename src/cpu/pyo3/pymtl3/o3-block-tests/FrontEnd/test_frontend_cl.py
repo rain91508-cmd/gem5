@@ -120,9 +120,9 @@ def _tick_ftq(ftq):
                     entry.bpu_history_valid = False
                     entry.bb_idx = 0
                     ftq.sm.write_entry(idx, entry)
-                if ftq._head_valid[tid] and ftq._head_reg[tid] is not None:
-                    ftq._head_reg[tid].bpu_history_valid = False
-                    ftq._head_reg[tid].ft_bb_idx = 0
+                if ftq._state_head_valid[tid] and ftq._state_head_reg[tid] is not None:
+                    ftq._state_head_reg[tid].bpu_history_valid = False
+                    ftq._state_head_reg[tid].ft_bb_idx = 0
             ftq._pending_clear_head_history[tid] = False
     if ftq._pending_pop_tid is not None:
         tid = ftq._pending_pop_tid
@@ -132,24 +132,24 @@ def _tick_ftq(ftq):
         if head_entry is not None and not bpu_valid:
             ftq.sm.pop_front(tid)
             ftq._ftq_count[tid] -= 1
-            ftq._head_valid[tid] = False
-            ftq._sram_read_pending[tid] = True
+            ftq._state_head_valid[tid] = False
+            ftq._state_sram_read_pending[tid] = True
             ftq._pending_push_to_fetch[tid] = True
         elif head_entry is not None and bpu_valid:
-            ftq._ftq_status[tid] = 0  # INVALID
-            ftq._head_valid[tid] = False
-            ftq._sram_read_pending[tid] = False
+            ftq._state_ftq_status[tid] = 0  # INVALID
+            ftq._state_head_valid[tid] = False
+            ftq._state_sram_read_pending[tid] = False
             ftq._pending_push_to_fetch[tid] = True
     if ftq._pending_insert is not None:
         req = ftq._pending_insert
         ftq._pending_insert = None
         tid = req.ftq_tid
         if (
-            ftq._ftq_status[tid] != 0  # not INVALID
+            ftq._state_ftq_status[tid] != 0  # not INVALID
             and not ftq._pending_reset_state[tid]
             and not ftq._pending_squash[tid]
         ):
-            head_was_empty = not ftq._head_valid[tid]
+            head_was_empty = not ftq._state_head_valid[tid]
             idx = ftq.sm.push_back(tid)
             if idx != ftq.sm.INVALID:
                 ftq._ftq_count[tid] += 1
@@ -166,8 +166,8 @@ def _tick_ftq(ftq):
                 )
                 ftq.sm.write_entry(idx, entry)
                 if head_was_empty:
-                    ftq._head_reg[tid] = ftq._entry_to_head_entry(entry)
-                    ftq._head_valid[tid] = True
+                    ftq._state_head_reg[tid] = ftq._entry_to_head_entry(entry)
+                    ftq._state_head_valid[tid] = True
     # Step 4: Commit new SM ops so subsequent reads see committed state
     ftq.sm._process_pending()
     # Step 5: FTQ register writes again to pick up newly committed state
@@ -268,11 +268,11 @@ class TestConstructionAndReset:
     def test_set_trace_enabled(self):
         """set_trace_enabled() toggles trace flag."""
         fe = make_frontend()
-        assert fe._trace_enabled is False
+        assert fe._state_trace_enabled is False
         fe.set_trace_enabled(True)
-        assert fe._trace_enabled is True
+        assert fe._state_trace_enabled is True
         fe.set_trace_enabled(False)
-        assert fe._trace_enabled is False
+        assert fe._state_trace_enabled is False
 
 
 # ======================================================================
@@ -2063,9 +2063,9 @@ class TestBPUSquashRespInPlaceholder:
 
         # Verify: BAC captured the new bb_idx in _last_valid_bb_idx
         # (_pending_last_valid_bb_idx is committed to _last_valid_bb_idx by @update_ff)
-        assert fe.bac._last_valid_bb_idx[0] == last_resp.bpu_squash_resp_bb_idx, (
+        assert fe.bac._state_last_valid_bb_idx[0] == last_resp.bpu_squash_resp_bb_idx, (
             f"BAC should propagate new bb_idx={last_resp.bpu_squash_resp_bb_idx} "
-            f"to _last_valid_bb_idx, got {fe.bac._last_valid_bb_idx[0]}"
+            f"to _last_valid_bb_idx, got {fe.bac._state_last_valid_bb_idx[0]}"
         )
 
         # Restore
@@ -2229,7 +2229,7 @@ class TestInternalInterfaces:
 
         # Verify FTQ head state (may be valid if cascading pop occurred,
         # or invalid if SRAM read is pending). Either state is acceptable.
-        assert fe.bac.ftq._head_valid[0] is not None, (
+        assert fe.bac.ftq._state_head_valid[0] is not None, (
             "FTQ head state should be defined after pop processing"
         )
 

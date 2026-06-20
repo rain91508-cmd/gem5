@@ -18,7 +18,8 @@ class R19CalleeOnlyPending(BaseRule):
     """R19: CalleeIfcCL methods must only write to pending_* variables.
 
     CalleeIfcCL methods receive external requests and should buffer them
-    into pending_* variables. Processing should happen in @update_ff.
+    into pending_* variables. Processing should happen in @update_once
+    or @update_ff.
     
     This rule tracks writes through helper function calls recursively.
     """
@@ -58,7 +59,7 @@ class R19CalleeOnlyPending(BaseRule):
                         f"'s.{var_name}' (line {line}). "
                         f"CalleeIfcCL methods must only write to pending_* "
                         f"variables. Buffer the request through pending_* "
-                        f"and process in @update_ff."
+                        f"and process in @update_once or @update_ff."
                     ),
                     file=comp.file,
                     line=line,

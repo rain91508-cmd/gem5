@@ -82,27 +82,55 @@ class BTBCL(Component):
     only buffer pending operations.
     """
 
-    def construct(s, num_entries, assoc, tag_bits, inst_shift, num_threads):
-        s.num_entries = num_entries
-        s.assoc = assoc
-        s.num_sets = num_entries // assoc
-        s.tag_bits = tag_bits
-        s.inst_shift = inst_shift
-        s.num_threads = num_threads
+    def construct(s, cfg_num_entries, cfg_assoc, cfg_tag_bits, cfg_inst_shift, cfg_num_threads):
+        s.num_entries = cfg_num_entries
+        s.assoc = cfg_assoc
+        s.num_sets = cfg_num_entries // cfg_assoc
+        s.tag_bits = cfg_tag_bits
+        s.inst_shift = cfg_inst_shift
+        s.num_threads = cfg_num_threads
 
         # num_sets MUST be a power of 2 (required for % / math.log2 in _index/_tag)
         assert (
             s.num_sets > 0 and (s.num_sets & (s.num_sets - 1)) == 0
         ), f"BTBCL: num_sets={s.num_sets} is not a power of 2"
 
+        # Local factory functions for RTL convertibility (R32 fix)
+        def _make_empty_entry():
+            return BTBEntry()
+
+        def _make_entry(valid, tag, target, branch_type, is_call, is_return,
+                        is_indirect, is_uncond, inst_size):
+            return BTBEntry(
+                valid=valid, tag=tag, target=target, branch_type=branch_type,
+                is_call=is_call, is_return=is_return, is_indirect=is_indirect,
+                is_uncond=is_uncond, inst_size=inst_size,
+            )
+
+        def _make_access_resp_hit(target, branch_type, is_call, is_return,
+                                  is_indirect, is_uncond, inst_size):
+            return BTBAccessResp(
+                btb_access_hit=True,
+                btb_access_target=target,
+                btb_access_type=branch_type,
+                btb_access_is_call=is_call,
+                btb_access_is_return=is_return,
+                btb_access_is_indirect=is_indirect,
+                btb_access_is_uncond=is_uncond,
+                btb_access_inst_size=inst_size,
+            )
+
+        def _make_access_resp_miss():
+            return BTBAccessResp(btb_access_hit=False)
+
         # Per-set storage: list of ways, each way is an entry dict
         s.entries = [
-            [_make_entry() for _ in range(assoc)] for _ in range(s.num_sets)
+            [_make_empty_entry() for _ in range(cfg_assoc)] for _ in range(s.num_sets)
         ]
 
         # LRU counters: one per set, tracks access order of ways
         # lru[set] is a list of way indices ordered from MRU (index 0) to LRU (last)
-        s.lru = [list(range(assoc)) for _ in range(s.num_sets)]
+        s.lru = [list(range(cfg_assoc)) for _ in range(s.num_sets)]
 
         # --- Pending operations (buffered, consumed in up_process @update_once) ---
         # NOTE: Each interface method is expected to be called at most once per cycle.
@@ -113,19 +141,53 @@ class BTBCL(Component):
 
         # --- Next-state wires (written by @update_once, committed by @update_ff) ---
         s._next_entries = [
-            [_make_entry() for _ in range(s.assoc)] for _ in range(s.num_sets)
+            [_make_empty_entry() for _ in range(s.assoc)] for _ in range(s.num_sets)
         ]
         s._next_lru = [list(range(s.assoc)) for _ in range(s.num_sets)]
 
-        # --- Interface methods ---
+        # --- CalleeIfcCL methods (defined as closures inside construct for R34 compliance) ---
+        def _access(req):
+            """BTB access: lookup with MRU update (buffered). Returns BTBAccessResp.
+
+            Layer 1: reads from committed state_* (s.entries, s.lru).
+            The MRU update is buffered in _pending_mru_update and applied in
+            up_process (@update_once) for RTL convertibility.
+            """
+            set_idx = s._index(req.btb_access_pc)
+            tag = s._tag(req.btb_access_pc)
+            way = s._find_way(set_idx, tag)
+
+            if way >= 0:
+                entry = s.entries[set_idx][way]
+                # Buffer MRU update — processed in up_process @update_once
+                s._pending_mru_update = (set_idx, way)
+                return _make_access_resp_hit(
+                    target=entry.target,
+                    branch_type=entry.branch_type,
+                    is_call=entry.is_call,
+                    is_return=entry.is_return,
+                    is_indirect=entry.is_indirect,
+                    is_uncond=entry.is_uncond,
+                    inst_size=entry.inst_size,
+                )
+            return _make_access_resp_miss()
+
+        def _buffer_update(req):
+            """Buffer an update request for up_process @update_once processing."""
+            s._pending_update = req
+
+        def _buffer_flush():
+            """Buffer a flush request for up_process @update_once processing."""
+            s._pending_flush = True
+
         s.access_req = CalleeIfcCL(
-            method=s._access, rdy=lambda: True, Type=BTBAccessResp
+            method=_access, rdy=lambda: s._pending_mru_update is None, Type=BTBAccessResp
         )
         s.update_req = CalleeIfcCL(
-            method=s._buffer_update, rdy=lambda: True, Type=BTBUpdateReq
+            method=_buffer_update, rdy=lambda: s._pending_update is None, Type=BTBUpdateReq
         )
         s.flush_req = CalleeIfcCL(
-            method=s._buffer_flush, rdy=lambda: True, Type=None
+            method=_buffer_flush, rdy=lambda: not s._pending_flush, Type=None
         )
 
         # ------------------------------------------------------------------
@@ -154,7 +216,7 @@ class BTBCL(Component):
             if s._pending_flush:
                 for set_idx in range(s.num_sets):
                     for way in range(s.assoc):
-                        s._next_entries[set_idx][way] = _make_entry()
+                        s._next_entries[set_idx][way] = _make_empty_entry()
                     s._next_lru[set_idx] = list(range(s.assoc))
                 s._pending_flush = False
                 s._pending_update = None
@@ -173,7 +235,7 @@ class BTBCL(Component):
                 if way < 0:
                     way = s._next_lru[set_idx][-1]
 
-                s._next_entries[set_idx][way] = BTBEntry(
+                s._next_entries[set_idx][way] = _make_entry(
                     valid=True,
                     tag=tag,
                     target=req.btb_update_target,
@@ -207,7 +269,7 @@ class BTBCL(Component):
             if s.reset:
                 for set_idx in range(s.num_sets):
                     for way in range(s.assoc):
-                        s.entries[set_idx][way] = _make_entry()
+                        s.entries[set_idx][way] = _make_empty_entry()
                     s.lru[set_idx] = list(range(s.assoc))
                 s._pending_update = None
                 s._pending_flush = False
@@ -279,46 +341,3 @@ class BTBCL(Component):
             if entry.valid and entry.tag == tag:
                 return way
         return -1
-
-    # ------------------------------------------------------------------
-    # Interface methods (Layer 1 — reads state_*, sets pending_*)
-    # ------------------------------------------------------------------
-
-    def _access(s, req):
-        """BTB access: lookup with MRU update (buffered). Returns BTBAccessResp.
-
-        Layer 1: reads from committed state_* (s.entries, s.lru).
-        The MRU update is buffered in _pending_mru_update and applied in
-        up_process (@update_once) for RTL convertibility.
-        """
-        set_idx = s._index(req.btb_access_pc)
-        tag = s._tag(req.btb_access_pc)
-        way = s._find_way(set_idx, tag)
-
-        if way >= 0:
-            entry = s.entries[set_idx][way]
-            # Buffer MRU update — processed in up_process @update_once
-            s._pending_mru_update = (set_idx, way)
-            return BTBAccessResp(
-                btb_access_hit=True,
-                btb_access_target=entry.target,
-                btb_access_type=entry.branch_type,
-                btb_access_is_call=entry.is_call,
-                btb_access_is_return=entry.is_return,
-                btb_access_is_indirect=entry.is_indirect,
-                btb_access_is_uncond=entry.is_uncond,
-                btb_access_inst_size=entry.inst_size,
-            )
-        return BTBAccessResp(btb_access_hit=False)
-
-    # ------------------------------------------------------------------
-    # Buffer methods (Layer 1 — called via CalleeIfcCL, sets pending_*)
-    # ------------------------------------------------------------------
-
-    def _buffer_update(s, req):
-        """Buffer an update request for up_process @update_once processing."""
-        s._pending_update = req
-
-    def _buffer_flush(s):
-        """Buffer a flush request for up_process @update_once processing."""
-        s._pending_flush = True

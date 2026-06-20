@@ -238,8 +238,8 @@ class TestStorageManagerPendingAllocs:
         sm.alloc(0)
         sm.reset_storage()
         sm.sim_tick()
-        assert sm._pa_count == 0
-        assert sm._reserved_count == 0
+        assert sm._pending_pa_count == 0
+        assert sm._state_reserved_count == 0
         assert sm.head(0) == sm.INVALID
 
 

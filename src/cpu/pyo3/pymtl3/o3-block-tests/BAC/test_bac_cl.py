@@ -25,7 +25,7 @@ from o3.storage_manager_cl import StorageManager
 
 def _count_entries(sm):
     total = 0
-    for tid in range(sm._num_threads):
+    for tid in range(sm._state_num_threads):
         curr = sm.head(tid)
         for _ in range(sm.depth()):
             if curr == StorageManager.INVALID:
@@ -84,7 +84,7 @@ class TestBACThreadStatusFSM:
         bac.backward_ctrl(tick_req)
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.Running
-        assert bac._tick_resp[0].status_change is True
+        assert bac._next_tick_resp[0].status_change is True
 
     def test_running_to_squashing_commit(self):
         """Commit squash -> Squashing (priority 1)."""
@@ -107,7 +107,7 @@ class TestBACThreadStatusFSM:
         bac = make_bac()
         bac.set_status(0, BACStatus.Squashing)
 
-        # Commit the Squashing status to _reg_bacStatus
+        # Commit the Squashing status to _state_reg_bacStatus
         bac.sim_tick()
 
         tick_req = make_tick_req()
@@ -117,7 +117,7 @@ class TestBACThreadStatusFSM:
 
     def test_running_to_ftqfull(self):
         """FTQ full -> FTQFull (priority 9)."""
-        bac = make_bac(ftq_entries=2)
+        bac = make_bac(cfg_ftq_entries=2)
         bac.set_status(0, BACStatus.Running)
 
         # Fill the FTQ
@@ -136,7 +136,7 @@ class TestBACThreadStatusFSM:
 
     def test_ftqfull_to_running(self):
         """FTQ not full -> Running from FTQFull (priority 7)."""
-        bac = make_bac(ftq_entries=2)
+        bac = make_bac(cfg_ftq_entries=2)
         bac.set_status(0, BACStatus.FTQFull)
 
         # FTQ is not full (empty)
@@ -327,7 +327,7 @@ class TestSquashHandling:
         bac = make_bac()
         bac.set_status(0, BACStatus.Squashing)
 
-        # Commit the Squashing status to _reg_bacStatus
+        # Commit the Squashing status to _state_reg_bacStatus
         bac.sim_tick()
 
         tick_req = make_tick_req()
@@ -475,7 +475,7 @@ class TestTickBehavior:
         bac.backward_ctrl(tick_req)
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.Running
-        assert bac._tick_resp[0].status_change is True
+        assert bac._next_tick_resp[0].status_change is True
 
     def test_tick_not_running_no_generation(self):
         """When status != Running, no FT generation occurs."""
@@ -505,12 +505,12 @@ class TestTickBehavior:
         tick_req = make_tick_req()
         bac.backward_ctrl(tick_req)
         bac.sim_tick()
-        assert bac._tick_resp[0].status_change is True
+        assert bac._next_tick_resp[0].status_change is True
 
         # Running -> Running should NOT set status_change
         bac.backward_ctrl(tick_req)
         bac.sim_tick()
-        assert bac._tick_resp[0].status_change is False
+        assert bac._next_tick_resp[0].status_change is False
 
 
 class TestGenerateFetchTargets:
@@ -826,7 +826,7 @@ class TestBacResteerAck:
     The new model: get_resteer_ack(tid) returns s._next_resteer_ack[tid].
     In bac_resteer(), s._next_resteer_ack[tid] = True is set immediately.
     So get_resteer_ack(0) returns True in the SAME cycle as the resteer request.
-    After sim_tick(), up_bac() commits _next_resteer_ack to _reg_resteer_ack
+    After sim_tick(), up_bac() commits _next_resteer_ack to _state_reg_resteer_ack
     and clears _next_resteer_ack to False.
     """
 
@@ -851,7 +851,7 @@ class TestBacResteerAck:
         assert resp.bac_resteer_ack is False
         # But get_resteer_ack returns True in the same cycle
         assert bac.get_resteer_ack(0) is True
-        # _next_resteer_ack is set immediately; _reg_resteer_ack not yet committed
+        # _next_resteer_ack is set immediately; _state_reg_resteer_ack not yet committed
         assert bac._next_resteer_ack[0] is True
 
     def test_resteer_ack_cleared_after_tick(self):
@@ -1161,7 +1161,7 @@ class TestSpecCrossCheckGaps:
         from o3.interfaces.bpu_btb_ifc import BTBAccessResp
         from o3.interfaces.bpu_predict_ifc import BPUPredictResp
 
-        bac = make_bac(ftq_entries=8, max_ft_per_cycle=4)
+        bac = make_bac(cfg_ftq_entries=8, max_ft_per_cycle=4)
         bac.set_status(0, BACStatus.Running)
         bac.set_pc(0, 0x1000)
 
@@ -1201,7 +1201,7 @@ class TestSpecCrossCheckGaps:
         bac.sim_tick()
 
         assert bac.get_status(0) == BACStatus.FTQFull
-        assert bac._tick_resp[0].status_change is True
+        assert bac._next_tick_resp[0].status_change is True
 
     def test_update_bac_status_called_from_tick(self):
         """GAP-5: tick() calls update_bac_status() when status_change=True.
@@ -1229,7 +1229,7 @@ class TestSpecCrossCheckGaps:
         bac.sim_tick()
 
         # Status should have changed (Idle -> Running)
-        assert bac._tick_resp[0].status_change is True
+        assert bac._next_tick_resp[0].status_change is True
         # update_bac_status should have been called
         assert update_status_calls[0] >= 1
 
@@ -1252,7 +1252,7 @@ class TestSpecCrossCheckGaps:
         bac.backward_ctrl(tick_req)
         bac.sim_tick()
 
-        assert bac._tick_resp[0].status_change is False
+        assert bac._next_tick_resp[0].status_change is False
         assert update_status_calls[0] == 0
 
 
@@ -1299,7 +1299,7 @@ class TestFTQResetState:
         bac.ftq.insert(0, make_ftq_insert_req(ftq_bb_idx=1))
         tick_ftq(bac.ftq)
         assert bac.ftq.is_empty(0) is False
-        assert bac.ftq._head_valid[0] is True
+        assert bac.ftq._state_head_valid[0] is True
 
         # Call clear_states (calls ftq_reset_state via CallerIfcCL)
         bac.clear_states(0, committed_pc=0x5000)
@@ -1309,9 +1309,9 @@ class TestFTQResetState:
 
         # FTQ should be empty after reset_state
         assert bac.ftq.is_empty(0) is True
-        assert bac.ftq._head_valid[0] is False
-        assert bac.ftq._head_reg[0] is None
-        assert bac.ftq._ftq_status[0] == FTQCL.VALID
+        assert bac.ftq._state_head_valid[0] is False
+        assert bac.ftq._state_head_reg[0] is None
+        assert bac.ftq._state_ftq_status[0] == FTQCL.VALID
         # BAC state should be Running (clear_states sets Running)
         assert bac.get_status(0) == BACStatus.Running
 
@@ -1328,9 +1328,9 @@ class TestFTQResetState:
 
         # FTQ should be empty after reset
         assert bac.ftq.is_empty(0) is True
-        assert bac.ftq._head_valid[0] is False
-        assert bac.ftq._head_reg[0] is None
-        assert bac.ftq._ftq_status[0] == FTQCL.VALID
+        assert bac.ftq._state_head_valid[0] is False
+        assert bac.ftq._state_head_reg[0] is None
+        assert bac.ftq._state_ftq_status[0] == FTQCL.VALID
 
 
 class TestBPUSMTAndValidation:
@@ -1645,7 +1645,7 @@ class TestRound3MediumGaps:
     def test_resteer_ack_cleared_after_tick(self):
         """GAP-8: get_resteer_ack() returns False after sim_tick().
 
-        After sim_tick(), up_bac() clears _reg_resteer_ack to False.
+        After sim_tick(), up_bac() clears _state_reg_resteer_ack to False.
         """
         bac = make_bac()
         bac.set_status(0, BACStatus.Running)

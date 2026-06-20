@@ -69,6 +69,7 @@ class IPredChkptEntry:
     ghr: int = 0
     path_hist: int = 0
 
+
 from .interfaces.bpu_ipred_ifc import (
     IPredCommitReq,
     IPredCorrectReq,
@@ -110,98 +111,173 @@ class SimpleIndirectPredictorCL(Component):
 
     def construct(
         s,
-        num_entries=256,
-        assoc=4,
-        tag_bits=12,
-        ghr_width=20,
-        path_hist_width=12,
-        inst_shift=2,
-        num_threads=1,
-        hist_depth=64,
-        max_pending_updates=None,
+        cfg_num_entries=256,
+        cfg_assoc=4,
+        cfg_tag_bits=12,
+        cfg_ghr_width=20,
+        cfg_path_hist_width=12,
+        cfg_inst_shift=2,
+        cfg_num_threads=1,
+        cfg_hist_depth=64,
     ):
-        s.num_entries = num_entries
-        s.assoc = assoc
-        s.tag_bits = tag_bits
-        s.ghr_width = ghr_width
-        s.path_hist_width = path_hist_width
-        s.inst_shift = inst_shift
-        s.num_threads = num_threads
-        s.hist_depth = hist_depth
-
-        if max_pending_updates is None:
-            max_pending_updates = hist_depth + 4
+        s.num_entries = cfg_num_entries
+        s.assoc = cfg_assoc
+        s.tag_bits = cfg_tag_bits
+        s.ghr_width = cfg_ghr_width
+        s.path_hist_width = cfg_path_hist_width
+        s.inst_shift = cfg_inst_shift
+        s.num_threads = cfg_num_threads
+        s.hist_depth = cfg_hist_depth
 
         # Derived parameters
-        s.num_sets = num_entries // assoc
+        s.num_sets = s.num_entries // s.assoc
         if s.num_sets & (s.num_sets - 1) != 0:
             raise ValueError(
                 f"num_sets ({s.num_sets}) must be a power of 2 for AND-mask indexing. "
-                f"Adjust num_entries ({num_entries}) or assoc ({assoc})."
+                f"Adjust num_entries ({cfg_num_entries}) or assoc ({cfg_assoc})."
             )
         s.log2_num_sets = (
             (s.num_sets - 1).bit_length() if s.num_sets > 1 else 0
         )
 
-        s._index_mask = s.num_sets - 1
-        s._tag_mask = (1 << tag_bits) - 1
-        s._ghr_mask = (1 << ghr_width) - 1
-        s._path_hist_mask = (1 << path_hist_width) - 1
-        s._path_mask = s.num_sets - 1  # mask for path history update
+        s._cfg_index_mask = s.num_sets - 1
+        s._cfg_tag_mask = (1 << cfg_tag_bits) - 1
+        s._cfg_ghr_mask = (1 << cfg_ghr_width) - 1
+        s._cfg_path_hist_mask = (1 << cfg_path_hist_width) - 1
+        s._cfg_path_mask = s.num_sets - 1  # mask for path history update
 
         # --- Internal state ---
         # Target cache: list of sets, each set is a list of ways (dicts)
         s.target_cache = []
         for _ in range(s.num_sets):
             ways = []
-            for _ in range(assoc):
+            for _ in range(s.assoc):
                 ways.append(IPredTargetEntry())
             s.target_cache.append(ways)
 
         # LRU counters per set
-        s.lru = [[0] * assoc for _ in range(s.num_sets)]
+        s.lru = [[0] * s.assoc for _ in range(s.num_sets)]
 
         # Per-thread GHR and path history
-        s.ghr = [0] * num_threads
-        s.path_hist = [0] * num_threads
+        s.ghr = [0] * s.num_threads
+        s.path_hist = [0] * s.num_threads
 
         # Checkpoint SRAM
         s.ckpt_sram = StorageManager(
-            depth=hist_depth,
-            num_threads=num_threads,
+            depth=s.hist_depth,
+            num_threads=s.num_threads,
             entry_factory=_ckpt_entry,
             max_allocs_per_cycle=8,
         )
 
-        # Buffered operations for @update_ff (fixed-size arrays)
-        s._pu_type = [""] * max_pending_updates
-        s._pu_req = [None] * max_pending_updates
-        s._pu_count = 0
+        # Single-slot pending buffers (one per callee method)
+        # Each pending variable is written by exactly one method (R14a).
+        # rdy guards check slot availability (R20).
+        s._pending_spec_update = None
+        s._pending_correct = None
+        s._pending_squash_to = None
+        s._pending_commit = None
+
+        # ------------------------------------------------------------------
+        # CalleeIfcCL methods (defined inside construct for proper CL discipline
+        # and RTL convertibility — per R34 rule).
+        # ------------------------------------------------------------------
+
+        # Local helpers for constructing response/checkpoint dataclass
+        # instances (avoids direct external calls inside CalleeIfcCL methods
+        # — per R32 rule).
+        def _make_lookup_resp(hit, target, bb_idx):
+            return IPredLookupResp(
+                iPred_lookup_hit=hit,
+                iPred_lookup_target=target,
+                iPred_lookup_bb_idx=bb_idx,
+            )
+
+        def _make_chkpt_entry(tid, ghr, path_hist):
+            return IPredChkptEntry(valid=True, tid=tid, ghr=ghr, path_hist=path_hist)
+
+        # CallerIfcCL interface for ckpt_sram.alloc (avoids direct
+        # cross-component method call — per R26 rule).
+        s._ckpt_alloc = CallerIfcCL(Type=type(None))
+        s._ckpt_alloc //= s.ckpt_sram.alloc
+
+        def _lookup_req_method(req):
+            """Combinational lookup: search target cache, allocate checkpoint."""
+            if not req.iPred_lookup_req_valid:
+                return _make_lookup_resp(False, 0, 0)
+
+            tid = req.iPred_lookup_tid
+            pc = req.iPred_lookup_pc
+            set_idx = s._compute_index(pc, tid)
+            tag = s._compute_tag(pc)
+
+            # Search the set for a matching tag (indexed loop per R23 rule)
+            hit = False
+            target = 0
+            for way_idx in range(s.assoc):
+                way = s.target_cache[set_idx][way_idx]
+                if way.valid and way.tag == tag:
+                    hit = True
+                    target = way.target
+                    break
+
+            # Allocate checkpoint saving current GHR and path_hist
+            # Use CallerIfcCL interface per R26 rule
+            chkpt_idx = s._ckpt_alloc(
+                tid,
+                _make_chkpt_entry(tid, s.ghr[tid], s.path_hist[tid]),
+            )
+
+            return _make_lookup_resp(hit, target, chkpt_idx)
+
+        def _spec_update_req_method(req):
+            """Buffer a speculative update request for @update_ff."""
+            if req.iPred_spec_update_valid:
+                s._pending_spec_update = req
+
+        def _correct_req_method(req):
+            """Buffer a correct request for @update_ff."""
+            if req.iPred_correct_valid:
+                s._pending_correct = req
+
+        def _squash_to_req_method(req):
+            """Buffer a bulk squash_to request for @update_ff.
+
+            Spec reference: Frontend Block Spec Section 3.5.2.
+            O(1) bulk squash — restores GHR+path_hist from checkpoint.
+            """
+            if req.iPred_squash_to_valid:
+                s._pending_squash_to = req
+
+        def _commit_req_method(req):
+            """Buffer a commit request for @update_ff."""
+            if req.iPred_commit_valid:
+                s._pending_commit = req
 
         # --- Interfaces ---
         s.lookup_req = CalleeIfcCL(
-            method=s._lookup_req_method,
+            method=_lookup_req_method,
             rdy=lambda: True,
             Type=IPredLookupReq,
         )
         s.spec_update_req = CalleeIfcCL(
-            method=s._spec_update_req_method,
-            rdy=lambda: True,
+            method=_spec_update_req_method,
+            rdy=lambda: s._pending_spec_update is None,
             Type=IPredSpecUpdateReq,
         )
         s.correct_req = CalleeIfcCL(
-            method=s._correct_req_method,
-            rdy=lambda: True,
+            method=_correct_req_method,
+            rdy=lambda: s._pending_correct is None,
             Type=IPredCorrectReq,
         )
         s.squash_to_req = CalleeIfcCL(
-            method=s._squash_to_req_method,
-            rdy=lambda: True,
+            method=_squash_to_req_method,
+            rdy=lambda: s._pending_squash_to is None,
             Type=IPredSquashToReq,
         )
         s.commit_req = CalleeIfcCL(
-            method=s._commit_req_method,
-            rdy=lambda: True,
+            method=_commit_req_method,
+            rdy=lambda: s._pending_commit is None,
             Type=IPredCommitReq,
         )
 
@@ -217,19 +293,19 @@ class SimpleIndirectPredictorCL(Component):
         def up_ipred():
             if s.reset:
                 return  # reset is handled by dedicated @update_ff
-            # Process all buffered operations
-            for i in range(s._pu_count):
-                op_type = s._pu_type[i]
-                req = s._pu_req[i]
-                if op_type == "spec_update":
-                    s._do_spec_update(req)
-                elif op_type == "correct":
-                    s._do_correct(req)
-                elif op_type == "squash_to":
-                    s._do_squash_to(req)
-                elif op_type == "commit":
-                    s._do_commit(req)
-            s._pu_count = 0
+            # Process each pending slot (one per request type)
+            if s._pending_spec_update is not None:
+                s._do_spec_update(s._pending_spec_update)
+                s._pending_spec_update = None
+            if s._pending_correct is not None:
+                s._do_correct(s._pending_correct)
+                s._pending_correct = None
+            if s._pending_squash_to is not None:
+                s._do_squash_to(s._pending_squash_to)
+                s._pending_squash_to = None
+            if s._pending_commit is not None:
+                s._do_commit(s._pending_commit)
+                s._pending_commit = None
 
         s.up_ipred = up_ipred
 
@@ -249,13 +325,18 @@ class SimpleIndirectPredictorCL(Component):
         # No interface calls, no complex processing.  Handles reset.
         # ------------------------------------------------------------------
 
+        def _make_target_entry():
+            """Local helper for creating default target entries (avoids direct
+            external call in @update_ff — per R32 rule)."""
+            return IPredTargetEntry()
+
         @update_ff
         def up_ipred_ff():
             if s.reset:
                 # Reset target cache
                 for set_idx in range(s.num_sets):
                     for way_idx in range(s.assoc):
-                        s.target_cache[set_idx][way_idx] = IPredTargetEntry()
+                        s.target_cache[set_idx][way_idx] = _make_target_entry()
                 # Reset LRU
                 for set_idx in range(s.num_sets):
                     for way_idx in range(s.assoc):
@@ -265,7 +346,10 @@ class SimpleIndirectPredictorCL(Component):
                     s.ghr[tid] = 0
                     s.path_hist[tid] = 0
                 # Clear pending updates
-                s._pu_count = 0
+                s._pending_spec_update = None
+                s._pending_correct = None
+                s._pending_squash_to = None
+                s._pending_commit = None
             # else: no state commit needed (next_ variables not used yet)
 
         s.up_ipred_ff = up_ipred_ff
@@ -294,103 +378,12 @@ class SimpleIndirectPredictorCL(Component):
         """index = ((pc >> inst_shift) ^ ghr ^ (path_hist & index_mask)) & index_mask"""
         shifted_pc = pc >> s.inst_shift
         return (
-            shifted_pc ^ s.ghr[tid] ^ (s.path_hist[tid] & s._index_mask)
-        ) & s._index_mask
+            shifted_pc ^ s.ghr[tid] ^ (s.path_hist[tid] & s._cfg_index_mask)
+        ) & s._cfg_index_mask
 
     def _compute_tag(s, pc):
         """tag = (pc >> inst_shift) & tag_mask"""
-        return (pc >> s.inst_shift) & s._tag_mask
-
-    # ------------------------------------------------------------------
-    # Combinational operations
-    # ------------------------------------------------------------------
-
-    def _lookup_req_method(s, req):
-        """Combinational lookup: search target cache, allocate checkpoint."""
-        if not req.iPred_lookup_req_valid:
-            return IPredLookupResp(
-                iPred_lookup_hit=False,
-                iPred_lookup_target=0,
-                iPred_lookup_bb_idx=0,
-            )
-
-        tid = req.iPred_lookup_tid
-        pc = req.iPred_lookup_pc
-        set_idx = s._compute_index(pc, tid)
-        tag = s._compute_tag(pc)
-
-        # Search the set for a matching tag
-        hit = False
-        target = 0
-        for way in s.target_cache[set_idx]:
-            if way.valid and way.tag == tag:
-                hit = True
-                target = way.target
-                break
-
-        # Allocate checkpoint saving current GHR and path_hist
-        chkpt_idx = s.ckpt_sram.alloc(
-            tid,
-            IPredChkptEntry(valid=True, tid=tid, ghr=s.ghr[tid], path_hist=s.path_hist[tid]),
-        )
-
-        return IPredLookupResp(
-            iPred_lookup_hit=hit,
-            iPred_lookup_target=target,
-            iPred_lookup_bb_idx=chkpt_idx,
-        )
-
-    # ------------------------------------------------------------------
-    # Deferred operations (buffered for @update_ff)
-    # ------------------------------------------------------------------
-
-    def _spec_update_req_method(s, req):
-        """Buffer a speculative update request for @update_ff."""
-        if req.iPred_spec_update_valid:
-            assert s._pu_count < len(s._pu_type), (
-                f"IndirectPredCL: pending update buffer full "
-                f"(max={len(s._pu_type)})"
-            )
-            s._pu_type[s._pu_count] = "spec_update"
-            s._pu_req[s._pu_count] = req
-            s._pu_count += 1
-
-    def _correct_req_method(s, req):
-        """Buffer a correct request for @update_ff."""
-        if req.iPred_correct_valid:
-            assert s._pu_count < len(s._pu_type), (
-                f"IndirectPredCL: pending update buffer full "
-                f"(max={len(s._pu_type)})"
-            )
-            s._pu_type[s._pu_count] = "correct"
-            s._pu_req[s._pu_count] = req
-            s._pu_count += 1
-
-    def _squash_to_req_method(s, req):
-        """Buffer a bulk squash_to request for @update_ff.
-
-        Spec reference: Frontend Block Spec Section 3.5.2.
-        O(1) bulk squash — restores GHR+path_hist from checkpoint.
-        """
-        if req.iPred_squash_to_valid:
-            assert s._pu_count < len(s._pu_type), (
-                f"IndirectPredCL: pending update buffer full "
-                f"(max={len(s._pu_type)})"
-            )
-            s._pu_type[s._pu_count] = "squash_to"
-            s._pu_req[s._pu_count] = req
-            s._pu_count += 1
-
-    def _commit_req_method(s, req):
-        """Buffer a commit request for @update_ff."""
-        if req.iPred_commit_valid:
-            assert s._pu_count < len(s._pu_type), (
-                f"IndirectPredCL: pending update buffer full "
-                f"(max={len(s._pu_type)})"
-            )
-            s._pu_type[s._pu_count] = "commit"
-            s._pu_req[s._pu_count] = req
-            s._pu_count += 1
+        return (pc >> s.inst_shift) & s._cfg_tag_mask
 
     # ------------------------------------------------------------------
     # @update_ff implementations
@@ -408,12 +401,12 @@ class SimpleIndirectPredictorCL(Component):
         target = req.iPred_spec_update_target
 
         # Update GHR
-        s.ghr[tid] = ((s.ghr[tid] << 1) | (1 if taken else 0)) & s._ghr_mask
+        s.ghr[tid] = ((s.ghr[tid] << 1) | (1 if taken else 0)) & s._cfg_ghr_mask
 
         # Update path history
         s.path_hist[tid] = (
-            (s.path_hist[tid] << s.log2_num_sets) | (target & s._path_mask)
-        ) & s._path_hist_mask
+            (s.path_hist[tid] << s.log2_num_sets) | (target & s._cfg_path_mask)
+        ) & s._cfg_path_hist_mask
 
     def _do_correct(s, req):
         """Corrective operation: restore from checkpoint, update histories,
@@ -442,11 +435,11 @@ class SimpleIndirectPredictorCL(Component):
         # Step 3: Compute final GHR and path_hist from checkpoint values
         # (avoids multi-phase dependency: compute from ckpt values, not intermediate writes)
         if req.iPred_correct_taken:
-            final_ghr = ((ckpt_ghr << 1) | 1) & s._ghr_mask
+            final_ghr = ((ckpt_ghr << 1) | 1) & s._cfg_ghr_mask
             final_path_hist = (
                 (ckpt_path_hist << s.log2_num_sets)
-                | (req.iPred_correct_target & s._path_mask)
-            ) & s._path_hist_mask
+                | (req.iPred_correct_target & s._cfg_path_mask)
+            ) & s._cfg_path_hist_mask
         else:
             final_ghr = ckpt_ghr
             final_path_hist = ckpt_path_hist

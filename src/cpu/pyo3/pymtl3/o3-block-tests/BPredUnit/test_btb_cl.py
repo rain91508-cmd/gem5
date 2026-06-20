@@ -19,15 +19,15 @@ from o3.interfaces.bpu_btb_ifc import (
 
 
 def make_btb(
-    num_entries=64, assoc=4, tag_bits=16, inst_shift=2, num_threads=1
+    cfg_num_entries=64, cfg_assoc=4, cfg_tag_bits=16, cfg_inst_shift=2, cfg_num_threads=1
 ):
     """Create a BTBCL DUT with real pymtl3 simulation setup."""
     dut = BTBCL(
-        num_entries=num_entries,
-        assoc=assoc,
-        tag_bits=tag_bits,
-        inst_shift=inst_shift,
-        num_threads=num_threads,
+        cfg_num_entries=cfg_num_entries,
+        cfg_assoc=cfg_assoc,
+        cfg_tag_bits=cfg_tag_bits,
+        cfg_inst_shift=cfg_inst_shift,
+        cfg_num_threads=cfg_num_threads,
     )
     dut.apply(DefaultPassGroup())
     dut.sim_reset()

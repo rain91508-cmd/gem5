@@ -14,6 +14,7 @@ from .conftest import (
     make_ftq_insert_req,
     make_pop_head_req,
     make_read_head_req,
+    tick_commit,
 )
 from o3.ftq_cl import FTQCL
 
@@ -40,31 +41,31 @@ class TestLockedStateRemoved:
         )
 
     def test_ftq_status_never_value_2(self):
-        """_ftq_status[tid] should never be 2 (LOCKED removed).
+        """_state_ftq_status[tid] should never be 2 (LOCKED removed).
 
         Spec reference: Spec v2 — FSM is 2-state, only values 0 and 1.
-        After any sequence of operations, _ftq_status should be in {0, 1}.
+        After any sequence of operations, _state_ftq_status should be in {0, 1}.
         """
         ftq = make_ftq()
         # Try to trigger any status change
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
+        tick_commit(ftq)
         # In the old impl, lock() would set status to 2 (LOCKED)
         # In the new spec, lock() doesn't exist, so status should stay 1
-        for tid in range(ftq._max_threads):
-            assert ftq._ftq_status[tid] in (0, 1), (
-                f"_ftq_status[{tid}]={ftq._ftq_status[tid]}, "
+        for tid in range(ftq._cfg_max_threads):
+            assert ftq._state_ftq_status[tid] in (0, 1), (
+                f"_state_ftq_status[{tid}]={ftq._state_ftq_status[tid]}, "
                 "expected only 0 or 1 (LOCKED removed)"
             )
 
     def test_initial_status_is_valid(self):
-        """After construction, _ftq_status[0] should be FTQCL.VALID (1).
+        """After construction, _state_ftq_status[0] should be FTQCL.VALID (1).
 
         Spec reference: Spec v2 — initial state is VALID=1.
         This test passes on current impl too, but confirms the invariant.
         """
         ftq = make_ftq()
-        assert ftq._ftq_status[0] == FTQCL.VALID
+        assert ftq._state_ftq_status[0] == FTQCL.VALID
         # Also confirm VALID == 1 (not 2 or anything else)
         assert FTQCL.VALID == 1
 
@@ -144,7 +145,7 @@ class TestPopHeadCase2Removed:
         ftq = make_ftq()
         # Insert an entry (bpu_history_valid is implicit True)
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
+        tick_commit(ftq)
 
         # In the old impl, we could trigger Case 2 by locking then popping.
         # In the new spec, lock() doesn't exist, so there's no way to get
@@ -165,10 +166,10 @@ class TestPopHeadCase2Removed:
         """
         ftq = make_ftq()
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
+        tick_commit(ftq)
 
         # FTQ is VALID, head has bpu_history_valid=True (implicit)
-        assert ftq._ftq_status[0] == FTQCL.VALID
+        assert ftq._state_ftq_status[0] == FTQCL.VALID
         resp = ftq.pop_head(make_pop_head_req(tid=0))
         assert resp.valid is True
         assert resp.success is False
@@ -186,14 +187,14 @@ class TestPopHeadCase2Removed:
         # We test by attempting the old path and asserting it should not
         # produce fail_reason=1.
         ftq.insert(0, make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000))
-        ftq.sim_tick()
+        tick_commit(ftq)
 
         # If lock() doesn't exist (Spec Change 2), we can't trigger Case 2.
         # But if lock() still exists in current impl, we can show it produces
         # fail_reason=1 — which is the bug we're testing for.
         if hasattr(ftq, "lock") and callable(ftq.lock):
             ftq.lock(0)
-            ftq.sim_tick()
+            tick_commit(ftq)
             resp = ftq.pop_head(make_pop_head_req(tid=0))
             # This WILL fail: current impl returns fail_reason=1
             # New spec says this should never happen
@@ -308,11 +309,11 @@ class TestMaxThreadsDefaultChange:
         """
         from pymtl3 import DefaultPassGroup
 
-        ftq = FTQCL(ftq_entries=8)
+        ftq = FTQCL(cfg_ftq_entries=8)
         ftq.apply(DefaultPassGroup())
         ftq.sim_reset()
-        assert ftq._max_threads == 1, (
-            f"Default max_threads should be 1, got {ftq._max_threads}"
+        assert ftq._cfg_max_threads == 1, (
+            f"Default cfg_max_threads should be 1, got {ftq._cfg_max_threads}"
         )
 
 

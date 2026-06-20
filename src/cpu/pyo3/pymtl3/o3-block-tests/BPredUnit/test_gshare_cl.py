@@ -25,11 +25,11 @@ def make_gshare(
 ):
     """Create a GshareCL DUT with real pymtl3 simulation setup."""
     dut = GshareCL(
-        ghr_width=ghr_width,
-        num_counters=num_counters,
-        inst_shift=inst_shift,
-        num_threads=num_threads,
-        hist_depth=hist_depth,
+        cfg_ghr_width=ghr_width,
+        cfg_num_counters=num_counters,
+        cfg_inst_shift=inst_shift,
+        cfg_num_threads=num_threads,
+        cfg_hist_depth=hist_depth,
     )
     dut.apply(DefaultPassGroup())
     dut.sim_reset()

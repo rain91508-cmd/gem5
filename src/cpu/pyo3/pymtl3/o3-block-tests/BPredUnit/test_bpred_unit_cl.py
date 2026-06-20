@@ -24,7 +24,7 @@ from o3.storage_manager_cl import StorageManager
 def _count_entries(sm):
     """Count total entries across all threads in a StorageManager (debug/trace only)."""
     total = 0
-    for tid in range(sm._num_threads):
+    for tid in range(sm._state_num_threads):
         curr = sm.head(tid)
         for _ in range(sm.depth()):
             if curr == StorageManager.INVALID:
@@ -45,41 +45,41 @@ from pymtl3 import DefaultPassGroup
 
 
 def make_bpu(
-    cpred_type="gshare",
-    ipred_type=None,
-    bpu_latency=1,
-    btb_entries=64,
-    btb_ways=4,
-    btb_tag_bits=16,
-    ras_depth=8,
-    gshare_ghr_width=20,
-    gshare_num_counters=4096,
-    ipred_num_entries=64,
-    ipred_assoc=4,
-    max_hist_depth=64,
-    num_threads=1,
-    requiresBTBHit=True,
-    updateBTBAtSquash=False,
-    speculativeHistUpdate=True,
+    cfg_cpred_type="gshare",
+    cfg_ipred_type=None,
+    cfg_bpu_latency=1,
+    cfg_btb_entries=64,
+    cfg_btb_ways=4,
+    cfg_btb_tag_bits=16,
+    cfg_ras_depth=8,
+    cfg_gshare_ghr_width=20,
+    cfg_gshare_num_counters=4096,
+    cfg_ipred_num_entries=64,
+    cfg_ipred_assoc=4,
+    cfg_max_hist_depth=64,
+    cfg_num_threads=1,
+    cfg_requiresBTBHit=True,
+    cfg_updateBTBAtSquash=False,
+    cfg_speculativeHistUpdate=True,
 ):
     """Create a BPredUnitCL DUT with real pymtl3 simulation setup."""
     dut = BPredUnitCL(
-        cpred_type=cpred_type,
-        ipred_type=ipred_type,
-        bpu_latency=bpu_latency,
-        btb_entries=btb_entries,
-        btb_ways=btb_ways,
-        btb_tag_bits=btb_tag_bits,
-        ras_depth=ras_depth,
-        gshare_ghr_width=gshare_ghr_width,
-        gshare_num_counters=gshare_num_counters,
-        ipred_num_entries=ipred_num_entries,
-        ipred_assoc=ipred_assoc,
-        max_hist_depth=max_hist_depth,
-        num_threads=num_threads,
-        requiresBTBHit=requiresBTBHit,
-        updateBTBAtSquash=updateBTBAtSquash,
-        speculativeHistUpdate=speculativeHistUpdate,
+        cfg_cpred_type=cfg_cpred_type,
+        cfg_ipred_type=cfg_ipred_type,
+        cfg_bpu_latency=cfg_bpu_latency,
+        cfg_btb_entries=cfg_btb_entries,
+        cfg_btb_ways=cfg_btb_ways,
+        cfg_btb_tag_bits=cfg_btb_tag_bits,
+        cfg_ras_depth=cfg_ras_depth,
+        cfg_gshare_ghr_width=cfg_gshare_ghr_width,
+        cfg_gshare_num_counters=cfg_gshare_num_counters,
+        cfg_ipred_num_entries=cfg_ipred_num_entries,
+        cfg_ipred_assoc=cfg_ipred_assoc,
+        cfg_max_hist_depth=cfg_max_hist_depth,
+        cfg_num_threads=cfg_num_threads,
+        cfg_requiresBTBHit=cfg_requiresBTBHit,
+        cfg_updateBTBAtSquash=cfg_updateBTBAtSquash,
+        cfg_speculativeHistUpdate=cfg_speculativeHistUpdate,
     )
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
@@ -172,7 +172,7 @@ class TestBasicPrediction:
         )
         # Set the gshare counter to taken (>=2)
         # Index = ((pc >> 2) ^ ghr) % num_counters; ghr=0 initially
-        idx = (0x1000 >> 2) % bpu.cpred.num_counters
+        idx = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx] = 2  # weakly taken
 
         req = BPUPredictReq(
@@ -209,7 +209,7 @@ class TestRAS:
             is_call=True,
         )
         # Set counter to taken
-        idx = (0x1000 >> 2) % bpu.cpred.num_counters
+        idx = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx] = 2
 
         req = BPUPredictReq(
@@ -242,7 +242,7 @@ class TestRAS:
             br_type=BranchType.CallDirect,
             is_call=True,
         )
-        idx = (0x1000 >> 2) % bpu.cpred.num_counters
+        idx = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx] = 2
         call_req = BPUPredictReq(
             bpu_predict_req_valid=True,
@@ -259,7 +259,7 @@ class TestRAS:
             br_type=BranchType.Return,
             is_return=True,
         )
-        idx2 = (0x2000 >> 2) % bpu.cpred.num_counters
+        idx2 = (0x2000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx2] = 2
         ret_req = BPUPredictReq(
             bpu_predict_req_valid=True,
@@ -297,7 +297,7 @@ class TestTargetPriority:
             br_type=BranchType.CallDirect,
             is_call=True,
         )
-        idx = (0x1000 >> 2) % bpu.cpred.num_counters
+        idx = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx] = 2
         bpu.predict_req(
             BPUPredictReq(
@@ -315,7 +315,7 @@ class TestTargetPriority:
             br_type=BranchType.Return,
             is_return=True,
         )
-        idx2 = (0x2000 >> 2) % bpu.cpred.num_counters
+        idx2 = (0x2000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx2] = 2
         resp = bpu.predict_req(
             BPUPredictReq(
@@ -364,7 +364,7 @@ class TestSquash:
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx1] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(
@@ -378,7 +378,7 @@ class TestSquash:
         install_btb_entry(
             bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond
         )
-        idx2 = (0x2000 >> 2) % bpu.cpred.num_counters
+        idx2 = (0x2000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx2] = 2
         bpu.predict_req(
             BPUPredictReq(
@@ -418,7 +418,7 @@ class TestSquash:
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx1] = 2
         resp = bpu.predict_req(
             BPUPredictReq(
@@ -468,7 +468,7 @@ class TestUpdate:
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx1] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(
@@ -481,7 +481,7 @@ class TestUpdate:
         install_btb_entry(
             bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond
         )
-        idx2 = (0x2000 >> 2) % bpu.cpred.num_counters
+        idx2 = (0x2000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx2] = 2
         resp2 = bpu.predict_req(
             BPUPredictReq(
@@ -532,7 +532,7 @@ class TestBTBUpdateAtSquash:
         squash says it was actually taken to target 0x3000. With
         updateBTBAtSquash=True, the BTB should be updated at squash time.
         """
-        bpu = make_bpu(updateBTBAtSquash=True)
+        bpu = make_bpu(cfg_updateBTBAtSquash=True)
         # Predict at PC=0x1000 (BTB miss → not taken)
         resp = bpu.predict_req(
             BPUPredictReq(
@@ -574,11 +574,11 @@ class TestBTBUpdateAtSquash:
 
         BTB update at squash only happens when actually taken.
         """
-        bpu = make_bpu(updateBTBAtSquash=True)
+        bpu = make_bpu(cfg_updateBTBAtSquash=True)
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx1] = 2
 
         resp = bpu.predict_req(
@@ -619,7 +619,7 @@ class TestBTBUpdateAtSquash:
 
         When updateBTBAtSquash is False, BTB update happens at commit time.
         """
-        bpu = make_bpu(updateBTBAtSquash=False)
+        bpu = make_bpu(cfg_updateBTBAtSquash=False)
         # Predict at PC=0x1000 (BTB miss → not taken)
         resp = bpu.predict_req(
             BPUPredictReq(
@@ -673,7 +673,7 @@ class TestDrainComplete:
         and all checkpoint SRAMs should be empty.
         """
         bpu = make_bpu()
-        assert bpu.drain_complete_req(None) is True
+        assert bpu.drain_complete_req(None).complete is True
 
     def test_drain_complete_false_when_history_not_empty(self):
         """drain_complete returns False when history buffer has entries.
@@ -690,7 +690,7 @@ class TestDrainComplete:
             )
         )
         bpu.sim_tick()  # commit pending alloc
-        assert bpu.drain_complete_req(None) is False
+        assert bpu.drain_complete_req(None).complete is False
 
     def test_drain_complete_true_after_commit(self):
         """drain_complete returns True after all entries are committed.
@@ -707,7 +707,7 @@ class TestDrainComplete:
             )
         )
         bpu.sim_tick()  # commit pending alloc
-        assert bpu.drain_complete_req(None) is False
+        assert bpu.drain_complete_req(None).complete is False
 
         # Commit the entry using bb_idx
         update_req = BPUUpdateReq(
@@ -719,7 +719,7 @@ class TestDrainComplete:
         bpu.sim_tick()  # Process update, buffers cpred train (releases checkpoint)
         bpu.sim_tick()  # Process cpred train, releases checkpoint from SRAM
 
-        assert bpu.drain_complete_req(None) is True
+        assert bpu.drain_complete_req(None).complete is True
 
     def test_drain_complete_false_when_cpred_ckpt_not_empty(self):
         """drain_complete returns False when cpred checkpoint SRAM is not empty.
@@ -739,7 +739,7 @@ class TestDrainComplete:
         bpu.sim_tick()  # commit pending alloc
         # The cpred checkpoint should be non-empty
         assert _count_entries(bpu.cpred.chkpt) > 0
-        assert bpu.drain_complete_req(None) is False
+        assert bpu.drain_complete_req(None).complete is False
 
     def test_drain_complete_with_ipred_checks_ipred_ckpt(self):
         """drain_complete checks ipred checkpoint SRAM when ipred exists.
@@ -747,8 +747,8 @@ class TestDrainComplete:
         With an indirect predictor, drain_complete should also check
         the ipred's checkpoint SRAM.
         """
-        bpu = make_bpu(ipred_type="simple")
-        assert bpu.drain_complete_req(None) is True
+        bpu = make_bpu(cfg_ipred_type="simple")
+        assert bpu.drain_complete_req(None).complete is True
 
         # Predict with an indirect branch to allocate ipred checkpoint
         install_btb_entry(
@@ -758,7 +758,7 @@ class TestDrainComplete:
             br_type=BranchType.IndirectCond,
             is_indirect=True,
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx1] = 2
         bpu.predict_req(
             BPUPredictReq(
@@ -768,7 +768,7 @@ class TestDrainComplete:
             )
         )
         bpu.sim_tick()  # commit pending alloc
-        assert bpu.drain_complete_req(None) is False
+        assert bpu.drain_complete_req(None).complete is False
 
 
 # ===========================================================================
@@ -790,7 +790,7 @@ class TestHistFullBackPressure:
         When hist_count[tid] >= max_hist_depth, the predict response
         should have bpu_hist_full=True and bpu_predict_resp_valid=False.
         """
-        bpu = make_bpu(max_hist_depth=2)
+        bpu = make_bpu(cfg_max_hist_depth=2)
         # Fill the history buffer with 2 predictions
         bpu.predict_req(
             BPUPredictReq(
@@ -827,7 +827,7 @@ class TestHistFullBackPressure:
         When the history buffer is full, the conditional predictor
         should not be called (no checkpoint allocated, no GHR update).
         """
-        bpu = make_bpu(max_hist_depth=1)
+        bpu = make_bpu(cfg_max_hist_depth=1)
         # Fill the buffer
         bpu.predict_req(
             BPUPredictReq(
@@ -856,7 +856,7 @@ class TestHistFullBackPressure:
         When the history buffer is full, the RAS should not be
         modified (no push/pop operations).
         """
-        bpu = make_bpu(max_hist_depth=1)
+        bpu = make_bpu(cfg_max_hist_depth=1)
         # Fill the buffer with a call (which pushes RAS)
         install_btb_entry(
             bpu,
@@ -865,7 +865,7 @@ class TestHistFullBackPressure:
             br_type=BranchType.CallDirect,
             is_call=True,
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx1] = 2
         bpu.predict_req(
             BPUPredictReq(
@@ -911,7 +911,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
         BTB update should be skipped during commit because the return
         target comes from the RAS, not the BTB.
         """
-        bpu = make_bpu(requiresBTBHit=False, updateBTBAtSquash=False)
+        bpu = make_bpu(cfg_requiresBTBHit=False, cfg_updateBTBAtSquash=False)
         # First push via a call so RAS has something
         install_btb_entry(
             bpu,
@@ -920,7 +920,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
             br_type=BranchType.CallDirect,
             is_call=True,
         )
-        idx_call = (0x500 >> 2) % bpu.cpred.num_counters
+        idx_call = (0x500 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx_call] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(
@@ -938,7 +938,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
             br_type=BranchType.Return,
             is_return=True,
         )
-        idx_ret = (0x1000 >> 2) % bpu.cpred.num_counters
+        idx_ret = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx_ret] = 2
         resp2 = bpu.predict_req(
             BPUPredictReq(
@@ -978,7 +978,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
         the target comes from iPred, not the BTB.
         """
         bpu = make_bpu(
-            requiresBTBHit=False, updateBTBAtSquash=False, ipred_type="simple"
+            cfg_requiresBTBHit=False, cfg_updateBTBAtSquash=False, cfg_ipred_type="simple"
         )
         # Install an indirect branch in the BTB
         install_btb_entry(
@@ -988,7 +988,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
             br_type=BranchType.IndirectCond,
             is_indirect=True,
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx1] = 2
         resp = bpu.predict_req(
             BPUPredictReq(
@@ -1027,11 +1027,11 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
         should skip BTB updates. Regular conditional branches should
         still update the BTB.
         """
-        bpu = make_bpu(requiresBTBHit=False, updateBTBAtSquash=False)
+        bpu = make_bpu(cfg_requiresBTBHit=False, cfg_updateBTBAtSquash=False)
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx1] = 2
         resp = bpu.predict_req(
             BPUPredictReq(
@@ -1087,7 +1087,7 @@ class TestBPU2CyclePipeline:
         bpu_predict_resp_valid=False because the pipeline hasn't
         completed yet.
         """
-        bpu = make_bpu(bpu_latency=2)
+        bpu = make_bpu(cfg_bpu_latency=2)
         resp = bpu.predict_req(
             BPUPredictReq(
                 bpu_predict_req_valid=True,
@@ -1104,7 +1104,7 @@ class TestBPU2CyclePipeline:
         advance and the response becomes available via
         get_pipeline_response().
         """
-        bpu = make_bpu(bpu_latency=2)
+        bpu = make_bpu(cfg_bpu_latency=2)
         bpu.predict_req(
             BPUPredictReq(
                 bpu_predict_req_valid=True,
@@ -1122,7 +1122,7 @@ class TestBPU2CyclePipeline:
         After a prediction request is issued but before the pipeline
         completes, the BPU should not accept new requests.
         """
-        bpu = make_bpu(bpu_latency=2)
+        bpu = make_bpu(cfg_bpu_latency=2)
         bpu.predict_req(
             BPUPredictReq(
                 bpu_predict_req_valid=True,
@@ -1139,7 +1139,7 @@ class TestBPU2CyclePipeline:
         After the pipeline advances (apply_update_ff), the BPU should
         be ready to accept new requests.
         """
-        bpu = make_bpu(bpu_latency=2)
+        bpu = make_bpu(cfg_bpu_latency=2)
         bpu.predict_req(
             BPUPredictReq(
                 bpu_predict_req_valid=True,
@@ -1157,7 +1157,7 @@ class TestBPU2CyclePipeline:
         This is the default behavior — response is available in the
         same cycle as the request.
         """
-        bpu = make_bpu(bpu_latency=1)
+        bpu = make_bpu(cfg_bpu_latency=1)
         resp = bpu.predict_req(
             BPUPredictReq(
                 bpu_predict_req_valid=True,
@@ -1300,13 +1300,13 @@ class TestPlaceholderAllocation:
         with bb_idx=anchor. The placeholder should be inserted between the
         anchor and the younger entry (not at the tail).
         """
-        bpu = make_bpu(updateBTBAtSquash=True)
+        bpu = make_bpu(cfg_updateBTBAtSquash=True)
 
         # Predict branch 1 (anchor)
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx1] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(
@@ -1321,7 +1321,7 @@ class TestPlaceholderAllocation:
         install_btb_entry(
             bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond
         )
-        idx2 = (0x2000 >> 2) % bpu.cpred.num_counters
+        idx2 = (0x2000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx2] = 2
         resp2 = bpu.predict_req(
             BPUPredictReq(
@@ -1380,13 +1380,13 @@ class TestPlaceholderAllocation:
         The placeholder entry should have condBbIdx pointing to the cloned
         checkpoint (which has the same GHR as the anchor's checkpoint).
         """
-        bpu = make_bpu(updateBTBAtSquash=True)
+        bpu = make_bpu(cfg_updateBTBAtSquash=True)
 
         # Predict branch 1 (anchor)
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx1] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(
@@ -1439,7 +1439,7 @@ class TestPlaceholderAllocation:
         After placeholder allocation, a subsequent BTB lookup at the
         branch PC should find the newly installed entry.
         """
-        bpu = make_bpu(updateBTBAtSquash=True)
+        bpu = make_bpu(cfg_updateBTBAtSquash=True)
 
         # Predict a BTB-miss branch (no BTB entry installed)
         # First, predict a non-branch entry to get an anchor
@@ -1492,13 +1492,13 @@ class TestPlaceholderAllocation:
         Unlike type=0/1, type=2 should not remove any existing entries.
         All entries should remain intact after placeholder allocation.
         """
-        bpu = make_bpu(updateBTBAtSquash=True)
+        bpu = make_bpu(cfg_updateBTBAtSquash=True)
 
         # Predict two branches
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx1] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(
@@ -1510,7 +1510,7 @@ class TestPlaceholderAllocation:
         install_btb_entry(
             bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond
         )
-        idx2 = (0x2000 >> 2) % bpu.cpred.num_counters
+        idx2 = (0x2000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx2] = 2
         bpu.predict_req(
             BPUPredictReq(
@@ -1552,13 +1552,13 @@ class TestPlaceholderAllocation:
         The placeholder entry has valid condBbIdx from cloning, so the
         corrective squash can restore GHR and correct the entry.
         """
-        bpu = make_bpu(updateBTBAtSquash=True)
+        bpu = make_bpu(cfg_updateBTBAtSquash=True)
 
         # Predict branch 1 (anchor)
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
         bpu.cpred.counters[idx1] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(
