@@ -270,14 +270,14 @@ class BPredUnitCL(Component):
             cfg_tag_bits=cfg_btb_tag_bits,
             cfg_inst_shift=s.inst_shift,
             cfg_num_threads=cfg_num_threads,
-        )  # cl_check: allow R30
+        )
 
-        s.ras = RASCL(
+        s.ras = RASCL(    # cl_check: allow R30
             cfg_depth=cfg_ras_depth,
             cfg_checkpoint_with_addr=True,
             cfg_num_threads=cfg_num_threads,
             cfg_hist_depth=cfg_max_hist_depth,
-        )  # cl_check: allow R30
+        ) 
 
         # BTB access delegation (for BAC's fetch-target scanning)
         # BAC calls this instead of reaching through to s.btb directly.

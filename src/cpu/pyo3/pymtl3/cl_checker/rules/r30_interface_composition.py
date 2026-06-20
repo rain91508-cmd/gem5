@@ -261,7 +261,11 @@ class R30InterfaceComposition(Rule):
                                     port_name = target.attr
                                     if isinstance(stmt.value, ast.Call):
                                         func_name = self._get_call_name(stmt.value.func)
-                                        if func_name in ("CalleeIfcCL", "CallerIfcCL"):
+                                        # Only CalleeIfcCL ports need parent-level exposure.
+                                        # CallerIfcCL ports are callers (initiate calls) and
+                                        # may be internal forwarding ports (e.g., ckpt_alloc
+                                        # inside RASCL). They don't receive external calls.
+                                        if func_name == "CalleeIfcCL":
                                             interfaces.append((port_name, stmt.lineno))
                     # Handle: s.port_name //= SubCompIfc(...)
                     elif isinstance(stmt, ast.AugAssign):
