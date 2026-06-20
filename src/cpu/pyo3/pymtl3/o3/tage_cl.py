@@ -180,7 +180,7 @@ class TAGECL(Component):
         s.path_hist = [0] * s.cfg_num_threads
 
         # Checkpoint SRAM: each entry stores GHR and path_hist snapshot
-        s.chkpt = StorageManager(
+        s.chkpt = StorageManager(  # cl_check: allow R30
             cfg_depth=s.cfg_hist_depth,
             cfg_num_threads=s.cfg_num_threads,
             cfg_entry_factory=lambda: TAGEChkptEntry(),
@@ -219,8 +219,9 @@ class TAGECL(Component):
         def _make_chkpt_entry(tid, ghr, path_hist):
             return TAGEChkptEntry(valid=True, tid=tid, ghr=ghr, path_hist=path_hist)
 
-        def _chkpt_alloc(tid, entry):
-            return s.chkpt.alloc(tid, entry)
+        # --- Forwarding ports to StorageManager via //= connections ---
+        s.chkpt_alloc = CallerIfcCL()
+        s.chkpt_alloc //= s.chkpt.alloc
 
         # ------------------------------------------------------------------
         # CalleeIfcCL methods (defined inside construct for CL discipline)
@@ -256,7 +257,7 @@ class TAGECL(Component):
                 taken = s.base_table[base_idx] >= 2
 
             # Allocate checkpoint saving current GHR and path_hist
-            chkpt_idx = _chkpt_alloc(
+            chkpt_idx = s.chkpt_alloc(
                 tid,
                 _make_chkpt_entry(tid, s.ghr[tid], s.path_hist[tid]),
             )

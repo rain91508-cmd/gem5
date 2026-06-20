@@ -94,6 +94,7 @@ class CLChecker:
         self.rules: List[Rule] = [cls() for cls in selected]
         self.severity_filter = severity_filter
         self.no_suppress = no_suppress
+        self.total_waivers = 0
 
     def check_file(self, filepath: str) -> List[Violation]:
         """Check a single Python file."""
@@ -107,6 +108,12 @@ class CLChecker:
         source_lines = source.splitlines()
         components = extract_components(tree, filepath)
         violations = []
+
+        # Count waiver comments (excluding those in test files)
+        waiver_count = sum(
+            1 for line in source_lines
+            if "# cl_check: allow" in line
+        )
 
         for comp in components:
             for rule in self.rules:
@@ -129,17 +136,23 @@ class CLChecker:
         if self.severity_filter:
             violations = [v for v in violations if v.severity == self.severity_filter]
 
+        # Attach waiver count to violations list for reporting
+        self.total_waivers += waiver_count
+
+
         return violations
 
     def check_directory(self, dirpath: str) -> List[Violation]:
         """Check all .py files in a directory recursively."""
         violations = []
+        self.total_waivers = 0
         for py_file in sorted(Path(dirpath).rglob("*.py")):
             violations.extend(self.check_file(str(py_file)))
         return violations
 
     def check_path(self, path: str) -> List[Violation]:
         """Check a file or directory."""
+        self.total_waivers = 0
         p = Path(path)
         if p.is_file():
             return self.check_file(str(p))
@@ -150,17 +163,23 @@ class CLChecker:
             return []
 
 
-def format_text(violations: List[Violation]) -> str:
+def format_text(violations: List[Violation], waiver_count: int = 0) -> str:
     """Format violations as human-readable text."""
     if not violations:
-        return "No violations found."
+        msg = "No violations found."
+        if waiver_count:
+            msg += f" ({waiver_count} waiver(s) applied)"
+        return msg
     lines = []
     for v in violations:
         lines.append(str(v))
     # Summary
     errors = sum(1 for v in violations if v.severity == "error")
     warnings = sum(1 for v in violations if v.severity == "warning")
-    lines.append(f"\n--- Summary: {errors} errors, {warnings} warnings ---")
+    summary = f"\n--- Summary: {errors} errors, {warnings} warnings ---"
+    if waiver_count:
+        summary += f" ({waiver_count} waiver(s) applied)"
+    lines.append(summary)
     return "\n".join(lines)
 
 

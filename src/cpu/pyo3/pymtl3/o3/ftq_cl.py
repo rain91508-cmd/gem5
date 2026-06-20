@@ -133,6 +133,7 @@ class FTQCL(Component):
         s.sm_write_entry = CallerIfcCL()
         s.sm_pop_front = CallerIfcCL()
         s.sm_push_back = CallerIfcCL()
+        s.sm_is_full = CallerIfcCL()
         # Connect to SM's CalleeIfcCL interfaces
         s.sm_peek_front //= s.sm.peek_front
         s.sm_clear //= s.sm.clear
@@ -141,6 +142,7 @@ class FTQCL(Component):
         s.sm_write_entry //= s.sm.write_entry
         s.sm_pop_front //= s.sm.pop_front
         s.sm_push_back //= s.sm.push_back
+        s.sm_is_full //= s.sm.is_full
 
         # --- Per-thread FTQ status ---
         s._state_ftq_status = [FTQCL.VALID] * cfg_max_threads
@@ -207,7 +209,7 @@ class FTQCL(Component):
             return True
 
         def bac_to_ftq_rdy():
-            return not s.sm.is_full() and s._pending_bac_insert is None and s._pending_insert is None  
+            return not s.sm_is_full() and s._pending_bac_insert is None and s._pending_insert is None
 
         s.bac_to_ftq = CalleeIfcCL(
             method=bac_to_ftq_method, rdy=bac_to_ftq_rdy
@@ -346,7 +348,7 @@ class FTQCL(Component):
             return True
 
         def insert_rdy():
-            return not s.sm.is_full() and s._pending_insert is None and s._pending_bac_insert is None  
+            return not s.sm_is_full() and s._pending_insert is None and s._pending_bac_insert is None
 
         s.insert = CalleeIfcCL(method=insert_method, rdy=insert_rdy)
 

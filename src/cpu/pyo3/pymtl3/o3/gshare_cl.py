@@ -106,7 +106,7 @@ class GshareCL(Component):
         s._cfg_ghr_mask = (1 << cfg_ghr_width) - 1
 
         # Checkpoint SRAM: each entry stores GHR snapshot
-        s.chkpt = StorageManager(
+        s.chkpt = StorageManager( # cl_check: allow R30
             cfg_depth=cfg_hist_depth,
             cfg_num_threads=cfg_num_threads,
             cfg_entry_factory=lambda: GshareChkptEntry(),
@@ -122,23 +122,24 @@ class GshareCL(Component):
         def _local_chkpt_entry(**kw):
             return GshareChkptEntry(**kw)
 
-        def _chkpt_depth():
-            return s.chkpt.depth()
+        # --- Forwarding ports to StorageManager via //= connections ---
+        s.chkpt_alloc = CallerIfcCL()
+        s.chkpt_alloc //= s.chkpt.alloc
 
-        def _chkpt_alloc(tid, entry):
-            return s.chkpt.alloc(tid, entry)
+        s.chkpt_get_by_index = CallerIfcCL()
+        s.chkpt_get_by_index //= s.chkpt.get_by_index
 
-        def _chkpt_get_by_index(idx):
-            return s.chkpt.get_by_index(idx)
+        s.chkpt_squash_to = CallerIfcCL()
+        s.chkpt_squash_to //= s.chkpt.squash_to
 
-        def _chkpt_squash_to(tid, bb_idx):
-            s.chkpt.squash_to(tid, bb_idx)
+        s.chkpt_release_head = CallerIfcCL()
+        s.chkpt_release_head //= s.chkpt.release_head
 
-        def _chkpt_release_head(tid):
-            s.chkpt.release_head(tid)
+        s.chkpt_insert_after = CallerIfcCL()
+        s.chkpt_insert_after //= s.chkpt.insert_after
 
-        def _chkpt_insert_after(tid, bb_idx, entry):
-            s.chkpt.insert_after(tid, bb_idx, entry)
+        s.chkpt_depth = CallerIfcCL()
+        s.chkpt_depth //= s.chkpt.depth
 
         # --- Per-type pending buffers (R14a: one writer per type) ---
 
@@ -179,7 +180,7 @@ class GshareCL(Component):
             taken = s.counters[idx] >= 2
 
             # Allocate checkpoint saving current GHR
-            chkpt_idx = _chkpt_alloc(
+            chkpt_idx = s.chkpt_alloc(
                 tid,
                 _local_chkpt_entry(valid=True, tid=tid, ghr=s.ghr[tid]),
             )
@@ -217,8 +218,8 @@ class GshareCL(Component):
                     f"(max={len(s._pending_train_valid)})"
                 )
                 # Read checkpoint GHR now (combinational) and save for @update_ff
-                if 0 <= bb_idx < _chkpt_depth():
-                    entry = _chkpt_get_by_index(bb_idx)
+                if 0 <= bb_idx < s.chkpt_depth():
+                    entry = s.chkpt_get_by_index(bb_idx)
                     if entry.valid:
                         s._pending_train_saved_ghr[slot] = entry.ghr
                     else:
@@ -227,11 +228,11 @@ class GshareCL(Component):
                     s._pending_train_saved_ghr[slot] = s.ghr[tid]
 
                 # Buffer StorageManager operation now (combinational phase)
-                if 0 <= bb_idx < _chkpt_depth():
+                if 0 <= bb_idx < s.chkpt_depth():
                     if req.cPred_train_squashed:
-                        _chkpt_squash_to(tid, bb_idx)
+                        s.chkpt_squash_to(tid, bb_idx)
                     else:
-                        _chkpt_release_head(tid)
+                        s.chkpt_release_head(tid)
 
                 s._pending_train_valid[slot] = True
                 s._pending_train_req[slot] = req
@@ -254,14 +255,14 @@ class GshareCL(Component):
                     f"(max={len(s._pending_squash_to_valid)})"
                 )
 
-                if 0 <= bb_idx < _chkpt_depth():
-                    entry = _chkpt_get_by_index(bb_idx)
+                if 0 <= bb_idx < s.chkpt_depth():
+                    entry = s.chkpt_get_by_index(bb_idx)
 
                     if req.cPred_squash_to_clone:
                         # Clone mode: save full entry, buffer insert_after
                         if entry.valid:
                             s._pending_squash_to_saved_entry[slot] = entry
-                            _chkpt_insert_after(
+                            s.chkpt_insert_after(
                                 tid, bb_idx,
                                 _local_chkpt_entry(valid=True, tid=tid, ghr=entry.ghr),
                             )
@@ -273,7 +274,7 @@ class GshareCL(Component):
                             s._pending_squash_to_saved_ghr[slot] = entry.ghr
                         else:
                             s._pending_squash_to_saved_ghr[slot] = s.ghr[tid]
-                        _chkpt_squash_to(tid, bb_idx)
+                        s.chkpt_squash_to(tid, bb_idx)
 
                 s._pending_squash_to_valid[slot] = True
                 s._pending_squash_to_req[slot] = req

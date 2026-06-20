@@ -900,29 +900,54 @@ def _extract_keyword(call: ast.Call, keyword: str) -> Optional[str]:
 
 
 def _find_connections_and_usage(comp: ComponentInfo, construct_node: ast.FunctionDef):
-    """Find //= connections and CallerIfcCL call usage in the construct body."""
+    """Find //= and connect() connections, and CallerIfcCL call usage."""
     source = ast.dump(construct_node)
 
-    # Walk all calls to find s.port_name(...) and s.port_name //= ...
+    def _is_s_attr(node: ast.AST) -> bool:
+        return (isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "s")
+
+    def _mark_connected(attr: str):
+        if attr in comp.caller_ifcs:
+            comp.caller_ifcs[attr].is_connected = True
+
     class UsageVisitor(ast.NodeVisitor):
         def visit_Call(self, node):
-            # s.port_name(...)
+            # s.port_name(...) — caller call
             if isinstance(node.func, ast.Attribute):
                 if isinstance(node.func.value, ast.Name) and node.func.value.id == "s":
                     port = node.func.attr
                     if port in comp.caller_ifcs:
                         comp.caller_ifcs[port].is_called = True
+
+            # s.connect(s.parent, ...) — connect connection
+            if isinstance(node.func, ast.Attribute):
+                if isinstance(node.func.value, ast.Name) and node.func.value.id == "s":
+                    if node.func.attr in ("connect", "connect_extra"):
+                        for arg in node.args:
+                            # Pattern 1: //= inside connect_extra(string)
+                            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                                import re
+                                for m in re.finditer(r"s\.(\w+)\s*//=\s*", arg.value):
+                                    _mark_connected(m.group(1))
+                            # Pattern 2: s.port (plain attribute)
+                            elif _is_s_attr(arg):
+                                _mark_connected(arg.attr)
+                            # Pattern 3: s.port //= ... (augassign — FloorDiv)
+                            elif (isinstance(arg, ast.AugAssign)
+                                  and isinstance(arg.op, ast.FloorDiv)):
+                                attr = _get_s_attr_name(arg.target)
+                                if attr:
+                                    _mark_connected(attr)
             self.generic_visit(node)
 
         def visit_AugAssign(self, node):
-            # s.port_name //= ...
-            if isinstance(node.op, ast.MatMult):  # //= is MatMult in AST
+            # s.port_name //= ...  (FloorDiv in AST)
+            if isinstance(node.op, ast.FloorDiv):
                 attr = _get_s_attr_name(node.target)
-                if attr and attr in comp.caller_ifcs:
-                    comp.caller_ifcs[attr].is_connected = True
-                if attr and attr in comp.callee_ifcs:
-                    # CalleeIfcCL being connected
-                    pass
+                if attr:
+                    _mark_connected(attr)
             self.generic_visit(node)
 
     UsageVisitor().visit(construct_node)

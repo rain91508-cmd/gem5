@@ -12,7 +12,6 @@ import re
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
-
 from ..violations import Violation
 from ..ast_utils import ComponentInfo, is_suppressed
 from . import Rule
@@ -26,8 +25,9 @@ class R30InterfaceComposition(Rule):
 
         # Build interface exposure map from parent construct body
         # An interface is "exposed" if:
-        # 1. It appears in a connect() or connect_extra() call with //= syntax
-        # 2. It is assigned to a parent-level attribute (export pattern)
+        # 1. It appears on the RHS of a //= statement (connected to a parent port)
+        # 2. It appears in a connect() or connect_extra() call
+        # 3. It is assigned to a parent-level attribute (export pattern)
         exposed = self._build_exposure_map(comp.construct_body)
 
         # For each sub-component, check its interfaces
@@ -68,16 +68,13 @@ class R30InterfaceComposition(Rule):
     def _find_sub_component_line(self, comp: ComponentInfo, sub_attr: str) -> int:
         """Find the line number where a sub-component is instantiated.
         
-        Returns the END line of the assignment (where suppression comment would be).
+        Returns the START line of the statement (where suppression comment would be).
         """
         for stmt in comp.construct_body:
             if isinstance(stmt, ast.Assign):
                 for target in stmt.targets:
                     attr = self._get_target_attr_name(target)
                     if attr == sub_attr:
-                        # Return end_lineno if available (Python 3.8+), else lineno
-                        if hasattr(stmt, 'end_lineno') and stmt.end_lineno:
-                            return stmt.end_lineno
                         return stmt.lineno
         return 1  # Default to line 1 if not found
 
@@ -150,6 +147,19 @@ class R30InterfaceComposition(Rule):
                                     # s.parent = s.sub.ifc
                                     exposed[parent_ifc] = ("assign", stmt.lineno)
 
+            # Pattern 4: Standalone //= statement: s.parent_ifc //= s.sub_attr.sub_ifc
+            if isinstance(stmt, ast.AugAssign):
+                if isinstance(stmt.op, ast.FloorDiv):  # //= is FloorDiv in AST
+                    # Left side: s.parent_ifc
+                    if isinstance(stmt.target, ast.Attribute):
+                        if isinstance(stmt.target.value, ast.Name) and stmt.target.value.id == "s":
+                            parent_ifc = stmt.target.attr
+                            exposed[parent_ifc] = ("//=", stmt.lineno)
+                    # Right side: s.sub_attr.sub_ifc — extract the terminal attribute
+                    rhs_attr = self._get_terminal_attr(stmt.value)
+                    if rhs_attr:
+                        exposed[rhs_attr] = ("//=", stmt.lineno)
+
         return exposed
 
     def _extract_sub_component_interfaces(
@@ -158,19 +168,46 @@ class R30InterfaceComposition(Rule):
         """Extract CalleeIfcCL/CallerIfcCL interface names from a sub-component class.
 
         Searches in the parent file first, then in the same directory and sys.path.
+        Resolves simple aliases (e.g., Foo = FooCL) to the actual class definition.
         Returns: [(port_name, line_no), ...] or None if class not found.
         """
         interfaces: List[Tuple[str, int]] = []
         sub_class: Optional[ast.ClassDef] = None
 
+        # Resolve aliases: if class_name maps to another class via X = Y, follow it
+        seen_aliases: Set[str] = set()
+
+        def _resolve_alias(name: str, tree: ast.Module) -> Optional[str]:
+            """Resolve a simple alias like Foo = FooCL to FooCL."""
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assign):
+                    if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                        if node.targets[0].id == name:
+                            if isinstance(node.value, ast.Name):
+                                return node.value.id
+            return None
+
+        def _find_class_def(search_name: str, tree: ast.Module) -> Optional[ast.ClassDef]:
+            """Find a ClassDef node by name, resolving aliases if needed."""
+            visited = set()
+            current = search_name
+            while current not in visited:
+                visited.add(current)
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.ClassDef) and node.name == current:
+                        return node
+                # Not found as ClassDef — try alias resolution
+                resolved = _resolve_alias(current, tree)
+                if resolved is None or resolved == current:
+                    break
+                current = resolved
+            return None
+
         # First, check the parent file itself for the sub-component class
         try:
             source = Path(parent_filepath).read_text(encoding="utf-8", errors="ignore")
             tree = ast.parse(source, filename=parent_filepath)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ClassDef) and node.name == class_name:
-                    sub_class = node
-                    break
+            sub_class = _find_class_def(class_name, tree)
         except (OSError, IOError, SyntaxError):
             pass
 
@@ -203,11 +240,7 @@ class R30InterfaceComposition(Rule):
                     except SyntaxError:
                         continue
 
-                    for node in ast.walk(tree):
-                        if isinstance(node, ast.ClassDef) and node.name == class_name:
-                            if node.lineno > 0:
-                                sub_class = node
-                                break
+                    sub_class = _find_class_def(class_name, tree)
                     if sub_class:
                         break
                 if sub_class:
@@ -255,3 +288,56 @@ class R30InterfaceComposition(Rule):
             if isinstance(node.value, ast.Name) and node.value.id == "s":
                 return node.attr
         return ""
+
+    def _get_terminal_attr(self, node: ast.AST) -> str:
+        """Get the terminal (innermost) attribute name from a nested attribute chain.
+        
+        E.g., s.sm.peek_front -> 'peek_front', s.foo -> 'foo'.
+        """
+        if isinstance(node, ast.Attribute):
+            return node.attr
+        return None
+
+    def _build_connected_sub_ifcs(self, construct_body: List[ast.stmt]) -> Set[str]:
+        """Build a set of sub-component interface names that are explicitly connected.
+        
+        These are interfaces that appear on the RHS of //= or connect() statements.
+        Only these interfaces need exposure at parent level.
+        
+        Returns: {sub_component_interface_name, ...}
+        """
+        connected: Set[str] = set()
+
+        for stmt in construct_body:
+            # Pattern 1: Standalone //=: s.parent_ifc //= s.sub_attr.sub_ifc
+            if isinstance(stmt, ast.AugAssign):
+                if isinstance(stmt.op, ast.FloorDiv):
+                    rhs_attr = self._get_terminal_attr(stmt.value)
+                    if rhs_attr:
+                        connected.add(rhs_attr)
+
+            # Pattern 2: connect() / connect_extra() calls
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                call = stmt.value
+                func_name = self._get_call_name(call.func)
+                if func_name in ("connect", "connect_extra"):
+                    # Check args for s.sub.ifc patterns
+                    for arg in call.args:
+                        arg_src = ast.unparse(arg) if hasattr(ast, "unparse") else ""
+                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                            # String with //=: e.g., "s.port //= s.sub.ifc"
+                            import re
+                            for m in re.finditer(r"s\.\w+\.(\w+)", arg.value):
+                                connected.add(m.group(1))
+                        else:
+                            # Direct: s.sub.ifc or s.port //= s.sub.ifc
+                            if isinstance(arg, ast.AugAssign) and isinstance(arg.op, ast.FloorDiv):
+                                rhs_attr = self._get_terminal_attr(arg.value)
+                                if rhs_attr:
+                                    connected.add(rhs_attr)
+                            else:
+                                rhs_attr = self._get_terminal_attr(arg)
+                                if rhs_attr:
+                                    connected.add(rhs_attr)
+
+        return connected

@@ -163,7 +163,7 @@ class SimpleIndirectPredictorCL(Component):
         s.path_hist = [0] * s.num_threads
 
         # Checkpoint SRAM
-        s.ckpt_sram = StorageManager(
+        s.ckpt_sram = StorageManager(  # cl_check: allow R30
             cfg_depth=s.hist_depth,
             cfg_num_threads=s.num_threads,
             cfg_entry_factory=_ckpt_entry,

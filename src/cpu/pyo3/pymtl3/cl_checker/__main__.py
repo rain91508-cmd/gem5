@@ -67,13 +67,15 @@ def main():
     )
 
     all_violations = []
+    total_waivers = 0
     for path in args.path:
         all_violations.extend(checker.check_path(path))
+        total_waivers += checker.total_waivers
 
     if args.format == "json":
         print(format_json(all_violations))
     else:
-        print(format_text(all_violations))
+        print(format_text(all_violations, waiver_count=total_waivers))
 
     # Exit with non-zero if any errors found
     errors = sum(1 for v in all_violations if v.severity == "error")

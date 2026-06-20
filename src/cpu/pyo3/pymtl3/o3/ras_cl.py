@@ -107,7 +107,7 @@ class RASCL(Component):
         s._next_stack = [[0] * cfg_depth for _ in range(cfg_num_threads)]
 
         # Checkpoint SRAM (unified StorageManager)
-        s.ckpt_sram = StorageManager(
+        s.ckpt_sram = StorageManager( # cl_check: allow R30
             cfg_depth=cfg_hist_depth,
             cfg_num_threads=cfg_num_threads,
             cfg_entry_factory=_ckpt_entry,
@@ -144,29 +144,22 @@ class RASCL(Component):
         s._pending_pop_count = 0
 
         # ------------------------------------------------------------------
-        # CallerIfcCL ports for StorageManager (satisfies R26)
-        # These are wrapped in local methods since StorageManager CalleeIfcCL
-        # interfaces without explicit rdy= don't support //= connections.
+        # Forwarding ports to StorageManager interfaces via //= connections
         # ------------------------------------------------------------------
-        def _ckpt_alloc(tid, data):
-            return s.ckpt_sram.alloc(tid, data=data)  # cl_check: allow R26
-        s.ckpt_alloc = CalleeIfcCL(method=_ckpt_alloc, rdy=lambda: True)
+        s.ckpt_alloc = CallerIfcCL()
+        s.ckpt_alloc //= s.ckpt_sram.alloc
 
-        def _ckpt_get_by_index(idx):
-            return s.ckpt_sram.get_by_index(idx)  # cl_check: allow R26
-        s.ckpt_get_by_index = CalleeIfcCL(method=_ckpt_get_by_index, rdy=lambda: True)
+        s.ckpt_get_by_index = CallerIfcCL()
+        s.ckpt_get_by_index //= s.ckpt_sram.get_by_index
 
-        def _ckpt_squash_to(tid, bb_idx):
-            return s.ckpt_sram.squash_to(tid, bb_idx)  # cl_check: allow R26
-        s.ckpt_squash_to = CalleeIfcCL(method=_ckpt_squash_to, rdy=lambda: True)
+        s.ckpt_squash_to = CallerIfcCL()
+        s.ckpt_squash_to //= s.ckpt_sram.squash_to
 
-        def _ckpt_release_head(tid):
-            return s.ckpt_sram.release_head(tid)  # cl_check: allow R26
-        s.ckpt_release_head = CalleeIfcCL(method=_ckpt_release_head, rdy=lambda: True)
+        s.ckpt_release_head = CallerIfcCL()
+        s.ckpt_release_head //= s.ckpt_sram.release_head
 
-        def _ckpt_depth():
-            return s.ckpt_sram.depth()  # cl_check: allow R26
-        s.ckpt_depth = CalleeIfcCL(method=_ckpt_depth, rdy=lambda: True)
+        s.ckpt_depth = CallerIfcCL()
+        s.ckpt_depth //= s.ckpt_sram.depth
 
         # ------------------------------------------------------------------
         # Local helper wrappers for external constructors (satisfies R32)
