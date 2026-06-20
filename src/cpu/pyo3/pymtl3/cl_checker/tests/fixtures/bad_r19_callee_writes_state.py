@@ -1,4 +1,10 @@
-"""R19 violation: CalleeIfcCL method writes non-pending var."""
+"""R19 violation: CalleeIfcCL method writes non-pending var.
+
+Note: s.counter has no underscore and is not registered as a state
+variable — R19 flags it as a non-pending write. R_VAR and R15 do
+not apply (public names with no leading underscore are exempt from
+R_VAR, and R15 only checks state_ prefix).
+"""
 
 from pymtl3 import *
 from pymtl3.stdlib.ifcs import CalleeIfcCL, CallerIfcCL

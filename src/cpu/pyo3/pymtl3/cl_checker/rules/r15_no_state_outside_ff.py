@@ -1,8 +1,10 @@
 """R15: No state mutation outside @update_ff.
 
-State variables (prefix 'state_' or unrecognized prefix) must only be
-written inside @update_ff blocks.  Pending_ and next_ writes are allowed
-in their respective contexts (callee methods and @update_once).
+State variables (prefix 'state_') must only be written inside @update_ff
+blocks.  Variables with unrecognized prefix ('other') are handled by
+R_VAR — once renamed to pending_/next_/state_, R15 naturally applies.
+Pending_ and next_ writes are allowed in their respective contexts
+(callee methods and @update_once).
 
 This rule tracks writes through helper function calls recursively.
 """
@@ -58,7 +60,7 @@ class R15NoStateOutsideFF(BaseRule):
         for var_name, line, _ in writes:
             base_name = var_name.lstrip("_")
             prefix = classify_prefix(base_name)
-            if prefix in ("state", "other"):
+            if prefix == "state":
                 if is_suppressed(source_lines, line, "R15"):
                     continue
                 violations.append(

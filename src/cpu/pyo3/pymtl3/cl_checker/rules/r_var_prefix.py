@@ -61,16 +61,42 @@ class RVarPrefix(BaseRule):
             # Build usage description
             usage_desc = ", ".join(sorted(usage)) if usage else "unknown"
 
-            violations.append(Violation(
-                rule="R_VAR",
-                severity="error",
-                message=(
+            # Build message with appropriate guidance
+            if usage:
+                # Known usage → single targeted suggestion
+                message = (
                     f"Variable 's.{var_name}' lacks a recognized prefix "
                     f"(pending_/next_/state_). Based on usage ({usage_desc}), "
                     f"suggest renaming to 's._{suggested_prefix}_{base_name}'.{cfg_hint} "
                     f"Add '# cl_check: allow' to suppress if the naming is "
                     f"intentional."
-                ),
+                )
+            else:
+                # Unknown usage → list all options with judgement criteria
+                options = (
+                    f"  pending_* : Written in CalleeIfcCL methods (buffered request data)\n"
+                    f"  next_*    : Written in @update_once (next-state values, "
+                    f"consumed by @update_ff)\n"
+                    f"  state_*   : Written only in @update_ff (persistent state)"
+                )
+                if cfg_hint:
+                    options += (
+                        f"\n  cfg_*     : Configuration value (only assigned from "
+                        f"parameters, never modified)"
+                    )
+                message = (
+                    f"Variable 's.{var_name}' lacks a recognized prefix "
+                    f"(pending_/next_/state_). Usage context is unknown — "
+                    f"choose a prefix based on the variable's role:\n"
+                    f"{options}\n"
+                    f"Add '# cl_check: allow' to suppress if the naming is "
+                    f"intentional."
+                )
+
+            violations.append(Violation(
+                rule="R_VAR",
+                severity="error",
+                message=message,
                 file=comp.file,
                 line=line,
                 col=0,

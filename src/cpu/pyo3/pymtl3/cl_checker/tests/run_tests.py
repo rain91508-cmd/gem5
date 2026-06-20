@@ -184,6 +184,15 @@ TEST_CASES: Dict[str, Tuple[List[str], List[str]]] = {
          "R19", "R20", "R21", "R22", "R23", "R24", "R26"],
     ),
 
+    # --- R_VAR / R15 overlap: "other" prefix written outside @update_ff ---
+    # R_VAR should fire; R15 should NOT (R_VAR resolves first).
+    # R19 also fires because _bad_var is written in a callee method.
+    "bad_r15_rvar_overlap.py": (
+        ["R_VAR", "R19"],  # Primary targets
+        ["R14", "R14a", "R14b", "R15", "R16", "R17", "R18",
+         "R20", "R21", "R22", "R23", "R24", "R26"],
+    ),
+
     # --- R29: exported interfaces should not trigger R29 ---
     "good_r29_exported.py": (
         [],  # No violations expected (exported interfaces)
