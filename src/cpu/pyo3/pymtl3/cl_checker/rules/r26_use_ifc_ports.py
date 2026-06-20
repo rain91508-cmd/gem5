@@ -29,7 +29,17 @@ class R26UseIfcPorts(BaseRule):
     def check(self, comp: ComponentInfo, source_lines: List[str]) -> List[Violation]:
         violations = []
 
-        # Collect all function bodies to check
+        # Build a lookup of class-level methods (outside construct) for recursive traversal
+        self._class_methods: Dict[str, ast.FunctionDef] = {}
+        construct_name = "construct"
+        for item in comp.node.body:
+            if isinstance(item, ast.FunctionDef) and item.name != construct_name:
+                self._class_methods[item.name] = item
+
+        # Collect all function bodies to check:
+        # 1. Decorated update blocks (inside construct)
+        # 2. CalleeIfcCL method functions (inside construct)
+        # 3. Class-level methods (outside construct, like _complete_prediction)
         func_bodies: List[Tuple[ast.FunctionDef, str]] = []
         for func_node in comp.update_once_funcs:
             func_bodies.append((func_node, func_node.name))
@@ -37,6 +47,13 @@ class R26UseIfcPorts(BaseRule):
             func_bodies.append((func_node, func_node.name))
         for func_name, (func_node, _) in comp.local_methods.items():
             func_bodies.append((func_node, func_name))
+
+        # Add class-level methods not already included
+        included_names = {f.name for f, _ in func_bodies}
+        for item in comp.node.body:
+            if isinstance(item, ast.FunctionDef) and item.name != construct_name:
+                if item.name not in included_names:
+                    func_bodies.append((item, item.name))
 
         # For each top-level function, check it and its helpers recursively
         visited_global: Set[str] = set()
@@ -108,6 +125,12 @@ class R26UseIfcPorts(BaseRule):
             if callee_name in comp.all_construct_funcs:
                 self._check_func_and_helpers(
                     comp.all_construct_funcs[callee_name],
+                    callee_name, comp, source_lines,
+                    visited, violations,
+                )
+            elif callee_name in self._class_methods:
+                self._check_func_and_helpers(
+                    self._class_methods[callee_name],
                     callee_name, comp, source_lines,
                     visited, violations,
                 )

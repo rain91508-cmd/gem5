@@ -643,6 +643,13 @@ def _extract_from_construct(comp: ComponentInfo, construct_node: ast.FunctionDef
     # Store ALL functions (including undecorated helpers) for call graph traversal
     comp.all_construct_funcs = dict(func_defs)
 
+    # Also add class-level methods (outside construct) so rules can traverse
+    # into them when called from construct-internal functions.
+    for item in comp.node.body:
+        if isinstance(item, ast.FunctionDef) and item.name != "construct":
+            if item.name not in comp.all_construct_funcs:
+                comp.all_construct_funcs[item.name] = item
+
     # Classify decorated functions
     for name, func_node in func_defs.items():
         decs = _decorator_names(func_node)
