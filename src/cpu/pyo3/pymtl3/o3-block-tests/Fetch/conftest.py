@@ -83,13 +83,13 @@ def make_fetch(**kwargs):
     from o3.fetch_cl import FetchCL
 
     defaults = {
-        "fetch_width": 8,
-        "max_threads": 1,
-        "fetch_queue_size": 32,
-        "fetch_buffer_size": 16,
-        "cache_blk_size": 64,
-        "inst_size": 4,
-        "decode_width": 8,
+        "cfg_fetch_width": 8,
+        "cfg_max_threads": 1,
+        "cfg_fetch_queue_size": 32,
+        "cfg_fetch_buffer_size": 16,
+        "cfg_cache_blk_size": 64,
+        "cfg_inst_size": 4,
+        "cfg_decode_width": 8,
     }
     defaults.update(kwargs)
     fetch = FetchCL(**defaults)

@@ -95,6 +95,11 @@ class R32ExternalCalls(BaseRule):
             if callee_name in BUILTIN_FUNCTIONS:
                 continue
 
+            # Skip if it's a CallerIfcCL or CalleeIfcCL interface port call
+            # (s.port_name() where port_name is a known interface)
+            if callee_name in comp.caller_ifcs or callee_name in comp.callee_ifcs:
+                continue
+
             # Skip if suppressed
             if is_suppressed(source_lines, line, "R32"):
                 continue

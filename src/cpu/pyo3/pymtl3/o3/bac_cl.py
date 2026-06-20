@@ -736,14 +736,14 @@ class BACCL(Component):
             bac_resteer_ack is a single-cycle registered pulse (set here, cleared by up_bac).
             """
             if not req.bac_resteer_req_valid:
-                return s._make_resteer_resp()
+                return _make_resteer_resp()
 
             tid = req.bac_resteer_req_tid
 
             # Priority 4 guard: skip if already Squashing (BAC Block Spec Section 2.2)
             # Read from next-state to see same-cycle changes
             if s._next_bacStatus[tid] == BACStatus.Squashing:
-                return s._make_resteer_resp()
+                return _make_resteer_resp()
             new_pc = req.bac_resteer_req_pc
 
             # Step 1: bpu_squash with bb_idx=ftq_anchor (merged history + simple squash)
@@ -780,11 +780,14 @@ class BACCL(Component):
             """Check if bac_resteer_ack should be asserted this cycle.
 
             Per BAC Block Spec Section 3.6, ack is a single-cycle registered
-            pulse: set in bac_resteer() via _next_resteer_ack, committed by
-            @update_ff, then cleared next cycle.
-            Reads from _next_resteer_ack for same-cycle visibility.
+            pulse: set in bac_resteer() via _pending_resteer_ack (R19),
+            propagated to _next_resteer_ack by @update_ff, then cleared next
+            cycle.  Checks both pending and next for same-cycle visibility.
             """
-            return s._next_resteer_ack[tid]
+            return (
+                s._next_resteer_ack[tid]
+                or s._pending_resteer_ack[tid]
+            )
 
         s.get_resteer_ack = get_resteer_ack
 
@@ -821,13 +824,23 @@ class BACCL(Component):
 
         # --- Public accessors ---
         def get_status(tid):
-            """Get BAC thread status (reads next-state for same-cycle visibility)."""
+            """Get BAC thread status (reads next-state for same-cycle visibility).
+            Also checks pending squash buffer (R19: CalleeIfcCL buffers through
+            pending_*, applied by @update_once up_tick before @update_ff).
+            """
+            if s._pending_squash_status[tid] is not None:
+                return s._pending_squash_status[tid]
             return s._next_bacStatus[tid]
 
         s.get_status = get_status
 
         def get_pc(tid):
-            """Get BAC PC for thread (reads next-state for same-cycle visibility)."""
+            """Get BAC PC for thread (reads next-state for same-cycle visibility).
+            Also checks pending squash buffer (R19: CalleeIfcCL buffers through
+            pending_*, applied by @update_once up_tick before @update_ff).
+            """
+            if s._pending_squash_pc[tid] is not None:
+                return s._pending_squash_pc[tid]
             return s._next_bacPC[tid]
 
         s.get_pc = get_pc

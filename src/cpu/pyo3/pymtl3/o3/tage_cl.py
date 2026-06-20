@@ -223,6 +223,24 @@ class TAGECL(Component):
         s.chkpt_alloc = CallerIfcCL()
         s.chkpt_alloc //= s.chkpt.alloc
 
+        s.chkpt_get_by_index = CallerIfcCL()
+        s.chkpt_get_by_index //= s.chkpt.get_by_index
+
+        s.chkpt_squash_to = CallerIfcCL()
+        s.chkpt_squash_to //= s.chkpt.squash_to
+
+        s.chkpt_release_head = CallerIfcCL()
+        s.chkpt_release_head //= s.chkpt.release_head
+
+        s.chkpt_depth = CallerIfcCL()
+        s.chkpt_depth //= s.chkpt.depth
+
+        s.chkpt_head = CallerIfcCL()
+        s.chkpt_head //= s.chkpt.head
+
+        s.chkpt_next_ptr = CallerIfcCL()
+        s.chkpt_next_ptr //= s.chkpt.next_ptr
+
         # ------------------------------------------------------------------
         # CalleeIfcCL methods (defined inside construct for CL discipline)
         # ------------------------------------------------------------------
@@ -438,12 +456,12 @@ class TAGECL(Component):
     def checkpoint_count(s, tid):
         """Return the number of checkpoint entries for thread tid (debug/trace only: O(N) walk)."""
         count = 0
-        curr = s.chkpt.head(tid)
-        for _ in range(s.chkpt.depth()):
+        curr = s.chkpt_head(tid)
+        for _ in range(s.chkpt_depth()):
             if curr == StorageManager.INVALID:
                 break
             count += 1
-            curr = s.chkpt.next_ptr(curr)
+            curr = s.chkpt_next_ptr(curr)
         return count
 
     def _do_update_hist(s, req):
@@ -467,12 +485,12 @@ class TAGECL(Component):
 
         if req.cPred_train_squashed:
             # Restore GHR and path_hist from checkpoint
-            if bb_idx >= 0 and bb_idx < s.chkpt.depth():
-                entry = s.chkpt.get_by_index(bb_idx)
+            if bb_idx >= 0 and bb_idx < s.chkpt_depth():
+                entry = s.chkpt_get_by_index(bb_idx)
                 if entry.valid:
                     s._next_ghr[tid] = entry.ghr
                     s._next_path_hist[tid] = entry.path_hist
-                s.chkpt.squash_to(tid, bb_idx)
+                s.chkpt_squash_to(tid, bb_idx)
             # Replay correct direction if speculative
             if s.cfg_speculative_hist_update:
                 s._next_ghr[tid] = (
@@ -507,16 +525,16 @@ class TAGECL(Component):
                     else:
                         entry.useful = max(entry.useful - 1, 0)
 
-            s.chkpt.release_head(tid)
+            s.chkpt_release_head(tid)
 
     def _do_squash_to(s, req):
         """Bulk squash: restore GHR and path_hist from checkpoint (writes to _next_*)."""
         tid = req.cPred_squash_to_tid
         bb_idx = req.cPred_squash_to_bb_idx
-        if bb_idx < 0 or bb_idx >= s.chkpt.depth():
+        if bb_idx < 0 or bb_idx >= s.chkpt_depth():
             return
-        entry = s.chkpt.get_by_index(bb_idx)
+        entry = s.chkpt_get_by_index(bb_idx)
         if entry.valid:
             s._next_ghr[tid] = entry.ghr
             s._next_path_hist[tid] = entry.path_hist
-        s.chkpt.squash_to(tid, bb_idx)
+        s.chkpt_squash_to(tid, bb_idx)

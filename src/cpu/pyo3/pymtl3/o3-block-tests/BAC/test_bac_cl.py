@@ -25,7 +25,7 @@ from o3.storage_manager_cl import StorageManager
 
 def _count_entries(sm):
     total = 0
-    for tid in range(sm._state_num_threads):
+    for tid in range(sm._cfg_num_threads):
         curr = sm.head(tid)
         for _ in range(sm.depth()):
             if curr == StorageManager.INVALID:
@@ -346,7 +346,7 @@ class TestSquashHandling:
 
         bac.bpu_squash_req.method = mock_squash_req
         # Mock ftq.get_oldest_bpu_anchor to return a valid anchor
-        bac.ftq.get_oldest_bpu_anchor = lambda tid: 10
+        bac.ftq_get_oldest_bpu_anchor.method.method = lambda tid: 10
 
         # Insert entries with bpred_hist
         bac.ftq.insert(
@@ -557,7 +557,7 @@ class TestGenerateFetchTargets:
             )
 
         # Override BPU interface methods
-        bac.bpu.btb.access_req = mock_btb_access
+        bac.bpu_btb_access_req.method.method = mock_btb_access
         bac.bpu_predict_req.method = mock_predict
 
         return bac
@@ -678,7 +678,7 @@ class TestGenerateFetchTargets:
                 bpu_predict_bb_idx=1,
             )
 
-        bac.bpu.btb.access_req = mock_btb_access
+        bac.bpu_btb_access_req.method.method = mock_btb_access
         bac.bpu_predict_req.method = mock_predict
         bac.set_status(0, BACStatus.Running)
         bac.set_pc(0, 0x1000)
@@ -742,7 +742,7 @@ class TestNonBranchFTQEntries:
                 bpu_predict_bb_idx=pred_call_count[0],
             )
 
-        bac.bpu.btb.access_req = mock_btb_access
+        bac.bpu_btb_access_req.method.method = mock_btb_access
         bac.bpu_predict_req.method = mock_predict
         bac.set_status(0, BACStatus.Running)
         bac.set_pc(0, 0x1000)
@@ -776,7 +776,7 @@ class TestNonBranchFTQEntries:
                 bpu_predict_bb_idx=pred_call_count[0],
             )
 
-        bac.bpu.btb.access_req = mock_btb_access
+        bac.bpu_btb_access_req.method.method = mock_btb_access
         bac.bpu_predict_req.method = mock_predict
         bac.set_status(0, BACStatus.Running)
         bac.set_pc(0, 0x1000)
@@ -808,7 +808,7 @@ class TestNonBranchFTQEntries:
                 bpu_predict_bb_idx=pred_call_count[0],
             )
 
-        bac.bpu.btb.access_req = mock_btb_access
+        bac.bpu_btb_access_req.method.method = mock_btb_access
         bac.bpu_predict_req.method = mock_predict
         bac.set_status(0, BACStatus.Running)
         bac.set_pc(0, 0x1000)
@@ -851,8 +851,9 @@ class TestBacResteerAck:
         assert resp.bac_resteer_ack is False
         # But get_resteer_ack returns True in the same cycle
         assert bac.get_resteer_ack(0) is True
-        # _next_resteer_ack is set immediately; _state_reg_resteer_ack not yet committed
-        assert bac._next_resteer_ack[0] is True
+        # _pending_resteer_ack is set immediately (R19 compliance);
+        # _state_reg_resteer_ack not yet committed
+        assert bac._pending_resteer_ack[0] is True
 
     def test_resteer_ack_cleared_after_tick(self):
         """After sim_tick(), up_bac() clears resteer_ack to False."""
@@ -985,7 +986,7 @@ class TestBPUSquashSemantics:
 
         bac.bpu_squash_req.method = mock_squash_req
         # Mock ftq.get_oldest_bpu_anchor to return a valid anchor
-        bac.ftq.get_oldest_bpu_anchor = lambda tid: 10
+        bac.ftq_get_oldest_bpu_anchor.method.method = lambda tid: 10
 
         # Insert FTQ entries with bpred_hist
         bac.ftq.insert(
@@ -1025,7 +1026,7 @@ class TestBPUSquashSemantics:
             call_log.append(req)
 
         bac.bpu_squash_req.method = mock_squash_req
-        bac.ftq.get_oldest_bpu_anchor = lambda tid: 5
+        bac.ftq_get_oldest_bpu_anchor.method.method = lambda tid: 5
 
         bac.ftq.insert(
             0,
@@ -1064,7 +1065,7 @@ class TestBPUSquashSemantics:
         )
         tick_ftq(bac.ftq)
 
-        expected_anchor = bac.ftq.get_oldest_bpu_anchor(0)
+        expected_anchor = bac.ftq_get_oldest_bpu_anchor(0)
 
         # Trigger a simple commit squash
         tick_req = make_tick_req(
@@ -1184,7 +1185,7 @@ class TestSpecCrossCheckGaps:
                 bpu_predict_bb_idx=1,
             )
 
-        bac.bpu.btb.access_req = mock_btb_access
+        bac.bpu_btb_access_req.method.method = mock_btb_access
         bac.bpu_predict_req.method = mock_predict
 
         # Tick should generate one FT (filling FTQ to 8/8),
@@ -1305,6 +1306,10 @@ class TestFTQResetState:
         bac.clear_states(0, committed_pc=0x5000)
         # clear_states sets _next_* but ftq_reset_state buffers pending;
         # sim_tick() commits both BAC and FTQ state via @update_ff
+        # Need two ticks: first tick processes the pending reset in up_ftq_sm
+        # (@update_once), second tick commits _next_ftq_count to _state_ftq_count
+        # in up_ftq (@update_ff).
+        bac.sim_tick()
         bac.sim_tick()
 
         # FTQ should be empty after reset_state
@@ -1529,7 +1534,7 @@ class TestBACSpecGapsRound2:
                 bpu_predict_bb_idx=3,
             )
 
-        bac.bpu.btb.access_req = mock_btb_access
+        bac.bpu_btb_access_req.method.method = mock_btb_access
         bac.bpu_predict_req.method = mock_predict
 
         bac.set_status(0, BACStatus.Running)

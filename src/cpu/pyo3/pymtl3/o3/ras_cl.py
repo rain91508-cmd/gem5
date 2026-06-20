@@ -161,6 +161,12 @@ class RASCL(Component):
         s.ckpt_depth = CallerIfcCL()
         s.ckpt_depth //= s.ckpt_sram.depth
 
+        s.ckpt_head = CallerIfcCL()
+        s.ckpt_head //= s.ckpt_sram.head
+
+        s.ckpt_next_ptr = CallerIfcCL()
+        s.ckpt_next_ptr //= s.ckpt_sram.next_ptr
+
         # ------------------------------------------------------------------
         # Local helper wrappers for external constructors (satisfies R32)
         # ------------------------------------------------------------------
@@ -488,10 +494,10 @@ class RASCL(Component):
     def checkpoint_count(s, tid):
         """Return the number of checkpoint entries for thread tid (debug/trace only: O(N) walk)."""
         count = 0
-        curr = s.ckpt_sram.head(tid)
+        curr = s.ckpt_head(tid)
         for _ in range(s.ckpt_sram._cfg_depth):
             if curr == StorageManager.INVALID:
                 break
             count += 1
-            curr = s.ckpt_sram.next_ptr(curr)
+            curr = s.ckpt_next_ptr(curr)
         return count

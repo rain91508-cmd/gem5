@@ -141,6 +141,12 @@ class GshareCL(Component):
         s.chkpt_depth = CallerIfcCL()
         s.chkpt_depth //= s.chkpt.depth
 
+        s.chkpt_head = CallerIfcCL()
+        s.chkpt_head //= s.chkpt.head
+
+        s.chkpt_next_ptr = CallerIfcCL()
+        s.chkpt_next_ptr //= s.chkpt.next_ptr
+
         # --- Per-type pending buffers (R14a: one writer per type) ---
 
         # update_hist (written only by _update_hist_req_method)
@@ -403,12 +409,12 @@ class GshareCL(Component):
     def checkpoint_count(s, tid):
         """Return the number of checkpoint entries for thread tid (debug/trace only: O(N) walk)."""
         count = 0
-        curr = s.chkpt.head(tid)
-        for _ in range(s.chkpt.depth()):
+        curr = s.chkpt_head(tid)
+        for _ in range(s.chkpt_depth()):
             if curr == StorageManager.INVALID:
                 break
             count += 1
-            curr = s.chkpt.next_ptr(curr)
+            curr = s.chkpt_next_ptr(curr)
         return count
 
     def _do_update_hist(s, req):
@@ -427,7 +433,7 @@ class GshareCL(Component):
 
         if req.cPred_train_squashed:
             # Step 1: Restore GHR from saved checkpoint data
-            if 0 <= bb_idx < s.chkpt.depth():
+            if 0 <= bb_idx < s.chkpt_depth():
                 s._next_ghr[tid] = s._pending_train_saved_ghr[slot_idx]
             # Step 2: Replay correct direction into GHR
             s._next_ghr[tid] = (
@@ -437,7 +443,7 @@ class GshareCL(Component):
         else:
             # Step 1: Restore predict-time GHR from saved checkpoint data
             chkpt_ghr = s._next_ghr[tid]
-            if 0 <= bb_idx < s.chkpt.depth():
+            if 0 <= bb_idx < s.chkpt_depth():
                 chkpt_ghr = s._pending_train_saved_ghr[slot_idx]
 
             # Step 2: Train counter with predict-time GHR
@@ -458,7 +464,7 @@ class GshareCL(Component):
         """Bulk squash: restore GHR from saved checkpoint data. (writes to _next_*)"""
         tid = req.cPred_squash_to_tid
         bb_idx = req.cPred_squash_to_bb_idx
-        if bb_idx < 0 or bb_idx >= s.chkpt.depth():
+        if bb_idx < 0 or bb_idx >= s.chkpt_depth():
             return
 
         if req.cPred_squash_to_clone:

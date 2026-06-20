@@ -84,17 +84,29 @@ def make_bac(**kwargs):
     Returns the BACCL object ready for testing.
     """
     defaults = {
-        "num_threads": 1,
-        "ftq_entries": 8,
-        "fetch_target_width": 32,
-        "max_ft_per_cycle": 4,
-        "max_taken_pred_per_cycle": 1,
+        "_cfg_num_threads": 1,
+        "_cfg_ftq_entries": 8,
+        "_cfg_fetch_target_width": 32,
+        "_cfg_max_ft_per_cycle": 4,
+        "_cfg_max_taken_pred_per_cycle": 1,
     }
-    # Convert FTQ parameter names for BAC (BAC expects ftq_entries, passes to FTQCL)
+    # Map legacy keyword names to new _cfg_ prefixed names
+    if "num_threads" in kwargs:
+        kwargs["_cfg_num_threads"] = kwargs.pop("num_threads")
+    if "ftq_entries" in kwargs:
+        kwargs["_cfg_ftq_entries"] = kwargs.pop("ftq_entries")
+    if "fetch_target_width" in kwargs:
+        kwargs["_cfg_fetch_target_width"] = kwargs.pop("fetch_target_width")
+    if "max_ft_per_cycle" in kwargs:
+        kwargs["_cfg_max_ft_per_cycle"] = kwargs.pop("max_ft_per_cycle")
+    if "max_taken_pred_per_cycle" in kwargs:
+        kwargs["_cfg_max_taken_pred_per_cycle"] = kwargs.pop("max_taken_pred_per_cycle")
+    if "min_inst_size" in kwargs:
+        kwargs["_cfg_min_inst_size"] = kwargs.pop("min_inst_size")
     if "cfg_ftq_entries" in kwargs:
-        kwargs["ftq_entries"] = kwargs.pop("cfg_ftq_entries")
+        kwargs["_cfg_ftq_entries"] = kwargs.pop("cfg_ftq_entries")
     if "cfg_max_threads" in kwargs:
-        kwargs["num_threads"] = kwargs.pop("cfg_max_threads")
+        kwargs["_cfg_num_threads"] = kwargs.pop("cfg_max_threads")
     defaults.update(kwargs)
     bac = BACCL(**defaults)
     bac.apply(DefaultPassGroup())
@@ -234,6 +246,15 @@ def tick_ftq(ftq):
     ftq.sm._process_pending()
     # Step 5: FTQ register writes again to pick up newly committed state
     ftq._process_update_ff()
+    # Step 6: Sync _next_* shadow registers to match _state_* so that
+    # the real @update_ff (run by bac.sim_tick()) doesn't overwrite
+    # _state_* with stale _next_* values.
+    for tid in range(ftq._cfg_max_threads):
+        ftq._next_ftq_count[tid] = ftq._state_ftq_count[tid]
+        ftq._next_ftq_status[tid] = ftq._state_ftq_status[tid]
+        ftq._next_head_reg[tid] = ftq._state_head_reg[tid]
+        ftq._next_head_valid[tid] = ftq._state_head_valid[tid]
+        ftq._next_sram_read_pending[tid] = ftq._state_sram_read_pending[tid]
 
 
 def make_resteer_req(**kwargs):
@@ -291,6 +312,11 @@ def make_bpu(**kwargs):
     from o3.bpred_unit_cl import BPredUnitCL
 
     defaults = {"cfg_num_threads": 1, "cfg_max_hist_depth": 64}
+    # Map legacy keyword names
+    if "num_threads" in kwargs:
+        kwargs["cfg_num_threads"] = kwargs.pop("num_threads")
+    if "max_hist_depth" in kwargs:
+        kwargs["cfg_max_hist_depth"] = kwargs.pop("max_hist_depth")
     defaults.update(kwargs)
     bpu = BPredUnitCL(**defaults)
     bpu.apply(DefaultPassGroup())

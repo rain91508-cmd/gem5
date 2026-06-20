@@ -321,18 +321,32 @@ class BTBCL(Component):
         """Move the given way to the MRU position in the LRU list.
 
         Only called from up_btb (@update_ff) — operates on committed state.
+        Uses a loop-based shift (no dynamic list insert/remove) for RTL
+        convertibility (R24 compliance).
         """
         lru = s.lru[set_idx]
-        if way in lru:
-            lru.remove(way)
-        lru.insert(0, way)
+        # Find way and shift all elements before it right by 1
+        for i in range(s.assoc):
+            if lru[i] == way:
+                for j in range(i, 0, -1):
+                    lru[j] = lru[j - 1]
+                lru[0] = way
+                break
 
     def _mru_update_next(s, set_idx, way):
-        """Move the given way to MRU in _next_lru (called from @update_once)."""
+        """Move the given way to MRU in _next_lru (called from @update_once).
+
+        Uses a loop-based shift (no dynamic list insert/remove) for RTL
+        convertibility (R24 compliance).
+        """
         lru = s._next_lru[set_idx]
-        if way in lru:
-            lru.remove(way)
-        lru.insert(0, way)
+        # Find way and shift all elements before it right by 1
+        for i in range(s.assoc):
+            if lru[i] == way:
+                for j in range(i, 0, -1):
+                    lru[j] = lru[j - 1]
+                lru[0] = way
+                break
 
     def _find_way_next(s, set_idx, tag):
         """Find a way in _next_entries matching the tag. Returns way index or -1."""

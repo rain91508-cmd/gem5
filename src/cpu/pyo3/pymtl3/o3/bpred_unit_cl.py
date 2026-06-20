@@ -282,7 +282,7 @@ class BPredUnitCL(Component):
         # BTB access delegation (for BAC's fetch-target scanning)
         # BAC calls this instead of reaching through to s.btb directly.
         def _btb_access_method(req):
-            return s._btb_access(req)
+            return s.btb_access(req)
 
 
         s.btb_access_req = CalleeIfcCL(
@@ -335,47 +335,49 @@ class BPredUnitCL(Component):
         )
 
         # --- CallerIfcCL forwarding ports (satisfies R26: use ifc ports) ---
-        s._btb_access = CallerIfcCL()
-        s._btb_access //= s.btb.access_req
+        # NOTE: non-private names required so PyMTL3 sets elaborate_top
+        # (see __setattr_for_elaborate__: name[0] != '_' filter).
+        s.btb_access = CallerIfcCL()
+        s.btb_access //= s.btb.access_req
 
-        s._hist_buf_is_full = CallerIfcCL()
-        s._hist_buf_is_full //= s.hist_buf.is_full
+        s.hist_buf_is_full = CallerIfcCL()
+        s.hist_buf_is_full //= s.hist_buf.is_full
 
-        s._hist_buf_get_by_index = CallerIfcCL()
-        s._hist_buf_get_by_index //= s.hist_buf.get_by_index
+        s.hist_buf_get_by_index = CallerIfcCL()
+        s.hist_buf_get_by_index //= s.hist_buf.get_by_index
 
-        s._hist_buf_insert_after = CallerIfcCL()
-        s._hist_buf_insert_after //= s.hist_buf.insert_after
+        s.hist_buf_insert_after = CallerIfcCL()
+        s.hist_buf_insert_after //= s.hist_buf.insert_after
 
-        s._hist_buf_head = CallerIfcCL()
-        s._hist_buf_head //= s.hist_buf.head
+        s.hist_buf_head = CallerIfcCL()
+        s.hist_buf_head //= s.hist_buf.head
 
-        s._hist_buf_alloc = CallerIfcCL()
-        s._hist_buf_alloc //= s.hist_buf.alloc
+        s.hist_buf_alloc = CallerIfcCL()
+        s.hist_buf_alloc //= s.hist_buf.alloc
 
-        s._hist_buf_is_empty = CallerIfcCL()
-        s._hist_buf_is_empty //= s.hist_buf.is_empty
+        s.hist_buf_is_empty = CallerIfcCL()
+        s.hist_buf_is_empty //= s.hist_buf.is_empty
 
-        s._hist_buf_release_head = CallerIfcCL()
-        s._hist_buf_release_head //= s.hist_buf.release_head
+        s.hist_buf_release_head = CallerIfcCL()
+        s.hist_buf_release_head //= s.hist_buf.release_head
 
-        s._hist_buf_squash_to = CallerIfcCL()
-        s._hist_buf_squash_to //= s.hist_buf.squash_to
+        s.hist_buf_squash_to = CallerIfcCL()
+        s.hist_buf_squash_to //= s.hist_buf.squash_to
 
-        s._ras_push_req = CallerIfcCL()
-        s._ras_push_req //= s.ras.push_req
+        s.ras_push_req = CallerIfcCL()
+        s.ras_push_req //= s.ras.push_req
 
-        s._ras_pop_req = CallerIfcCL()
-        s._ras_pop_req //= s.ras.pop_req
+        s.ras_pop_req = CallerIfcCL()
+        s.ras_pop_req //= s.ras.pop_req
 
-        s._ras_commit_req = CallerIfcCL()
-        s._ras_commit_req //= s.ras.commit_req
+        s.ras_commit_req = CallerIfcCL()
+        s.ras_commit_req //= s.ras.commit_req
 
-        s._ras_squash_to_req = CallerIfcCL()
-        s._ras_squash_to_req //= s.ras.squash_to_req
+        s.ras_squash_to_req = CallerIfcCL()
+        s.ras_squash_to_req //= s.ras.squash_to_req
 
-        s._btb_update_req = CallerIfcCL()
-        s._btb_update_req //= s.btb.update_req
+        s.btb_update_req = CallerIfcCL()
+        s.btb_update_req //= s.btb.update_req
 
         # --- Buffered operations for @update_ff (fixed-size arrays) ---
         # One slot per thread: at most one update per thread per cycle.
@@ -410,6 +412,7 @@ class BPredUnitCL(Component):
         s._pending_pipe_occupied = False
         s._pending_pipe_resp = _new_predict_resp()
         s._pending_pipe_stage1 = None
+        s._pending_pipe_stage1_to_complete = None
 
         # ------------------------------------------------------------------
         # CalleeIfcCL methods (defined inside construct per CL discipline)
@@ -436,7 +439,7 @@ class BPredUnitCL(Component):
             tid = req.bpu_predict_tid
 
             # Spec Section 5.2.1: Check history buffer full BEFORE any sub-predictor ops
-            if s._hist_buf_is_full():
+            if s.hist_buf_is_full():
                 return _busy_predict_resp()
 
             # In 2-cycle mode, reject if pipeline is occupied
@@ -448,7 +451,7 @@ class BPredUnitCL(Component):
 
             # Step 1: BTB lookup
             btb_req = _make_btb_access_req(pc, tid)
-            btb_resp = s._btb_access(btb_req)
+            btb_resp = s.btb_access(btb_req)
 
             btb_hit = btb_resp.btb_access_hit
             btb_target = btb_resp.btb_access_target
@@ -540,7 +543,7 @@ class BPredUnitCL(Component):
                 # the correct condBbIdx when commit_pending_allocs writes it.
                 anchor_entry = None
                 if bb_idx >= 0 and bb_idx < cfg_max_hist_depth:
-                    entry = s._hist_buf_get_by_index(bb_idx)
+                    entry = s.hist_buf_get_by_index(bb_idx)
                     if entry is not None and entry.valid:
                         anchor_entry = entry
                 new_cond_idx = -1
@@ -548,7 +551,7 @@ class BPredUnitCL(Component):
                     new_cond_idx = anchor_entry.condBbIdx + 1
 
                 try:
-                    new_bb_idx = s._hist_buf_insert_after(
+                    new_bb_idx = s.hist_buf_insert_after(
                         tid,
                         bb_idx,  # anchor bb_idx from FTQ
                         data=_make_new_hist_entry(
@@ -598,7 +601,7 @@ class BPredUnitCL(Component):
             (3) no in-flight prediction requests.
             """
             # Check hist_buf
-            if any(s._hist_buf_head(t) != StorageManager.INVALID for t in range(cfg_num_threads)):
+            if any(s.hist_buf_head(t) != StorageManager.INVALID for t in range(cfg_num_threads)):
                 return _make_drain_resp(False)
             # Check cpred checkpoint SRAM (gshare/bimodal use _chkpt, tage uses _chkpt)
             if hasattr(s.cpred, "_chkpt"):
@@ -750,38 +753,70 @@ class BPredUnitCL(Component):
                 s._pending_pipe_occupied = False
                 s._pending_pipe_resp = _new_predict_resp()
                 s._pending_pipe_stage1 = None
+                s._pending_pipe_stage1_to_complete = None
             else:
                 # Commit next-state pipeline registers
                 s._state_reg_pipe_occupied = s._pending_pipe_occupied
                 s._state_reg_pipe_resp = s._pending_pipe_resp
                 s._state_reg_pipe_stage1 = s._pending_pipe_stage1
 
-                # Advance 2-cycle pipeline if occupied
+                # Leave flag for @update_once to complete the 2-cycle pipeline
                 if (
                     cfg_bpu_latency == 2
                     and s._state_reg_pipe_occupied
                     and s._state_reg_pipe_stage1 is not None
                 ):
-                    stg1 = s._state_reg_pipe_stage1
-                    s._pending_pipe_resp = s._complete_prediction(
-                        stg1.pc,
-                        stg1.tid,
-                        stg1.btb_hit,
-                        stg1.btb_target,
-                        stg1.branch_type,
-                        stg1.is_call,
-                        stg1.is_return,
-                        stg1.is_indirect,
-                        stg1.is_uncond,
-                        stg1.cond_taken,
-                        stg1.cond_bb_idx,
-                        btb_inst_size=stg1.btb_inst_size,
-                    )
-                    s._pending_pipe_stage1 = None
+                    s._pending_pipe_stage1_to_complete = s._state_reg_pipe_stage1
 
                 # Flush buffered performance counters to state
                 s.perf_branches += s._pending_perf_branches
                 s._pending_perf_branches = 0
+
+        s.up_bpu = up_bpu
+
+        # ------------------------------------------------------------------
+        # @update_once — complete 2-cycle pipeline (runs AFTER @update_ff
+        # so that _state_reg_pipe_stage1 is committed and readable).
+        # Interface calls (_complete_prediction → ras_push_req, etc.) are
+        # only allowed in @update_once, not in @update_ff.
+        # ------------------------------------------------------------------
+
+        @update_once
+        def up_pipeline_complete():
+            """Complete 2-cycle pipeline: read committed Stage 1 data and
+            perform RAS, iPred, hist_buf operations.
+
+            Only fires when cfg_bpu_latency == 2 and Stage 1 data is
+            available (set by up_bpu @update_ff).
+            """
+            if s.reset:
+                return
+            if (
+                cfg_bpu_latency == 2
+                and s._pending_pipe_stage1_to_complete is not None
+            ):
+                stg1 = s._pending_pipe_stage1_to_complete
+                s._pending_pipe_resp = s._complete_prediction(
+                    stg1.pc,
+                    stg1.tid,
+                    stg1.btb_hit,
+                    stg1.btb_target,
+                    stg1.branch_type,
+                    stg1.is_call,
+                    stg1.is_return,
+                    stg1.is_indirect,
+                    stg1.is_uncond,
+                    stg1.cond_taken,
+                    stg1.cond_bb_idx,
+                    btb_inst_size=stg1.btb_inst_size,
+                )
+                s._pending_pipe_stage1_to_complete = None
+
+        s.up_pipeline_complete = up_pipeline_complete
+
+        s.add_constraints(
+            U(up_bpu) < U(up_pipeline_complete),
+        )
 
         def _do_reset_hist_buf():
             s.hist_buf.reset_storage()
@@ -831,7 +866,7 @@ class BPredUnitCL(Component):
             if pred_taken and is_call:
                 # Push return address: pc + (inst_size ? 4 : 2)
                 return_addr = pc + (4 if btb_inst_size else 2)
-                push_resp = s._ras_push_req(
+                push_resp = s.ras_push_req(
                     RASPushReq(
                         ras_push_valid=True,
                         ras_push_tid=tid,
@@ -843,7 +878,7 @@ class BPredUnitCL(Component):
 
             if pred_taken and is_return:
                 # Pop RAS
-                pop_resp = s._ras_pop_req(
+                pop_resp = s.ras_pop_req(
                     RASPopReq(
                         ras_pop_valid=True,
                         ras_pop_tid=tid,
@@ -905,7 +940,7 @@ class BPredUnitCL(Component):
                 )
 
         # Step 8: Allocate PredictorHistory entry via StorageManager
-        bb_idx = s._hist_buf_alloc(
+        bb_idx = s.hist_buf_alloc(
             tid,
             data=PredictorHistoryEntry(
                 valid=True,
@@ -971,13 +1006,13 @@ class BPredUnitCL(Component):
         bb_idx = s._next_update_fsm_bb_idx[tid]
 
         # Check if walk is complete
-        if s._hist_buf_is_empty(tid):
+        if s.hist_buf_is_empty(tid):
             return True
-        curr = s._hist_buf_head(tid)
+        curr = s.hist_buf_head(tid)
         if curr == StorageManager.INVALID:
             return True
 
-        entry = s._hist_buf_get_by_index(curr)
+        entry = s.hist_buf_get_by_index(curr)
         if not entry.valid:
             return True
 
@@ -1007,7 +1042,7 @@ class BPredUnitCL(Component):
 
         # Commit RAS
         if entry.rasBbIdx >= 0:
-            s._ras_commit_req(
+            s.ras_commit_req(
                 RASCommitReq(
                     ras_commit_valid=True,
                     ras_commit_tid=tid,
@@ -1035,7 +1070,7 @@ class BPredUnitCL(Component):
                 skip_btb_update = True
 
             if not skip_btb_update:
-                s._btb_update_req(
+                s.btb_update_req(
                     BTBUpdateReq(
                         btb_update_valid=True,
                         btb_update_pc=entry.pc,
@@ -1066,7 +1101,7 @@ class BPredUnitCL(Component):
             s.perf_mispredicts += 1
 
         # Release history entry (advances head to next entry)
-        s._hist_buf_release_head(tid)
+        s.hist_buf_release_head(tid)
 
         # Return True if we've reached the bb_idx boundary
         return curr == bb_idx
@@ -1102,7 +1137,7 @@ class BPredUnitCL(Component):
         if bb_idx < 0 or bb_idx >= s.cfg_max_hist_depth:
             return
 
-        entry = s._hist_buf_get_by_index(bb_idx)
+        entry = s.hist_buf_get_by_index(bb_idx)
         if not entry.valid:
             return
 
@@ -1118,7 +1153,7 @@ class BPredUnitCL(Component):
             )
 
         if entry.rasBbIdx >= 0:
-            s._ras_squash_to_req(
+            s.ras_squash_to_req(
                 RASSquashToReq(
                     ras_squash_to_valid=True,
                     ras_squash_to_tid=tid,
@@ -1136,13 +1171,13 @@ class BPredUnitCL(Component):
             )
 
         # Step 3: Release all history buffer entries after bb_idx
-        s._hist_buf_squash_to(tid, bb_idx)
+        s.hist_buf_squash_to(tid, bb_idx)
 
         # Step 4: Corrective squash — correct the mispredicted branch
         if squash_type == 1:
             # Re-read entry (squash_to may have invalidated subsequent
             # entries but the anchor entry at bb_idx is preserved)
-            entry = s._hist_buf_get_by_index(bb_idx)
+            entry = s.hist_buf_get_by_index(bb_idx)
             if not entry.valid:
                 return
 
@@ -1186,7 +1221,7 @@ class BPredUnitCL(Component):
 
             # BTB update at corrective squash (Spec 2.5.2 step 7)
             if req.bpu_squash_taken and s.cfg_updateBTBAtSquash:
-                s._btb_update_req(
+                s.btb_update_req(
                     BTBUpdateReq(
                         btb_update_valid=True,
                         btb_update_pc=pc,
@@ -1230,7 +1265,7 @@ class BPredUnitCL(Component):
                 # Push return address: pc + (inst_size ? 4 : 2)
                 pc = req.bpu_squash_pc
                 return_addr = pc + (4 if entry.inst_size else 2)
-                s._ras_push_req(
+                s.ras_push_req(
                     RASPushReq(
                         ras_push_valid=True,
                         ras_push_tid=tid,
@@ -1238,7 +1273,7 @@ class BPredUnitCL(Component):
                     )
                 )
             elif entry.type == BranchType.Return:
-                s._ras_pop_req(
+                s.ras_pop_req(
                     RASPopReq(
                         ras_pop_valid=True,
                         ras_pop_tid=tid,
@@ -1272,7 +1307,7 @@ class BPredUnitCL(Component):
         # cloning the cpred checkpoint.
         anchor_entry = None
         if anchor_bb_idx >= 0 and anchor_bb_idx < s.cfg_max_hist_depth:
-            entry = s._hist_buf_get_by_index(anchor_bb_idx)
+            entry = s.hist_buf_get_by_index(anchor_bb_idx)
             if entry is not None and entry.valid:
                 anchor_entry = entry
 
@@ -1296,7 +1331,7 @@ class BPredUnitCL(Component):
         # Step 3: Allocate hist_buf placeholder via insert_after
         # Skip if _buffer_squash already pre-allocated (same-cycle response).
         if not s._pending_placeholder_preallocated:
-            s._hist_buf_insert_after(
+            s.hist_buf_insert_after(
                 tid,
                 anchor_bb_idx,
                 data=PredictorHistoryEntry(
@@ -1316,7 +1351,7 @@ class BPredUnitCL(Component):
 
         # Step 4: Update BTB with correct target
         if req.bpu_squash_taken and s.cfg_updateBTBAtSquash:
-            s._btb_update_req(
+            s.btb_update_req(
                 BTBUpdateReq(
                     btb_update_valid=True,
                     btb_update_pc=req.bpu_squash_pc,

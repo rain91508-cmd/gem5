@@ -135,6 +135,12 @@ class BimodalCL(Component):
         s.chkpt_depth = CallerIfcCL()
         s.chkpt_depth //= s.chkpt.depth
 
+        s.chkpt_head = CallerIfcCL()
+        s.chkpt_head //= s.chkpt.head
+
+        s.chkpt_next_ptr = CallerIfcCL()
+        s.chkpt_next_ptr //= s.chkpt.next_ptr
+
         # --- Per-type pending buffers (R14a: one writer per type) ---
 
         # train (written only by _train_req_method)
@@ -314,10 +320,10 @@ class BimodalCL(Component):
     def checkpoint_count(s, tid):
         """Return the number of checkpoint entries for thread tid (debug/trace only: O(N) walk)."""
         count = 0
-        curr = s.chkpt.head(tid)
-        for _ in range(s.chkpt.depth()):
+        curr = s.chkpt_head(tid)
+        for _ in range(s.chkpt_depth()):
             if curr == StorageManager.INVALID:
                 break
             count += 1
-            curr = s.chkpt.next_ptr(curr)
+            curr = s.chkpt_next_ptr(curr)
         return count

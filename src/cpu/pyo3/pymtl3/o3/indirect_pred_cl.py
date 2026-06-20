@@ -170,6 +170,28 @@ class SimpleIndirectPredictorCL(Component):
             cfg_max_allocs_per_cycle=8,
         )
 
+        # CallerIfcCL forwarding ports for StorageManager methods (R26)
+        s.ckpt_alloc = CallerIfcCL()
+        s.ckpt_alloc //= s.ckpt_sram.alloc
+
+        s.ckpt_get_by_index = CallerIfcCL()
+        s.ckpt_get_by_index //= s.ckpt_sram.get_by_index
+
+        s.ckpt_squash_to = CallerIfcCL()
+        s.ckpt_squash_to //= s.ckpt_sram.squash_to
+
+        s.ckpt_release_head = CallerIfcCL()
+        s.ckpt_release_head //= s.ckpt_sram.release_head
+
+        s.ckpt_depth = CallerIfcCL()
+        s.ckpt_depth //= s.ckpt_sram.depth
+
+        s.ckpt_head = CallerIfcCL()
+        s.ckpt_head //= s.ckpt_sram.head
+
+        s.ckpt_next_ptr = CallerIfcCL()
+        s.ckpt_next_ptr //= s.ckpt_sram.next_ptr
+
         # Single-slot pending buffers (one per callee method)
         # Each pending variable is written by exactly one method (R14a).
         # rdy guards check slot availability (R20).
@@ -196,9 +218,7 @@ class SimpleIndirectPredictorCL(Component):
         def _make_chkpt_entry(tid, ghr, path_hist):
             return IPredChkptEntry(valid=True, tid=tid, ghr=ghr, path_hist=path_hist)
 
-        # Direct ckpt_sram.alloc call (framework limitation: //= to
-        # StorageManager CalleeIfcCL without explicit rdy= unsupported).
-        # The up_ipred constraint uses M(s.ckpt_sram.alloc) directly.
+        # Use CallerIfcCL interface per R26 rule
 
         def _lookup_req_method(req):
             """Combinational lookup: search target cache, allocate checkpoint."""
@@ -222,7 +242,7 @@ class SimpleIndirectPredictorCL(Component):
 
             # Allocate checkpoint saving current GHR and path_hist
             # Use CallerIfcCL interface per R26 rule
-            chkpt_idx = s.ckpt_sram.alloc(  # cl_check: allow R26
+            chkpt_idx = s.ckpt_alloc(
                 tid,
                 _make_chkpt_entry(tid, s.ghr[tid], s.path_hist[tid]),
             )
@@ -316,7 +336,7 @@ class SimpleIndirectPredictorCL(Component):
             M(s.correct_req) < U(up_ipred),
             M(s.squash_to_req) < U(up_ipred),
             M(s.commit_req) < U(up_ipred),
-            M(s.ckpt_sram.alloc) < U(up_ipred),
+            M(s.ckpt_alloc) < U(up_ipred),
         )
 
         # ------------------------------------------------------------------
@@ -361,12 +381,12 @@ class SimpleIndirectPredictorCL(Component):
     def checkpoint_count(s, tid):
         """Return the number of checkpoint entries for thread tid (debug/trace only: O(N) walk)."""
         count = 0
-        curr = s.ckpt_sram.head(tid)
-        for _ in range(s.ckpt_sram.depth()):
+        curr = s.ckpt_head(tid)
+        for _ in range(s.ckpt_depth()):
             if curr == StorageManager.INVALID:
                 break
             count += 1
-            curr = s.ckpt_sram.next_ptr(curr)
+            curr = s.ckpt_next_ptr(curr)
         return count
 
     # ------------------------------------------------------------------
@@ -424,12 +444,12 @@ class SimpleIndirectPredictorCL(Component):
         hist_idx = req.iPred_correct_bb_idx
 
         # Step 1: Read checkpoint
-        ckpt = s.ckpt_sram.get_by_index(hist_idx)
+        ckpt = s.ckpt_get_by_index(hist_idx)
         ckpt_ghr = ckpt.ghr
         ckpt_path_hist = ckpt.path_hist
 
         # Step 2: Release checkpoint (keep entry, free younger ones)
-        s.ckpt_sram.squash_to(tid, hist_idx)
+        s.ckpt_squash_to(tid, hist_idx)
 
         # Step 3: Compute final GHR and path_hist from checkpoint values
         # (avoids multi-phase dependency: compute from ckpt values, not intermediate writes)
@@ -461,18 +481,18 @@ class SimpleIndirectPredictorCL(Component):
         """
         tid = req.iPred_squash_to_tid
         bb_idx = req.iPred_squash_to_bb_idx
-        if bb_idx < 0 or bb_idx >= s.ckpt_sram.depth():
+        if bb_idx < 0 or bb_idx >= s.ckpt_depth():
             return
-        ckpt = s.ckpt_sram.get_by_index(bb_idx)
+        ckpt = s.ckpt_get_by_index(bb_idx)
         if ckpt.valid:
             s.ghr[tid] = ckpt.ghr
             s.path_hist[tid] = ckpt.path_hist
-        s.ckpt_sram.squash_to(tid, bb_idx)
+        s.ckpt_squash_to(tid, bb_idx)
 
     def _do_commit(s, req):
         """Commit: release checkpoint (no state restoration needed)."""
         tid = req.iPred_commit_tid
-        s.ckpt_sram.release_head(tid)
+        s.ckpt_release_head(tid)
 
     # ------------------------------------------------------------------
     # Target cache installation
@@ -488,7 +508,8 @@ class SimpleIndirectPredictorCL(Component):
 
         # Check for a matching valid entry
         # Parallel scan: OK for small assoc (typically 2-4 ways)
-        for i, way in enumerate(ways):
+        for i in range(len(ways)):
+            way = ways[i]
             if way.valid and way.tag == tag:
                 way.target = target
                 # Update LRU: mark this way as most recently used
@@ -497,7 +518,8 @@ class SimpleIndirectPredictorCL(Component):
 
         # Find an invalid way
         # Parallel scan: OK for small assoc (typically 2-4 ways)
-        for i, way in enumerate(ways):
+        for i in range(len(ways)):
+            way = ways[i]
             if not way.valid:
                 way.valid = True
                 way.tag = tag

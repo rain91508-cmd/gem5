@@ -158,6 +158,10 @@ class StorageManagerCL(Component):
         s._cfg_depth = cfg_depth
         s._cfg_num_threads = cfg_num_threads
         s._cfg_entry_factory = cfg_entry_factory
+
+        def _make_fresh_entry():
+            """Create a fresh default entry (local helper avoids R32 external call in @update_ff)."""
+            return cfg_entry_factory()
         s._cfg_support_squash_at_idx = cfg_support_squash_at_idx
         s._cfg_max_allocs = cfg_max_allocs_per_cycle
         s._cfg_max_inserts = cfg_max_inserts_per_cycle
@@ -213,12 +217,6 @@ class StorageManagerCL(Component):
         s._pending_pi_data = [None] * cfg_max_inserts_per_cycle
         s._pending_pi_count = 0  # number of valid entries
 
-        # --- Reserved index tracking (fixed-size array + count) ---
-        # Combined size: allocs + inserts + push_backs can each reserve one index
-        _max_reserved = cfg_max_allocs_per_cycle + cfg_max_inserts_per_cycle + cfg_max_allocs_per_cycle
-        s._state_reserved_idx = [s.INVALID] * _max_reserved
-        s._state_reserved_count = 0
-
         # --- Pending squash buffer (BPU mode) ---
         s._pending_ps_tid = [0] * cfg_max_squashes_per_cycle
         s._pending_ps_anchor = [s.INVALID] * cfg_max_squashes_per_cycle
@@ -254,20 +252,27 @@ class StorageManagerCL(Component):
         s._raise_no_free = _raise_no_free
 
         def _is_reserved(idx):
-            """Check if idx is in the reserved set (O(max_reserved) scan)."""
-            for i in range(s._state_reserved_count):
-                if s._state_reserved_idx[i] == idx:
+            """Check if idx is reserved by checking all pending buffers directly.
+
+            Avoids a separate reserved-set data structure.  Checks pending
+            allocs, inserts, and push_backs — each reserves exactly one index
+            per valid slot.
+            """
+            # Check pending allocs
+            for i in range(s._pending_pa_count):
+                if s._pending_pa_idx[i] == idx:
+                    return True
+            # Check pending inserts
+            for i in range(s._pending_pi_count):
+                if s._pending_pi_idx[i] == idx:
+                    return True
+            # Check pending push_backs
+            for i in range(s._pending_pb_count):
+                if s._pending_pb_idx[i] == idx:
                     return True
             return False
 
         s._is_reserved = _is_reserved
-
-        def _add_reserved(idx):
-            """Add idx to the reserved set."""
-            s._state_reserved_idx[s._state_reserved_count] = idx
-            s._state_reserved_count += 1
-
-        s._add_reserved = _add_reserved
 
         def _find_free():
             """Walk the free list to find a non-reserved entry.
@@ -336,12 +341,6 @@ class StorageManagerCL(Component):
                 new_pb_count = 0
                 for bi in range(s._pending_pb_count):
                     if s._pending_pb_tid[bi] == squashed_tid:
-                        # Remove reservation for this push_back
-                        reserved_idx = s._pending_pb_idx[bi]
-                        for ri in range(s._state_reserved_count):
-                            if s._state_reserved_idx[ri] == reserved_idx:
-                                s._state_reserved_idx[ri] = s.INVALID
-                                break
                         # Clear the pending push_back slot
                         s._pending_pb_idx[bi] = s.INVALID
                         s._pending_pb_data[bi] = None
@@ -362,9 +361,9 @@ class StorageManagerCL(Component):
                     if s._pending_pa_tid[ai] == squashed_tid:
                         # Remove reservation for this alloc
                         reserved_idx = s._pending_pa_idx[ai]
-                        for ri in range(s._state_reserved_count):
-                            if s._state_reserved_idx[ri] == reserved_idx:
-                                s._state_reserved_idx[ri] = s.INVALID
+                        for ri in range(s._pending_reserved_count):
+                            if s._pending_reserved_idx[ri] == reserved_idx:
+                                s._pending_reserved_idx[ri] = s.INVALID
                                 break
                         # Clear the pending alloc slot
                         s._pending_pa_idx[ai] = s.INVALID
@@ -381,11 +380,6 @@ class StorageManagerCL(Component):
                 new_pi_count = 0
                 for ii in range(s._pending_pi_count):
                     if s._pending_pi_tid[ii] == squashed_tid:
-                        reserved_idx = s._pending_pi_idx[ii]
-                        for ri in range(s._state_reserved_count):
-                            if s._state_reserved_idx[ri] == reserved_idx:
-                                s._state_reserved_idx[ri] = s.INVALID
-                                break
                         s._pending_pi_anchor[ii] = s.INVALID
                         s._pending_pi_idx[ii] = s.INVALID
                         s._pending_pi_data[ii] = None
@@ -515,11 +509,6 @@ class StorageManagerCL(Component):
                 s._pending_pi_data[i] = None
             s._pending_pi_count = 0
 
-            # Clear reserved set (all pending ops have been processed)
-            for i in range(s._state_reserved_count):
-                s._state_reserved_idx[i] = s.INVALID
-            s._state_reserved_count = 0
-
             # --- Step 2b: Commit pending write_entries ---
             for i in range(s._pending_we_count):
                 s.data[s._pending_we_idx[i]] = s._pending_we_data[i]
@@ -568,7 +557,7 @@ class StorageManagerCL(Component):
                 # Push to free list head, O(1)
                 s._next_ptr[old] = s.free_head
                 s.free_head = old
-                s.data[old] = s._cfg_entry_factory()
+                s.data[old] = _make_fresh_entry()
                 if s._state_head[tid] == s.INVALID:
                     s._state_tail[tid] = s.INVALID
                 # Update count (FTQ mode)
@@ -592,7 +581,7 @@ class StorageManagerCL(Component):
                 # Push to free list
                 s._next_ptr[idx] = s.free_head
                 s.free_head = idx
-                s.data[idx] = s._cfg_entry_factory()
+                s.data[idx] = _make_fresh_entry()
                 if not s._cfg_support_squash_at_idx:
                     s._state_count[tid] -= 1
                 s._pending_pp_result[i] = entry
@@ -613,7 +602,7 @@ class StorageManagerCL(Component):
                     next_idx = s._next_ptr[idx]
                     s._next_ptr[idx] = s.free_head
                     s.free_head = idx
-                    s.data[idx] = s._cfg_entry_factory()
+                    s.data[idx] = _make_fresh_entry()
                     idx = next_idx
                 s._state_head[tid] = s.INVALID
                 s._state_tail[tid] = s.INVALID
@@ -626,22 +615,37 @@ class StorageManagerCL(Component):
             # --- Step 7: Execute pending resets ---
             for i in range(s._pending_prst_count):
                 tid = s._pending_prst_tid[i]
-                tids = range(s._cfg_num_threads) if tid is None else [tid]
-                for t in tids:
+                if tid is None:
+                    for t in range(s._cfg_num_threads):
+                        # Walk from head and push each entry to free list head
+                        curr = s._state_head[t]
+                        for _ in range(s._cfg_depth):
+                            if curr == s.INVALID:
+                                break
+                            next_curr = s._next_ptr[curr]
+                            s._next_ptr[curr] = s.free_head
+                            s.free_head = curr
+                            s.data[curr] = _make_fresh_entry()
+                            curr = next_curr
+                        s._state_head[t] = s.INVALID
+                        s._state_tail[t] = s.INVALID
+                        if not s._cfg_support_squash_at_idx:
+                            s._state_count[t] = 0
+                else:
                     # Walk from head and push each entry to free list head
-                    curr = s._state_head[t]
+                    curr = s._state_head[tid]
                     for _ in range(s._cfg_depth):
                         if curr == s.INVALID:
                             break
                         next_curr = s._next_ptr[curr]
                         s._next_ptr[curr] = s.free_head
                         s.free_head = curr
-                        s.data[curr] = s._cfg_entry_factory()
+                        s.data[curr] = _make_fresh_entry()
                         curr = next_curr
-                    s._state_head[t] = s.INVALID
-                    s._state_tail[t] = s.INVALID
+                    s._state_head[tid] = s.INVALID
+                    s._state_tail[tid] = s.INVALID
                     if not s._cfg_support_squash_at_idx:
-                        s._state_count[t] = 0
+                        s._state_count[tid] = 0
 
             # Clear pending resets
             for i in range(s._pending_prst_count):
@@ -792,7 +796,6 @@ class StorageManagerCL(Component):
             # is only modified inside @update_ff blocks.
             # Same-cycle readers will see the old entry until the next cycle.
 
-            s._add_reserved(free_idx)
             slot = s._pending_pa_count
             s._pending_pa_tid[slot] = tid
             s._pending_pa_idx[slot] = free_idx
@@ -836,7 +839,6 @@ class StorageManagerCL(Component):
                 f"(cfg_max_inserts_per_cycle={s._cfg_max_inserts})"
             )
 
-            s._add_reserved(free_idx)
             slot = s._pending_pi_count
             s._pending_pi_tid[slot] = tid
             s._pending_pi_anchor[slot] = anchor_idx
@@ -955,7 +957,6 @@ class StorageManagerCL(Component):
             if s._pending_pb_count >= s._cfg_max_allocs:
                 return s.INVALID
 
-            s._add_reserved(free_idx)
             slot = s._pending_pb_count
             s._pending_pb_tid[slot] = tid
             s._pending_pb_idx[slot] = free_idx
@@ -1045,7 +1046,7 @@ class StorageManagerCL(Component):
             if s.reset:
                 # Reset all state — every variable gets an explicit reset value
                 for i in range(s._cfg_depth):
-                    s.data[i] = s._cfg_entry_factory()
+                    s.data[i] = _make_fresh_entry()
                     s._next_ptr[i] = (
                         (i + 1) if i < s._cfg_depth - 1 else s.INVALID
                     )
@@ -1075,8 +1076,8 @@ class StorageManagerCL(Component):
                     s._pending_pi_data[i] = None
                 s._pending_pi_count = 0
                 for i in range(s._cfg_max_allocs + s._cfg_max_inserts + s._cfg_max_allocs):
-                    s._state_reserved_idx[i] = s.INVALID
-                s._state_reserved_count = 0
+                    s._pending_reserved_idx[i] = s.INVALID
+                s._pending_reserved_count = 0
                 for i in range(s._cfg_max_squashes):
                     s._pending_ps_anchor[i] = s.INVALID
                 s._pending_ps_count = 0
