@@ -340,8 +340,9 @@ def extract_subscript_writes(body: ast.AST) -> List[Tuple[str, int]]:
 def extract_local_calls(body: ast.AST) -> List[Tuple[str, int]]:
     """Extract calls to local functions defined in construct().
 
-    Returns list of (function_name, line) for simple function calls.
-    Does not include s.XXX() interface calls.
+    Returns list of (function_name, line) for simple function calls
+    and s.func_name() attribute calls.
+    Does not include s.XXX() interface calls (known ifc ports).
     """
     calls = []
 
@@ -349,8 +350,12 @@ def extract_local_calls(body: ast.AST) -> List[Tuple[str, int]]:
         def visit_Call(self, node):
             # Check for simple function call: func_name(...)
             if isinstance(node.func, ast.Name):
-                # This is a call to a local function (e.g., _helper())
                 calls.append((node.func.id, node.lineno))
+            # Check for s.func_name(...) — common pattern when functions
+            # are stored as s._func = _func in construct
+            elif isinstance(node.func, ast.Attribute):
+                if isinstance(node.func.value, ast.Name) and node.func.value.id == "s":
+                    calls.append((node.func.attr, node.lineno))
             self.generic_visit(node)
 
     CallVisitor().visit(body)

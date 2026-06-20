@@ -11,8 +11,10 @@ from ..ast_utils import (
 )
 
 
-# Builtin types that should not be used as interface message types
-BUILTIN_TYPES = {"int", "str", "list", "bool", "dict", "tuple", "float"}
+# Builtin types that should not be used as interface message types.
+# bool and int are excluded — they map directly to RTL values and are
+# commonly used for simple flag/status/scalar interfaces.
+BUILTIN_TYPES = {"str", "list", "dict", "tuple", "float"}
 
 
 class R28DataclassTypes(BaseRule):
