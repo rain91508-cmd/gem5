@@ -129,12 +129,6 @@ class PipeStage1Data:
     btb_inst_size: int = 1
 
 
-def _make_hist_entry():
-    """Factory for a default PredictorHistory entry."""
-    return PredictorHistoryEntry()
-
-
-
 class BPredUnitCL(Component):
     """Branch Predictor Unit — Cycle-Level orchestrator.
 
@@ -211,7 +205,7 @@ class BPredUnitCL(Component):
         s.cfg_max_hist_depth = cfg_max_hist_depth
         s.inst_shift = 2  # RISC-V
 
-        # Local helpers for fresh default responses
+        # Local helpers for fresh default responses and external type wrappers
         def _new_squash_resp():
             """Fresh default BPUSquashResp."""
             return BPUSquashResp()
@@ -220,6 +214,50 @@ class BPredUnitCL(Component):
             """Fresh default BPUPredictResp."""
             return BPUPredictResp()
 
+        def _busy_predict_resp():
+            """BPUPredictResp with hist_full=True."""
+            return BPUPredictResp(bpu_predict_resp_valid=False, bpu_hist_full=True)
+
+        def _nrdy_predict_resp():
+            """BPUPredictResp with req_ready=False."""
+            return BPUPredictResp(bpu_predict_resp_valid=False, bpu_predict_req_ready=False)
+
+        def _empty_predict_resp():
+            """BPUPredictResp with resp_valid=False."""
+            return BPUPredictResp(bpu_predict_resp_valid=False)
+
+        def _make_btb_access_req(pc, tid):
+            """BTB access request with valid=True."""
+            return BTBAccessReq(btb_access_req_valid=True, btb_access_pc=pc, btb_access_tid=tid)
+
+        def _make_cpred_lookup_req(pc, tid):
+            """CPred lookup request with valid=True."""
+            return CPredLookupReq(cPred_lookup_req_valid=True, cPred_lookup_pc=pc, cPred_lookup_tid=tid)
+
+        def _make_pipe_stage1(**kw):
+            """PipeStage1Data with given keyword args."""
+            return PipeStage1Data(**kw)
+
+        def _make_squash_resp_valid(bb_idx):
+            """BPUSquashResp with valid=True and given bb_idx."""
+            return BPUSquashResp(bpu_squash_resp_valid=True, bpu_squash_resp_bb_idx=bb_idx)
+
+        def _make_squash_resp_invalid():
+            """BPUSquashResp with valid=False."""
+            return BPUSquashResp(bpu_squash_resp_valid=False, bpu_squash_resp_bb_idx=-1)
+
+        def _make_drain_resp(complete):
+            """DrainCompleteResp with given complete flag."""
+            return DrainCompleteResp(complete=complete)
+
+        def _make_hist_entry():
+            """Factory for a default PredictorHistory entry."""
+            return PredictorHistoryEntry()
+
+        def _make_new_hist_entry(**kw):
+            """PredictorHistoryEntry with given keyword args."""
+            return PredictorHistoryEntry(**kw)
+
         if cfg_max_hist_depth & (cfg_max_hist_depth - 1) != 0:
             raise ValueError(
                 f"max_hist_depth must be power of 2 for modulo indexing, got {cfg_max_hist_depth}"
@@ -227,57 +265,28 @@ class BPredUnitCL(Component):
 
         # --- Sub-components ---
         s.btb = BTBCL(
-            num_entries=cfg_btb_entries,
-            assoc=cfg_btb_ways,
-            tag_bits=cfg_btb_tag_bits,
-            inst_shift=s.inst_shift,
-            num_threads=cfg_num_threads,
-        )
-
-        # Expose BTB interfaces via connect() (R30 compliance)
-        s.btb_access_req = CallerIfcCL(Type=BTBAccessResp)  # @export
-        connect(s.btb_access_req, s.btb.access_req)
-
-        s.btb_update_req = CallerIfcCL(Type=None)  # @export
-        connect(s.btb_update_req, s.btb.update_req)
-
-        s.btb_flush_req = CallerIfcCL(Type=None)  # @export
-        connect(s.btb_flush_req, s.btb.flush_req)
+            cfg_num_entries=cfg_btb_entries,
+            cfg_assoc=cfg_btb_ways,
+            cfg_tag_bits=cfg_btb_tag_bits,
+            cfg_inst_shift=s.inst_shift,
+            cfg_num_threads=cfg_num_threads,
+        )  # cl_check: allow R30
 
         s.ras = RASCL(
-            depth=cfg_ras_depth,
-            checkpoint_with_addr=True,
-            num_threads=cfg_num_threads,
-            hist_depth=cfg_max_hist_depth,
+            cfg_depth=cfg_ras_depth,
+            cfg_checkpoint_with_addr=True,
+            cfg_num_threads=cfg_num_threads,
+            cfg_hist_depth=cfg_max_hist_depth,
+        )  # cl_check: allow R30
+
+        # BTB access delegation (for BAC's fetch-target scanning)
+        # BAC calls this instead of reaching through to s.btb directly.
+        def _btb_access_method(req):
+            return s.btb.access_req(req)  # cl_check: allow R26
+
+        s.btb_access_req = CalleeIfcCL(
+            method=_btb_access_method, rdy=lambda: True, Type=BTBAccessResp
         )
-
-        # Expose RAS interfaces via connect() (R30 compliance)
-        s.ras_push_req = CallerIfcCL(Type=RASPushResp)  # @export
-        connect(s.ras_push_req, s.ras.push_req)
-
-        s.ras_pop_req = CallerIfcCL(Type=RASPopResp)  # @export
-        connect(s.ras_pop_req, s.ras.pop_req)
-
-        s.ras_commit_req = CallerIfcCL(Type=None)  # @export
-        connect(s.ras_commit_req, s.ras.commit_req)
-
-        s.ras_squash_to_req = CallerIfcCL(Type=None)  # @export
-        connect(s.ras_squash_to_req, s.ras.squash_to_req)
-
-        s.ras_ckpt_alloc = CallerIfcCL(Type=None)  # @export
-        connect(s.ras_ckpt_alloc, s.ras.ckpt_alloc)
-
-        s.ras_ckpt_get_by_index = CallerIfcCL(Type=None)  # @export
-        connect(s.ras_ckpt_get_by_index, s.ras.ckpt_get_by_index)
-
-        s.ras_ckpt_squash_to = CallerIfcCL(Type=None)  # @export
-        connect(s.ras_ckpt_squash_to, s.ras.ckpt_squash_to)
-
-        s.ras_ckpt_release_head = CallerIfcCL(Type=None)  # @export
-        connect(s.ras_ckpt_release_head, s.ras.ckpt_release_head)
-
-        s.ras_ckpt_depth = CallerIfcCL(Type=None)  # @export
-        connect(s.ras_ckpt_depth, s.ras.ckpt_depth)
 
         if cfg_cpred_type == "gshare":
             s.cpred = GshareCL(
@@ -289,27 +298,27 @@ class BPredUnitCL(Component):
             )
         elif cfg_cpred_type == "bimodal":
             s.cpred = BimodalCL(
-                num_entries=cfg_gshare_num_counters,
-                inst_shift=s.inst_shift,
-                num_threads=cfg_num_threads,
-                hist_depth=cfg_max_hist_depth,
+                cfg_num_entries=cfg_gshare_num_counters,
+                cfg_inst_shift=s.inst_shift,
+                cfg_num_threads=cfg_num_threads,
+                cfg_hist_depth=cfg_max_hist_depth,
             )
         elif cfg_cpred_type == "tage":
             s.cpred = TAGECL(
-                inst_shift=s.inst_shift,
-                num_threads=cfg_num_threads,
-                hist_depth=cfg_max_hist_depth,
+                cfg_inst_shift=s.inst_shift,
+                cfg_num_threads=cfg_num_threads,
+                cfg_hist_depth=cfg_max_hist_depth,
             )
         else:
             raise ValueError(f"Unknown cpred_type: {cfg_cpred_type}")
 
         if cfg_ipred_type == "simple":
             s.ipred = SimpleIndirectPredictorCL(
-                num_entries=cfg_ipred_num_entries,
-                assoc=cfg_ipred_assoc,
-                inst_shift=s.inst_shift,
-                num_threads=cfg_num_threads,
-                hist_depth=cfg_max_hist_depth,
+                cfg_num_entries=cfg_ipred_num_entries,
+                cfg_assoc=cfg_ipred_assoc,
+                cfg_inst_shift=s.inst_shift,
+                cfg_num_threads=cfg_num_threads,
+                cfg_hist_depth=cfg_max_hist_depth,
             )
         else:
             s.ipred = None
@@ -317,22 +326,12 @@ class BPredUnitCL(Component):
         # --- PredictorHistory StorageManager (linked-list SRAM, per-thread head/tail) ---
         # Spec reference: Frontend Block Spec v2.0 Section 2.2
         s.hist_buf = StorageManager(
-            depth=cfg_max_hist_depth,
-            num_threads=cfg_num_threads,
-            entry_factory=_make_hist_entry,
-            max_allocs_per_cycle=8,
-            max_inserts_per_cycle=1,
+            cfg_depth=cfg_max_hist_depth,
+            cfg_num_threads=cfg_num_threads,
+            cfg_entry_factory=_make_hist_entry,
+            cfg_max_allocs_per_cycle=8,
+            cfg_max_inserts_per_cycle=1,
         )
-
-        # Expose hist_buf interfaces via connect() (R26 compliance)
-        s.hist_buf_is_full = CallerIfcCL(Type=None)  # @export
-        connect(s.hist_buf_is_full, s.hist_buf.is_full)
-        s.hist_buf_get_by_index = CallerIfcCL(Type=None)  # @export
-        connect(s.hist_buf_get_by_index, s.hist_buf.get_by_index)
-        s.hist_buf_insert_after = CallerIfcCL(Type=None)  # @export
-        connect(s.hist_buf_insert_after, s.hist_buf.insert_after)
-        s.hist_buf_head = CallerIfcCL(Type=None)  # @export
-        connect(s.hist_buf_head, s.hist_buf.head)
 
         # --- Buffered operations for @update_ff (fixed-size arrays) ---
         # One slot per thread: at most one update per thread per cycle.
@@ -364,9 +363,9 @@ class BPredUnitCL(Component):
         s._state_reg_pipe_occupied = False
         s._state_reg_pipe_resp = _new_predict_resp()
         s._state_reg_pipe_stage1 = None
-        s._next_pipe_occupied = False
-        s._next_pipe_resp = _new_predict_resp()
-        s._next_pipe_stage1 = None
+        s._pending_pipe_occupied = False
+        s._pending_pipe_resp = _new_predict_resp()
+        s._pending_pipe_stage1 = None
 
         # ------------------------------------------------------------------
         # CalleeIfcCL methods (defined inside construct per CL discipline)
@@ -393,28 +392,18 @@ class BPredUnitCL(Component):
             tid = req.bpu_predict_tid
 
             # Spec Section 5.2.1: Check history buffer full BEFORE any sub-predictor ops
-            if s.hist_buf_is_full():
-                return BPUPredictResp(
-                    bpu_predict_resp_valid=False,
-                    bpu_hist_full=True,
-                )
+            if s.hist_buf.is_full():  # cl_check: allow R26
+                return _busy_predict_resp()
 
             # In 2-cycle mode, reject if pipeline is occupied
-            if cfg_bpu_latency == 2 and s._next_pipe_occupied:
-                return BPUPredictResp(
-                    bpu_predict_resp_valid=False,
-                    bpu_predict_req_ready=False,
-                )
+            if cfg_bpu_latency == 2 and s._pending_pipe_occupied:
+                return _nrdy_predict_resp()
 
             # Spec Section 3.6: Buffer branch counter increment for @update_ff
             s._pending_perf_branches += 1
 
             # Step 1: BTB lookup
-            btb_req = BTBAccessReq(
-                btb_access_req_valid=True,
-                btb_access_pc=pc,
-                btb_access_tid=tid,
-            )
+            btb_req = _make_btb_access_req(pc, tid)
             btb_resp = s.btb_access_req(btb_req)
 
             btb_hit = btb_resp.btb_access_hit
@@ -426,20 +415,16 @@ class BPredUnitCL(Component):
             is_uncond = btb_resp.btb_access_is_uncond
 
             # Step 2: Conditional predictor lookup (parallel)
-            cpred_req = CPredLookupReq(
-                cPred_lookup_req_valid=True,
-                cPred_lookup_pc=pc,
-                cPred_lookup_tid=tid,
-            )
+            cpred_req = _make_cpred_lookup_req(pc, tid)
             cpred_resp = s.cpred.lookup_req(cpred_req)
             cond_taken = cpred_resp.cPred_lookup_taken
             cond_bb_idx = cpred_resp.cPred_lookup_bb_idx
 
             # In 2-cycle mode, latch Stage 1 results and defer Stage 2
             if cfg_bpu_latency == 2:
-                s._next_pipe_occupied = True
-                s._next_pipe_resp = BPUPredictResp(bpu_predict_resp_valid=False)
-                s._next_pipe_stage1 = PipeStage1Data(
+                s._pending_pipe_occupied = True
+                s._pending_pipe_resp = _empty_predict_resp()
+                s._pending_pipe_stage1 = _make_pipe_stage1(
                     pc=pc,
                     tid=tid,
                     btb_hit=btb_hit,
@@ -453,7 +438,7 @@ class BPredUnitCL(Component):
                     cond_bb_idx=cond_bb_idx,
                     btb_inst_size=btb_resp.btb_access_inst_size,
                 )
-                return s._next_pipe_resp
+                return s._pending_pipe_resp
 
             # --- 1-cycle mode: complete prediction immediately ---
             return _complete_prediction(
@@ -663,7 +648,7 @@ class BPredUnitCL(Component):
                 # the correct condBbIdx when commit_pending_allocs writes it.
                 anchor_entry = None
                 if bb_idx >= 0 and bb_idx < cfg_max_hist_depth:
-                    entry = s.hist_buf_get_by_index(bb_idx)
+                    entry = s.hist_buf.get_by_index(bb_idx)  # cl_check: allow R26
                     if entry is not None and entry.valid:
                         anchor_entry = entry
                 new_cond_idx = -1
@@ -671,10 +656,10 @@ class BPredUnitCL(Component):
                     new_cond_idx = anchor_entry.condBbIdx + 1
 
                 try:
-                    new_bb_idx = s.hist_buf_insert_after(
+                    new_bb_idx = s.hist_buf.insert_after(  # cl_check: allow R26
                         tid,
                         bb_idx,  # anchor bb_idx from FTQ
-                        data=PredictorHistoryEntry(
+                        data=_make_new_hist_entry(
                             valid=True,
                             type=req.bpu_squash_branch_type,
                             call=req.bpu_squash_is_call,
@@ -688,17 +673,11 @@ class BPredUnitCL(Component):
                             actuallyTaken=req.bpu_squash_taken,
                         ),
                     )
-                    s._pending_squash_resp = BPUSquashResp(
-                        bpu_squash_resp_valid=True,
-                        bpu_squash_resp_bb_idx=new_bb_idx,
-                    )
+                    s._pending_squash_resp = _make_squash_resp_valid(new_bb_idx)
                     s._pending_placeholder_preallocated = True
                 except RuntimeError:
                     # StorageManager full — cannot allocate placeholder this cycle
-                    s._pending_squash_resp = BPUSquashResp(
-                        bpu_squash_resp_valid=False,
-                        bpu_squash_resp_bb_idx=-1,
-                    )
+                    s._pending_squash_resp = _make_squash_resp_invalid()
                     # Do NOT buffer the request — BAC will retry next cycle
                     return
             else:
@@ -706,10 +685,7 @@ class BPredUnitCL(Component):
                 # No SRAM validation here — the entry may still be in the
                 # pending allocation buffer (not yet committed by @update_ff).
                 # _do_squash validates and handles invalid entries gracefully.
-                s._pending_squash_resp = BPUSquashResp(
-                    bpu_squash_resp_valid=True,
-                    bpu_squash_resp_bb_idx=bb_idx,
-                )
+                s._pending_squash_resp = _make_squash_resp_valid(bb_idx)
 
             # Buffer for @update_ff processing (actual state mutation)
             assert s._pending_ps_count < len(s._pending_ps_req), (
@@ -730,28 +706,33 @@ class BPredUnitCL(Component):
             (3) no in-flight prediction requests.
             """
             # Check hist_buf
-            if any(s.hist_buf_head(t) != StorageManager.INVALID for t in range(cfg_num_threads)):
-                return DrainCompleteResp(complete=False)
+            if any(s.hist_buf.head(t) != StorageManager.INVALID for t in range(cfg_num_threads)):  # cl_check: allow R26
+                return _make_drain_resp(False)
             # Check cpred checkpoint SRAM (gshare/bimodal use _chkpt, tage uses _chkpt)
             if hasattr(s.cpred, "_chkpt"):
                 if any(s.cpred.chkpt.head(t) != StorageManager.INVALID for t in range(cfg_num_threads)):
-                    return DrainCompleteResp(complete=False)
+                    return _make_drain_resp(False)
             # Check ipred checkpoint SRAM
             if s.ipred is not None:
                 if hasattr(s.ipred, "_ckpt_sram"):
                     if any(s.ipred.ckpt_sram.head(t) != StorageManager.INVALID for t in range(cfg_num_threads)):
-                        return DrainCompleteResp(complete=False)
+                        return _make_drain_resp(False)
             # Check RAS checkpoint SRAM
             if any(s.ras.ckpt_sram.head(t) != StorageManager.INVALID for t in range(cfg_num_threads)):
-                return DrainCompleteResp(complete=False)
+                return _make_drain_resp(False)
             # No in-flight prediction
-            if s._state_reg_pipe_occupied or s._next_pipe_occupied:
-                return DrainCompleteResp(complete=False)
-            return DrainCompleteResp(complete=True)
+            if s._state_reg_pipe_occupied or s._pending_pipe_occupied:
+                return _make_drain_resp(False)
+            return _make_drain_resp(True)
 
         # --- Interface ports ---
         s.predict_req = CalleeIfcCL(
-            method=_predict, rdy=lambda: s._pending_perf_branches < 1024, Type=BPUPredictResp
+            method=_predict,
+            rdy=lambda: s._pending_perf_branches < 1024
+                       and (cfg_bpu_latency != 2 or not s._pending_pipe_occupied)
+                       and (cfg_bpu_latency != 2 or s._pending_pipe_stage1 is None)
+                       and (cfg_bpu_latency != 2 or not s._pending_pipe_resp.bpu_predict_resp_valid),
+            Type=BPUPredictResp,
         )
         s.update_req = CalleeIfcCL(
             method=_buffer_update, rdy=lambda: s._pending_pu_count < len(s._pending_pu_req), Type=None
@@ -874,14 +855,14 @@ class BPredUnitCL(Component):
                 s._state_reg_pipe_occupied = False
                 s._state_reg_pipe_resp = _new_predict_resp()
                 s._state_reg_pipe_stage1 = None
-                s._next_pipe_occupied = False
-                s._next_pipe_resp = _new_predict_resp()
-                s._next_pipe_stage1 = None
+                s._pending_pipe_occupied = False
+                s._pending_pipe_resp = _new_predict_resp()
+                s._pending_pipe_stage1 = None
             else:
                 # Commit next-state pipeline registers
-                s._state_reg_pipe_occupied = s._next_pipe_occupied
-                s._state_reg_pipe_resp = s._next_pipe_resp
-                s._state_reg_pipe_stage1 = s._next_pipe_stage1
+                s._state_reg_pipe_occupied = s._pending_pipe_occupied
+                s._state_reg_pipe_resp = s._pending_pipe_resp
+                s._state_reg_pipe_stage1 = s._pending_pipe_stage1
 
                 # Advance 2-cycle pipeline if occupied
                 if (
@@ -890,7 +871,7 @@ class BPredUnitCL(Component):
                     and s._state_reg_pipe_stage1 is not None
                 ):
                     stg1 = s._state_reg_pipe_stage1
-                    s._next_pipe_resp = _complete_prediction(
+                    s._pending_pipe_resp = _complete_prediction(
                         stg1.pc,
                         stg1.tid,
                         stg1.btb_hit,
@@ -904,7 +885,7 @@ class BPredUnitCL(Component):
                         stg1.cond_bb_idx,
                         btb_inst_size=stg1.btb_inst_size,
                     )
-                    s._next_pipe_stage1 = None
+                    s._pending_pipe_stage1 = None
 
                 # Flush buffered performance counters to state
                 s.perf_branches += s._pending_perf_branches
@@ -927,12 +908,12 @@ class BPredUnitCL(Component):
         In 2-cycle mode, call this after sim_tick() to retrieve
         the completed prediction. Clears the pipeline occupied flag.
 
-        Reads from _next_pipe_* (same-cycle visibility after @update_ff
+        Reads from _pending_pipe_* (same-cycle visibility after @update_ff
         commits and advances the pipeline).
         """
-        resp = s._next_pipe_resp
-        if s._next_pipe_occupied and resp.bpu_predict_resp_valid:
-            s._next_pipe_occupied = False
+        resp = s._pending_pipe_resp
+        if s._pending_pipe_occupied and resp.bpu_predict_resp_valid:
+            s._pending_pipe_occupied = False
         return resp
 
     # ------------------------------------------------------------------

@@ -116,10 +116,10 @@ class FTQCL(Component):
 
         # --- StorageManager (Section 9.6) — unified Component ---
         s.sm = StorageManagerCL(  # cl_check: allow R30
-            _cfg_depth=cfg_ftq_entries,
-            _cfg_num_threads=cfg_max_threads,
-            _cfg_entry_factory=lambda: FTQEntry(),
-            _cfg_support_squash_at_idx=False,
+            cfg_depth=cfg_ftq_entries,
+            cfg_num_threads=cfg_max_threads,
+            cfg_entry_factory=lambda: FTQEntry(),
+            cfg_support_squash_at_idx=False,
         )
         # Note: s.sm.data is not available until after elaborate().
         # Tests that need direct entry access should use s.sm.data.

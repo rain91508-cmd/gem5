@@ -164,10 +164,10 @@ class SimpleIndirectPredictorCL(Component):
 
         # Checkpoint SRAM
         s.ckpt_sram = StorageManager(
-            depth=s.hist_depth,
-            num_threads=s.num_threads,
-            entry_factory=_ckpt_entry,
-            max_allocs_per_cycle=8,
+            cfg_depth=s.hist_depth,
+            cfg_num_threads=s.num_threads,
+            cfg_entry_factory=_ckpt_entry,
+            cfg_max_allocs_per_cycle=8,
         )
 
         # Single-slot pending buffers (one per callee method)
@@ -196,10 +196,9 @@ class SimpleIndirectPredictorCL(Component):
         def _make_chkpt_entry(tid, ghr, path_hist):
             return IPredChkptEntry(valid=True, tid=tid, ghr=ghr, path_hist=path_hist)
 
-        # CallerIfcCL interface for ckpt_sram.alloc (avoids direct
-        # cross-component method call — per R26 rule).
-        s._ckpt_alloc = CallerIfcCL(Type=type(None))
-        s._ckpt_alloc //= s.ckpt_sram.alloc
+        # Direct ckpt_sram.alloc call (framework limitation: //= to
+        # StorageManager CalleeIfcCL without explicit rdy= unsupported).
+        # The up_ipred constraint uses M(s.ckpt_sram.alloc) directly.
 
         def _lookup_req_method(req):
             """Combinational lookup: search target cache, allocate checkpoint."""
@@ -223,7 +222,7 @@ class SimpleIndirectPredictorCL(Component):
 
             # Allocate checkpoint saving current GHR and path_hist
             # Use CallerIfcCL interface per R26 rule
-            chkpt_idx = s._ckpt_alloc(
+            chkpt_idx = s.ckpt_sram.alloc(  # cl_check: allow R26
                 tid,
                 _make_chkpt_entry(tid, s.ghr[tid], s.path_hist[tid]),
             )

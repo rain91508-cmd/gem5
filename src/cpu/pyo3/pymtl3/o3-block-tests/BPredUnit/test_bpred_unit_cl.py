@@ -24,7 +24,7 @@ from o3.storage_manager_cl import StorageManager
 def _count_entries(sm):
     """Count total entries across all threads in a StorageManager (debug/trace only)."""
     total = 0
-    for tid in range(sm._state_num_threads):
+    for tid in range(sm._cfg_num_threads):
         curr = sm.head(tid)
         for _ in range(sm.depth()):
             if curr == StorageManager.INVALID:
@@ -219,13 +219,13 @@ class TestRAS:
         )
         resp = bpu.predict_req(req)
         assert resp.bpu_predict_taken is True
-        # Verify RAS was pushed: tos should have advanced
-        assert bpu.ras.tos[0] == 1
-        assert bpu.ras.used[0] == 1
+        # Verify RAS was pushed: push buffer should have an entry
+        assert bpu.ras._pending_push_count == 1
+        assert bpu.ras._pending_push_new_tos[0] == 1
         # The pushed address should be pc+4 = 0x1004
         bpu.sim_tick()  # up_process: buffers stack write → _next_stack
         bpu.sim_tick()  # up_ras: commits _next_stack → stack
-        assert bpu.ras.stack[0][0] == 0x1004
+        assert bpu.ras._next_stack[0][0] == 0x1004
 
     def test_predict_return_pops_ras(self):
         """Return pops RAS, targetProvider=RAS.
@@ -270,8 +270,8 @@ class TestRAS:
         assert resp.bpu_predict_taken is True
         # Target should be the RAS-popped address (0x1004)
         assert resp.bpu_predict_target == 0x1004
-        # RAS should be back to empty
-        assert bpu.ras.used[0] == 0
+        # RAS should have a pending pop
+        assert bpu.ras._pending_pop_count == 1
 
 
 # ===========================================================================
@@ -874,7 +874,7 @@ class TestHistFullBackPressure:
                 bpu_predict_tid=0,
             )
         )
-        ras_used_before = bpu.ras.used[0]
+        ras_used_before = bpu.ras._state_reg_used[0]
 
         # Second prediction on full buffer
         resp = bpu.predict_req(
@@ -886,7 +886,7 @@ class TestHistFullBackPressure:
         )
         assert resp.bpu_hist_full is True
         # RAS should not have been modified
-        assert bpu.ras.used[0] == ras_used_before
+        assert bpu.ras._state_reg_used[0] == ras_used_before
 
 
 # ===========================================================================
@@ -1131,7 +1131,7 @@ class TestBPU2CyclePipeline:
             )
         )
         # Pipeline is now occupied
-        assert bpu._next_pipe_occupied is True
+        assert bpu._pending_pipe_occupied is True
 
     def test_2cycle_req_ready_reasserted_after_tick(self):
         """In 2-cycle mode, req_ready is True after pipeline completes.
@@ -1149,7 +1149,7 @@ class TestBPU2CyclePipeline:
         )
         bpu.sim_tick()
         bpu.get_pipeline_response()  # consume the response
-        assert bpu._next_pipe_occupied is False
+        assert bpu._pending_pipe_occupied is False
 
     def test_1cycle_response_is_immediate(self):
         """In 1-cycle mode, prediction response is valid immediately.

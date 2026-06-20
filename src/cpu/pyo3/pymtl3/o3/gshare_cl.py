@@ -107,12 +107,12 @@ class GshareCL(Component):
 
         # Checkpoint SRAM: each entry stores GHR snapshot
         s.chkpt = StorageManager(
-            _cfg_depth=cfg_hist_depth,
-            _cfg_num_threads=cfg_num_threads,
-            _cfg_entry_factory=lambda: GshareChkptEntry(),
-            _cfg_max_allocs_per_cycle=8,
-            _cfg_max_inserts_per_cycle=1,
-            _cfg_max_squashes_per_cycle=2,
+            cfg_depth=cfg_hist_depth,
+            cfg_num_threads=cfg_num_threads,
+            cfg_entry_factory=lambda: GshareChkptEntry(),
+            cfg_max_allocs_per_cycle=8,
+            cfg_max_inserts_per_cycle=1,
+            cfg_max_squashes_per_cycle=2,
         )
 
         # --- Local helper functions (avoid R26 direct sub-comp calls, avoid R32 external calls) ---

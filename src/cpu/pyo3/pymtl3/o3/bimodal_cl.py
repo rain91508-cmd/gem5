@@ -123,10 +123,10 @@ class BimodalCL(Component):
 
         # Checkpoint storage: each entry stores GHR=0 (bimodal has no GHR)
         s.chkpt = StorageManager(
-            depth=cfg_hist_depth,
-            num_threads=cfg_num_threads,
-            entry_factory=lambda: BimodalChkptEntry(),
-            max_allocs_per_cycle=8,
+            cfg_depth=cfg_hist_depth,
+            cfg_num_threads=cfg_num_threads,
+            cfg_entry_factory=lambda: BimodalChkptEntry(),
+            cfg_max_allocs_per_cycle=8,
         )
 
         # --- Buffered operations for @update_once (fixed-size arrays) ---

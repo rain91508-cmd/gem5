@@ -19,13 +19,13 @@ from o3.interfaces.bpu_cpred_ifc import (
 )
 
 
-def make_bimodal(num_entries=16, inst_shift=2, num_threads=1, hist_depth=8):
+def make_bimodal(cfg_num_entries=16, cfg_inst_shift=2, cfg_num_threads=1, cfg_hist_depth=8):
     """Create a BimodalCL DUT with real pymtl3 simulation setup."""
     dut = BimodalCL(
-        num_entries=num_entries,
-        inst_shift=inst_shift,
-        num_threads=num_threads,
-        hist_depth=hist_depth,
+        cfg_num_entries=cfg_num_entries,
+        cfg_inst_shift=cfg_inst_shift,
+        cfg_num_threads=cfg_num_threads,
+        cfg_hist_depth=cfg_hist_depth,
     )
     dut.apply(DefaultPassGroup())
     dut.sim_reset()

@@ -181,10 +181,10 @@ class TAGECL(Component):
 
         # Checkpoint SRAM: each entry stores GHR and path_hist snapshot
         s.chkpt = StorageManager(
-            depth=s.cfg_hist_depth,
-            num_threads=s.cfg_num_threads,
-            entry_factory=lambda: TAGEChkptEntry(),
-            max_allocs_per_cycle=8,
+            cfg_depth=s.cfg_hist_depth,
+            cfg_num_threads=s.cfg_num_threads,
+            cfg_entry_factory=lambda: TAGEChkptEntry(),
+            cfg_max_allocs_per_cycle=8,
         )
 
         # --- Buffered operations for @update_once (fixed-size arrays) ---
