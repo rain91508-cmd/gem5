@@ -32,6 +32,8 @@ from .rules.r_var_prefix import RVarPrefix
 from .rules.r30_interface_composition import R30InterfaceComposition
 from .rules.r31_cfg_prefix import R31CfgPrefix
 from .rules.r32_external_calls import R32ExternalCalls
+from .rules.r33_string_to_enum import R33StringToEnum
+from .rules.r34_callee_in_construct import R34CalleeInConstruct
 
 
 ALL_RULES = {
@@ -56,6 +58,8 @@ ALL_RULES = {
     "R30": R30InterfaceComposition,
     "R31": R31CfgPrefix,
     "R32": R32ExternalCalls,
+    "R33": R33StringToEnum,
+    "R34": R34CalleeInConstruct,
     "R37": R37CallbackWarn,
     "R_VAR": RVarPrefix,
 }

@@ -220,15 +220,21 @@ def extract_writes(body: ast.AST) -> List[SignalAccess]:
     return writes
 
 
-def _is_none_value(node: ast.expr) -> bool:
-    """Check if an AST node represents the value None."""
-    return isinstance(node, ast.Constant) and node.value is None
+def _is_cleared_value(node: ast.expr) -> bool:
+    """Check if an AST node represents a cleared value (None or 0).
+
+    For pending counters/variables, both None and 0 are valid "cleared" states.
+    """
+    if isinstance(node, ast.Constant):
+        return node.value is None or node.value == 0
+    return False
 
 
 def extract_writes_with_values(body: ast.AST) -> List[Tuple[str, int, bool]]:
-    """Extract all s.XXX write targets with a flag indicating if RHS is None.
+    """Extract all s.XXX write targets with a flag indicating if RHS is a cleared value.
 
-    Returns list of (attr_name, line, is_none) tuples.
+    Returns list of (attr_name, line, is_cleared) tuples.
+    is_cleared is True if the RHS is None or 0.
     """
     writes = []
 
@@ -238,25 +244,25 @@ def extract_writes_with_values(body: ast.AST) -> List[Tuple[str, int, bool]]:
                 self._check_target(target, node.lineno, node.col_offset, node.value)
 
         def visit_AugAssign(self, node):
-            # AugAssign can't be None assignment (e.g., s.x += None is invalid)
+            # AugAssign can't be a cleared assignment (e.g., s.x += None is invalid)
             self._check_target(node.target, node.lineno, node.col_offset, None)
             self.generic_visit(node)
 
         def _check_target(self, target, line, col, value):
             attr_name = _get_s_attr_name(target)
             if attr_name:
-                is_none = _is_none_value(value) if value else False
-                writes.append((attr_name, line, is_none))
+                is_cleared = _is_cleared_value(value) if value else False
+                writes.append((attr_name, line, is_cleared))
             if isinstance(target, ast.Subscript):
                 attr_name = _get_s_attr_name(target.value)
                 if attr_name:
-                    is_none = _is_none_value(value) if value else False
-                    writes.append((attr_name, line, is_none))
+                    is_cleared = _is_cleared_value(value) if value else False
+                    writes.append((attr_name, line, is_cleared))
             if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Attribute):
                 outer = _get_s_attr_name(target.value)
                 if outer:
-                    is_none = _is_none_value(value) if value else False
-                    writes.append((outer, line, is_none))
+                    is_cleared = _is_cleared_value(value) if value else False
+                    writes.append((outer, line, is_cleared))
 
     WriteVisitor().visit(body)
     return writes
@@ -410,6 +416,176 @@ def extract_all_writes_for_functions(
         visited = set()
         result[func_name] = extract_all_writes_recursive(func_node, all_funcs, visited)
     return result
+
+
+def extract_all_calls_recursive(
+    func_node: ast.AST,
+    all_funcs: Dict[str, ast.FunctionDef],
+    visited: Optional[Set[str]] = None
+) -> List[Tuple[str, str, int]]:
+    """Extract all s.port(...) calls from a function and its called helpers recursively.
+
+    Args:
+        func_node: The starting function to analyze
+        all_funcs: Dict mapping function names to their AST nodes (from construct)
+        visited: Set of already-visited function names (for cycle detection)
+
+    Returns:
+        List of (port_name, full_str, line) tuples for all interface calls found
+    """
+    if visited is None:
+        visited = set()
+
+    all_calls = []
+
+    def traverse(node: ast.AST, func_name: str):
+        """Recursively traverse a function and its called helpers."""
+        if func_name in visited:
+            return
+        visited.add(func_name)
+
+        # Extract calls from this function
+        calls = extract_calls_on_s(node)
+        all_calls.extend(calls)
+
+        # Find and traverse calls to other local functions
+        local_calls = extract_local_calls(node)
+        for callee_name, _ in local_calls:
+            if callee_name in all_funcs:
+                traverse(all_funcs[callee_name], callee_name)
+
+    traverse(func_node, getattr(func_node, 'name', '<anonymous>'))
+    return all_calls
+
+
+def extract_all_nodes_of_type_recursive(
+    func_node: ast.AST,
+    all_funcs: Dict[str, ast.FunctionDef],
+    node_type: type,
+    visited: Optional[Set[str]] = None
+) -> List[Tuple[ast.AST, int]]:
+    """Extract all nodes of a specific type from a function and its called helpers.
+
+    Args:
+        func_node: The starting function to analyze
+        all_funcs: Dict mapping function names to their AST nodes (from construct)
+        node_type: The AST node type to extract (e.g., ast.While, ast.For, ast.Call)
+        visited: Set of already-visited function names (for cycle detection)
+
+    Returns:
+        List of (node, line) tuples for all matching nodes found
+    """
+    if visited is None:
+        visited = set()
+
+    all_nodes = []
+
+    def traverse(node: ast.AST, func_name: str):
+        """Recursively traverse a function and its called helpers."""
+        if func_name in visited:
+            return
+        visited.add(func_name)
+
+        # Extract nodes of the specified type from this function
+        class NodeCollector(ast.NodeVisitor):
+            def generic_visit(self, n):
+                if isinstance(n, node_type):
+                    all_nodes.append((n, getattr(n, 'lineno', 0)))
+                super().generic_visit(n)
+
+        NodeCollector().visit(node)
+
+        # Find and traverse calls to other local functions
+        local_calls = extract_local_calls(node)
+        for callee_name, _ in local_calls:
+            if callee_name in all_funcs:
+                traverse(all_funcs[callee_name], callee_name)
+
+    traverse(func_node, getattr(func_node, 'name', '<anonymous>'))
+    return all_nodes
+
+
+def find_loops_recursive(
+    func_node: ast.AST,
+    all_funcs: Dict[str, ast.FunctionDef],
+    visited: Optional[Set[str]] = None
+) -> List[Tuple[ast.AST, str, int]]:
+    """Find all loops (While/For) from a function and its called helpers recursively.
+
+    Returns:
+        List of (node, loop_type, line) tuples
+    """
+    if visited is None:
+        visited = set()
+
+    all_loops = []
+
+    def traverse(node: ast.AST, func_name: str):
+        if func_name in visited:
+            return
+        visited.add(func_name)
+
+        class LoopFinder(ast.NodeVisitor):
+            def visit_While(self, n):
+                all_loops.append((n, "While", n.lineno))
+                self.generic_visit(n)
+
+            def visit_For(self, n):
+                all_loops.append((n, "For", n.lineno))
+                self.generic_visit(n)
+
+        LoopFinder().visit(node)
+
+        local_calls = extract_local_calls(node)
+        for callee_name, _ in local_calls:
+            if callee_name in all_funcs:
+                traverse(all_funcs[callee_name], callee_name)
+
+    traverse(func_node, getattr(func_node, 'name', '<anonymous>'))
+    return all_loops
+
+
+def find_all_calls_recursive(
+    func_node: ast.AST,
+    all_funcs: Dict[str, ast.FunctionDef],
+    visited: Optional[Set[str]] = None
+) -> List[Tuple[str, str, int]]:
+    """Find all function/method calls from a function and its called helpers recursively.
+
+    Returns:
+        List of (func_name, full_str, line) tuples for all function calls
+    """
+    if visited is None:
+        visited = set()
+
+    all_calls = []
+
+    def traverse(node: ast.AST, func_name: str):
+        if func_name in visited:
+            return
+        visited.add(func_name)
+
+        class CallFinder(ast.NodeVisitor):
+            def visit_Call(self, n):
+                if isinstance(n.func, ast.Name):
+                    all_calls.append((n.func.id, n.func.id, n.lineno))
+                elif isinstance(n.func, ast.Attribute):
+                    # Skip s.attr calls (interface calls)
+                    if not (isinstance(n.func.value, ast.Name) and n.func.value.id == 's'):
+                        attr_name = n.func.attr
+                        full_str = f"{_get_attr_chain(n.func)}"
+                        all_calls.append((attr_name, full_str, n.lineno))
+                self.generic_visit(n)
+
+        CallFinder().visit(node)
+
+        local_calls = extract_local_calls(node)
+        for callee_name, _ in local_calls:
+            if callee_name in all_funcs:
+                traverse(all_funcs[callee_name], callee_name)
+
+    traverse(func_node, getattr(func_node, 'name', '<anonymous>'))
+    return all_calls
 
 
 # ---------------------------------------------------------------------------

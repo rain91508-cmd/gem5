@@ -8,6 +8,7 @@ from ..violations import Violation
 from ..ast_utils import (
     ComponentInfo,
     extract_writes,
+    extract_all_writes_recursive,
     classify_prefix,
     is_suppressed,
     lambda_references_var,
@@ -34,14 +35,14 @@ class R20RdyChecksPending(BaseRule):
 
             func_node, _ = comp.local_methods[method_name]
 
-            # Extract writes, filter to pending prefix vars
-            writes = extract_writes(func_node)
+            # Extract writes recursively through helper functions, filter to pending prefix vars
+            writes = extract_all_writes_recursive(func_node, comp.all_construct_funcs)
             pending_vars = []
-            for write in writes:
-                base_name = write.name.lstrip("_")
+            for var_name, _, _ in writes:
+                base_name = var_name.lstrip("_")
                 prefix = classify_prefix(base_name)
                 if prefix == "pending":
-                    pending_vars.append(write.name)
+                    pending_vars.append(var_name)
 
             if not pending_vars:
                 continue

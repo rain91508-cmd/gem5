@@ -1,10 +1,15 @@
-"""R21: No while loops anywhere in construct."""
+"""R21: No while loops anywhere in construct or their helper functions."""
 
 import ast
 from typing import List
 
 from ..violations import Violation
-from ..ast_utils import ComponentInfo, contains_while, is_suppressed
+from ..ast_utils import (
+    ComponentInfo,
+    contains_while,
+    find_loops_recursive,
+    is_suppressed,
+)
 from . import Rule
 
 
@@ -26,8 +31,11 @@ class R21NoWhileAll(Rule):
             all_funcs.append(func_node)
 
         for func_node in all_funcs:
-            while_lines = contains_while(func_node)
-            for line in while_lines:
+            # Check for while loops recursively through helper functions
+            loops = find_loops_recursive(func_node, comp.all_construct_funcs)
+            for loop_node, loop_type, line in loops:
+                if loop_type != "While":
+                    continue
                 if is_suppressed(source_lines, line, "R21"):
                     continue
                 violations.append(Violation(

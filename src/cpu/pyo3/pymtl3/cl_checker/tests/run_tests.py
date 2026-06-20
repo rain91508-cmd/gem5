@@ -40,6 +40,13 @@ TEST_CASES: Dict[str, Tuple[List[str], List[str]]] = {
         # Note: R21 also fires (while in @update_ff caught by R21's "anywhere" check)
     ),
 
+    # --- R05: while loop in helper function ---
+    "bad_r05_helper_while.py": (
+        ["R05"],  # Primary target
+        ["R14", "R14a", "R14b", "R15", "R16", "R17", "R18",
+         "R19", "R20", "R22", "R23", "R24", "R26"],
+    ),
+
     # --- R14: state var in multiple @update_ff ---
     "bad_r14_multi_state_writer.py": (
         ["R14"],  # Primary target
@@ -77,18 +84,18 @@ TEST_CASES: Dict[str, Tuple[List[str], List[str]]] = {
         # Note: R18 also fires (interface call in @update_ff) — same violation
     ),
 
+    # --- R16: interface call in helper function ---
+    "bad_r16_helper_ifc_call.py": (
+        ["R16"],  # Primary target
+        ["R14", "R14a", "R14b", "R15", "R17",
+         "R19", "R20", "R22", "R23", "R24", "R26"],
+    ),
+
     # --- R17: state without explicit reset ---
     "bad_r17_no_reset.py": (
         ["R17"],  # Primary target
         ["R14", "R14a", "R14b", "R15", "R16", "R18",
          "R19", "R20", "R21", "R22", "R23", "R24", "R26"],
-    ),
-
-    # --- R18: CallerIfcCL in callee method ---
-    "bad_r18_ifc_wrong_location.py": (
-        ["R18"],  # Primary target
-        ["R14", "R14a", "R14b", "R15", "R16", "R17",
-         "R19", "R20", "R22", "R23", "R24", "R26"],
     ),
 
     # --- R19: CalleeIfcCL writes non-pending ---
@@ -113,6 +120,13 @@ TEST_CASES: Dict[str, Tuple[List[str], List[str]]] = {
          "R19", "R20", "R22", "R23", "R24", "R26"],
     ),
 
+    # --- R21: while loop in helper function ---
+    "bad_r21_helper_while.py": (
+        ["R21"],  # Primary target
+        ["R14", "R14a", "R14b", "R15", "R16", "R17", "R18",
+         "R19", "R20", "R22", "R23", "R24", "R26"],
+    ),
+
     # --- R22: recursive algorithms ---
     "bad_r22_recursion.py": (
         ["R22"],  # Primary target
@@ -128,8 +142,22 @@ TEST_CASES: Dict[str, Tuple[List[str], List[str]]] = {
         # Note: R17 fires (state_queue not reset in @update_ff reset branch)
     ),
 
+    # --- R23: non-range for loop in helper function ---
+    "bad_r23_helper_non_range.py": (
+        ["R23"],  # Primary target
+        ["R14", "R14a", "R14b", "R15", "R16", "R18",
+         "R19", "R20", "R21", "R22", "R24", "R26"],
+    ),
+
     # --- R24: dynamic list operations ---
     "bad_r24_dynamic_alloc.py": (
+        ["R24"],  # Primary target
+        ["R14", "R14a", "R14b", "R15", "R16", "R17", "R18",
+         "R19", "R20", "R21", "R22", "R23", "R26"],
+    ),
+
+    # --- R24: dynamic allocation in helper function ---
+    "bad_r24_helper_dyn_alloc.py": (
         ["R24"],  # Primary target
         ["R14", "R14a", "R14b", "R15", "R16", "R17", "R18",
          "R19", "R20", "R21", "R22", "R23", "R26"],

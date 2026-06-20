@@ -1,8 +1,10 @@
-"""R16: @update_ff must not contain interface calls.
+"""R16: @update_ff must not contain interface calls or their helper functions.
 
 @update_ff blocks are purely combinational state-update logic and must
 not invoke CallerIfcCL or CalleeIfcCL methods.  The .rdy() read access
 is allowed since it is a query, not a call.
+
+This rule tracks calls through helper function calls recursively.
 """
 
 import ast
@@ -13,6 +15,7 @@ from ..violations import Violation
 from ..ast_utils import (
     ComponentInfo,
     extract_calls_on_s,
+    extract_all_calls_recursive,
     is_suppressed,
 )
 
@@ -52,10 +55,10 @@ class R16NoIfcInFF(BaseRule):
         func_node: ast.FunctionDef,
         violations: List[Violation],
     ):
-        # Collect all s.XXX(...) calls, then filter .rdy() and check against ifcs
-        calls = extract_calls_on_s(func_node)
+        # Collect all s.XXX(...) calls recursively through helper functions
+        all_calls = extract_all_calls_recursive(func_node, comp.all_construct_funcs)
 
-        for port, full_call_str, line in calls:
+        for port, full_call_str, line in all_calls:
             # Check if this is actually an s.port.rdy() call by walking AST
             if self._is_rdy_call_in_func(func_node, line):
                 continue

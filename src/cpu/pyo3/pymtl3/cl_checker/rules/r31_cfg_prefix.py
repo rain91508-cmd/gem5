@@ -6,6 +6,10 @@ the _cfg or cfg prefix to indicate they are configuration parameters.
 Variables that are assigned only from parameters (not modified at runtime)
 should also use cfg/_cfg prefix, not state/_state prefix.
 
+NOTE: R31 only flags variables that already have a recognized prefix
+(pending_, next_, state_, cfg_, _cfg_). If a variable lacks ANY prefix,
+R_VAR will flag it instead.
+
 A variable is a config variable ONLY if:
 1. Has exactly one assignment in construct() at top-level (not inside if/else/for/while)
 2. That assignment's RHS only uses parameters and constants
@@ -20,13 +24,14 @@ Examples:
     s._state_ftq_entries = ftq_entries          # R31 violation (should be _cfg)
     
     s._state_ftq_count = [0] * max_threads      # OK (has += later, so NOT cfg)
+    s._pu_type = [""] * max_pending_updates      # No R31 (R_VAR will flag it)
 """
 
 import ast
 from typing import List, Set, Tuple
 
 from ..violations import Violation
-from ..ast_utils import ComponentInfo, is_suppressed
+from ..ast_utils import ComponentInfo, is_suppressed, RECOGNIZED_PREFIXES
 from . import Rule
 
 
@@ -124,6 +129,14 @@ class R31CfgPrefix(Rule):
                             ),
                         ))
                 elif not (var_name.startswith("_cfg") or var_name.startswith("cfg")):
+                    # Skip if R_VAR would flag this variable (no recognized prefix)
+                    has_recognized_prefix = any(
+                        var_name.startswith(prefix) for prefix in RECOGNIZED_PREFIXES
+                    )
+                    if not has_recognized_prefix:
+                        # R_VAR will flag this variable, so R31 should not
+                        continue
+                    
                     top_level_assigns = [a for a in assignments if self._is_top_level_assignment(a, construct_func)]
                     if top_level_assigns:
                         line = top_level_assigns[0][1]
