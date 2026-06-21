@@ -144,6 +144,7 @@ class StorageManagerCL(Component):
         cfg_max_pops_per_cycle=1,
         cfg_max_clears_per_cycle=1,
         cfg_max_resets_per_cycle=1,
+        cfg_max_write_entries_per_cycle=1,
     ):
         if cfg_depth & (cfg_depth - 1) != 0:
             raise ValueError(
@@ -170,6 +171,7 @@ class StorageManagerCL(Component):
         s._cfg_max_pops = cfg_max_pops_per_cycle
         s._cfg_max_clears = cfg_max_clears_per_cycle
         s._cfg_max_resets = cfg_max_resets_per_cycle
+        s._cfg_max_write_entries = cfg_max_write_entries_per_cycle
 
         # --- Payload SRAM ---
         s.data = [cfg_entry_factory() for _ in range(cfg_depth)]
@@ -204,9 +206,9 @@ class StorageManagerCL(Component):
         s._pending_pb_count = 0  # number of valid entries
 
         # --- Pending write_entry buffer ---
-        # _pending_we = pending write_entry: at most 1 per cycle
-        s._pending_we_idx = [s.INVALID] * 1
-        s._pending_we_data = [None] * 1
+        # _pending_we = pending write_entry: at most cfg_max_write_entries_per_cycle per cycle
+        s._pending_we_idx = [s.INVALID] * cfg_max_write_entries_per_cycle
+        s._pending_we_data = [None] * cfg_max_write_entries_per_cycle
         s._pending_we_count = 0
 
         # --- Pending insert-after buffer (fixed-size arrays) ---
@@ -923,8 +925,8 @@ class StorageManagerCL(Component):
             Buffered for @update_ff processing.  The actual write to data[]
             happens in _process_pending Step 2b.
             """
-            assert s._pending_we_count < 1, (
-                f"StorageManager: write_entry buffer full (max 1 per cycle)"
+            assert s._pending_we_count < s._cfg_max_write_entries, (
+                f"StorageManager: write_entry buffer full (max {s._cfg_max_write_entries} per cycle)"
             )
             s._pending_we_idx[s._pending_we_count] = idx
             s._pending_we_data[s._pending_we_count] = data
@@ -1059,7 +1061,7 @@ class StorageManagerCL(Component):
                     s._pending_pb_idx[i] = s.INVALID
                     s._pending_pb_data[i] = None
                 s._pending_pb_count = 0
-                for i in range(1):
+                for i in range(s._cfg_max_write_entries):
                     s._pending_we_idx[i] = s.INVALID
                     s._pending_we_data[i] = None
                 s._pending_we_count = 0

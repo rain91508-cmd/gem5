@@ -119,6 +119,7 @@ class FTQCL(Component):
             cfg_depth=cfg_ftq_entries,
             cfg_num_threads=cfg_max_threads,
             cfg_entry_factory=lambda: FTQEntry(),
+            cfg_max_write_entries_per_cycle=2,
             cfg_support_squash_at_idx=False,
         )
         # Note: s.sm.data is not available until after elaborate().
@@ -229,21 +230,26 @@ class FTQCL(Component):
             Must be called from @update_once (not @update_ff) since it
             uses CallerIfcCL, which dispatches to the callee's pending
             buffer. The callee's @update_ff then commits the buffer.
+
+            Uses _next_* shadow registers because this push is triggered
+            by head changes made in the same up_ftq_sm cycle; _state_*
+            would still hold the stale head from the previous cycle.
             """
             head_ready = (
-                s._state_ftq_status[tid] != FTQCL.INVALID
-                and s._state_ftq_count[tid] > 0
+                s._next_ftq_status[tid] != FTQCL.INVALID
+                and s._next_ftq_count[tid] > 0
             )
             req = FtqToFetchReq(
-                ftq_head_valid=s._state_head_valid[tid],
-                ftq_head_entry=s._state_head_reg[tid],
+                ftq_head_valid=s._next_head_valid[tid],
+                ftq_head_entry=s._next_head_reg[tid],
                 ftq_head_ready=head_ready,
-                ftq_entry_count=s._state_ftq_count[tid],
+                ftq_entry_count=s._next_ftq_count[tid],
                 ftq_tid=tid,
             )
             # Only push if ftq_to_fetch CallerIfcCL is wired (standalone
-            # tests may not wire it)
-            if s.ftq_to_fetch.rdy.method is not None:
+            # tests may not wire it).  Check the resolved method net via
+            # the CallerPort's method reference rather than .rdy.method.
+            if s.ftq_to_fetch.method.method is not None:
                 rdy = s.ftq_to_fetch.rdy()
                 if rdy:
                     s.ftq_to_fetch(req)
@@ -504,7 +510,7 @@ class FTQCL(Component):
             Reads _pending_reset_state, _pending_squash, _pending_pop_tid,
             and _pending_insert directly (set by CalleeIfcCL methods).
             Clears flags after consuming them. up_ftq (@update_ff) runs
-            before this block and reads the same flags without clearing them.
+            after this block and commits _next_* to _state_*.
 
             Phase order:
               0. Initialize shadow registers from current state
@@ -665,6 +671,10 @@ class FTQCL(Component):
                     s._pending_push_to_fetch[tid] = False
                     _push_ftq_to_fetch(tid)
 
+        # Expose up_ftq_sm so parent components (e.g. BAC) can add
+        # cross-component scheduling constraints.
+        s.up_ftq_sm = up_ftq_sm
+
         # ------------------------------------------------------------------
         # _process_update_ff — resolve pending state updates
         # ------------------------------------------------------------------
@@ -722,16 +732,23 @@ class FTQCL(Component):
         # Scheduling constraints
         # ------------------------------------------------------------------
         # CalleeIfcCL methods set _pending_* flags. up_ftq_sm reads them
-        # and calls SM operations. up_ftq clears flags and writes FTQ regs.
-        # @update_once (up_ftq_sm) naturally runs before @update_ff (up_ftq)
-        # in PyMTL3's scheduler. Constraints ensure CalleeIfcCL methods run
-        # before up_ftq_sm in the same cycle so that pending flags are set
-        # before up_ftq_sm consumes them.
+        # and calls SM operations. up_ftq commits _next_* to _state_*.
+        # Constraints ensure CalleeIfcCL methods run before up_ftq_sm in
+        # the same cycle so pending flags are set before up_ftq_sm consumes
+        # them. CL scheduling runs @update_ff (up_ftq) before @update_once
+        # (up_ftq_sm), so up_ftq_sm reads the previously committed _state_*
+        # and writes _next_* for the next commit.
         s.add_constraints(
             M(s.insert) < U(up_ftq_sm),
+            M(s.insert.rdy) < U(up_ftq_sm),
             M(s.pop_head) < U(up_ftq_sm),
+            M(s.pop_head.rdy) < U(up_ftq_sm),
             M(s.squash) < U(up_ftq_sm),
+            M(s.squash.rdy) < U(up_ftq_sm),
             M(s.reset_state) < U(up_ftq_sm),
+            M(s.reset_state.rdy) < U(up_ftq_sm),
             M(s.clear_head_history) < U(up_ftq_sm),
+            M(s.clear_head_history.rdy) < U(up_ftq_sm),
             M(s.bac_to_ftq) < U(up_ftq_sm),
+            M(s.bac_to_ftq.rdy) < U(up_ftq_sm),
         )

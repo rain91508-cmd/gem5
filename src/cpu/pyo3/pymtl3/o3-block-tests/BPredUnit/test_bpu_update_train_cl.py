@@ -171,6 +171,7 @@ class TestBootstrap:
             f"expected target 0x{target_pc:x}, got 0x{final.bpu_predict_target:x}"
         )
         # Direct counter verification
+        print(f"DEBUG bootstrap final: counters[4095]={bpu.cpred.counters[4095]} counters[0]={bpu.cpred.counters[0]} ghr={bpu.cpred.ghr}")
         assert bpu.cpred.counters[4095] == 2, (
             f"expected counter[4095]=2, got {bpu.cpred.counters[4095]}"
         )
@@ -196,7 +197,9 @@ class TestCleanCommit:
             train_taken_cycle(bpu, pc=0, tid=0, target_pc=target_pc)
 
         # Direct counter verification (after one more tick to commit _next → state)
+        print(f"DEBUG before extra tick: counters[4095]={bpu.cpred.counters[4095]} counters[0]={bpu.cpred.counters[0]} ghr={bpu.cpred.ghr}")
         bpu.sim_tick()
+        print(f"DEBUG after extra tick:  counters[4095]={bpu.cpred.counters[4095]} counters[0]={bpu.cpred.counters[0]} ghr={bpu.cpred.ghr}")
         assert bpu.cpred.counters[4095] == 2, (
             f"expected counter[4095]=2 after bootstrap, got {bpu.cpred.counters[4095]}"
         )

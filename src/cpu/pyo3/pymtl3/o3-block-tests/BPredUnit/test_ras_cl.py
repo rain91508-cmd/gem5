@@ -69,21 +69,24 @@ class TestRASPush:
         ras.sim_tick()  # @update_once processes pending → _next_stack
         ras.sim_tick()  # @update_ff commits _next_stack → state
         # The address should be at the bottom of the stack (tos was 0 before push)
-        assert ras.stack[0][0] == addr
+        assert ras._state_stack[0][0] == addr
 
     def test_push_increments_tos(self):
         """Push should increment tos and used for the thread."""
         ras = make_ras()
-        assert ras.tos[0] == 0
-        assert ras.used[0] == 0
+        assert ras._state_reg_tos[0] == 0
+        assert ras._state_reg_used[0] == 0
         req = RASPushReq(
             ras_push_valid=True,
             ras_push_tid=0,
             ras_push_return_addr=0x1000,
         )
         ras.push_req(req)
-        assert ras.tos[0] == 1
-        assert ras.used[0] == 1
+        # Pending push is applied by @update_once, then committed by @update_ff
+        ras.sim_tick()
+        ras.sim_tick()
+        assert ras._state_reg_tos[0] == 1
+        assert ras._state_reg_used[0] == 1
 
     def test_push_allocates_checkpoint(self):
         """Push should allocate a checkpoint saving PRE-push state."""
@@ -210,9 +213,12 @@ class TestRASSquash:
             )
         )
         hist_idx = push_resp.ras_push_bb_idx
+        # Tick twice to commit the push to committed state
+        ras.sim_tick()
+        ras.sim_tick()
         # Verify state changed
-        assert ras.tos[0] == 1
-        assert ras.used[0] == 1
+        assert ras._state_reg_tos[0] == 1
+        assert ras._state_reg_used[0] == 1
         # Squash the push
         squash_req = RASSquashToReq(
             ras_squash_to_valid=True,
@@ -223,8 +229,8 @@ class TestRASSquash:
         ras.sim_tick()  # @update_once processes squash → _next_tos, _next_used
         ras.sim_tick()  # @update_ff commits _next_* → state
         # State should be restored to PRE-push
-        assert ras.tos[0] == 0
-        assert ras.used[0] == 0
+        assert ras._state_reg_tos[0] == 0
+        assert ras._state_reg_used[0] == 0
 
     def test_squash_undoes_younger_push_keeps_older(self):
         """Squash of a younger push should undo it but keep older pushes.
@@ -248,9 +254,12 @@ class TestRASSquash:
                 ras_push_return_addr=0x2000,
             )
         )
+        # Tick twice to commit both pushes
+        ras.sim_tick()
+        ras.sim_tick()
         # State: tos=2, used=2
-        assert ras.tos[0] == 2
-        assert ras.used[0] == 2
+        assert ras._state_reg_tos[0] == 2
+        assert ras._state_reg_used[0] == 2
         # Squash B (the younger push)
         squash_req = RASSquashToReq(
             ras_squash_to_valid=True,
@@ -261,8 +270,8 @@ class TestRASSquash:
         ras.sim_tick()  # @update_once processes squash → _next_tos, _next_used
         ras.sim_tick()  # @update_ff commits _next_* → state
         # State should be back to after Push A: tos=1, used=1
-        assert ras.tos[0] == 1
-        assert ras.used[0] == 1
+        assert ras._state_reg_tos[0] == 1
+        assert ras._state_reg_used[0] == 1
         # Pop should return A's address
         pop_resp = ras.pop_req(
             RASPopReq(
@@ -322,9 +331,12 @@ class TestRASCommit:
                 ras_push_return_addr=addr,
             )
         )
+        # Commit the push to state before recording pre-commit values
+        ras.sim_tick()
+        ras.sim_tick()
         # Record state before commit
-        tos_before = ras.tos[0]
-        used_before = ras.used[0]
+        tos_before = ras._state_reg_tos[0]
+        used_before = ras._state_reg_used[0]
         # Commit
         commit_req = RASCommitReq(
             ras_commit_valid=True,
@@ -335,5 +347,5 @@ class TestRASCommit:
         ras.sim_tick()  # @update_once processes commit → _next_ckpt
         ras.sim_tick()  # @update_ff commits _next_ckpt → state
         # State should be unchanged
-        assert ras.tos[0] == tos_before
-        assert ras.used[0] == used_before
+        assert ras._state_reg_tos[0] == tos_before
+        assert ras._state_reg_used[0] == used_before

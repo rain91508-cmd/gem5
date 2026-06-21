@@ -163,6 +163,8 @@ class BimodalCL(Component):
             """index = (pc >> inst_shift) % num_entries"""
             return (pc >> s._cfg_inst_shift) % s._cfg_num_entries
 
+        s._compute_index = _compute_index
+
         def _lookup_req_method(req):
             """Combinational lookup: read counter table, allocate checkpoint."""
             if not req.cPred_lookup_req_valid:

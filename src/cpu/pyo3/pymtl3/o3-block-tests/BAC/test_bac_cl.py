@@ -1160,13 +1160,6 @@ class TestSpecCrossCheckGaps:
         Spec reference: Section 2.3 — when FTQ becomes full mid-generation,
         the status change must be reflected in the tick() return value.
         """
-        # Absorb residual PyMTL3 global scheduler state from prior tests
-        # that fully elaborate a BAC (e.g. test_clear_states_requires_committed_pc).
-        # Without this warm-up, the scheduler may have stale DAG entries
-        # that cause the FTQFull transition to be missed.
-        _warmup = make_bac(_cfg_ftq_entries=2)
-        del _warmup
-
         from o3.interfaces.bpu_btb_ifc import BTBAccessResp
         from o3.interfaces.bpu_predict_ifc import BPUPredictResp
 

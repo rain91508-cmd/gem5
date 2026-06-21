@@ -950,22 +950,29 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
 
         # Track BTB update calls
         btb_update_count = [0]
-        original_update = bpu.btb.update_req
+        original_update = bpu.btb.update_req.method
 
         def counting_update(req):
             btb_update_count[0] += 1
             return original_update(req)
 
-        bpu.btb.update_req = counting_update
+        # Patch the CallerPort's cached method so that BPredUnitCL's
+        # btb_update_req calls our wrapper. After elaboration the
+        # CallerPort stores a copy of the CalleePort method.
+        bpu.btb_update_req.method.method = counting_update
 
-        # Commit both entries
+        # Commit both entries. The FSM processes one history entry per
+        # cycle and release_head is deferred by StorageManager, so the
+        # older call is handled on the first tick and the return on the
+        # next tick.
         update_req = BPUUpdateReq(
             bpu_update_valid=True,
             bpu_update_bb_idx=resp2.bpu_predict_bb_idx,
             bpu_update_tid=0,
         )
         bpu.update_req(update_req)
-        bpu.sim_tick()
+        bpu.sim_tick()  # call entry committed; BTB update counted
+        bpu.sim_tick()  # return entry committed; BTB update skipped
 
         # Only the call should trigger a BTB update, not the return
         assert btb_update_count[0] == 1
@@ -1000,13 +1007,14 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
 
         # Track BTB update calls
         btb_update_count = [0]
-        original_update = bpu.btb.update_req
+        original_update = bpu.btb.update_req.method
 
         def counting_update(req):
             btb_update_count[0] += 1
             return original_update(req)
 
-        bpu.btb.update_req = counting_update
+        # Patch the CallerPort's cached method (see return test above).
+        bpu.btb_update_req.method.method = counting_update
 
         # Commit the entry
         update_req = BPUUpdateReq(
@@ -1043,13 +1051,14 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
 
         # Track BTB update calls
         btb_update_count = [0]
-        original_update = bpu.btb.update_req
+        original_update = bpu.btb.update_req.method
 
         def counting_update(req):
             btb_update_count[0] += 1
             return original_update(req)
 
-        bpu.btb.update_req = counting_update
+        # Patch the CallerPort's cached method (see return test above).
+        bpu.btb_update_req.method.method = counting_update
 
         # Commit the entry
         update_req = BPUUpdateReq(

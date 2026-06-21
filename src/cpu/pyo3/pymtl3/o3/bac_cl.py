@@ -740,9 +740,11 @@ class BACCL(Component):
 
             tid = req.bac_resteer_req_tid
 
-            # Priority 4 guard: skip if already Squashing (BAC Block Spec Section 2.2)
-            # Read from next-state to see same-cycle changes
-            if s._next_bacStatus[tid] == BACStatus.Squashing:
+            # Priority 4 guard: skip if already Squashing (BAC Block Spec Section 2.2).
+            # Use get_status() so that a resteer buffered in this cycle through
+            # _pending_squash_status (R19 compliance) is visible to a second
+            # resteer in the same cycle.
+            if s.get_status(tid) == BACStatus.Squashing:
                 return _make_resteer_resp()
             new_pc = req.bac_resteer_req_pc
 
@@ -952,6 +954,16 @@ class BACCL(Component):
         # Expose update blocks for mock sim_tick/sim_reset
         s.up_tick = up_tick
         s.up_bac = up_bac
+
+        # Cross-component scheduling constraint: BAC's up_tick calls FTQ's
+        # bac_to_ftq (via CallerIfcCL) to buffer inserts. FTQ's up_ftq_sm
+        # must run after up_tick in the same cycle so that the buffered
+        # insert is processed immediately. Without this constraint the
+        # scheduler may run up_ftq_sm before up_tick, delaying the insert
+        # by one cycle and causing intermittent FTQFull detection failures.
+        s.add_constraints(
+            U(s.up_tick) < U(s.ftq.up_ftq_sm),
+        )
 
     # ------------------------------------------------------------------
     # Trace helpers

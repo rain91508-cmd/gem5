@@ -341,18 +341,23 @@ class GshareCL(Component):
             for tid in range(s.cfg_num_threads):
                 s._next_ghr[tid] = s.ghr[tid]
 
-            # 2. Process all pending operations in order: update_hist → train → squash_to
+            # 2. Process all pending operations in order: update_hist →
+            # squash_to → train.  squash_to must run before train because
+            # train(squashed=True) replays the correct direction on top of
+            # the restored GHR, and train(squashed=False) trains the
+            # predictor using the predict-time checkpoint GHR and then
+            # replays the actual outcome.
             for i in range(s._pending_update_hist_count):
                 s._do_update_hist(s._pending_update_hist_req[i])
             s._pending_update_hist_count = 0
 
-            for i in range(s._pending_train_count):
-                s._do_train(s._pending_train_req[i], i)
-            s._pending_train_count = 0
-
             for i in range(s._pending_squash_to_count):
                 s._do_squash_to(s._pending_squash_to_req[i], i)
             s._pending_squash_to_count = 0
+
+            for i in range(s._pending_train_count):
+                s._do_train(s._pending_train_req[i], i)
+            s._pending_train_count = 0
 
         s.up_process = up_process
 
@@ -389,7 +394,7 @@ class GshareCL(Component):
                     s.counters[i] = s._next_counters[i]
                 for tid in range(s.cfg_num_threads):
                     s.ghr[tid] = s._next_ghr[tid]
-                # NOTE: Layer 5 MUST NOT clear pending counts here.
+                # NOTE: Layer 5 (@update_ff) MUST NOT clear pending counts here.
                 # Layer 4 (@update_once) already handles clearing them
                 # after processing.  Clearing here would destroy pending
                 # operations set by CalleeIfcCL methods between ticks, since

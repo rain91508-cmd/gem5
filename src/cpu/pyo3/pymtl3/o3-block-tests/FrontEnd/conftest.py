@@ -67,18 +67,34 @@ def make_frontend(**kwargs):
     from o3.frontend_cl import FrontendCL
     
     defaults = {
-        "max_threads": 1,
-        "fetch_width": 8,
-        "decode_width": 8,
-        "rename_width": 8,
-        "ftq_entries": 8,
-        "fetch_queue_size": 32,
-        "fetch_buffer_size": 16,
-        "cache_blk_size": 64,
-        "preload_buf_size": 16,
-        "decode_rename_buf_size": 16,
+        "cfg_max_threads": 1,
+        "cfg_fetch_width": 8,
+        "cfg_decode_width": 8,
+        "cfg_rename_width": 8,
+        "cfg_ftq_entries": 8,
+        "cfg_fetch_queue_size": 32,
+        "cfg_fetch_buffer_size": 16,
+        "cfg_cache_blk_size": 64,
+        "cfg_preload_buf_size": 16,
+        "cfg_decode_rename_buf_size": 16,
     }
-    defaults.update(kwargs)
+    # Map legacy parameter names (used by existing tests) to cfg_* names.
+    legacy_to_cfg = {
+        "max_threads": "cfg_max_threads",
+        "fetch_width": "cfg_fetch_width",
+        "decode_width": "cfg_decode_width",
+        "rename_width": "cfg_rename_width",
+        "ftq_entries": "cfg_ftq_entries",
+        "fetch_queue_size": "cfg_fetch_queue_size",
+        "fetch_buffer_size": "cfg_fetch_buffer_size",
+        "cache_blk_size": "cfg_cache_blk_size",
+        "preload_buf_size": "cfg_preload_buf_size",
+        "decode_rename_buf_size": "cfg_decode_rename_buf_size",
+    }
+    mapped_kwargs = {}
+    for key, value in kwargs.items():
+        mapped_kwargs[legacy_to_cfg.get(key, key)] = value
+    defaults.update(mapped_kwargs)
     fe = FrontendCL(**defaults)
     fe.apply(DefaultPassGroup())
     fe.sim_reset()

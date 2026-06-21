@@ -241,6 +241,13 @@ class RASCL(Component):
             cur_tos = s._pending_tos[tid]
             cur_used = s._pending_used[tid]
 
+            # Adjust for any pending pushes from this cycle (same-cycle
+            # multiple pushes must see the previously buffered push).
+            for i in range(s._pending_push_count):
+                if s._pending_push_tid[i] == tid:
+                    cur_tos = s._pending_push_new_tos[i]
+                    cur_used = s._pending_push_new_used[i]
+
             # Pre-compute new tos/used
             new_tos = (cur_tos + 1) % cfg_depth
             new_used = cur_used + 1
@@ -276,7 +283,7 @@ class RASCL(Component):
             """
             tid = req.ras_pop_tid
 
-            # Read from pending next-state wires, adjusted for same-cycle pushes
+            # Read from pending next-state wires, adjusted for same-cycle ops
             cur_tos = s._pending_tos[tid]
             cur_used = s._pending_used[tid]
 
@@ -285,6 +292,12 @@ class RASCL(Component):
                 if s._pending_push_tid[i] == tid:
                     cur_tos = (cur_tos + 1) % cfg_depth
                     cur_used += 1
+
+            # Adjust for any pending pops already buffered this cycle
+            for i in range(s._pending_pop_count):
+                if s._pending_pop_tid[i] == tid:
+                    cur_tos = s._pending_pop_new_tos[i]
+                    cur_used -= 1
 
             if cur_used == 0:
                 return _make_pop_resp(0, True, 0)

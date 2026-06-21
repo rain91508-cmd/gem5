@@ -651,7 +651,7 @@ class FetchCL(Component):
             # Dispatch FTQ clear_head_history requests (Fetch Block Spec Section 3.2)
             # Spec change 3/8: clear_head_history before popHead on correctly predicted targets
             for tid in range(s._cfg_max_threads):
-                if s._pending_ftq_clear_head_history[tid] and s.ftq_clear_head_history.rdy():
+                if s._pending_ftq_clear_head_history[tid] and s.ftq_clear_head_history.rdy(tid):
                     s._do_ftq_clear_head_history(tid)
                     s._pending_ftq_clear_head_history[tid] = False
 
