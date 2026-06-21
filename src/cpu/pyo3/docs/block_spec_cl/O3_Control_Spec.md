@@ -107,7 +107,7 @@ State added by Rename:
   ├── renamedDestIdx[] (new physical register IDs from FreeList allocation)
   ├── prevDestIdx[]    (previous physical mapping for commit reclamation)
   ├── readySrcIdx[]    (source readiness from Scoreboard query — Scoreboard is in Execution)
-  └── historyBuffer    (RenameHistory entry: seqNum, archReg, newPhysReg, prevPhysReg)
+  └── ROB walk record  (seqNum, archReg, newPhysReg, prevPhysReg; gem5 keeps these in a RenameHistory buffer, but this spec stores them in ROB entries)
 
 State consumed by Commit:
   ├── isSquashed()     (set by ROB during squash)
@@ -176,6 +176,19 @@ The ROB supports these operations:
 - **WB update** (Writeback): mark instruction complete
 - **Squash** (Commit): invalidate all entries younger than squash point
 - **ROB walk** (Rename): sequential read for squash recovery
+
+**ROB → Commit outputs.** These per-thread or head-selected signals feed the commit stage and the backward control bus:
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `rob_head_inst` | DynInstWidth | Head instruction payload of the selected thread |
+| `rob_head_valid` / `rob_head_ready` | 1 each | Head exists / head can commit |
+| `rob_head_valid_per_thread[MaxThreads]` / `rob_head_ready_per_thread[MaxThreads]` | MaxThreads each | Per-thread head status for SMT commit arbitration |
+| `rob_retire_count_actual` | log2(commitWidth+1) | Number of entries actually retired |
+| `rob_squash_done[MaxThreads]` | MaxThreads | Squash walk complete per thread |
+| `rob_free_entries[MaxThreads]` | log2(ROBSize+1) × MaxThreads | Per-thread free entries |
+| `rob_is_empty[MaxThreads]` | MaxThreads | Per-thread structural empty |
+| `rob_entries_changed[MaxThreads]` | MaxThreads | Drives `bc_used_rob` on the backward bus |
 
 ---
 
@@ -264,27 +277,27 @@ For each squash, Commit validates the squash sequence number (must be older than
 
 When a squash occurs, the control subsystem must restore the RenameMap to the correct pre-squash state and reclaim squashed physical registers. This is a multi-stage process:
 
-**Stage 1 — Rename undoes mappings (immediate):**
+**Stage 1 — Rename undoes mappings and records squashed registers (immediate):**
 
-In gem5, Rename walks its `historyBuffer` (newest-first list of `RenameHistory` entries). For every instruction with `seqNum > squashedSeqNum`:
+Rename walks the ROB from the squash point toward the tail. For every instruction with `seqNum > squashedSeqNum`:
 ```
 renameMap->setEntry(archReg, prevPhysReg)   // restore old mapping
 scoreboard->setReg(newPhysReg)              // mark as ready (Scoreboard in Execution)
 freeingInProgress.push(newPhysReg)          // defer free list update
 ```
 
-In the HW block spec, Rename walks the ROB instead (the ROB entries carry the equivalent `physDestReg`, `prevPhysReg`, `flatDestReg` fields).
+The register-reclaim records are written into a per-thread `freeingInProgress` buffer. In this spec the buffer is physically located in **Commit**; Rename populates it via the `cmt_fip_write_*` interface, and Commit drains it to the FreeList via `cmt_fl_free_req_*` when the squash is complete.
 
 **Stage 2 — ROB marks instructions as squashed (multi-cycle):**
 
 Commit calls `rob->squash(squashedSeqNum, tid)`. The ROB walks from tail toward head, marking each instruction with `seqNum > squashedSeqNum` as squashed. This can take multiple cycles if `squashWidth` limits throughput.
 
-**Stage 3 — Rename frees registers after ROB finishes (delayed):**
+**Stage 3 — Commit frees registers after ROB finishes (delayed):**
 
-When the ROB signals `robSquashing = false`, Rename drains `freeingInProgress` into the FreeList:
+When the ROB signals `robSquashing = false`, Commit clears its internal `squash_in_progress[tid]` flag and drains that thread's `freeingInProgress` buffer into the FreeList:
 ```
 for each reg in freeingInProgress[tid]:
-    freeList->addReg(reg)
+    cmt_fl_free_req_valid[]  // push reg to FreeList
 freeingInProgress[tid].clear()
 ```
 
@@ -296,17 +309,14 @@ As squashed instructions reach the ROB head, Commit silently retires them (remov
 
 ### 3.5 Normal Commit-Time Register Reclamation
 
-Separately from squashes, when instructions commit normally, the old physical register (`prevPhysReg`) is freed:
+Separately from squashes, when instructions commit normally, Commit frees the old physical register (`prevPhysReg`) directly:
 
 ```
 Commit::commitHead():
     for each dest register:
         renameMap->setEntry(flatDestReg, physDestReg)  // architectural update
+        cmt_fl_free_req_valid[]  // push prevPhysReg to FreeList
     rob->retireHead(tid)
-
-Rename::removeFromHistory():
-    for each committed instruction:
-        freeList->addReg(prevPhysReg)  // reclaim old physical register
 ```
 
 This is how the FreeList is replenished during normal operation — each committed instruction frees the physical register that was displaced by its destination rename.

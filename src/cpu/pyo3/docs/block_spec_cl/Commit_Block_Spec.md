@@ -1,0 +1,526 @@
+# Commit Block — Block Specification
+
+> **Parent spec:** [O3_Control_Spec.md](O3_Control_Spec.md)  
+> **Top spec:** [HW_Friendly_O3_Architecture_Spec.md](../top_spec/HW_Friendly_O3_Architecture_Spec.md)  
+> **Sibling specs:** [Rename_Block_Spec.md](Rename_Block_Spec.md), [RenameMap_Block_Spec.md](RenameMap_Block_Spec.md), [FreeList_Block_Spec.md](FreeList_Block_Spec.md)  
+> **gem5 reference:** `src/cpu/o3/commit.hh`, `src/cpu/o3/commit.cc`
+
+---
+
+## 1. Interfaces and Signals
+
+Notation:
+
+- `N_commit = commitWidth × MaxDestRegs`
+- `N_free   = MaxWidth × MaxDestRegs`
+- `N_fip    = SquashWidth × MaxDestRegs`
+
+All combinational signals are resolved within one CL cycle (`@update_once` or direct wire). Registered signals are latched at the cycle boundary (`@update_ff`).
+
+### 1.1 IEW → Commit: `iew_to_commit` (Registered, 1-cycle)
+
+Carries only squash/redirect information. Instruction completion is written directly into the ROB by the writeback path.
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `ic_squash[MaxThreads]` | MaxThreads | Squash request valid |
+| `ic_mispredict_inst[MaxThreads]` | BranchInfoWidth | Non-null for branch mispredict; null for memory violation |
+| `ic_next_pc[MaxThreads]` | PCStateWidth | Corrected PC after squash |
+| `ic_squash_seqnum[MaxThreads]` | SeqNumWidth | Squash all instructions younger than this |
+| `ic_include_squash_inst[MaxThreads]` | MaxThreads | If true, include the squashing instruction in the squash |
+| `ic_branch_taken[MaxThreads]` | MaxThreads | Actual branch direction (mispredict only) |
+
+### 1.2 Commit ↔ ROB (Combinational)
+
+| Signal | Width | Direction | Description |
+|--------|-------|-----------|-------------|
+| `rob_read_head_req` | 1 | Commit → ROB | Read head of selected thread |
+| `rob_read_head_thread` | ThreadIdWidth | Commit → ROB | Thread for head read |
+| `rob_head_valid` | 1 | ROB → Commit | ROB is not empty for the queried thread |
+| `rob_head_ready` | 1 | ROB → Commit | Head instruction can commit (`canCommit` set, not squashed) |
+| `rob_head_inst` | DynInstWidth | ROB → Commit | Head instruction data |
+| `rob_retire_req` | 1 | Commit → ROB | Retire head entry |
+| `rob_retire_thread` | ThreadIdWidth | Commit → ROB | Thread for retire |
+| `rob_retire_count` | log2(commitWidth+1) | Commit → ROB | Number of entries to retire (0..commitWidth) |
+| `rob_squash_req` | 1 | Commit → ROB | Squash request |
+| `rob_squash_thread` | ThreadIdWidth | Commit → ROB | Thread for squash |
+| `rob_squash_seqnum` | SeqNumWidth | Commit → ROB | Squash boundary (younger entries removed) |
+| `rob_find_req` | 1 | Commit → ROB | Find instruction by seqNum |
+| `rob_find_thread` | ThreadIdWidth | Commit → ROB | Thread for find |
+| `rob_find_seqnum` | SeqNumWidth | Commit → ROB | SeqNum to locate |
+| `rob_find_inst` | DynInstWidth | ROB → Commit | Found instruction (used for `bc_squash_inst`) |
+| `rob_clear_can_commit_req` | 1 | Commit → ROB | Clear `canCommit` on head entry for non-spec scheduling |
+| `rob_clear_can_commit_thread` | ThreadIdWidth | Commit → ROB | Thread for clear |
+| `rob_free_entries[MaxThreads]` | log2(ROBSize+1) | ROB → Commit | Per-thread free ROB entries |
+| `rob_is_empty[MaxThreads]` | MaxThreads | ROB → Commit | Structural ROB empty (no store guards) |
+| `rob_squash_done[MaxThreads]` | MaxThreads | ROB → Commit | ROB squash walk complete |
+
+### 1.3 Commit ↔ RenameMap (Combinational)
+
+| Signal | Width | Direction | Description |
+|--------|-------|-----------|-------------|
+| `cmt_map_set_req_valid[N_commit]` | N_commit | Commit → RenameMap | Per-destination committed mapping valid |
+| `cmt_map_arch_reg[N_commit]` | RegIdWidth × N_commit | Commit → RenameMap | Architectural destination register |
+| `cmt_map_phys_reg[N_commit]` | PhysRegIdWidth × N_commit | Commit → RenameMap | Physical register that becomes architectural |
+| `cmt_map_is_commit` | 1 | Commit → RenameMap | Global cycle qualifier: when asserted, both speculative and architectural maps are updated |
+| `cmt_map_set_ack` | 1 | RenameMap → Commit | Single accept for the whole commit bundle |
+
+### 1.4 Commit ↔ FreeList (Combinational)
+
+| Signal | Width | Direction | Description |
+|--------|-------|-----------|-------------|
+| `cmt_fl_free_req_valid[N_free]` | N_free | Commit → FreeList | Per-slot reclamation request |
+| `cmt_fl_free_phys_reg[N_free]` | PhysRegIdWidth × N_free | Commit → FreeList | Physical register to free (class derived from `classValue()`) |
+
+Reclamation is fire-and-forget. FreeList registers the freed entries at the cycle boundary; they are available for Rename allocation in the next cycle.
+
+> **Note:** This block implements the direct Commit→FreeList reclamation path used by gem5. Some parent-spec text describes an older indirect path via Rename; that path is not used here.
+
+### 1.5 Rename → Commit: `freeingInProgress` Population (Combinational)
+
+During squash recovery Rename walks the ROB and pushes squashed instructions' newly allocated physical registers into the per-thread `freeingInProgress` FIFO owned by Commit.
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `cmt_fip_write_valid[N_fip]` | N_fip | Per-slot valid for FIP push |
+| `cmt_fip_write_phys_reg[N_fip]` | PhysRegIdWidth × N_fip | Physical register (`newPhysReg`) to push |
+| `cmt_fip_write_thread` | ThreadIdWidth | Target thread (all slots in one cycle target the same thread) |
+
+### 1.6 Backward Control Bus Produced by Commit (Combinational)
+
+#### To Fetch / BAC
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `bc_commit_pc[MaxThreads]` | PCStateWidth | Corrected next PC after squash |
+| `bc_mispredict_inst[MaxThreads]` | BranchInfoWidth | Mispredicting branch info (branch mispredict only) |
+| `bc_squash_inst[MaxThreads]` | SquashInfoWidth | Instruction causing the IEW-originated squash (branch mispredict, memory violation, etc.); invalid for trap/TC squashes |
+| `bc_done_seqnum[MaxThreads]` | SeqNumWidth | Latest retired or squashed seqNum |
+| `bc_branch_taken[MaxThreads]` | MaxThreads | Actual branch direction |
+| `bc_interrupt_pending[MaxThreads]` | MaxThreads | Interrupt is pending |
+| `bc_clear_interrupt[MaxThreads]` | MaxThreads | Acknowledge/clear interrupt |
+| `bc_trap_pending[MaxThreads]` | MaxThreads | Trap is pending |
+
+#### To Rename
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `bc_rename_squash[MaxThreads]` | MaxThreads | Squash signal |
+| `bc_rename_commit_seqnum[MaxThreads]` | SeqNumWidth | Last committed seqNum (valid when `bc_rename_squash` is deasserted) |
+| `bc_rename_squash_seqnum[MaxThreads]` | SeqNumWidth | Squash boundary seqNum (valid when `bc_rename_squash` is asserted) |
+| `bc_rename_rob_squashing[MaxThreads]` | MaxThreads | ROB is actively squashing |
+| `bc_free_rob_entries[MaxThreads]` | log2(ROBSize+1) | Available ROB entries |
+| `bc_rob_empty[MaxThreads]` | MaxThreads | Single-cycle pulse: four-way conjunction (Section 3.6) |
+| `bc_used_rob[MaxThreads]` | MaxThreads | ROB entry count changed this cycle |
+
+#### To IEW / IQ
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `bc_iew_squash[MaxThreads]` | MaxThreads | Squash signal |
+| `bc_iew_rob_squashing[MaxThreads]` | MaxThreads | ROB is actively squashing |
+| `bc_non_spec_seqnum[MaxThreads]` | SeqNumWidth | Release non-speculative instruction for issue |
+| `bc_strictly_ordered[MaxThreads]` | MaxThreads | Strictly-ordered instruction commit |
+| `bc_strictly_ordered_load[MaxThreads]` | StrictOrderedLoadWidth | Strictly-ordered load replay info |
+| `bc_serialize_after_active[MaxThreads]` | MaxThreads | `SerializeAfter` instruction is at ROB head |
+
+#### To Decode (Frontend)
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `bc_decode_squash[MaxThreads]` | MaxThreads | Squash signal for Decode |
+
+### 1.7 IEW → Commit: `iew_has_stores_to_wb` (Combinational)
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `iew_has_stores_to_wb[MaxThreads]` | MaxThreads | IEW/LSQ has stores pending D-cache writeback. Dedicated point-to-point wire, not a backward-bus broadcast. |
+
+### 1.8 CPU Control Interface
+
+| Signal | Width | Direction | Timing | Description |
+|--------|-------|-----------|--------|-------------|
+| `cpu_drain_req` | 1 | CPU → Commit | Level | Request pipeline drain |
+| `cpu_drain_resume` | 1 | CPU → Commit | Pulse | Resume after drain |
+
+### 1.9 Interrupt Controller Interface (Optional, Full-System)
+
+| Signal | Width | Direction | Description |
+|--------|-------|-----------|-------------|
+| `int_controller_pending[MaxThreads]` | MaxThreads | Interrupt controller has a pending interrupt |
+| `int_controller_get[MaxThreads]` | FaultWidth | Pending interrupt fault object |
+| `int_controller_clear[MaxThreads]` | MaxThreads | Acknowledge/clear pending interrupt |
+| `int_process[MaxThreads]` | MaxThreads | Commit → CPU: take the pending interrupt (maps to `cpu->processInterrupts()`) |
+
+---
+
+## 2. Internal Data Structures
+
+### 2.1 Per-Thread State
+
+| Variable | Type | Description |
+|----------|------|-------------|
+| `commitStatus[tid]` | enum | `Running`, `ROBSquashing`, `TrapPending`, `SquashAfterPending` |
+| `pc[tid]` | PCStateWidth | Commit PC (updated to head instruction's PC before `commitHead`) |
+| `youngestSeqNum[tid]` | SeqNumWidth | Youngest valid instruction in ROB |
+| `lastCommitedSeqNum[tid]` | SeqNumWidth | SeqNum of last committed instruction (used when ROB is empty during squash) |
+| `trapInFlight[tid]` | 1 | Trap event has been scheduled |
+| `trapPending[tid]` | 1 | Trap is pending (drives `bc_trap_pending`) |
+| `committedStores[tid]` | 1 | Register: set when a store/atomic commits, cleared at tick start |
+| `checkEmptyROB[tid]` | 1 | Combinational pulse: evaluate `bc_rob_empty` this cycle |
+| `changedROBNumEntries[tid]` | 1 | ROB entry count changed this cycle |
+| `squashAfterSeqNum[tid]` | SeqNumWidth | Buffered seqNum for `squashAfter` phase 2 |
+| `squashAfterPC[tid]` | PCStateWidth | Buffered PC for `squashAfter` phase 2 |
+| `noSquashFromTC[tid]` | 1 | Suppress TC squash during trap critical section |
+| `fip_fifo[tid]` | FIFO | `freeingInProgress` buffer of physical registers |
+
+### 2.2 Global State
+
+| Variable | Type | Description |
+|----------|------|-------------|
+| `interrupt[MaxThreads]` | FaultWidth | Captured interrupt fault (thread-0 only in gem5; per-thread in SMT extension) |
+| `canHandleInterrupts[MaxThreads]` | MaxThreads | True when last committed instruction is not a delayed-commit microop |
+| `avoidQuiesceLiveLock[MaxThreads]` | MaxThreads | Force `squashAfter` on next interrupt enable after a dropped interrupt |
+| `drainPending` | 1 | CPU has requested drain |
+| `drainImminent` | 1 | Drain boundary reached; disables interrupts |
+| `wroteToTimeBuffer` | 1 | Activity flag: backward bus was driven this cycle |
+
+### 2.3 `freeingInProgress` FIFO
+
+Per-thread FIFO that holds physical registers to be reclaimed after a squash.
+
+| Property | Value |
+|----------|-------|
+| Entry width | PhysRegIdWidth |
+| Depth | `ROBSize × MaxDestRegs` (worst case) |
+| Write port | `N_fip` slots per cycle from Rename |
+| Read port | Shares `N_free` FreeList reclamation slots with commit-time frees |
+
+Commit-time frees have priority; remaining slots drain the FIFO. A minimum reservation of `MaxDestRegs` slots for FIP drain is recommended when the FIFO is non-empty.
+
+### 2.4 SMT Commit Arbiter
+
+| Policy | Description |
+|--------|-------------|
+| `RoundRobin` | Rotating priority list; selected thread moved to back |
+| `OldestReady` | Select thread with smallest head seqNum among ready heads |
+
+Only one thread receives the full `commitWidth` per cycle. Exiting threads have highest priority.
+
+---
+
+## 3. Functionalities
+
+### 3.1 Per-Cycle Outline
+
+```
+tick():
+  clear per-cycle flags (committedStores, checkEmptyROB, ...)
+  propagateInterrupt()                       # optional full-system
+  processSquashSources()                     # trap > TC > squashAfter > IEW
+  continueROBSquash()
+  if not all threads in ROBSquashing:
+      commitInsts()
+  broadcastBackwardBus()
+```
+
+### 3.2 `commitInsts()` Loop
+
+Up to `commitWidth` instructions are attempted for the selected thread. Each iteration:
+
+1. Select thread via SMT policy (latched for the whole loop).
+2. Check/handle pending interrupt.
+3. Read ROB head.
+4. Update `pc[tid]` to head instruction's PC.
+5. If the head is a `SerializeAfter` instruction and is not yet committed this cycle, assert `bc_serialize_after_active[tid]`.
+6. If head is squashed, silently retire it and **continue**.
+7. If head requires a functional unit not present in the FU pool, raise a machine-check exception and **break**.
+8. Call `commitHead(head_inst, inst_num)`.
+9. If `commitHead` returns false, **break** the loop.
+
+### 3.3 `commitHead()` Return Cases
+
+| Condition | Return | Effect |
+|-----------|--------|--------|
+| Head not executed and non-speculative | `false` | Schedule via `bc_non_spec_seqnum`; break |
+| Head has fault but guard not met | `false` | Wait for stores / no-commits-yet; break |
+| Head has fault and guard met | `false` | Process trap; break |
+| Normal executed, fault-free | `true` | Commit; continue loop |
+
+Guard for non-spec and fault paths: `inst_num == 0` **and** `!iew_has_stores_to_wb[tid]`.
+
+### 3.4 Normal Commit Actions
+
+For each committed instruction:
+
+1. **RenameMap update**: for each destination `d`, drive `cmt_map_set_req_valid` with `arch_reg = flattenedDestIdx(d)`, `phys_reg = renamedDestIdx(d)`; assert `cmt_map_is_commit`.
+2. **MiscReg / CSR update**: if the instruction writes architectural CSRs, `updateMiscRegs(head_inst)`.
+3. **FreeList reclamation**: for each destination `d` where `newPhysReg != prevPhysReg`, push `prevPhysReg` to FreeList via `cmt_fl_free_req_valid`.
+4. **ROB retire**: advance head pointer by the number of committed entries.
+5. **Broadcast**: `bc_done_seqnum[tid] = head_inst.seqNum`.
+6. **Store flag**: if store/atomic, `committedStores[tid] = 1`.
+7. **Interrupt gating**: `canHandleInterrupts[tid] = !head_inst.isDelayedCommit()`.
+8. **PC advance**: `advancePC(pc[tid], head_inst)`.
+9. **SerializeAfter / drain / live-lock check**:
+   - If `head_inst.isSerializeAfter()` or a drain boundary is reached, call `squashAfter(tid, head_inst)`.
+   - If `avoidQuiesceLiveLock[tid]` is set, no interrupt is pending, and the instruction reaches an interrupt-enable boundary, call `squashAfter(tid, head_inst)`.
+
+> **Scope note:** Simulation-only bookkeeping (`commitTick`, performance probes, checker notifications, HTM nesting counters) is intentionally omitted from this CL block. Hardware transactional memory (HTM) is out of scope here.
+
+### 3.5 Non-Speculative Instruction Handling
+
+When the ROB head is non-executed and non-speculative (barrier, store-conditional, atomic, strictly-ordered load):
+
+```
+if inst_num == 0 && !iew_has_stores_to_wb[tid]:
+    bc_non_spec_seqnum[tid] = head_inst.seqNum
+    clear canCommit on ROB head
+    if strictly-ordered load:
+        bc_strictly_ordered[tid] = 1
+        bc_strictly_ordered_load[tid] = load_info
+    return false
+else:
+    return false   # break and retry next cycle
+```
+
+### 3.6 Fault and Trap Handling
+
+When the ROB head carries a fault and the guard (`inst_num == 0 && !iew_has_stores_to_wb[tid]`) is met:
+
+1. Mark head completed.
+2. Execute `cpu_trap(tid, fault)` to update ISA state.
+3. Set `noSquashFromTC[tid]` during the critical section.
+4. Schedule `processTrapEvent` after `trapLatency` cycles (or `syscallRetryLatency` for `SyscallRetryFault`); set `trapInFlight[tid]` and `trapPending[tid]`.
+5. `commitStatus[tid] = TrapPending`.
+6. `bc_trap_pending[tid] = 1`.
+7. Return false.
+
+When `processTrapEvent` fires:
+
+- `trapSquash[tid] = 1`.
+- Next cycle `commit()` calls `squashFromTrap()` → `squashAll(tid)`.
+
+### 3.7 Squash Initiation
+
+Processed at the start of each cycle in priority order:
+
+1. `trapSquash[tid]`
+2. `tcSquash[tid]`
+3. `commitStatus[tid] == SquashAfterPending`
+4. `ic_squash[tid]` (IEW-originated)
+
+For IEW squashes (branch mispredicts, memory violations, etc.):
+
+```
+if ic_squash[tid] && commitStatus[tid] != TrapPending
+   && ic_squash_seqnum[tid] <= youngestSeqNum[tid]:
+    squashed_inst = ic_squash_seqnum[tid]
+    if ic_include_squash_inst[tid]:
+        squashed_inst -= 1
+    youngestSeqNum[tid] = squashed_inst
+    rob_squash_req = 1; rob_squash_seqnum = squashed_inst
+    bc_commit_pc[tid] = ic_next_pc[tid]
+    bc_squash_inst[tid] = rob_find_inst(tid, squashed_inst)   # set for every IEW squash
+    if ic_mispredict_inst[tid] valid:
+        bc_mispredict_inst[tid] = ic_mispredict_inst[tid]
+        bc_branch_taken[tid] = ic_branch_taken[tid]
+    bc_squash[tid] = 1
+    bc_rob_squashing[tid] = 1
+    bc_done_seqnum[tid] = squashed_inst
+    commitStatus[tid] = ROBSquashing
+```
+
+`trapSquash` and `tcSquash` call `squashAll(tid)`, which uses `lastCommitedSeqNum[tid]` if the ROB is empty, otherwise `rob_head_seqnum - 1`. They do **not** drive `bc_squash_inst`.
+
+### 3.8 `squashAfter` Two-Phase Handling
+
+When a `SerializeAfter` instruction or drain boundary is detected at the ROB head:
+
+- **Phase 1 (cycle N):** commit the instruction normally, then `commitStatus[tid] = SquashAfterPending` and buffer `(seqNum, PC)` in `squashAfterSeqNum[tid]` / `squashAfterPC[tid]`.
+- **Phase 2 (cycle N+1):** `squashFromSquashAfter(tid)` calls `squashAll(tid)`, drives `bc_squash_inst[tid]` valid from the buffered instruction, and transitions to `ROBSquashing`.
+
+### 3.9 `emptyROB` Four-Way Conjunction
+
+`bc_rob_empty[tid]` is a single-cycle pulse asserted only when all four conditions hold in the same cycle:
+
+1. `checkEmptyROB[tid] == 1` (set when `changedROBNumEntries[tid]` is true and `rob_is_empty[tid]`, or on the falling edge of `iew_has_stores_to_wb[tid]` while empty and no store committed)
+2. `rob_is_empty[tid] == 1`
+3. `iew_has_stores_to_wb[tid] == 0`
+4. `committedStores[tid] == 0`
+
+`checkEmptyROB[tid]` is cleared after evaluation; it never persists across cycles.
+
+### 3.10 `freeingInProgress` Drain
+
+When `commitStatus[tid] != ROBSquashing`:
+
+```
+num_commit_frees = count of prevPhysReg freed by normal commit
+budget = N_free - num_commit_frees
+pop up to budget entries from fip_fifo[tid]
+assign each to remaining cmt_fl_free_req_valid slots
+```
+
+If `budget` would be zero, reserve at least `MaxDestRegs` slots for FIP drain to guarantee forward progress.
+
+### 3.11 Interrupt Handling
+
+At cycle start, capture pending interrupt. Before each `commitHead` attempt:
+
+```
+if interrupt[tid].valid && canHandleInterrupts[tid] && all_threads_rob_empty_guard:
+    noSquashFromTC[tid] = 1
+    processInterrupt(tid)                  # consumes int_controller_get; clears interrupt to NoFault
+    noSquashFromTC[tid] = 0
+    bc_clear_interrupt[tid] = 1
+    generateTrapEvent(tid, NoFault)        # original interrupt already consumed
+    trapPending[tid] = 1
+    commitStatus[tid] = TrapPending
+    break
+```
+
+`all_threads_rob_empty_guard` is true when every thread's ROB is structurally empty (`rob_is_empty[*]`) and no stores are pending writeback.
+
+`bc_interrupt_pending[tid]` is driven by the captured interrupt unless `drainImminent` is set.
+
+### 3.12 Drain Handling
+
+When `cpu_drain_req` is asserted, `drainPending` is set. During `commitInsts()`, a drain boundary is recognized only when `pc[tid]` is at a micro-op boundary (`microPC() == 0`), there is no pending interrupt, and there is no pending trap (`!trapPending[tid]`). At that boundary `squashAfter(tid, head_inst)` is invoked, `cpu_commitDrained(tid)` is signaled, and `drainImminent` is set. `drainImminent` suppresses further interrupt handling; `cpu_drain_resume` clears both `drainPending` and `drainImminent`.
+
+---
+
+## 4. Timing
+
+### 4.1 Per-Cycle Phase Ordering
+
+| Phase | Action | Timing |
+|-------|--------|--------|
+| 0 | Interrupt propagation, drain flag sampling | Combinational |
+| 1 | Squash source priority check and ROB squash continue | Combinational / registered state |
+| 2 | `commitInsts()` loop: ROB head read, eligibility, commit | Combinational cascade within cycle |
+| 3 | `freeingInProgress` drain to FreeList | Combinational request, registered accept |
+| 4 | Backward bus broadcast, clear per-cycle flags | Combinational |
+
+### 4.2 Key Latencies
+
+| Event | Latency | Notes |
+|-------|---------|-------|
+| IEW squash → backward bus | 1 cycle | `iew_to_commit` register + combinational broadcast |
+| Trap detection → backward bus squash | `trapLatency + 2` cycles | 1 cycle IEW→Commit + `trapLatency` + 1 cycle to process `trapSquash` |
+| `squashAfter` detection → backward bus | 2 cycles | Phase 1 commit + Phase 2 squash |
+| WB → `canCommit` visible in ROB | 1 cycle (default) | Registered WB→ROB update |
+| Commit-time free → available to Rename | 1 cycle | FreeList registered accept |
+
+---
+
+## 5. Major Data Flows
+
+### 5.1 Normal Commit Flow
+
+```
+ROB head → rob_head_ready
+    → commitHead()
+        → cmt_map_set_*   → RenameMap (architectural map update)
+        → cmt_fl_free_*   → FreeList (prevPhysReg reclaim)
+        → rob_retire_*    → ROB head advance
+        → bc_done_seqnum  → Fetch / IEW
+```
+
+### 5.2 IEW-Originated Squash Flow
+
+```
+IEW detects mispredict / memory violation
+    → ic_squash captured at IEW→Commit register (1 cycle)
+    → Commit reads ic_squash, validates age
+    → rob_squash_req + rob_squash_seqnum → ROB
+    → rob_find_req → rob_find_inst → bc_squash_inst
+    → bc_squash, bc_rob_squashing, bc_commit_pc, bc_mispredict_inst → backward bus
+    → Fetch/BAC redirect, Rename/IEW flush
+```
+
+### 5.3 Trap Flow
+
+```
+Fault written to ROB head by WB
+    → Commit reads faulting head
+    → cpu_trap() updates ISA state
+    → generateTrapEvent(): trapInFlight, TrapPending
+    → wait trapLatency cycles
+    → processTrapEvent(): trapSquash
+    → squashAll() → backward bus squash
+```
+
+### 5.4 `squashAfter` / Drain Flow
+
+```
+SerializeAfter or drain boundary at ROB head
+    → commit instruction normally
+    → SquashAfterPending, buffer seqNum/PC
+    → next cycle: squashFromSquashAfter()
+    → squashAll() with bc_squash_inst valid
+    → ROBSquashing until rob_squash_done
+```
+
+---
+
+## 6. Control FSM
+
+### 6.1 Per-Thread States
+
+| State | Description |
+|-------|-------------|
+| `Running` | Normal commit operation. Merged with gem5's `Idle` for hardware. |
+| `ROBSquashing` | ROB is walking and removing younger instructions. No commits. |
+| `TrapPending` | Trap event scheduled; waiting for `trapLatency` to expire. |
+| `SquashAfterPending` | Phase 1 of `squashAfter`; instruction committed, squash deferred. |
+
+### 6.2 State Transitions
+
+| From | To | Condition |
+|------|----|-----------|
+| `Running` | `ROBSquashing` | IEW squash, trap squash, TC squash, or `squashFromSquashAfter` |
+| `Running` | `TrapPending` | Fault handled at ROB head |
+| `Running` | `SquashAfterPending` | `squashAfter()` called during `commitInsts()` |
+| `SquashAfterPending` | `ROBSquashing` | Start of next cycle (`squashFromSquashAfter`) |
+| `TrapPending` | `ROBSquashing` | `processTrapEvent` fires (`trapSquash` set) |
+| `ROBSquashing` | `Running` | `rob_squash_done[tid]` asserted |
+
+---
+
+## 7. Design Parameters
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `commitWidth` | 8 | Max instructions committed per cycle |
+| `MaxWidth` | 8 | Max pipeline width (`commitWidth ≤ MaxWidth`) |
+| `MaxThreads` | — | Max hardware threads |
+| `ROBSize` | — | ROB entries per thread |
+| `MaxDestRegs` | — | Max destination registers per instruction |
+| `CommitPolicy` | RoundRobin | `RoundRobin` or `OldestReady` |
+| `trapLatency` | ISA-dependent | Cycles from trap event to squash initiation |
+| `syscallRetryLatency` | 10000 | Latency for `SyscallRetryFault` |
+| `iewToCommitDelay` | 1 | IEW→Commit forward bus latency |
+| `SquashWidth` | `min(MaxWidth, 8)` | ROB entries processed per cycle during squash walk |
+
+---
+
+## 8. Reset and Initialization
+
+| State | Reset Value |
+|-------|-------------|
+| `commitStatus[tid]` | `Running` (gem5 `Idle` merged) |
+| `pc[tid]` | ISA reset PC |
+| `youngestSeqNum[tid]` | 0 |
+| `lastCommitedSeqNum[tid]` | 0 |
+| `trapInFlight[tid]` | 0 |
+| `trapPending[tid]` | 0 |
+| `committedStores[tid]` | 0 |
+| `checkEmptyROB[tid]` | 0 |
+| `changedROBNumEntries[tid]` | 0 |
+| `drainPending` / `drainImminent` | 0 |
+| `interrupt[tid]` | NoFault |
+| `canHandleInterrupts[tid]` | 1 |
+| `avoidQuiesceLiveLock[tid]` | 0 |
+| `fip_fifo[tid]` | empty |
+
+On `startupStage()`, Commit broadcasts initial ROB state: `bc_free_rob_entries`, `bc_used_rob = 1`, `bc_rob_empty = 1` for all threads.

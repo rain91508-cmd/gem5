@@ -29,3 +29,21 @@ the goal is to optimize the :
 1. find the note or recommandations in the block spec, that's related to the top level spec  or other block spec, and cross check if those recommandtions are applied or not.  as  is reviewed earilier and assume is more accurate when there're any conflict recommandations with 
 2. check internal consistancy, clarity and no duplication
 
+
+--------------------------------------------------------------------
+extract a PyMTL3 CL model spec at block_spec_cl from FreeList_Block_Spec.md or directly from gem5 c++ code. the spec should be concise and clear, without any unnecessary information for CL implementation such as legacy function or interface, change history and etc. The spec should follow template like Fetch_Block_Spec.md .   the spec should be hardware implementation friendly.  keep the spec internally consistent and consistent with the top level spec O3_Control_Spec.md
+
+
+--------------------------------------------------------------------
+review FreeList_Block_Spec.md against its gem5 block spec at block_spec_gem5 . and check:
+
+1. if all functionality / interface / states are covered
+
+2. if the control or data flow is correct with gem5 spec or c++
+
+3. if the spec is internally consistent, and consistent with upper level spec O3_Control_Spec.md and HW_Friendly_O3_Architecture_Spec.md
+
+
+
+
+
