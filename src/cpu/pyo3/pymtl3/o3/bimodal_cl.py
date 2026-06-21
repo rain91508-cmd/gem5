@@ -141,6 +141,9 @@ class BimodalCL(Component):
         s.chkpt_next_ptr = CallerIfcCL()
         s.chkpt_next_ptr //= s.chkpt.next_ptr
 
+        s.chkpt_is_empty = CallerIfcCL(Type=None)
+        s.chkpt_is_empty //= s.chkpt.is_empty
+
         # --- Per-type pending buffers (R14a: one writer per type) ---
 
         # train (written only by _train_req_method)
@@ -233,6 +236,11 @@ class BimodalCL(Component):
                 s._pending_squash_to_count += 1
 
         # --- Interfaces (reference the local methods above) ---
+        s.checkpoint_empty_req = CalleeIfcCL(
+            method=lambda tid: s.chkpt_is_empty(tid),
+            rdy=lambda: True,
+            Type=None,
+        )
         s.lookup_req = CalleeIfcCL(
             method=_lookup_req_method,
             rdy=lambda: not s.chkpt.is_full(),

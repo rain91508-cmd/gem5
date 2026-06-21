@@ -78,6 +78,7 @@ def train_taken_cycle(bpu, pc, tid, target_pc):
 
     Returns the BPUPredictResp from the predict call.
     """
+    print(f"TRACE train_taken_cycle pc={pc} tid={tid}")
     resp = bpu.predict_req(
         BPUPredictReq(
             bpu_predict_req_valid=True,
@@ -104,8 +105,10 @@ def train_taken_cycle(bpu, pc, tid, target_pc):
         )
     )
     # Tick 1: up_bpu processes squash+update → buffers cpred ops, up_btb commits BTB update
+    print("TRACE tick1")
     bpu.sim_tick()
     # Tick 2: up_gshare processes cpred ops → counters updated
+    print("TRACE tick2")
     bpu.sim_tick()
     return resp
 

@@ -167,6 +167,9 @@ class RASCL(Component):
         s.ckpt_next_ptr = CallerIfcCL()
         s.ckpt_next_ptr //= s.ckpt_sram.next_ptr
 
+        s.ckpt_is_empty = CallerIfcCL(Type=None)
+        s.ckpt_is_empty //= s.ckpt_sram.is_empty
+
         # ------------------------------------------------------------------
         # Local helper wrappers for external constructors (satisfies R32)
         # ------------------------------------------------------------------
@@ -403,6 +406,11 @@ class RASCL(Component):
             pass
 
         # --- Interface ports ---
+        s.checkpoint_empty_req = CalleeIfcCL(
+            method=lambda tid: s.ckpt_is_empty(tid),
+            rdy=lambda: True,
+            Type=None,
+        )
         s.push_req = CalleeIfcCL(
             method=_do_push, rdy=_push_rdy, Type=RASPushReq
         )

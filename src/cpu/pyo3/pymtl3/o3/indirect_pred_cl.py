@@ -192,6 +192,9 @@ class SimpleIndirectPredictorCL(Component):
         s.ckpt_next_ptr = CallerIfcCL()
         s.ckpt_next_ptr //= s.ckpt_sram.next_ptr
 
+        s.ckpt_is_empty = CallerIfcCL(Type=None)
+        s.ckpt_is_empty //= s.ckpt_sram.is_empty
+
         # Single-slot pending buffers (one per callee method)
         # Each pending variable is written by exactly one method (R14a).
         # rdy guards check slot availability (R20).
@@ -274,6 +277,11 @@ class SimpleIndirectPredictorCL(Component):
                 s._pending_commit = req
 
         # --- Interfaces ---
+        s.checkpoint_empty_req = CalleeIfcCL(
+            method=lambda tid: s.ckpt_is_empty(tid),
+            rdy=lambda: True,
+            Type=None,
+        )
         s.lookup_req = CalleeIfcCL(
             method=_lookup_req_method,
             rdy=lambda: True,

@@ -10,7 +10,7 @@
 
 ### 1.1 Fetch → I-Cache: Request Port
 
-Fetch issues cache-line-aligned virtual address requests with globally unique transaction IDs. The I-cache handles ITLB translation internally and returns data or fault information.
+Fetch issues cache-line-aligned virtual address requests with globally unique transaction IDs. The I-cache performs VIVT lookup, consults an external ITLB on misses, and returns data or fault information.
 
 | Signal | Width | Description |
 |--------|-------|-------------|
@@ -57,11 +57,12 @@ Outstanding memory fetch requests on cache miss. Uses coalescing MSHRs — multi
 
 ### 1.5 I-Cache → ITLB: Request Port
 
-ITLB lookup happens in parallel with cache tag comparison. The ITLB is internal to the I-cache block.
+ITLB lookup is performed only on a cache miss, after an MSHR has been allocated. The request carries the MSHR ID so the late response can be matched to the waiting MSHR.
 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `itlb_req_valid` | 1 | Translation request valid |
+| `itlb_req_mshr_id` | MSHRIdWidth | MSHR entry ID for response matching |
 | `itlb_req_vaddr` | AddrWidth | Virtual address to translate |
 | `itlb_req_tid` | ThreadIdWidth | Thread ID (selects ASID) |
 | `itlb_req_type` | 2 | Access type: Execute (0) |
@@ -71,6 +72,7 @@ ITLB lookup happens in parallel with cache tag comparison. The ITLB is internal 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `itlb_resp_valid` | 1 | Translation complete |
+| `itlb_resp_mshr_id` | MSHRIdWidth | MSHR entry ID (matches request) |
 | `itlb_resp_paddr` | AddrWidth | Translated physical address |
 | `itlb_resp_fault` | FaultWidth | Translation fault (0 = no fault) |
 | `itlb_resp_perm` | 3 | Page permissions (R/W/X bits) |
@@ -94,11 +96,11 @@ Software-initiated cache maintenance operations (for self-modifying code, contex
 
 ### 2.1 Cache Tag Array
 
-Virtually indexed, virtually tagged (VIVT) SRAM array.
+Virtually indexed, virtually tagged (VIVT) SRAM array.  Execute permission from the ITLB is stored in the tag so that cache hits can be validated without a second ITLB lookup.
 
 | Component | Description |
 |-----------|-------------|
-| `tag[NumSets][Assoc]` | Tag SRAM: `{vtag[VTAG_WIDTH], valid, dirty}` per way |
+| `tag[NumSets][Assoc]` | Tag SRAM: `{vtag[VTAG_WIDTH], valid, dirty, perm[3]}` per way |
 | `data[NumSets][Assoc]` | Data SRAM: `CacheLineWidth` bytes per way |
 | `plru[NumSets]` | Pseudo-LRU tree state per set: `Assoc - 1` bits per set |
 
@@ -149,7 +151,8 @@ Track outstanding cache misses. Multiple requests to the same cache line are coa
 | Field | Width | Description |
 |-------|-------|-------------|
 | `valid` | 1 | MSHR entry is active |
-| `paddr` | AddrWidth | Physical address of missing line |
+| `paddr` | AddrWidth | Physical address of missing line (filled after ITLB response) |
+| `perm` | 3 | Execute permission from ITLB (stored in cache tag on fill) |
 | `vaddr` | AddrWidth | Original virtual address (for tag write on fill) |
 | `index` | IndexWidth | Cache set index |
 | `vtag` | VTAG_WIDTH | Virtual tag (for tag write on fill) |
@@ -182,15 +185,15 @@ Track outstanding cache misses. Multiple requests to the same cache line are coa
 
 ## 3. Functionalities
 
-### 3.1 Cache Lookup and ITLB Translation (Parallel)
+### 3.1 Cache Lookup and Permission Check
 
-**Description:** On each request, perform VIVT cache lookup and ITLB translation in parallel. Cache hit returns data immediately. Cache miss allocates MSHR. ITLB fault overrides cache hit (permission denied).
+**Description:** On each request, perform VIVT cache lookup. On a hit, validate the stored execute permission; if permission is allowed, return data immediately. On a miss, allocate an MSHR and perform an ITLB lookup to obtain the physical address and permission to store in the cache tag.
 
 **Trigger:** `icache_req_valid && icache_req_ready`.
 
 **Input data:** `icache_req_vaddr`, `icache_req_tid`, `icache_req_txn_id`.
 
-**Output data:** `icache_resp_data` + `icache_resp_txn_id` (hit), or MSHR allocation (miss), or `icache_resp_fault` (ITLB fault).
+**Output data:** `icache_resp_data` + `icache_resp_txn_id` (hit), or MSHR allocation (miss), or `icache_resp_fault` (permission fault).
 
 **Pseudo code:**
 ```
@@ -198,51 +201,39 @@ processRequest(req):
     index = req.vaddr[BlockOffsetWidth +: IndexWidth]
     vtag  = req.vaddr[BlockOffsetWidth + IndexWidth +: VTAG_WIDTH]
 
-    // Parallel: ITLB lookup + cache tag comparison
-    itlb_result = itlb_lookup(req.vaddr, req.tid)    // 1-cycle
+    // Cache tag comparison
     hit_way = -1
     for way in 0..Assoc-1:
         if tag[index][way].vtag == vtag && tag[index][way].valid:
             hit_way = way
 
-    // Wait for both results (same cycle for ITLB hit)
-    if !itlb_result.hit:
-        // ITLB miss: page table walk needed
-        allocateMSHR_for_ITLBMiss(req, index, vtag)
-        return
-
-    // ITLB hit: check permission
-    if itlb_result.fault != 0:
-        // Translation fault (page fault, permission denied)
-        sendResponse(req.txn_id, fault=itlb_result.fault)
-        return
-
-    if !(itlb_result.perm & PERM_EXECUTE):
-        // Execute permission denied
-        sendResponse(req.txn_id, fault=FAULT_PERM_DENIED)
-        return
-
-    // ITLB OK, check cache
     if hit_way >= 0:
-        // Cache hit
+        // Cache hit: validate stored execute permission
+        if !(tag[index][hit_way].perm & PERM_EXECUTE):
+            sendResponse(req.txn_id, fault=FAULT_PERM_DENIED)
+            return
         data = data[index][hit_way]
         sendResponse(req.txn_id, data=data, fault=0)
         updatePLRU(index, hit_way)
-    else:
-        // Cache miss
-        paddr = itlb_result.paddr
-        allocateMSHR(req, index, vtag, paddr)
+        return
+
+    // Cache miss: allocate MSHR and request ITLB translation
+    allocateMSHR(req, index, vtag)
 ```
 
 ### 3.2 ITLB Lookup
 
-**Description:** Fully-associative lookup of virtual page number with ASID match. Returns physical page number and permissions.
+**Description:** Fully-associative lookup of virtual page number with ASID match. Returns physical page number and permissions.  Invoked only on a cache miss, after an MSHR has been allocated.  The request and response are identified by the MSHR ID.
 
-**Trigger:** Part of `processRequest()` (parallel with cache lookup).
+**Trigger:** Cache miss in `processRequest()`.
+
+**Input data:** `mshr_id`, `vaddr`, `tid`.
+
+**Output data:** `itlb_resp_paddr`, `itlb_resp_perm`, `itlb_resp_fault`.
 
 **Pseudo code:**
 ```
-itlb_lookup(vaddr, tid):
+itlb_lookup(mshr_id, vaddr, tid):
     vpage = vaddr[PageOffsetWidth +: VPN_WIDTH]
     target_asid = asid[tid]
     for i in 0..ITLBSize-1:
@@ -250,30 +241,24 @@ itlb_lookup(vaddr, tid):
            entries[i].vpage == vpage &&
            (entries[i].global || entries[i].asid == target_asid):
             updateLRU(i)
-            return {hit=True, paddr=entries[i].ppage << PageOffsetWidth | vaddr[0:PageOffsetWidth],
+            return {hit=True, mshr_id=mshr_id,
+                    paddr=entries[i].ppage << PageOffsetWidth | vaddr[0:PageOffsetWidth],
                     perm=entries[i].perm, fault=0}
-    return {hit=False}    // ITLB miss → page table walk
+    return {hit=False, mshr_id=mshr_id}    // ITLB miss → page table walk
 ```
 
 ### 3.3 ITLB Miss — Page Table Walk
 
-**Description:** On ITLB miss, initiate a page table walk via memory interface. The requesting MSHR waits for the walk to complete.
+**Description:** On an internal ITLB miss, the external ITLB performs a page table walk.  The I-cache is unaware of the PTW details; it simply waits for the eventual ITLB response identified by the original `mshr_id`.  If the walk succeeds, the ITLB responds with a hit; if it fails, it responds with a fault.
 
-**Trigger:** ITLB lookup returns `hit=False`.
+**Trigger:** ITLB lookup returns `hit=False` inside the external ITLB.
 
-**Pseudo code:**
+**Pseudo code (external ITLB behavior):**
 ```
 itlbMissWalk(mshr_id, vaddr, tid):
-    // Allocate MSHR in ITLB-miss state
-    mshr[mshr_id].itlb_hit = False
-    mshr[mshr_id].issued = False
-
     // Issue page table walk request to memory
     ptw_paddr = walkBaseAddr + (vaddr[PageOffsetWidth +: VPN_WIDTH] * PTE_SIZE)
-    mem_req_valid = 1
-    mem_req_paddr = ptw_paddr
-    mem_req_mshr_id = mshr_id
-    mem_req_tid = tid
+    issue memory request for PTE
 
     // On memory response: parse PTE, fill ITLB entry
     onPTWResponse(mshr_id, pte_data):
@@ -283,26 +268,25 @@ itlbMissWalk(mshr_id, vaddr, tid):
             replace_idx = lru_replace()
             entries[replace_idx] = {vpage=..., ppage=..., asid=asid[tid],
                                      perm=pte.perm, valid=True, global=pte.global}
-            // Retry the original request (now ITLB will hit)
-            retryRequest(mshr_id)
+            // Respond to I-cache (ITLB hit)
+            send_itlb_resp(mshr_id, paddr=..., perm=..., fault=0)
         else:
             // Page fault
-            mshr[mshr_id].fault = FAULT_PAGE_FAULT
-            respondToWaiters(mshr_id)
+            send_itlb_resp(mshr_id, fault=FAULT_PAGE_FAULT)
 ```
 
-### 3.4 MSHR Allocation and Coalescing
+### 3.4 MSHR Allocation, Coalescing, and ITLB Request
 
-**Description:** On cache miss, allocate an MSHR entry. If an MSHR already exists for the same cache line, coalesce (add txn_id to waiter list).
+**Description:** On cache miss, allocate an MSHR entry. If an MSHR already exists for the same cache line, coalesce (add txn_id to waiter list).  A newly allocated MSHR initially waits for the ITLB translation; once the translation returns, the memory fetch is issued.
 
 **Trigger:** Cache miss in `processRequest()`.
 
 **Pseudo code:**
 ```
-allocateMSHR(req, index, vtag, paddr):
-    // Check for existing MSHR for same line
+allocateMSHR(req, index, vtag):
+    // Check for existing MSHR for same line (must match virtual line address)
     for i in 0..NumMSHRs-1:
-        if mshr[i].valid && mshr[i].paddr[~:BlockOffsetWidth] == paddr[~:BlockOffsetWidth]:
+        if mshr[i].valid && mshr[i].vaddr[~:BlockOffsetWidth] == req.vaddr[~:BlockOffsetWidth]:
             // Coalesce
             if mshr[i].num_waiters < MaxWaiters:
                 mshr[i].waiters[mshr[i].num_waiters] = req.txn_id
@@ -310,6 +294,7 @@ allocateMSHR(req, index, vtag, paddr):
             else:
                 // Too many waiters: deassert icache_req_ready
                 return
+            return
 
     // Allocate new MSHR
     mshr_id = mshr_free_list.pop()
@@ -317,24 +302,29 @@ allocateMSHR(req, index, vtag, paddr):
         // No free MSHRs: deassert icache_req_ready
         return
 
-    mshr[mshr_id] = {valid=1, paddr=paddr, vaddr=req.vaddr, index=index,
-                      vtag=vtag, tid=req.tid, itlb_hit=True, issued=False,
+    mshr[mshr_id] = {valid=1, vaddr=req.vaddr, index=index,
+                      vtag=vtag, tid=req.tid, itlb_hit=False, issued=False,
                       fault=0, num_waiters=1, waiters[0]=req.txn_id}
 
-    // Issue memory request
-    issueMemoryFetch(mshr_id)
+    // Issue ITLB translation request
+    itlb_req_valid = 1
+    itlb_req_mshr_id = mshr_id
+    itlb_req_vaddr = req.vaddr
+    itlb_req_tid = req.tid
+    itlb_req_type = Execute
 ```
 
 ### 3.5 Memory Fetch
 
-**Description:** Issue memory request for missing cache line. One request per MSHR.
+**Description:** Issue memory request for missing cache line after the ITLB translation has returned. One request per MSHR.
 
-**Trigger:** MSHR allocated with `issued=False`.
+**Trigger:** MSHR allocated with `itlb_hit=True` and `issued=False`.
 
 **Pseudo code:**
 ```
 issueMemoryFetch(mshr_id):
     if !mem_req_ready: return
+    if !mshr[mshr_id].itlb_hit: return
     mem_req_valid = 1
     mem_req_paddr = mshr[mshr_id].paddr
     mem_req_size = CacheLineWidth
@@ -365,8 +355,8 @@ cacheFill(mem_resp):
     // Select victim way (pseudo-LRU)
     victim_way = plru_replace(m.index)
 
-    // Fill cache line
-    tag[m.index][victim_way] = {vtag=m.vtag, valid=1, dirty=0}
+    // Fill cache line, storing execute permission from ITLB
+    tag[m.index][victim_way] = {vtag=m.vtag, valid=1, dirty=0, perm=m.perm}
     data[m.index][victim_way] = mem_resp.data
     updatePLRU(m.index, victim_way)
 
@@ -446,20 +436,22 @@ processFlush(req):
 
 | Stage | Cycles | Function |
 |-------|--------|----------|
-| **C0: Request Accept** | 1 | Accept request, extract index/vtag, initiate ITLB lookup + tag comparison |
-| **C1: Lookup + ITLB** | 1 | Tag comparison result, ITLB result. Hit: schedule response. Miss: allocate MSHR |
-| **C2: Response Send** | 1 | Send response data to Fetch (hit path) or issue memory fetch (miss path) |
+| **C0: Request Accept** | 1 | Accept request, extract index/vtag, perform tag comparison |
+| **C1: Lookup** | 1 | Tag comparison result. Hit: validate stored permission and schedule response. Miss: allocate MSHR, issue ITLB request |
+| **C2: Response Send** | 1 | Send response data to Fetch (hit path) or wait for ITLB response / issue memory fetch (miss path) |
 
-**Hit latency: 2 cycles** (C0 request → C2 response available).
-**Miss latency: 2 + memory_latency cycles.**
+**Hit latency: 2 cycles** (C0 request → C2 response available).  The hit path no longer requires an ITLB lookup because execute permission is stored in the cache tag.
+**Miss latency: 2 + itlb_latency + memory_latency cycles.**
 
 ### 4.2 ITLB Access Latency
 
+ITLB lookup is performed only on cache misses.
+
 | Event | Latency | Notes |
 |-------|---------|-------|
-| ITLB hit | 1 cycle | Parallel with cache lookup, result available in C1 |
+| ITLB hit | 1 cycle | MSHR allocated in C1, translation result available in C2 |
 | ITLB miss (page table walk) | Variable (5–30+ cycles) | MSHR waits for walk; other requests may proceed |
-| ITLB fault | 1 cycle | Reported in C1, response sent in C2 |
+| ITLB fault | 1 cycle | Reported after ITLB lookup, fault response sent to all waiters |
 
 ### 4.3 Memory Access Latency
 
@@ -474,9 +466,9 @@ processFlush(req):
 | Scenario | Throughput | Notes |
 |----------|-----------|-------|
 | Cache hit | 1 request/cycle | Pipelined: C0/C1/C2 can process 3 requests simultaneously |
-| Cache miss (MSHR available) | 1 request/cycle | MSHR allocated, pipeline continues |
+| Cache miss (MSHR available) | 1 request/cycle | MSHR allocated, ITLB lookup issued, pipeline continues |
 | MSHR full | 0 requests | Deassert `icache_req_ready` until MSHR freed |
-| ITLB miss | 1 request/cycle | Other requests with ITLB hits continue |
+| ITLB miss | 1 request/cycle | Only the missing MSHR waits; other hits/misses proceed |
 
 ### 4.5 Per-Cycle Phase Ordering
 
@@ -484,19 +476,21 @@ processFlush(req):
 Cycle N (tick):
   Phase 1: Request Processing
     - Accept new request from Fetch (if icache_req_ready)
-    - Extract index/vtag, initiate ITLB lookup + tag comparison
+    - Extract index/vtag, perform tag comparison
   Phase 2: Lookup Resolution
-    - Process ITLB result + tag comparison result
-    - Hit: schedule response
-    - Miss + ITLB hit: allocate MSHR, issue memory fetch
-    - Miss + ITLB miss: allocate MSHR, issue page table walk
-    - Fault: schedule fault response
-  Phase 3: Memory Response Processing
+    - Process tag comparison result
+    - Hit: validate stored permission, schedule response
+    - Miss: allocate MSHR, issue ITLB request
+  Phase 3: ITLB Response Processing
+    - Process ITLB response matched by MSHR ID
+    - Translation fault: respond to all waiters, free MSHR
+    - Translation OK: store paddr/perm in MSHR, issue memory fetch
+  Phase 4: Memory Response Processing
     - Process memory response (cache fill)
     - Process page table walk response (ITLB fill + retry)
-  Phase 4: Response Send
+  Phase 5: Response Send
     - Send hit/fault responses to Fetch
-  Phase 5: Flush Processing
+  Phase 6: Flush Processing
     - Process pending flush request (if any)
 ```
 
@@ -509,9 +503,9 @@ Cycle N (tick):
 ```
 Fetch: icache_req (vaddr, txn_id) → I-Cache
     ↓ (C0: accept request)
-I-Cache: parallel ITLB lookup + tag compare
-    ↓ (C1: ITLB hit + cache hit)
-I-Cache: permission check OK
+I-Cache: tag compare
+    ↓ (C1: cache hit)
+I-Cache: validate stored execute permission
     ↓ (C2: send response)
 Fetch: icache_resp (data, txn_id, fault=0)
 ```
@@ -520,8 +514,10 @@ Fetch: icache_resp (data, txn_id, fault=0)
 
 ```
 Fetch: icache_req (vaddr, txn_id) → I-Cache
-    ↓ (C0-C1: ITLB hit + cache miss)
-I-Cache: allocate MSHR → issue memory fetch
+    ↓ (C0-C1: cache miss)
+I-Cache: allocate MSHR → issue ITLB lookup (mshr_id)
+    ↓ (C2: ITLB hit)
+I-Cache: issue memory fetch
     ↓ (memory latency)
 Memory: mem_resp (data, mshr_id) → I-Cache
     ↓ (cache fill + respond to waiters)
@@ -532,8 +528,10 @@ I-Cache: icache_resp (data, txn_id, fault=0) → Fetch
 
 ```
 Fetch: icache_req (vaddr, txn_id) → I-Cache
-    ↓ (C0-C1: ITLB miss)
-I-Cache: allocate MSHR → issue page table walk to memory
+    ↓ (C0-C1: cache miss)
+I-Cache: allocate MSHR → issue ITLB lookup (mshr_id)
+    ↓ (C2: ITLB miss)
+I-Cache: issue page table walk to memory
     ↓ (PTW latency: 5-30+ cycles)
 Memory: mem_resp (PTE data, mshr_id) → I-Cache
     ↓ (parse PTE, fill ITLB)
@@ -545,7 +543,9 @@ I-Cache: retry original request → ITLB now hits
 
 ```
 Fetch: icache_req (vaddr, txn_id) → I-Cache
-    ↓ (C0-C1: ITLB hit but fault or permission denied)
+    ↓ (C0-C1: cache miss)
+I-Cache: allocate MSHR → issue ITLB lookup (mshr_id)
+    ↓ (C2: ITLB fault or execute permission denied)
 I-Cache: icache_resp (txn_id, fault=FAULT) → Fetch
 ```
 
@@ -575,7 +575,7 @@ I-Cache: flush_ack → Commit
 
 ## 6. Control FSM States, Transitions and Actions
 
-### 6.1 I-Cache Pipeline FSM (Per-Request, 4 States)
+### 6.1 I-Cache Pipeline FSM (Per-Request, 3 States)
 
 The I-cache is pipelined — each request flows through C0→C1→C2 independently. The FSM below describes the per-request state machine.
 
@@ -583,14 +583,8 @@ The I-cache is pipelined — each request flows through C0→C1→C2 independent
     +--------+     accept      +----------+     resolve     +-----------+
     |  Idle  |---------------->| LookingUp |---------------->| Responding |
     +--------+                 +-----+----+                 +-----+-----+
-         ^                           |                            |
-         |                           | ITLB miss                  |
-         |                           v                            |
-         |                    +------+------+                     |
-         |                    | WaitingPTW |                     |
-         |                    +-----+------+                     |
-         |                          | PTW complete                |
-         +--------------------------+----------------------------+
+         ^                                                        |
+         +--------------------------------------------------------+
 ```
 
 ### 6.2 State Descriptions
@@ -598,44 +592,43 @@ The I-cache is pipelined — each request flows through C0→C1→C2 independent
 | State | Description |
 |-------|-------------|
 | `Idle` | No request being processed in this pipeline slot |
-| `LookingUp` | Request accepted, ITLB lookup + tag comparison in progress |
+| `LookingUp` | Request accepted, tag comparison in progress |
 | `Responding` | Lookup complete, sending response (hit or fault) or allocating MSHR (miss) |
-| `WaitingPTW` | ITLB miss, waiting for page table walk to complete |
 
 ### 6.3 MSHR State Machine (Per-MSHR, 4 States)
 
 ```
-    +------+    allocate     +-----------+    mem_req     +------------+
-    | Free |---------------->| Allocated |--------------->| WaitingMem |
-    +------+                 +-----+-----+                +------+-----+
-         ^                         |                             |
-         |                         | ITLB miss                   |
-         |                         v                             |
-         |                  +------+------+                      |
-         |                  | WaitingPTW |----------------------+
-         |                  +------+------+
-         |                         |
-         +-------------------------+  (fill complete → respond → free)
+    +------+    allocate      +------------+   itlb_resp   +-----------+
+    | Free |----------------->| WaitingITLB |-------------->| Allocated |
+    +------+                  +-----+------+               +-----+-----+
+         ^                          |                             |
+         |                          | coalesce                    | mem_req
+         |                          v                             v
+         |                   (waiter list)                +------------+
+         |                                                | WaitingMem |
+         |                                                +-----+------+
+         |                                                      |
+         +------------------------------------------------------+  (fill → respond → free)
 ```
 
 | State | Description |
 |-------|-------------|
 | `Free` | MSHR entry available |
-| `Allocated` | MSHR allocated, ITLB hit, memory fetch not yet issued |
-| `WaitingPTW` | ITLB miss, page table walk in progress |
+| `WaitingITLB` | MSHR allocated, ITLB request issued, waiting for translation |
+| `Allocated` | ITLB translation received, memory fetch not yet issued |
 | `WaitingMem` | Memory fetch issued, waiting for response |
 
 ### 6.4 MSHR State Transition Table
 
 | Current State | Condition | Next State | Action |
 |---------------|-----------|------------|--------|
-| `Free` | Cache miss + ITLB hit | `Allocated` | Fill MSHR fields, add txn_id as waiter |
-| `Free` | Cache miss + ITLB miss | `WaitingPTW` | Fill MSHR fields, issue PTW request |
+| `Free` | Cache miss | `WaitingITLB` | Fill MSHR fields, add txn_id as waiter, issue ITLB request with `mshr_id` |
+| `WaitingITLB` | ITLB response (hit) | `Allocated` | Store `paddr` and `perm` in MSHR |
+| `WaitingITLB` | ITLB response (fault) | `Free` | Respond to all waiters with fault |
+| `WaitingITLB` | Coalesced request arrives | `WaitingITLB` | Add txn_id to waiter list |
 | `Allocated` | Memory request issued | `WaitingMem` | `mem_req_valid=1` |
 | `Allocated` | Coalesced request arrives | `Allocated` | Add txn_id to waiter list |
-| `WaitingPTW` | PTW response (valid PTE) | `Allocated` | Fill ITLB entry, retry request |
-| `WaitingPTW` | PTW response (fault) | `Free` | Respond to all waiters with fault |
-| `WaitingMem` | Memory response (success) | `Free` | Cache fill, respond to all waiters |
+| `WaitingMem` | Memory response (success) | `Free` | Cache fill (with stored `perm`), respond to all waiters |
 | `WaitingMem` | Memory response (error) | `Free` | Respond to all waiters with memory error |
 | `WaitingMem` | Coalesced request arrives | `WaitingMem` | Add txn_id to waiter list |
 

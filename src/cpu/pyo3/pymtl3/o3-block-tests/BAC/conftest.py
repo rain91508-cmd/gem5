@@ -169,7 +169,7 @@ def make_bpu(**kwargs):
     """
     from o3.bpred_unit_cl import BPredUnitCL
 
-    defaults = {"num_threads": 1, "max_hist_depth": 64}
+    defaults = {"cfg_num_threads": 1, "cfg_max_hist_depth": 64}
     defaults.update(kwargs)
     bpu = BPredUnitCL(**defaults)
     bpu.apply(DefaultPassGroup())

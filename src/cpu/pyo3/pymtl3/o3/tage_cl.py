@@ -241,6 +241,9 @@ class TAGECL(Component):
         s.chkpt_next_ptr = CallerIfcCL()
         s.chkpt_next_ptr //= s.chkpt.next_ptr
 
+        s.chkpt_is_empty = CallerIfcCL(Type=None)
+        s.chkpt_is_empty //= s.chkpt.is_empty
+
         # ------------------------------------------------------------------
         # CalleeIfcCL methods (defined inside construct for CL discipline)
         # ------------------------------------------------------------------
@@ -301,6 +304,11 @@ class TAGECL(Component):
                 s._pending_squash_to_req = req
 
         # --- Interfaces ---
+        s.checkpoint_empty_req = CalleeIfcCL(
+            method=lambda tid: s.chkpt_is_empty(tid),
+            rdy=lambda: True,
+            Type=None,
+        )
         s.lookup_req = CalleeIfcCL(
             method=_lookup_req_method,
             rdy=lambda: not s.chkpt.is_full(),

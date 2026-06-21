@@ -147,6 +147,9 @@ class GshareCL(Component):
         s.chkpt_next_ptr = CallerIfcCL()
         s.chkpt_next_ptr //= s.chkpt.next_ptr
 
+        s.chkpt_is_empty = CallerIfcCL(Type=None)
+        s.chkpt_is_empty //= s.chkpt.is_empty
+
         # --- Per-type pending buffers (R14a: one writer per type) ---
 
         # update_hist (written only by _update_hist_req_method)
@@ -287,6 +290,11 @@ class GshareCL(Component):
                 s._pending_squash_to_count = slot + 1
 
         # --- Interfaces ---
+        s.checkpoint_empty_req = CalleeIfcCL(
+            method=lambda tid: s.chkpt_is_empty(tid),
+            rdy=lambda: True,
+            Type=None,
+        )
         s.lookup_req = CalleeIfcCL(
             method=_lookup_req_method,
             rdy=lambda: not s.chkpt.is_full(),
@@ -335,6 +343,7 @@ class GshareCL(Component):
             committed state, then processes buffered operations by writing
             to _next_*.  @update_ff commits _next_* → state_* next cycle.
             """
+            print(f"TRACE up_process start counts=({s._pending_update_hist_count},{s._pending_squash_to_count},{s._pending_train_count})")
             # 1. Initialise _next_* from committed state
             for i in range(s.cfg_num_counters):
                 s._next_counters[i] = s.counters[i]
@@ -369,6 +378,7 @@ class GshareCL(Component):
             M(s.train_req) < U(up_process),
             M(s.squash_to_req) < U(up_process),
         )
+        print(f"DEBUG gshare constraints up_process={id(up_process)} train_req={id(s.train_req)} update_hist_req={id(s.update_hist_req)} squash_to_req={id(s.squash_to_req)}")
 
         # ------------------------------------------------------------------
         # @update_ff — state commit (Layer 5)
@@ -435,7 +445,9 @@ class GshareCL(Component):
         """Speculative GHR update: _next_ghr = (_next_ghr << 1) | taken, masked."""
         tid = req.cPred_update_hist_tid
         taken = req.cPred_update_hist_taken
+        old = s._next_ghr[tid]
         s._next_ghr[tid] = ((s._next_ghr[tid] << 1) | (1 if taken else 0)) & s._cfg_ghr_mask
+        print(f"DEBUG gshare _do_update_hist tid={tid} taken={taken} old={old} new={s._next_ghr[tid]}")
 
     def _do_train(s, req, slot_idx=0):
         """Train counter table and consume checkpoint (writes to _next_*).
@@ -444,15 +456,18 @@ class GshareCL(Component):
         """
         tid = req.cPred_train_tid
         bb_idx = req.cPred_train_bb_idx
+        saved = s._pending_train_saved_ghr[slot_idx] if 0 <= slot_idx < len(s._pending_train_saved_ghr) else -1
 
         if req.cPred_train_squashed:
             # Step 1: Restore GHR from saved checkpoint data
             if 0 <= bb_idx < s.chkpt_depth():
                 s._next_ghr[tid] = s._pending_train_saved_ghr[slot_idx]
             # Step 2: Replay correct direction into GHR
+            old = s._next_ghr[tid]
             s._next_ghr[tid] = (
                 (s._next_ghr[tid] << 1) | (1 if req.cPred_train_taken else 0)
             ) & s._cfg_ghr_mask
+            print(f"DEBUG gshare _do_train squashed=True tid={tid} bb_idx={bb_idx} saved={saved} old={old} new={s._next_ghr[tid]} taken={req.cPred_train_taken}")
             # Step 3: DO NOT update counter tables
         else:
             # Step 1: Restore predict-time GHR from saved checkpoint data
@@ -473,6 +488,7 @@ class GshareCL(Component):
             s._next_ghr[tid] = (
                 (chkpt_ghr << 1) | (1 if req.cPred_train_taken else 0)
             ) & s._cfg_ghr_mask
+            print(f"DEBUG gshare _do_train squashed=False tid={tid} bb_idx={bb_idx} saved={saved} chkpt_ghr={chkpt_ghr} idx={idx} counter={s._next_counters[idx]} new_ghr={s._next_ghr[tid]} taken={req.cPred_train_taken}")
 
     def _do_squash_to(s, req, slot_idx=0):
         """Bulk squash: restore GHR from saved checkpoint data. (writes to _next_*)"""
@@ -484,4 +500,6 @@ class GshareCL(Component):
         if req.cPred_squash_to_clone:
             return
 
+        old = s._next_ghr[tid]
         s._next_ghr[tid] = s._pending_squash_to_saved_ghr[slot_idx]
+        print(f"DEBUG gshare _do_squash_to tid={tid} bb_idx={bb_idx} old={old} saved={s._pending_squash_to_saved_ghr[slot_idx]} new={s._next_ghr[tid]}")
