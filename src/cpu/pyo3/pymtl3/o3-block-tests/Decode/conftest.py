@@ -82,14 +82,26 @@ def make_decode(**kwargs):
     """Create a DecodeCL DUT with real pymtl3 simulation setup."""
     from o3.decode_cl import DecodeCL
 
-    defaults = {
-        "decode_width": 8,
-        "max_threads": 1,
-        "preload_buf_size": 16,
-        "decode_rename_buf_size": 16,
-        "rename_width": 8,
+    # Translate short parameter names (used in tests) to cfg_ prefixed names
+    param_map = {
+        "decode_width": "cfg_decode_width",
+        "max_threads": "cfg_max_threads",
+        "preload_buf_size": "cfg_preload_buf_size",
+        "decode_rename_buf_size": "cfg_decode_rename_buf_size",
+        "rename_width": "cfg_rename_width",
     }
-    defaults.update(kwargs)
+    translated = {}
+    for k, v in kwargs.items():
+        translated[param_map.get(k, k)] = v
+
+    defaults = {
+        "cfg_decode_width": 8,
+        "cfg_max_threads": 1,
+        "cfg_preload_buf_size": 16,
+        "cfg_decode_rename_buf_size": 16,
+        "cfg_rename_width": 8,
+    }
+    defaults.update(translated)
     decode = DecodeCL(**defaults)
     decode.apply(DefaultPassGroup())
     decode.sim_reset()

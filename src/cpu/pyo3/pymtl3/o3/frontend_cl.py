@@ -81,23 +81,23 @@ class FrontendCL(Component):
         # ------------------------------------------------------------------
 
         s.bac = BACCL(
-            num_threads=max_threads,
-            ftq_entries=ftq_entries,
+            _cfg_num_threads=max_threads,
+            _cfg_ftq_entries=ftq_entries,
         )
         s.fetch = FetchCL(
-            fetch_width=fetch_width,
-            max_threads=max_threads,
-            fetch_queue_size=fetch_queue_size,
-            fetch_buffer_size=fetch_buffer_size,
-            cache_blk_size=cache_blk_size,
-            decode_width=decode_width,
+            cfg_fetch_width=fetch_width,
+            cfg_max_threads=max_threads,
+            cfg_fetch_queue_size=fetch_queue_size,
+            cfg_fetch_buffer_size=fetch_buffer_size,
+            cfg_cache_blk_size=cache_blk_size,
+            cfg_decode_width=decode_width,
         )
         s.decode = DecodeCL(
-            decode_width=decode_width,
-            max_threads=max_threads,
-            preload_buf_size=preload_buf_size,
-            decode_rename_buf_size=decode_rename_buf_size,
-            rename_width=rename_width,
+            cfg_decode_width=decode_width,
+            cfg_max_threads=max_threads,
+            cfg_preload_buf_size=preload_buf_size,
+            cfg_decode_rename_buf_size=decode_rename_buf_size,
+            cfg_rename_width=rename_width,
         )
 
         # ------------------------------------------------------------------

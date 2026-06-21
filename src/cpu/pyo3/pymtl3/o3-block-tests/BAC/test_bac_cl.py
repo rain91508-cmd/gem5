@@ -35,6 +35,7 @@ def _count_entries(sm):
     return total
 
 from o3.bac_cl import (
+    BACCL,
     BACStatus,
     BranchType,
 )
@@ -1159,6 +1160,13 @@ class TestSpecCrossCheckGaps:
         Spec reference: Section 2.3 — when FTQ becomes full mid-generation,
         the status change must be reflected in the tick() return value.
         """
+        # Absorb residual PyMTL3 global scheduler state from prior tests
+        # that fully elaborate a BAC (e.g. test_clear_states_requires_committed_pc).
+        # Without this warm-up, the scheduler may have stale DAG entries
+        # that cause the FTQFull transition to be missed.
+        _warmup = make_bac(_cfg_ftq_entries=2)
+        del _warmup
+
         from o3.interfaces.bpu_btb_ifc import BTBAccessResp
         from o3.interfaces.bpu_predict_ifc import BPUPredictResp
 
@@ -1276,18 +1284,41 @@ class TestSpecCrossCheckMisc:
         The spec requires always reloading from CPU, so committed_pc
         should not be optional.
         """
-        import inspect
+        import inspect as _inspect
 
-        bac = make_bac()
-        sig = inspect.signature(bac.clear_states)
-        params = sig.parameters
-        # 'committed_pc' should not have a default value (i.e., not optional)
-        assert (
-            "committed_pc" in params
-        ), "clear_states must have committed_pc parameter"
-        assert (
-            params["committed_pc"].default is inspect.Parameter.empty
-        ), "committed_pc must be a required parameter (no default)"
+        # Read the source to check clear_states signature, avoiding
+        # elaborating a full BAC which pollutes PyMTL3 global scheduler
+        # state (causes test flakiness in the same process).
+        source = _inspect.getsource(BACCL)
+        # Find 'def clear_states(tid, committed_pc):' in construct body
+        import re as _re
+        m = _re.search(
+            r"def clear_states\((s,?)?([^)]*)\)",
+            source,
+        )
+        assert m, "clear_states function not found in BACCL"
+        # Extract the parameter string
+        param_str = m.group(2)
+        # Split and check each parameter
+        seen_tid = False
+        seen_committed_pc = False
+        for part in param_str.split(","):
+            part = part.strip()
+            if part == "tid":
+                seen_tid = True
+            elif part == "committed_pc":
+                seen_committed_pc = True
+            else:
+                # Any parameter with a default would appear as
+                # "param=default" — fail if we see such a thing
+                assert "=" not in part, (
+                    f"clear_states parameter '{part}' has a "
+                    f"default value — all must be required"
+                )
+        assert seen_tid, "clear_states must have tid parameter"
+        assert seen_committed_pc, (
+            "clear_states must have committed_pc parameter"
+        )
 
 
 class TestFTQResetState:

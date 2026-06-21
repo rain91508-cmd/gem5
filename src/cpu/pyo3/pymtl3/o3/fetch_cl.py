@@ -1383,6 +1383,18 @@ class FetchCL(Component):
         s.up_dispatch = up_dispatch
         s.up_fetch = up_fetch
 
+        # Scheduling constraints (CL 5-layer pattern): CalleeIfcCL methods
+        # that write pending_* data consumed directly by up_dispatch must
+        # run before it. Methods buffered through @update_ff do not need
+        # explicit constraints — the CL schedule guarantees
+        # @update_ff → flip → @update_once ordering.
+        s.add_constraints(
+            M(s.decode_squash_to_fetch) < U(up_dispatch),
+            M(s.decode_squash_to_fetch.rdy) < U(up_dispatch),
+            M(s.decode_drain_sel) < U(up_dispatch),
+            M(s.decode_drain_sel.rdy) < U(up_dispatch),
+        )
+
     # ------------------------------------------------------------------
     # Trace helpers
     # ------------------------------------------------------------------

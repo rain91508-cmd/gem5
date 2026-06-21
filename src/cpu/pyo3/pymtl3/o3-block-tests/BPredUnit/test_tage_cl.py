@@ -34,16 +34,16 @@ def make_tage(
 ):
     """Create a TAGECL DUT with real pymtl3 simulation setup."""
     dut = TAGECL(
-        num_tables=num_tables,
-        max_hist=max_hist,
-        base_size=base_size,
-        tagged_size=tagged_size,
-        tag_bits=tag_bits,
-        useful_bits=useful_bits,
-        inst_shift=inst_shift,
-        num_threads=num_threads,
-        hist_depth=hist_depth,
-        speculative_hist_update=speculative_hist_update,
+        cfg_num_tables=num_tables,
+        cfg_max_hist=max_hist,
+        cfg_base_size=base_size,
+        cfg_tagged_size=tagged_size,
+        cfg_tag_bits=tag_bits,
+        cfg_useful_bits=useful_bits,
+        cfg_inst_shift=inst_shift,
+        cfg_num_threads=num_threads,
+        cfg_hist_depth=hist_depth,
+        cfg_speculative_hist_update=speculative_hist_update,
     )
     dut.apply(DefaultPassGroup())
     dut.sim_reset()

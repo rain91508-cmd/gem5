@@ -24,10 +24,10 @@ from o3.ras_cl import RASCL
 def make_ras(depth=8, checkpoint_with_addr=True, num_threads=1, hist_depth=64):
     """Create a RASCL DUT with real pymtl3 simulation setup."""
     dut = RASCL(
-        depth=depth,
-        checkpoint_with_addr=checkpoint_with_addr,
-        num_threads=num_threads,
-        hist_depth=hist_depth,
+        cfg_depth=depth,
+        cfg_checkpoint_with_addr=checkpoint_with_addr,
+        cfg_num_threads=num_threads,
+        cfg_hist_depth=hist_depth,
     )
     dut.apply(DefaultPassGroup())
     dut.sim_reset()

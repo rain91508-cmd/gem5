@@ -898,6 +898,18 @@ class BACCL(Component):
             method=s.bac_resteer, rdy=_bac_resteer_rdy, Type=BACToFetchResteerResp
         )
 
+        # Scheduling constraints: CalleeIfcCL methods must run before
+        # @update_once up_tick consumes their pending_* data (CL 5-layer
+        # pattern from PyMTL3 modeling skill).  Without these constraints,
+        # the scheduler could run up_tick before CalleeIfcCL methods
+        # finish buffering requests, causing stale reads.
+        s.add_constraints(
+            M(s.backward_ctrl) < U(up_tick),
+            M(s.backward_ctrl.rdy) < U(up_tick),
+            M(s.bac_resteer_from_fetch) < U(up_tick),
+            M(s.bac_resteer_from_fetch.rdy) < U(up_tick),
+        )
+
         # ===================================================================
         # @update_ff — Next-state commit
         # ===================================================================

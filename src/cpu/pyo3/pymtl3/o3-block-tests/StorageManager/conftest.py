@@ -39,8 +39,28 @@ if "o3" not in sys.modules:
 from o3.storage_manager_cl import StorageManagerCL
 
 def make_storage_manager(**kwargs):
-    """Create a fully-elaborated StorageManagerCL with sim_reset/sim_tick."""
-    sm = StorageManagerCL(**kwargs)
+    """Create a fully-elaborated StorageManagerCL with sim_reset/sim_tick.
+
+    Translates short parameter names (used in tests) to cfg_ prefixed
+    parameter names (used in StorageManagerCL.construct).
+    """
+    param_map = {
+        "depth": "cfg_depth",
+        "num_threads": "cfg_num_threads",
+        "entry_factory": "cfg_entry_factory",
+        "max_allocs_per_cycle": "cfg_max_allocs_per_cycle",
+        "max_inserts_per_cycle": "cfg_max_inserts_per_cycle",
+        "max_squashes_per_cycle": "cfg_max_squashes_per_cycle",
+        "max_releases_per_cycle": "cfg_max_releases_per_cycle",
+        "max_pops_per_cycle": "cfg_max_pops_per_cycle",
+        "max_clears_per_cycle": "cfg_max_clears_per_cycle",
+        "max_resets_per_cycle": "cfg_max_resets_per_cycle",
+        "support_squash_at_idx": "cfg_support_squash_at_idx",
+    }
+    translated = {}
+    for k, v in kwargs.items():
+        translated[param_map.get(k, k)] = v
+    sm = StorageManagerCL(**translated)
     sm.apply(DefaultPassGroup())
     sm.sim_reset()
     return sm

@@ -189,7 +189,7 @@ class TestStorageManagerPowerOfTwoConstraint:
     """Depth must be power of 2."""
 
     def test_non_power_of_two_raises(self):
-        sm = StorageManager(depth=3, num_threads=1, entry_factory=_make_entry)
+        sm = StorageManager(cfg_depth=3, cfg_num_threads=1, cfg_entry_factory=_make_entry)
         with pytest.raises(ValueError):
             sm.apply(DefaultPassGroup())
 
@@ -239,7 +239,6 @@ class TestStorageManagerPendingAllocs:
         sm.reset_storage()
         sm.sim_tick()
         assert sm._pending_pa_count == 0
-        assert sm._state_reserved_count == 0
         assert sm.head(0) == sm.INVALID
 
 

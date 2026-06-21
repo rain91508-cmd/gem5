@@ -451,6 +451,16 @@ class RASCL(Component):
 
         s.up_process = up_process
 
+        # Constraint: @update_once (up_process) runs after callee methods
+        # that buffer pending_ requests (push_req, pop_req, squash_to_req,
+        # commit_req all store to _pending_* variables).
+        s.add_constraints(
+            M(s.push_req) < U(up_process),
+            M(s.pop_req) < U(up_process),
+            M(s.squash_to_req) < U(up_process),
+            M(s.commit_req) < U(up_process),
+        )
+
         # ------------------------------------------------------------------
         # @update_ff — state commit (Layer 5)
         # ------------------------------------------------------------------

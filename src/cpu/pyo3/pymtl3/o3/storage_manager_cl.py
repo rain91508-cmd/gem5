@@ -359,12 +359,6 @@ class StorageManagerCL(Component):
                 new_pa_count = 0
                 for ai in range(s._pending_pa_count):
                     if s._pending_pa_tid[ai] == squashed_tid:
-                        # Remove reservation for this alloc
-                        reserved_idx = s._pending_pa_idx[ai]
-                        for ri in range(s._pending_reserved_count):
-                            if s._pending_reserved_idx[ri] == reserved_idx:
-                                s._pending_reserved_idx[ri] = s.INVALID
-                                break
                         # Clear the pending alloc slot
                         s._pending_pa_idx[ai] = s.INVALID
                         s._pending_pa_data[ai] = None
@@ -1075,9 +1069,6 @@ class StorageManagerCL(Component):
                     s._pending_pi_idx[i] = s.INVALID
                     s._pending_pi_data[i] = None
                 s._pending_pi_count = 0
-                for i in range(s._cfg_max_allocs + s._cfg_max_inserts + s._cfg_max_allocs):
-                    s._pending_reserved_idx[i] = s.INVALID
-                s._pending_reserved_count = 0
                 for i in range(s._cfg_max_squashes):
                     s._pending_ps_anchor[i] = s.INVALID
                 s._pending_ps_count = 0

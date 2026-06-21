@@ -218,10 +218,10 @@ class TestConstructionAndReset:
         """DecodeCL constructs with default parameters."""
         dut = make_decode()
         assert dut is not None
-        assert dut._decode_width == 8
-        assert dut._max_threads == 1
-        assert dut._preload_buf_size == 16
-        assert dut._decode_rename_buf_size == 16
+        assert dut._cfg_decode_width == 8
+        assert dut._cfg_max_threads == 1
+        assert dut._cfg_preload_buf_size == 16
+        assert dut._cfg_decode_rename_buf_size == 16
 
     def test_custom_params_construction(self):
         """DecodeCL constructs with custom parameters."""
@@ -231,15 +231,15 @@ class TestConstructionAndReset:
             preload_buf_size=8,
             decode_rename_buf_size=8,
         )
-        assert dut._decode_width == 4
-        assert dut._max_threads == 2
-        assert dut._preload_buf_size == 8
-        assert dut._decode_rename_buf_size == 8
+        assert dut._cfg_decode_width == 4
+        assert dut._cfg_max_threads == 2
+        assert dut._cfg_preload_buf_size == 8
+        assert dut._cfg_decode_rename_buf_size == 8
 
     def test_initial_fsm_state_all_idle(self):
         """After reset, all threads start in Idle state (Spec Section 6.2)."""
         dut = make_decode()
-        for tid in range(dut._max_threads):
+        for tid in range(dut._cfg_max_threads):
             assert dut.get_status(tid) == DecodeStatus.Idle
 
     def test_initial_fsm_state_multi_thread(self):
@@ -251,25 +251,25 @@ class TestConstructionAndReset:
     def test_initial_preload_buffer_empty(self):
         """After reset, preload buffer is empty for all threads."""
         dut = make_decode()
-        for tid in range(dut._max_threads):
+        for tid in range(dut._cfg_max_threads):
             assert dut.get_preload_count(tid) == 0
 
     def test_initial_dr_buffer_empty(self):
         """After reset, decode-to-rename buffer is empty for all threads."""
         dut = make_decode()
-        for tid in range(dut._max_threads):
+        for tid in range(dut._cfg_max_threads):
             assert dut.get_dr_count(tid) == 0
 
     def test_initial_rr_ptr_zero(self):
         """After reset, round-robin pointer is 0 (Spec Section 2.4)."""
         dut = make_decode()
-        assert dut._reg_rr_ptr == 0
+        assert dut._state_reg_rr_ptr == 0
 
     def test_initial_no_rename_stall(self):
         """After reset, no rename stalls active (Spec Section 2.3)."""
         dut = make_decode()
-        for tid in range(dut._max_threads):
-            assert dut._reg_stalls_rename[tid] is False
+        for tid in range(dut._cfg_max_threads):
+            assert dut._state_reg_stalls_rename[tid] is False
 
     def test_reset_clears_all_state(self):
         """Full reset clears all state including buffers and FSM."""
@@ -285,12 +285,12 @@ class TestConstructionAndReset:
         dut.reset_stage()
         dut.sim_tick()  # Commit pending reset via @update_ff
 
-        for tid in range(dut._max_threads):
+        for tid in range(dut._cfg_max_threads):
             assert dut.get_status(tid) == DecodeStatus.Idle
             assert dut.get_preload_count(tid) == 0
             assert dut.get_dr_count(tid) == 0
-        assert dut._reg_rr_ptr == 0
-        assert dut._reg_stalls_rename == [False] * dut._max_threads
+        assert dut._state_reg_rr_ptr == 0
+        assert dut._state_reg_stalls_rename == [False] * dut._cfg_max_threads
 
     def test_wrote_to_time_buffer_initially_false(self):
         """After reset, wroteToTimeBuffer is False (Spec Section 2.4)."""
@@ -380,6 +380,8 @@ class TestPreloadBuffer:
         req = make_fetch_req(insts)
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending PB push
+        dut.sim_tick()
         assert dut.get_preload_count(0) == 3
 
         # Commit squash
@@ -398,12 +400,14 @@ class TestPreloadBuffer:
         dut.backward_ctrl(bc)
         dut.sim_tick()
 
-        assert dut._pb_count[0] == 0
+        assert dut._state_pb_count[0] == 0
         inst = make_addi_inst()
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
-        assert dut._pb_count[0] > 0
+        # Commit pending PB push
+        dut.sim_tick()
+        assert dut._state_pb_count[0] > 0
 
     def test_preload_buffer_count(self):
         """Preload buffer count reflects number of entries."""
@@ -418,6 +422,8 @@ class TestPreloadBuffer:
             req = make_fetch_req([inst])
             dut.fetch_from(req)
             dut.sim_tick()
+        # Commit pending PB pushes
+        dut.sim_tick()
         assert dut.get_preload_count(0) == 4
 
     def test_preload_buffer_not_full(self):
@@ -434,8 +440,10 @@ class TestPreloadBuffer:
             req = make_fetch_req([inst])
             dut.fetch_from(req)
             dut.sim_tick()
+        # Commit pending PB pushes
+        dut.sim_tick()
         # At soft quota, buffer should be full
-        assert dut._pb_count[0] >= 4
+        assert dut._state_pb_count[0] >= 4
 
     def test_preload_buffer_multi_thread_isolation(self):
         """Preload buffer entries are isolated per thread."""
@@ -460,6 +468,8 @@ class TestPreloadBuffer:
         req1 = make_fetch_req([inst1], tid=1)
         dut.fetch_from(req1)
         dut.sim_tick()
+        # Commit pending PB pushes
+        dut.sim_tick()
 
         assert dut.get_preload_count(0) == 1
         assert dut.get_preload_count(1) == 1
@@ -468,7 +478,7 @@ class TestPreloadBuffer:
         """Shared pool: total capacity = preloadBufSize * numThreads."""
         dut = make_decode(max_threads=2, preload_buf_size=4)
         # Total pool = 4 * 2 = 8 entries
-        total_preload = dut._preload_buf_size * dut._max_threads
+        total_preload = dut._cfg_preload_buf_size * dut._cfg_max_threads
         assert total_preload == 8
 
 
@@ -526,7 +536,7 @@ class TestDecodeRenameBuffer:
     def test_dr_buffer_not_empty(self):
         """DR buffer not_empty reflects occupancy."""
         dut = make_decode()
-        assert dut._dr_count[0] == 0
+        assert dut._state_dr_count[0] == 0
 
         inst = make_addi_inst()
         req = make_fetch_req([inst])
@@ -534,7 +544,7 @@ class TestDecodeRenameBuffer:
         dut.sim_tick()
         # Commit pending DR push
         dut.sim_tick()
-        assert dut._dr_count[0] > 0
+        assert dut._state_dr_count[0] > 0
 
     def test_dr_buffer_not_full(self):
         """DR buffer not_full reflects capacity."""
@@ -548,7 +558,7 @@ class TestDecodeRenameBuffer:
         # Commit pending DR pushes
         dut.sim_tick()
         # DR buffer should be at or near capacity
-        assert dut._dr_count[0] >= 4
+        assert dut._state_dr_count[0] >= 4
 
     def test_dr_buffer_multi_thread_isolation(self):
         """DR buffer entries are isolated per thread."""
@@ -573,7 +583,7 @@ class TestDecodeRenameBuffer:
     def test_dr_buffer_shared_pool_capacity(self):
         """Shared pool: total capacity = decodeRenameBufSize * numThreads."""
         dut = make_decode(max_threads=2, decode_rename_buf_size=8)
-        total_dr = dut._decode_rename_buf_size * dut._max_threads
+        total_dr = dut._cfg_decode_rename_buf_size * dut._cfg_max_threads
         assert total_dr == 16
 
 
@@ -615,6 +625,8 @@ class TestThreadSelection:
         inst1 = make_addi_inst(seqnum=2, tid=1)
         req1 = make_fetch_req([inst1], tid=1)
         dut.fetch_from(req1)
+        dut.sim_tick()
+        # Commit pending PB pushes
         dut.sim_tick()
 
         assert dut.get_preload_count(0) == 1
@@ -735,7 +747,7 @@ class TestThreadSelection:
 
         # After unblock, rr_ptr should advance as threads are selected
         # The exact value depends on which thread was selected first
-        assert dut._reg_rr_ptr in [0, 1]
+        assert dut._state_reg_rr_ptr in [0, 1]
 
 
 # ======================================================================
@@ -760,9 +772,9 @@ class TestInstructionDecode:
         # Check that DR buffer has the decoded instruction
         assert dut.get_dr_count(0) == 1
         # Access the decoded instruction from DR buffer
-        dr_idx = dut._dr_head[0]
+        dr_idx = dut._state_dr_head[0]
         assert dr_idx != 0  # Should have a valid entry
-        dr_inst = dut._dr_data[dr_idx]
+        dr_inst = dut._state_dr_data[dr_idx]
         assert dr_inst is not None
         # ADDI x0, x0, 0: static_opcode now carries raw machInst encoding
         assert dr_inst.dr_inst_static_opcode == 0x13  # ADDI opcode
@@ -783,8 +795,8 @@ class TestInstructionDecode:
         dut.sim_tick()
 
         assert dut.get_dr_count(0) == 1
-        dr_idx = dut._dr_head[0]
-        dr_inst = dut._dr_data[dr_idx]
+        dr_idx = dut._state_dr_head[0]
+        dr_inst = dut._state_dr_data[dr_idx]
         assert dr_inst is not None
         assert dr_inst.dr_inst_is_branch is True
         # BEQ is a DirectCond branch
@@ -803,8 +815,8 @@ class TestInstructionDecode:
         dut.sim_tick()
 
         assert dut.get_dr_count(0) == 1
-        dr_idx = dut._dr_head[0]
-        dr_inst = dut._dr_data[dr_idx]
+        dr_idx = dut._state_dr_head[0]
+        dr_inst = dut._state_dr_data[dr_idx]
         # ADDI x0, x0, 0 is decoded as IntAluOp, not No_OpClass
         # (pyisa treats it as a real ADDI, not a NOP)
         # is_nop is set when opClass == No_OpClass
@@ -830,8 +842,8 @@ class TestInstructionDecode:
         dut.sim_tick()
 
         assert dut.get_dr_count(0) == 1
-        dr_idx = dut._dr_head[0]
-        dr_inst = dut._dr_data[dr_idx]
+        dr_idx = dut._state_dr_head[0]
+        dr_inst = dut._state_dr_data[dr_idx]
         assert dr_inst.dr_inst_seqnum == 42
         assert dr_inst.dr_inst_tid == 0
         assert dr_inst.dr_inst_pc == 0x2000
@@ -862,8 +874,8 @@ class TestInstructionDecode:
         dut.sim_tick()
 
         assert dut.get_dr_count(0) == 1
-        dr_idx = dut._dr_head[0]
-        dr_inst = dut._dr_data[dr_idx]
+        dr_idx = dut._state_dr_head[0]
+        dr_inst = dut._state_dr_data[dr_idx]
         # LUI has 0 source registers
         assert dr_inst.dr_inst_num_srcs == 0
 
@@ -875,11 +887,13 @@ class TestInstructionDecode:
         dut.backward_ctrl(bc)
         dut.sim_tick()
 
-        # Push 5 instructions
-        insts = [make_addi_inst(seqnum=i + 1, pc=0x1000 + i * 4)
-                 for i in range(5)]
-        req = make_fetch_req(insts)
-        dut.fetch_from(req)
+        # Push 5 instructions, one per cycle
+        for i in range(5):
+            inst = make_addi_inst(seqnum=i + 1, pc=0x1000 + i * 4)
+            req = make_fetch_req([inst])
+            dut.fetch_from(req)
+            dut.sim_tick()
+        # Commit pending PB pushes
         dut.sim_tick()
         assert dut.get_preload_count(0) == 5
 
@@ -903,8 +917,8 @@ class TestInstructionDecode:
         # If mispredicted, it won't reach DR buffer
         # For correct prediction: pred_pc = pc + 8 = 0x1008
         if dut.get_dr_count(0) > 0:
-            dr_idx = dut._dr_head[0]
-            dr_inst = dut._dr_data[dr_idx]
+            dr_idx = dut._state_dr_head[0]
+            dr_inst = dut._state_dr_data[dr_idx]
             assert dr_inst.dr_inst_is_branch is True
             assert dr_inst.dr_inst_is_uncond is True
             assert dr_inst.dr_inst_branch_type == BranchType.DirectUncond
@@ -928,8 +942,8 @@ class TestInstructionDecode:
         dut.sim_tick()
 
         assert dut.get_dr_count(0) == 1
-        dr_idx = dut._dr_head[0]
-        dr_inst = dut._dr_data[dr_idx]
+        dr_idx = dut._state_dr_head[0]
+        dr_inst = dut._state_dr_data[dr_idx]
         # Should have at least 1 dest reg (x1, which is int reg index 1)
         assert dr_inst.dr_inst_num_dests >= 1
         # First dest reg should be x1 (reg_class=0 for INT, index=1)
@@ -972,7 +986,7 @@ class TestEarlyMispredict:
 
         # Check squash signals (valid flag is cleared in Phase 5 dispatch,
         # but the request object persists for inspection)
-        squash_req = dut._caller_decode_squash_to_fetch_req
+        squash_req = dut._next_caller_decode_squash_to_fetch_req
         assert squash_req is not None
         assert squash_req.dec_squash_valid is True
         # Corrected PC = 0x1000 + 4 = 0x1004
@@ -1003,7 +1017,7 @@ class TestEarlyMispredict:
         assert dut.get_dr_count(0) == 0
 
         # Check squash signals
-        squash_req = dut._caller_decode_squash_to_fetch_req
+        squash_req = dut._next_caller_decode_squash_to_fetch_req
         assert squash_req is not None
         assert squash_req.dec_squash_valid is True
         # Corrected PC = 0x1000 + 8 = 0x1008
@@ -1047,6 +1061,8 @@ class TestEarlyMispredict:
                  for i in range(3)]
         req = make_fetch_req(insts)
         dut.fetch_from(req)
+        dut.sim_tick()
+        # Commit pending PB push
         dut.sim_tick()
         assert dut.get_preload_count(0) == 3
 
@@ -1099,7 +1115,7 @@ class TestEarlyMispredict:
         dut.fetch_from(req)
         dut.sim_tick()
 
-        squash_req = dut._caller_decode_squash_to_fetch_req
+        squash_req = dut._next_caller_decode_squash_to_fetch_req
         assert squash_req is not None
         assert squash_req.dec_squash_valid is True
         assert squash_req.dec_squash_next_pc == 0x1004  # pc + size
@@ -1114,7 +1130,7 @@ class TestEarlyMispredict:
         dut.fetch_from(req)
         dut.sim_tick()
 
-        bpu_req = dut._caller_decode_bpu_correction_req
+        bpu_req = dut._next_caller_decode_bpu_correction_req
         assert bpu_req is not None
         # Control miss: dec_bpu_squash=True, dec_bpu_branch_mispredict=False
         # (Spec Section 1.5: dec_bpu_squash for any decode-initiated squash)
@@ -1159,7 +1175,7 @@ class TestEarlyMispredict:
         dut.sim_tick()
 
         assert dut.get_status(0) == DecodeStatus.Squashing
-        squash_req = dut._caller_decode_squash_to_fetch_req
+        squash_req = dut._next_caller_decode_squash_to_fetch_req
         assert squash_req.dec_squash_valid is True
         # Corrected PC = 0x1000 + 8 = 0x1008
         assert squash_req.dec_squash_next_pc == 0x1008
@@ -1211,7 +1227,7 @@ class TestEarlyMispredict:
         dut.sim_tick()
 
         # Only first mispredict should be detected
-        squash_req = dut._caller_decode_squash_to_fetch_req
+        squash_req = dut._next_caller_decode_squash_to_fetch_req
         if squash_req is not None:
             # Seqnum should be from the first instruction
             assert squash_req.dec_squash_seqnum == 1
@@ -1240,6 +1256,8 @@ class TestSquashFromCommit:
         inst = make_addi_inst()
         req = make_fetch_req([inst])
         dut.fetch_from(req)
+        dut.sim_tick()
+        # Commit pending DR push
         dut.sim_tick()
         assert dut.get_dr_count(0) == 1
 
@@ -1308,6 +1326,8 @@ class TestSquashFromCommit:
         dut.fetch_from(req1)
         dut.sim_tick()
 
+        # Commit pending DR pushes
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 1
         assert dut.get_dr_count(1) == 1
 
@@ -1360,6 +1380,8 @@ class TestBackpressure:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
+        # Commit pending PB push
+        dut.sim_tick()
 
         # Instruction should be in preload buffer, not decoded
         assert dut.get_preload_count(0) == 1
@@ -1377,6 +1399,8 @@ class TestBackpressure:
         inst = make_addi_inst()
         req = make_fetch_req([inst])
         dut.fetch_from(req)
+        dut.sim_tick()
+        # Commit pending PB push
         dut.sim_tick()
         assert dut.get_preload_count(0) == 1
 
@@ -1406,6 +1430,9 @@ class TestBackpressure:
             dut.fetch_from(req)
             dut.sim_tick()
 
+        # Commit pending PB pushes
+        dut.sim_tick()
+
         # All should be in preload buffer
         assert dut.get_preload_count(0) == 3
         assert dut.get_dr_count(0) == 0
@@ -1425,8 +1452,11 @@ class TestBackpressure:
             dut.fetch_from(req)
             dut.sim_tick()
 
+        # Commit pending PB pushes
+        dut.sim_tick()
+
         # Preload buffer should be at soft quota
-        assert dut._pb_count[0] >= 2
+        assert dut._state_pb_count[0] >= 2
 
     def test_backpressure_resume_flow(self):
         """Full backpressure + resume flow: stall → accumulate → unblock →
@@ -1443,6 +1473,8 @@ class TestBackpressure:
             req = make_fetch_req([inst])
             dut.fetch_from(req)
             dut.sim_tick()
+        # Commit pending PB pushes
+        dut.sim_tick()
         assert dut.get_preload_count(0) == 3
 
         # Unblock
@@ -1476,8 +1508,8 @@ class TestFullPipeline:
 
         # Instruction should be in DR buffer
         assert dut.get_dr_count(0) == 1
-        dr_idx = dut._dr_head[0]
-        dr_inst = dut._dr_data[dr_idx]
+        dr_idx = dut._state_dr_head[0]
+        dr_inst = dut._state_dr_data[dr_idx]
         assert dr_inst.dr_inst_seqnum == 1
         assert dr_inst.dr_inst_pc == 0x1000
 
@@ -1493,6 +1525,8 @@ class TestFullPipeline:
         inst = make_addi_inst()
         req = make_fetch_req([inst])
         dut.fetch_from(req)
+        dut.sim_tick()
+        # Commit pending PB push
         dut.sim_tick()
         # In preload buffer
         assert dut.get_preload_count(0) == 1
@@ -1527,6 +1561,8 @@ class TestFullPipeline:
         dut.fetch_from(req1)
         dut.sim_tick()
 
+        # Commit pending PB pushes
+        dut.sim_tick()
         assert dut.get_preload_count(0) == 1
         assert dut.get_preload_count(1) == 1
 
@@ -1556,6 +1592,8 @@ class TestFullPipeline:
             req = make_fetch_req([inst])
             dut.fetch_from(req)
             dut.sim_tick()
+        # Commit pending PB pushes
+        dut.sim_tick()
         assert dut.get_preload_count(0) == 4
 
         # Unblock
@@ -1618,7 +1656,7 @@ class TestFullPipeline:
         # Cycle N: Squashing state (next-state), buffers flushed (pending)
         assert dut.get_status(0) == DecodeStatus.Squashing
         # Squash signals driven (set in Phase 3, visible before Phase 5 reset)
-        assert dut._caller_decode_squash_to_fetch_req is not None
+        assert dut._next_caller_decode_squash_to_fetch_req is not None
         # Commit pending flush ops
         dut.sim_tick()
         assert dut.get_dr_count(0) == 0
@@ -1651,6 +1689,8 @@ class TestFullPipeline:
                  for i in range(3)]
         req = make_fetch_req(insts)
         dut.fetch_from(req)
+        dut.sim_tick()
+        # Commit pending PB push
         dut.sim_tick()
         assert dut.get_preload_count(0) == 3
 
@@ -1734,6 +1774,8 @@ class TestFullPipeline:
         req3 = make_fetch_req([inst3])
         dut.fetch_from(req3)
         dut.sim_tick()
+        # Commit pending DR push
+        dut.sim_tick()
         assert dut.get_dr_count(0) == 1
 
     def test_branch_not_taken_correctly_predicted(self):
@@ -1806,7 +1848,7 @@ class TestFullPipeline:
 
         # Should detect mispredict (JAL is unconditional direct control)
         assert dut.get_status(0) == DecodeStatus.Squashing
-        squash_req = dut._caller_decode_squash_to_fetch_req
+        squash_req = dut._next_caller_decode_squash_to_fetch_req
         assert squash_req.dec_squash_valid is True
         assert squash_req.dec_squash_next_pc == 0x1008
 
@@ -1973,8 +2015,8 @@ class TestNewFields:
         dut.sim_tick()
         # Commit pending DR push
         dut.sim_tick()
-        dr_idx = dut._dr_head[0]
-        dr_inst = dut._dr_data[dr_idx]
+        dr_idx = dut._state_dr_head[0]
+        dr_inst = dut._state_dr_data[dr_idx]
         # ADDI: op_class should be IntAluOp (1)
         assert dr_inst.dr_inst_op_class == 1
 
@@ -1988,8 +2030,8 @@ class TestNewFields:
         dut.sim_tick()
         # Commit pending DR push
         dut.sim_tick()
-        dr_idx = dut._dr_head[0]
-        dr_inst = dut._dr_data[dr_idx]
+        dr_idx = dut._state_dr_head[0]
+        dr_inst = dut._state_dr_data[dr_idx]
         assert dr_inst.dr_inst_can_issue is True
         assert dr_inst.dr_inst_num_srcs == 0
 
@@ -2002,8 +2044,8 @@ class TestNewFields:
         dut.sim_tick()
         # Commit pending DR push
         dut.sim_tick()
-        dr_idx = dut._dr_head[0]
-        dr_inst = dut._dr_data[dr_idx]
+        dr_idx = dut._state_dr_head[0]
+        dr_inst = dut._state_dr_data[dr_idx]
         assert dr_inst.dr_inst_can_issue is False
         assert dr_inst.dr_inst_num_srcs > 0
 
@@ -2016,8 +2058,8 @@ class TestNewFields:
         dut.sim_tick()
         # Commit pending DR push
         dut.sim_tick()
-        dr_idx = dut._dr_head[0]
-        dr_inst = dut._dr_data[dr_idx]
+        dr_idx = dut._state_dr_head[0]
+        dr_inst = dut._state_dr_data[dr_idx]
         # static_opcode should be the raw ADDI encoding (0x13)
         assert dr_inst.dr_inst_static_opcode == 0x13
 
@@ -2045,8 +2087,8 @@ class TestSquashedInstruction:
         dut.sim_tick()
         # Only the non-squashed instruction should be in DR buffer
         assert dut.get_dr_count(0) == 1
-        dr_idx = dut._dr_head[0]
-        dr_inst = dut._dr_data[dr_idx]
+        dr_idx = dut._state_dr_head[0]
+        dr_inst = dut._state_dr_data[dr_idx]
         assert dr_inst.dr_inst_seqnum == 1  # Only the normal one
 
     def test_all_squashed_no_output(self):
@@ -2077,7 +2119,7 @@ class TestBPUCorrectionSignals:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
-        bpu_req = dut._caller_decode_bpu_correction_req
+        bpu_req = dut._next_caller_decode_bpu_correction_req
         assert bpu_req is not None
         assert bpu_req.dec_bpu_squash is True
         assert bpu_req.dec_bpu_branch_mispredict is False
@@ -2091,7 +2133,7 @@ class TestBPUCorrectionSignals:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
-        bpu_req = dut._caller_decode_bpu_correction_req
+        bpu_req = dut._next_caller_decode_bpu_correction_req
         assert bpu_req is not None
         assert bpu_req.dec_bpu_squash is True
         assert bpu_req.dec_bpu_branch_mispredict is True
@@ -2111,7 +2153,7 @@ class TestBPUCorrectionSignals:
         dut.sim_tick()
         # Commit squash sets thread to Squashing and flushes preload buffer
         # before decode can run, so no BPU correction is generated.
-        bpu_req = dut._caller_decode_bpu_correction_req
+        bpu_req = dut._next_caller_decode_bpu_correction_req
         assert bpu_req is None
 
     def test_bpu_correction_includes_tid_and_bb_idx(self):
@@ -2122,7 +2164,7 @@ class TestBPUCorrectionSignals:
         req = make_fetch_req([inst])
         dut.fetch_from(req)
         dut.sim_tick()
-        bpu_req = dut._caller_decode_bpu_correction_req
+        bpu_req = dut._next_caller_decode_bpu_correction_req
         assert bpu_req is not None
         assert bpu_req.dec_bpu_tid == 0
         assert bpu_req.dec_bpu_bb_idx == 7
@@ -2143,6 +2185,7 @@ class TestPreloadBufferExposed:
         # Fill buffer
         dut._pb_push_tail(0, make_addi_inst(seqnum=1))
         dut._pb_push_tail(0, make_addi_inst(seqnum=2))
+        dut.sim_tick()  # commit pending push
         assert dut.get_preload_not_full(0) is False
 
     def test_preload_count_exposed(self):
@@ -2150,6 +2193,7 @@ class TestPreloadBufferExposed:
         dut = make_decode()
         assert dut.get_preload_count(0) == 0
         dut._pb_push_tail(0, make_addi_inst())
+        dut.sim_tick()  # commit pending push
         assert dut.get_preload_count(0) == 1
 
     def test_preload_not_empty_exposed(self):
@@ -2157,4 +2201,5 @@ class TestPreloadBufferExposed:
         dut = make_decode()
         assert dut.get_preload_not_empty(0) is False
         dut._pb_push_tail(0, make_addi_inst())
+        dut.sim_tick()  # commit pending push
         assert dut.get_preload_not_empty(0) is True

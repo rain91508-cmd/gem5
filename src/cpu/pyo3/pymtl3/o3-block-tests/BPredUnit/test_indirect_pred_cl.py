@@ -33,14 +33,14 @@ def make_ipred(
 ):
     """Create a SimpleIndirectPredictorCL DUT with real pymtl3 simulation setup."""
     dut = SimpleIndirectPredictorCL(
-        num_entries=num_entries,
-        assoc=assoc,
-        tag_bits=tag_bits,
-        ghr_width=ghr_width,
-        path_hist_width=path_hist_width,
-        inst_shift=inst_shift,
-        num_threads=num_threads,
-        hist_depth=hist_depth,
+        cfg_num_entries=num_entries,
+        cfg_assoc=assoc,
+        cfg_tag_bits=tag_bits,
+        cfg_ghr_width=ghr_width,
+        cfg_path_hist_width=path_hist_width,
+        cfg_inst_shift=inst_shift,
+        cfg_num_threads=num_threads,
+        cfg_hist_depth=hist_depth,
     )
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
