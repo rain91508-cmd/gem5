@@ -33,7 +33,7 @@ class TestConstruction:
         """PT-1: PerThreadFetchCL constructs with default parameters."""
         pt = make_per_thread_fetch()
         assert pt is not None
-        assert pt._tid == 0
+        assert pt._cfg_tid == 0
 
     def test_pt2_initial_status_idle(self):
         """PT-2: Initial fetch status is Idle (Section 5.4)."""
@@ -93,18 +93,18 @@ class TestConstruction:
 
     def test_pt14_custom_tid(self):
         """PT-14: Construction with custom tid."""
-        pt = make_per_thread_fetch(tid=3)
-        assert pt._tid == 3
+        pt = make_per_thread_fetch(cfg_tid=3)
+        assert pt._cfg_tid == 3
 
     def test_pt15_custom_fetch_width(self):
         """PT-15: Construction with custom fetch_width."""
-        pt = make_per_thread_fetch(fetch_width=4)
-        assert pt._fetch_width == 4
+        pt = make_per_thread_fetch(cfg_fetch_width=4)
+        assert pt._cfg_fetch_width == 4
 
     def test_pt16_custom_fetch_queue_size(self):
         """PT-16: Construction with custom fetch_queue_size."""
-        pt = make_per_thread_fetch(fetch_queue_size=8)
-        assert pt._fetch_queue_size == 8
+        pt = make_per_thread_fetch(cfg_fetch_queue_size=8)
+        assert pt._cfg_fetch_queue_size == 8
 
 
 # ======================================================================
@@ -119,12 +119,12 @@ class TestResetClearStates:
         """PT-20: reset_stage() resets all state to initial values."""
         pt = make_per_thread_fetch()
         # Modify state
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
-        pt._fetch_offset = 4
-        pt._delayed_commit = True
-        pt._fault_pending_valid = True
-        pt._resteering = True
+        pt._state_status = FetchStatus.Running
+        pt._state_pc = 0x1000
+        pt._state_fetch_offset = 4
+        pt._state_delayed_commit = True
+        pt._state_fault_pending_valid = True
+        pt._state_resteering = True
         pt.build_inst(pc=0x1000, next_pc=0x1004)
 
         pt.reset_stage()
@@ -143,10 +143,10 @@ class TestResetClearStates:
     def test_pt21_clear_states(self):
         """PT-21: clear_states() resets per-thread state (Section 5.4)."""
         pt = make_per_thread_fetch()
-        active = pt._fetch_buf_active
-        pt._fetch_buf_pc[active] = 0x1000
-        pt._fetch_buf_valid[active] = True
-        pt._fetch_offset = 8
+        active = pt._state_fetch_buf_active
+        pt._state_fetch_buf_pc[active] = 0x1000
+        pt._state_fetch_buf_valid[active] = True
+        pt._state_fetch_offset = 8
         pt._cache_line_valid = True
         pt._cache_line_pc = 0x2000
 
@@ -175,7 +175,7 @@ class TestResetClearStates:
     def test_pt24_clear_states_preserves_fetch_queue(self):
         """PT-24: clear_states() does NOT clear fetchQueue."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
+        pt._state_status = FetchStatus.Running
         pt.build_inst(pc=0x1000, next_pc=0x1004)
         pt.sim_tick()  # Commit next-cycle queue to current state
         pt.clear_states()
@@ -251,15 +251,15 @@ class TestDoSquash:
     def test_pt50_squash_sets_pc(self):
         """PT-50: do_squash() sets PC to new_pc (Section 2.11 step 1)."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
+        pt._state_status = FetchStatus.Running
         pt.do_squash(0x2000)
         assert pt.get_pc() == 0x2000
 
     def test_pt51_squash_resets_fetch_offset(self):
         """PT-51: do_squash() resets fetchOffset to 0 (Section 2.11 step 2)."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
-        pt._fetch_offset = 12
+        pt._state_status = FetchStatus.Running
+        pt._state_fetch_offset = 12
         pt.do_squash(0x2000)
         assert pt.get_fetch_offset() == 0
 
@@ -272,14 +272,14 @@ class TestDoSquash:
     def test_pt54_squash_sets_squashing_status(self):
         """PT-54: do_squash() sets status to Squashing (Section 2.11 step 7)."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
+        pt._state_status = FetchStatus.Running
         pt.do_squash(0x2000)
         assert pt.get_status() == FetchStatus.Squashing
 
     def test_pt55_squash_clears_fetch_queue(self):
         """PT-55: do_squash() clears fetchQueue (Section 2.11 step 8)."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
+        pt._state_status = FetchStatus.Running
         pt.build_inst(pc=0x1000, next_pc=0x1004)
         pt.build_inst(pc=0x1004, next_pc=0x1008)
         pt.sim_tick()  # Commit next-cycle queue to current state
@@ -290,23 +290,23 @@ class TestDoSquash:
     def test_pt56_squash_sets_delayed_commit(self):
         """PT-56: do_squash() sets delayedCommit to True (Section 2.11 step 9)."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
+        pt._state_status = FetchStatus.Running
         pt.do_squash(0x2000)
         assert pt.get_delayed_commit() is True
 
     def test_pt57_squash_clears_resteering(self):
         """PT-57: do_squash() clears resteering flag."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
-        pt._resteering = True
+        pt._state_status = FetchStatus.Running
+        pt._state_resteering = True
         pt.do_squash(0x2000)
         assert pt.get_resteering() is False
 
     def test_pt58_squash_invalidates_buffer(self):
         """PT-58: do_squash() invalidates fetch buffer."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
-        pt._fetch_buf_valid[pt._fetch_buf_active] = True
+        pt._state_status = FetchStatus.Running
+        pt._state_fetch_buf_valid[pt._state_fetch_buf_active] = True
         pt.do_squash(0x2000)
         assert pt.get_fetch_buffer_valid() is False
 
@@ -339,7 +339,7 @@ class TestBuildInstAndDrain:
 
     def test_pt63_build_inst_sets_tid(self):
         """PT-63: build_inst() sets fd_inst_tid (Section 2.5)."""
-        pt = make_per_thread_fetch(tid=2)
+        pt = make_per_thread_fetch(cfg_tid=2)
         inst = pt.build_inst(pc=0x1000, next_pc=0x1004)
         assert inst.fd_inst_tid == 2
 
@@ -438,14 +438,14 @@ class TestWakeFromQuiesce:
     def test_pt80_wake_sets_running(self):
         """PT-80: wake_from_quiesce() sets status to Running (Section 7.10)."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.QuiescePending
+        pt._state_status = FetchStatus.QuiescePending
         pt.wake_from_quiesce()
         assert pt.get_status() == FetchStatus.Running
 
     def test_pt81_wake_updates_next_status(self):
         """PT-81: wake_from_quiesce() also updates _next_status."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.QuiescePending
+        pt._state_status = FetchStatus.QuiescePending
         pt.wake_from_quiesce()
         assert pt._next_status == FetchStatus.Running
 
@@ -462,17 +462,17 @@ class TestSetters:
         """PT-90: set_interrupt_pending() sets the flag (Section 2.11)."""
         pt = make_per_thread_fetch()
         pt.set_interrupt_pending(True)
-        assert pt._interrupt_pending is True
+        assert pt._state_interrupt_pending is True
         pt.set_interrupt_pending(False)
-        assert pt._interrupt_pending is False
+        assert pt._state_interrupt_pending is False
 
     def test_pt91_set_trap_pending(self):
         """PT-91: set_trap_pending() sets the flag (Section 2.11)."""
         pt = make_per_thread_fetch()
         pt.set_trap_pending(True)
-        assert pt._trap_pending is True
+        assert pt._state_trap_pending is True
         pt.set_trap_pending(False)
-        assert pt._trap_pending is False
+        assert pt._state_trap_pending is False
 
 
 # ======================================================================
@@ -522,9 +522,9 @@ class TestTickBasic:
     def test_pt104_tick_squashing_no_fetch(self):
         """PT-104: tick() on Squashing thread does not fetch."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Squashing
+        pt._state_status = FetchStatus.Squashing
         pt._next_status = FetchStatus.Squashing
-        pt._pc = 0x1000
+        pt._state_pc = 0x1000
         req = make_per_thread_tick_req()
         resp = pt.tick(req)
         # No instructions fetched
@@ -536,9 +536,9 @@ class TestTickBasic:
     def test_pt106_tick_drain_stall_blocks(self):
         """PT-106: drain stall transitions to Idle (Section 2.11 P5)."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
+        pt._state_status = FetchStatus.Running
         pt._next_status = FetchStatus.Running
-        pt._pc = 0x1000
+        pt._state_pc = 0x1000
         req = make_per_thread_tick_req(
             pt_stalls_drain=True,
         )
@@ -557,10 +557,10 @@ class TestCheckSignalsPriority:
     def test_pt110_trap_pending_overrides_running(self):
         """PT-110: trap_pending sets TrapPending status (P3)."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
+        pt._state_status = FetchStatus.Running
         pt._next_status = FetchStatus.Running
-        pt._pc = 0x1000
-        pt._trap_pending = True
+        pt._state_pc = 0x1000
+        pt._state_trap_pending = True
         req = make_per_thread_tick_req()
         resp = pt._tick_dispatch(req)
         assert resp.pt_new_fetch_status == FetchStatus.TrapPending
@@ -572,8 +572,8 @@ class TestCheckSignalsPriority:
     def test_pt112_squashing_to_running(self):
         """PT-112: Squashing -> Running when no stall (P6)."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Squashing
-        pt._pc = 0x1000
+        pt._state_status = FetchStatus.Squashing
+        pt._state_pc = 0x1000
         req = make_per_thread_tick_req()
         resp = pt._tick_dispatch(req)
         # Should transition to Running or FtqWait
@@ -597,7 +597,7 @@ class TestLatchState:
     def test_pt120_latch_status(self):
         """PT-120: latch_state() latches _next_status to _status."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Idle
+        pt._state_status = FetchStatus.Idle
         pt._next_status = FetchStatus.Running
         pt.sim_tick()
         assert pt.get_status() == FetchStatus.Running
@@ -605,7 +605,7 @@ class TestLatchState:
     def test_pt121_latch_pc(self):
         """PT-121: latch_state() latches _next_pc to _pc."""
         pt = make_per_thread_fetch()
-        pt._pc = 0
+        pt._state_pc = 0
         pt._next_pc = 0x2000
         pt.sim_tick()
         assert pt.get_pc() == 0x2000
@@ -613,7 +613,7 @@ class TestLatchState:
     def test_pt122_latch_fetch_offset(self):
         """PT-122: latch_state() latches _next_fetch_offset."""
         pt = make_per_thread_fetch()
-        pt._fetch_offset = 0
+        pt._state_fetch_offset = 0
         pt._next_fetch_offset = 8
         pt.sim_tick()
         assert pt.get_fetch_offset() == 8
@@ -621,8 +621,8 @@ class TestLatchState:
     def test_pt123_latch_buffer_valid(self):
         """PT-123: latch_state() latches _next_fetch_buf_valid."""
         pt = make_per_thread_fetch()
-        active = pt._fetch_buf_active
-        pt._fetch_buf_valid[active] = False
+        active = pt._state_fetch_buf_active
+        pt._state_fetch_buf_valid[active] = False
         pt._next_fetch_buf_valid[active] = True
         pt.sim_tick()
         assert pt.get_fetch_buffer_valid() is True
@@ -650,7 +650,7 @@ class TestInternalHelpers:
 
     def test_pt140_align_to_buffer(self):
         """PT-140: _align_to_buffer() aligns PC to cache block boundary."""
-        pt = make_per_thread_fetch(cache_blk_size=64)
+        pt = make_per_thread_fetch(cfg_cache_blk_size=64)
         assert pt._align_to_buffer(0x1000) == 0x1000
         assert pt._align_to_buffer(0x1010) == 0x1000
         assert pt._align_to_buffer(0x103F) == 0x1000
@@ -658,7 +658,7 @@ class TestInternalHelpers:
 
     def test_pt141_buffer_hit_valid(self):
         """PT-141: _buffer_hit() returns True for valid buffer hit."""
-        pt = make_per_thread_fetch(cache_blk_size=64)
+        pt = make_per_thread_fetch(cfg_cache_blk_size=64)
         active = pt._next_fetch_buf_active
         pt._next_fetch_buf_valid[active] = True
         pt._next_fetch_buf_pc[active] = 0x1000
@@ -668,24 +668,24 @@ class TestInternalHelpers:
 
     def test_pt142_buffer_hit_invalid(self):
         """PT-142: _buffer_hit() returns False for invalid buffer."""
-        pt = make_per_thread_fetch(cache_blk_size=64)
-        pt._fetch_buf_valid[pt._fetch_buf_active] = False
+        pt = make_per_thread_fetch(cfg_cache_blk_size=64)
+        pt._state_fetch_buf_valid[pt._state_fetch_buf_active] = False
         assert pt._buffer_hit(0x1000) is False
 
     def test_pt143_buffer_hit_miss(self):
         """PT-143: _buffer_hit() returns False for PC outside buffer."""
-        pt = make_per_thread_fetch(cache_blk_size=64)
-        pt._fetch_buf_valid[pt._fetch_buf_active] = True
-        pt._fetch_buf_pc[pt._fetch_buf_active] = 0x1000
+        pt = make_per_thread_fetch(cfg_cache_blk_size=64)
+        pt._state_fetch_buf_valid[pt._state_fetch_buf_active] = True
+        pt._state_fetch_buf_pc[pt._state_fetch_buf_active] = 0x1000
         assert pt._buffer_hit(0x0FC0) is False
         assert pt._buffer_hit(0x1040) is False
 
     def test_pt144_num_insts_derived(self):
         """PT-144: _num_insts is derived from fetch_buffer_size / inst_size."""
-        pt = make_per_thread_fetch(fetch_buffer_size=16, inst_size=4)
-        assert pt._num_insts == 4
-        pt2 = make_per_thread_fetch(fetch_buffer_size=64, inst_size=4)
-        assert pt2._num_insts == 16
+        pt = make_per_thread_fetch(cfg_fetch_buffer_size=16, cfg_inst_size=4)
+        assert pt._cfg_num_insts == 4
+        pt2 = make_per_thread_fetch(cfg_fetch_buffer_size=64, cfg_inst_size=4)
+        assert pt2._cfg_num_insts == 16
 
 
 # ======================================================================
@@ -731,9 +731,9 @@ class TestSquashHandling:
     def test_pt201_squash_clears_fault_pending(self):
         """PT-201: After do_squash(), fault_pending_valid should be False."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
-        pt._fault_pending_valid = True
-        pt._fault_pending_data = 42
+        pt._state_status = FetchStatus.Running
+        pt._state_fault_pending_valid = True
+        pt._state_fault_pending_data = 42
         pt.do_squash(0x2000)
         assert pt.get_fault_pending_valid() is False
 
@@ -746,10 +746,10 @@ class TestSquashHandling:
     def test_pt204_trap_pending_in_tick(self):
         """PT-204: When _trap_pending is True, tick() transitions to TrapPending (Priority 3)."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
+        pt._state_status = FetchStatus.Running
         pt._next_status = FetchStatus.Running
-        pt._pc = 0x1000
-        pt._trap_pending = True
+        pt._state_pc = 0x1000
+        pt._state_trap_pending = True
         req = make_per_thread_tick_req()
         resp = pt._tick_dispatch(req)
         assert resp.pt_new_fetch_status == FetchStatus.TrapPending
@@ -757,20 +757,20 @@ class TestSquashHandling:
     def test_pt205_trap_pending_cleared_after_tick(self):
         """PT-205: After tick() processes trap_pending, _trap_pending is cleared."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Running
+        pt._state_status = FetchStatus.Running
         pt._next_status = FetchStatus.Running
-        pt._pc = 0x1000
-        pt._trap_pending = True
+        pt._state_pc = 0x1000
+        pt._state_trap_pending = True
         req = make_per_thread_tick_req()
         pt._tick_dispatch(req)
-        assert pt._trap_pending is False
+        assert pt._state_trap_pending is False
 
     def test_pt206_interrupt_pending_blocks_fetch(self):
         """PT-206: When _interrupt_pending is True and not delayed_commit, fetch transitions to TrapPending."""
         pt = make_per_thread_fetch()
         pt._next_status = FetchStatus.Running
         pt._next_pc = 0x1000
-        pt._interrupt_pending = True
+        pt._state_interrupt_pending = True
         pt._next_delayed_commit = False
         req = make_per_thread_tick_req()
         resp = pt.tick(req)
@@ -781,7 +781,7 @@ class TestSquashHandling:
         pt = make_per_thread_fetch()
         pt._next_status = FetchStatus.Running
         pt._next_pc = 0x1000
-        pt._interrupt_pending = True
+        pt._state_interrupt_pending = True
         pt._next_delayed_commit = True
         active = pt._next_fetch_buf_active
         pt._next_fetch_buf_valid[active] = True
@@ -800,8 +800,8 @@ class TestSquashHandling:
     def test_pt210_squashing_to_ftq_wait(self):
         """PT-210: When Squashing -> FtqWait if fetch_queue is empty and no decode stall."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Squashing
-        pt._pc = 0x1000
+        pt._state_status = FetchStatus.Squashing
+        pt._state_pc = 0x1000
         # _next_fetch_queue_count is 0 after reset
         req = make_per_thread_tick_req(
             pt_stalls_decode=False,
@@ -816,8 +816,8 @@ class TestSquashHandling:
     def test_pt212_squashing_delayed_commit_cleared(self):
         """PT-212: When Squashing -> Running, delayed_commit is cleared."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.Squashing
-        pt._pc = 0x1000
+        pt._state_status = FetchStatus.Squashing
+        pt._state_pc = 0x1000
         pt._next_delayed_commit = True
         # Add an instruction to make fetch_queue non-empty so it goes
         # to Running instead of FtqWait
@@ -879,9 +879,9 @@ class TestNoGoodAddrAndQuiesce:
     def test_pt280_no_good_addr_no_fetch(self):
         """PT-280: tick() in NoGoodAddr does not fetch."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.NoGoodAddr
+        pt._state_status = FetchStatus.NoGoodAddr
         pt._next_status = FetchStatus.NoGoodAddr
-        pt._pc = 0x1000
+        pt._state_pc = 0x1000
         req = make_per_thread_tick_req()
         resp = pt.tick(req)
         assert resp.pt_new_num_inst == 0
@@ -889,9 +889,9 @@ class TestNoGoodAddrAndQuiesce:
     def test_pt281_quiesce_pending_no_fetch(self):
         """PT-281: tick() in QuiescePending does not fetch."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.QuiescePending
+        pt._state_status = FetchStatus.QuiescePending
         pt._next_status = FetchStatus.QuiescePending
-        pt._pc = 0x1000
+        pt._state_pc = 0x1000
         req = make_per_thread_tick_req()
         resp = pt.tick(req)
         assert resp.pt_new_num_inst == 0
@@ -899,8 +899,8 @@ class TestNoGoodAddrAndQuiesce:
     def test_pt282_no_good_addr_exits_on_squash(self):
         """PT-282: NoGoodAddr can only exit via squash (do_squash transitions to Squashing)."""
         pt = make_per_thread_fetch()
-        pt._status = FetchStatus.NoGoodAddr
-        pt._pc = 0x1000
+        pt._state_status = FetchStatus.NoGoodAddr
+        pt._state_pc = 0x1000
         pt.do_squash(0x2000)
         assert pt.get_status() == FetchStatus.Squashing
 
@@ -915,7 +915,7 @@ class TestPredictedBranch:
 
     def test_pt290_predicted_branch_stops_fetch(self):
         """PT-290: When _predicted_branch is True, fetch loop stops after current instruction."""
-        pt = make_per_thread_fetch(fetch_width=8)
+        pt = make_per_thread_fetch(cfg_fetch_width=8)
         pt._next_status = FetchStatus.Running
         pt._next_pc = 0x1000
         active = pt._next_fetch_buf_active
@@ -929,7 +929,7 @@ class TestPredictedBranch:
 
     def test_pt291_predicted_branch_cleared_after(self):
         """PT-291: After predicted branch stops fetch, _next_predicted_branch is False."""
-        pt = make_per_thread_fetch(fetch_width=8)
+        pt = make_per_thread_fetch(cfg_fetch_width=8)
         pt._next_status = FetchStatus.Running
         pt._next_pc = 0x1000
         active = pt._next_fetch_buf_active

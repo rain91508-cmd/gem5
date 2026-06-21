@@ -122,12 +122,12 @@ class FetchCL(Component):
         s._cfg_per_thread = []
         for i in range(cfg_max_threads):
             pt = PerThreadFetchCL(
-                tid=i,
-                fetch_width=cfg_fetch_width,
-                fetch_queue_size=cfg_fetch_queue_size,
-                fetch_buffer_size=cfg_fetch_buffer_size,
-                cache_blk_size=cfg_cache_blk_size,
-                inst_size=cfg_inst_size,
+                cfg_tid=i,
+                cfg_fetch_width=cfg_fetch_width,
+                cfg_fetch_queue_size=cfg_fetch_queue_size,
+                cfg_fetch_buffer_size=cfg_fetch_buffer_size,
+                cfg_cache_blk_size=cfg_cache_blk_size,
+                cfg_inst_size=cfg_inst_size,
             )
             setattr(s, f"per_thread_{i}", pt)
             s._cfg_per_thread.append(pt)

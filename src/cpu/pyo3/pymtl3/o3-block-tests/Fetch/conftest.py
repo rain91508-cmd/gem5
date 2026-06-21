@@ -103,12 +103,12 @@ def make_per_thread_fetch(**kwargs):
     from o3.per_thread_fetch_cl import PerThreadFetchCL
 
     defaults = {
-        "tid": 0,
-        "fetch_width": 8,
-        "fetch_queue_size": 32,
-        "fetch_buffer_size": 16,
-        "cache_blk_size": 64,
-        "inst_size": 4,
+        "cfg_tid": 0,
+        "cfg_fetch_width": 8,
+        "cfg_fetch_queue_size": 32,
+        "cfg_fetch_buffer_size": 16,
+        "cfg_cache_blk_size": 64,
+        "cfg_inst_size": 4,
     }
     defaults.update(kwargs)
     pt = PerThreadFetchCL(**defaults)

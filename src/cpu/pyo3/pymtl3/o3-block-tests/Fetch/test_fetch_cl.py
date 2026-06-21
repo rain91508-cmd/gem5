@@ -350,8 +350,8 @@ class TestResetClear:
     def test_f51_reset_stage_per_thread(self):
         """F-51: reset_stage() resets all per-thread state."""
         fetch = make_fetch()
-        fetch._cfg_per_thread[0]._status = FetchStatus.Running
-        fetch._cfg_per_thread[0]._pc = 0x1000
+        fetch._cfg_per_thread[0]._state_status = FetchStatus.Running
+        fetch._cfg_per_thread[0]._state_pc = 0x1000
         fetch.reset_stage()
         assert fetch._cfg_per_thread[0].get_status() == FetchStatus.Idle
         assert fetch._cfg_per_thread[0].get_pc() == 0
@@ -390,7 +390,7 @@ class TestWakeFromQuiesce:
     def test_f60_wake_sets_running(self):
         """F-60: wake_from_quiesce() sets thread to Running."""
         fetch = make_fetch()
-        fetch._cfg_per_thread[0]._status = FetchStatus.QuiescePending
+        fetch._cfg_per_thread[0]._state_status = FetchStatus.QuiescePending
         fetch.wake_from_quiesce(0)
         assert fetch._cfg_per_thread[0].get_status() == FetchStatus.Running
 
@@ -501,8 +501,8 @@ class TestSquashAtFetchCL:
         """F-100: When commit_info[tid].squash is True, FetchCL.tick() calls pt.do_squash() with commit_info[tid].pc."""
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
+        pt._state_status = FetchStatus.Running
+        pt._state_pc = 0x1000
         bc = make_backward_ctrl_bus()
         bc.commit_info[0].squash = True
         bc.commit_info[0].pc = 0x2000
@@ -520,7 +520,7 @@ class TestSquashAtFetchCL:
         # _check_signals_and_update Priority 6 gates on _status (committed),
         # so we must manually commit Squashing to _status to simulate the
         # next @update_ff cycle.
-        pt._status = FetchStatus.Squashing
+        pt._state_status = FetchStatus.Squashing
         fetch._state_bc_snapshot[0] = None
         req = fetch._build_tick_req(0)
         pt._tick_dispatch(req)
@@ -530,8 +530,8 @@ class TestSquashAtFetchCL:
         """F-101: DecodeSquashToFetchReq via decode_squash_to_fetch calls pt.do_squash() with dec_squash_next_pc."""
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
+        pt._state_status = FetchStatus.Running
+        pt._state_pc = 0x1000
         ds_req = DecodeSquashToFetchReq(
             dec_squash_valid=True,
             dec_squash_next_pc=0x3000,
@@ -543,7 +543,7 @@ class TestSquashAtFetchCL:
         assert pt.get_status() == FetchStatus.Squashing
         # Squashing -> FtqWait transition via _tick_dispatch (see f100).
         # Must manually commit Squashing to _status to simulate @update_ff.
-        pt._status = FetchStatus.Squashing
+        pt._state_status = FetchStatus.Squashing
         fetch._state_bc_snapshot[0] = None
         req = fetch._build_tick_req(0)
         pt._tick_dispatch(req)
@@ -553,8 +553,8 @@ class TestSquashAtFetchCL:
         """F-102: When commit_info[tid].trapPending is True, FetchCL.tick() calls pt.set_trap_pending(True)."""
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
+        pt._state_status = FetchStatus.Running
+        pt._state_pc = 0x1000
         bc = make_backward_ctrl_bus()
         bc.commit_info[0].trapPending = True
         fetch._state_bc_snapshot[0] = bc
@@ -577,8 +577,8 @@ class TestSquashAtFetchCL:
         """F-105: Both commit and decode squash: commit squash is processed first, then decode squash."""
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
+        pt._state_status = FetchStatus.Running
+        pt._state_pc = 0x1000
         bc = make_backward_ctrl_bus()
         bc.commit_info[0].squash = True
         bc.commit_info[0].pc = 0x2000
@@ -597,7 +597,7 @@ class TestSquashAtFetchCL:
         assert pt.get_status() == FetchStatus.Squashing
         # Squashing -> FtqWait transition via _tick_dispatch (see f100).
         # Must manually commit Squashing to _status to simulate @update_ff.
-        pt._status = FetchStatus.Squashing
+        pt._state_status = FetchStatus.Squashing
         fetch._state_bc_snapshot[0] = None
         req = fetch._build_tick_req(0)
         pt._tick_dispatch(req)
@@ -607,8 +607,8 @@ class TestSquashAtFetchCL:
         """F-106: After commit squash, per-thread PC is updated to commit_info[tid].pc."""
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
+        pt._state_status = FetchStatus.Running
+        pt._state_pc = 0x1000
         bc = make_backward_ctrl_bus()
         bc.commit_info[0].squash = True
         bc.commit_info[0].pc = 0x5000
@@ -620,8 +620,8 @@ class TestSquashAtFetchCL:
         """F-107: After commit squash, per-thread fetch queue is empty."""
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
+        pt._state_status = FetchStatus.Running
+        pt._state_pc = 0x1000
         pt.build_inst(pc=0x1000, next_pc=0x1004)
         pt.build_inst(pc=0x1004, next_pc=0x1008)
         # build_inst writes to _next_fetch_queue_count; get_fetch_queue_size
@@ -638,8 +638,8 @@ class TestSquashAtFetchCL:
         """F-108: After commit squash, per-thread delayed_commit is set then cleared on Squashing→FtqWait transition."""
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
+        pt._state_status = FetchStatus.Running
+        pt._state_pc = 0x1000
         assert pt.get_delayed_commit() is False
         bc = make_backward_ctrl_bus()
         bc.commit_info[0].squash = True
@@ -653,7 +653,7 @@ class TestSquashAtFetchCL:
         # transition directly via _tick_dispatch.
         # Must manually commit Squashing to _status to simulate @update_ff
         # (see f100 for explanation).
-        pt._status = FetchStatus.Squashing
+        pt._state_status = FetchStatus.Squashing
         fetch._state_bc_snapshot[0] = None
         req = fetch._build_tick_req(0)
         pt._tick_dispatch(req)
@@ -672,15 +672,15 @@ class TestBACResteer:
         """F-120: When PerThreadFetchTickResp.pt_bac_resteer_req_valid is True, FetchCL buffers FetchToBACResteerReq."""
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
+        pt._state_status = FetchStatus.Running
+        pt._state_pc = 0x1000
         # Manually set the resteer request flag on the per-thread component
-        pt._resp = PerThreadFetchTickResp(
+        pt._pending_resp = PerThreadFetchTickResp(
             pt_bac_resteer_req_valid=True,
             pt_bac_resteer_req_pc=0x4000,
         )
         # Simulate _process_per_thread_resp (buffers into _caller_*)
-        fetch._process_per_thread_resp(0, pt._resp)
+        fetch._process_per_thread_resp(0, pt._pending_resp)
         # Check the buffered request (dispatched by up_dispatch)
         assert fetch._next_caller_bac_resteer_req_valid is True
         assert fetch._next_caller_bac_resteer_req.bac_resteer_req_valid is True
@@ -1087,8 +1087,8 @@ class TestBackwardCtrlBusRestructure:
         """F-327: Setting commit_info[tid].squash triggers do_squash in FetchCL."""
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
+        pt._state_status = FetchStatus.Running
+        pt._state_pc = 0x1000
         bc = make_backward_ctrl_bus()
         bc.commit_info[0] = CommitInfo(squash=True, pc=0xABCD)
         fetch._state_bc_snapshot[0] = bc
@@ -1099,8 +1099,8 @@ class TestBackwardCtrlBusRestructure:
         """F-328: DecodeSquashToFetchReq via decode_squash_to_fetch interface triggers do_squash in FetchCL."""
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
+        pt._state_status = FetchStatus.Running
+        pt._state_pc = 0x1000
         ds_req = DecodeSquashToFetchReq(
             dec_squash_valid=True,
             dec_squash_next_pc=0xBEEF,
@@ -1134,26 +1134,26 @@ class TestBackwardCtrlBusRestructure:
         """F-330: commit_info[tid].interruptPending triggers set_interrupt_pending."""
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
+        pt._state_status = FetchStatus.Running
+        pt._state_pc = 0x1000
         bc = make_backward_ctrl_bus()
         bc.commit_info[0] = CommitInfo(interruptPending=True)
         fetch._state_bc_snapshot[0] = bc
         fetch.sim_tick()
-        assert pt._interrupt_pending is True
+        assert pt._state_interrupt_pending is True
 
     def test_f331_bc_commit_info_clear_interrupt(self):
         """F-331: commit_info[tid].clearInterrupt clears interrupt."""
         fetch = make_fetch()
         pt = fetch._cfg_per_thread[0]
-        pt._status = FetchStatus.Running
-        pt._pc = 0x1000
-        pt._interrupt_pending = True
+        pt._state_status = FetchStatus.Running
+        pt._state_pc = 0x1000
+        pt._state_interrupt_pending = True
         bc = make_backward_ctrl_bus()
         bc.commit_info[0] = CommitInfo(clearInterrupt=True)
         fetch._state_bc_snapshot[0] = bc
         fetch.sim_tick()
-        assert pt._interrupt_pending is False
+        assert pt._state_interrupt_pending is False
 
     def test_f332_bc_to_dict_roundtrip(self):
         """F-332: BackwardCtrlBus to_dict/from_dict roundtrip preserves new fields."""
