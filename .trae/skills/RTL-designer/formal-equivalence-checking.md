@@ -10,6 +10,148 @@ model produce identical next-states and outputs for **all possible states and
 inputs** — not just tested ones. The approach uses Z3's bitvector theory
 (`BitVec`), which has identical modular-arithmetic semantics to PyMTL3 `Bits`.
 
+### Two Verification Approaches
+
+| Approach | When to Use | Automation Level |
+|----------|------------|-----------------|
+| **FV Config-Based (Primary)** | CL→RTL conversion produced an FV config file | Fully automated — `prove_with_config(config)` |
+| **Manual Z3 Encoding (Fallback)** | No FV config available, or model is too complex for automation | Manual — hand-write Z3 transition functions |
+
+The **FV config-based approach** is the primary flow. It uses a config file
+(produced during CL→RTL conversion) that defines the CL↔RTL state mapping,
+array specs, and input mappings. The prover reads this config and runs the
+Z3 proof automatically.
+
+The **manual Z3 encoding** approach (described in the "Step-by-Step Workflow"
+section below) is a fallback for when:
+- No FV config file is available
+- The automated CL→Z3 or RTL→Z3 translation hits unsupported patterns
+- The model has extra RTL pipeline state requiring a refinement mapping
+
+```
+Primary Flow (FV Config-Based):
+  CL Model → cl_checker --fv-strict → RTL Conversion → FV Config → prove_with_config()
+  
+Fallback Flow (Manual Z3):
+  CL Model → Manual Z3 encoding ─┐
+  RTL Model → Manual Z3 encoding ─┤→ Z3 Solver → PROVEN / COUNTEREXAMPLE
+```
+
+## Primary Flow: FV Config-Based (Automated)
+
+### Prerequisites
+
+1. **Z3 installed** — `python3 -c "import z3; print(z3.get_version_string())"`
+2. **CL model passes `--fv-strict`** — `python -m cl_checker --fv-strict <cl_file>`
+3. **RTL model translates to Verilog** — `pymtl3_to_verilog.py` succeeds
+4. **FV config file generated** — Produced during CL→RTL conversion
+
+### FV Config File Format
+
+The FV config is a Python file defining a `CONFIG` dict:
+
+```python
+CONFIG = {
+    "cl_class_path": "o3.btb_cl.BTBCL",
+    "rtl_class_path": "o3_rtl.btb_rtl.BTBRTL",
+    "params": {"cfg_num_entries": 4, "cfg_assoc": 2, ...},
+    "state_mappings": [
+        {"cl_name": "entries", "rtl_name": "entries",
+         "is_array": True, "array_spec": "entries"},
+    ],
+    "array_specs": [
+        {"cl_name": "entries", "dim1": 2, "dim2": 2,
+         "fields": ["valid", "tag", "target", ...],
+         "field_widths": {"valid": 0, "tag": 4, "target": 8, ...}},
+    ],
+    "input_mappings": [
+        {"cl_method": "access_req",
+         "rtl_signals": {"access_req_val": "req_valid", ...}},
+    ],
+}
+```
+
+### Running the Proof
+
+```python
+from fv_cl_rtl.auto.fv_config import FVConfig
+from fv_cl_rtl.auto.prover import prove_with_config
+
+config = FVConfig.load('btb_fv_config.py')
+result = prove_with_config(config)
+
+print(result.status)  # "proven" | "counterexample" | "unknown" | "error"
+```
+
+Or via CLI:
+```bash
+python -m fv_cl_rtl.auto.prover --config btb_fv_config.py -I src/cpu/pyo3/pymtl3
+```
+
+### Expected Output
+
+```
+============================================================
+Config-Based CL ↔ RTL Formal Equivalence Proof
+============================================================
+  CL:  o3.btb_cl.BTBCL
+  RTL: o3_rtl.btb_rtl.BTBRTL
+
+Step 1: Created 40 shared Z3 state variables
+Step 2: Created 19 Z3 input variables
+Step 3: Transition function built successfully
+Step 4: Setting up equivalence proof...
+Step 5: Running Z3 solver...
+  PROVEN: Next states are equivalent for all states/inputs.
+
+============================================================
+Status: PROVEN
+============================================================
+```
+
+### Generating the FV Config During CL→RTL Conversion
+
+The FV config is generated as part of the CL→RTL conversion process.
+When converting a CL model to RTL, the converter should also produce
+an FV config file that captures:
+
+1. **All state variables** — Map each CL state variable to its RTL counterpart
+2. **Array specs** — For 2D arrays (e.g., `entries[set][way]`), specify
+   dimensions and field layouts
+3. **Input mappings** — Map each CL CalleeIfcCL method to RTL input signals
+4. **Small parameters** — Use small values (4 entries, 2 ways, 8-bit addr)
+   for Z3 tractability
+
+**Rules:**
+- Width 0 = Bool; other values = BitVec(width)
+- `dim1` and `dim2` must be derivable from `params` (e.g., `dim1 = cfg_num_entries // cfg_assoc`)
+- `fields` must match the CL dataclass fields exactly
+- `field_widths` must match the RTL BitStruct field widths
+- Include `extra_rtl_state` for any RTL-only pipeline registers
+
+### When the Primary Flow Fails
+
+| Failure Mode | Cause | Solution |
+|-------------|-------|----------|
+| `cl_checker --fv-strict` fails | CL model has Z3-incompatible patterns | Fix violations (range bounds, while loops, comprehensions, etc.) |
+| `pymtl3_to_verilog.py` fails | RTL not synthesizable | Fix RTLIR errors (MultiWriter, If(), slice bounds) |
+| Z3 returns `unknown` | Model too complex for Z3 timeout | Reduce parameters, increase timeout, or use manual approach |
+| Z3 returns `counterexample` | CL and RTL actually differ | Fix the bug in CL or RTL, then re-run |
+| FV config missing fields | Incomplete config | Regenerate config with all state/input mappings |
+
+If the primary flow cannot be made to work, fall back to the **Manual Z3
+Encoding** approach described in the "Step-by-Step Workflow" section below.
+
+---
+
+## Fallback Flow: Manual Z3 Encoding
+
+Use this approach when the FV config-based flow is not available or fails.
+This requires manually writing Z3 transition functions for both CL and RTL
+models.
+
+### Overview
+
 ```
                     Z3 SMT Solver
                          |
@@ -924,7 +1066,7 @@ Z3-convertible** — enabling Level 3 automation.
 | **`next_` writes in callee are warning** | R19 allows `next_` writes in CalleeIfcCL methods | Breaks single-writer assumption for Z3 | **R_FV05**: `--fv-strict` upgrades `next_` writes in callee to error |
 | **`cfg_` mutability never verified** | No rule checks that `cfg_` vars are never written in update blocks | Z3 treats `cfg_` as symbolic constant; mutation breaks this | **R_FV06**: `--fv-strict` verifies `cfg_` vars are never assigned in `@update`/`@update_ff`/`@update_once`/callee |
 | **State arrays may be empty-initialized** | R24 prevents growth but `s._state_buf = []` is allowed | Z3 needs fixed-size arrays with known dimensions | **R_FV07**: `--fv-strict` requires state arrays to be pre-allocated with explicit size: `[None] * N` or `[Type() for _ in range(N)]` |
-| **Helper functions in @update_ff** | R16 prevents interface calls but not internal helper calls | Z3 translator must inline helpers; complex helpers may not be Z3-translatable | **R_FV08**: `--fv-strict` either (a) forbids helper calls in `@update_ff`, or (b) requires helpers to be pure (only read `state_*`, no writes, no interface calls) |
+| **Helper functions in @update_ff** | R16 prevents interface calls but not internal helper calls | Z3 translator inlines pure helpers; impure helpers are forbidden by R_FV08 | **R_FV08**: `--fv-strict` checks each helper called from `@update_ff` for purity (no writes to `s.*`, no interface calls, no dynamic alloc, no while/recursion). **Pure helpers are allowed and auto-inlined by the Z3 translator.** |
 | **Suppressions disable safety net** | `# cl_check: allow` bypasses all rules | Suppressed variables escape the entire discipline chain | **R_FV09**: `--fv-strict` mode ignores all `# cl_check: allow` suppressions (equivalent to `--no-suppress`) |
 
 #### Proposed `--fv-strict` Mode

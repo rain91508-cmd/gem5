@@ -34,6 +34,7 @@ from .rules.r31_cfg_prefix import R31CfgPrefix
 from .rules.r32_external_calls import R32ExternalCalls
 from .rules.r33_string_to_enum import R33StringToEnum
 from .rules.r34_callee_in_construct import R34CalleeInConstruct
+from .rules.fv_strict import FV_STRICT_RULES
 
 
 ALL_RULES = {
@@ -64,6 +65,9 @@ ALL_RULES = {
     "R_VAR": RVarPrefix,
 }
 
+# Merge fv-strict rules into ALL_RULES
+ALL_RULES.update(FV_STRICT_RULES)
+
 
 class CLChecker:
     """Main checker that orchestrates all rules."""
@@ -71,12 +75,20 @@ class CLChecker:
     def __init__(self, rule_names: Optional[List[str]] = None,
                  exclude_names: Optional[List[str]] = None,
                  severity_filter: Optional[str] = None,
-                 no_suppress: bool = False):
+                 no_suppress: bool = False,
+                 fv_strict: bool = False):
         # Build the list of rule instances
         if rule_names:
             selected = [ALL_RULES[name] for name in rule_names if name in ALL_RULES]
         else:
             selected = list(ALL_RULES.values())
+
+        # In fv-strict mode, always include all FV rules and force no_suppress
+        if fv_strict:
+            for name, cls in FV_STRICT_RULES.items():
+                if cls not in selected:
+                    selected.append(cls)
+            no_suppress = True
 
         if exclude_names:
             exclude_set = set(exclude_names)

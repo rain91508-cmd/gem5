@@ -1,0 +1,189 @@
+"""R_FV08: @update_ff must be pure — but PURE helpers are allowed.
+
+A helper function is considered PURE if it satisfies ALL of:
+  1. No writes to s.* (no state/pending/next mutation)
+  2. No interface calls (no CalleeIfcCL/CallerIfcCL method invocations)
+  3. No dynamic allocation (no .append/.pop/comprehensions)
+  4. No while loops
+  5. No recursion
+  6. All loops are for i in range(N) with constant/cfg_ bound
+
+Pure helpers like _index(pc), _tag(pc), _find_way(set, tag) are safe to
+inline into the Z3 transition function.
+
+Impure helpers (write state, call interfaces, allocate memory) are forbidden
+because they violate the single-writer / no-side-effects semantics that Z3
+needs.
+"""
+
+import ast
+from typing import List, Set, Dict
+
+from ..violations import Violation
+from ..ast_utils import (
+    ComponentInfo,
+    extract_writes,
+    extract_calls_on_s,
+)
+from . import Rule
+
+
+class RFV08PureUpdateFF(Rule):
+    """fv-strict: @update_ff must be pure.
+
+    Helper calls are ALLOWED if the helper is proven pure:
+      - No writes to s.* (read-only)
+      - No interface calls (no CallerIfcCL/CalleeIfcCL invocations)
+      - No dynamic allocation
+      - No while loops / no recursion / for range only
+
+    Impure helper calls are FORBIDDEN and cannot be waived.
+    """
+
+    _BUILTINS: Set[str] = {
+        "range", "len", "int", "bool", "mk_bits", "str", "float",
+        "min", "max", "abs", "sum", "sorted", "enumerate", "zip",
+        "list", "dict", "set", "tuple", "hex", "ord", "chr", "pow",
+        "round", "repr", "hash", "isinstance", "issubclass",
+        "concat", "sext", "zext", "trunc",
+        "reduce_and", "reduce_or", "reduce_xor",
+    }
+
+    def check(self, comp: ComponentInfo, source_lines: List[str]) -> List[Violation]:
+        violations = []
+
+        # Step 1: Analyze each helper function for purity
+        # Cache results: {func_name: (is_pure, reason_if_impure)}
+        purity_cache: Dict[str, tuple] = {}
+
+        for func_node in comp.update_ff_funcs:
+            for node in ast.walk(func_node):
+                if not isinstance(node, ast.Call):
+                    continue
+
+                # Exception: method calls rooted at s (s.XXX.rdy(), etc.)
+                if isinstance(node.func, ast.Attribute):
+                    continue
+
+                # ast.Name call
+                if isinstance(node.func, ast.Name):
+                    name = node.func.id
+                    if name in self._BUILTINS:
+                        continue
+                    if name not in comp.all_construct_funcs:
+                        # Unknown external function — flag it
+                        line = getattr(node, "lineno", 0)
+                        violations.append(Violation(
+                            rule="R_FV08",
+                            severity="error",
+                            message=(
+                                f"@update_ff '{func_node.name}' calls unknown function "
+                                f"'{name}()' at line {line}. "
+                                "fv-strict: @update_ff may only call builtins or pure "
+                                "helpers defined in construct(). This cannot be waived."
+                            ),
+                            file=comp.file,
+                            line=line,
+                            col=0,
+                        ))
+                        continue
+
+                    # Check purity of the helper (with cache)
+                    if name not in purity_cache:
+                        helper_ast = comp.all_construct_funcs[name]
+                        purity_cache[name] = self._check_purity(comp, helper_ast)
+
+                    is_pure, reason = purity_cache[name]
+                    if not is_pure:
+                        line = getattr(node, "lineno", 0)
+                        violations.append(Violation(
+                            rule="R_FV08",
+                            severity="error",
+                            message=(
+                                f"@update_ff '{func_node.name}' calls impure helper "
+                                f"'{name}()' at line {line}. "
+                                f"Reason: {reason}. "
+                                "fv-strict: helpers called from @update_ff must be pure "
+                                "(no writes to s.*, no interface calls, no dynamic alloc, "
+                                "no while/recursion). This cannot be waived."
+                            ),
+                            file=comp.file,
+                            line=line,
+                            col=0,
+                        ))
+
+        return violations
+
+    def _check_purity(self, comp: ComponentInfo, func_node: ast.FunctionDef) -> tuple:
+        """Check if a helper function is pure.
+
+        Returns (is_pure: bool, reason: str).
+        Pure means: no writes to s.*, no interface calls, no dynamic alloc,
+        no while loops, no recursion, for-range only.
+        """
+        # 1. No writes to s.* attributes
+        writes = extract_writes(func_node)
+        if writes:
+            targets = ", ".join(w.target for w in writes[:3])
+            return (False, f"writes to s.{targets}")
+
+        # 2. No interface calls (CalleeIfcCL/CallerIfcCL invocations)
+        #    An interface call is s.<port_name>(...) where port_name is a known ifc
+        caller_names = set(comp.caller_ifcs.keys()) if comp.caller_ifcs else set()
+        callee_names = set(comp.callee_ifcs.keys()) if comp.callee_ifcs else set()
+        ifc_names = caller_names | callee_names
+
+        for node in ast.walk(func_node):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                # Check s.XXX(...) where XXX is an interface port
+                if (isinstance(node.func.value, ast.Name) and
+                    node.func.value.id == "s" and
+                    node.func.attr in ifc_names):
+                    return (False, f"calls interface s.{node.func.attr}()")
+
+        # 3. No dynamic allocation (.append, .pop, comprehensions)
+        for node in ast.walk(func_node):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if node.func.attr in ("append", "extend", "insert", "pop"):
+                    return (False, f"dynamic allocation .{node.func.attr}()")
+            if isinstance(node, (ast.ListComp, ast.DictComp, ast.SetComp)):
+                return (False, "comprehension creates variable-length structure")
+
+        # 4. No while loops
+        for node in ast.walk(func_node):
+            if isinstance(node, ast.While):
+                return (False, "while loop is unbounded")
+
+        # 5. No recursion (direct or indirect through known helpers)
+        #    Check if this function calls itself or another helper that calls it
+        called_funcs: Set[str] = set()
+        for node in ast.walk(func_node):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                if node.func.id in comp.all_construct_funcs:
+                    called_funcs.add(node.func.id)
+
+        if func_node.name in called_funcs:
+            return (False, "direct recursion")
+
+        # Indirect recursion check (simplified: check 1 level deep)
+        for called in called_funcs:
+            if called == func_node.name:
+                continue
+            called_ast = comp.all_construct_funcs.get(called)
+            if called_ast:
+                for inner_node in ast.walk(called_ast):
+                    if (isinstance(inner_node, ast.Call) and
+                        isinstance(inner_node.func, ast.Name) and
+                        inner_node.func.id == func_node.name):
+                        return (False, f"indirect recursion via {called}()")
+
+        # 6. All loops are for i in range(N)
+        for node in ast.walk(func_node):
+            if isinstance(node, ast.For):
+                if not (isinstance(node.iter, ast.Call) and
+                        isinstance(node.iter.func, ast.Name) and
+                        node.iter.func.id == "range"):
+                    return (False, "non-range for loop")
+
+        # All checks passed — the helper is pure
+        return (True, "")

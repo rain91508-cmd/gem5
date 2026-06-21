@@ -384,7 +384,7 @@ class ControlFSMRTL(Component):
 
 **Forwarding Network:** MUXes that select normal input or forwarded data from a later stage. Each register operand may need its own MUX.
 
-### 7. RTL Generation & Verification Hooks
+### 7. RTL Generation & Verification
 
 For each module/stage, specify:
 - Signals: data, valid, ready, stall, flush, reset behavior
@@ -393,26 +393,108 @@ For each module/stage, specify:
 - Cycle-accurate simulation for each pipeline stage
 - Static timing analysis (STA) with constraints; iterate pipeline balance if slack is negative
 
-**Verification workflow (recommended order):**
+#### Verification Workflow (Primary: FV Config-Based)
 
-1. **Verilog translation gate** — Run `pymtl3_to_verilog.py` to verify the
-   RTL is synthesizable. Fix all RTLIR errors before proceeding. This catches
-   common issues (MultiWriterError, `If()` misuse, non-constant slice bounds,
-   `@bitstruct` import errors) early.
+The recommended verification flow uses an **FV config file** produced during
+CL→RTL conversion. This file captures the CL↔RTL state/input mapping and
+enables fully automated Z3 formal equivalence proof.
 
-2. **Cycle-accurate co-simulation** — Use the CL model as golden reference.
-   Drive both models with identical input sequences and compare outputs per
-   cycle. This validates functional behavior on tested inputs.
+```
+CL Model ──┬── cl_checker --fv-strict ──── Ensures Z3-convertible
+           │
+           ├── RTL Conversion ──────────── Produces:
+           │   ├── RTL model (RTL model)
+           │   ├── FV config file ──────── Captures CL↔RTL mapping
+           │   └── Verilog (pymtl3_to_verilog.py)
+           │
+           └── Z3 Formal Proof ─────────── prove_with_config(config)
+               └── PROVEN / COUNTEREXAMPLE
+```
 
-3. **Formal equivalence proof** — Use Z3 to prove CL↔RTL equivalence for
-   all possible states and inputs (on small parameter configurations). This
-   provides mathematical proof beyond tested cases. See
-   [formal-equivalence-checking.md](formal-equivalence-checking.md) for the
-   detailed methodology.
+**Step 7a: Verify fv-strict compliance**
 
-**Verification reference:** When a CL model exists as the executable spec, it
-serves as the golden reference for both co-simulation and formal equivalence
-checking.
+```bash
+python -m cl_checker --fv-strict o3/btb_cl.py
+```
+
+The CL model must pass `--fv-strict` to ensure it's mechanically
+translatable to Z3. Fix all violations before proceeding.
+
+**Step 7b: Generate Verilog (synthesizability gate)**
+
+```bash
+python3 pymtl3_to_verilog.py o3_rtl.btb_rtl BTBRTL \
+    -I src/cpu/pyo3/pymtl3 \
+    --params "cfg_num_entries=4,cfg_assoc=2,..."
+```
+
+Fix all RTLIR errors before proceeding to formal verification.
+
+**Step 7c: Generate FV config file**
+
+During CL→RTL conversion, generate an FV config file that captures the
+mapping between CL and RTL state. See "FV Config Generation" below.
+
+**Step 7d: Run Z3 formal equivalence proof**
+
+```python
+from fv_cl_rtl.auto.fv_config import FVConfig
+from fv_cl_rtl.auto.prover import prove_with_config
+
+config = FVConfig.load('btb_fv_config.py')
+result = prove_with_config(config)
+# result.status == "proven" or "counterexample"
+```
+
+Or via CLI:
+```bash
+python -m fv_cl_rtl.auto.prover --config btb_fv_config.py -I src/cpu/pyo3/pymtl3
+```
+
+**Step 7e: If Z3 times out or model is too complex**
+
+Fall back to the legacy manual verification approach described in
+[formal-equivalence-checking.md](formal-equivalence-checking.md).
+
+#### FV Config Generation
+
+The FV config file is produced as part of the CL→RTL conversion process.
+It defines:
+
+1. **Parameters**: Small concrete values for Z3 tractability
+2. **State mappings**: How CL state variables map to RTL state variables
+3. **Array specs**: 2D array dimensions and field layouts for Z3 flattening
+4. **Input mappings**: How CL CalleeIfcCL methods map to RTL input signals
+
+```python
+# btb_fv_config.py — product of CL→RTL conversion
+CONFIG = {
+    "cl_class_path": "o3.btb_cl.BTBCL",
+    "rtl_class_path": "o3_rtl.btb_rtl.BTBRTL",
+    "params": {"cfg_num_entries": 4, "cfg_assoc": 2, ...},
+    "state_mappings": [
+        {"cl_name": "entries", "rtl_name": "entries",
+         "is_array": True, "array_spec": "entries"},
+        {"cl_name": "lru", "rtl_name": "lru",
+         "is_array": True, "array_spec": "lru"},
+    ],
+    "array_specs": [
+        {"cl_name": "entries", "dim1": 2, "dim2": 2,
+         "fields": ["valid", "tag", "target", ...],
+         "field_widths": {"valid": 0, "tag": 4, "target": 8, ...}},
+        {"cl_name": "lru", "dim1": 2, "dim2": 2,
+         "fields": ["way"], "field_widths": {"way": 1}},
+    ],
+    "input_mappings": [...],
+}
+```
+
+**Rules for generating the FV config:**
+- Use **small parameters** (e.g., 4 entries, 2 ways, 8-bit addr) for Z3 tractability
+- Map every CL state variable to its RTL counterpart (same name if identical)
+- For 2D arrays, specify `dim1`, `dim2`, `fields`, and `field_widths`
+- Width 0 = Bool; other values = BitVec(width)
+- Include all CalleeIfcCL methods in `input_mappings`
 
 ## CL-to-RTL Conversion
 
@@ -1362,6 +1444,9 @@ Before declaring RTL conversion complete, verify:
 11. [ ] **No `If()` function:** Are all conditionals Python `if/elif/else` statements (not Z3-style `If()` function calls)?
 12. [ ] **Priority MUX defaults:** Does every priority MUX assign a default value before the `if` overrides?
 13. [ ] **Formal equivalence (if applicable):** Has the Z3 prover confirmed CL↔RTL equivalence? If RTL has extra pipeline state, use refinement mapping (abstraction function + coupling invariant). See [formal-equivalence-checking.md](formal-equivalence-checking.md).
+14. [ ] **Pure helpers in @update_ff:** If using `--fv-strict`, helpers called from `@update_ff` must be pure (no writes to `s.*`, no interface calls, no dynamic alloc, no while/recursion). Pure helpers are auto-inlined by the Z3 translator. Impure helpers must be moved to `@update_once` or inlined manually.
+15. [ ] **FV config generated:** Has an FV config file been generated during CL→RTL conversion? It must capture all state mappings, array specs, and input mappings. See "FV Config Generation" in Step 7.
+16. [ ] **Z3 proof passes:** Does `prove_with_config(config)` return `PROVEN`? If `COUNTEREXAMPLE`, fix the bug. If `UNKNOWN` (timeout), reduce parameters or use the legacy manual approach.
 
 ## Common Mistakes
 

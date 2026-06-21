@@ -44,6 +44,12 @@ def main():
         help="Ignore # cl_check: allow suppression comments",
     )
     parser.add_argument(
+        "--fv-strict",
+        action="store_true",
+        help="Enable FV-strict rules (R_FV01-R_FV08) for Z3 automation. "
+             "These rules cannot be waived and force --no-suppress.",
+    )
+    parser.add_argument(
         "--list-rules",
         action="store_true",
         help="List all available rules and exit",
@@ -64,6 +70,7 @@ def main():
         exclude_names=exclude_names,
         severity_filter=args.severity,
         no_suppress=args.no_suppress,
+        fv_strict=args.fv_strict,
     )
 
     all_violations = []
