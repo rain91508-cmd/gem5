@@ -47,7 +47,7 @@ def make_bpu(
     cfg_num_threads=1,
     cfg_requiresBTBHit=True,
     cfg_updateBTBAtSquash=True,
-    cfg_speculativeHistUpdate=True,
+    cfg_speculativeHistUpdate=False,
 ):
     """Create a BPredUnitCL DUT with real pymtl3 simulation setup."""
     dut = BPredUnitCL(
@@ -158,6 +158,11 @@ class TestBootstrap:
                     f"cycle {i}: predictor should still be not-taken "
                     f"(counter[4095]={bpu.cpred.counters[4095]})"
                 )
+
+        # One extra tick to commit the last training update (counters[4095]
+        # is written to _next_counters in up_process and committed in the
+        # following up_gshare @update_ff).
+        bpu.sim_tick()
 
         # --- Final assertion: predictor now predicts taken ---
         final = bpu.predict_req(
@@ -276,6 +281,9 @@ class TestReversal:
         # --- Bootstrap to taken (14 cycles) + clean commit (2 ticks) ---
         for _ in range(14):
             train_taken_cycle(bpu, pc=0, tid=0, target_pc=target_pc)
+
+        # Extra tick to commit the last training update before predicting.
+        bpu.sim_tick()
 
         resp = bpu.predict_req(
             BPUPredictReq(

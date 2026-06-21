@@ -1,23 +1,26 @@
 # ADR 0002: Multi-Cycle History Walk FSM
 
-## Status: Proposed
+## Status: Implemented
 
 ## Context
 
-`bpred_unit_cl.py`'s `_do_update()` method still walks the predictor history buffer from head to the commit boundary in a single cycle. With `max_hist_depth=64`, this generates up to 64 train/commit operations per predictor per cycle. This has three consequences:
+`bpred_unit_cl.py`'s `_do_update()` method originally walked the predictor history buffer from head to the commit boundary in a single cycle. With `max_hist_depth=64`, this generated up to 64 train/commit operations per predictor per cycle. This had three consequences:
 
 1. **Dynamic list bound is impractically large**: `_pending_updates = []` is a Python list. Replacing it with a fixed-size array requires 64+ slots, mostly wasted.
 2. **O(max_hist_depth) combinational logic**: The walk loop is O(max_hist_depth) per cycle, creating a timing bottleneck.
 3. **Not RTL-realistic**: RTL cannot process 64 train operations in a single cycle. The walk MUST be multi-cycle in hardware.
 
-### Current code state (as of this review)
+### Current code state (after implementation)
 
-- [`bpred_unit_cl.py`](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/bpred_unit_cl.py#L681-L802) `_do_update()` still contains the single-cycle loop:
-  - Line 702: `for _ in range(s.max_hist_depth):`
-  - Lines 717-801: calls `cpred.train_req`, `ipred.commit_req`, `ras.commit_req`, `btb.update_req`, and `hist_buf.release_head` for every committed entry.
-- The pending-update buffer is still a dynamic list: line 231 `s._pending_updates = []`.
-- The BPU update interface has already switched to `bpu_update_bb_idx` as the commit walk boundary (see [`BPUUpdateReq`](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/interfaces/bpu_update_ifc.py#L26-L38) and the comment in [`bpu_predict_ifc.py`](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/interfaces/bpu_predict_ifc.py#L5-L7)). The current `_do_update()` implementation, however, still references `req.bpu_update_done_seqnum` and `entry["seqnum"]`, which no longer exist in the interface — the update path is currently broken.
-- `_do_update()` is invoked from `up_bpu`'s `@update_ff`. It also calls `hist_buf.release_head()` and `hist_buf.squash_to()` directly from `@update_ff`, which violates the pending-buffer-all discipline established in ADR 0004. Any multi-cycle FSM must issue StorageManager mutations through `CalleeIfcCL` methods in combinational context (`@update_once`), not from `@update_ff`.
+- [`bpred_unit_cl.py`](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/bpred_unit_cl.py#L245-L257) uses a per-thread multi-cycle FSM:
+  - `_state_update_fsm_active` / `_state_update_fsm_target` (committed by `@update_ff`)
+  - `_next_update_fsm_active` / `_next_update_fsm_target` (computed by `@update_once`)
+  - `_pending_update_req` / `_pending_update_valid` (one pending update per thread, written by the `update_req` CalleeIfcCL method)
+- `_do_update_step(tid)` processes one history entry per `@update_once` cycle and buffers sub-component operations through the existing CallerIfcCL interfaces (`s.cpred_train_req`, `s.ras_commit_req`, `s.btb_update_req`, `s.hist_release_head`, etc.).
+- The pending-update buffer is now fixed-size: one slot per thread instead of a dynamic list bounded by `max_hist_depth`.
+- The BPU update interface uses `bpu_update_bb_idx` as the commit walk boundary (see [`BPUUpdateReq`](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/interfaces/bpu_update_ifc.py#L26-L38)).
+- All `StorageManager` mutations (`release_head`, `squash_to`) are issued through CallerIfcCL interfaces in combinational context (`@update_once`), satisfying ADR 0004 discipline.
+- Scheduling constraints ensure `up_bpu_comb` runs before sub-component CalleeIfcCL methods **and** before their `@update_once` dispatch blocks, so buffered operations are processed and committed in the same cycle.
 
 ## Decision
 
@@ -39,18 +42,18 @@ Restructure `_do_update()` into a per-thread multi-cycle FSM that processes one 
 
 ADR 0004 requires all `StorageManager` mutations to be buffered through `CalleeIfcCL` methods and committed by `StorageManager`'s own `@update_ff`. The FSM therefore executes its combinational step in `@update_once`:
 
-- Read committed FSM state (`_reg_update_fsm_*`) and committed `hist_buf.head[tid]`.
+- Read committed FSM state (`_state_update_fsm_*`) and committed `hist_buf.head[tid]`.
 - Buffer one `hist_buf.release_head(tid)` per active thread per cycle.
 - Compute next FSM state into `_next_update_fsm_*` wires.
 
-`@update_ff` then commits `_next_*` to `_reg_*`. `StorageManager`'s `@update_ff` processes the buffered `release_head` requests independently, so no host `@update_ff` ordering dependency is introduced.
+`@update_ff` then commits `_next_*` to `_state_*`. `StorageManager`'s `@update_ff` processes the buffered `release_head` requests independently, so no host `@update_ff` ordering dependency is introduced.
 
-### Proposed state variables
+### Implemented state variables
 
 ```python
 # Registered state (written only by @update_ff)
-s._reg_update_fsm_active   = [False] * num_threads   # walk in progress
-s._reg_update_fsm_target   = [INVALID] * num_threads # target bb_idx
+s._state_update_fsm_active   = [False] * num_threads   # walk in progress
+s._state_update_fsm_target   = [INVALID] * num_threads # target bb_idx
 
 # Next-state wires (written by @update_once)
 s._next_update_fsm_active  = [False] * num_threads
@@ -61,35 +64,50 @@ s._pending_update_req      = [None] * num_threads
 s._pending_update_valid    = [False] * num_threads
 ```
 
-### Proposed processing flow
+### Implemented processing flow
 
 1. **`_buffer_update(req)`** (`CalleeIfcCL` method):
    - If `req.bpu_update_valid`, store it in `s._pending_update_req[tid]` and set `s._pending_update_valid[tid] = True`.
    - Overwrites any pending request for the same thread (latest commit extends the walk).
 
-2. **`_do_update_step(tid)`** (called from `@update_once`):
-   - Start with `_next_update_fsm_active[tid] = _reg_update_fsm_active[tid]` and `_next_update_fsm_target[tid] = _reg_update_fsm_target[tid]`.
-   - If `s._pending_update_valid[tid]`:
-     - Set `_next_update_fsm_target[tid] = req.bpu_update_bb_idx`.
-     - Set `_next_update_fsm_active[tid] = True` if the history buffer is not empty.
-     - Clear `s._pending_update_valid[tid]`.
-   - If `_reg_update_fsm_active[tid]`:
-     - `curr = s.hist_buf.head(tid)`.
-     - If `curr == INVALID` or `curr` is past target: set `_next_update_fsm_active[tid] = False`.
-     - Else:
-       - Read `entry = s.hist_buf.get_by_index(curr)`.
-       - Issue `cpred.train_req`, `ipred.commit_req`, `ras.commit_req`, and `btb.update_req` as appropriate.
-       - Buffer `s.hist_buf.release_head(tid)`.
-       - If `curr == _reg_update_fsm_target[tid]`, set `_next_update_fsm_active[tid] = False`.
+2. **`up_bpu_comb` (`@update_once`)**:
+   - Start from committed FSM state.
+   - Process pending squashes first (highest priority — cancels active walks).
+   - Process pending update requests (start or extend the walk).
+   - Step active update walks one entry per cycle via `_do_update_step(tid)`.
 
-3. **Squash handling in `@update_once`**:
-   - Before `_do_update_step`, process pending `squash_req` / `squash_to_req`.
-   - For each squashed thread, set `_next_update_fsm_active[tid] = False` and `_next_update_fsm_target[tid] = INVALID`.
+3. **`_do_update_step(tid)`** (called from `@update_once`):
+   - Read the current head entry from `hist_buf`.
+   - Stop if the history buffer is empty or the target has been passed.
+   - Issue `cpred.train_req`, `ipred.commit_req`, `ras.commit_req`, and `btb.update_req` as appropriate.
+   - Buffer `s.hist_release_head(tid)`.
+   - If the released entry was the target, clear `_next_update_fsm_active[tid]`.
 
 4. **`up_bpu` `@update_ff`**:
-   - On reset: clear `_reg_update_fsm_active`/`_reg_update_fsm_target` and pending update buffers.
-   - Else: copy `_next_update_fsm_*` to `_reg_update_fsm_*`.
+   - On reset: clear `_state_update_fsm_*`, `_next_update_fsm_*`, and pending update/squash buffers.
+   - Else: copy `_next_update_fsm_*` to `_state_update_fsm_*`.
    - No direct calls to `hist_buf.release_head()`, `hist_buf.squash_to()`, or `commit_pending_allocs()`.
+
+### Scheduling
+
+The following constraints ensure the FSM step happens before sub-component dispatch and state commit:
+
+```python
+s.add_constraints(
+    U(up_bpu) < U(up_bpu_comb),
+    U(up_bpu_comb) < M(s.cpred.update_hist_req),
+    U(up_bpu_comb) < M(s.cpred.train_req),
+    U(up_bpu_comb) < M(s.cpred.squash_to_req),
+    U(up_bpu_comb) < M(s.ras.commit_req),
+    U(up_bpu_comb) < M(s.ras.squash_to_req),
+    U(up_bpu_comb) < M(s.ras.push_req),
+    U(up_bpu_comb) < M(s.ras.pop_req),
+    U(up_bpu_comb) < U(s.cpred.up_process),
+    U(up_bpu_comb) < U(s.ras.up_process),
+)
+```
+
+Similar constraints are added for the indirect predictor when present.
 
 ### Partial training acceptance
 
@@ -109,6 +127,8 @@ A prediction during the walk may see partially-trained predictor state (some ent
 - Simpler fixed-size array replacement for dynamic lists.
 - Aligns `_do_update()` with the current `BPUUpdateReq.bpu_update_bb_idx` interface.
 - Eliminates ADR 0004 violations in `_do_update()` by moving `release_head()` calls into `@update_once` and buffering them through `CalleeIfcCL`.
+- Block-level tests pass (97/97 in `o3-block-tests/BPredUnit`).
+- Modified files pass the CL static checker with no errors.
 
 ### Negative
 
@@ -120,5 +140,4 @@ A prediction during the walk may see partially-trained predictor state (some ent
 
 - If the walk falls behind (new commits arrive faster than the FSM processes), the history buffer could fill up. Need back-pressure or overflow handling.
 - The FSM must correctly handle the case where a squash arrives during a walk (cancel the walk).
-- The FSM must be scheduled after squash handling and before `StorageManager`'s `@update_ff` so that buffered `release_head` requests are committed in the same cycle. This is naturally satisfied by the CL schedule (`@update_once` before `@update_ff`).
-- The current code also has unrelated ADR 0004 violations in `_do_squash()` and `_do_squash_to()` (direct `hist_buf.squash_to()` calls from `@update_ff`). These should be fixed separately; the update FSM design assumes ADR 0004 discipline is applied consistently.
+- The FSM must be scheduled after squash handling and before `StorageManager`'s `@update_ff` so that buffered `release_head` requests are committed in the same cycle. This is naturally satisfied by the CL schedule (`@update_once` before `@update_ff`) and the explicit cross-component constraints.

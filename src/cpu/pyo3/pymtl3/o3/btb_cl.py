@@ -256,9 +256,8 @@ class BTBCL(Component):
 
         s.up_process = up_process
 
-        # Constraint: @update_once (up_process) runs after callee methods
-        # that buffer the pending_ requests (access_req buffers MRU update,
-        # update_req and flush_req buffer their requests).
+        # Constraint: up_process runs after callee methods that buffer
+        # pending_ requests.
         s.add_constraints(
             M(s.access_req) < U(up_process),
             M(s.update_req) < U(up_process),
@@ -298,6 +297,13 @@ class BTBCL(Component):
             # @update_ff runs BEFORE @update_once in the CL schedule.
 
         s.up_btb = up_btb
+
+        # Constraint: @update_ff (up_btb) commits _next_* before
+        # @update_once (up_process) overwrites it with the next cycle's
+        # values.
+        s.add_constraints(
+            U(up_btb) < U(up_process),
+        )
 
         # ------------------------------------------------------------------
 

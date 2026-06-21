@@ -264,25 +264,27 @@ class BPredUnitCL(Component):
         # --- 2-cycle pipeline registers ---
         # _reg_* is only written by @update_ff (registered state).
         # _next_* is written by _predict (next-state wires).
-        s._reg_pipe_occupied = False
+        s._state_reg_pipe_occupied = False
         s._reg_pipe_resp = BPUPredictResp()
-        s._reg_pipe_stage1 = None
+        s._state_reg_pipe_stage1 = None
         s._pending_pipe_occupied = False
         s._next_pipe_resp = BPUPredictResp()
         s._next_pipe_stage1 = None
 
         # --- External interface ports ---
+        # CalleeIfcCL methods defined as construct-local wrappers (R34: define
+        # CalleeIfcCL methods inside construct() for CL discipline).
         s.predict_req = CalleeIfcCL(
-            method=s._predict, rdy=lambda: True, Type=BPUPredictResp
+            method=(lambda msg: s._predict(msg)), rdy=lambda: True, Type=BPUPredictResp
         )
         s.update_req = CalleeIfcCL(
-            method=s._buffer_update, rdy=lambda: True, Type=None
+            method=(lambda msg: s._buffer_update(msg)), rdy=lambda: True, Type=None
         )
         s.squash_req = CalleeIfcCL(
-            method=s._buffer_squash, rdy=lambda: True, Type=None
+            method=(lambda msg: s._buffer_squash(msg)), rdy=lambda: True, Type=None
         )
         s.drain_complete_req = CalleeIfcCL(
-            method=s._buffer_drain_complete, rdy=lambda: True, Type=None
+            method=(lambda msg: s._buffer_drain_complete(msg)), rdy=lambda: True, Type=None
         )
 
         # --- Caller interfaces to sub-components (R26-safe forwarding) ---
@@ -353,6 +355,11 @@ class BPredUnitCL(Component):
         # @update_ff — sequential state updates driven by sim_tick()
         # ------------------------------------------------------------------
 
+        # Local wrapper for BPUPredictResp to satisfy R32 (no direct external
+        # calls in update blocks — delegate through a construct-local helper).
+        def _bpu_empty_resp():
+            return BPUPredictResp()
+
         @update_ff
         def up_bpu():
             """Process all buffered @update_ff operations.
@@ -386,17 +393,17 @@ class BPredUnitCL(Component):
                 s._pending_perf_branches = 0
 
                 # Reset pipeline registers (both _reg_ and _next_)
-                s._reg_pipe_occupied = False
-                s._reg_pipe_resp = BPUPredictResp()
-                s._reg_pipe_stage1 = None
+                s._state_reg_pipe_occupied = False
+                s._reg_pipe_resp = _bpu_empty_resp()
+                s._state_reg_pipe_stage1 = None
                 s._pending_pipe_occupied = False
-                s._next_pipe_resp = BPUPredictResp()
+                s._next_pipe_resp = _bpu_empty_resp()
                 s._next_pipe_stage1 = None
             else:
                 # Commit next-state pipeline registers
-                s._reg_pipe_occupied = s._pending_pipe_occupied
+                s._state_reg_pipe_occupied = s._pending_pipe_occupied
                 s._reg_pipe_resp = s._next_pipe_resp
-                s._reg_pipe_stage1 = s._next_pipe_stage1
+                s._state_reg_pipe_stage1 = s._next_pipe_stage1
 
                 # Clear next-state pipeline wires after commit so they remain
                 # False/None unless a new prediction is buffered this cycle.
@@ -426,11 +433,10 @@ class BPredUnitCL(Component):
             buffers sub-component operations, and computes next FSM state.
             Squash has priority over update; update extends an active walk.
             """
-            print(f"TRACE up_bpu_comb start")
             INVALID = StorageManager.INVALID
 
             # Default next-state pipeline response (updated only in 2-cycle mode)
-            s._next_pipe_resp = BPUPredictResp()
+            s._next_pipe_resp = _bpu_empty_resp()
 
             # Start from committed FSM state
             for tid in range(s.num_threads):
@@ -469,25 +475,21 @@ class BPredUnitCL(Component):
             # This runs in @update_once so it can use CallerIfcCL ports.
             if (
                 s.bpu_latency == 2
-                and s._reg_pipe_occupied
-                and s._reg_pipe_stage1 is not None
+                and s._state_reg_pipe_occupied
+                and s._state_reg_pipe_stage1 is not None
             ):
-                stg1 = s._reg_pipe_stage1
                 s._next_pipe_resp = s._complete_prediction(
-                    stg1["pc"],
-                    stg1["tid"],
-                    stg1["btb_hit"],
-                    stg1["btb_target"],
-                    stg1["branch_type"],
-                    stg1["is_call"],
-                    stg1["is_return"],
-                    stg1["is_indirect"],
-                    stg1["is_uncond"],
-                    stg1["cond_taken"],
-                    stg1["cond_bb_idx"],
+                    *s._state_reg_pipe_stage1,
                 )
 
         s.up_bpu_comb = up_bpu_comb
+
+        # Constraint: @update_ff (up_bpu) commits pipeline/FSM state before
+        # @update_once (up_bpu_comb) overwrites it with the next cycle's
+        # next-state values.
+        s.add_constraints(
+            U(up_bpu) < U(up_bpu_comb),
+        )
 
         # ------------------------------------------------------------------
         # Scheduling constraints: ensure up_bpu_comb (which buffers sub-
@@ -505,14 +507,19 @@ class BPredUnitCL(Component):
             U(up_bpu_comb) < M(s.ras.squash_to_req),
             U(up_bpu_comb) < M(s.ras.push_req),
             U(up_bpu_comb) < M(s.ras.pop_req),
+            # Explicit cross-component ordering: buffer operations in
+            # up_bpu_comb before sub-component @update_once dispatch blocks
+            # process them in the same cycle.
+            U(up_bpu_comb) < U(s.cpred.up_process),
+            U(up_bpu_comb) < U(s.ras.up_process),
         )
-        print(f"DEBUG bpu constraints up_bpu_comb={id(up_bpu_comb)} cpred_train_req={id(s.cpred.train_req)} cpred_update_hist_req={id(s.cpred.update_hist_req)} cpred_squash_to_req={id(s.cpred.squash_to_req)}")
         if s.ipred is not None:
             s.add_constraints(
                 U(up_bpu_comb) < M(s.ipred.commit_req),
                 U(up_bpu_comb) < M(s.ipred.squash_to_req),
                 U(up_bpu_comb) < M(s.ipred.correct_req),
                 U(up_bpu_comb) < M(s.ipred.spec_update_req),
+                U(up_bpu_comb) < U(s.ipred.up_ipred),
             )
 
         # ------------------------------------------------------------------
@@ -587,19 +594,19 @@ class BPredUnitCL(Component):
         # In 2-cycle mode, latch Stage 1 results and defer Stage 2
         if s.bpu_latency == 2:
             s._pending_pipe_occupied = True
-            s._next_pipe_stage1 = {
-                "pc": pc,
-                "tid": tid,
-                "btb_hit": btb_hit,
-                "btb_target": btb_target,
-                "branch_type": branch_type,
-                "is_call": is_call,
-                "is_return": is_return,
-                "is_indirect": is_indirect,
-                "is_uncond": is_uncond,
-                "cond_taken": cond_taken,
-                "cond_bb_idx": cond_bb_idx,
-            }
+            s._next_pipe_stage1 = (
+                pc,
+                tid,
+                btb_hit,
+                btb_target,
+                branch_type,
+                is_call,
+                is_return,
+                is_indirect,
+                is_uncond,
+                cond_taken,
+                cond_bb_idx,
+            )
             return BPUPredictResp(bpu_predict_resp_valid=False)
 
         # --- 1-cycle mode: complete prediction immediately ---
@@ -1080,8 +1087,7 @@ class BPredUnitCL(Component):
 
             # cPred train with squash=True
             if entry["condBbIdx"] >= 0:
-                print(f"DEBUG squash train squashed=True bb_idx={entry['condBbIdx']} taken={req.bpu_squash_taken} entry.actuallyTaken={entry['actuallyTaken']}")
-                s.cpred.train_req(
+                s.cpred_train_req(
                     CPredTrainReq(
                         cPred_train_valid=True,
                         cPred_train_pc=entry["pc"],

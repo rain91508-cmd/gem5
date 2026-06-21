@@ -343,7 +343,6 @@ class GshareCL(Component):
             committed state, then processes buffered operations by writing
             to _next_*.  @update_ff commits _next_* → state_* next cycle.
             """
-            print(f"TRACE up_process start counts=({s._pending_update_hist_count},{s._pending_squash_to_count},{s._pending_train_count})")
             # 1. Initialise _next_* from committed state
             for i in range(s.cfg_num_counters):
                 s._next_counters[i] = s.counters[i]
@@ -370,16 +369,13 @@ class GshareCL(Component):
 
         s.up_process = up_process
 
-        # Constraint: @update_once (up_process) runs after callee methods
-        # that buffer pending_ requests (update_hist_req, train_req,
-        # squash_to_req all store to _pending_* variables).
+        # Constraint: up_process runs after callee methods that buffer
+        # pending_ requests.
         s.add_constraints(
             M(s.update_hist_req) < U(up_process),
             M(s.train_req) < U(up_process),
             M(s.squash_to_req) < U(up_process),
         )
-        print(f"DEBUG gshare constraints up_process={id(up_process)} train_req={id(s.train_req)} update_hist_req={id(s.update_hist_req)} squash_to_req={id(s.squash_to_req)}")
-
         # ------------------------------------------------------------------
         # @update_ff — state commit (Layer 5)
         # ------------------------------------------------------------------
@@ -411,6 +407,13 @@ class GshareCL(Component):
                 # @update_ff runs BEFORE @update_once in the CL schedule.
 
         s.up_gshare = up_gshare
+
+        # Constraint: @update_ff (up_gshare) commits _next_* before
+        # @update_once (up_process) overwrites it with the next cycle's
+        # values.
+        s.add_constraints(
+            U(up_gshare) < U(up_process),
+        )
 
         def _do_reset_chkpt():
             s.chkpt.reset_storage()
@@ -447,7 +450,6 @@ class GshareCL(Component):
         taken = req.cPred_update_hist_taken
         old = s._next_ghr[tid]
         s._next_ghr[tid] = ((s._next_ghr[tid] << 1) | (1 if taken else 0)) & s._cfg_ghr_mask
-        print(f"DEBUG gshare _do_update_hist tid={tid} taken={taken} old={old} new={s._next_ghr[tid]}")
 
     def _do_train(s, req, slot_idx=0):
         """Train counter table and consume checkpoint (writes to _next_*).
@@ -467,7 +469,6 @@ class GshareCL(Component):
             s._next_ghr[tid] = (
                 (s._next_ghr[tid] << 1) | (1 if req.cPred_train_taken else 0)
             ) & s._cfg_ghr_mask
-            print(f"DEBUG gshare _do_train squashed=True tid={tid} bb_idx={bb_idx} saved={saved} old={old} new={s._next_ghr[tid]} taken={req.cPred_train_taken}")
             # Step 3: DO NOT update counter tables
         else:
             # Step 1: Restore predict-time GHR from saved checkpoint data
@@ -488,7 +489,6 @@ class GshareCL(Component):
             s._next_ghr[tid] = (
                 (chkpt_ghr << 1) | (1 if req.cPred_train_taken else 0)
             ) & s._cfg_ghr_mask
-            print(f"DEBUG gshare _do_train squashed=False tid={tid} bb_idx={bb_idx} saved={saved} chkpt_ghr={chkpt_ghr} idx={idx} counter={s._next_counters[idx]} new_ghr={s._next_ghr[tid]} taken={req.cPred_train_taken}")
 
     def _do_squash_to(s, req, slot_idx=0):
         """Bulk squash: restore GHR from saved checkpoint data. (writes to _next_*)"""
@@ -500,6 +500,4 @@ class GshareCL(Component):
         if req.cPred_squash_to_clone:
             return
 
-        old = s._next_ghr[tid]
         s._next_ghr[tid] = s._pending_squash_to_saved_ghr[slot_idx]
-        print(f"DEBUG gshare _do_squash_to tid={tid} bb_idx={bb_idx} old={old} saved={s._pending_squash_to_saved_ghr[slot_idx]} new={s._next_ghr[tid]}")

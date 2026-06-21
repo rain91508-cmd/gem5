@@ -393,11 +393,87 @@ For each module/stage, specify:
 - Cycle-accurate simulation for each pipeline stage
 - Static timing analysis (STA) with constraints; iterate pipeline balance if slack is negative
 
-**Verification reference:** When a CL model exists as the executable spec, it can serve as a golden reference for cycle-accurate comparison against the RTL model. (Detailed verification methodology is outside this skill's scope.)
+**Verification workflow (recommended order):**
+
+1. **Verilog translation gate** — Run `pymtl3_to_verilog.py` to verify the
+   RTL is synthesizable. Fix all RTLIR errors before proceeding. This catches
+   common issues (MultiWriterError, `If()` misuse, non-constant slice bounds,
+   `@bitstruct` import errors) early.
+
+2. **Cycle-accurate co-simulation** — Use the CL model as golden reference.
+   Drive both models with identical input sequences and compare outputs per
+   cycle. This validates functional behavior on tested inputs.
+
+3. **Formal equivalence proof** — Use Z3 to prove CL↔RTL equivalence for
+   all possible states and inputs (on small parameter configurations). This
+   provides mathematical proof beyond tested cases. See
+   [formal-equivalence-checking.md](formal-equivalence-checking.md) for the
+   detailed methodology.
+
+**Verification reference:** When a CL model exists as the executable spec, it
+serves as the golden reference for both co-simulation and formal equivalence
+checking.
 
 ## CL-to-RTL Conversion
 
 When the spec is a PyMTL3 CL model, the following systematic conversion is needed. The CL model is treated as an executable spec with cycle timing — the RTL must produce the same cycle-accurate behavior.
+
+### Shared Interface Definitions (the contract)
+
+Before converting CL to RTL, define **shared BitStructs** that serve as the interface contract. These are used by:
+- The RTL model (natively, as port types)
+- The CL wrapper class (for co-simulation — converts CL dataclasses ↔ Bits)
+- The Z3 prover (as the state encoding schema)
+
+```python
+# Shared BitStructs — defined once, used by RTL, CL wrapper, and Z3 prover
+@bitstruct
+class EntryBits:
+    valid: Bits1
+    tag:   Bits4
+    target: Bits8
+    # ...
+
+@bitstruct
+class AccessReqBits:
+    req_valid: Bits1
+    pc: Bits8
+    # ...
+```
+
+Store these in a shared location (e.g., `o3_rtl/interfaces/btb_ifc_rtl.py`) so both CL and RTL can import them.
+
+### CL Wrapper Class (for verification)
+
+When the CL model uses Python dataclasses and `CalleeIfcCL` methods, but the RTL uses `Bits` types and `RecvIfcRTL`/`SendIfcRTL`, a **CL wrapper class** bridges the interface gap for co-simulation and formal verification tools (CrossHair, bounded exhaustive testing).
+
+```python
+class BTBCLWrapper:
+    """Wraps BTBCL to expose Bits-typed methods matching BTBRTL."""
+
+    def access(self, req: AccessReqBits) -> AccessRespBits:
+        cl_req = BTBAccessReq(btb_access_pc=int(req.pc), ...)
+        cl_resp = self.cl.access_req(cl_req)
+        return AccessRespBits(hit=Bits1(int(cl_resp.btb_access_hit)), ...)
+
+    def update(self, req: UpdateReqBits):
+        cl_req = BTBUpdateReq(btb_update_pc=int(req.pc), ...)
+        self.cl.update_req(cl_req)
+
+    def flush(self):
+        self.cl.flush_req()
+```
+
+**When a CL wrapper is needed:**
+
+| Verification Method | CL Wrapper Needed? | Why |
+|---------------------|:------------------:|-----|
+| Z3 formal proof | No | Z3 encodes the transition function directly; doesn't run Python code |
+| Co-simulation | Yes | Both models must accept identical Bits-typed inputs |
+| CrossHair `diff_behavior` | Yes | CrossHair compares functions with matching signatures |
+| Bounded exhaustive testing | Yes | Test harness drives both models with the same operations |
+
+See [formal-equivalence-checking.md](formal-equivalence-checking.md) for details on the Z3 approach that does NOT require a wrapper.
 
 ### Interface Mapping
 
@@ -1200,6 +1276,75 @@ Internal state that is **not observable through any interface** may be optimized
 - Merge redundant pending registers if they serve the same purpose
 - Eliminate fields that are never modified after initialization (e.g., `bpu_history_valid` if always True)
 
+## Precompute Pattern (Avoiding MultiWriterError)
+
+A common error during CL→RTL conversion is the **MultiWriterError**: both
+`@update` and `@update_ff` blocks try to write the same signal. PyMTL3
+forbids this — each signal must be written by exactly one update block.
+
+The solution is the **Precompute Pattern**: compute combinational signals
+in `@update`, then latch them into registers in `@update_ff`.
+
+### Pattern
+
+```python
+class BTBRTL(Component):
+    def construct(s):
+        # Combinational hit signal (written by @update ONLY)
+        s.access_hit = Wire(Bits1)
+        s.access_hit_set = Wire(SetBits)
+        s.access_hit_way = Wire(WayBits)
+
+        # Registered pending signal (written by @update_ff ONLY)
+        s.access_pending = Wire(Bits1)
+        s.access_pending_set = Wire(SetBits)
+        s.access_pending_way = Wire(WayBits)
+
+        @update
+        def up_access_resp():
+            # Combinational: compute hit from current state
+            s.access_hit @= Bits1(0)
+            s.access_hit_set @= s.access_set_idx
+            s.access_hit_way @= WayBits(0)
+
+            for set_idx in range(s.num_sets):
+                for way in range(s.assoc):
+                    if is_hit:
+                        s.access_hit @= Bits1(1)
+                        s.access_hit_set @= SetBits(set_idx)
+                        s.access_hit_way @= WayBits(way)
+
+        @update_ff
+        def up_state():
+            if s.reset:
+                s.access_pending <<= Bits1(0)
+            else:
+                # Latch combinational hit into register
+                s.access_pending <<= s.access_hit
+                s.access_pending_set <<= s.access_hit_set
+                s.access_pending_way <<= s.access_hit_way
+
+                # Use the PREVIOUS cycle's pending to update LRU
+                if s.access_pending:
+                    # ... LRU update using access_pending_* ...
+```
+
+### When to Apply
+
+| Situation | Pattern |
+|-----------|---------|
+| Combinational read result needed next cycle | Precompute in `@update`, latch in `@update_ff` |
+| Way selection for update (priority MUX) | Precompute `target_way` in `@update`, use in `@update_ff` |
+| Hit detection for MRU update | Precompute `access_hit` in `@update`, latch to `access_pending` in `@update_ff` |
+| Any signal written by both combinational and sequential logic | **Always split** into two signals |
+
+### Rule
+
+**Never write the same signal from both `@update` and `@update_ff`.**
+If a value is computed combinationally but needed in the next cycle,
+create a Wire (combinational) + a registered copy. The `@update_ff`
+reads the Wire and latches it into the register.
+
 ## Grilling Checklist
 
 Before declaring RTL conversion complete, verify:
@@ -1212,6 +1357,11 @@ Before declaring RTL conversion complete, verify:
 6. [ ] **Signal indexing:** Are all array accesses indexed by constants or loop variables? If signal-indexed, use MUX tree or SRAM.
 7. [ ] **Power-of-2 sizes:** Are circular buffer sizes power of 2? If not, flag divider cost.
 8. [ ] **Double-bubble:** If using SRAM read bubble, is there also real SRAM latency? Don't double-bubble.
+9. [ ] **MultiWriter check:** Is every signal written by exactly one update block (`@update` XOR `@update_ff`)? If a signal needs both, apply the Precompute Pattern.
+10. [ ] **Verilog translation:** Does `pymtl3_to_verilog.py` succeed? Fix all RTLIR errors before proceeding to verification.
+11. [ ] **No `If()` function:** Are all conditionals Python `if/elif/else` statements (not Z3-style `If()` function calls)?
+12. [ ] **Priority MUX defaults:** Does every priority MUX assign a default value before the `if` overrides?
+13. [ ] **Formal equivalence (if applicable):** Has the Z3 prover confirmed CL↔RTL equivalence? If RTL has extra pipeline state, use refinement mapping (abstraction function + coupling invariant). See [formal-equivalence-checking.md](formal-equivalence-checking.md).
 
 ## Common Mistakes
 
@@ -1240,3 +1390,8 @@ Before declaring RTL conversion complete, verify:
 | Using `x[:N]` or `x[N:]` slice with variable `N` | Ensure `N` is a compile-time constant (constructor parameter or `bir.Number`); PyMTL3 Verilog pass only supports constant slice bounds |
 | BitStruct constructor with keyword arguments | PyMTL3 L3 pass must support keyword args; if not, use positional args or patch `BehavioralRTLIRGenL3Pass` |
 | `mk_bits(N)` used in update blocks | Ensure `mk_bits` is in `pymtl_functions` set of the RTLIR generator; patch `BehavioralRTLIRGenL1Pass` if needed |
+| **MultiWriterError: same signal written by `@update` and `@update_ff`** | **Split into two signals**: a combinational signal (written by `@update` only) and a registered signal (written by `@update_ff` only). The `@update_ff` reads the combinational signal and latches it. See Precompute Pattern below. |
+| **Using `If()` function in `@update`/`@update_ff`** | **PyMTL3 RTLIR does not support `If()` as a function call.** Use Python `if/elif/else` statements with `@=`/`<<=` assignments. `If()` is a Z3 construct, not a PyMTL3 RTL construct. |
+| **Importing `BitStruct` from `pymtl3.datatypes`** | **The decorator is `@bitstruct` (lowercase), available via `from pymtl3 import *`.** Do not `from pymtl3.datatypes import BitStruct`. |
+| **Not verifying Verilog translation before formal verification** | **Always run `pymtl3_to_verilog.py` first** to catch RTLIR issues. Formal verification on non-synthesizable RTL is meaningless. |
+| **Priority MUX written as nested `if` without default** | **Always assign a default value first**, then override with `if` conditions in priority order. Without a default, unselected paths leave signals unwritten. |
