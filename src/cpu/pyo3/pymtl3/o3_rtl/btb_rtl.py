@@ -85,11 +85,6 @@ class BTBRTL(Component):
         s.lru = [[Wire(WayBitsType) for _ in range(s.assoc)]
                  for _ in range(s.num_sets)]
 
-        # Pending signal for MRU update (registered — written by @update_ff ONLY)
-        s.access_pending = Wire(Bits1)
-        s.access_pending_set = Wire(SetBitsType)
-        s.access_pending_way = Wire(WayBitsType)
-
         # Combinational access hit (written by @update ONLY)
         s.access_hit = Wire(Bits1)
         s.access_hit_set = Wire(SetBitsType)
@@ -196,9 +191,11 @@ class BTBRTL(Component):
             s.update_req.rdy @= Bits1(1)
             s.flush_rdy @= Bits1(1)
 
-            # Priority MUX: check each set/way for a hit
+            # Priority MUX: check each set/way for a hit.
+            # Iterate from high way index down to 0 so the lowest-indexed
+            # matching way wins (matches CL _find_way order).
             for set_idx in range(s.num_sets):
-                for way in range(s.assoc):
+                for way in range(s.assoc - 1, -1, -1):
                     entry = s.entries[set_idx][way]
                     is_this_set = (s.access_set_idx == SetBitsType(set_idx))
                     tag_match = entry.valid & (entry.tag == s.access_tag)
@@ -231,7 +228,6 @@ class BTBRTL(Component):
                         )
                     for pos in range(s.assoc):
                         s.lru[set_idx][pos] <<= WayBitsType(pos)
-                s.access_pending <<= Bits1(0)
 
             # --- Flush: highest priority ---
             elif s.flush_val & s.flush_rdy:
@@ -244,14 +240,8 @@ class BTBRTL(Component):
                         )
                     for pos in range(s.assoc):
                         s.lru[set_idx][pos] <<= WayBitsType(pos)
-                s.access_pending <<= Bits1(0)
 
             else:
-                # Buffer new access hit for next cycle
-                s.access_pending <<= s.access_hit
-                s.access_pending_set <<= s.access_hit_set
-                s.access_pending_way <<= s.access_hit_way
-
                 # --- Update: install entry (second priority) ---
                 if s.update_req.val & s.update_req.rdy:
                     for set_idx in range(s.num_sets):
@@ -276,12 +266,12 @@ class BTBRTL(Component):
                                     if s.lru[set_idx][pos] == s.update_target_way:
                                         s.lru[set_idx][pos] <<= s.lru[set_idx][pos - 1]
 
-                # --- Access MRU update (lowest priority, from PREVIOUS cycle) ---
-                if s.access_pending:
+                # --- Access MRU update (lowest priority, current cycle) ---
+                if s.access_hit:
                     for set_idx in range(s.num_sets):
-                        if s.access_pending_set == SetBitsType(set_idx):
+                        if s.access_hit_set == SetBitsType(set_idx):
                             if s.assoc > 1:
-                                s.lru[set_idx][0] <<= s.access_pending_way
+                                s.lru[set_idx][0] <<= s.access_hit_way
                                 for pos in range(1, s.assoc):
-                                    if s.lru[set_idx][pos] == s.access_pending_way:
+                                    if s.lru[set_idx][pos] == s.access_hit_way:
                                         s.lru[set_idx][pos] <<= s.lru[set_idx][pos - 1]

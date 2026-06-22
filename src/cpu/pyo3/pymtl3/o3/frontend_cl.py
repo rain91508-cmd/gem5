@@ -73,6 +73,7 @@ class FrontendCL(Component):
         cfg_decode_rename_buf_size=16,
     ):
         s._cfg_max_threads = cfg_max_threads
+        s._cfg_ftq_entries = cfg_ftq_entries
         s._cfg_trace_enabled = False
         s._state_cycle_count = 0
 
@@ -416,7 +417,7 @@ class FrontendCL(Component):
             ftq_cnt = 0
             sm = s.bac.ftq.sm
             curr = sm.head(tid)
-            for _ in range(s.bac.ftq._cfg_ftq_entries + 1):
+            for _ in range(s._cfg_ftq_entries + 1):
                 if curr == StorageManagerCL.INVALID:
                     break
                 ftq_cnt += 1
@@ -443,7 +444,7 @@ class FrontendCL(Component):
         for tid in range(s._cfg_max_threads):
             sm = s.bac.ftq.sm
             curr = sm.head(tid)
-            for _ in range(s.bac.ftq._cfg_ftq_entries + 1):
+            for _ in range(s._cfg_ftq_entries + 1):
                 if curr == StorageManagerCL.INVALID:
                     break
                 ftq_count += 1

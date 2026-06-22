@@ -545,7 +545,9 @@ class DecodeCL(Component):
             max_pop = min(count, s._cfg_rename_width, s._state_dr_count[tid])
             insts = [None] * max_pop
             idx = 0
-            for _ in range(max_pop):
+            for _ in range(s._cfg_rename_width):
+                if idx >= max_pop:
+                    break
                 inst = _dr_pop_head(tid)
                 if inst is not None:
                     insts[idx] = inst
@@ -634,7 +636,9 @@ class DecodeCL(Component):
             if pending_pops < committed_count:
                 # Item is in committed linked list
                 idx = s._state_pb_head[tid]
-                for _ in range(pending_pops):
+                for _ in range(s._cfg_preload_buf_size):
+                    if _ >= pending_pops:
+                        break
                     idx = s._state_pb_next[idx]
                 s._pending_pb_pop_count[tid] = pending_pops + 1
                 s._pending_pb_pop_valid[tid] = True
@@ -745,7 +749,9 @@ class DecodeCL(Component):
 
             if pending_pops < committed_count:
                 idx = s._state_dr_head[tid]
-                for _ in range(pending_pops):
+                for _ in range(s._cfg_decode_rename_buf_size):
+                    if _ >= pending_pops:
+                        break
                     idx = s._state_dr_next[idx]
                 s._pending_dr_pop_count[tid] = pending_pops + 1
                 s._pending_dr_pop_valid[tid] = True
@@ -869,7 +875,9 @@ class DecodeCL(Component):
             # Derive register class from opClass string (no full decoder needed)
             is_float = op_class_str.startswith("Float")
             is_vector = op_class_str.startswith("Vector")
-            for i in range(len(dest_idx_list)):
+            for i in range(2):  # MaxDestRegs
+                if i >= len(dest_idx_list):
+                    break
                 reg_idx = dest_idx_list[i]
                 try:
                     if is_float:
@@ -1234,7 +1242,9 @@ class DecodeCL(Component):
             s._pending_fetch_req = None
             s._pending_fetch_req_valid = False
             if fetch_req is not None:
-                for i in range(min(fetch_req.fd_size, len(fetch_req.fd_insts))):
+                for i in range(s._cfg_decode_width):
+                    if i >= fetch_req.fd_size:
+                        break
                     if fetch_req.fd_valid[i]:
                         inst = fetch_req.fd_insts[i]
                         tid = inst.fd_inst_tid
@@ -1261,7 +1271,9 @@ class DecodeCL(Component):
             # cycle (or are arriving this cycle via the preload buffer).
             fd_has_data = [False] * s._cfg_max_threads
             if fetch_req is not None:
-                for i in range(min(len(fetch_req.fd_tid_not_empty), s._cfg_max_threads)):
+                for i in range(s._cfg_max_threads):
+                    if i >= len(fetch_req.fd_tid_not_empty):
+                        break
                     fd_has_data[i] = fetch_req.fd_tid_not_empty[i]
 
             # --- selectThread (Spec Section 3.1) ---
@@ -1676,7 +1688,10 @@ class DecodeCL(Component):
 
                     # Pop
                     if s._pending_pb_pop_valid[tid]:
-                        for _ in range(s._pending_pb_pop_count[tid]):
+                        pb_pop_cnt = s._pending_pb_pop_count[tid]
+                        for _pi in range(s._cfg_preload_buf_size):
+                            if _pi >= pb_pop_cnt:
+                                break
                             idx = s._state_pb_head[tid]
                             if idx == 0:
                                 break
@@ -1742,7 +1757,10 @@ class DecodeCL(Component):
 
                     # Pop
                     if s._pending_dr_pop_valid[tid]:
-                        for _ in range(s._pending_dr_pop_count[tid]):
+                        dr_pop_cnt = s._pending_dr_pop_count[tid]
+                        for _di in range(s._cfg_decode_rename_buf_size):
+                            if _di >= dr_pop_cnt:
+                                break
                             idx = s._state_dr_head[tid]
                             if idx == 0:
                                 break

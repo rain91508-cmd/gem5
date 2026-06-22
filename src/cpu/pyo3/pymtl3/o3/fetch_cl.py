@@ -295,13 +295,16 @@ class FetchCL(Component):
             """
             if req is None:
                 return
-            tids = (
-                range(s._cfg_max_threads)
-                if req.ftq_tid == -1
-                else [req.ftq_tid]
-            )
-            for _i in range(len(tids)):
-                tid = tids[_i]
+            if req.ftq_tid == -1:
+                for tid in range(s._cfg_max_threads):
+                    if req.ftq_head_valid and req.ftq_head_entry is not None:
+                        s._pending_ftq_head[tid] = req.ftq_head_entry
+                        s._pending_ftq_head_valid[tid] = True
+                    else:
+                        s._pending_ftq_head[tid] = None
+                        s._pending_ftq_head_valid[tid] = True
+            else:
+                tid = req.ftq_tid
                 if req.ftq_head_valid and req.ftq_head_entry is not None:
                     s._pending_ftq_head[tid] = req.ftq_head_entry
                     s._pending_ftq_head_valid[tid] = True
@@ -597,7 +600,9 @@ class FetchCL(Component):
             # Step 4: Fetch loop --- SMT arbiter selects threads
             # (Fetch Block Spec Section 2.20 step 4)
             num_fetching_threads = _count_fetching_threads()
-            for _ in range(num_fetching_threads):
+            for _ in range(s._cfg_max_threads):
+                if _ >= num_fetching_threads:
+                    break
                 tid = get_fetching_thread()
                 if tid == InvalidThreadID:
                     break
@@ -621,8 +626,8 @@ class FetchCL(Component):
                     pt = s._cfg_per_thread[tid]
                     if pt.get_fetch_queue_size() > 0:
                         insts = s._cfg_pt_drain[tid](1)
-                        for _di in range(len(insts)):
-                            s._fq_push_tail(tid, insts[_di])
+                        if insts:
+                            s._fq_push_tail(tid, insts[0])
 
             # Step 6b: Drain shared fetch queues to decode (pull model)
             # (Spec Change 7: Decode selects thread via fd_tid_sel + fd_tid_sel_valid)
@@ -925,8 +930,8 @@ class FetchCL(Component):
                 if s._cfg_per_thread[tid].get_fetch_queue_size() <= 0:
                     break
                 insts = s._cfg_pt_drain[tid](1)
-                for _di in range(len(insts)):
-                    s._fq_push_tail(tid, insts[_di])
+                if insts:
+                    s._fq_push_tail(tid, insts[0])
 
             # Track pipelined ifetch flag (Fetch Block Spec Section 2.20 step 5)
             if resp.pt_new_issue_pipelined_ifetch:
@@ -1126,7 +1131,9 @@ class FetchCL(Component):
             if s._state_fq_count[tid] <= pending:
                 return None
             idx = s._state_fq_head[tid]
-            for _ in range(pending):
+            for _ in range(s._cfg_fetch_queue_size):
+                if _ >= pending:
+                    break
                 idx = s._state_fq_next[idx]
             s._pending_fq_pop_count[tid] = pending + 1
             s._pending_fq_pop_valid[tid] = True
@@ -1344,7 +1351,10 @@ class FetchCL(Component):
 
                     # Pop next (applied before push so head is correct)
                     if s._pending_fq_pop_valid[tid]:
-                        for _ in range(s._pending_fq_pop_count[tid]):
+                        pop_cnt = s._pending_fq_pop_count[tid]
+                        for _pi in range(s._cfg_fetch_queue_size):
+                            if _pi >= pop_cnt:
+                                break
                             idx = s._state_fq_head[tid]
                             if idx == 0:
                                 break

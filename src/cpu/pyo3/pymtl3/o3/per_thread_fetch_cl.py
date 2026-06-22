@@ -387,7 +387,7 @@ class PerThreadFetchCL(Component):
                 s._next_fetch_queue_count = 0
 
                 # Reset I-cache linked buffer
-                for i in range(num_slots):
+                for i in range(s._cfg_num_icache_entries + 1):
                     s._state_icache_buf_vaddr[i] = 0
                     s._state_icache_buf_data[i] = 0
                     s._state_icache_buf_fault[i] = 0

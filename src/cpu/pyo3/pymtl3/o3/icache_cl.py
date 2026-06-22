@@ -103,6 +103,7 @@ class ICacheCL(Component):
         s._cfg_addr_width = cfg_addr_width
         s._cfg_cache_size = cfg_cache_size
         s._cfg_assoc = cfg_assoc
+        s._cfg_assoc_levels = (cfg_assoc - 1).bit_length()
         s._cfg_cache_line_width = cfg_cache_line_width
         s._cfg_num_sets = cfg_cache_size // (cfg_assoc * cfg_cache_line_width)
         s._cfg_index_width = max(1, (s._cfg_num_sets - 1).bit_length())
@@ -304,8 +305,7 @@ class ICacheCL(Component):
             final internal node index minus (Assoc - 1).
             """
             node = 0
-            levels = (s._cfg_assoc - 1).bit_length()
-            for _ in range(levels):
+            for _ in range(s._cfg_assoc_levels):
                 bit = (s._state_plru[index] >> node) & 1
                 node = node * 2 + 1 + bit
             return node - (s._cfg_assoc - 1)
@@ -313,9 +313,8 @@ class ICacheCL(Component):
         def _plru_update(index: int, accessed_way: int):
             """Update PLRU to point away from accessed way (Spec Section 3.7)."""
             way = 0
-            levels = (s._cfg_assoc - 1).bit_length()
-            for level in range(levels):
-                bit = (accessed_way >> (levels - 1 - level)) & 1
+            for level in range(s._cfg_assoc_levels):
+                bit = (accessed_way >> (s._cfg_assoc_levels - 1 - level)) & 1
                 s._state_plru[index] &= ~(1 << way)
                 s._state_plru[index] |= ((1 - bit) << way)
                 way = way * 2 + 1 + bit
@@ -671,22 +670,19 @@ class ICacheCL(Component):
         def up_commit():
             if s.reset:
                 # Reset VIVT arrays and PLRU (Spec Section 6.6)
-                s._state_tag_vtag = [
-                    [0] * s._cfg_assoc for _ in range(s._cfg_num_sets)
-                ]
-                s._state_tag_valid = [
-                    [False] * s._cfg_assoc for _ in range(s._cfg_num_sets)
-                ]
-                s._state_tag_perm = [
-                    [0] * s._cfg_assoc for _ in range(s._cfg_num_sets)
-                ]
-                s._state_data = [
-                    [0] * s._cfg_assoc for _ in range(s._cfg_num_sets)
-                ]
+                for st in range(s._cfg_num_sets):
+                    s._state_tag_vtag[st] = [0] * s._cfg_assoc
+                for st in range(s._cfg_num_sets):
+                    s._state_tag_valid[st] = [False] * s._cfg_assoc
+                for st in range(s._cfg_num_sets):
+                    s._state_tag_perm[st] = [0] * s._cfg_assoc
+                for st in range(s._cfg_num_sets):
+                    s._state_data[st] = [0] * s._cfg_assoc
                 s._state_plru = [0] * s._cfg_num_sets
 
                 # Reset MSHRs (Spec Section 6.6)
-                s._state_mshr = [s._make_mshr_entry() for _ in range(s._cfg_num_mshrs)]
+                for msh_i in range(s._cfg_num_mshrs):
+                    s._state_mshr[msh_i] = s._make_mshr_entry()
                 for i in range(s._cfg_num_mshrs):
                     s._state_mshr[i].waiters = [0] * s._cfg_max_waiters
                 s._state_mshr_free_count = s._cfg_num_mshrs
@@ -848,7 +844,7 @@ class ICacheCL(Component):
                 # Apply flush (Spec Section 3.8)
                 if s._next_flush_ack:
                     s._state_flush_in_progress = True
-                    ftype = getattr(s, "_next_flush_type", FLUSH_INVALIDATE_ALL)
+                    ftype = s._next_flush_type
                     if ftype == FLUSH_INVALIDATE_ALL:
                         for st in range(s._cfg_num_sets):
                             for way in range(s._cfg_assoc):
