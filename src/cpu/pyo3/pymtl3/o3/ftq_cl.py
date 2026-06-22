@@ -9,7 +9,7 @@ Design decisions: Grilling session (see ADR).
 State Invariants:
   - _sm manages per-thread linked lists in a shared SRAM
   - _sm.valid[idx] == True  <=>  entry is allocated to some thread
-  - _ftq_status[tid] in {INVALID, VALID}
+  - _ftq_status[tid] in {INVALID, VALID, LOCKED}
   - _head_valid[tid] == True   <=>  _head_reg[tid] holds valid data
   - _sram_read_pending[tid]    <=>  1-cycle bubble after popHead
   - All state mutations occur only in @update_ff (via pending buffers)
@@ -17,9 +17,9 @@ State Invariants:
 Interface Contract:
   - CalleeIfcCL (read): read_head, is_full, is_ready,
     is_head_ready, size, num_free_entries, is_empty,
-    get_oldest_bpu_anchor
+    get_oldest_bpu_anchor, is_locked_ifc, get_by_bb_idx_ifc
   - CalleeIfcCL (write): insert, pop_head, squash, reset_state,
-    clear_head_history
+    clear_head_history, invalidate_ifc, lock_ifc
 """
 
 from dataclasses import dataclass
@@ -96,9 +96,10 @@ class FTQCL(Component):
     """
 
     # FTQ status enum per thread (Section 5.3)
-    # HW encoding: Invalid=0, Valid=1 (1-bit FSM)
+    # HW encoding: Invalid=0, Valid=1, Locked=2
     INVALID = 0  # Prevents Fetch consumption; entries not cleared
     VALID = 1  # Normal operation
+    LOCKED = 2  # Locked (for type mismatch / multi-branch microop scenarios)
 
     def construct(  
         s,
@@ -177,6 +178,14 @@ class FTQCL(Component):
         s._pending_squash = [False] * cfg_max_threads
         s._pending_reset_state = [False] * cfg_max_threads
         s._pending_clear_head_history = [False] * cfg_max_threads  # tid buffer
+        s._pending_lock = [False] * cfg_max_threads
+        s._pending_invalidate = [False] * cfg_max_threads
+
+        # --- Per-thread entry lookup by bb_idx (for get_by_bb_idx) ---
+        # Dict mapping bb_idx -> entry dict for each thread.
+        # Updated on insert/pop/squash/reset for O(1) bb_idx-based lookup.
+        s._state_entries_by_bb_idx = [{} for _ in range(cfg_max_threads)]
+        s._next_entries_by_bb_idx = [{} for _ in range(cfg_max_threads)]
 
         # ------------------------------------------------------------------
         # Internal helpers
@@ -199,6 +208,25 @@ class FTQCL(Component):
             )
 
         s._entry_to_head_entry = _entry_to_head_entry
+
+        def _ftq_entry_to_dict(entry):
+            """Convert an FTQEntry to a dict for get_by_bb_idx lookup.
+
+            Returns a dict with all FTQEntry fields.
+            """
+            return {
+                "tid": entry.tid,
+                "start_pc": entry.start_pc,
+                "end_pc": entry.end_pc,
+                "pred_target": entry.pred_target,
+                "is_branch": entry.is_branch,
+                "branch_taken": entry.branch_taken,
+                "bb_idx": entry.bb_idx,
+                "bpu_history_valid": entry.bpu_history_valid,
+                "valid": entry.valid,
+            }
+
+        s._ftq_entry_to_dict = _ftq_entry_to_dict
 
         # ------------------------------------------------------------------
         # External interfaces (CalleeIfcCL / CallerIfcCL)
@@ -456,6 +484,62 @@ class FTQCL(Component):
         s.get_oldest_bpu_anchor = CalleeIfcCL(method=get_oldest_bpu_anchor_method, rdy=lambda: True)
 
         # ------------------------------------------------------------------
+        # Lock/Invalidate interfaces (CalleeIfcCL, buffered for @update_ff)
+        # ------------------------------------------------------------------
+
+        def invalidate_method(tid):
+            """Buffer an invalidate request for @update_ff processing.
+
+            Sets FTQ status to INVALID for the given tid.
+            """
+            s._pending_invalidate[tid] = True
+
+        def invalidate_rdy(tid):
+            return not s._pending_invalidate[tid]
+
+        s.invalidate_ifc = CalleeIfcCL(
+            method=invalidate_method, rdy=invalidate_rdy
+        )
+
+        def lock_method(tid):
+            """Buffer a lock request for @update_ff processing.
+
+            Sets FTQ status to LOCKED for the given tid.
+            """
+            s._pending_lock[tid] = True
+
+        def lock_rdy(tid):
+            return not s._pending_lock[tid]
+
+        s.lock_ifc = CalleeIfcCL(
+            method=lock_method, rdy=lock_rdy
+        )
+
+        def is_locked_method(tid):
+            """Check if FTQ is locked for a given thread.
+
+            Per-thread locked status.
+            """
+            return s._state_ftq_status[tid] == FTQCL.LOCKED
+
+        s.is_locked_ifc = CalleeIfcCL(method=is_locked_method, rdy=lambda: True)
+
+        def get_by_bb_idx_method(bb_idx, tid):
+            """Find FTQ entry by bb_idx via per-thread lookup dict.
+
+            Returns the entry dict or None if not found.
+            """
+            return s._state_entries_by_bb_idx[tid].get(bb_idx)
+
+        s.get_by_bb_idx_ifc = CalleeIfcCL(method=get_by_bb_idx_method, rdy=lambda: True)
+
+        # Aliases without _ifc suffix for direct test access
+        s.invalidate = s.invalidate_ifc
+        s.lock = s.lock_ifc
+        s.is_locked = s.is_locked_ifc
+        s.get_by_bb_idx = s.get_by_bb_idx_ifc
+
+        # ------------------------------------------------------------------
         # @update_ff — sequential FTQ state updates
         # ------------------------------------------------------------------
         # CL discipline: @update_ff writes FTQ registers only.
@@ -484,7 +568,12 @@ class FTQCL(Component):
                     s._pending_squash[tid] = False
                     s._pending_reset_state[tid] = False
                     s._pending_clear_head_history[tid] = False
+                    s._pending_lock[tid] = False
+                    s._pending_invalidate[tid] = False
                     s._pending_push_to_fetch[tid] = False
+                    # Reset entry lookup dict
+                    s._state_entries_by_bb_idx[tid].clear()
+                    s._next_entries_by_bb_idx[tid].clear()
                 s._pending_insert = None
                 s._pending_bac_insert = None
                 s._pending_pop_tid = None
@@ -497,6 +586,8 @@ class FTQCL(Component):
                     s._state_head_reg[tid] = s._next_head_reg[tid]
                     s._state_head_valid[tid] = s._next_head_valid[tid]
                     s._state_sram_read_pending[tid] = s._next_sram_read_pending[tid]
+                    # Commit entry lookup dict (copy to avoid aliasing)
+                    s._state_entries_by_bb_idx[tid] = dict(s._next_entries_by_bb_idx[tid])
                 s._process_update_ff()
 
         # ------------------------------------------------------------------
@@ -561,6 +652,8 @@ class FTQCL(Component):
                     s._next_sram_read_pending[tid] = False  
                     s._next_head_reg[tid] = None  
                     s._pending_push_to_fetch[tid] = True
+                    # Clear entry lookup dict
+                    s._next_entries_by_bb_idx[tid].clear()
                     if s._pending_reset_state[tid]:
                         s._pending_reset_state[tid] = False
                     if s._pending_squash[tid]:
@@ -598,6 +691,9 @@ class FTQCL(Component):
                     s._next_head_valid[tid] = False  
                     s._next_sram_read_pending[tid] = True  
                     s._pending_push_to_fetch[tid] = True
+                    # Remove popped entry from lookup dict
+                    if head_entry.bb_idx in s._next_entries_by_bb_idx[tid]:
+                        s._next_entries_by_bb_idx[tid][head_entry.bb_idx] = None
                 elif head_entry is not None and bpu_valid:
                     s._next_ftq_status[tid] = FTQCL.INVALID  
                     s._next_head_valid[tid] = False  
@@ -636,6 +732,8 @@ class FTQCL(Component):
                             s._next_head_reg[tid] = _entry_to_head_entry(entry)  
                             s._next_head_valid[tid] = True  
                             s._pending_push_to_fetch[tid] = True
+                        # Add to entry lookup dict
+                        s._next_entries_by_bb_idx[tid][req.ftq_bb_idx] = _ftq_entry_to_dict(entry)
             # Process bac_to_ftq insert (after regular insert)
             if s._pending_bac_insert is not None:
                 req = s._pending_bac_insert
@@ -665,7 +763,16 @@ class FTQCL(Component):
                             s._next_head_reg[tid] = _entry_to_head_entry(entry)  
                             s._next_head_valid[tid] = True  
                             s._pending_push_to_fetch[tid] = True
-            # Dispatch pending head pushes to Fetch
+                        # Add to entry lookup dict
+                        s._next_entries_by_bb_idx[tid][req.ftq_bb_idx] = _ftq_entry_to_dict(entry)
+            # Process pending lock/invalidate status changes
+            for tid in range(s._cfg_max_threads):
+                if s._pending_lock[tid] and tid not in _squash_or_reset_tids:
+                    s._pending_lock[tid] = False
+                    s._next_ftq_status[tid] = FTQCL.LOCKED
+                if s._pending_invalidate[tid] and tid not in _squash_or_reset_tids:
+                    s._pending_invalidate[tid] = False
+                    s._next_ftq_status[tid] = FTQCL.INVALID
             for tid in range(s._cfg_max_threads):
                 if s._pending_push_to_fetch[tid]:
                     s._pending_push_to_fetch[tid] = False
@@ -674,6 +781,7 @@ class FTQCL(Component):
         # Expose up_ftq_sm so parent components (e.g. BAC) can add
         # cross-component scheduling constraints.
         s.up_ftq_sm = up_ftq_sm
+        s.up_ftq = up_ftq
 
         # ------------------------------------------------------------------
         # _process_update_ff — resolve pending state updates
@@ -751,4 +859,8 @@ class FTQCL(Component):
             M(s.clear_head_history.rdy) < U(up_ftq_sm),
             M(s.bac_to_ftq) < U(up_ftq_sm),
             M(s.bac_to_ftq.rdy) < U(up_ftq_sm),
+            M(s.lock_ifc) < U(up_ftq_sm),
+            M(s.lock_ifc.rdy) < U(up_ftq_sm),
+            M(s.invalidate_ifc) < U(up_ftq_sm),
+            M(s.invalidate_ifc.rdy) < U(up_ftq_sm),
         )

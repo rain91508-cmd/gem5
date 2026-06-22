@@ -162,7 +162,7 @@ class BTBCL(Component):
             tag = s._tag(req.btb_access_pc)
             way = s._find_way(set_idx, tag)
 
-            if way >= 0:
+            if 0 <= way < s._cfg_assoc:
                 entry = s.entries[set_idx][way]
                 # Buffer MRU update — processed in up_process @update_once
                 s._pending_mru_update = (set_idx, way)
@@ -237,7 +237,7 @@ class BTBCL(Component):
                 tag = s._tag(req.btb_update_pc)
 
                 way = s._find_way_next(set_idx, tag)
-                if way < 0:
+                if way >= s._cfg_assoc:
                     way = s._next_lru[set_idx][-1]
 
                 s._next_entries[set_idx][way] = _make_entry(
@@ -328,14 +328,14 @@ class BTBCL(Component):
         return (pc >> s.inst_shift) >> int(math.log2(s.num_sets))
 
     def _find_way(s, set_idx, tag):
-        """Find a way in the set matching the tag. Returns way index or -1."""
+        """Find a way in the set matching the tag. Returns way index or cfg_assoc if not found."""
         # Parallel scan: OK for small assoc (typically 2-4 ways)
         # Iteration order: way 0..assoc-1. Order is irrelevant — at most one valid entry matches a given tag (enforced by invariant).
         for way in range(s._cfg_assoc):
             entry = s.entries[set_idx][way]
             if entry.valid and entry.tag == tag:
                 return way
-        return -1
+        return s._cfg_assoc
 
     def _mru_update(s, set_idx, way):
         """Move the given way to the MRU position in the LRU list.
@@ -371,9 +371,9 @@ class BTBCL(Component):
                 break
 
     def _find_way_next(s, set_idx, tag):
-        """Find a way in _next_entries matching the tag. Returns way index or -1."""
+        """Find a way in _next_entries matching the tag. Returns way index or cfg_assoc if not found."""
         for way in range(s._cfg_assoc):
             entry = s._next_entries[set_idx][way]
             if entry.valid and entry.tag == tag:
                 return way
-        return -1
+        return s._cfg_assoc

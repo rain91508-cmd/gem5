@@ -107,3 +107,9 @@ class BPUSquashResp:
             bpu_squash_resp_valid=d.get("bpu_squash_resp_valid", False),
             bpu_squash_resp_bb_idx=d.get("bpu_squash_resp_bb_idx", -1),
         )
+
+
+# Backwards-compatible alias for older CL models that still import the
+# historical squash_to request type. The merged BPUSquashReq now carries
+# the oldest_anchor field that subsumes this interface.
+BPUSquashToReq = BPUSquashReq

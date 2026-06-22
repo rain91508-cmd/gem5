@@ -127,3 +127,4 @@ class BACTickResp:
             status_change=d.get("status_change", False),
             activity=d.get("activity", False),
         )
+

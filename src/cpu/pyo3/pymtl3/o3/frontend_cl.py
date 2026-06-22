@@ -81,8 +81,8 @@ class FrontendCL(Component):
         # ------------------------------------------------------------------
 
         s.bac = BACCL(
-            _cfg_num_threads=cfg_max_threads,
-            _cfg_ftq_entries=cfg_ftq_entries,
+            cfg_num_threads=cfg_max_threads,
+            cfg_ftq_entries=cfg_ftq_entries,
         )
         s.fetch = FetchCL(
             cfg_fetch_width=cfg_fetch_width,
