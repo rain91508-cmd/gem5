@@ -13,7 +13,7 @@ from .params import O3Params as P
 class CommitCL(Component):
     """Commit stage - retires instructions from the ROB and generates trace packets."""
 
-    def construct(s, commit_width=P.MaxWidth, max_threads=P.MaxThreads):
+    def construct(s, cfg_commit_width=P.MaxWidth, cfg_max_threads=P.MaxThreads):
 
         def iew_from_method(req):
             pass
@@ -39,10 +39,10 @@ class CommitCL(Component):
 
         s.backward_ctrl_in = CalleeIfcCL(method=backward_ctrl_in_method, rdy=backward_ctrl_in_rdy)
 
-        s.rob_req = CallerIfcCL(Type=None)
-        s.cmt_rmap_req = CallerIfcCL(Type=None)
-        s.cmt_fl_req = CallerIfcCL(Type=None)
-        s.trace_request = CallerIfcCL(Type=None)
+        s.rob_req = CallerIfcCL(Type=None)  # @export
+        s.cmt_rmap_req = CallerIfcCL(Type=None)  # @export
+        s.cmt_fl_req = CallerIfcCL(Type=None)  # @export
+        s.trace_request = CallerIfcCL(Type=None)  # @export
 
         @update_ff
         def up_commit():

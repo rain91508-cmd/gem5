@@ -26,7 +26,7 @@ class FUPoolCL(Component):
 
         s.fu_req = CalleeIfcCL(method=fu_req_method, rdy=fu_req_rdy)
 
-        s.fu_resp = CallerIfcCL(Type=None)
+        s.fu_resp = CallerIfcCL(Type=None)  # @export
 
         @update_ff
         def up_fu_pool():

@@ -17,10 +17,10 @@ class IEWCL(Component):
 
     def construct(
         s,
-        dispatch_width=P.MaxWidth,
-        issue_width=P.MaxWidth,
-        wb_width=P.MaxWidth,
-        max_threads=P.MaxThreads,
+        cfg_dispatch_width=P.MaxWidth,
+        cfg_issue_width=P.MaxWidth,
+        cfg_wb_width=P.MaxWidth,
+        cfg_max_threads=P.MaxThreads,
     ):
         s.iq = IQCL()
         s.lsq = LSQCL()
@@ -57,13 +57,13 @@ class IEWCL(Component):
 
         s.iq_issue_resp = CalleeIfcCL(method=iq_issue_resp_method, rdy=iq_issue_resp_rdy)
 
-        s.iew_to_commit = CallerIfcCL(Type=None)
-        s.iq_dispatch = CallerIfcCL(Type=None)
-        s.lsq_dispatch = CallerIfcCL(Type=None)
-        s.lsq_execute_req = CallerIfcCL(Type=None)
-        s.wb_sb_req = CallerIfcCL(Type=None)
-        s.wb_rf_write = CallerIfcCL(Type=None)
-        s.wb_rob_update = CallerIfcCL(Type=None)
+        s.iew_to_commit = CallerIfcCL(Type=None)  # @export
+        s.iq_dispatch = CallerIfcCL(Type=None)  # @export
+        s.lsq_dispatch = CallerIfcCL(Type=None)  # @export
+        s.lsq_execute_req = CallerIfcCL(Type=None)  # @export
+        s.wb_sb_req = CallerIfcCL(Type=None)  # @export
+        s.wb_rf_write = CallerIfcCL(Type=None)  # @export
+        s.wb_rob_update = CallerIfcCL(Type=None)  # @export
 
         s.iq.iq_dispatch //= s.iq_dispatch
         s.lsq.lsq_dispatch //= s.lsq_dispatch

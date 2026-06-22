@@ -26,13 +26,13 @@ class RenameMapCL(Component):
 
     def construct(
         s,
-        num_arch_regs=P.NumArchIntRegs,
-        num_phys_regs=P.NumPhysIntRegs,
-        max_threads=P.MaxThreads,
+        cfg_num_arch_regs=P.NumArchIntRegs,
+        cfg_num_phys_regs=P.NumPhysIntRegs,
+        cfg_max_threads=P.MaxThreads,
     ):
-        s.num_arch_regs = num_arch_regs
-        s.num_phys_regs = num_phys_regs
-        s.max_threads = max_threads
+        s.num_arch_regs = cfg_num_arch_regs
+        s.num_phys_regs = cfg_num_phys_regs
+        s.max_threads = cfg_max_threads
 
         def rename_req_method(req):
             pass
@@ -52,17 +52,17 @@ class RenameMapCL(Component):
 
         s.set_req = CalleeIfcCL(method=set_req_method, rdy=set_req_rdy)
 
-        s.rename_resp = CallerIfcCL(Type=None)
-        s.lookup_resp = CallerIfcCL(Type=None)
+        s.rename_resp = CallerIfcCL(Type=None)  # @export
+        s.lookup_resp = CallerIfcCL(Type=None)  # @export
 
         s.checkpoint_save_req = CalleeIfcCL(
             method=lambda req: None, rdy=lambda: True
         )
-        s.checkpoint_save_resp = CallerIfcCL(Type=None)
+        s.checkpoint_save_resp = CallerIfcCL(Type=None)  # @export
         s.checkpoint_restore_req = CalleeIfcCL(
             method=lambda req: None, rdy=lambda: True
         )
-        s.checkpoint_restore_resp = CallerIfcCL(Type=None)
+        s.checkpoint_restore_resp = CallerIfcCL(Type=None)  # @export
 
         @update_ff
         def up_rename_map():

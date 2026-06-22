@@ -19,7 +19,7 @@ from .params import O3Params as P
 class RenameCL(Component):
     """Rename stage - maps architectural registers to physical registers."""
 
-    def construct(s, rename_width=P.MaxWidth, max_threads=P.MaxThreads):
+    def construct(s, cfg_rename_width=P.MaxWidth, cfg_max_threads=P.MaxThreads):
 
         def decode_from_method(req):
             pass
@@ -83,17 +83,17 @@ class RenameCL(Component):
             method=rob_squash_walk_method, rdy=rob_squash_walk_rdy
         )
 
-        s.rename_to_iew = CallerIfcCL(Type=None)
-        s.rmap_req = CallerIfcCL(Type=None)
-        s.fl_req = CallerIfcCL(Type=None)
-        s.sb_req = CallerIfcCL(Type=None)
-        s.rob_req = CallerIfcCL(Type=None)
+        s.rename_to_iew = CallerIfcCL(Type=None)  # @export
+        s.rmap_req = CallerIfcCL(Type=None)  # @export
+        s.fl_req = CallerIfcCL(Type=None)  # @export
+        s.sb_req = CallerIfcCL(Type=None)  # @export
+        s.rob_req = CallerIfcCL(Type=None)  # @export
 
-        s.checkpoint_save_req = CallerIfcCL(Type=None)
+        s.checkpoint_save_req = CallerIfcCL(Type=None)  # @export
         s.checkpoint_save_resp = CalleeIfcCL(
             method=lambda resp: None, rdy=lambda: True
         )
-        s.checkpoint_restore_req = CallerIfcCL(Type=None)
+        s.checkpoint_restore_req = CallerIfcCL(Type=None)  # @export
         s.checkpoint_restore_resp = CalleeIfcCL(
             method=lambda resp: None, rdy=lambda: True
         )

@@ -15,9 +15,9 @@ class FreeListCL(Component):
     from Rename and reclaims freed registers from Commit.
     """
 
-    def construct(s, num_phys_regs=P.NumPhysIntRegs, max_threads=P.MaxThreads):
-        s.num_phys_regs = num_phys_regs
-        s.max_threads = max_threads
+    def construct(s, cfg_num_phys_regs=P.NumPhysIntRegs, cfg_max_threads=P.MaxThreads):
+        s.num_phys_regs = cfg_num_phys_regs
+        s.max_threads = cfg_max_threads
 
         def alloc_req_method(req):
             pass
@@ -35,7 +35,7 @@ class FreeListCL(Component):
 
         s.free_req = CalleeIfcCL(method=free_req_method, rdy=free_req_rdy)
 
-        s.alloc_resp = CallerIfcCL(Type=None)
+        s.alloc_resp = CallerIfcCL(Type=None)  # @export
 
         @update_ff
         def up_free_list():

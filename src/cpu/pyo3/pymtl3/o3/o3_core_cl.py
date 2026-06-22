@@ -45,8 +45,8 @@ class O3CoreCL(Component):
         IQ, LSQ, FUPool, MemDepUnit, BPredUnit          (nested in stages)
     """
 
-    def construct(s, bridge=None):
-        s.bridge = bridge
+    def construct(s, cfg_bridge=None):
+        s.bridge = cfg_bridge
 
         s.bac = BACCL()
         s.ftq = FTQCL()
@@ -62,7 +62,7 @@ class O3CoreCL(Component):
         s.rename_map = RenameMapCL()
         s.scoreboard = ScoreboardCL()
 
-        s.mmu_ifetch_request = CallerIfcCL(Type=None)
+        s.mmu_ifetch_request = CallerIfcCL(Type=None)  # @export
 
         def mmu_ifetch_resp_method(resp):
             pass
@@ -74,7 +74,7 @@ class O3CoreCL(Component):
             method=mmu_ifetch_resp_method, rdy=mmu_ifetch_resp_rdy
         )
 
-        s.mmu_dmem_request = CallerIfcCL(Type=None)
+        s.mmu_dmem_request = CallerIfcCL(Type=None)  # @export
 
         def mmu_dmem_resp_method(resp):
             pass
@@ -86,7 +86,7 @@ class O3CoreCL(Component):
             method=mmu_dmem_resp_method, rdy=mmu_dmem_resp_rdy
         )
 
-        s.ifetch_request = CallerIfcCL(Type=None)
+        s.ifetch_request = CallerIfcCL(Type=None)  # @export
 
         def ifetch_resp_method(resp):
             pass
@@ -98,7 +98,7 @@ class O3CoreCL(Component):
             method=ifetch_resp_method, rdy=ifetch_resp_rdy
         )
 
-        s.dmem_request = CallerIfcCL(Type=None)
+        s.dmem_request = CallerIfcCL(Type=None)  # @export
 
         def dmem_resp_method(resp):
             pass
@@ -110,7 +110,7 @@ class O3CoreCL(Component):
             method=dmem_resp_method, rdy=dmem_resp_rdy
         )
 
-        s.trace_request = CallerIfcCL(Type=None)
+        s.trace_request = CallerIfcCL(Type=None)  # @export
 
         s.pc = 0
         s.reg_arch = [0] * 32

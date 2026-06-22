@@ -21,9 +21,9 @@ class IQCL(Component):
     issues ready instructions to the functional units via FUPool.
     """
 
-    def construct(s, iq_size=P.IQSize, max_threads=P.MaxThreads):
-        s.iq_size = iq_size
-        s.max_threads = max_threads
+    def construct(s, cfg_iq_size=P.IQSize, cfg_max_threads=P.MaxThreads):
+        s.iq_size = cfg_iq_size
+        s.max_threads = cfg_max_threads
 
         s.mem_dep = MemDepUnitCL()
         s.fu_pool = FUPoolCL()
@@ -68,17 +68,17 @@ class IQCL(Component):
             method=iq_mdu_resp_method, rdy=iq_mdu_resp_rdy
         )
 
-        s.iq_issue = CallerIfcCL(Type=None)
-        s.iq_sb_query_req = CallerIfcCL(Type=None)
-        s.iq_fu_req = CallerIfcCL(Type=None)
-        s.iq_mdu_req = CallerIfcCL(Type=None)
+        s.iq_issue = CallerIfcCL(Type=None)  # @export
+        s.iq_sb_query_req = CallerIfcCL(Type=None)  # @export
+        s.iq_fu_req = CallerIfcCL(Type=None)  # @export
+        s.iq_mdu_req = CallerIfcCL(Type=None)  # @export
 
         s.mdu_wakeup_from_memdep = CalleeIfcCL(
             method=lambda resp: None, rdy=lambda: True
         )
 
-        s.fu_req_out = CallerIfcCL(Type=None)
-        s.mdu_req_out = CallerIfcCL(Type=None)
+        s.fu_req_out = CallerIfcCL(Type=None)  # @export
+        s.mdu_req_out = CallerIfcCL(Type=None)  # @export
 
         s.mem_dep.mdu_req //= s.mdu_req_out
         s.fu_pool.fu_req //= s.fu_req_out

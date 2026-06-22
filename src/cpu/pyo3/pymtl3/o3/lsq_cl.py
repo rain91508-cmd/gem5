@@ -17,10 +17,10 @@ class LSQCL(Component):
     D-Cache/DTLB responses.
     """
 
-    def construct(s, lq_size=P.LQSize, sq_size=P.SQSize, max_threads=P.MaxThreads):
-        s.lq_size = lq_size
-        s.sq_size = sq_size
-        s.max_threads = max_threads
+    def construct(s, cfg_lq_size=P.LQSize, cfg_sq_size=P.SQSize, cfg_max_threads=P.MaxThreads):
+        s.lq_size = cfg_lq_size
+        s.sq_size = cfg_sq_size
+        s.max_threads = cfg_max_threads
 
         def lsq_dispatch_method(req):
             pass
@@ -70,10 +70,10 @@ class LSQCL(Component):
 
         s.lsq_snoop = CalleeIfcCL(method=lsq_snoop_method, rdy=lsq_snoop_rdy)
 
-        s.lsq_execute_resp = CallerIfcCL(Type=None)
-        s.lsq_dcache_req = CallerIfcCL(Type=None)
-        s.lsq_dtlb_req = CallerIfcCL(Type=None)
-        s.lsq_status = CallerIfcCL(Type=None)
+        s.lsq_execute_resp = CallerIfcCL(Type=None)  # @export
+        s.lsq_dcache_req = CallerIfcCL(Type=None)  # @export
+        s.lsq_dtlb_req = CallerIfcCL(Type=None)  # @export
+        s.lsq_status = CallerIfcCL(Type=None)  # @export
 
         @update_ff
         def up_lsq():

@@ -1672,7 +1672,12 @@ class DecodeCL(Component):
                             s._state_pb_data[idx] = None
                             s._state_pb_valid[idx] = False
                             s._state_pb_next[idx] = 0
-                            _pb_free_index(idx)
+                            if s._state_pb_free_tail == 0:
+                                s._state_pb_free_head = idx
+                            else:
+                                s._state_pb_free_next[s._state_pb_free_tail] = idx
+                            s._state_pb_free_tail = idx
+                            s._state_pb_free_next[idx] = 0
                             idx = next_idx
                         s._state_pb_head[tid] = 0
                         s._state_pb_tail[tid] = 0
@@ -1699,7 +1704,12 @@ class DecodeCL(Component):
                             s._state_pb_valid[idx] = False
                             s._state_pb_head[tid] = s._state_pb_next[idx]
                             s._state_pb_next[idx] = 0
-                            _pb_free_index(idx)
+                            if s._state_pb_free_tail == 0:
+                                s._state_pb_free_head = idx
+                            else:
+                                s._state_pb_free_next[s._state_pb_free_tail] = idx
+                            s._state_pb_free_tail = idx
+                            s._state_pb_free_next[idx] = 0
                             s._state_pb_count[tid] -= 1
                             if s._state_pb_count[tid] == 0:
                                 s._state_pb_tail[tid] = 0
@@ -1741,7 +1751,12 @@ class DecodeCL(Component):
                             s._state_dr_data[idx] = None
                             s._state_dr_valid[idx] = False
                             s._state_dr_next[idx] = 0
-                            _dr_free_index(idx)
+                            if s._state_dr_free_tail == 0:
+                                s._state_dr_free_head = idx
+                            else:
+                                s._state_dr_free_next[s._state_dr_free_tail] = idx
+                            s._state_dr_free_tail = idx
+                            s._state_dr_free_next[idx] = 0
                             idx = next_idx
                         s._state_dr_head[tid] = 0
                         s._state_dr_tail[tid] = 0
@@ -1768,7 +1783,12 @@ class DecodeCL(Component):
                             s._state_dr_valid[idx] = False
                             s._state_dr_head[tid] = s._state_dr_next[idx]
                             s._state_dr_next[idx] = 0
-                            _dr_free_index(idx)
+                            if s._state_dr_free_tail == 0:
+                                s._state_dr_free_head = idx
+                            else:
+                                s._state_dr_free_next[s._state_dr_free_tail] = idx
+                            s._state_dr_free_tail = idx
+                            s._state_dr_free_next[idx] = 0
                             s._state_dr_count[tid] -= 1
                             if s._state_dr_count[tid] == 0:
                                 s._state_dr_tail[tid] = 0

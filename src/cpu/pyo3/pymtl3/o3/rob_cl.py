@@ -16,9 +16,9 @@ class ROBCL(Component):
     from Commit.
     """
 
-    def construct(s, rob_size=P.ROBSize, max_threads=P.MaxThreads):
-        s.rob_size = rob_size
-        s.max_threads = max_threads
+    def construct(s, cfg_rob_size=P.ROBSize, cfg_max_threads=P.MaxThreads):
+        s.rob_size = cfg_rob_size
+        s.max_threads = cfg_max_threads
 
         def rob_insert_method(req):
             pass
@@ -44,9 +44,9 @@ class ROBCL(Component):
 
         s.rob_wb_update = CalleeIfcCL(method=rob_wb_update_method, rdy=rob_wb_update_rdy)
 
-        s.rob_insert_resp = CallerIfcCL(Type=None)
-        s.rob_commit_resp = CallerIfcCL(Type=None)
-        s.rob_squash_walk = CallerIfcCL(Type=None)
+        s.rob_insert_resp = CallerIfcCL(Type=None)  # @export
+        s.rob_commit_resp = CallerIfcCL(Type=None)  # @export
+        s.rob_squash_walk = CallerIfcCL(Type=None)  # @export
 
         @update_ff
         def up_rob():

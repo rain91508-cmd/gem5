@@ -844,6 +844,128 @@ and may require **inductive proof** — proving that if the invariant holds
 at cycle N, it also holds at cycle N+1. This is a standard technique in
 formal verification called "invariant strengthening."
 
+## State Invariants: Pruning Unreachable Counterexamples
+
+Z3's one-step equivalence check quantifies over **all** states and inputs
+that satisfy the coupling invariant.  If the invariant is too weak, Z3 may
+produce counterexamples that violate obvious structural properties of the
+model.  The most common example is an LRU replacement list: by construction
+it is always a permutation of `0 .. assoc-1`, but the bare `state_equiv`
+does not say so.  Z3 can then pick an impossible state such as
+`lru = [1, 1]` and report a mismatch that would never occur in real
+hardware.
+
+### The LRU Permutation Invariant Pattern
+
+For any state array whose elements are always a permutation of way indices,
+assert the invariant on the pre-state:
+
+```python
+from z3 import And, ULT, UGE
+
+def lru_permutation_invariant(state, num_sets, assoc):
+    """Assert each LRU set is a permutation of 0..assoc-1."""
+    constraints = []
+    for s in range(num_sets):
+        ways = [state[f"lru_{s}_{p}"] for p in range(assoc)]
+        # Each element is in bounds
+        for w in ways:
+            constraints.append(UGE(w, 0))
+            constraints.append(ULT(w, assoc))
+        # Pairwise distinct
+        for i in range(assoc):
+            for j in range(i + 1, assoc):
+                constraints.append(ways[i] != ways[j])
+    return And(*constraints)
+```
+
+The invariant is **not** a property being proved; it is an assumption that
+prunes unreachable states from the search.  It is valid only when:
+
+1. The reset state satisfies it.
+2. Every update to the array preserves it.
+
+This is exactly what `cl_checker` rule **R_FV10** enforces:
+
+- The array must be reset-initialized to a permutation (`list(range(assoc))`,
+  `[i for i in range(assoc)]`, or `[0, 1, ..., assoc-1]`).
+- The array may only be written inside helpers whose name contains
+  `_mru_update` or `_lru_update`.
+- `@update_ff` must not write the array directly (except in the reset
+  branch).
+
+When these conventions hold, the prover can automatically add the
+permutation invariant and the proof is restricted to reachable states.
+
+### In the Config-Based Prover
+
+The BTB prover implements this automatically for any `array_spec` whose CL
+name is `lru`:
+
+```python
+def _build_lru_invariant(state_vars, config):
+    cfg_assoc = config.params.get("cfg_assoc", 2)
+    if cfg_assoc <= 1:
+        return BoolVal(True)
+
+    constraints = []
+    for aspec in config.array_specs:
+        if aspec.cl_name != "lru":
+            continue
+        for i in range(aspec.dim1):
+            positions = []
+            for j in range(aspec.dim2):
+                var = state_vars[aspec.flat_name(i, j, "way")]
+                positions.append(var)
+                constraints.append(UGE(var, BitVecVal(0, var.size())))
+                constraints.append(ULT(var, BitVecVal(cfg_assoc, var.size())))
+            for a_idx, a_var in enumerate(positions):
+                for b_var in positions[a_idx + 1:]:
+                    constraints.append(a_var != b_var)
+    return And(*constraints)
+```
+
+It is added to the solver assumptions alongside `state_equiv`:
+
+```python
+state_equiv = And(*[cl_state[k] == rtl_state[k] for k in shared_state])
+lru_invariant = _build_lru_invariant(shared_state, config)
+
+solver.add(state_equiv)
+solver.add(lru_invariant)
+solver.add(next_diff)
+```
+
+### When to Add Your Own Invariant
+
+Add a state invariant whenever the model has structural properties that are
+preserved by every transition but are not implied by `state_equiv`:
+
+| Structure | Invariant | Why Needed |
+|-----------|-----------|------------|
+| LRU/MRU list | Permutation of way indices | Prevents duplicate/out-of-range entries |
+| FIFO head/tail | `0 <= head < depth`, `0 <= tail < depth`, size monotonic | Prevents out-of-bounds pointers |
+| One-hot state | Exactly one bit set | Prevents invalid FSM encodings |
+| Valid/allocated bitmap | Count matches occupancy | Prevents inconsistent buffer states |
+
+**Rule of thumb:** If you can write an assertion that is true at reset and
+preserved by every update, but Z3 does not know it, add it as a coupling
+invariant.  This dramatically reduces false counterexamples and proof time.
+
+### Limitations
+
+Adding invariants changes the theorem from
+"equivalent for all states" to "equivalent for all states satisfying the
+invariant".  This is sound only if the invariant is truly inductive:
+
+- It must hold in the reset state.
+- Every transition of both CL and RTL must preserve it.
+
+If the invariant is too strong (excludes reachable states), the proof may
+miss real bugs.  If it is too weak, Z3 keeps returning spurious
+counterexamples.  The `cl_checker` rules help by mechanically checking the
+conventions that make common invariants inductive.
+
 ## Automation: Can the Z3 Flow Be Automated for Any CL/RTL Pair?
 
 **Short answer:** The RTL side can be **fully automated**. The CL side requires
@@ -1067,6 +1189,7 @@ Z3-convertible** — enabling Level 3 automation.
 | **`cfg_` mutability never verified** | No rule checks that `cfg_` vars are never written in update blocks | Z3 treats `cfg_` as symbolic constant; mutation breaks this | **R_FV06**: `--fv-strict` verifies `cfg_` vars are never assigned in `@update`/`@update_ff`/`@update_once`/callee |
 | **State arrays may be empty-initialized** | R24 prevents growth but `s._state_buf = []` is allowed | Z3 needs fixed-size arrays with known dimensions | **R_FV07**: `--fv-strict` requires state arrays to be pre-allocated with explicit size: `[None] * N` or `[Type() for _ in range(N)]` |
 | **Helper functions in @update_ff** | R16 prevents interface calls but not internal helper calls | Z3 translator inlines pure helpers; impure helpers are forbidden by R_FV08 | **R_FV08**: `--fv-strict` checks each helper called from `@update_ff` for purity (no writes to `s.*`, no interface calls, no dynamic alloc, no while/recursion). **Pure helpers are allowed and auto-inlined by the Z3 translator.** |
+| **Permutation arrays (LRU) not tracked** | No rule ensures LRU lists stay permutations | Z3 sees unreachable duplicate states (`lru = [1,1]`) and returns false counterexamples | **R_FV10**: `--fv-strict` requires permutation arrays (e.g. `lru`) to be initialized as `0..N-1` and updated only through `_mru_update`/`_lru_update` helpers. The prover then asserts the permutation invariant. |
 | **Suppressions disable safety net** | `# cl_check: allow` bypasses all rules | Suppressed variables escape the entire discipline chain | **R_FV09**: `--fv-strict` mode ignores all `# cl_check: allow` suppressions (equivalent to `--no-suppress`) |
 
 #### Proposed `--fv-strict` Mode
@@ -1084,7 +1207,8 @@ new FV rules. A model that passes `--fv-strict` is guaranteed to have:
 3. **Single-writer for all variables** (R14/R14a/R14b + R_FV05)
 4. **No mutable config** (R_FV06)
 5. **Pure @update_ff with no helper calls or interface calls** (R16 + R_FV08)
-6. **No suppressions** (R_FV09)
+6. **Permutation arrays maintained invariants** (R_FV10)
+7. **No suppressions** (R_FV09)
 
 Such a model can be **mechanically translated to Z3** by:
 

@@ -16,8 +16,8 @@ class ScoreboardCL(Component):
     queries from Rename/Issue Queue to determine operand readiness.
     """
 
-    def construct(s, num_phys_regs=P.NumPhysIntRegs + P.NumPhysFloatRegs):
-        s.num_phys_regs = num_phys_regs
+    def construct(s, cfg_num_phys_regs=P.NumPhysIntRegs + P.NumPhysFloatRegs):
+        s.num_phys_regs = cfg_num_phys_regs
 
         def unset_req_method(req):
             pass
@@ -43,7 +43,7 @@ class ScoreboardCL(Component):
 
         s.query_req = CalleeIfcCL(method=query_req_method, rdy=query_req_rdy)
 
-        s.query_resp = CallerIfcCL(Type=None)
+        s.query_resp = CallerIfcCL(Type=None)  # @export
 
         @update_ff
         def up_scoreboard():

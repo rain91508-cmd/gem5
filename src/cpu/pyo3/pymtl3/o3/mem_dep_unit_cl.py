@@ -18,8 +18,8 @@ class MemDepUnitCL(Component):
     and store completion from the Issue Queue.
     """
 
-    def construct(s, max_threads=P.MaxThreads):
-        s.max_threads = max_threads
+    def construct(s, cfg_max_threads=P.MaxThreads):
+        s.max_threads = cfg_max_threads
 
         def mdu_req_method(req):
             pass
@@ -29,8 +29,8 @@ class MemDepUnitCL(Component):
 
         s.mdu_req = CalleeIfcCL(method=mdu_req_method, rdy=mdu_req_rdy)
 
-        s.mdu_resp = CallerIfcCL(Type=None)
-        s.mdu_wakeup_to_iq = CallerIfcCL(Type=None)
+        s.mdu_resp = CallerIfcCL(Type=None)  # @export
+        s.mdu_wakeup_to_iq = CallerIfcCL(Type=None)  # @export
 
         @update_ff
         def up_mem_dep():

@@ -124,7 +124,7 @@ class RFV08PureUpdateFF(Rule):
         # 1. No writes to s.* attributes
         writes = extract_writes(func_node)
         if writes:
-            targets = ", ".join(w.target for w in writes[:3])
+            targets = ", ".join(w.name for w in writes[:3])
             return (False, f"writes to s.{targets}")
 
         # 2. No interface calls (CalleeIfcCL/CallerIfcCL invocations)
