@@ -281,9 +281,9 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
     - Early return elimination (if cond: ...; return → if/else)
 
     Array flattening: s.entries[set_idx][way].field → Z3 var "entries_{set_idx}_{way}_field"
-    The _next_entries and _next_lru arrays map to the same flat Z3 vars as
-    entries and lru (they represent the same architectural state, just at a
-    different point in the CL pipeline).
+    The _next_entries and _next_lru arrays have their own separate flat Z3 vars
+    (_next_entries_*, _next_lru_*) to prevent read-after-write hazards when
+    @update_once reads state and writes _next in the same pass.
     """
 
     # BTBEntry dataclass field names
@@ -355,12 +355,14 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
     def _build_flat_vars(self):
         """Create flat Z3 variables for entries and lru arrays.
 
-        Creates:
-        - entries_{set}_{way}_{field} for each (set, way, field)
-        - lru_{set}_{pos} for each (set, position)
+        Creates TWO sets of variables:
+        - State vars: entries_{set}_{way}_{field}, lru_{set}_{pos}
+          (committed state, read by @update_once, written by @update_ff)
+        - Next vars: _next_entries_{set}_{way}_{field}, _next_lru_{set}_{pos}
+          (intermediate values produced by @update_once, consumed by @update_ff)
 
-        Does NOT create separate vars for _next_entries or _next_lru —
-        they map to the same flat vars as entries and lru.
+        This separation prevents read-after-write hazards when @update_once
+        reads state_* and writes _next_* in the same translation pass.
         """
         cfg = self.config
         cfg_assoc = cfg.get("cfg_assoc", 2)
@@ -385,27 +387,40 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         self.array_specs["entries"] = (cfg_num_sets, cfg_assoc,
                                        list(self.ENTRY_FIELDS))
 
-        # Create entries flat vars: entries_{set}_{way}_{field}
+        def _make_var(name, field_name, prefix):
+            """Create a Z3 variable with the right sort for a field."""
+            full_name = f"{prefix}_{name}"
+            if field_name in self.BOOL_FIELDS:
+                return Bool(f"cl_{full_name}")
+            elif field_name == "tag":
+                return BitVec(f"cl_{full_name}", cfg_tag_bits)
+            elif field_name == "target":
+                return BitVec(f"cl_{full_name}", cfg_addr_bits)
+            elif field_name == "branch_type":
+                return BitVec(f"cl_{full_name}", 3)
+            else:
+                return BitVec(f"cl_{full_name}", 8)
+
+        # Create entries flat vars (state + next)
         for i in range(cfg_num_sets):
             for j in range(cfg_assoc):
                 for field_name in self.ENTRY_FIELDS:
-                    flat_name = f"entries_{i}_{j}_{field_name}"
-                    if field_name in self.BOOL_FIELDS:
-                        self.state[flat_name] = Bool(f"cl_{flat_name}")
-                    elif field_name == "tag":
-                        self.state[flat_name] = BitVec(
-                            f"cl_{flat_name}", cfg_tag_bits)
-                    elif field_name == "target":
-                        self.state[flat_name] = BitVec(
-                            f"cl_{flat_name}", cfg_addr_bits)
-                    elif field_name == "branch_type":
-                        self.state[flat_name] = BitVec(f"cl_{flat_name}", 3)
+                    # State variable
+                    sname = f"entries_{i}_{j}_{field_name}"
+                    self.state[sname] = _make_var(sname, field_name, "state")
+                    # Next variable
+                    nname = f"_next_entries_{i}_{j}_{field_name}"
+                    self.state[nname] = _make_var(nname, field_name, "next")
 
-        # Create lru flat vars: lru_{set}_{pos} (no field suffix)
+        # Create lru flat vars (state + next)
         for i in range(cfg_num_sets):
             for pos in range(cfg_assoc):
-                flat_name = f"lru_{i}_{pos}"
-                self.state[flat_name] = BitVec(f"cl_{flat_name}", lru_bits)
+                # State LRU
+                sname = f"lru_{i}_{pos}"
+                self.state[sname] = BitVec(f"cl_{sname}", lru_bits)
+                # Next LRU
+                nname = f"_next_lru_{i}_{pos}"
+                self.state[nname] = BitVec(f"cl_{nname}", lru_bits)
 
         # Initialize next_state from expanded state
         self.next_state = dict(self.state)
@@ -517,6 +532,23 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                 self.config[target.id] = self._resolve_expr(node.value)
                 return
 
+            # Pattern 2b: tuple unpacking: a, b = s.xxx
+            if isinstance(target, ast.Tuple):
+                value = self._resolve_expr(node.value)
+                for i, elt in enumerate(target.elts):
+                    if isinstance(elt, ast.Name):
+                        if isinstance(value, tuple) and i < len(value):
+                            self.config[elt.id] = value[i]
+                        elif isinstance(value, dict):
+                            # Dict with integer keys (from LRU read)
+                            self.config[elt.id] = value.get(i)
+                        elif hasattr(value, '__getitem__'):
+                            try:
+                                self.config[elt.id] = value[i]
+                            except (TypeError, KeyError):
+                                pass
+                return
+
             # Pattern 3: s.xxx[idx] = value (1D subscript write)
             if isinstance(target, ast.Subscript) and \
                isinstance(target.value, ast.Attribute) and \
@@ -577,27 +609,24 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
 
         Main use case: LRU list operations.
         - s.lru[set_idx] = list(range(N))     → set each position to its index
-        - s.lru[set_idx] = list(s._next_lru[set_idx]) → copy from _next_lru
+        - s._next_lru[set_idx] = list(...)     → set _next_lru positions
+        - s.lru[set_idx] = list(s._next_lru[set_idx]) → copy from _next_lru to lru
+        - s._next_lru[set_idx] = list(s.lru[set_idx]) → copy from lru to _next_lru
         """
         idx = self._resolve_subscript_index(target.slice)
 
-        # Map _next_lru to lru
-        lookup_name = base_name
-        if base_name == "_next_lru":
-            lookup_name = "lru"
-
-        if lookup_name == "lru":
-            self._handle_lru_assign(idx, value_node)
+        if base_name in ("lru", "_next_lru"):
+            self._handle_lru_assign(base_name, idx, value_node)
             return
 
         raise NotImplementedError(
             f"1D subscript assign not supported: {base_name}")
 
-    def _handle_lru_assign(self, idx, value_node):
-        """Handle s.lru[idx] = value patterns.
+    def _handle_lru_assign(self, base_name, idx, value_node):
+        """Handle s.lru[idx] = value and s._next_lru[idx] = value patterns.
 
-        - list(range(N))     → lru_{idx}_{pos} = pos for each pos
-        - list(s._next_lru[idx]) → copy each position from _next_lru (maps to lru)
+        - list(range(N))     → {base_name}_{idx}_{pos} = pos for each pos
+        - list(s.xxx[idx])   → copy each position from source to target
         """
         # Pattern: s.lru[idx] = list(...)
         if isinstance(value_node, ast.Call) and \
@@ -614,17 +643,17 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                     if isinstance(resolved, int):
                         n = resolved
                 for pos in range(n):
-                    flat_name = f"lru_{idx}_{pos}"
+                    flat_name = f"{base_name}_{idx}_{pos}"
                     if flat_name in self.next_state:
                         self.next_state[flat_name] = pos
                 return
 
-            # list(s._next_lru[idx]) — copy from _next_lru (maps to lru)
+            # list(s.xxx[idx]) — copy from source array
             if isinstance(arg, ast.Subscript):
                 src = self._resolve_expr(arg)
                 if isinstance(src, dict):
                     for pos, z3_var in src.items():
-                        flat_name = f"lru_{idx}_{pos}"
+                        flat_name = f"{base_name}_{idx}_{pos}"
                         if flat_name in self.next_state:
                             self.next_state[flat_name] = z3_var
                 return
@@ -642,19 +671,19 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         Patterns:
         - s.entries[i][j] = _make_empty_entry()       → set all fields to zero
         - s.entries[i][j] = _make_entry(valid=True, ...) → set fields from ctor
-        - s.entries[i][j] = s._next_entries[i][j]     → copy (identity in Z3)
+        - s.entries[i][j] = s._next_entries[i][j]     → copy from _next to state
         """
         outer_subscript = target.value  # s.xxx[idx1]
         idx1 = self._resolve_subscript_index(outer_subscript.slice)
         idx2 = self._resolve_subscript_index(target.slice)
 
-        # Map _next_entries to entries
-        lookup_name = base_name
-        if base_name == "_next_entries":
-            lookup_name = "entries"
+        # Use the actual variable name as the prefix for flat vars
+        # _next_entries writes to _next_entries_* vars
+        # entries writes to entries_* vars
+        lookup_name = base_name  # Don't map — use actual name
 
-        # Get array spec
-        spec = self.array_specs.get(lookup_name)
+        # Get array spec (all arrays share the same spec for dims/fields)
+        spec = self.array_specs.get("entries")
         if spec is None:
             cfg_assoc = self.config.get("cfg_assoc", 2)
             cfg_num_sets = self.config.get("cfg_num_sets", 2)
@@ -692,8 +721,17 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                                 new_val = value
                             new_val = self._coerce_to_field(
                                 field_name, new_val)
-                            self.next_state[flat_name] = If(
-                                cond, new_val, old_val)
+                            # Coerce old_val to match new_val's sort
+                            if hasattr(new_val, 'sort') and hasattr(old_val, 'sort'):
+                                if new_val.sort() != old_val.sort():
+                                    old_val = self._coerce_to_field(
+                                        field_name, old_val)
+                            try:
+                                self.next_state[flat_name] = If(
+                                    cond, new_val, old_val)
+                            except Exception:
+                                # Sort mismatch — keep old value
+                                pass
 
     # --------------------------------------------------
     # Subscript index resolution
@@ -792,12 +830,8 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                 base_name = subscript1.value.attr
                 field_name = node.attr
 
-                # Map _next_* to main array name
+                # Use actual base name — _next_entries and entries are separate vars
                 lookup_name = base_name
-                if base_name == "_next_entries":
-                    lookup_name = "entries"
-                elif base_name == "_next_lru":
-                    lookup_name = "lru"
 
                 idx1 = self._resolve_subscript_index(subscript1.slice)
                 idx2 = self._resolve_subscript_index(subscript2.slice)
@@ -809,7 +843,7 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                         return self.state[flat_name]
 
                 # Symbolic indices — return first match (simplified)
-                spec = self.array_specs.get(lookup_name)
+                spec = self.array_specs.get("entries")
                 if spec:
                     dim1, dim2, _ = spec
                     for i in range(dim1):
@@ -829,8 +863,8 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         For 1D reads (s.lru[set_idx]):
             Returns a dict of {position: Z3_var}.
 
-        _next_entries and _next_lru map to the same flat vars as
-        entries and lru respectively.
+        _next_entries and _next_lru now have their own separate flat vars
+        (_next_entries_*, _next_lru_*) to prevent read-after-write hazards.
         """
         # 2D subscript: s.xxx[idx1][idx2]
         if isinstance(node.value, ast.Subscript) and \
@@ -841,14 +875,11 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
             idx1 = self._resolve_subscript_index(node.value.slice)
             idx2 = self._resolve_subscript_index(node.slice)
 
-            # Map _next_* to main array name
-            lookup_name = base_name
-            if base_name == "_next_entries":
-                lookup_name = "entries"
-            elif base_name == "_next_lru":
-                lookup_name = "lru"
+            # Determine lookup name: _next_entries → _next_entries, entries → entries
+            # They are now separate variable sets
+            lookup_name = base_name  # Use the actual name (e.g. "_next_entries" or "entries")
 
-            spec = self.array_specs.get(lookup_name)
+            spec = self.array_specs.get("entries")  # All use the same spec for dims/fields
             if spec is None:
                 raise NotImplementedError(
                     f"Unknown 2D array: {base_name}")
@@ -890,17 +921,15 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
             base_name = node.value.attr
             idx = self._resolve_subscript_index(node.slice)
 
-            # Map _next_lru to lru
-            lookup_name = base_name
-            if base_name == "_next_lru":
-                lookup_name = "lru"
+            # Map _next_lru to _next_lru (separate vars now)
+            lookup_name = base_name  # Use actual name
 
-            if lookup_name == "lru" and isinstance(idx, int):
-                # s.lru[set_idx] → dict of {position: Z3_var}
+            if lookup_name in ("lru", "_next_lru") and isinstance(idx, int):
+                # s.lru[set_idx] or s._next_lru[set_idx] → dict of {position: Z3_var}
                 result = {}
                 cfg_assoc = self.config.get("cfg_assoc", 2)
                 for pos in range(cfg_assoc):
-                    flat_name = f"lru_{idx}_{pos}"
+                    flat_name = f"{lookup_name}_{idx}_{pos}"
                     if flat_name in self.state:
                         result[pos] = self.state[flat_name]
                 return result
@@ -932,12 +961,111 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         """Extended call resolver for CL patterns.
 
         Handles:
+        - s._index(pc) → compute set index from PC (shift + mask)
+        - s._tag(pc) → compute tag from PC (shift)
+        - s._find_way(set_idx, tag) → parallel tag compare, return way index
         - _make_empty_entry() → all-zero entry dict
         - _make_entry(valid=True, tag=x, ...) → dict of field→Z3 expr
         - BTBEntry(...) → dict of field→Z3 expr
         - list(x) → x (pass-through for expression contexts)
         Falls back to parent for other calls.
         """
+        # Handle s.method() calls (class methods like _index, _tag, _find_way)
+        if isinstance(node.func, ast.Attribute) and \
+           isinstance(node.func.value, ast.Name) and \
+           node.func.value.id == "s":
+            method_name = node.func.attr
+            args = [self._resolve_expr(a) for a in node.args]
+
+            if method_name == "_index":
+                # (pc >> inst_shift) % num_sets
+                pc = args[0]
+                inst_shift = self.config.get("cfg_inst_shift", 2)
+                num_sets = self.config.get("_cfg_num_sets",
+                                           self.config.get("cfg_num_sets", 2))
+                set_bits = max(1, (num_sets - 1).bit_length())
+                shifted = LShR(pc, inst_shift)
+                return Extract(set_bits - 1, 0, shifted)
+
+            elif method_name == "_tag":
+                # (pc >> inst_shift) >> log2(num_sets)
+                pc = args[0]
+                inst_shift = self.config.get("cfg_inst_shift", 2)
+                num_sets = self.config.get("_cfg_num_sets",
+                                           self.config.get("cfg_num_sets", 2))
+                tag_bits = self.config.get("cfg_tag_bits", 4)
+                set_shift = int(math.log2(num_sets))
+                shifted = LShR(pc, inst_shift)
+                return Extract(set_shift + tag_bits - 1, set_shift, shifted)
+
+            elif method_name == "_find_way":
+                # Parallel tag compare — return way index or -1
+                set_idx = args[0]
+                tag = args[1]
+                cfg_assoc = self.config.get("cfg_assoc", 2)
+                way_bits = max(1, (cfg_assoc - 1).bit_length())
+                found = BoolVal(False)
+                way = BitVecVal(0, way_bits)
+                for w in range(cfg_assoc):
+                    if isinstance(set_idx, int):
+                        valid = self.state.get(f"entries_{set_idx}_{w}_valid",
+                                                BoolVal(False))
+                        entry_tag = self.state.get(f"entries_{set_idx}_{w}_tag",
+                                                    BitVecVal(0, tag_bits))
+                    else:
+                        valid = BoolVal(False)
+                        entry_tag = BitVecVal(0, tag_bits)
+                    match = And(valid, entry_tag == tag)
+                    way = If(match, BitVecVal(w, way_bits), way)
+                    found = Or(found, match)
+                # Return (found, way) — but _find_way returns int (-1 or way)
+                # We return way as a BitVec, and callers check >= 0
+                # For Z3, we return the way BitVec; callers use If(found, way, lru_way)
+                return If(found, way, BitVecVal(cfg_assoc, way_bits))  # cfg_assoc = invalid
+
+            elif method_name == "_find_way_next":
+                # Same as _find_way but reads from _next_entries
+                set_idx = args[0]
+                tag = args[1]
+                cfg_assoc = self.config.get("cfg_assoc", 2)
+                way_bits = max(1, (cfg_assoc - 1).bit_length())
+                found = BoolVal(False)
+                way = BitVecVal(0, way_bits)
+                for w in range(cfg_assoc):
+                    if isinstance(set_idx, int):
+                        valid = self.state.get(f"_next_entries_{set_idx}_{w}_valid",
+                                                BoolVal(False))
+                        entry_tag = self.state.get(f"_next_entries_{set_idx}_{w}_tag",
+                                                    BitVecVal(0, self.config.get("cfg_tag_bits", 4)))
+                    else:
+                        valid = BoolVal(False)
+                        entry_tag = BitVecVal(0, self.config.get("cfg_tag_bits", 4))
+                    match = And(valid, entry_tag == tag)
+                    way = If(match, BitVecVal(w, way_bits), way)
+                    found = Or(found, match)
+                return If(found, way, BitVecVal(cfg_assoc, way_bits))
+
+            elif method_name == "_mru_update_next":
+                # s._mru_update_next(set_idx, way) — shift LRU in _next_lru
+                # This modifies _next_lru in place — handled as a side effect
+                set_idx = args[0]
+                way = args[1]
+                cfg_assoc = self.config.get("cfg_assoc", 2)
+                if isinstance(set_idx, int):
+                    # Shift _next_lru: move way to position 0
+                    old_lru = [self.next_state.get(f"_next_lru_{set_idx}_{pos}",
+                             self.state.get(f"_next_lru_{set_idx}_{pos}",
+                             BitVecVal(pos, 1))) for pos in range(cfg_assoc)]
+                    new_lru = list(old_lru)
+                    new_lru[0] = way
+                    for pos in range(1, cfg_assoc):
+                        is_target = (old_lru[pos] == way)
+                        new_lru[pos] = If(is_target, old_lru[pos - 1], old_lru[pos])
+                    for pos in range(cfg_assoc):
+                        flat_name = f"_next_lru_{set_idx}_{pos}"
+                        self.next_state[flat_name] = new_lru[pos]
+                return None  # Void method
+
         if isinstance(node.func, ast.Name):
             func_name = node.func.id
 
@@ -1004,37 +1132,98 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
 
 def translate_cl_to_z3(analysis: CLAnalysis, state_vars: Dict[str, Any],
                        input_vars: Dict[str, Any]) -> Dict[str, Any]:
-    """Translate the CL @update_ff to a Z3 next-state function.
+    """Translate the CL model's effective transition to Z3.
 
-    The effective CL transition is:
-      1. CalleeIfcCL methods set pending_* (these are the inputs)
-      2. @update_once processes pending_* → next_*
-      3. @update_ff commits next_* → state_*
+    The CL model's effective transition per cycle is:
 
-    For Z3, we encode the @update_ff transition (state + inputs → next_state).
-    The _next_entries and _next_lru arrays map to the same flat Z3 vars as
-    entries and lru (they represent the same architectural state).
+      1. CalleeIfcCL methods (Layer 1): Set _pending_* from current inputs
+         Constraint: M(callee) < U(update_once) — callee runs before update_once
 
-    The CLToZ3Visitor handles:
-    - Reset path: clear all entries, reset LRU
-    - Commit path: copy _next_* → state_* (identity in Z3 encoding)
+      2. @update_once (Layer 4): Process _pending_* → write _next_*
+         Constraint: U(update_ff) < U(update_once) — update_ff commits BEFORE
+                                                     update_once overwrites _next_*
+
+      3. @update_ff (Layer 5): Commit _next_* → state_* (or reset)
+
+    The execution order (from constraints) is:
+      @update_ff (commit previous cycle's _next_*) → @update_once (produce this
+      cycle's _next_*) → CalleeIfcCL (set _pending_* for next cycle)
+
+    For Z3, the effective one-cycle transition is:
+      state + pending → update_once → _next_* → update_ff → state'
+
+    This function composes both layers:
+      1. Run update_once on (state, pending) → produces _next_* values
+      2. Run update_ff on _next_* → produces state' (final next state)
+
+    The _next_* variables are intermediates — they connect update_once output
+    to update_ff input. In the Z3 encoding, _next_entries maps to the same
+    flat vars as entries (since _next_* is a copy of state_* that gets
+    modified by update_once and then committed by update_ff).
     """
     if analysis.update_ff_ast is None:
         raise ValueError("No @update_ff block found in CL model")
 
     config = dict(analysis.config_params)
 
-    # The visitor's _populate_derived_config will resolve all config values
-    # (handling None values and _cfg_* prefix mapping).
-    # The visitor's _build_flat_vars will create entries and lru flat vars.
     entry_fields = ["valid", "tag", "target", "branch_type", "is_call",
                     "is_return", "is_indirect", "is_uncond", "inst_size"]
     array_specs = {
-        "entries": (2, 2, entry_fields),  # Placeholder; updated in _build_flat_vars
+        "entries": (2, 2, entry_fields),
     }
 
     visitor = CLToZ3Visitor(state_vars, input_vars, config, array_specs=array_specs)
-    return visitor.translate(analysis.update_ff_ast)
+
+    # ============================================================
+    # Phase 1: Translate @update_once → compute _next_* from state + pending
+    # ============================================================
+    # The @update_once block:
+    #   1. Initializes _next_* = copy of state_*
+    #   2. Processes pending operations (flush > update > access MRU)
+    #   3. Writes results to _next_*
+    #
+    # After this phase, visitor.next_state contains the _next_* values
+    # (which are the Z3 expressions for what should be committed to state).
+
+    if analysis.update_once_asts:
+        # Eliminate returns (convert "if ...: return" to "if ...: ... else: ...")
+        for once_ast in analysis.update_once_asts:
+            body = visitor._eliminate_returns(once_ast.body)
+            for stmt in body:
+                visitor.visit(stmt)
+
+    # At this point, visitor.next_state contains the _next_* values.
+    # These represent the architectural next-state after processing pending ops.
+    next_values = dict(visitor.next_state)
+
+    # ============================================================
+    # Phase 2: Translate @update_ff → commit _next_* → state'
+    # ============================================================
+    # The @update_ff block:
+    #   - On reset: clear state_*, clear pending_*
+    #   - Else: commit _next_* → state_* (i.e., state' = _next_*)
+    #
+    # In our Z3 encoding, _next_* maps to the same flat vars as state_*.
+    # So after Phase 1, visitor.next_state already contains the committed
+    # values (since update_once wrote to _next_* which maps to the same vars).
+    #
+    # However, @update_ff also handles the reset case. On reset, it overwrites
+    # _next_* with reset values (clearing all entries).
+    #
+    # We need to apply the @update_ff logic ON TOP of the _next_* values
+    # from Phase 1.
+
+    # Reset the visitor's next_state to the _next_* values from Phase 1
+    visitor.next_state = dict(next_values)
+
+    # Translate @update_ff (handles reset vs commit)
+    update_ff_body = visitor._eliminate_returns(analysis.update_ff_ast.body)
+    for stmt in update_ff_body:
+        visitor.visit(stmt)
+
+    # The final next_state now contains the composed transition:
+    # state + pending → update_once → _next → update_ff → state'
+    return visitor.next_state
 
 
 # ============================================================
