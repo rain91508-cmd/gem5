@@ -55,9 +55,13 @@ class R17ExplicitReset(BaseRule):
         # Also check: every "state" prefix variable in comp.variables should appear
         # in at least one @update_ff reset branch
         for var_name, var_info in comp.variables.items():
-            if var_info.prefix == "state" and var_name not in all_reset_vars:
+            if var_info.prefix in ("state", "other") and var_name not in all_reset_vars:
                 line = var_info.line
                 if is_suppressed(source_lines, line, "R17"):
+                    continue
+                # If this is a public variable with an R_VAR waiver, skip it —
+                # the missing prefix has been acknowledged.
+                if var_info.prefix == "other" and is_suppressed(source_lines, line, "R_VAR"):
                     continue
                 violations.append(
                     Violation(

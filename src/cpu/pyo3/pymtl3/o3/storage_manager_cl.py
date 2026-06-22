@@ -174,9 +174,9 @@ class StorageManagerCL(Component):
         s._cfg_max_write_entries = cfg_max_write_entries_per_cycle
 
         # --- Payload SRAM ---
-        s.data = [cfg_entry_factory() for _ in range(cfg_depth)]  # cl_check: allow=R_VAR
+        s._state_data = [cfg_entry_factory() for _ in range(cfg_depth)] 
         # --- Link SRAM — log2(depth) bits per entry ---
-        s._next_ptr = [s.INVALID] * cfg_depth  # cl_check: allow=R_VAR
+        s._state_nxt_ptr = [s.INVALID] * cfg_depth 
 
         # --- Per-thread pointers ---
         s._state_head = [s.INVALID] * cfg_num_threads
@@ -186,10 +186,31 @@ class StorageManagerCL(Component):
         s._state_count = [0] * cfg_num_threads
 
         # --- Global free list: initially all entries linked 0->1->2->...->N-1 ---
-        s.free_head = 0
+        s._state_free_head = 0
         for i in range(cfg_depth - 1):
-            s._next_ptr[i] = i + 1
-        s._next_ptr[cfg_depth - 1] = s.INVALID
+            s._state_nxt_ptr[i] = i + 1
+        s._state_nxt_ptr[cfg_depth - 1] = s.INVALID
+
+        # --- _next_* shadow state (committed by @update_ff per 5-layer pattern) ---
+        s._next_nxt_ptr = [s.INVALID] * cfg_depth
+        s._next_head = [s.INVALID] * cfg_num_threads
+        s._next_tail = [s.INVALID] * cfg_num_threads
+        s._next_count = [0] * cfg_num_threads
+        s._next_free_head = s.INVALID
+
+        # --- Data update buffer: @update_once records which _state_data[] entries
+        #     to update, @update_ff applies them.  Sized for worst case
+        #     (reset all threads + allocs + write_entries + releases + pops). ---
+        s._cfg_max_next_data_upd = (
+            cfg_depth * cfg_num_threads
+            + cfg_max_write_entries_per_cycle
+            + cfg_max_allocs_per_cycle
+            + cfg_max_releases_per_cycle
+            + cfg_max_pops_per_cycle
+        )
+        s._next_data_upd_idx = [s.INVALID] * s._cfg_max_next_data_upd
+        s._next_data_upd_val = [None] * s._cfg_max_next_data_upd
+        s._next_data_upd_count = 0
 
         # --- Pending allocation buffer (fixed-size arrays) ---
         # _pending_pa = pending allocs: parallel arrays indexed by slot [0, cfg_max_allocs_per_cycle)
@@ -230,7 +251,6 @@ class StorageManagerCL(Component):
 
         # --- Pending pop_front buffer (FTQ mode) ---
         s._pending_pp_tid = [0] * cfg_max_pops_per_cycle
-        s._pending_pp_result = [None] * cfg_max_pops_per_cycle  # cl_check: allow=R_VAR
         s._pending_pp_count = 0
 
         # --- Pending clear buffer (FTQ mode) ---
@@ -282,16 +302,19 @@ class StorageManagerCL(Component):
         def _find_free():
             """Walk the free list to find a non-reserved entry.
 
+            Reads _next_* (live state computed by @update_once) rather than
+            _state_* (committed state one cycle behind), so that callee methods
+            see the latest free-list state.
             Bounded by depth (<=64 entries).  Skips entries that are
             reserved but not yet committed.
             """
-            curr = s.free_head
+            curr = s._next_free_head
             for _ in range(s._cfg_depth):
                 if curr == s.INVALID:
                     break
                 if not s._is_reserved(curr):
                     return curr
-                curr = s._next_ptr[curr]
+                curr = s._next_nxt_ptr[curr]
             return s.INVALID
 
         s._find_free = _find_free
@@ -310,20 +333,20 @@ class StorageManagerCL(Component):
                     return True
                 if curr == s.INVALID:
                     break
-                curr = s._next_ptr[curr]
+                curr = s._state_nxt_ptr[curr]
             return False
 
         s._is_reachable = _is_reachable
 
         def _count_free_list_entries():
-            """Count entries in the free list (debug/trace only)."""
+            """Count entries in the free list (debug/trace only, reads _next_*)."""
             count = 0
-            curr = s.free_head
+            curr = s._next_free_head
             for _ in range(s._cfg_depth):
                 if curr == s.INVALID:
                     break
                 count += 1
-                curr = s._next_ptr[curr]
+                curr = s._next_nxt_ptr[curr]
             return count
 
         s._count_free_list_entries = _count_free_list_entries
@@ -332,14 +355,48 @@ class StorageManagerCL(Component):
         # Internal: process pending operations (called from @update_ff)
         # ------------------------------------------------------------------
 
-        def _process_pending():
-            """Process all pending operations in order.
+        def _is_reachable_next(tid, idx):
+            """Check if idx is reachable from _next_head[tid].
+
+            Same logic as _is_reachable but reads _next_* (in-progress state).
+            Debug-only: used in assertion in squash_to processing.
+            """
+            if s._next_head[tid] == s.INVALID:
+                return False
+            curr = s._next_head[tid]
+            for _ in range(s._cfg_depth):
+                if curr == idx:
+                    return True
+                if curr == s.INVALID:
+                    break
+                curr = s._next_nxt_ptr[curr]
+            return False
+
+        s._is_reachable_next = _is_reachable_next
+
+        def _compute_next():
+            """Compute _next_* state from _state_* + pending_* operations.
+
+            Called from @update_once (Layer 3).  Reads committed _state_*,
+            copies to _next_*, applies all pending operations to _next_*,
+            and records _state_data[] changes via _next_data_upd* buffer.
+            Clears all pending_* arrays (consumer in @update_once).
 
             Order: cancel allocs/inserts/push_backs for squashed threads ->
-            commit remaining allocs -> commit push_backs -> commit inserts ->
-            commit write_entries -> execute squashes -> execute release_heads ->
+            process remaining allocs -> process push_backs -> process inserts ->
+            process write_entries -> execute squashes -> execute release_heads ->
             execute pop_fronts -> execute clears -> execute resets.
             """
+            # Initialize _next_* from current committed state
+            for i in range(s._cfg_depth):
+                s._next_nxt_ptr[i] = s._state_nxt_ptr[i]
+            for tid in range(s._cfg_num_threads):
+                s._next_head[tid] = s._state_head[tid]
+                s._next_tail[tid] = s._state_tail[tid]
+                s._next_count[tid] = s._state_count[tid]
+            s._next_free_head = s._state_free_head
+            s._next_data_upd_count = 0
+
             # --- Step 0a: Cancel pending push_backs for squashed threads ---
             for si in range(s._cfg_max_squashes):
                 if si < s._pending_ps_count:
@@ -359,7 +416,7 @@ class StorageManagerCL(Component):
                                 new_pb_count += 1
                     s._pending_pb_count = new_pb_count
 
-            # --- Step 0: Cancel allocs/inserts for squashed threads ---
+            # --- Step 0b: Cancel allocs/inserts for squashed threads ---
             for si in range(s._cfg_max_squashes):
                 if si < s._pending_ps_count:
                     squashed_tid = s._pending_ps_tid[si]
@@ -368,7 +425,6 @@ class StorageManagerCL(Component):
                     for ai in range(s._cfg_max_allocs):
                         if ai < s._pending_pa_count:
                             if s._pending_pa_tid[ai] == squashed_tid:
-                                # Clear the pending alloc slot
                                 s._pending_pa_idx[ai] = s.INVALID
                                 s._pending_pa_data[ai] = None
                             else:
@@ -396,7 +452,7 @@ class StorageManagerCL(Component):
                                 new_pi_count += 1
                     s._pending_pi_count = new_pi_count
 
-            # --- Step 1: Commit pending allocs (append at tail) ---
+            # --- Step 1: Process pending allocs (append at tail, operate on _next_*) ---
             for i in range(s._cfg_max_allocs):
                 if i < s._pending_pa_count:
                     tid = s._pending_pa_tid[i]
@@ -404,26 +460,29 @@ class StorageManagerCL(Component):
                     data = s._pending_pa_data[i]
 
                     # Pop from free list
-                    assert idx == s.free_head, (
-                        f"alloc: expected free_head={s.free_head}, got {idx}"
+                    assert idx == s._next_free_head, (
+                        f"alloc: expected free_head={s._next_free_head}, got {idx}"
                     )
-                    s.free_head = s._next_ptr[idx]
+                    s._next_free_head = s._next_nxt_ptr[idx]
 
-                    # Write payload if provided
+                    # Track data write
                     if data is not None:
-                        s.data[idx] = data
+                        upd = s._next_data_upd_count
+                        s._next_data_upd_idx[upd] = idx
+                        s._next_data_upd_val[upd] = data
+                        s._next_data_upd_count = upd + 1
 
                     # Link into thread's list
-                    s._next_ptr[idx] = s.INVALID
-                    if s._state_head[tid] != s.INVALID:
-                        s._next_ptr[s._state_tail[tid]] = idx
+                    s._next_nxt_ptr[idx] = s.INVALID
+                    if s._next_head[tid] != s.INVALID:
+                        s._next_nxt_ptr[s._next_tail[tid]] = idx
                     else:
-                        s._state_head[tid] = idx
-                    s._state_tail[tid] = idx
+                        s._next_head[tid] = idx
+                    s._next_tail[tid] = idx
 
                     # Update count (FTQ mode)
                     if not s._cfg_support_squash_at_idx:
-                        s._state_count[tid] += 1
+                        s._next_count[tid] += 1
 
             # Clear pending allocs
             for i in range(s._cfg_max_allocs):
@@ -432,7 +491,7 @@ class StorageManagerCL(Component):
                     s._pending_pa_data[i] = None
             s._pending_pa_count = 0
 
-            # --- Step 1b: Commit pending push_backs (append at tail) ---
+            # --- Step 1b: Process pending push_backs (append at tail, _next_*) ---
             for i in range(s._cfg_max_allocs):
                 if i < s._pending_pb_count:
                     tid = s._pending_pb_tid[i]
@@ -440,26 +499,29 @@ class StorageManagerCL(Component):
                     data = s._pending_pb_data[i]
 
                     # Pop from free list
-                    assert idx == s.free_head, (
-                        f"push_back: expected free_head={s.free_head}, got {idx}"
+                    assert idx == s._next_free_head, (
+                        f"push_back: expected free_head={s._next_free_head}, got {idx}"
                     )
-                    s.free_head = s._next_ptr[idx]
+                    s._next_free_head = s._next_nxt_ptr[idx]
 
-                    # Write payload if provided
+                    # Track data write
                     if data is not None:
-                        s.data[idx] = data
+                        upd = s._next_data_upd_count
+                        s._next_data_upd_idx[upd] = idx
+                        s._next_data_upd_val[upd] = data
+                        s._next_data_upd_count = upd + 1
 
                     # Link into thread's list
-                    s._next_ptr[idx] = s.INVALID
-                    if s._state_head[tid] != s.INVALID:
-                        s._next_ptr[s._state_tail[tid]] = idx
+                    s._next_nxt_ptr[idx] = s.INVALID
+                    if s._next_head[tid] != s.INVALID:
+                        s._next_nxt_ptr[s._next_tail[tid]] = idx
                     else:
-                        s._state_head[tid] = idx
-                    s._state_tail[tid] = idx
+                        s._next_head[tid] = idx
+                    s._next_tail[tid] = idx
 
                     # Update count (FTQ mode)
                     if not s._cfg_support_squash_at_idx:
-                        s._state_count[tid] += 1
+                        s._next_count[tid] += 1
 
             # Clear pending push_backs
             for i in range(s._cfg_max_allocs):
@@ -468,7 +530,7 @@ class StorageManagerCL(Component):
                     s._pending_pb_data[i] = None
             s._pending_pb_count = 0
 
-            # --- Step 2: Commit pending inserts (splice at anchor_idx) ---
+            # --- Step 2: Process pending inserts (splice at anchor_idx, _next_*) ---
             for i in range(s._cfg_max_inserts):
                 if i < s._pending_pi_count:
                     tid = s._pending_pi_tid[i]
@@ -477,39 +539,35 @@ class StorageManagerCL(Component):
                     data = s._pending_pi_data[i]
 
                     # Pop from free list
-                    assert new_idx == s.free_head, (
-                        f"insert_after: expected free_head={s.free_head}, got {new_idx}"
+                    assert new_idx == s._next_free_head, (
+                        f"insert_after: expected free_head={s._next_free_head}, got {new_idx}"
                     )
-                    s.free_head = s._next_ptr[new_idx]
+                    s._next_free_head = s._next_nxt_ptr[new_idx]
 
-                    # Write payload if provided
+                    # Track data write
                     if data is not None:
-                        s.data[new_idx] = data
+                        upd = s._next_data_upd_count
+                        s._next_data_upd_idx[upd] = new_idx
+                        s._next_data_upd_val[upd] = data
+                        s._next_data_upd_count = upd + 1
 
-                    if anchor_idx == s.INVALID or s._state_head[tid] == s.INVALID:
+                    if anchor_idx == s.INVALID or s._next_head[tid] == s.INVALID:
                         # Insert at head: new entry becomes the new head
-                        old_head = s._state_head[tid]
-                        s._next_ptr[new_idx] = old_head
-                        s._state_head[tid] = new_idx
-                        if s._state_tail[tid] == s.INVALID:
-                            s._state_tail[tid] = new_idx
+                        old_head = s._next_head[tid]
+                        s._next_nxt_ptr[new_idx] = old_head
+                        s._next_head[tid] = new_idx
+                        if s._next_tail[tid] == s.INVALID:
+                            s._next_tail[tid] = new_idx
                     else:
-                        # Step 1: Save the old next pointer at anchor_idx -> NEXT
-                        old_next = s._next_ptr[anchor_idx]
-
-                        # Step 2: Link new entry's next to old_next
-                        s._next_ptr[new_idx] = old_next
-
-                        # Step 3: Link anchor_idx's next to new entry
-                        s._next_ptr[anchor_idx] = new_idx
-
-                        # Step 4: If anchor_idx was the tail, update tail
-                        if s._state_tail[tid] == anchor_idx:
-                            s._state_tail[tid] = new_idx
+                        old_next = s._next_nxt_ptr[anchor_idx]
+                        s._next_nxt_ptr[new_idx] = old_next
+                        s._next_nxt_ptr[anchor_idx] = new_idx
+                        if s._next_tail[tid] == anchor_idx:
+                            s._next_tail[tid] = new_idx
 
                     # Update count (FTQ mode)
                     if not s._cfg_support_squash_at_idx:
-                        s._state_count[tid] += 1
+                        s._next_count[tid] += 1
 
             # Clear pending inserts
             for i in range(s._cfg_max_inserts):
@@ -519,40 +577,43 @@ class StorageManagerCL(Component):
                     s._pending_pi_data[i] = None
             s._pending_pi_count = 0
 
-            # --- Step 2b: Commit pending write_entries ---
+            # --- Step 2b: Process pending write_entries ---
             for i in range(s._cfg_max_write_entries):
                 if i < s._pending_we_count:
-                    s.data[s._pending_we_idx[i]] = s._pending_we_data[i]
+                    upd = s._next_data_upd_count
+                    s._next_data_upd_idx[upd] = s._pending_we_idx[i]
+                    s._next_data_upd_val[upd] = s._pending_we_data[i]
+                    s._next_data_upd_count = upd + 1
             s._pending_we_count = 0
 
-            # --- Step 3: Execute pending squashes ---
+            # --- Step 3: Execute pending squashes (_next_*) ---
             for i in range(s._cfg_max_squashes):
                 if i < s._pending_ps_count:
                     tid = s._pending_ps_tid[i]
                     anchor_idx = s._pending_ps_anchor[i]
 
-                    if s._state_head[tid] == s.INVALID or anchor_idx == s.INVALID:
+                    if s._next_head[tid] == s.INVALID or anchor_idx == s.INVALID:
                         continue
 
-                    # Debug assertion: anchor_idx must be reachable from _state_head[tid]
-                    assert s._is_reachable(tid, anchor_idx), (
+                    # Debug assertion: anchor_idx must be reachable
+                    assert s._is_reachable_next(tid, anchor_idx), (
                         f"squash_to: anchor_idx={anchor_idx} not reachable from "
-                        f"_state_head[{tid}]={s._state_head[tid]}"
+                        f"_next_head[{tid}]={s._next_head[tid]}"
                     )
 
-                    saved_next = s._next_ptr[anchor_idx]
+                    saved_next = s._next_nxt_ptr[anchor_idx]
                     if saved_next == s.INVALID:
-                        continue  # Nothing to free (anchor is already the tail)
+                        continue
 
-                    old_tail = s._state_tail[tid]
+                    old_tail = s._next_tail[tid]
 
                     # O(1) tail update: anchor becomes new tail
-                    s._state_tail[tid] = anchor_idx
-                    s._next_ptr[anchor_idx] = s.INVALID
+                    s._next_tail[tid] = anchor_idx
+                    s._next_nxt_ptr[anchor_idx] = s.INVALID
 
-                    # O(1) free list append: link freed chain to free list head
-                    s._next_ptr[old_tail] = s.free_head
-                    s.free_head = saved_next
+                    # O(1) free list append
+                    s._next_nxt_ptr[old_tail] = s._next_free_head
+                    s._next_free_head = saved_next
 
             # Clear pending squashes
             for i in range(s._cfg_max_squashes):
@@ -560,110 +621,121 @@ class StorageManagerCL(Component):
                     s._pending_ps_anchor[i] = s.INVALID
             s._pending_ps_count = 0
 
-            # --- Step 4: Execute pending release_heads ---
+            # --- Step 4: Execute pending release_heads (_next_*) ---
             for i in range(s._cfg_max_releases):
                 if i < s._pending_pr_count:
                     tid = s._pending_pr_tid[i]
-                    if s._state_head[tid] == s.INVALID:
+                    if s._next_head[tid] == s.INVALID:
                         continue
-                    old = s._state_head[tid]
-                    s._state_head[tid] = s._next_ptr[old]
-                    # Push to free list head, O(1)
-                    s._next_ptr[old] = s.free_head
-                    s.free_head = old
-                    s.data[old] = _make_fresh_entry()
-                    if s._state_head[tid] == s.INVALID:
-                        s._state_tail[tid] = s.INVALID
-                    # Update count (FTQ mode)
+                    old = s._next_head[tid]
+                    s._next_head[tid] = s._next_nxt_ptr[old]
+                    s._next_nxt_ptr[old] = s._next_free_head
+                    s._next_free_head = old
+                    # Track fresh entry write
+                    upd = s._next_data_upd_count
+                    s._next_data_upd_idx[upd] = old
+                    s._next_data_upd_val[upd] = _make_fresh_entry()
+                    s._next_data_upd_count = upd + 1
+                    if s._next_head[tid] == s.INVALID:
+                        s._next_tail[tid] = s.INVALID
                     if not s._cfg_support_squash_at_idx:
-                        s._state_count[tid] -= 1
+                        s._next_count[tid] -= 1
 
             # Clear pending release_heads
             s._pending_pr_count = 0
 
-            # --- Step 5: Execute pending pop_fronts ---
+            # --- Step 5: Execute pending pop_fronts (_next_*) ---
             for i in range(s._cfg_max_pops):
                 if i < s._pending_pp_count:
                     tid = s._pending_pp_tid[i]
-                    if s._state_head[tid] == s.INVALID:
-                        s._pending_pp_result[i] = None
+                    if s._next_head[tid] == s.INVALID:
                         continue
-                    idx = s._state_head[tid]
-                    entry = s.data[idx]
-                    s._state_head[tid] = s._next_ptr[idx]
-                    if s._state_head[tid] == s.INVALID:
-                        s._state_tail[tid] = s.INVALID
-                    # Push to free list
-                    s._next_ptr[idx] = s.free_head
-                    s.free_head = idx
-                    s.data[idx] = _make_fresh_entry()
+                    idx = s._next_head[tid]
+                    # Read result from committed _state_data (not modified this cycle)
+                    entry = s._state_data[idx]
+                    s._next_head[tid] = s._next_nxt_ptr[idx]
+                    if s._next_head[tid] == s.INVALID:
+                        s._next_tail[tid] = s.INVALID
+                    s._next_nxt_ptr[idx] = s._next_free_head
+                    s._next_free_head = idx
+                    # Track fresh entry write
+                    upd = s._next_data_upd_count
+                    s._next_data_upd_idx[upd] = idx
+                    s._next_data_upd_val[upd] = _make_fresh_entry()
+                    s._next_data_upd_count = upd + 1
                     if not s._cfg_support_squash_at_idx:
-                        s._state_count[tid] -= 1
-                    s._pending_pp_result[i] = entry
+                        s._next_count[tid] -= 1
 
             # Clear pending pop_fronts
             for i in range(s._cfg_max_pops):
                 if i < s._pending_pp_count:
                     s._pending_pp_tid[i] = 0
-                    s._pending_pp_result[i] = None
             s._pending_pp_count = 0
 
-            # --- Step 6: Execute pending clears ---
+            # --- Step 6: Execute pending clears (_next_*) ---
             for i in range(s._cfg_max_clears):
                 if i < s._pending_pc_count:
                     tid = s._pending_pc_tid[i]
-                    idx = s._state_head[tid]
+                    idx = s._next_head[tid]
                     for _ in range(s._cfg_depth):
                         if idx == s.INVALID:
                             break
-                        next_idx = s._next_ptr[idx]
-                        s._next_ptr[idx] = s.free_head
-                        s.free_head = idx
-                        s.data[idx] = _make_fresh_entry()
+                        next_idx = s._next_nxt_ptr[idx]
+                        s._next_nxt_ptr[idx] = s._next_free_head
+                        s._next_free_head = idx
+                        # Track fresh entry write
+                        upd = s._next_data_upd_count
+                        s._next_data_upd_idx[upd] = idx
+                        s._next_data_upd_val[upd] = _make_fresh_entry()
+                        s._next_data_upd_count = upd + 1
                         idx = next_idx
-                    s._state_head[tid] = s.INVALID
-                    s._state_tail[tid] = s.INVALID
+                    s._next_head[tid] = s.INVALID
+                    s._next_tail[tid] = s.INVALID
                     if not s._cfg_support_squash_at_idx:
-                        s._state_count[tid] = 0
+                        s._next_count[tid] = 0
 
             # Clear pending clears
             s._pending_pc_count = 0
 
-            # --- Step 7: Execute pending resets ---
+            # --- Step 7: Execute pending resets (_next_*) ---
             for i in range(s._cfg_max_resets):
                 if i < s._pending_prst_count:
                     tid = s._pending_prst_tid[i]
                     if tid is None:
                         for t in range(s._cfg_num_threads):
-                            # Walk from head and push each entry to free list head
-                            curr = s._state_head[t]
+                            curr = s._next_head[t]
                             for _ in range(s._cfg_depth):
                                 if curr == s.INVALID:
                                     break
-                                next_curr = s._next_ptr[curr]
-                                s._next_ptr[curr] = s.free_head
-                                s.free_head = curr
-                                s.data[curr] = _make_fresh_entry()
+                                next_curr = s._next_nxt_ptr[curr]
+                                s._next_nxt_ptr[curr] = s._next_free_head
+                                s._next_free_head = curr
+                                upd = s._next_data_upd_count
+                                s._next_data_upd_idx[upd] = curr
+                                s._next_data_upd_val[upd] = _make_fresh_entry()
+                                s._next_data_upd_count = upd + 1
                                 curr = next_curr
-                            s._state_head[t] = s.INVALID
-                            s._state_tail[t] = s.INVALID
+                            s._next_head[t] = s.INVALID
+                            s._next_tail[t] = s.INVALID
                             if not s._cfg_support_squash_at_idx:
-                                s._state_count[t] = 0
+                                s._next_count[t] = 0
                     else:
-                        # Walk from head and push each entry to free list head
-                        curr = s._state_head[tid]
+                        curr = s._next_head[tid]
                         for _ in range(s._cfg_depth):
                             if curr == s.INVALID:
                                 break
-                            next_curr = s._next_ptr[curr]
-                            s._next_ptr[curr] = s.free_head
-                            s.free_head = curr
-                            s.data[curr] = _make_fresh_entry()
+                            next_curr = s._next_nxt_ptr[curr]
+                            s._next_nxt_ptr[curr] = s._next_free_head
+                            s._next_free_head = curr
+                            upd = s._next_data_upd_count
+                            s._next_data_upd_idx[upd] = curr
+                            s._next_data_upd_val[upd] = _make_fresh_entry()
+                            s._next_data_upd_count = upd + 1
                             curr = next_curr
-                        s._state_head[tid] = s.INVALID
-                        s._state_tail[tid] = s.INVALID
+                        s._next_head[tid] = s.INVALID
+                        s._next_tail[tid] = s.INVALID
                         if not s._cfg_support_squash_at_idx:
-                            s._state_count[tid] = 0
+                            s._next_count[tid] = 0
 
             # Clear pending resets
             for i in range(s._cfg_max_resets):
@@ -671,21 +743,47 @@ class StorageManagerCL(Component):
                     s._pending_prst_tid[i] = None
             s._pending_prst_count = 0
 
-        s._process_pending = _process_pending
+        s._compute_next = _compute_next
 
         # ------------------------------------------------------------------
         # CalleeIfcCL interfaces — Read (combinational)
         # ------------------------------------------------------------------
 
+        def _find_in_next_data_upd(idx):
+            """Search _next_data_upd* buffer for a pending data write at idx.
+
+            _next_data_upd* is filled by @update_once (_compute_next) and
+            committed by @update_ff next cycle.  Read methods check this
+            buffer for same-cycle visibility of just-computed data.
+            """
+            for i in range(
+                s._cfg_depth * s._cfg_num_threads
+                + s._cfg_max_write_entries
+                + s._cfg_max_allocs
+                + s._cfg_max_releases
+                + s._cfg_max_pops
+            ):
+                if i < s._next_data_upd_count:
+                    if s._next_data_upd_idx[i] == idx:
+                        return s._next_data_upd_val[i]
+            return None
+
+        s._find_in_next_data_upd = _find_in_next_data_upd
+
         def get_oldest_method(tid):
             """Read the oldest entry for thread tid (O(1) single SRAM read).
 
+            Reads _next_head (live state from @update_once) rather than
+            _state_head (committed state one cycle behind).  Data is read
+            from _state_data or _next_data_upd* (same-cycle visibility).
             Spec reference: Section 2.2.2 get_oldest(tid)
             Returns entry data, or None if empty.
             """
-            if s._state_head[tid] == s.INVALID:
+            if s._next_head[tid] == s.INVALID:
                 return None
-            return s.data[s._state_head[tid]]
+            idx = s._next_head[tid]
+            data = s._find_in_next_data_upd(idx)
+            return data if data is not None else s._state_data[idx]
 
         s.get_oldest = CalleeIfcCL(method=get_oldest_method, rdy=lambda: True)
 
@@ -693,7 +791,8 @@ class StorageManagerCL(Component):
             """Read entry at index (O(1) direct access).
 
             Checks pending alloc/insert data first for same-cycle visibility,
-            since data writes are deferred to @update_ff per CL discipline.
+            then _next_data_upd* (just-computed data from @update_once),
+            then committed _state_data.
             Spec reference: Section 2.2.2 get_by_index(idx)
             """
             # Search pending allocs for a same-cycle write to this index
@@ -706,7 +805,11 @@ class StorageManagerCL(Component):
                 if i < s._pending_pi_count:
                     if s._pending_pi_idx[i] == idx and s._pending_pi_data[i] is not None:
                         return s._pending_pi_data[i]
-            return s.data[idx]
+            # Search _next_data_upd* for just-computed data (from @update_once)
+            data = s._find_in_next_data_upd(idx)
+            if data is not None:
+                return data
+            return s._state_data[idx]
 
         s.get_by_index = CalleeIfcCL(method=get_by_index_method, rdy=lambda: True)
 
@@ -717,28 +820,34 @@ class StorageManagerCL(Component):
         s.is_full = CalleeIfcCL(method=is_full_method, rdy=lambda: True)
 
         def is_empty_method(tid):
-            """Check if SRAM is empty for a given thread."""
-            return s._state_head[tid] == s.INVALID
+            """Check if SRAM is empty for a given thread (reads _next_head)."""
+            return s._next_head[tid] == s.INVALID
 
         s.is_empty = CalleeIfcCL(method=is_empty_method, rdy=lambda: True)
 
         def head_method(tid):
-            """Return head index for thread tid."""
-            return s._state_head[tid]
+            """Return head index for thread tid (reads _next_head)."""
+            return s._next_head[tid]
 
         s.head = CalleeIfcCL(method=head_method, rdy=lambda: True)
 
         def next_ptr_method(idx):
-            """Return _next_ptr at index."""
-            return s._next_ptr[idx]
+            """Return next_ptr at index (reads _next_nxt_ptr)."""
+            return s._next_nxt_ptr[idx]
 
         s.next_ptr = CalleeIfcCL(method=next_ptr_method, rdy=lambda: True)
 
         def tail_method(tid):
-            """Return tail index for thread tid."""
-            return s._state_tail[tid]
+            """Return tail index for thread tid (reads _next_tail)."""
+            return s._next_tail[tid]
 
         s.tail = CalleeIfcCL(method=tail_method, rdy=lambda: True)
+
+        def free_head_method():
+            """Return free list head index (reads _next_free_head)."""
+            return s._next_free_head
+
+        s.free_head = CalleeIfcCL(method=free_head_method, rdy=lambda: True)
 
         def depth_method():
             """Return depth."""
@@ -749,6 +858,8 @@ class StorageManagerCL(Component):
         def count_method(tid):
             """Return count for thread tid (FTQ mode only).
 
+            Reads _next_count (live state from @update_once) rather than
+            _state_count (committed state one cycle behind).
             Includes pending allocations that haven't been committed yet
             (1-cycle pipeline delay in deferred allocation model).
 
@@ -768,22 +879,23 @@ class StorageManagerCL(Component):
                 if i < s._pending_pb_count:
                     if s._pending_pb_tid[i] == tid:
                         pending += 1
-            return s._state_count[tid] + pending
+            return s._next_count[tid] + pending
 
         s.count = CalleeIfcCL(method=count_method, rdy=lambda: True)
 
         def count_entries_method(tid):
             """Count entries for thread tid by walking the linked list.
 
+            Reads _next_* (live state from @update_once).
             O(N) walk — debug/trace only.
             """
             cnt = 0
-            curr = s._state_head[tid]
+            curr = s._next_head[tid]
             for _ in range(s._cfg_depth):
                 if curr == s.INVALID:
                     break
                 cnt += 1
-                curr = s._next_ptr[curr]
+                curr = s._next_nxt_ptr[curr]
             return cnt
 
         s.count_entries = CalleeIfcCL(method=count_entries_method, rdy=lambda: True)
@@ -801,7 +913,7 @@ class StorageManagerCL(Component):
             CL discipline: This method only reserves the index and buffers
             the allocation. The actual SRAM write happens in @update_ff
             (auto-commit).  However, the data is written immediately to
-            s.data[idx] so that combinational reads (same-cycle) see the
+            s._state_data[idx] so that combinational reads (same-cycle) see the
             correct payload.
 
             Raises RuntimeError if no free entry available or buffer full.
@@ -998,7 +1110,7 @@ class StorageManagerCL(Component):
 
             FTQ mode: decrements count[tid].
             Buffered for @update_ff processing.
-            Returns None (result available next cycle via _pending_pp_result).
+            Returns None (no caller-visible result mechanism currently).
             """
             assert s._pending_pp_count < s._cfg_max_pops, (
                 f"StorageManager: pop buffer full "
@@ -1006,7 +1118,6 @@ class StorageManagerCL(Component):
             )
             s._pending_pp_tid[s._pending_pp_count] = tid
             s._pending_pp_count += 1
-            # Result will be available in _pending_pp_result after @update_ff
             return None
 
         def pop_front_rdy():
@@ -1018,9 +1129,11 @@ class StorageManagerCL(Component):
 
         def peek_front_method(tid):
             """Return head entry for tid without removing. Returns None if empty."""
-            if s._state_head[tid] == s.INVALID:
+            if s._next_head[tid] == s.INVALID:
                 return None
-            return s.data[s._state_head[tid]]
+            idx = s._next_head[tid]
+            data = s._find_in_next_data_upd(idx)
+            return data if data is not None else s._state_data[idx]
 
         s.peek_front = CalleeIfcCL(method=peek_front_method, rdy=lambda: True)
 
@@ -1051,9 +1164,11 @@ class StorageManagerCL(Component):
             so head entry's bb_idx is always the oldest anchor.
             Returns INVALID (-1) if FTQ is empty.
             """
-            if s._state_head[tid] == s.INVALID:
+            if s._next_head[tid] == s.INVALID:
                 return s.INVALID
-            entry = s.data[s._state_head[tid]]
+            idx = s._next_head[tid]
+            data = s._find_in_next_data_upd(idx)
+            entry = data if data is not None else s._state_data[idx]
             return entry.bb_idx
 
         s.find_oldest_bpu_anchor = CalleeIfcCL(
@@ -1061,7 +1176,15 @@ class StorageManagerCL(Component):
         )
 
         # ------------------------------------------------------------------
-        # @update_ff — process all pending operations
+        # @update_once — compute _next_* from _state_* + pending_*
+        # ------------------------------------------------------------------
+
+        @update_once
+        def up_process():
+            s._compute_next()
+
+        # ------------------------------------------------------------------
+        # @update_ff — commit _next_* → _state_* (5-layer pattern Layer 5)
         # ------------------------------------------------------------------
 
         @update_ff
@@ -1069,15 +1192,18 @@ class StorageManagerCL(Component):
             if s.reset:
                 # Reset all state — every variable gets an explicit reset value
                 for i in range(s._cfg_depth):
-                    s.data[i] = _make_fresh_entry()
-                    s._next_ptr[i] = (
+                    s._state_data[i] = _make_fresh_entry()
+                    s._state_nxt_ptr[i] = (
                         (i + 1) if i < s._cfg_depth - 1 else s.INVALID
                     )
-                s.free_head = 0
+                s._state_free_head = 0
                 for tid in range(s._cfg_num_threads):
                     s._state_head[tid] = s.INVALID
                     s._state_tail[tid] = s.INVALID
                     s._state_count[tid] = 0
+                # Clear pending_* during reset (pragmatic exception to 5-layer pattern:
+                # stale pending ops from before reset would assert-fail if consumed
+                # against freshly reset state)
                 for i in range(s._cfg_max_allocs):
                     s._pending_pa_tid[i] = 0
                     s._pending_pa_idx[i] = s.INVALID
@@ -1104,16 +1230,56 @@ class StorageManagerCL(Component):
                 s._pending_pr_count = 0
                 for i in range(s._cfg_max_pops):
                     s._pending_pp_tid[i] = 0
-                    s._pending_pp_result[i] = None
                 s._pending_pp_count = 0
                 s._pending_pc_count = 0
                 for i in range(s._cfg_max_resets):
                     s._pending_prst_tid[i] = None
                 s._pending_prst_count = 0
             else:
-                # Process all pending operations in order
-                s._process_pending()
+                # Commit _next_* → _state_* (computed by up_process)
+                s._state_free_head = s._next_free_head
+                for i in range(s._cfg_depth):
+                    s._state_nxt_ptr[i] = s._next_nxt_ptr[i]
+                for tid in range(s._cfg_num_threads):
+                    s._state_head[tid] = s._next_head[tid]
+                    s._state_tail[tid] = s._next_tail[tid]
+                    s._state_count[tid] = s._next_count[tid]
+                # Apply data updates recorded by _compute_next
+                for i in range(
+                    s._cfg_depth * s._cfg_num_threads
+                    + s._cfg_max_write_entries
+                    + s._cfg_max_allocs
+                    + s._cfg_max_releases
+                    + s._cfg_max_pops
+                ):
+                    if i < s._next_data_upd_count:
+                        s._state_data[s._next_data_upd_idx[i]] = s._next_data_upd_val[i]
 
+        # ------------------------------------------------------------------
+        # Constraints: callee methods store pending_* before up_process reads
+        # ------------------------------------------------------------------
+        s.add_constraints(
+            M(s.alloc) < U(up_process),
+            M(s.alloc.rdy) < U(up_process),
+            M(s.push_back) < U(up_process),
+            M(s.push_back.rdy) < U(up_process),
+            M(s.insert_after) < U(up_process),
+            M(s.insert_after.rdy) < U(up_process),
+            M(s.release_head) < U(up_process),
+            M(s.release_head.rdy) < U(up_process),
+            M(s.squash_to) < U(up_process),
+            M(s.squash_to.rdy) < U(up_process),
+            M(s.write_entry) < U(up_process),
+            M(s.pop_front) < U(up_process),
+            M(s.pop_front.rdy) < U(up_process),
+            M(s.clear) < U(up_process),
+            M(s.clear.rdy) < U(up_process),
+            M(s.reset_storage) < U(up_process),
+            M(s.reset_storage.rdy) < U(up_process),
+            M(s.get_by_index) < U(up_process),
+        )
+
+        s.up_process = up_process
         s.up_storage_manager = up_storage_manager
 
 

@@ -20,7 +20,7 @@ class RFV11ArrayConstDim(Rule):
         violations = []
 
         for var_name, var_info in comp.variables.items():
-            if var_info.prefix != "state":
+            if var_info.prefix not in ("state", "other"):
                 continue
             if not (var_info.is_array or self._looks_like_array(var_info.init_node)):
                 continue

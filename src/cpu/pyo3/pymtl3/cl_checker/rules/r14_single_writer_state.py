@@ -32,7 +32,7 @@ class R14SingleWriterState(BaseRule):
             for var_name, line, _ in writes:
                 base_name = var_name.lstrip("_")
                 prefix = classify_prefix(base_name)
-                if prefix == "state":
+                if prefix in ("state", "other"):
                     if var_name not in writer_map:
                         writer_map[var_name] = []
                     writer_map[var_name].append((func_node.name, line))
@@ -62,8 +62,9 @@ class R14SingleWriterState(BaseRule):
         # Warn about declared state variables never written in any @update_ff
         written_state_vars = set(writer_map.keys())
         for var_name, var_info in comp.variables.items():
-            if var_info.prefix == "state" and var_name not in written_state_vars:
-                if not is_suppressed(source_lines, var_info.line, "R14"):
+            if var_info.prefix in ("state", "other") and var_name not in written_state_vars:
+                if not is_suppressed(source_lines, var_info.line, "R14") and \
+                   not (var_info.prefix == "other" and is_suppressed(source_lines, var_info.line, "R_VAR")):
                     violations.append(Violation(
                         rule="R14",
                         severity="warning",

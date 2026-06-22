@@ -881,6 +881,10 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
             elif isinstance(op, ast.LShift):
                 return left << right
             elif isinstance(op, ast.RShift):
+                if hasattr(right, 'sort'):
+                    return LShR(left, right)
+                if not isinstance(right, int):
+                    right = int(right)
                 return LShR(left, right) if isinstance(left, int) else left >> right
             elif isinstance(op, ast.Mod):
                 if isinstance(left, int) and isinstance(right, int):

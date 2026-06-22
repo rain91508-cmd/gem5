@@ -23,7 +23,7 @@ class RFV07StateArraySized(Rule):
         violations = []
 
         for var_name, var_info in comp.variables.items():
-            if var_info.prefix != "state":
+            if var_info.prefix not in ("state", "other"):
                 continue
             init_node = var_info.init_node
             # Only examine array-like initializers

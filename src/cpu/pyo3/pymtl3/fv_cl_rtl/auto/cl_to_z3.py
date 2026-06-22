@@ -472,6 +472,7 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
             ("cfg_assoc", cfg_assoc), ("_cfg_assoc", cfg_assoc),
             ("assoc", cfg_assoc),
             ("cfg_num_entries", cfg_num_entries),
+            ("_cfg_num_entries", cfg_num_entries),
             ("num_entries", cfg_num_entries),
             ("cfg_num_sets", cfg_num_sets),
             ("_cfg_num_sets", cfg_num_sets),
@@ -481,6 +482,7 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
             ("cfg_addr_bits", cfg_addr_bits),
             ("addr_bits", cfg_addr_bits),
             ("cfg_inst_shift", cfg_inst_shift),
+            ("_cfg_inst_shift", cfg_inst_shift),
             ("inst_shift", cfg_inst_shift),
             ("cfg_num_threads", cfg_num_threads),
             ("_cfg_num_threads", cfg_num_threads),
@@ -2210,6 +2212,8 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                 val = self._resolve_expr(node.args[0])
                 if isinstance(val, (int, float)) and not isinstance(val, bool):
                     return int(val)
+                if val is None:
+                    return 0  # Default to 0 for unresolved values
                 return val  # Z3 expression — int() is identity
 
             # Try inlining from helper_asts (construct-internal functions)

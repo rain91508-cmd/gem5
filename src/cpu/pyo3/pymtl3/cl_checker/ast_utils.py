@@ -876,23 +876,21 @@ def _extract_variable(comp: ComponentInfo, attr_name: str, assign: ast.Assign,
         if func_name in ("CalleeIfcCL", "CallerIfcCL", "RecvIfcRTL", "SendIfcRTL",
                          "InPort", "OutPort", "Wire"):
             return
-    # Skip names without leading underscore that look like method references
-    # (public attributes on s are typically interfaces or methods, not state)
-    # BUT: arrays initialized with [ ... ] or [X]*N are likely state arrays.
-    # We register them so R_VAR can flag them, but with a note that they're public.
+    # Skip names without leading underscore that look like interface ports.
+    # Public attributes initialized with non-interface constructors are likely
+    # state variables (e.g., s.free_head = 0).  Register them so R_VAR can
+    # flag missing prefixes.  Interface/Wire constructors are already filtered
+    # above, so any remaining public attribute is worth checking.
     if not attr_name.startswith("_"):
-        # Only register public attributes that look like data arrays
-        # (initialized with a list literal or list comprehension)
-        if isinstance(assign.value, (ast.List, ast.ListComp)):
-            pass  # Register as a variable — R_VAR will flag the missing prefix
-        elif isinstance(assign.value, ast.BinOp) and isinstance(assign.value.op, ast.Mult):
-            # [X] * N pattern
-            if isinstance(assign.value.left, ast.List) or isinstance(assign.value.right, ast.List):
-                pass  # Register as array variable
-            else:
+        # Check if the RHS is a Call to something that looks like an interface
+        # constructor we might have missed (e.g. user-defined port types).
+        # If so, skip it.
+        if isinstance(assign.value, ast.Call):
+            func_name = _get_call_func_name(assign.value)
+            if func_name and func_name[0].isupper():
+                # Component instantiation — skip
                 return
-        else:
-            return
+        # Fall through: register public attribute for R_VAR checking
 
     # Strip leading underscores for base_name
     base_name = attr_name.lstrip("_")

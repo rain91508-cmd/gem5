@@ -83,17 +83,17 @@ class BTBCL(Component):
     """
 
     def construct(s, cfg_num_entries, cfg_assoc, cfg_tag_bits, cfg_inst_shift, cfg_num_threads):
-        s.num_entries = cfg_num_entries
-        s.assoc = cfg_assoc
-        s.num_sets = cfg_num_entries // cfg_assoc
-        s.tag_bits = cfg_tag_bits
-        s.inst_shift = cfg_inst_shift
-        s.num_threads = cfg_num_threads
+        s._cfg_num_entries = cfg_num_entries
+        s._cfg_assoc = cfg_assoc
+        s._cfg_num_sets = cfg_num_entries // cfg_assoc
+        s._cfg_tag_bits = cfg_tag_bits
+        s._cfg_inst_shift = cfg_inst_shift
+        s._cfg_num_threads = cfg_num_threads
 
         # num_sets MUST be a power of 2 (required for % / math.log2 in _index/_tag)
         assert (
-            s.num_sets > 0 and (s.num_sets & (s.num_sets - 1)) == 0
-        ), f"BTBCL: num_sets={s.num_sets} is not a power of 2"
+            s._cfg_num_sets > 0 and (s._cfg_num_sets & (s._cfg_num_sets - 1)) == 0
+        ), f"BTBCL: num_sets={s._cfg_num_sets} is not a power of 2"
 
         # Local factory functions for RTL convertibility (R32 fix)
         def _make_empty_entry():
@@ -318,14 +318,14 @@ class BTBCL(Component):
         Requires num_sets to be a power of 2 so that % maps to bitwise AND
         in RTL (no hardware divider needed).
         """
-        return (pc >> s.inst_shift) % s.num_sets
+        return (pc >> s._cfg_inst_shift) % s._cfg_num_sets
 
     def _tag(s, pc):
         """Compute tag from PC.
 
         Requires num_sets to be a power of 2 (uses log2 for shift amount).
         """
-        return (pc >> s.inst_shift) >> int(math.log2(s.num_sets))
+        return (pc >> s._cfg_inst_shift) >> int(math.log2(s._cfg_num_sets))
 
     def _find_way(s, set_idx, tag):
         """Find a way in the set matching the tag. Returns way index or cfg_assoc if not found."""
