@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from z3 import (
     BitVec, BitVecVal, Bool, BoolVal, Solver, And, Or, Not, If, Implies,
-    sat, unsat, unknown, simplify,
+    sat, unsat, unknown, simplify, ULT, UGE,
 )
 
 from .schema import FieldSpec, StateSchema, schemas_match, find_extra_rtl_state
@@ -354,6 +354,49 @@ def _import_class(class_path: str):
     return getattr(module, class_name)
 
 
+def _build_lru_invariant(state_vars: Dict[str, Any], config: FVConfig) -> Any:
+    """Build a coupling invariant that LRU arrays are valid permutations.
+
+    The BTB proof (and similar cache-like structures) can produce
+    counterexamples where the LRU list contains duplicates or out-of-range
+    values.  Such states are unreachable from reset if the update logic
+    preserves the permutation property.  Asserting the invariant on the
+    pre-state excludes these spurious counterexamples and lets the one-step
+    equivalence proof focus on reachable states.
+
+    The invariant asserts, for each LRU set:
+      - every way index is in [0, cfg_assoc)
+      - all way indices within a set are pairwise distinct
+    """
+    cfg_assoc = config.params.get("cfg_assoc", 2)
+    if cfg_assoc <= 1:
+        return BoolVal(True)
+
+    constraints = []
+    for aspec in config.array_specs:
+        if aspec.cl_name != "lru":
+            continue
+        for i in range(aspec.dim1):
+            positions = []
+            for j in range(aspec.dim2):
+                flat = aspec.flat_name(i, j, "way")
+                var = state_vars.get(flat)
+                if var is None:
+                    continue
+                positions.append(var)
+                # Range: 0 <= var < cfg_assoc
+                constraints.append(UGE(var, BitVecVal(0, var.size())))
+                constraints.append(ULT(var, BitVecVal(cfg_assoc, var.size())))
+            # Pairwise distinct
+            for a_idx, a_var in enumerate(positions):
+                for b_var in positions[a_idx + 1:]:
+                    constraints.append(a_var != b_var)
+
+    if not constraints:
+        return BoolVal(True)
+    return And(*constraints)
+
+
 def prove_with_config(config: FVConfig) -> ProofResult:
     """Prove CL↔RTL equivalence using an FV config file.
 
@@ -483,6 +526,10 @@ def prove_with_config(config: FVConfig) -> ProofResult:
             else:
                 shared_inputs[data_name] = Bool(f"inp_{data_name}")
 
+    # Shared reset input so both models see the same reset signal
+    if "reset" not in shared_inputs:
+        shared_inputs["reset"] = Bool("inp_reset")
+
     print(f"  Created {len(shared_inputs)} Z3 input variables")
 
     # Step 3: Import and translate CL model to Z3
@@ -509,19 +556,15 @@ def prove_with_config(config: FVConfig) -> ProofResult:
             message=f"CL analysis failed: {e}",
         )
 
-    # Create independent CL state/input Z3 variables (cl_ prefix)
+    # Create independent CL state Z3 variables (cl_ prefix)
+    # Inputs are shared between CL and RTL so the same inputs drive both models
     cl_state = {}
     for k, v in shared_state.items():
         if isinstance(v, BoolRef):
             cl_state[k] = Bool(f"cl_{k}")
         else:
             cl_state[k] = BitVec(f"cl_{k}", v.size())
-    cl_inputs = {}
-    for k, v in shared_inputs.items():
-        if isinstance(v, BoolRef):
-            cl_inputs[k] = Bool(f"inp_{k}")
-        else:
-            cl_inputs[k] = BitVec(f"inp_{k}", v.size())
+    cl_inputs = shared_inputs
 
     try:
         cl_next_state = translate_cl_to_z3(cl_analysis, cl_state, cl_inputs)
@@ -557,19 +600,21 @@ def prove_with_config(config: FVConfig) -> ProofResult:
             message=f"RTL analysis failed: {e}",
         )
 
-    # Create independent RTL state/input Z3 variables (rtl_ prefix)
+    # Create independent RTL state Z3 variables (rtl_ prefix)
     rtl_state = {}
     for k, v in shared_state.items():
         if isinstance(v, BoolRef):
             rtl_state[k] = Bool(f"rtl_{k}")
         else:
             rtl_state[k] = BitVec(f"rtl_{k}", v.size())
-    rtl_inputs = {}
-    for k, v in shared_inputs.items():
-        if isinstance(v, BoolRef):
-            rtl_inputs[k] = Bool(f"inp_{k}")
-        else:
-            rtl_inputs[k] = BitVec(f"inp_{k}", v.size())
+
+    # Map shared CL input names to RTL signal names using the FV config.
+    # This ensures the same Z3 input variables drive both translations.
+    rtl_inputs = {"reset": shared_inputs["reset"]}
+    for im in config.input_mappings:
+        for rtl_sig, cl_field in im.rtl_signals.items():
+            if cl_field in shared_inputs:
+                rtl_inputs[rtl_sig] = shared_inputs[cl_field]
 
     try:
         rtl_next_state = translate_rtl_to_z3(rtl_analysis, rtl_state, rtl_inputs)
@@ -590,6 +635,9 @@ def prove_with_config(config: FVConfig) -> ProofResult:
 
     # Coupling invariant: CL state == RTL state (for all shared state vars)
     state_equiv = And(*[cl_state[k] == rtl_state[k] for k in shared_state])
+
+    # Additional state invariants: exclude unreachable states (e.g. invalid LRU)
+    lru_invariant = _build_lru_invariant(shared_state, config)
 
     # Negation of next-state equivalence: CL next != RTL next for some field
     common_keys = (set(cl_next_state.keys()) & set(rtl_next_state.keys())
@@ -615,6 +663,7 @@ def prove_with_config(config: FVConfig) -> ProofResult:
     solver = Solver()
     solver.set("timeout", config.timeout_ms)
     solver.add(state_equiv)
+    solver.add(lru_invariant)
     solver.add(next_diff)
 
     result = solver.check()

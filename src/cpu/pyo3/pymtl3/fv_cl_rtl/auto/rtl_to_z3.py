@@ -22,10 +22,64 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from z3 import (
-    BitVec, BitVecVal, Bool, BoolVal, Solver, And, Or, Not, If, Implies,
+    BitVec, BitVecVal, BitVecSort, Bool, BoolVal, BoolRef, Solver, And, Or, Not, If, Implies,
     sat, unsat, unknown, simplify, LShR, Extract, Concat, ZeroExt, SignExt,
-    ULT, UGT, ULE, UGE,
+    ULT, UGT, ULE, UGE, Xor,
 )
+
+
+def _bitwise_op(left, right, bv_op, bool_op):
+    """Apply a bitwise operator, falling back to boolean ops for BoolRef."""
+    # Normalize Python bools to Z3 bools
+    if isinstance(left, bool):
+        left = BoolVal(left)
+    if isinstance(right, bool):
+        right = BoolVal(right)
+    # Mixed BoolRef / int — treat int as a boolean (0/1)
+    if isinstance(left, BoolRef) and isinstance(right, int):
+        right = BoolVal(bool(right))
+    if isinstance(right, BoolRef) and isinstance(left, int):
+        left = BoolVal(bool(left))
+    if isinstance(left, BoolRef) and isinstance(right, BoolRef):
+        return bool_op(left, right)
+    return bv_op(left, right)
+
+
+def _compare_op(left, right, bv_op, unsigned_op):
+    """Apply a comparison operator, using unsigned ordering for BitVec.
+
+    PyMTL3 Bits comparisons are unsigned by default.  Python's >=/< on
+    Z3 BitVecRef uses signed ordering, which mis-compares small unsigned
+    values (e.g. 2-bit way index 1 vs constant 2 becomes 1 >= -2 = True).
+    """
+    import os
+    # Normalize Python bools to Z3 bools
+    if isinstance(left, bool):
+        left = BoolVal(left)
+    if isinstance(right, bool):
+        right = BoolVal(right)
+    # Mixed BoolRef / int — compare as booleans (0/1)
+    if isinstance(left, BoolRef) or isinstance(right, BoolRef):
+        if isinstance(left, int):
+            left = BoolVal(bool(left))
+        if isinstance(right, int):
+            right = BoolVal(bool(right))
+        return bv_op(left, right)
+    # Coerce Python int to BitVec matching the other operand's width
+    if hasattr(left, 'sort') and left.sort().name() == 'bv' and isinstance(right, int):
+        right = BitVecVal(right, left.sort().size())
+    if hasattr(right, 'sort') and right.sort().name() == 'bv' and isinstance(left, int):
+        left = BitVecVal(left, right.sort().size())
+    # BitVec: use unsigned comparison to match hardware semantics
+    if hasattr(left, 'sort') and left.sort().name() == 'bv' and \
+       hasattr(right, 'sort') and right.sort().name() == 'bv':
+        result = unsigned_op(left, right)
+        if os.environ.get("DEBUG_CL_FEC"):
+            print(f"[_compare_op] {left} {unsigned_op.__name__} {right} -> {result}")
+        return result
+    # Fall back to signed/default comparison otherwise
+    return bv_op(left, right)
+
 
 # Schema types
 from .schema import FieldSpec, StateSchema
@@ -132,6 +186,7 @@ def _extract_rtl_type_info(construct_tree: ast.AST,
                             }
 
     array_specs: Dict[str, Tuple[int, int, List[str]]] = {}
+    extra_field_widths: Dict[str, int] = {}
 
     # Extract 2D array declarations from list comprehensions
     for node in ast.walk(construct_tree):
@@ -145,14 +200,19 @@ def _extract_rtl_type_info(construct_tree: ast.AST,
                         spec = _try_parse_2d_listcomp(
                             node.value, type_aliases, cfg, var_name)
                         if spec:
-                            array_specs[var_name] = spec
+                            if len(spec) == 4:
+                                dim1, dim2, fields, fw = spec
+                                array_specs[var_name] = (dim1, dim2, fields)
+                                extra_field_widths.update(fw)
+                            else:
+                                array_specs[var_name] = spec
 
     # Compute field widths
     tag_bits = cfg.get("cfg_tag_bits", 4)
     addr_bits = cfg.get("cfg_addr_bits", 8)
     way_bits = cfg["way_bits"]
 
-    field_widths: Dict[str, int] = {}
+    field_widths: Dict[str, int] = dict(extra_field_widths)
     for var_name, (dim1, dim2, fields) in array_specs.items():
         for f in fields:
             if f in ("valid", "is_call", "is_return", "is_indirect",
@@ -263,6 +323,19 @@ def _try_parse_2d_listcomp(node: ast.ListComp,
                     return (dim1, dim2, list(fields))
                 elif info["kind"] == "bits":
                     return (dim1, dim2, ["way"])
+            # Primitive BitsN types: Bits1, Bits3, Bits8, ...
+            if elem_type.startswith("Bits"):
+                try:
+                    width = int(elem_type.replace("Bits", ""))
+                except ValueError:
+                    width = 8
+                return (dim1, dim2, ["_"], {"_": width})
+            # Type alias via mk_bits(...)
+            if elem_type == "mk_bits" and len(elem.args) >= 1:
+                width = _eval_const(elem.args[0], config)
+                if width is None:
+                    width = 8
+                return (dim1, dim2, ["_"], {"_": width})
 
     return None
 
@@ -601,13 +674,16 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         if len(parts) == 1:
             attr = parts[0]
             if attr == "reset":
-                return Bool("reset")
+                return self.inputs.get("reset", Bool("reset"))
             if attr in self.state:
                 return self.state[attr]
             if attr in self.inputs:
                 return self.inputs[attr]
             if attr in self.config:
                 return self.config[attr]
+            # Wires computed by @update are stored in next_state
+            if attr in self.next_state:
+                return self.next_state[attr]
             # Create symbolic variable for unknown signals (combinational wires)
             return self._get_or_create_symbolic(attr)
 
@@ -615,13 +691,15 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         flat_name = "_".join(parts)
         last_part = parts[-1]
 
-        # Check flat name in state/inputs/config
+        # Check flat name in state/inputs/config/next_state
         if flat_name in self.state:
             return self.state[flat_name]
         if flat_name in self.inputs:
             return self.inputs[flat_name]
         if flat_name in self.config:
             return self.config[flat_name]
+        if flat_name in self.next_state:
+            return self.next_state[flat_name]
 
         # Try last part in inputs (e.g., "pc" for "access_req_msg_pc")
         if last_part in self.inputs:
@@ -686,11 +764,11 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
             elif isinstance(op, ast.Mult):
                 return left * right
             elif isinstance(op, ast.BitAnd):
-                return left & right
+                return _bitwise_op(left, right, lambda a, b: a & b, And)
             elif isinstance(op, ast.BitOr):
-                return left | right
+                return _bitwise_op(left, right, lambda a, b: a | b, Or)
             elif isinstance(op, ast.BitXor):
-                return left ^ right
+                return _bitwise_op(left, right, lambda a, b: a ^ b, Xor)
             elif isinstance(op, ast.LShift):
                 return left << right
             elif isinstance(op, ast.RShift):
@@ -701,6 +779,8 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         if isinstance(node, ast.UnaryOp):
             operand = self._resolve_expr(node.operand)
             if isinstance(node.op, ast.Invert):
+                if isinstance(operand, BoolRef):
+                    return Not(operand)
                 return ~operand
             elif isinstance(node.op, ast.Not):
                 return Not(operand)
@@ -716,18 +796,22 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                 raise NotImplementedError("Chained comparisons not supported")
             right = self._resolve_expr(node.comparators[0])
             op = node.ops[0]
+            import os
+            debug = os.environ.get("DEBUG_CL_FEC")
+            if debug:
+                print(f"[Compare] left={left} op={type(op).__name__} right={right}")
             if isinstance(op, ast.Eq):
                 return left == right
             elif isinstance(op, ast.NotEq):
                 return left != right
             elif isinstance(op, ast.Lt):
-                return left < right
+                return _compare_op(left, right, lambda a, b: a < b, ULT)
             elif isinstance(op, ast.Gt):
-                return left > right
+                return _compare_op(left, right, lambda a, b: a > b, UGT)
             elif isinstance(op, ast.LtE):
-                return left <= right
+                return _compare_op(left, right, lambda a, b: a <= b, ULE)
             elif isinstance(op, ast.GtE):
-                return left >= right
+                return _compare_op(left, right, lambda a, b: a >= b, UGE)
             else:
                 raise NotImplementedError(f"Compare: {type(op).__name__}")
 
@@ -749,7 +833,7 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         raise NotImplementedError(f"Cannot resolve expr: {type(node).__name__} = {ast.dump(node)}")
 
     def _resolve_subscript_read(self, node: ast.Subscript) -> Any:
-        """Resolve subscript reads: s.xxx[idx], s.xxx[idx1][idx2].
+        """Resolve subscript reads: s.xxx[idx], s.xxx[idx1][idx2], expr[a:b].
 
         For 2D reads on multi-field arrays (e.g., s.entries[i][j]):
             Returns a dict of {field_name: Z3_var}
@@ -757,7 +841,21 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
             Returns the Z3 var directly
         For 1D reads (e.g., s.update_is_set[i]):
             Returns the Z3 var (symbolic if not in state)
+        For bit slices (e.g., shifted[0:s.set_bits]):
+            Returns Extract(upper-1, lower, value)
         """
+        # Bit slice: expr[a:b] → Extract(b-1, a, expr)
+        if isinstance(node.slice, ast.Slice):
+            value = self._resolve_expr(node.value)
+            lower = self._resolve_expr(node.slice.lower) \
+                if node.slice.lower else 0
+            upper = self._resolve_expr(node.slice.upper) \
+                if node.slice.upper else None
+            if isinstance(upper, int) and isinstance(lower, int):
+                return Extract(upper - 1, lower, value)
+            raise NotImplementedError(
+                f"Slice bounds must be constant: {ast.dump(node)}")
+
         # 2D subscript: s.xxx[idx1][idx2]
         if isinstance(node.value, ast.Subscript) and \
            isinstance(node.value.value, ast.Attribute) and \
@@ -890,17 +988,19 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                 if func_name == "mk_bits":
                     # mk_bits(N) returns a type — caller handles (val)
                     return args[0]  # Return the width for now
-                if func_name.startswith("Bits") and func_name[5:].isdigit():
-                    n = int(func_name[5:])
-                    val = args[0] if args else 0
-                    if isinstance(val, int):
-                        if n == 1:
-                            return BoolVal(bool(val))
-                        return BitVecVal(val, n)
-                    # Z3 expr — ensure correct width
-                    if n == 1 and not isinstance(val, bool):
-                        return val != 0
-                    return val
+                if func_name.startswith("Bits"):
+                    suffix = func_name[4:]  # "1", "2", "3", "4", "8", "16", ...
+                    if suffix.isdigit():
+                        n = int(suffix)
+                        val = args[0] if args else 0
+                        if isinstance(val, int):
+                            if n == 1:
+                                return BoolVal(bool(val))
+                            return BitVecVal(val, n)
+                        # Z3 expr — ensure correct width
+                        if n == 1 and not isinstance(val, bool):
+                            return val != 0
+                        return val
                 if func_name == "int":
                     return int(args[0]) if not isinstance(args[0], (BitVec,)) else args[0]
                 if func_name == "bool":
@@ -1098,38 +1198,112 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
 
         For RTL @update_ff, if/else creates conditional assignments.
         We use Z3 If() to encode this.
+
+        Local variables (stored in self.config, e.g. loop vars and CL helpers)
+        are also saved/restored and merged with If() so that assignments made
+        inside one branch do not leak into the other branch.
         """
         # For simplicity, we evaluate the condition symbolically
         # and apply both branches, merging with If()
+        import os
+        if os.environ.get("DEBUG_CL_FEC") and 'way' in self.config:
+            print(f"[visit_If START] config[way]={self.config['way']} id={id(self.config)}")
         cond = self._resolve_expr(node.test)
         # Coerce Python bool/int and Z3 BitVec(1) to Z3 Bool for If() conditions
         if isinstance(cond, bool):
             cond = BoolVal(cond)
         elif isinstance(cond, int):
             cond = BoolVal(cond != 0)
-        elif hasattr(cond, 'sort') and cond.sort().name() == 'BitVec' and cond.sort().size() == 1:
+        elif hasattr(cond, 'sort') and cond.sort().name() == 'bv' and cond.sort().size() == 1:
             # BitVec(1) → Bool: cond != 0
             cond = cond != BitVecVal(0, 1)
-        elif hasattr(cond, 'sort') and cond.sort().name() == 'BitVec':
+        elif hasattr(cond, 'sort') and cond.sort().name() == 'bv':
             # BitVec(N>1) → Bool: cond != 0
             cond = cond != BitVecVal(0, cond.sort().size())
 
-        # Save current next_state for the else branch
+        # Save current next_state and local config for the else branch
         saved_state = dict(self.next_state)
+        saved_config = dict(self.config)
+        import os
+        if os.environ.get("DEBUG_CL_FEC") and 'way' in (set(self.config.keys())):
+            print(f"[visit_If SAVED] saved_config[way]={saved_config.get('way')} self.config[way]={self.config.get('way')} id={id(self.config)}")
 
-        # Visit the if-body (conditionally update next_state)
+        # Visit the if-body (conditionally update next_state and config)
         # We need to merge: next_state[k] = If(cond, if_value, else_value)
         temp_state = dict(self.next_state)
         self.next_state = temp_state
         for stmt in node.body:
             self.visit(stmt)
         if_values = dict(self.next_state)
+        if_config = dict(self.config)
 
-        # Visit else-body
+        # Visit else-body with restored config
         self.next_state = dict(saved_state)
+        self.config = dict(saved_config)
         for stmt in node.orelse:
             self.visit(stmt)
         else_values = dict(self.next_state)
+        else_config = dict(self.config)
+
+        # Merge modified local config variables with If(cond, if_val, else_val)
+        # so conditional assignments to locals (e.g. CL way = LRU) stay guarded.
+        # DEBUG
+        import os
+        if os.environ.get("DEBUG_CL_FEC") and "way" in (set(if_config.keys()) | set(else_config.keys())):
+            print(f"[visit_If way] cond={cond}")
+            print(f"  saved way={saved_config.get('way')}")
+            print(f"  if way={if_config.get('way')}")
+            print(f"  else way={else_config.get('way')}")
+        for key in set(if_config.keys()) | set(else_config.keys()):
+            if_val = if_config.get(key)
+            else_val = else_config.get(key, saved_config.get(key))
+            saved_val = saved_config.get(key)
+            if os.environ.get("DEBUG_CL_FEC") and key == "way":
+                print(f"[visit_If MERGE way] if_val={if_val}")
+                print(f"[visit_If MERGE way] else_val={else_val}")
+                print(f"[visit_If MERGE way] saved_val={saved_val}")
+                print(f"[visit_If MERGE way] cond={cond}")
+            # Only merge keys that actually changed in at least one branch
+            if id(if_val) != id(saved_val) or id(else_val) != id(saved_val):
+                if if_val is not None and else_val is not None:
+                    # Coerce both branches to a common sort so If() succeeds.
+                    # Prefer the saved (pre-if) sort; otherwise pick a common sort.
+                    target_sort = None
+                    if saved_val is not None and hasattr(saved_val, 'sort'):
+                        target_sort = saved_val.sort()
+                    elif hasattr(if_val, 'sort') and hasattr(else_val, 'sort'):
+                        if if_val.sort().name() == 'bv' and else_val.sort().name() == 'bv':
+                            target_size = max(if_val.sort().size(), else_val.sort().size())
+                            target_sort = BitVecSort(target_size)
+                        elif if_val.sort() == else_val.sort():
+                            target_sort = if_val.sort()
+                    if target_sort is not None:
+                        if os.environ.get("DEBUG_CL_FEC") and key == "way":
+                            print(f"[visit_If MERGE way] target_sort={target_sort}")
+                        if_val = self._coerce_to_sort(if_val, target_sort)
+                        else_val = self._coerce_to_sort(else_val, target_sort)
+                    try:
+                        if os.environ.get("DEBUG_CL_FEC") and key == "way":
+                            print(f"[visit_If MERGE way] cond type={type(cond)} sort={getattr(cond, 'sort', lambda: 'N/A')()}")
+                            print(f"[visit_If MERGE way] coerced if_val={if_val} sort={getattr(if_val, 'sort', lambda: 'N/A')()}")
+                            print(f"[visit_If MERGE way] coerced else_val={else_val} sort={getattr(else_val, 'sort', lambda: 'N/A')()}")
+                        self.config[key] = If(cond, if_val, else_val)
+                    except Exception as e:
+                        # If If() fails (e.g. mixed sorts), fall back to if-value
+                        if os.environ.get("DEBUG_CL_FEC") and key == "way":
+                            print(f"[visit_If MERGE way] If() failed: {e}")
+                        self.config[key] = if_val
+                elif if_val is not None:
+                    self.config[key] = if_val
+                elif else_val is not None:
+                    self.config[key] = else_val
+                if os.environ.get("DEBUG_CL_FEC") and key == "way":
+                    print(f"  merged way={self.config[key]}")
+                if key == "way":
+                    self.config['_way_cond'] = cond
+                    self.config['_way_saved'] = saved_val
+                    self.config['_way_if'] = if_val
+                    self.config['_way_else'] = else_val
 
         # Merge: for each key that differs, use If(cond, if_val, else_val)
         all_keys = set(if_values.keys()) | set(else_values.keys())
@@ -1187,7 +1361,7 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                     if isinstance(val, bool):
                         return BoolVal(val)
                     return BoolVal(val != 0)
-                elif sort_name == 'BitVec':
+                elif sort_name == 'bv':
                     if isinstance(val, bool):
                         return BitVecVal(int(val), sort.size())
                     return BitVecVal(val, sort.size())
@@ -1207,15 +1381,22 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                 return BoolVal(val)
             if isinstance(val, int):
                 return BoolVal(val != 0)
-            if hasattr(val, 'sort') and val.sort().name() == 'BitVec':
+            if hasattr(val, 'sort') and val.sort().name() == 'bv':
                 return val != BitVecVal(0, val.sort().size())
-        elif sort_name == 'BitVec':
+        elif sort_name == 'bv':
             if isinstance(val, bool):
                 return BitVecVal(int(val), sort.size())
             if isinstance(val, int):
                 return BitVecVal(val, sort.size())
             if hasattr(val, 'sort') and val.sort().name() == 'Bool':
                 return If(val, BitVecVal(1, sort.size()), BitVecVal(0, sort.size()))
+            if hasattr(val, 'sort') and val.sort().name() == 'bv':
+                old_size = val.sort().size()
+                new_size = sort.size()
+                if old_size < new_size:
+                    return ZeroExt(new_size - old_size, val)
+                elif old_size > new_size:
+                    return Extract(new_size - 1, 0, val)
         return val
 
     def visit_For(self, node: ast.For):
@@ -1254,7 +1435,12 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         for target in node.targets:
             # Local variable = value (e.g., entry = s.entries[set_idx][way])
             if isinstance(target, ast.Name):
-                self.config[target.id] = self._resolve_expr(node.value)
+                val = self._resolve_expr(node.value)
+                self.config[target.id] = val
+                # DEBUG
+                import os
+                if os.environ.get("DEBUG_CL_FEC"):
+                    print(f"[assign {target.id}] {val}")
                 return
 
     def visit_AugAssign(self, node: ast.AugAssign):
@@ -1272,12 +1458,19 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         target = node.target
 
         # Pattern 1: s.xxx <<= value (simple scalar write)
-        if isinstance(target, ast.Attribute) and \
-           isinstance(target.value, ast.Name) and target.value.id == "s":
-            attr_name = target.attr
-            value = self._resolve_expr(node.value)
-            self.next_state[attr_name] = value
-            return
+        # Also handles nested s.xxx.yyy.zzz by flattening to "xxx_yyy_zzz".
+        if isinstance(target, ast.Attribute):
+            parts = []
+            cur = target
+            while isinstance(cur, ast.Attribute):
+                parts.append(cur.attr)
+                cur = cur.value
+            parts.reverse()
+            if isinstance(cur, ast.Name) and cur.id == "s":
+                attr_name = "_".join(parts)
+                value = self._resolve_expr(node.value)
+                self.next_state[attr_name] = value
+                return
 
         # Pattern 2: s.xxx[idx1][idx2] <<= value (2D subscript write)
         if isinstance(target, ast.Subscript) and \
@@ -1429,6 +1622,22 @@ def translate_rtl_to_z3(analysis: RTLAnalysis, state_vars: Dict[str, Any],
     visitor = RTLIRToZ3Visitor(
         state_vars, input_vars, config, helper_asts,
         array_specs=arr_specs, field_widths=f_widths, type_aliases=t_aliases)
+
+    # ============================================================
+    # Phase 1: translate @update blocks (combinational wires)
+    # ============================================================
+    # RTL models split combinational pre-computation (@update) from state
+    # commit (@update_ff).  Wires written by @update are read by @update_ff,
+    # so we must evaluate them first and store their values so that
+    # @update_ff reads see the correct expressions rather than unconstrained
+    # symbolic variables.
+    for update_ast in analysis.update_asts:
+        for stmt in update_ast.body:
+            visitor.visit(stmt)
+
+    # ============================================================
+    # Phase 2: translate @update_ff (sequential state update)
+    # ============================================================
     return visitor.translate(analysis.update_ff_ast)
 
 

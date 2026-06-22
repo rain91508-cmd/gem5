@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from z3 import (
     BitVec, BitVecVal, Bool, BoolVal, Solver, And, Or, Not, If, Implies,
     sat, unsat, unknown, simplify, LShR, Extract, Concat, ZeroExt, SignExt,
+    ULT, UGT, ULE, UGE,
 )
 
 from .schema import FieldSpec, StateSchema
@@ -267,6 +268,24 @@ def build_cl_schema(analysis: CLAnalysis) -> StateSchema:
 # CL → Z3 Translator
 # ============================================================
 
+class ArrayAlias:
+    """Tracks a local variable that aliases a slice of a 2D array.
+
+    Pattern: lru = s._next_lru[set_idx]  (set_idx may be symbolic)
+    The alias refers to base_name[set_idx][*].  Reads/writes through the
+    local variable are translated into muxes or conditional updates over
+    the concrete sets of the underlying array.
+    """
+
+    def __init__(self, base_name: str, index: Any, dim2: int):
+        self.base_name = base_name
+        self.index = index
+        self.dim2 = dim2
+        # Local shadow dict stores the current value for each position.
+        # Positions are populated lazily by reads and updated by writes.
+        self.local = {}
+
+
 class CLToZ3Visitor(RTLIRToZ3Visitor):
     """Extended visitor for CL models.
 
@@ -402,28 +421,165 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                 return BitVec(f"cl_{full_name}", 8)
 
         # Create entries flat vars (state + next)
+        # Reuse state vars already provided by the prover; only create
+        # fresh variables for the intermediate _next_* arrays.
         for i in range(cfg_num_sets):
             for j in range(cfg_assoc):
                 for field_name in self.ENTRY_FIELDS:
                     # State variable
                     sname = f"entries_{i}_{j}_{field_name}"
-                    self.state[sname] = _make_var(sname, field_name, "state")
+                    if sname not in self.state:
+                        self.state[sname] = _make_var(sname, field_name, "state")
                     # Next variable
                     nname = f"_next_entries_{i}_{j}_{field_name}"
-                    self.state[nname] = _make_var(nname, field_name, "next")
+                    if nname not in self.state:
+                        self.state[nname] = _make_var(nname, field_name, "next")
 
         # Create lru flat vars (state + next)
+        # NOTE: FV config/RTL use the field suffix "_way" for LRU entries
+        # (lru_{set}_{pos}_way), so CL must use the same names to stay coupled.
         for i in range(cfg_num_sets):
             for pos in range(cfg_assoc):
                 # State LRU
-                sname = f"lru_{i}_{pos}"
-                self.state[sname] = BitVec(f"cl_{sname}", lru_bits)
+                sname = f"lru_{i}_{pos}_way"
+                if sname not in self.state:
+                    self.state[sname] = BitVec(f"cl_{sname}", lru_bits)
                 # Next LRU
-                nname = f"_next_lru_{i}_{pos}"
-                self.state[nname] = BitVec(f"cl_{nname}", lru_bits)
+                nname = f"_next_lru_{i}_{pos}_way"
+                if nname not in self.state:
+                    self.state[nname] = BitVec(f"cl_{nname}", lru_bits)
 
         # Initialize next_state from expanded state
         self.next_state = dict(self.state)
+
+    # --------------------------------------------------
+    # Array read/write helpers (symbolic index support)
+    # --------------------------------------------------
+
+    def _is_next_array(self, base_name: str) -> bool:
+        """Return True if base_name is a _next_* intermediate array."""
+        return base_name.startswith("_next_")
+
+    def _array_storage(self, base_name: str) -> Dict[str, Any]:
+        """Return the storage dict (state or next_state) for the array.
+
+        _next_* arrays are intermediates produced/consumed within @update_once,
+        so reads must see the latest next_state value.  Committed arrays are
+        read from state.
+        """
+        return self.next_state if self._is_next_array(base_name) else self.state
+
+    def _build_set_mux(self, base_name: str, set_idx: Any, way: int,
+                       field_name: str):
+        """Build If-mux for base_name[set_idx][way].field with symbolic set_idx."""
+        cfg_num_sets = self.config.get("cfg_num_sets", 2)
+        storage = self._array_storage(base_name)
+        result = None
+        for s in range(cfg_num_sets - 1, -1, -1):
+            flat_name = f"{base_name}_{s}_{way}_{field_name}"
+            val = storage.get(flat_name)
+            if val is None:
+                val = self._default_field_value(field_name)
+            if result is None:
+                result = val
+            else:
+                result = If(set_idx == s, val, result)
+        return result
+
+    def _build_lru_set_mux(self, base_name: str, set_idx: Any, pos: int):
+        """Build If-mux for base_name[set_idx][pos] with symbolic set_idx."""
+        cfg_num_sets = self.config.get("cfg_num_sets", 2)
+        lru_bits = self.config.get("lru_bits", 1)
+        storage = self._array_storage(base_name)
+        result = None
+        for s in range(cfg_num_sets - 1, -1, -1):
+            flat_name = f"{base_name}_{s}_{pos}_way"
+            val = storage.get(flat_name)
+            if val is None:
+                val = BitVecVal(pos, lru_bits)
+            if result is None:
+                result = val
+            else:
+                result = If(set_idx == s, val, result)
+        return result
+
+    def _read_entry_field(self, base_name: str, set_idx: Any, way: Any,
+                          field_name: str):
+        """Read a single entry field, handling symbolic set/way indices."""
+        if isinstance(set_idx, int) and isinstance(way, int):
+            flat_name = f"{base_name}_{set_idx}_{way}_{field_name}"
+            storage = self._array_storage(base_name)
+            val = storage.get(flat_name)
+            if val is not None:
+                return val
+            return self._default_field_value(field_name)
+
+        # Symbolic set index: build a mux over concrete sets.
+        cfg_num_sets = self.config.get("cfg_num_sets", 2)
+        cfg_assoc = self.config.get("cfg_assoc", 2)
+        storage = self._array_storage(base_name)
+        result = None
+        for s in range(cfg_num_sets - 1, -1, -1):
+            for w in range(cfg_assoc - 1, -1, -1):
+                if isinstance(way, int) and w != way:
+                    continue
+                flat_name = f"{base_name}_{s}_{w}_{field_name}"
+                val = storage.get(flat_name)
+                if val is None:
+                    val = self._default_field_value(field_name)
+                cond = (set_idx == s)
+                if not isinstance(way, int):
+                    cond = And(cond, way == w)
+                if result is None:
+                    result = val
+                else:
+                    result = If(cond, val, result)
+        return result if result is not None else self._default_field_value(field_name)
+
+    def _read_lru_pos(self, base_name: str, set_idx: Any, pos: Any):
+        """Read an LRU position, handling symbolic set index."""
+        if isinstance(pos, int) and pos < 0:
+            cfg_assoc = self.config.get("cfg_assoc", 2)
+            pos = cfg_assoc + pos  # -1 -> assoc-1
+        if isinstance(set_idx, int) and isinstance(pos, int):
+            flat_name = f"{base_name}_{set_idx}_{pos}_way"
+            storage = self._array_storage(base_name)
+            val = storage.get(flat_name)
+            if val is not None:
+                return val
+            lru_bits = self.config.get("lru_bits", 1)
+            return BitVecVal(pos, lru_bits)
+        return self._build_lru_set_mux(base_name, set_idx, pos)
+
+    def _write_lru_alias_pos(self, alias: ArrayAlias, pos: Any, value: Any):
+        """Write through a local LRU alias to the underlying _next_lru array.
+
+        Updates both the alias's local shadow and next_state for every concrete
+        set, guarded by the (possibly symbolic) set index.
+        """
+        base_name = alias.base_name
+        set_idx = alias.index
+        cfg_num_sets = self.config.get("cfg_num_sets", 2)
+        lru_bits = self.config.get("lru_bits", 1)
+
+        if isinstance(pos, int) and pos < 0:
+            cfg_assoc = self.config.get("cfg_assoc", 2)
+            pos = cfg_assoc + pos
+
+        # Update alias shadow
+        alias.local[pos] = value
+
+        # Update next_state for each concrete set conditionally
+        for s in range(cfg_num_sets):
+            cond = (set_idx == s)
+            flat_name = f"{base_name}_{s}_{pos}_way"
+            if flat_name in self.next_state:
+                old_val = self.next_state[flat_name]
+                if not hasattr(value, 'sort'):
+                    new_val = BitVecVal(value, lru_bits)
+                else:
+                    new_val = value
+                self.next_state[flat_name] = If(cond, new_val, old_val)
 
     # --------------------------------------------------
     # Translation entry point
@@ -529,7 +685,14 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
 
             # Pattern 2: local variable = value
             if isinstance(target, ast.Name):
-                self.config[target.id] = self._resolve_expr(node.value)
+                val = self._resolve_expr(node.value)
+                self.config[target.id] = val
+                # DEBUG
+                import os
+                if os.environ.get("DEBUG_CL_FEC"):
+                    print(f"[CL assign {target.id}] {val}")
+                    if target.id == "way":
+                        print(f"[CL assign way] stored config[way]={self.config.get('way')} id={id(self.config)}")
                 return
 
             # Pattern 2b: tuple unpacking: a, b = s.xxx
@@ -548,6 +711,16 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                             except (TypeError, KeyError):
                                 pass
                 return
+
+            # Pattern 2c: local_array[pos] = value (ArrayAlias write)
+            if isinstance(target, ast.Subscript) and \
+               isinstance(target.value, ast.Name):
+                alias = self.config.get(target.value.id)
+                if isinstance(alias, ArrayAlias):
+                    pos = self._resolve_subscript_index(target.slice)
+                    value = self._resolve_expr(node.value)
+                    self._write_lru_alias_pos(alias, pos, value)
+                    return
 
             # Pattern 3: s.xxx[idx] = value (1D subscript write)
             if isinstance(target, ast.Subscript) and \
@@ -569,6 +742,16 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                 return
 
         raise NotImplementedError(f"Assign not supported: {ast.dump(node)}")
+
+    def visit_Expr(self, node: ast.Expr):
+        """Evaluate expression statements for side effects.
+
+        CL @update_once often calls helper methods such as
+        `s._mru_update_next(set_idx, way)` for their side effects.
+        The parent class skips expression statements, which drops these
+        updates.  We resolve the call so the side effect is recorded.
+        """
+        self._resolve_expr(node.value)
 
     def _coerce_value(self, value):
         """Coerce Python None/bool/int to Z3 values for next_state storage."""
@@ -627,7 +810,34 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
 
         - list(range(N))     → {base_name}_{idx}_{pos} = pos for each pos
         - list(s.xxx[idx])   → copy each position from source to target
+
+        idx may be symbolic (e.g., from s._index(pc)); writes are translated
+        into conditional updates over all concrete sets.
         """
+        cfg_num_sets = self.config.get("cfg_num_sets", 2)
+        cfg_assoc = self.config.get("cfg_assoc", 2)
+        lru_bits = self.config.get("lru_bits", 1)
+
+        def _set_pos_value(pos, new_val):
+            """Write new_val to base_name[idx][pos], handling symbolic idx."""
+            if isinstance(idx, int):
+                flat_name = f"{base_name}_{idx}_{pos}_way"
+                if flat_name in self.next_state:
+                    if not hasattr(new_val, 'sort'):
+                        new_val = BitVecVal(new_val, lru_bits)
+                    self.next_state[flat_name] = new_val
+            else:
+                for s in range(cfg_num_sets):
+                    cond = (idx == s)
+                    flat_name = f"{base_name}_{s}_{pos}_way"
+                    if flat_name in self.next_state:
+                        old_val = self.next_state[flat_name]
+                        if not hasattr(new_val, 'sort'):
+                            nv = BitVecVal(new_val, lru_bits)
+                        else:
+                            nv = new_val
+                        self.next_state[flat_name] = If(cond, nv, old_val)
+
         # Pattern: s.lru[idx] = list(...)
         if isinstance(value_node, ast.Call) and \
            isinstance(value_node.func, ast.Name) and \
@@ -637,15 +847,13 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
             # list(range(N)) — set each lru position to its index
             if isinstance(arg, ast.Call) and \
                isinstance(arg.func, ast.Name) and arg.func.id == "range":
-                n = self.config.get("cfg_assoc", 2)
+                n = cfg_assoc
                 if arg.args:
                     resolved = self._resolve_expr(arg.args[0])
                     if isinstance(resolved, int):
                         n = resolved
                 for pos in range(n):
-                    flat_name = f"{base_name}_{idx}_{pos}"
-                    if flat_name in self.next_state:
-                        self.next_state[flat_name] = pos
+                    _set_pos_value(pos, pos)
                 return
 
             # list(s.xxx[idx]) — copy from source array
@@ -653,9 +861,13 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                 src = self._resolve_expr(arg)
                 if isinstance(src, dict):
                     for pos, z3_var in src.items():
-                        flat_name = f"{base_name}_{idx}_{pos}"
-                        if flat_name in self.next_state:
-                            self.next_state[flat_name] = z3_var
+                        _set_pos_value(pos, z3_var)
+                elif isinstance(src, ArrayAlias):
+                    for pos in range(cfg_assoc):
+                        val = src.local.get(pos)
+                        if val is None:
+                            val = self._read_lru_pos(src.base_name, src.index, pos)
+                        _set_pos_value(pos, val)
                 return
 
         raise NotImplementedError(
@@ -683,7 +895,7 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         lookup_name = base_name  # Don't map — use actual name
 
         # Get array spec (all arrays share the same spec for dims/fields)
-        spec = self.array_specs.get("entries")
+        spec = self.array_specs.get(base_name) or self.array_specs.get("entries")
         if spec is None:
             cfg_assoc = self.config.get("cfg_assoc", 2)
             cfg_num_sets = self.config.get("cfg_num_sets", 2)
@@ -694,6 +906,9 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         # Resolve the value being assigned
         value = self._resolve_expr(value_node)
 
+        import os
+        if os.environ.get("DEBUG_CL_FEC") and lookup_name.startswith("_next_entries"):
+            print(f"[2d write] {lookup_name}[{idx1}][{idx2}] = {value}")
         if isinstance(idx1, int) and isinstance(idx2, int):
             # Concrete indices — direct update
             for field_name in fields:
@@ -704,8 +919,12 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                                             self.next_state[flat_name])
                     else:
                         new_val = value
-                    self.next_state[flat_name] = self._coerce_to_field(
-                        field_name, new_val)
+                    new_val = self._coerce_to_field(field_name, new_val)
+                    # DEBUG
+                    if os.environ.get("DEBUG_CL_FEC") and lookup_name.startswith("_next_entries"):
+                        old = self.next_state.get(flat_name)
+                        print(f"[copy] {flat_name} := {new_val} (old={old})")
+                    self.next_state[flat_name] = new_val
         else:
             # Symbolic indices — conditional update with If()
             for i in range(dim1):
@@ -738,7 +957,23 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
     # --------------------------------------------------
 
     def _resolve_subscript_index(self, slice_node):
-        """Resolve a subscript index to a Python value or Z3 expression."""
+        """Resolve a subscript index to a Python value or Z3 expression.
+
+        Handles negative indices: -1 → assoc-1, -2 → assoc-2, etc.
+        """
+        # Handle negative integer literals: ast.UnaryOp(USub, Constant(N))
+        if isinstance(slice_node, ast.UnaryOp) and \
+           isinstance(slice_node.op, ast.USub) and \
+           isinstance(slice_node.operand, ast.Constant):
+            neg_val = -slice_node.operand.value
+            cfg_assoc = self.config.get("cfg_assoc", 2)
+            return cfg_assoc + neg_val  # -1 → assoc-1, -2 → assoc-2
+
+        # Handle negative constant directly
+        if isinstance(slice_node, ast.Constant) and isinstance(slice_node.value, int) and slice_node.value < 0:
+            cfg_assoc = self.config.get("cfg_assoc", 2)
+            return cfg_assoc + slice_node.value
+
         if isinstance(slice_node, ast.Name):
             if slice_node.id in self.config:
                 val = self.config[slice_node.id]
@@ -750,6 +985,106 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
     # Expression resolution (CL-specific patterns)
     # --------------------------------------------------
 
+    def _resolve_s_attr(self, node: ast.Attribute) -> Any:
+        """Override to handle CL-specific s.xxx patterns.
+
+        Maps pending variables to input variables:
+        - s._pending_flush → flush_val input
+        - s._pending_update → dict of field → input var (BTBUpdateReq dataclass)
+        - s._pending_mru_update → dict of set_idx/way → input var (tuple)
+        """
+        if not isinstance(node.value, ast.Name) or node.value.id != "s":
+            return super()._resolve_s_attr(node)
+
+        attr = node.attr
+
+        # s.reset → shared reset input if available
+        if attr == "reset":
+            return self.inputs.get("reset", Bool("reset"))
+
+        # s._pending_flush → flush_val input (it's a bool, read directly in if)
+        if attr == "_pending_flush":
+            return self.inputs.get("flush_val", Bool(f"cl_{attr}"))
+
+        # s._pending_update → dict of BTBUpdateReq fields → input vars
+        if attr == "_pending_update":
+            addr_bits = self.config.get("cfg_addr_bits", 8)
+            tag_bits = self.config.get("cfg_tag_bits", 4)
+            return {
+                "btb_update_pc": self.inputs.get("update_pc",
+                    BitVec(f"cl_{attr}_pc", addr_bits)),
+                "btb_update_target": self.inputs.get("update_target",
+                    BitVec(f"cl_{attr}_target", addr_bits)),
+                "btb_update_type": self.inputs.get("update_type",
+                    BitVec(f"cl_{attr}_type", 3)),
+                "btb_update_is_call": self.inputs.get("update_call",
+                    Bool(f"cl_{attr}_call")),
+                "btb_update_is_return": self.inputs.get("update_ret",
+                    Bool(f"cl_{attr}_ret")),
+                "btb_update_is_indirect": self.inputs.get("update_ind",
+                    Bool(f"cl_{attr}_ind")),
+                "btb_update_is_uncond": self.inputs.get("update_unc",
+                    Bool(f"cl_{attr}_unc")),
+                "btb_update_inst_size": self.inputs.get("update_isz",
+                    Bool(f"cl_{attr}_isz")),
+            }
+
+        # s._pending_mru_update → tuple (set_idx, way) computed from
+        # the current access request and committed entries.  This keeps the
+        # CL transition deterministic and equivalent to the RTL access-hit path.
+        if attr == "_pending_mru_update":
+            found, set_idx, way = self._compute_access_mru_update()
+            return (set_idx, way)
+
+        # Fall back to parent for all other s.xxx patterns
+        result = super()._resolve_s_attr(node)
+        import os
+        if os.environ.get("DEBUG_CL_FEC") and attr == "_cfg_assoc":
+            print(f"[_resolve_s_attr] _cfg_assoc resolves to {result!r}")
+        return result
+
+    def _compute_access_mru_update(self):
+        """Compute the access-hit MRU update tuple from state + access_pc.
+
+        Returns (found: BoolRef, set_idx: BitVecRef, way: BitVecRef).
+        The result is cached in self.config so is-None checks stay consistent.
+        """
+        if "_pending_mru_update_hit" in self.config:
+            found = self.config["_pending_mru_update_hit"]
+            set_idx = self.config.get("_pending_mru_update_set")
+            way = self.config.get("_pending_mru_update_way")
+            return found, set_idx, way
+
+        cfg_assoc = self.config.get("cfg_assoc", 2)
+        cfg_num_sets = self.config.get("_cfg_num_sets", 2)
+        cfg_tag_bits = self.config.get("cfg_tag_bits", 4)
+        cfg_inst_shift = self.config.get("cfg_inst_shift", 2)
+        set_bits = max(1, (cfg_num_sets - 1).bit_length())
+        way_bits = max(1, cfg_assoc.bit_length())
+
+        access_pc = self.inputs.get(
+            "access_pc", BitVec("cl_access_pc",
+                                self.config.get("cfg_addr_bits", 8)))
+        shifted = LShR(access_pc, cfg_inst_shift)
+        set_idx = Extract(set_bits - 1, 0, shifted)
+        tag = Extract(set_bits + cfg_tag_bits - 1, set_bits, shifted)
+
+        # CL _find_way returns the *first* matching way (return inside loop).
+        # Model that with a "found" guard so later matches cannot override.
+        found = BoolVal(False)
+        way = BitVecVal(cfg_assoc, way_bits)
+        for w in range(cfg_assoc):
+            valid = self._read_entry_field("entries", set_idx, w, "valid")
+            entry_tag = self._read_entry_field("entries", set_idx, w, "tag")
+            match = And(valid, entry_tag == tag, Not(found))
+            way = If(match, BitVecVal(w, way_bits), way)
+            found = Or(found, match)
+
+        self.config["_pending_mru_update_hit"] = found
+        self.config["_pending_mru_update_set"] = set_idx
+        self.config["_pending_mru_update_way"] = way
+        return found, set_idx, way
+
     def _resolve_expr(self, node: ast.expr) -> Any:
         """Extended expression resolver for CL patterns.
 
@@ -759,6 +1094,7 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         - Dataclass field access (entry.valid, s.xxx[i][j].field)
         - Subscript reads (s.entries[i][j] → dict of field→Z3 var)
         - is None / is not None checks
+        - way < 0 → way >= cfg_assoc (find_way not-found check)
         Falls back to parent for arithmetic, comparisons, etc.
         """
         # Handle None constant
@@ -796,14 +1132,33 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
     def _resolve_is_none(self, node: ast.Compare):
         """Resolve 'x is None' and 'x is not None' checks.
 
-        Maps to a Bool Z3 variable representing the "valid" flag of the
-        pending slot.  s._pending_update is not None → Bool("cl__pending_update_valid")
+        Maps pending variable None checks to input valid signals:
+        - s._pending_update is not None → update_val input
+        - s._pending_flush → flush_val input (it's a bool, not None-checkable)
+        - s._pending_mru_update is not None → access_val input
         """
         left = node.left
         if isinstance(left, ast.Attribute) and \
            isinstance(left.value, ast.Name) and left.value.id == "s":
             var_name = left.attr
-            valid_var = Bool(f"cl_{var_name}_valid")
+
+            # Map pending variable None-checks to input valid signals
+            if var_name == "_pending_update":
+                valid_var = self.inputs.get("update_val", Bool(f"cl_{var_name}_valid"))
+            elif var_name == "_pending_mru_update":
+                # The MRU pending state is set only when an access is valid
+                # AND it hits in the current committed state.
+                found, _, _ = self._compute_access_mru_update()
+                access_val = self.inputs.get("access_val",
+                                             Bool("cl_access_val"))
+                valid_var = And(access_val, found)
+            elif var_name == "_pending_flush":
+                # _pending_flush is a bool, not None-checkable in hardware
+                # "is not None" for a bool means "is True"
+                valid_var = self.inputs.get("flush_val", Bool(f"cl_{var_name}"))
+            else:
+                valid_var = Bool(f"cl_{var_name}_valid")
+
             if isinstance(node.ops[0], ast.IsNot):
                 return valid_var   # is not None → valid
             else:
@@ -815,10 +1170,10 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         return BoolVal(False)
 
     def _resolve_field_access(self, node: ast.Attribute):
-        """Resolve s.xxx[idx1][idx2].field → flat Z3 var.
+        """Resolve s.xxx[idx1][idx2].field → Z3 expression.
 
-        Also handles s._next_entries[idx1][idx2].field by mapping
-        _next_entries to entries.
+        Handles both committed arrays (entries) and intermediate arrays
+        (_next_entries), and both concrete and symbolic set/way indices.
         """
         subscript2 = node.value  # s.xxx[idx1][idx2]
         if isinstance(subscript2, ast.Subscript):
@@ -829,43 +1184,32 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                subscript1.value.value.id == "s":
                 base_name = subscript1.value.attr
                 field_name = node.attr
-
-                # Use actual base name — _next_entries and entries are separate vars
-                lookup_name = base_name
-
                 idx1 = self._resolve_subscript_index(subscript1.slice)
                 idx2 = self._resolve_subscript_index(subscript2.slice)
-
-                # Concrete indices — direct access
-                if isinstance(idx1, int) and isinstance(idx2, int):
-                    flat_name = f"{lookup_name}_{idx1}_{idx2}_{field_name}"
-                    if flat_name in self.state:
-                        return self.state[flat_name]
-
-                # Symbolic indices — return first match (simplified)
-                spec = self.array_specs.get("entries")
-                if spec:
-                    dim1, dim2, _ = spec
-                    for i in range(dim1):
-                        for j in range(dim2):
-                            flat_name = f"{lookup_name}_{i}_{j}_{field_name}"
-                            if flat_name in self.state:
-                                return self.state[flat_name]
+                return self._read_entry_field(base_name, idx1, idx2, field_name)
 
         raise NotImplementedError(
             f"Cannot resolve field access: {ast.dump(node)}")
 
     def _resolve_subscript_read(self, node: ast.Subscript):
-        """Resolve s.xxx[idx] and s.xxx[idx1][idx2] reads.
+        """Resolve s.xxx[idx], s.xxx[idx1][idx2], and local alias[idx] reads.
 
         For 2D subscript reads (s.entries[i][j]):
-            Returns a dict of {field_name: Z3_var} (dataclass proxy).
+            Returns a dict of {field_name: Z3_expr} (dataclass proxy).
         For 1D reads (s.lru[set_idx]):
-            Returns a dict of {position: Z3_var}.
-
-        _next_entries and _next_lru now have their own separate flat vars
-        (_next_entries_*, _next_lru_*) to prevent read-after-write hazards.
+            Returns either a dict of {position: Z3_expr} or an ArrayAlias.
         """
+        # Local 1D subscript: lru[pos] where lru is an ArrayAlias
+        if isinstance(node.value, ast.Name):
+            alias = self.config.get(node.value.id)
+            if isinstance(alias, ArrayAlias):
+                pos = self._resolve_subscript_index(node.slice)
+                if pos in alias.local:
+                    return alias.local[pos]
+                val = self._read_lru_pos(alias.base_name, alias.index, pos)
+                alias.local[pos] = val
+                return val
+
         # 2D subscript: s.xxx[idx1][idx2]
         if isinstance(node.value, ast.Subscript) and \
            isinstance(node.value.value, ast.Attribute) and \
@@ -875,11 +1219,12 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
             idx1 = self._resolve_subscript_index(node.value.slice)
             idx2 = self._resolve_subscript_index(node.slice)
 
-            # Determine lookup name: _next_entries → _next_entries, entries → entries
-            # They are now separate variable sets
-            lookup_name = base_name  # Use the actual name (e.g. "_next_entries" or "entries")
+            # LRU 2D subscript: s.lru[set_idx][pos] or s._next_lru[set_idx][pos]
+            if base_name in ("lru", "_next_lru"):
+                return self._read_lru_pos(base_name, idx1, idx2)
 
-            spec = self.array_specs.get("entries")  # All use the same spec for dims/fields
+            # Standard 2D array: entries[set][way]
+            spec = self.array_specs.get(base_name) or self.array_specs.get("entries")
             if spec is None:
                 raise NotImplementedError(
                     f"Unknown 2D array: {base_name}")
@@ -887,31 +1232,9 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
             dim1, dim2, fields = spec
 
             result = {}
-            if isinstance(idx1, int) and isinstance(idx2, int):
-                # Concrete indices — direct access
-                for field_name in fields:
-                    flat_name = f"{lookup_name}_{idx1}_{idx2}_{field_name}"
-                    if flat_name in self.state:
-                        result[field_name] = self.state[flat_name]
-            elif isinstance(idx1, int):
-                # idx1 concrete, idx2 symbolic — return first match per field
-                for field_name in fields:
-                    for j in range(dim2):
-                        flat_name = f"{lookup_name}_{idx1}_{j}_{field_name}"
-                        if flat_name in self.state:
-                            result[field_name] = self.state[flat_name]
-                            break
-            else:
-                # Both symbolic — return first match per field (simplified)
-                for field_name in fields:
-                    for i in range(dim1):
-                        for j in range(dim2):
-                            flat_name = f"{lookup_name}_{i}_{j}_{field_name}"
-                            if flat_name in self.state:
-                                result[field_name] = self.state[flat_name]
-                                break
-                        if field_name in result:
-                            break
+            for field_name in fields:
+                result[field_name] = self._read_entry_field(
+                    base_name, idx1, idx2, field_name)
             return result
 
         # 1D subscript: s.xxx[idx]
@@ -921,18 +1244,17 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
             base_name = node.value.attr
             idx = self._resolve_subscript_index(node.slice)
 
-            # Map _next_lru to _next_lru (separate vars now)
-            lookup_name = base_name  # Use actual name
-
-            if lookup_name in ("lru", "_next_lru") and isinstance(idx, int):
-                # s.lru[set_idx] or s._next_lru[set_idx] → dict of {position: Z3_var}
-                result = {}
+            if base_name in ("lru", "_next_lru"):
                 cfg_assoc = self.config.get("cfg_assoc", 2)
-                for pos in range(cfg_assoc):
-                    flat_name = f"{lookup_name}_{idx}_{pos}"
-                    if flat_name in self.state:
-                        result[pos] = self.state[flat_name]
-                return result
+                if isinstance(idx, int):
+                    # s.lru[set_idx] with concrete set → dict of positions
+                    result = {}
+                    for pos in range(cfg_assoc):
+                        result[pos] = self._read_lru_pos(base_name, idx, pos)
+                    return result
+                else:
+                    # Symbolic set index → return ArrayAlias
+                    return ArrayAlias(base_name, idx, cfg_assoc)
 
         raise NotImplementedError(
             f"Cannot resolve subscript read: {ast.dump(node)}")
@@ -999,71 +1321,95 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                 return Extract(set_shift + tag_bits - 1, set_shift, shifted)
 
             elif method_name == "_find_way":
-                # Parallel tag compare — return way index or -1
+                # Parallel tag compare — return way index or cfg_assoc if not found.
+                # CL _find_way returns the *first* match (return inside loop),
+                # so later matches must be disabled by a found guard.
                 set_idx = args[0]
                 tag = args[1]
                 cfg_assoc = self.config.get("cfg_assoc", 2)
-                way_bits = max(1, (cfg_assoc - 1).bit_length())
+                way_bits = max(1, cfg_assoc.bit_length())
                 found = BoolVal(False)
-                way = BitVecVal(0, way_bits)
+                way = BitVecVal(cfg_assoc, way_bits)
                 for w in range(cfg_assoc):
-                    if isinstance(set_idx, int):
-                        valid = self.state.get(f"entries_{set_idx}_{w}_valid",
-                                                BoolVal(False))
-                        entry_tag = self.state.get(f"entries_{set_idx}_{w}_tag",
-                                                    BitVecVal(0, tag_bits))
-                    else:
-                        valid = BoolVal(False)
-                        entry_tag = BitVecVal(0, tag_bits)
-                    match = And(valid, entry_tag == tag)
+                    valid = self._read_entry_field(
+                        "entries", set_idx, w, "valid")
+                    entry_tag = self._read_entry_field(
+                        "entries", set_idx, w, "tag")
+                    match = And(valid, entry_tag == tag, Not(found))
                     way = If(match, BitVecVal(w, way_bits), way)
                     found = Or(found, match)
-                # Return (found, way) — but _find_way returns int (-1 or way)
-                # We return way as a BitVec, and callers check >= 0
-                # For Z3, we return the way BitVec; callers use If(found, way, lru_way)
-                return If(found, way, BitVecVal(cfg_assoc, way_bits))  # cfg_assoc = invalid
+                return way
 
             elif method_name == "_find_way_next":
-                # Same as _find_way but reads from _next_entries
+                # Same as _find_way but reads from _next_entries.
+                # First-match semantics to match CL _find_way_next.
                 set_idx = args[0]
                 tag = args[1]
                 cfg_assoc = self.config.get("cfg_assoc", 2)
-                way_bits = max(1, (cfg_assoc - 1).bit_length())
+                way_bits = max(1, cfg_assoc.bit_length())
+                import os
+                if os.environ.get("DEBUG_CL_FEC"):
+                    print(f"[_find_way_next] BEFORE read next_state has:")
+                    for k in sorted(self.next_state.keys()):
+                        if "_next_entries_1" in k and "tag" in k:
+                            print(f"    {k} = {self.next_state[k]}")
                 found = BoolVal(False)
-                way = BitVecVal(0, way_bits)
+                way = BitVecVal(cfg_assoc, way_bits)
                 for w in range(cfg_assoc):
-                    if isinstance(set_idx, int):
-                        valid = self.state.get(f"_next_entries_{set_idx}_{w}_valid",
-                                                BoolVal(False))
-                        entry_tag = self.state.get(f"_next_entries_{set_idx}_{w}_tag",
-                                                    BitVecVal(0, self.config.get("cfg_tag_bits", 4)))
-                    else:
-                        valid = BoolVal(False)
-                        entry_tag = BitVecVal(0, self.config.get("cfg_tag_bits", 4))
-                    match = And(valid, entry_tag == tag)
+                    valid = self._read_entry_field(
+                        "_next_entries", set_idx, w, "valid")
+                    entry_tag = self._read_entry_field(
+                        "_next_entries", set_idx, w, "tag")
+                    if os.environ.get("DEBUG_CL_FEC"):
+                        print(f"[_find_way_next] w={w} valid={valid} tag={entry_tag}")
+                    match = And(valid, entry_tag == tag, Not(found))
                     way = If(match, BitVecVal(w, way_bits), way)
                     found = Or(found, match)
-                return If(found, way, BitVecVal(cfg_assoc, way_bits))
+                result = way
+                # Store for debugging
+                self.config['_find_way_result'] = result
+                if os.environ.get("DEBUG_CL_FEC"):
+                    print(f"[_find_way_next] set_idx={set_idx} tag={tag}")
+                    print(f"[_find_way_next] found={found}")
+                    print(f"[_find_way_next] way_expr={way}")
+                    print(f"[_find_way_next] result={result}")
+                return result
 
             elif method_name == "_mru_update_next":
                 # s._mru_update_next(set_idx, way) — shift LRU in _next_lru
                 # This modifies _next_lru in place — handled as a side effect
                 set_idx = args[0]
                 way = args[1]
+                import os
+                if os.environ.get("DEBUG_CL_FEC"):
+                    print(f"[_mru_update_next] set_idx={set_idx} way={way}")
                 cfg_assoc = self.config.get("cfg_assoc", 2)
-                if isinstance(set_idx, int):
-                    # Shift _next_lru: move way to position 0
-                    old_lru = [self.next_state.get(f"_next_lru_{set_idx}_{pos}",
-                             self.state.get(f"_next_lru_{set_idx}_{pos}",
-                             BitVecVal(pos, 1))) for pos in range(cfg_assoc)]
+                cfg_num_sets = self.config.get("cfg_num_sets", 2)
+                lru_bits = self.config.get("lru_bits", 1)
+
+                # The way argument may be wider than lru_bits because the
+                # _find_way helper reserves an extra bit for the "not found"
+                # value (cfg_assoc).  When _mru_update_next is called we have
+                # already verified a hit, so the way is a valid index and
+                # safely truncates to lru_bits.
+                way_trunc = Extract(lru_bits - 1, 0, way)
+
+                # Build new_lru for each concrete set, then conditionally update
+                for s in range(cfg_num_sets):
+                    old_lru = [self.next_state.get(f"_next_lru_{s}_{pos}_way",
+                             self.state.get(f"_next_lru_{s}_{pos}_way",
+                             BitVecVal(pos, lru_bits))) for pos in range(cfg_assoc)]
                     new_lru = list(old_lru)
-                    new_lru[0] = way
+                    new_lru[0] = way_trunc
                     for pos in range(1, cfg_assoc):
-                        is_target = (old_lru[pos] == way)
+                        is_target = (old_lru[pos] == way_trunc)
                         new_lru[pos] = If(is_target, old_lru[pos - 1], old_lru[pos])
+                    cond = (set_idx == s)
                     for pos in range(cfg_assoc):
-                        flat_name = f"_next_lru_{set_idx}_{pos}"
-                        self.next_state[flat_name] = new_lru[pos]
+                        flat_name = f"_next_lru_{s}_{pos}_way"
+                        old_val = self.next_state.get(flat_name,
+                            self.state.get(flat_name, BitVecVal(pos, lru_bits)))
+                        self.next_state[flat_name] = If(cond, new_lru[pos], old_val)
                 return None  # Void method
 
         if isinstance(node.func, ast.Name):
@@ -1168,8 +1514,17 @@ def translate_cl_to_z3(analysis: CLAnalysis, state_vars: Dict[str, Any],
 
     entry_fields = ["valid", "tag", "target", "branch_type", "is_call",
                     "is_return", "is_indirect", "is_uncond", "inst_size"]
+
+    cfg_assoc = config.get("cfg_assoc") or config.get("_cfg_assoc") or 2
+    cfg_num_entries = config.get("cfg_num_entries") or 4
+    cfg_num_sets = (config.get("cfg_num_sets") or config.get("_cfg_num_sets")
+                    or (cfg_num_entries // cfg_assoc))
+
     array_specs = {
-        "entries": (2, 2, entry_fields),
+        "entries": (cfg_num_sets, cfg_assoc, entry_fields),
+        "_next_entries": (cfg_num_sets, cfg_assoc, entry_fields),
+        "lru": (cfg_num_sets, cfg_assoc, ["way"]),
+        "_next_lru": (cfg_num_sets, cfg_assoc, ["way"]),
     }
 
     visitor = CLToZ3Visitor(state_vars, input_vars, config, array_specs=array_specs)

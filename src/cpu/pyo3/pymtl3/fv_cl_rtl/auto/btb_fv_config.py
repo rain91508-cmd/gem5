@@ -82,29 +82,40 @@ CONFIG = {
         },
     ],
 
-    # Input mappings: CL CalleeIfcCL methods → RTL input signals
+    # Input mappings: CL CalleeIfcCL methods → RTL input signals.
+    # The CL→Z3 translator expects these CL-side input names:
+    #   update_val, update_pc, update_target, update_type,
+    #   update_call, update_ret, update_ind, update_unc, update_isz,
+    #   access_val, access_pc,
+    #   flush_val.
+    # Mapping RTL signal names to those CL names ensures both translations
+    # share the same Z3 input variables.
     "input_mappings": [
         {
             "cl_method": "access_req",
             "rtl_signals": {
-                "access_req_val": "req_valid",
-                "access_req_msg_pc": "pc",
-                "access_req_msg_branch_type": "branch_type",
+                "access_req_val": "access_val",
+                "access_req_msg_pc": "access_pc",
             },
         },
         {
             "cl_method": "update_req",
             "rtl_signals": {
-                "update_req_val": "update_valid",
-                "update_req_msg_pc": "pc",
-                "update_req_msg_target": "target",
-                "update_req_msg_branch_type": "branch_type",
+                "update_req_val": "update_val",
+                "update_req_msg_pc": "update_pc",
+                "update_req_msg_target": "update_target",
+                "update_req_msg_branch_type": "update_type",
+                "update_req_msg_is_call": "update_call",
+                "update_req_msg_is_return": "update_ret",
+                "update_req_msg_is_indirect": "update_ind",
+                "update_req_msg_is_uncond": "update_unc",
+                "update_req_msg_inst_size": "update_isz",
             },
         },
         {
             "cl_method": "flush_req",
             "rtl_signals": {
-                "flush_val": "flush_valid",
+                "flush_val": "flush_val",
             },
         },
     ],
