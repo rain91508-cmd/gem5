@@ -18,6 +18,7 @@ Usage:
     )
 """
 
+import importlib
 import sys
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -28,8 +29,8 @@ from z3 import (
 )
 
 from .schema import FieldSpec, StateSchema, schemas_match, find_extra_rtl_state
-from .rtl_to_z3 import analyze_and_translate_rtl
-from .cl_to_z3 import analyze_and_translate_cl
+from .rtl_to_z3 import analyze_and_translate_rtl, analyze_rtl_model, translate_rtl_to_z3
+from .cl_to_z3 import analyze_and_translate_cl, analyze_cl_model, translate_cl_to_z3
 from .fv_config import FVConfig, ArraySpec
 
 
@@ -346,6 +347,13 @@ def prove_equivalence(
 # Config-Based Proof (solves schema mismatch)
 # ============================================================
 
+def _import_class(class_path: str):
+    """Import a class from a dotted module path (e.g. 'o3.btb_cl.BTBCL')."""
+    module_path, class_name = class_path.rsplit(".", 1)
+    module = importlib.import_module(module_path)
+    return getattr(module, class_name)
+
+
 def prove_with_config(config: FVConfig) -> ProofResult:
     """Prove CL↔RTL equivalence using an FV config file.
 
@@ -477,176 +485,132 @@ def prove_with_config(config: FVConfig) -> ProofResult:
 
     print(f"  Created {len(shared_inputs)} Z3 input variables")
 
-    # Step 3: Build transition function
-    print("\nStep 3: Building transition function...")
+    # Step 3: Import and translate CL model to Z3
+    print("\nStep 3: Importing and translating CL model...")
 
-    # The transition function is shared between CL and RTL (they implement
-    # the same logic). We build it from the config's array specs and the
-    # known BTB transition logic.
-    #
-    # For the config-based approach, we use a generic transition function
-    # builder that:
-    # 1. Handles flush (clear all entries, reset LRU)
-    # 2. Handles update (install entry, update LRU)
-    # 3. Handles access MRU (update LRU only)
-    #
-    # The priority is: flush > update > access
+    from z3 import BoolRef
 
-    import math
-    cfg_assoc = config.params.get("cfg_assoc", 2)
-    cfg_num_sets = config.params.get("cfg_num_entries", 4) // cfg_assoc
-    cfg_tag_bits = config.params.get("cfg_tag_bits", 4)
-    cfg_addr_bits = config.params.get("cfg_addr_bits", 8)
-    cfg_inst_shift = config.params.get("cfg_inst_shift", 2)
-    set_bits = max(1, (cfg_num_sets - 1).bit_length())
-    set_shift = int(math.log2(cfg_num_sets))
-    way_bits = max(1, (cfg_assoc - 1).bit_length())
+    try:
+        cl_class = _import_class(config.cl_class_path)
+    except (ImportError, AttributeError) as e:
+        return ProofResult(
+            status="error",
+            message=f"Failed to import CL class '{config.cl_class_path}': {e}",
+        )
+    print(f"  CL class: {cl_class.__name__}")
 
-    from z3 import LShR, Extract, Concat, BitVecVal
+    try:
+        cl_analysis = analyze_cl_model(cl_class)
+        # Override extracted config params with concrete values from FV config
+        cl_analysis.config_params.update(config.params)
+    except Exception as e:
+        return ProofResult(
+            status="error",
+            message=f"CL analysis failed: {e}",
+        )
 
-    def compute_set_idx(pc):
-        shifted = LShR(pc, cfg_inst_shift)
-        return Extract(set_bits - 1, 0, shifted)
+    # Create independent CL state/input Z3 variables (cl_ prefix)
+    cl_state = {}
+    for k, v in shared_state.items():
+        if isinstance(v, BoolRef):
+            cl_state[k] = Bool(f"cl_{k}")
+        else:
+            cl_state[k] = BitVec(f"cl_{k}", v.size())
+    cl_inputs = {}
+    for k, v in shared_inputs.items():
+        if isinstance(v, BoolRef):
+            cl_inputs[k] = Bool(f"inp_{k}")
+        else:
+            cl_inputs[k] = BitVec(f"inp_{k}", v.size())
 
-    def compute_tag(pc):
-        shifted = LShR(pc, cfg_inst_shift)
-        return Extract(set_shift + cfg_tag_bits - 1, set_shift, shifted)
+    try:
+        cl_next_state = translate_cl_to_z3(cl_analysis, cl_state, cl_inputs)
+    except (NotImplementedError, ValueError) as e:
+        return ProofResult(
+            status="error",
+            message=f"CL→Z3 translation failed: {e}",
+        )
+    if cl_next_state is None:
+        return ProofResult(
+            status="error",
+            message="CL→Z3 translation produced no result.",
+        )
+    print(f"  CL next-state: {len(cl_next_state)} fields")
 
-    def find_way(state, set_idx_concrete, tag):
-        """Find matching way in a set. Returns (found: Bool, way: BitVec)."""
-        found = BoolVal(False)
-        way = BitVecVal(0, way_bits)
-        for w in range(cfg_assoc):
-            valid = state[f"entries_{set_idx_concrete}_{w}_valid"]
-            entry_tag = state[f"entries_{set_idx_concrete}_{w}_tag"]
-            match = And(valid, entry_tag == tag)
-            way = If(match, BitVecVal(w, way_bits), way)
-            found = Or(found, match)
-        return found, way
+    # Step 4: Import and translate RTL model to Z3
+    print("\nStep 4: Importing and translating RTL model...")
 
-    def lru_shift(lru_list, target_way):
-        """Move target_way to MRU (position 0), shift others right."""
-        new_lru = list(lru_list)
-        if cfg_assoc == 1:
-            return new_lru
-        new_lru[0] = target_way
-        for pos in range(1, cfg_assoc):
-            is_target = (lru_list[pos] == target_way)
-            new_lru[pos] = If(is_target, lru_list[pos - 1], lru_list[pos])
-        return new_lru
+    try:
+        rtl_class = _import_class(config.rtl_class_path)
+    except (ImportError, AttributeError) as e:
+        return ProofResult(
+            status="error",
+            message=f"Failed to import RTL class '{config.rtl_class_path}': {e}",
+        )
+    print(f"  RTL class: {rtl_class.__name__}")
 
-    def transition(state, inp):
-        """Shared Z3 transition function for BTB CL↔RTL."""
-        ns = dict(state)
+    try:
+        rtl_analysis = analyze_rtl_model(rtl_class, config.params)
+    except Exception as e:
+        return ProofResult(
+            status="error",
+            message=f"RTL analysis failed: {e}",
+        )
 
-        # Compute priorities
-        do_flush = inp["flush_val"]
-        do_update = And(inp["update_val"], Not(do_flush))
-        do_access = And(inp["access_val"], Not(do_flush), Not(do_update))
+    # Create independent RTL state/input Z3 variables (rtl_ prefix)
+    rtl_state = {}
+    for k, v in shared_state.items():
+        if isinstance(v, BoolRef):
+            rtl_state[k] = Bool(f"rtl_{k}")
+        else:
+            rtl_state[k] = BitVec(f"rtl_{k}", v.size())
+    rtl_inputs = {}
+    for k, v in shared_inputs.items():
+        if isinstance(v, BoolRef):
+            rtl_inputs[k] = Bool(f"inp_{k}")
+        else:
+            rtl_inputs[k] = BitVec(f"inp_{k}", v.size())
 
-        # Compute indices
-        acc_set = compute_set_idx(inp["access_pc"])
-        acc_tag = compute_tag(inp["access_pc"])
-        upd_set = compute_set_idx(inp["update_pc"])
-        upd_tag = compute_tag(inp["update_pc"])
+    try:
+        rtl_next_state = translate_rtl_to_z3(rtl_analysis, rtl_state, rtl_inputs)
+    except (NotImplementedError, ValueError) as e:
+        return ProofResult(
+            status="error",
+            message=f"RTL→Z3 translation failed: {e}",
+        )
+    if rtl_next_state is None:
+        return ProofResult(
+            status="error",
+            message="RTL→Z3 translation produced no result.",
+        )
+    print(f"  RTL next-state: {len(rtl_next_state)} fields")
 
-        # Find access hit way
-        acc_found = BoolVal(False)
-        acc_way = BitVecVal(0, way_bits)
-        for s in range(cfg_num_sets):
-            is_this_set = (acc_set == BitVecVal(s, set_bits))
-            f, w = find_way(state, s, acc_tag)
-            acc_found = If(is_this_set, f, acc_found)
-            acc_way = If(is_this_set, w, acc_way)
+    # Step 5: Set up equivalence proof
+    print("\nStep 5: Setting up equivalence proof...")
 
-        # --- Flush ---
-        for s in range(cfg_num_sets):
-            for w in range(cfg_assoc):
-                ns[f"entries_{s}_{w}_valid"] = If(do_flush, BoolVal(False),
-                                                    ns[f"entries_{s}_{w}_valid"])
-            for pos in range(cfg_assoc):
-                ns[f"lru_{s}_{pos}_way"] = If(do_flush, BitVecVal(pos, way_bits),
-                                                ns[f"lru_{s}_{pos}_way"])
-
-        # --- Update ---
-        for s in range(cfg_num_sets):
-            is_this_set = (upd_set == BitVecVal(s, set_bits))
-            found, match_way = find_way(state, s, upd_tag)
-            lru_way = state[f"lru_{s}_{cfg_assoc - 1}_way"]
-            target_way = If(found, match_way, lru_way)
-
-            for w in range(cfg_assoc):
-                is_target = (target_way == BitVecVal(w, way_bits))
-                write = And(do_update, is_this_set, is_target)
-
-                ns[f"entries_{s}_{w}_valid"] = If(write, BoolVal(True),
-                                                    ns[f"entries_{s}_{w}_valid"])
-                ns[f"entries_{s}_{w}_tag"] = If(write, upd_tag,
-                                                 ns[f"entries_{s}_{w}_tag"])
-                ns[f"entries_{s}{w}_target"] = If(write, inp["update_target"],
-                                                    ns[f"entries_{s}_{w}_target"])
-                ns[f"entries_{s}_{w}_target"] = If(write, inp["update_target"],
-                                                     ns[f"entries_{s}_{w}_target"])
-                ns[f"entries_{s}_{w}_branch_type"] = If(write, inp["update_type"],
-                                                          ns[f"entries_{s}_{w}_branch_type"])
-                ns[f"entries_{s}_{w}_is_call"] = If(write, inp["update_call"],
-                                                      ns[f"entries_{s}_{w}_is_call"])
-                ns[f"entries_{s}_{w}_is_return"] = If(write, inp["update_ret"],
-                                                        ns[f"entries_{s}_{w}_is_return"])
-                ns[f"entries_{s}_{w}_is_indirect"] = If(write, inp["update_ind"],
-                                                          ns[f"entries_{s}_{w}_is_indirect"])
-                ns[f"entries_{s}_{w}_is_uncond"] = If(write, inp["update_unc"],
-                                                        ns[f"entries_{s}_{w}_is_uncond"])
-                ns[f"entries_{s}_{w}_inst_size"] = If(write, inp["update_isz"],
-                                                        ns[f"entries_{s}_{w}_inst_size"])
-
-            # Update LRU
-            if cfg_assoc > 1:
-                old_lru = [state[f"lru_{s}_{pos}_way"] for pos in range(cfg_assoc)]
-                new_lru = lru_shift(old_lru, target_way)
-                for pos in range(cfg_assoc):
-                    ns[f"lru_{s}_{pos}_way"] = If(And(do_update, is_this_set),
-                                                    new_lru[pos],
-                                                    ns[f"lru_{s}_{pos}_way"])
-
-        # --- Access MRU ---
-        if cfg_assoc > 1:
-            for s in range(cfg_num_sets):
-                is_this_set = (acc_set == BitVecVal(s, set_bits))
-                old_lru = [state[f"lru_{s}_{pos}_way"] for pos in range(cfg_assoc)]
-                new_lru = lru_shift(old_lru, acc_way)
-                do_mru = And(do_access, is_this_set, acc_found)
-                for pos in range(cfg_assoc):
-                    ns[f"lru_{s}_{pos}_way"] = If(do_mru, new_lru[pos],
-                                                    ns[f"lru_{s}_{pos}_way"])
-
-        return ns
-
-    print("  Transition function built successfully")
-
-    # Step 4: Set up equivalence proof
-    print("\nStep 4: Setting up equivalence proof...")
-
-    # Create CL and RTL copies of the state
-    from z3 import BoolRef, BitVecRef
-    cl_state = {k: Bool(f"cl_{k}") if isinstance(v, BoolRef) else BitVec(f"cl_{k}", v.size())
-                for k, v in shared_state.items()}
-    rtl_state = {k: Bool(f"rtl_{k}") if isinstance(v, BoolRef) else BitVec(f"rtl_{k}", v.size())
-                 for k, v in shared_state.items()}
-
-    # Coupling invariant: CL state == RTL state
+    # Coupling invariant: CL state == RTL state (for all shared state vars)
     state_equiv = And(*[cl_state[k] == rtl_state[k] for k in shared_state])
 
-    # Compute next states
-    cl_next = transition(cl_state, shared_inputs)
-    rtl_next = transition(rtl_state, shared_inputs)
+    # Negation of next-state equivalence: CL next != RTL next for some field
+    common_keys = (set(cl_next_state.keys()) & set(rtl_next_state.keys())
+                   & set(shared_state.keys()))
+    if not common_keys:
+        return ProofResult(
+            status="error",
+            message=(
+                "No common next-state variables between CL and RTL translations. "
+                f"CL keys: {sorted(cl_next_state.keys())[:10]}..., "
+                f"RTL keys: {sorted(rtl_next_state.keys())[:10]}..."
+            ),
+        )
+    next_diff = Or(*[cl_next_state[k] != rtl_next_state[k] for k in common_keys])
 
-    # Next-state difference
-    next_diff = Or(*[cl_next[k] != rtl_next[k] for k in shared_state
-                     if k in cl_next and k in rtl_next])
+    print(f"  Coupling invariant: {len(shared_state)} state fields")
+    print(f"  Next-state comparison: {len(common_keys)} common fields")
 
-    # Step 5: Run Z3
-    print("\nStep 5: Running Z3 solver...")
+    # Step 6: Run Z3 solver
+    print("\nStep 6: Running Z3 solver...")
+    print(f"  Timeout: {config.timeout_ms}ms")
 
     solver = Solver()
     solver.set("timeout", config.timeout_ms)
@@ -671,6 +635,10 @@ def prove_with_config(config: FVConfig) -> ProofResult:
         for k in shared_state:
             cl_val = model.eval(cl_state[k], model_completion=True)
             rtl_val = model.eval(rtl_state[k], model_completion=True)
+            counterexample[f"state.{k}"] = f"CL={cl_val}, RTL={rtl_val}"
+        for k in common_keys:
+            cl_val = model.eval(cl_next_state[k], model_completion=True)
+            rtl_val = model.eval(rtl_next_state[k], model_completion=True)
             if str(cl_val) != str(rtl_val):
                 counterexample[f"MISMATCH.{k}"] = f"CL={cl_val}, RTL={rtl_val}"
         return ProofResult(
@@ -693,7 +661,15 @@ def prove_with_config(config: FVConfig) -> ProofResult:
 def main():
     """CLI entry point for the automated prover.
 
-    Usage:
+    Two modes:
+      1. Config-based:  --config path/to/fv_config.py
+      2. Manual/auto:   --cl module.Class --rtl module.Class --params ...
+
+    Usage (config mode):
+        python -m fv_cl_rtl.auto.prover --config btb_fv_config.py \
+            -I src/cpu/pyo3/pymtl3
+
+    Usage (auto mode):
         python -m fv_cl_rtl.auto.prover --cl o3.btb_cl.BTBCL --rtl o3_rtl.btb_rtl.BTBRTL \
             --params "cfg_num_entries=4,cfg_assoc=2,cfg_tag_bits=4,cfg_inst_shift=2,cfg_num_threads=1,cfg_addr_bits=8" \
             -I src/cpu/pyo3/pymtl3
@@ -704,8 +680,10 @@ def main():
     parser = argparse.ArgumentParser(
         description="Automated CL↔RTL formal equivalence prover using Z3",
     )
-    parser.add_argument("--cl", required=True, help="CL model import path (module.Class)")
-    parser.add_argument("--rtl", required=True, help="RTL model import path (module.Class)")
+    parser.add_argument("--config", default=None,
+                        help="Path to FV config file (config-based proof mode)")
+    parser.add_argument("--cl", default=None, help="CL model import path (module.Class)")
+    parser.add_argument("--rtl", default=None, help="RTL model import path (module.Class)")
     parser.add_argument("--params", default="", help="RTL constructor params as key=value,...")
     parser.add_argument("-I", "--include-path", action="append", default=[],
                         help="Add to Python path")
@@ -719,6 +697,21 @@ def main():
     for p in args.include_path:
         if p not in sys.path:
             sys.path.insert(0, p)
+
+    # Config-based mode: load FV config and call prove_with_config()
+    if args.config:
+        config = FVConfig.load(args.config)
+        if args.timeout:
+            config.timeout_ms = args.timeout
+        result = prove_with_config(config)
+        print("\n" + "=" * 60)
+        print(result)
+        print("=" * 60)
+        return 0 if result.status == "proven" else 1
+
+    # Auto/manual mode: require --cl and --rtl
+    if not args.cl or not args.rtl:
+        parser.error("--cl and --rtl are required when --config is not provided")
 
     # Parse params
     params = {}

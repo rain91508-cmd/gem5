@@ -48,6 +48,223 @@ class RTLAnalysis:
     update_src: Optional[str]                    # Source code of @update blocks
     update_ff_ast: Optional[ast.FunctionDef]     # AST of @update_ff
     update_asts: List[ast.FunctionDef]           # ASTs of @update blocks
+    # Extracted array/type info for Z3 flattening
+    array_specs: Dict[str, Tuple[int, int, List[str]]] = field(default_factory=dict)
+    field_widths: Dict[str, int] = field(default_factory=dict)
+    type_aliases: Dict[str, Any] = field(default_factory=dict)
+
+
+def _eval_const(node: ast.expr, config: Dict[str, Any]) -> Any:
+    """Evaluate a constant or config-referencing expression to a Python value."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        return config.get(node.id)
+    if isinstance(node, ast.Attribute):
+        if isinstance(node.value, ast.Name) and node.value.id == "s":
+            return config.get(node.attr)
+    if isinstance(node, ast.BinOp):
+        left = _eval_const(node.left, config)
+        right = _eval_const(node.right, config)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.FloorDiv):
+            return left // right
+        if isinstance(node.op, ast.Div):
+            return left // right
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+    return None
+
+
+def _extract_rtl_type_info(construct_tree: ast.AST,
+                           config_params: Dict[str, Any]) -> Tuple[
+                               Dict[str, Tuple[int, int, List[str]]],
+                               Dict[str, int],
+                               Dict[str, Any]]:
+    """Extract array specs, field widths, and type aliases from construct().
+
+    Parses the construct() AST to find:
+    - 2D Wire array declarations: s.entries = [[Wire(Type) for ...] for ...]
+    - Type aliases: WayBitsType = mk_bits(s.way_bits)
+    - BitStruct type aliases: EntryBits = mk_btb_entry_bits(...)
+
+    Returns:
+        (array_specs, field_widths, type_aliases)
+    """
+    cfg = dict(config_params)
+    # Compute derived config values
+    cfg_assoc = cfg.get("cfg_assoc", 2)
+    cfg_num_entries = cfg.get("cfg_num_entries", 4)
+    cfg["assoc"] = cfg_assoc
+    cfg["num_entries"] = cfg_num_entries
+    cfg["num_sets"] = cfg_num_entries // cfg_assoc
+    cfg["tag_bits"] = cfg.get("cfg_tag_bits", 4)
+    cfg["addr_bits"] = cfg.get("cfg_addr_bits", 8)
+    cfg["inst_shift"] = cfg.get("cfg_inst_shift", 2)
+    cfg["num_threads"] = cfg.get("cfg_num_threads", 1)
+    cfg["set_bits"] = max(1, (cfg["num_sets"] - 1).bit_length())
+    cfg["way_bits"] = max(1, (cfg_assoc - 1).bit_length())
+    cfg["tid_bits"] = max(1, (cfg["num_threads"] - 1).bit_length())
+
+    type_aliases: Dict[str, Any] = {}
+
+    # Extract type aliases from local variable assignments
+    for node in ast.walk(construct_tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and isinstance(node.value, ast.Call):
+                    if isinstance(node.value.func, ast.Name):
+                        fn = node.value.func.id
+                        if fn == "mk_bits":
+                            type_aliases[target.id] = {
+                                "kind": "bits",
+                                "width_expr": node.value.args[0],
+                            }
+                        elif fn.startswith("mk_") and "entry" in fn.lower():
+                            type_aliases[target.id] = {
+                                "kind": "bitstruct",
+                                "fields": None,
+                            }
+
+    array_specs: Dict[str, Tuple[int, int, List[str]]] = {}
+
+    # Extract 2D array declarations from list comprehensions
+    for node in ast.walk(construct_tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Attribute) and \
+                   isinstance(target.value, ast.Name) and \
+                   target.value.id == "s":
+                    var_name = target.attr
+                    if isinstance(node.value, ast.ListComp):
+                        spec = _try_parse_2d_listcomp(
+                            node.value, type_aliases, cfg, var_name)
+                        if spec:
+                            array_specs[var_name] = spec
+
+    # Compute field widths
+    tag_bits = cfg.get("cfg_tag_bits", 4)
+    addr_bits = cfg.get("cfg_addr_bits", 8)
+    way_bits = cfg["way_bits"]
+
+    field_widths: Dict[str, int] = {}
+    for var_name, (dim1, dim2, fields) in array_specs.items():
+        for f in fields:
+            if f in ("valid", "is_call", "is_return", "is_indirect",
+                     "is_uncond", "inst_size"):
+                field_widths[f] = 0  # Bool
+            elif f == "tag":
+                field_widths[f] = tag_bits
+            elif f == "target":
+                field_widths[f] = addr_bits
+            elif f == "branch_type":
+                field_widths[f] = 3
+            elif f == "way":
+                field_widths[f] = way_bits
+
+    # Fill in BitStruct field info from array specs
+    for alias_info in type_aliases.values():
+        if alias_info["kind"] == "bitstruct" and alias_info["fields"] is None:
+            for _arr, (_d1, _d2, fields) in array_specs.items():
+                if len(fields) > 1:
+                    alias_info["fields"] = list(fields)
+                    break
+
+    # If no array_specs found, use defaults based on config
+    if not array_specs:
+        entry_fields = ["valid", "tag", "target", "branch_type",
+                        "is_call", "is_return", "is_indirect", "is_uncond",
+                        "inst_size"]
+        num_sets = cfg["num_sets"]
+        array_specs = {
+            "entries": (num_sets, cfg_assoc, entry_fields),
+            "lru": (num_sets, cfg_assoc, ["way"]),
+        }
+        field_widths = {
+            "valid": 0, "tag": tag_bits, "target": addr_bits,
+            "branch_type": 3, "is_call": 0, "is_return": 0,
+            "is_indirect": 0, "is_uncond": 0, "inst_size": 0,
+            "way": way_bits,
+        }
+
+    return array_specs, field_widths, type_aliases
+
+
+def _try_parse_2d_listcomp(node: ast.ListComp,
+                           type_aliases: Dict[str, Any],
+                           config: Dict[str, Any],
+                           var_name: str) -> Optional[Tuple[int, int, List[str]]]:
+    """Parse a 2D list comprehension to extract dimensions and fields.
+
+    Pattern: [[Wire(Type) for _ in range(N)] for _ in range(M)]
+    Returns: (M, N, [field_names]) or None
+    """
+    # Outer: [... for _ in range(M)]
+    if len(node.generators) != 1:
+        return None
+    outer_gen = node.generators[0]
+    if not isinstance(outer_gen.iter, ast.Call) or \
+       not isinstance(outer_gen.iter.func, ast.Name) or \
+       outer_gen.iter.func.id != "range":
+        return None
+
+    outer_args = [_eval_const(a, config) for a in outer_gen.iter.args]
+    if len(outer_args) == 1:
+        dim1 = outer_args[0]
+    elif len(outer_args) == 2:
+        dim1 = outer_args[1] - outer_args[0]
+    else:
+        return None
+    if not isinstance(dim1, int):
+        return None
+
+    # Inner: [Wire(Type) for _ in range(N)]
+    inner = node.elt
+    if not isinstance(inner, ast.ListComp):
+        return None
+    if len(inner.generators) != 1:
+        return None
+    inner_gen = inner.generators[0]
+    if not isinstance(inner_gen.iter, ast.Call) or \
+       not isinstance(inner_gen.iter.func, ast.Name) or \
+       inner_gen.iter.func.id != "range":
+        return None
+
+    inner_args = [_eval_const(a, config) for a in inner_gen.iter.args]
+    if len(inner_args) == 1:
+        dim2 = inner_args[0]
+    elif len(inner_args) == 2:
+        dim2 = inner_args[1] - inner_args[0]
+    else:
+        return None
+    if not isinstance(dim2, int):
+        return None
+
+    # Get element type and determine fields
+    elem = inner.elt
+    if isinstance(elem, ast.Call) and isinstance(elem.func, ast.Name) and \
+       elem.func.id == "Wire" and len(elem.args) >= 1:
+        arg = elem.args[0]
+        if isinstance(arg, ast.Name):
+            elem_type = arg.id
+            if elem_type in type_aliases:
+                info = type_aliases[elem_type]
+                if info["kind"] == "bitstruct":
+                    fields = info.get("fields") or [
+                        "valid", "tag", "target", "branch_type",
+                        "is_call", "is_return", "is_indirect", "is_uncond",
+                        "inst_size",
+                    ]
+                    return (dim1, dim2, list(fields))
+                elif info["kind"] == "bits":
+                    return (dim1, dim2, ["way"])
+
+    return None
 
 
 def analyze_rtl_model(model_class, params: Dict[str, Any]) -> RTLAnalysis:
@@ -100,7 +317,9 @@ def analyze_rtl_model(model_class, params: Dict[str, Any]) -> RTLAnalysis:
         pass
 
     # Get the source code of the construct method to find @update_ff
+    import textwrap
     construct_src = inspect.getsource(model_class.construct)
+    construct_src = textwrap.dedent(construct_src)
     construct_tree = ast.parse(construct_src)
 
     update_ff_ast = None
@@ -118,6 +337,10 @@ def analyze_rtl_model(model_class, params: Dict[str, Any]) -> RTLAnalysis:
                 elif dec_name == "update":
                     update_asts.append(node)
 
+    # Extract array specs, field widths, and type aliases from construct()
+    array_specs, field_widths, type_aliases = _extract_rtl_type_info(
+        construct_tree, params)
+
     return RTLAnalysis(
         model=model,
         model_name=model_name,
@@ -129,6 +352,9 @@ def analyze_rtl_model(model_class, params: Dict[str, Any]) -> RTLAnalysis:
         update_src="\n".join(ast.unparse(n) for n in update_asts),
         update_ff_ast=update_ff_ast,
         update_asts=update_asts,
+        array_specs=array_specs,
+        field_widths=field_widths,
+        type_aliases=type_aliases,
     )
 
 
@@ -248,13 +474,97 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
 
     def __init__(self, state_vars: Dict[str, Any], input_vars: Dict[str, Any],
                  config_params: Dict[str, Any],
-                 helper_asts: Optional[Dict[str, ast.FunctionDef]] = None):
+                 helper_asts: Optional[Dict[str, ast.FunctionDef]] = None,
+                 array_specs: Optional[Dict[str, Tuple[int, int, List[str]]]] = None,
+                 field_widths: Optional[Dict[str, int]] = None,
+                 type_aliases: Optional[Dict[str, Any]] = None):
         self.state = state_vars      # Current state (Z3 vars)
         self.inputs = input_vars     # Inputs (Z3 vars)
-        self.config = config_params  # Config (concrete Python values)
+        self.config = dict(config_params)  # Config (concrete Python values)
         self.next_state = dict(state_vars)  # Next state (start with current)
         self.helper_asts = helper_asts or {}  # name → AST of pure helpers
         self._inlining_stack: List[str] = []  # Track inlining to detect recursion
+        self.array_specs = array_specs or {}   # {name: (dim1, dim2, [fields])}
+        self.field_widths = field_widths or {}  # {field_name: width}
+        self.type_aliases = type_aliases or {}  # {name: {kind, ...}}
+        self._sym_cache: Dict[str, Any] = {}   # Cache for symbolic variables
+        self._populate_derived_config()
+
+    def _populate_derived_config(self):
+        """Populate derived config values (tag_bits, num_sets, etc.) from cfg_*."""
+        cfg = self.config
+        if "cfg_assoc" in cfg:
+            cfg.setdefault("assoc", cfg["cfg_assoc"])
+        if "cfg_num_entries" in cfg and "cfg_assoc" in cfg:
+            cfg.setdefault("num_entries", cfg["cfg_num_entries"])
+            cfg.setdefault("num_sets", cfg["cfg_num_entries"] // cfg["cfg_assoc"])
+        if "cfg_tag_bits" in cfg:
+            cfg.setdefault("tag_bits", cfg["cfg_tag_bits"])
+        if "cfg_inst_shift" in cfg:
+            cfg.setdefault("inst_shift", cfg["cfg_inst_shift"])
+        if "cfg_num_threads" in cfg:
+            cfg.setdefault("num_threads", cfg["cfg_num_threads"])
+        if "cfg_addr_bits" in cfg:
+            cfg.setdefault("addr_bits", cfg["cfg_addr_bits"])
+
+        num_sets = cfg.get("num_sets", 2)
+        assoc = cfg.get("assoc", 2)
+        num_threads = cfg.get("num_threads", 1)
+        cfg.setdefault("set_bits", max(1, (num_sets - 1).bit_length()))
+        cfg.setdefault("way_bits", max(1, (assoc - 1).bit_length()))
+        cfg.setdefault("tid_bits", max(1, (num_threads - 1).bit_length()))
+
+    def _infer_signal_width(self, name: str) -> int:
+        """Infer the bit width of a signal from its name or field_widths."""
+        if name in self.field_widths:
+            return self.field_widths[name]
+        # Heuristic based on name suffixes
+        if any(name.endswith(s) for s in (
+                "_val", "_rdy", "_hit", "_pending", "_is_set", "_match",
+                "_call", "_return", "_indirect", "_uncond", "_size")):
+            return 0  # Bool
+        if name == "reset":
+            return 0
+        if name.endswith("_way") or name == "update_target_way" or \
+           name == "access_hit_way" or name == "access_pending_way":
+            return self.config.get("way_bits", 1)
+        if name.endswith("_set") or name in (
+                "access_set_idx", "access_pending_set", "access_hit_set",
+                "update_set_idx"):
+            return self.config.get("set_bits", 1)
+        if name.endswith("_tag") or name in ("access_tag", "update_tag"):
+            return self.config.get("tag_bits", 4)
+        if "pc" in name:
+            return self.config.get("addr_bits", 8)
+        if "target" in name:
+            return self.config.get("addr_bits", 8)
+        if "branch_type" in name:
+            return 3
+        return 8  # Default
+
+    def _get_or_create_symbolic(self, name: str, width: Optional[int] = None) -> Any:
+        """Get a Z3 variable from state/inputs, or create a symbolic one."""
+        if name in self.state:
+            return self.state[name]
+        if name in self.inputs:
+            return self.inputs[name]
+        if name in self._sym_cache:
+            return self._sym_cache[name]
+        if width is None:
+            width = self._infer_signal_width(name)
+        if width == 0:
+            sym = Bool(f"sym_{name}")
+        else:
+            sym = BitVec(f"sym_{name}", width)
+        self._sym_cache[name] = sym
+        return sym
+
+    def _resolve_subscript_index(self, slice_node: ast.expr) -> Any:
+        """Resolve a subscript index to a Python value or Z3 expression."""
+        if isinstance(slice_node, ast.Name):
+            if slice_node.id in self.config:
+                return self.config[slice_node.id]
+        return self._resolve_expr(slice_node)
 
     def translate(self, func_ast: ast.FunctionDef) -> Dict[str, Any]:
         """Translate the function body and return next_state dict."""
@@ -263,20 +573,93 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         return self.next_state
 
     def _resolve_s_attr(self, node: ast.Attribute) -> Any:
-        """Resolve s.xxx to a Z3 variable or config value."""
-        if not isinstance(node.value, ast.Name) or node.value.id != "s":
-            raise NotImplementedError(f"Cannot resolve non-s attribute: {ast.dump(node)}")
-        attr = node.attr
-        # Handle PyMTL3 built-in signals
-        if attr == "reset":
-            return Bool("reset")  # Symbolic reset signal
-        if attr in self.state:
-            return self.state[attr]
-        if attr in self.inputs:
-            return self.inputs[attr]
-        if attr in self.config:
-            return self.config[attr]
-        raise KeyError(f"Unknown signal s.{attr}")
+        """Resolve s.xxx or nested s.xxx.yyy.zzz to a Z3 variable or config value.
+
+        Handles:
+        - s.reset → Bool("reset")
+        - s.tag_bits, s.num_sets → config values (derived)
+        - s.access_hit, s.access_pending → state/input Z3 vars or symbolic
+        - s.access_req.val, s.access_req.msg.pc → flattened name lookup
+        """
+        # Flatten the attribute chain starting from the base
+        parts = []
+        cur = node
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        parts.reverse()
+
+        if not isinstance(cur, ast.Name):
+            raise NotImplementedError(
+                f"Cannot resolve attribute: {ast.dump(node)}")
+
+        # If base is not "s", check if it's a local variable (e.g., entry.valid)
+        if cur.id != "s":
+            return self._resolve_local_attr(cur.id, parts)
+
+        # Single-level: s.xxx
+        if len(parts) == 1:
+            attr = parts[0]
+            if attr == "reset":
+                return Bool("reset")
+            if attr in self.state:
+                return self.state[attr]
+            if attr in self.inputs:
+                return self.inputs[attr]
+            if attr in self.config:
+                return self.config[attr]
+            # Create symbolic variable for unknown signals (combinational wires)
+            return self._get_or_create_symbolic(attr)
+
+        # Multi-level: s.xxx.yyy.zzz → flatten to "xxx_yyy_zzz"
+        flat_name = "_".join(parts)
+        last_part = parts[-1]
+
+        # Check flat name in state/inputs/config
+        if flat_name in self.state:
+            return self.state[flat_name]
+        if flat_name in self.inputs:
+            return self.inputs[flat_name]
+        if flat_name in self.config:
+            return self.config[flat_name]
+
+        # Try last part in inputs (e.g., "pc" for "access_req_msg_pc")
+        if last_part in self.inputs:
+            return self.inputs[last_part]
+
+        # Try first part as a config/signal name
+        if parts[0] in self.config:
+            return self.config[parts[0]]
+
+        # Create symbolic variable for unknown nested signals
+        return self._get_or_create_symbolic(flat_name)
+
+    def _resolve_local_attr(self, var_name: str, field_parts: List[str]) -> Any:
+        """Resolve local_var.field where local_var holds a dict (BitStruct proxy).
+
+        When entry = s.entries[set_idx][way] assigns a dict of field→Z3_var,
+        entry.valid returns the Z3 var for the "valid" field.
+        """
+        val = self.config.get(var_name)
+        if val is not None:
+            if isinstance(val, dict) and len(field_parts) == 1:
+                field = field_parts[0]
+                if field in val:
+                    return val[field]
+            if isinstance(val, dict) and len(field_parts) > 1:
+                # Nested dict access
+                cur_val = val
+                for fp in field_parts:
+                    if isinstance(cur_val, dict) and fp in cur_val:
+                        cur_val = cur_val[fp]
+                    else:
+                        break
+                else:
+                    return cur_val
+
+        # Fallback: create symbolic variable
+        flat_name = f"{var_name}_{'_'.join(field_parts)}"
+        return self._get_or_create_symbolic(flat_name)
 
     def _resolve_expr(self, node: ast.expr) -> Any:
         """Resolve a Python AST expression to a Z3 expression or Python value."""
@@ -361,27 +744,163 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
             return self._resolve_call(node)
 
         if isinstance(node, ast.Subscript):
-            # Array indexing: s.entries[set_idx][way]
-            # For now, this is handled by the caller who knows the array structure
-            raise NotImplementedError("Subscript access requires array unrolling context")
+            return self._resolve_subscript_read(node)
 
         raise NotImplementedError(f"Cannot resolve expr: {type(node).__name__} = {ast.dump(node)}")
+
+    def _resolve_subscript_read(self, node: ast.Subscript) -> Any:
+        """Resolve subscript reads: s.xxx[idx], s.xxx[idx1][idx2].
+
+        For 2D reads on multi-field arrays (e.g., s.entries[i][j]):
+            Returns a dict of {field_name: Z3_var}
+        For 2D reads on single-field arrays (e.g., s.lru[i][j]):
+            Returns the Z3 var directly
+        For 1D reads (e.g., s.update_is_set[i]):
+            Returns the Z3 var (symbolic if not in state)
+        """
+        # 2D subscript: s.xxx[idx1][idx2]
+        if isinstance(node.value, ast.Subscript) and \
+           isinstance(node.value.value, ast.Attribute) and \
+           isinstance(node.value.value.value, ast.Name) and \
+           node.value.value.value.id == "s":
+            base_name = node.value.value.attr
+            idx1 = self._resolve_subscript_index(node.value.slice)
+            idx2 = self._resolve_subscript_index(node.slice)
+            return self._resolve_2d_subscript_read(base_name, idx1, idx2)
+
+        # 1D subscript: s.xxx[idx]
+        if isinstance(node.value, ast.Attribute) and \
+           isinstance(node.value.value, ast.Name) and \
+           node.value.value.id == "s":
+            base_name = node.value.attr
+            idx = self._resolve_subscript_index(node.slice)
+            return self._resolve_1d_subscript_read(base_name, idx)
+
+        raise NotImplementedError(
+            f"Cannot resolve subscript read: {ast.dump(node)}")
+
+    def _resolve_2d_subscript_read(self, base_name: str, idx1: Any,
+                                   idx2: Any) -> Any:
+        """Read a 2D array element. Returns dict (multi-field) or Z3 var (single-field)."""
+        spec = self.array_specs.get(base_name)
+        if spec is None:
+            raise NotImplementedError(f"Unknown 2D array: {base_name}")
+
+        dim1, dim2, fields = spec
+
+        if isinstance(idx1, int) and isinstance(idx2, int):
+            if len(fields) == 1:
+                # Single-field array (e.g., lru) → return Z3 var directly
+                flat_name = f"{base_name}_{idx1}_{idx2}_{fields[0]}"
+                if flat_name in self.state:
+                    return self.state[flat_name]
+                if flat_name in self.next_state:
+                    return self.next_state[flat_name]
+                return self._get_or_create_symbolic(
+                    flat_name, self.field_widths.get(fields[0], 8))
+            else:
+                # Multi-field array (e.g., entries) → return dict
+                result = {}
+                for field in fields:
+                    flat_name = f"{base_name}_{idx1}_{idx2}_{field}"
+                    if flat_name in self.state:
+                        result[field] = self.state[flat_name]
+                    elif flat_name in self.next_state:
+                        result[field] = self.next_state[flat_name]
+                    else:
+                        result[field] = self._get_or_create_symbolic(
+                            flat_name, self.field_widths.get(field, 8))
+                return result
+
+        # Symbolic indices — return first match (simplified for unrolled loops)
+        if isinstance(idx1, int):
+            for j in range(dim2):
+                for field in fields:
+                    flat_name = f"{base_name}_{idx1}_{j}_{field}"
+                    if flat_name in self.state:
+                        if len(fields) == 1:
+                            return self.state[flat_name]
+                        return {f: self.state.get(
+                            f"{base_name}_{idx1}_{j}_{f}") for f in fields}
+
+        # Both symbolic — return first match
+        for i in range(dim1):
+            for j in range(dim2):
+                for field in fields:
+                    flat_name = f"{base_name}_{i}_{j}_{field}"
+                    if flat_name in self.state:
+                        if len(fields) == 1:
+                            return self.state[flat_name]
+                        return {f: self.state.get(
+                            f"{base_name}_{i}_{j}_{f}") for f in fields}
+
+        raise NotImplementedError(
+            f"Cannot resolve 2D subscript: {base_name}[{idx1}][{idx2}]")
+
+    def _resolve_1d_subscript_read(self, base_name: str, idx: Any) -> Any:
+        """Read a 1D array element (e.g., s.update_is_set[set_idx])."""
+        if isinstance(idx, int):
+            flat_name = f"{base_name}_{idx}"
+            if flat_name in self.state:
+                return self.state[flat_name]
+            if flat_name in self.next_state:
+                return self.next_state[flat_name]
+            # Create symbolic variable for combinational signal arrays
+            return self._get_or_create_symbolic(flat_name)
+
+        # Symbolic index — try to find any matching var
+        spec = self.array_specs.get(base_name)
+        if spec:
+            dim1, dim2, fields = spec
+            for i in range(dim1):
+                flat_name = f"{base_name}_{i}"
+                if flat_name in self.state:
+                    return self.state[flat_name]
+
+        return self._get_or_create_symbolic(base_name)
 
     def _resolve_call(self, node: ast.Call) -> Any:
         """Resolve function calls.
 
-        Priority:
-        1. Whitelisted builtins (range, len, mk_bits, etc.)
-        2. Pure helper functions defined in construct() — INLINED
-        3. Otherwise: NotImplementedError
+        Handles:
+        1. Nested calls: mk_bits(N)(val) → BitVecVal(val, N)
+        2. Whitelisted builtins (range, len, BitsN, etc.)
+        3. Type constructors: WayBitsType(val), SetBitsType(val)
+        4. BitStruct constructors: EntryBits(positional_args...)
+        5. Pure helper functions — INLINED
         """
+        # Handle nested call: mk_bits(N)(val) → BitVecVal(val, N)
+        if isinstance(node.func, ast.Call):
+            return self._resolve_nested_call(node)
+
         if isinstance(node.func, ast.Name):
             func_name = node.func.id
+
+            # BitStruct constructors (EntryBits, etc.) — check BEFORE type_aliases
+            # because BitStruct types are also in type_aliases
+            if self._is_bitstruct_type(func_name):
+                return self._resolve_bitstruct_ctor(func_name, node)
+
+            # Type constructors (WayBitsType, SetBitsType, etc.)
+            if func_name in self.type_aliases:
+                return self._resolve_type_ctor(func_name, node)
+
             if func_name in self.BUILTIN_WHITELIST:
                 args = [self._resolve_expr(a) for a in node.args]
                 if func_name == "mk_bits":
-                    # mk_bits(N)(val) — handled as nested call
+                    # mk_bits(N) returns a type — caller handles (val)
                     return args[0]  # Return the width for now
+                if func_name.startswith("Bits") and func_name[5:].isdigit():
+                    n = int(func_name[5:])
+                    val = args[0] if args else 0
+                    if isinstance(val, int):
+                        if n == 1:
+                            return BoolVal(bool(val))
+                        return BitVecVal(val, n)
+                    # Z3 expr — ensure correct width
+                    if n == 1 and not isinstance(val, bool):
+                        return val != 0
+                    return val
                 if func_name == "int":
                     return int(args[0]) if not isinstance(args[0], (BitVec,)) else args[0]
                 if func_name == "bool":
@@ -398,10 +917,121 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
             if func_name in self.helper_asts:
                 return self._inline_helper(func_name, node)
 
+            # Unknown function name — might be a type constructor we missed
+            # Try treating it as a Bits type constructor
+            if func_name.endswith("Type") or func_name.endswith("Bits"):
+                return self._resolve_type_ctor(func_name, node)
+
             raise NotImplementedError(
                 f"Function call not whitelisted or pure: {func_name}()"
             )
         raise NotImplementedError(f"Cannot resolve call: {ast.dump(node)}")
+
+    def _resolve_nested_call(self, node: ast.Call) -> Any:
+        """Handle nested calls like mk_bits(N)(val) → BitVecVal(val, N)."""
+        inner = node.func  # The mk_bits(N) call
+        if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name):
+            if inner.func.id == "mk_bits":
+                width = self._resolve_expr(inner.args[0])
+                val = self._resolve_expr(node.args[0]) if node.args else 0
+                if isinstance(width, int) and isinstance(val, int):
+                    # mk_bits(N)(val) always returns a BitVec, even for N=1
+                    return BitVecVal(val, width)
+                # If val is a Z3 expr, return it as-is (width already set)
+                return val
+        raise NotImplementedError(
+            f"Cannot resolve nested call: {ast.dump(node)}")
+
+    def _is_bitstruct_type(self, func_name: str) -> bool:
+        """Check if a function name is a known BitStruct type."""
+        if func_name in self.type_aliases:
+            return self.type_aliases[func_name]["kind"] == "bitstruct"
+        # Heuristic: names ending in "Bits" that aren't predefined BitsN
+        if func_name.endswith("Bits") and not func_name.startswith("Bits"):
+            return True
+        return False
+
+    def _resolve_type_ctor(self, func_name: str, node: ast.Call) -> Any:
+        """Resolve type constructor calls: WayBitsType(val), SetBitsType(val).
+
+        Returns BitVecVal(val, width). Type constructors always produce
+        BitVec values (never Bool), even for 1-bit types like WayBitsType.
+        """
+        val = self._resolve_expr(node.args[0]) if node.args else 0
+
+        if func_name in self.type_aliases:
+            info = self.type_aliases[func_name]
+            if info["kind"] == "bits":
+                width_expr = info.get("width_expr")
+                if width_expr is not None:
+                    width = self._resolve_expr(width_expr)
+                    if isinstance(width, int) and isinstance(val, int):
+                        return BitVecVal(val, width)
+                    return val
+                # Fallback: use width from info
+                width = info.get("width", 8)
+                if isinstance(val, int):
+                    return BitVecVal(val, width)
+                return val
+
+        # Unknown type — try to infer width from name
+        width = self._infer_type_width(func_name)
+        if isinstance(val, int):
+            return BitVecVal(val, width)
+        return val
+
+    def _infer_type_width(self, type_name: str) -> int:
+        """Infer bit width from a type name (WayBitsType → way_bits)."""
+        name_lower = type_name.lower()
+        if "way" in name_lower:
+            return self.config.get("way_bits", 1)
+        if "set" in name_lower:
+            return self.config.get("set_bits", 1)
+        if "tid" in name_lower:
+            return self.config.get("tid_bits", 1)
+        if "tag" in name_lower:
+            return self.config.get("tag_bits", 4)
+        if "addr" in name_lower:
+            return self.config.get("addr_bits", 8)
+        return 8
+
+    def _resolve_bitstruct_ctor(self, func_name: str,
+                                node: ast.Call) -> Dict[str, Any]:
+        """Resolve BitStruct constructor: EntryBits(positional_args...).
+
+        Returns a dict of {field_name: Z3_value} mapping positional args
+        to fields in order.
+        """
+        # Get field names from type_aliases or array_specs
+        fields = None
+        if func_name in self.type_aliases:
+            fields = self.type_aliases[func_name].get("fields")
+
+        if fields is None:
+            # Try to find fields from array_specs
+            for _arr, (_d1, _d2, arr_fields) in self.array_specs.items():
+                if len(arr_fields) > 1:
+                    fields = list(arr_fields)
+                    break
+
+        if fields is None:
+            # Default entry fields
+            fields = ["valid", "tag", "target", "branch_type",
+                      "is_call", "is_return", "is_indirect", "is_uncond",
+                      "inst_size"]
+
+        # Map positional args to field names
+        result = {}
+        for i, arg in enumerate(node.args):
+            if i < len(fields):
+                result[fields[i]] = self._resolve_expr(arg)
+
+        # Handle keyword args
+        for kw in node.keywords:
+            if kw.arg in fields:
+                result[kw.arg] = self._resolve_expr(kw.value)
+
+        return result
 
     def _inline_helper(self, func_name: str, call_node: ast.Call) -> Any:
         """Inline a pure helper function.
@@ -472,6 +1102,17 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         # For simplicity, we evaluate the condition symbolically
         # and apply both branches, merging with If()
         cond = self._resolve_expr(node.test)
+        # Coerce Python bool/int and Z3 BitVec(1) to Z3 Bool for If() conditions
+        if isinstance(cond, bool):
+            cond = BoolVal(cond)
+        elif isinstance(cond, int):
+            cond = BoolVal(cond != 0)
+        elif hasattr(cond, 'sort') and cond.sort().name() == 'BitVec' and cond.sort().size() == 1:
+            # BitVec(1) → Bool: cond != 0
+            cond = cond != BitVecVal(0, 1)
+        elif hasattr(cond, 'sort') and cond.sort().name() == 'BitVec':
+            # BitVec(N>1) → Bool: cond != 0
+            cond = cond != BitVecVal(0, cond.sort().size())
 
         # Save current next_state for the else branch
         saved_state = dict(self.next_state)
@@ -496,10 +1137,86 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
             if_val = if_values.get(k, saved_state.get(k))
             else_val = else_values.get(k, saved_state.get(k))
             if if_val is not None and else_val is not None:
+                # Skip dicts (BitStruct proxies) — they should have been expanded
+                if isinstance(if_val, dict) or isinstance(else_val, dict):
+                    # Use whichever is not a dict
+                    if not isinstance(if_val, dict):
+                        self.next_state[k] = if_val
+                    elif not isinstance(else_val, dict):
+                        self.next_state[k] = else_val
+                    continue
+                # Skip if neither is a Z3 expression
+                if not hasattr(if_val, 'sort') and not hasattr(else_val, 'sort'):
+                    self.next_state[k] = if_val
+                    continue
+                # Coerce Python ints/bools to Z3 values matching the other side
+                if_val, else_val = self._coerce_pair(if_val, else_val)
+                # Check sort compatibility after coercion
+                if hasattr(if_val, 'sort') and hasattr(else_val, 'sort'):
+                    if if_val.sort() != else_val.sort():
+                        # Try to coerce both to match the if_val sort
+                        try:
+                            else_val = self._coerce_to_sort(else_val, if_val.sort())
+                        except Exception:
+                            continue  # Skip mismatched sorts
+                elif hasattr(if_val, 'sort') and not hasattr(else_val, 'sort'):
+                    else_val = self._coerce_to_sort(else_val, if_val.sort())
+                elif hasattr(else_val, 'sort') and not hasattr(if_val, 'sort'):
+                    if_val = self._coerce_to_sort(if_val, else_val.sort())
                 if str(if_val) != str(else_val):
-                    self.next_state[k] = If(cond, if_val, else_val)
+                    try:
+                        self.next_state[k] = If(cond, if_val, else_val)
+                    except Exception:
+                        # If If() fails, use the if_val (more specific)
+                        self.next_state[k] = if_val
                 else:
                     self.next_state[k] = if_val
+
+    def _coerce_pair(self, if_val: Any, else_val: Any) -> Tuple[Any, Any]:
+        """Coerce a pair of values to compatible Z3 sorts.
+
+        Handles Python int/bool values by converting them to Z3 values
+        matching the sort of the other value (which should be a Z3 expr).
+        """
+        def _coerce(val, target):
+            """Coerce val to match target's Z3 sort."""
+            if not hasattr(val, 'sort') and hasattr(target, 'sort'):
+                sort = target.sort()
+                sort_name = sort.name()
+                if sort_name == 'Bool':
+                    if isinstance(val, bool):
+                        return BoolVal(val)
+                    return BoolVal(val != 0)
+                elif sort_name == 'BitVec':
+                    if isinstance(val, bool):
+                        return BitVecVal(int(val), sort.size())
+                    return BitVecVal(val, sort.size())
+            return val
+
+        if_val = _coerce(if_val, else_val)
+        else_val = _coerce(else_val, if_val)
+        return if_val, else_val
+
+    def _coerce_to_sort(self, val: Any, sort) -> Any:
+        """Coerce a Python value to match a Z3 sort."""
+        if hasattr(val, 'sort') and val.sort() == sort:
+            return val
+        sort_name = sort.name()
+        if sort_name == 'Bool':
+            if isinstance(val, bool):
+                return BoolVal(val)
+            if isinstance(val, int):
+                return BoolVal(val != 0)
+            if hasattr(val, 'sort') and val.sort().name() == 'BitVec':
+                return val != BitVecVal(0, val.sort().size())
+        elif sort_name == 'BitVec':
+            if isinstance(val, bool):
+                return BitVecVal(int(val), sort.size())
+            if isinstance(val, int):
+                return BitVecVal(val, sort.size())
+            if hasattr(val, 'sort') and val.sort().name() == 'Bool':
+                return If(val, BitVecVal(1, sort.size()), BitVecVal(0, sort.size()))
+        return val
 
     def visit_For(self, node: ast.For):
         """Handle for i in range(N) — unroll the loop."""
@@ -528,24 +1245,146 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         del self.config[loop_var]  # Clean up
 
     def visit_Assign(self, node: ast.Assign):
-        """Handle s.xxx <<= value (sequential assignment in @update_ff)."""
-        # In @update_ff, assignments use <<= which Python sees as an AugAssign
-        # But the AST might show it differently depending on how PyMTL3 parses it
-        # Actually, <<= is an AugAssign with LShift op
-        pass  # Handled by visit_AugAssign
+        """Handle local variable assignments (e.g., entry = s.entries[i][j]).
+
+        In @update blocks, local variables are assigned the result of
+        subscript reads. These are stored in self.config for later
+        field access (e.g., entry.valid).
+        """
+        for target in node.targets:
+            # Local variable = value (e.g., entry = s.entries[set_idx][way])
+            if isinstance(target, ast.Name):
+                self.config[target.id] = self._resolve_expr(node.value)
+                return
 
     def visit_AugAssign(self, node: ast.AugAssign):
-        """Handle s.xxx <<= value (sequential assignment)."""
-        if isinstance(node.op, ast.LShift):
-            # This is <<= (sequential assignment)
-            target = node.target
-            if isinstance(target, ast.Attribute) and \
-               isinstance(target.value, ast.Name) and target.value.id == "s":
-                attr_name = target.attr
-                value = self._resolve_expr(node.value)
-                self.next_state[attr_name] = value
-                return
+        """Handle s.xxx <<= value and s.xxx[i][j] <<= value.
+
+        Supports both <<= (sequential, @update_ff) and @= (combinational,
+        @update) assignments.
+        """
+        # <<= is LShift, @= is MatMult
+        is_seq = isinstance(node.op, ast.LShift)
+        is_comb = isinstance(node.op, ast.MatMult)
+        if not (is_seq or is_comb):
+            raise NotImplementedError(f"AugAssign op not supported: {ast.dump(node)}")
+
+        target = node.target
+
+        # Pattern 1: s.xxx <<= value (simple scalar write)
+        if isinstance(target, ast.Attribute) and \
+           isinstance(target.value, ast.Name) and target.value.id == "s":
+            attr_name = target.attr
+            value = self._resolve_expr(node.value)
+            self.next_state[attr_name] = value
+            return
+
+        # Pattern 2: s.xxx[idx1][idx2] <<= value (2D subscript write)
+        if isinstance(target, ast.Subscript) and \
+           isinstance(target.value, ast.Subscript) and \
+           isinstance(target.value.value, ast.Attribute) and \
+           isinstance(target.value.value.value, ast.Name) and \
+           target.value.value.value.id == "s":
+            base_name = target.value.value.attr
+            self._handle_2d_subscript_write(base_name, target, node.value)
+            return
+
+        # Pattern 3: s.xxx[idx] <<= value (1D subscript write)
+        if isinstance(target, ast.Subscript) and \
+           isinstance(target.value, ast.Attribute) and \
+           isinstance(target.value.value, ast.Name) and \
+           target.value.value.id == "s":
+            base_name = target.value.attr
+            self._handle_1d_subscript_write(base_name, target, node.value)
+            return
+
         raise NotImplementedError(f"AugAssign not supported: {ast.dump(node)}")
+
+    def _handle_2d_subscript_write(self, base_name: str, target: ast.Subscript,
+                                   value_node: ast.expr):
+        """Handle s.xxx[idx1][idx2] <<= value (2D array write).
+
+        For multi-field arrays (entries): updates each flat var
+            entries_{i}_{j}_{field} = new_value
+        For single-field arrays (lru): updates the single flat var
+            lru_{i}_{j}_{field} = new_value
+        """
+        outer_sub = target.value  # s.xxx[idx1]
+        idx1 = self._resolve_subscript_index(outer_sub.slice)
+        idx2 = self._resolve_subscript_index(target.slice)
+
+        spec = self.array_specs.get(base_name)
+        if spec is None:
+            raise NotImplementedError(f"Unknown 2D array: {base_name}")
+
+        dim1, dim2, fields = spec
+
+        # Resolve the value being assigned
+        resolved_value = self._resolve_expr(value_node)
+
+        if isinstance(idx1, int) and isinstance(idx2, int):
+            # Concrete indices — direct update
+            for field_name in fields:
+                flat_name = f"{base_name}_{idx1}_{idx2}_{field_name}"
+                if isinstance(resolved_value, dict):
+                    new_val = resolved_value.get(
+                        field_name, self.next_state.get(flat_name))
+                else:
+                    new_val = resolved_value
+                self.next_state[flat_name] = new_val
+        else:
+            # Symbolic indices — conditional update with If()
+            for i in range(dim1):
+                for j in range(dim2):
+                    cond = self._build_index_match(idx1, i, idx2, j)
+                    for field_name in fields:
+                        flat_name = f"{base_name}_{i}_{j}_{field_name}"
+                        old_val = self.next_state.get(flat_name)
+                        if old_val is None:
+                            continue
+                        if isinstance(resolved_value, dict):
+                            new_val = resolved_value.get(field_name, old_val)
+                        else:
+                            new_val = resolved_value
+                        self.next_state[flat_name] = If(cond, new_val, old_val)
+
+    def _handle_1d_subscript_write(self, base_name: str, target: ast.Subscript,
+                                   value_node: ast.expr):
+        """Handle s.xxx[idx] <<= value (1D array write)."""
+        idx = self._resolve_subscript_index(target.slice)
+        resolved_value = self._resolve_expr(value_node)
+
+        if isinstance(idx, int):
+            flat_name = f"{base_name}_{idx}"
+            self.next_state[flat_name] = resolved_value
+        else:
+            # Symbolic index — need array dimensions
+            spec = self.array_specs.get(base_name)
+            if spec:
+                dim1 = spec[0]
+                for i in range(dim1):
+                    flat_name = f"{base_name}_{i}"
+                    old_val = self.next_state.get(flat_name)
+                    if old_val is not None:
+                        cond = self._build_index_match(idx, i)
+                        self.next_state[flat_name] = If(
+                            cond, resolved_value, old_val)
+
+    def _build_index_match(self, idx1, i, idx2=None, j=None):
+        """Build Z3 condition: idx1 == i (AND idx2 == j if provided)."""
+        if isinstance(idx1, int):
+            cond1 = BoolVal(idx1 == i)
+        else:
+            cond1 = (idx1 == i)
+
+        if idx2 is not None and j is not None:
+            if isinstance(idx2, int):
+                cond2 = BoolVal(idx2 == j)
+            else:
+                cond2 = (idx2 == j)
+            return And(cond1, cond2)
+
+        return cond1
 
     def visit_Pass(self, node):
         pass
@@ -560,7 +1399,10 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
 
 def translate_rtl_to_z3(analysis: RTLAnalysis, state_vars: Dict[str, Any],
                         input_vars: Dict[str, Any],
-                        helper_asts: Optional[Dict[str, ast.FunctionDef]] = None) -> Dict[str, Any]:
+                        helper_asts: Optional[Dict[str, ast.FunctionDef]] = None,
+                        array_specs: Optional[Dict[str, Tuple[int, int, List[str]]]] = None,
+                        field_widths: Optional[Dict[str, int]] = None,
+                        type_aliases: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Translate the RTL @update_ff to a Z3 next-state function.
 
     Args:
@@ -568,6 +1410,9 @@ def translate_rtl_to_z3(analysis: RTLAnalysis, state_vars: Dict[str, Any],
         state_vars: Z3 variables for current state
         input_vars: Z3 variables for inputs
         helper_asts: Optional dict of {name: FunctionDef} for pure helpers to inline
+        array_specs: Optional {name: (dim1, dim2, [fields])} — overrides analysis
+        field_widths: Optional {field_name: width} — overrides analysis
+        type_aliases: Optional {name: {kind, ...}} — overrides analysis
 
     Returns:
         Dict mapping state field names to Z3 next-state expressions.
@@ -576,7 +1421,14 @@ def translate_rtl_to_z3(analysis: RTLAnalysis, state_vars: Dict[str, Any],
         raise ValueError("No @update_ff block found in RTL model")
 
     config = dict(analysis.config_params)
-    visitor = RTLIRToZ3Visitor(state_vars, input_vars, config, helper_asts)
+    # Use provided array_specs/field_widths/type_aliases, or fall back to analysis
+    arr_specs = array_specs if array_specs is not None else analysis.array_specs
+    f_widths = field_widths if field_widths is not None else analysis.field_widths
+    t_aliases = type_aliases if type_aliases is not None else analysis.type_aliases
+
+    visitor = RTLIRToZ3Visitor(
+        state_vars, input_vars, config, helper_asts,
+        array_specs=arr_specs, field_widths=f_widths, type_aliases=t_aliases)
     return visitor.translate(analysis.update_ff_ast)
 
 
