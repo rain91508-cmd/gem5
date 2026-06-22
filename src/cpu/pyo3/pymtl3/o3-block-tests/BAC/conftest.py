@@ -43,7 +43,7 @@ from pymtl3 import DefaultPassGroup
 
 from o3.bac_cl import BACCL, BACStatus, BranchType, SquashType
 from o3.ftq_cl import FTQCL
-from o3.interfaces.bac_ctrl_ifc import BACTickReq
+from o3.interfaces.bac_ctrl_ifc import BACBackwardCtrlBus
 from o3.interfaces.bpu_predict_ifc import BPUPredictReq
 from o3.interfaces.bpu_squash_ifc import BPUSquashReq, BPUSquashToReq
 from o3.interfaces.bpu_update_ifc import BPUUpdateReq
@@ -53,6 +53,21 @@ from o3.interfaces.ftq_pop_head_ifc import PopHeadReq
 from o3.interfaces.ftq_read_head_ifc import ReadHeadReq
 from o3.interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from o3.interfaces.per_thread_fetch_ifc import PerThreadFetchTickReq
+
+# ---------------------------------------------------------------------------
+# Inter-test state cleanup
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def reset_pymtl3_test_state():
+    """Reset PyMTL3 global state between tests.
+
+    Prevents global state leakage (linecache, random seed, greenlet refs)
+    from causing non-deterministic failures when tests run in a suite.
+    See Pitfall 5 in CL_TEST_DEBUG_PITFALLS.md.
+    """
+    from pymtl3.dsl.Component import Component
+    Component.reset_test_state()
 
 # ---------------------------------------------------------------------------
 # Test helpers
@@ -66,11 +81,11 @@ def make_bac(**kwargs):
     Returns the BACCL object ready for testing.
     """
     defaults = {
-        "num_threads": 1,
-        "ftq_entries": 8,
-        "fetch_target_width": 32,
-        "max_ft_per_cycle": 1,
-        "max_taken_pred_per_cycle": 1,
+        "cfg_num_threads": 1,
+        "cfg_ftq_entries": 8,
+        "cfg_fetch_target_width": 32,
+        "cfg_max_ft_per_cycle": 1,
+        "cfg_max_taken_pred_per_cycle": 1,
     }
     defaults.update(kwargs)
     bac = BACCL(**defaults)
@@ -93,8 +108,8 @@ def make_ftq(**kwargs):
 
 
 def make_tick_req(**kwargs):
-    """Create a BACTickReq with default values (all signals quiesced)."""
-    return BACTickReq(**kwargs)
+    """Create a BACBackwardCtrlBus with default values (all signals quiesced)."""
+    return BACBackwardCtrlBus(**kwargs)
 
 
 def make_ftq_insert_req(**kwargs):
@@ -105,10 +120,16 @@ def make_ftq_insert_req(**kwargs):
 def tick_ftq(ftq):
     """Advance FTQ by one cycle (processes pending operations).
 
-    Calls ftq.up_ftq() directly to process buffered inserts, pops,
-    squashes, locks, etc. without running a full sim_tick on the
+    Calls ftq.up_ftq_sm() then ftq.up_ftq() to process buffered inserts,
+    pops, squashes, locks, etc. without running a full sim_tick on the
     parent BAC component.
+
+    Also calls the SM's up_storage_manager (@update_ff) to commit
+    pending push_backs, so that sm_is_full() and sm_push_back() observe
+    correct state on subsequent cycles.
     """
+    ftq.up_ftq_sm()
+    ftq.sm.up_storage_manager()
     ftq.up_ftq()
 
 
