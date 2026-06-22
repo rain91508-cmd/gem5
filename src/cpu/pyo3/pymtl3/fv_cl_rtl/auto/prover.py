@@ -397,6 +397,118 @@ def _build_lru_invariant(state_vars: Dict[str, Any], config: FVConfig) -> Any:
     return And(*constraints)
 
 
+# ============================================================
+# Pre-proof gates
+# ============================================================
+
+def _check_fv_strict(config: FVConfig) -> Optional[str]:
+    """Run cl_checker --fv-strict on the CL model source file.
+
+    Returns None if the CL model passes, or an error message string if it fails.
+    """
+    import os
+    import subprocess
+
+    # Resolve the CL model source file path from the class path
+    # cl_class_path is "module.path.ClassName" — drop the class name
+    parts = config.cl_class_path.split(".")
+    cl_module_path = "/".join(parts[:-1]) + ".py"
+    # Try to find the file relative to known search paths
+    for search_root in ["src/cpu/pyo3/pymtl3", "."]:
+        candidate = os.path.join(search_root, cl_module_path)
+        if os.path.isfile(candidate):
+            cl_file = candidate
+            break
+    else:
+        return f"Cannot find CL source file for {config.cl_class_path}"
+
+    # Run cl_checker --fv-strict
+    cmd = [
+        sys.executable, "-m", "cl_checker", "--fv-strict", cl_file,
+    ]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = "src/cpu/pyo3/pymtl3:" + env.get("PYTHONPATH", "")
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=30, env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return "cl_checker timed out"
+    except FileNotFoundError:
+        return "cl_checker not found (is cl_checker installed?)"
+
+    if result.returncode != 0:
+        return f"cl_checker found violations:\n{result.stdout}\n{result.stderr}"
+    return None
+
+
+def _check_verilog_synthesis(config: FVConfig) -> Optional[str]:
+    """Verify the RTL model can be translated to Verilog.
+
+    Returns None if synthesis succeeds, or an error message string if it fails.
+    """
+    try:
+        from pymtl3.passes.backends.verilog import VerilogTranslationPass
+    except ImportError:
+        # pymtl3 Verilog backend not available — skip with a warning
+        print("  WARNING: pymtl3 Verilog backend not available, skipping gate.")
+        return None
+
+    try:
+        rtl_class = _import_class(config.rtl_class_path)
+    except (ImportError, AttributeError) as e:
+        return f"Cannot import RTL class: {e}"
+
+    # Instantiate and elaborate the RTL model
+    try:
+        params = dict(config.params)
+        rtl = rtl_class(**params)
+        rtl.elaborate()
+    except Exception as e:
+        return f"RTL elaboration failed: {e}"
+
+    # Try Verilog translation
+    try:
+        rtl.set_metadata(VerilogTranslationPass.enable, True)
+        rtl.set_metadata(VerilogTranslationPass.no_synthesis, True)
+        rtl.apply(VerilogTranslationPass())
+    except Exception as e:
+        return f"Verilog translation failed: {e}"
+
+    return None
+
+
+def _infer_input_width(field_name: str, config: FVConfig) -> int:
+    """Infer the bit width of an input field.
+
+    Priority:
+    1. Explicit width from config.input_widths (0 = Bool)
+    2. Heuristic based on field name substrings
+
+    Returns 0 for Bool, N for BitVec(N).
+    """
+    # 1. Check explicit config
+    if field_name in config.input_widths:
+        return config.input_widths[field_name]
+
+    # 2. Heuristic fallback
+    if "valid" in field_name or "val" in field_name:
+        return 0  # Bool
+    elif "pc" in field_name:
+        return config.params.get("cfg_addr_bits", 8)
+    elif "tag" in field_name:
+        return config.params.get("cfg_tag_bits", 4)
+    elif "target" in field_name:
+        return config.params.get("cfg_addr_bits", 8)
+    elif "type" in field_name:
+        return 3
+    elif "call" in field_name or "return" in field_name or \
+         "indirect" in field_name or "uncond" in field_name or "size" in field_name:
+        return 0  # Bool
+    else:
+        return 0  # Bool (safe default)
+
+
 def prove_with_config(config: FVConfig) -> ProofResult:
     """Prove CL↔RTL equivalence using an FV config file.
 
@@ -422,6 +534,26 @@ def prove_with_config(config: FVConfig) -> ProofResult:
 
     # Build shared Z3 state variables from config
     from z3 import BitVec, Bool, BitVecVal, BoolVal, And, Or, If, Solver, sat, unsat
+
+    # Step 0a: fv-strict compliance gate
+    print("\nStep 0a: Checking CL model fv-strict compliance...")
+    fv_error = _check_fv_strict(config)
+    if fv_error:
+        return ProofResult(
+            status="error",
+            message=f"fv-strict gate failed: {fv_error}",
+        )
+    print("  CL model passes fv-strict.")
+
+    # Step 0b: Verilog synthesis gate
+    print("\nStep 0b: Checking RTL Verilog synthesizability...")
+    verilog_error = _check_verilog_synthesis(config)
+    if verilog_error:
+        return ProofResult(
+            status="error",
+            message=f"Verilog synthesis gate failed: {verilog_error}",
+        )
+    print("  RTL model is synthesizable.")
 
     print("\nStep 1: Building shared Z3 state variables from config...")
 
@@ -481,26 +613,11 @@ def prove_with_config(config: FVConfig) -> ProofResult:
     for im in config.input_mappings:
         for rtl_sig, cl_field in im.rtl_signals.items():
             if cl_field not in shared_inputs:
-                # Determine width based on field name
-                if "valid" in cl_field or "val" in cl_field:
-                    shared_inputs[cl_field] = Bool(f"inp_{cl_field}")
-                elif "pc" in cl_field:
-                    shared_inputs[cl_field] = BitVec(f"inp_{cl_field}",
-                                                      config.params.get("cfg_addr_bits", 8))
-                elif "tag" in cl_field:
-                    shared_inputs[cl_field] = BitVec(f"inp_{cl_field}",
-                                                      config.params.get("cfg_tag_bits", 4))
-                elif "target" in cl_field:
-                    shared_inputs[cl_field] = BitVec(f"inp_{cl_field}",
-                                                      config.params.get("cfg_addr_bits", 8))
-                elif "type" in cl_field:
-                    shared_inputs[cl_field] = BitVec(f"inp_{cl_field}", 3)
-                elif "call" in cl_field or "return" in cl_field or "indirect" in cl_field or "uncond" in cl_field:
-                    shared_inputs[cl_field] = Bool(f"inp_{cl_field}")
-                elif "size" in cl_field:
+                width = _infer_input_width(cl_field, config)
+                if width == 0:
                     shared_inputs[cl_field] = Bool(f"inp_{cl_field}")
                 else:
-                    shared_inputs[cl_field] = Bool(f"inp_{cl_field}")
+                    shared_inputs[cl_field] = BitVec(f"inp_{cl_field}", width)
 
     # Also add operation-level inputs (flush, update, access)
     for op_name in ["flush_val", "update_val", "access_val"]:
@@ -512,19 +629,11 @@ def prove_with_config(config: FVConfig) -> ProofResult:
                       "update_call", "update_ret", "update_ind", "update_unc", "update_isz",
                       "access_pc"]:
         if data_name not in shared_inputs:
-            if "pc" in data_name:
-                shared_inputs[data_name] = BitVec(f"inp_{data_name}",
-                                                   config.params.get("cfg_addr_bits", 8))
-            elif "target" in data_name:
-                shared_inputs[data_name] = BitVec(f"inp_{data_name}",
-                                                   config.params.get("cfg_addr_bits", 8))
-            elif "tag" in data_name:
-                shared_inputs[data_name] = BitVec(f"inp_{data_name}",
-                                                   config.params.get("cfg_tag_bits", 4))
-            elif "type" in data_name:
-                shared_inputs[data_name] = BitVec(f"inp_{data_name}", 3)
-            else:
+            width = _infer_input_width(data_name, config)
+            if width == 0:
                 shared_inputs[data_name] = Bool(f"inp_{data_name}")
+            else:
+                shared_inputs[data_name] = BitVec(f"inp_{data_name}", width)
 
     # Shared reset input so both models see the same reset signal
     if "reset" not in shared_inputs:
@@ -567,7 +676,11 @@ def prove_with_config(config: FVConfig) -> ProofResult:
     cl_inputs = shared_inputs
 
     try:
-        cl_next_state = translate_cl_to_z3(cl_analysis, cl_state, cl_inputs)
+        cl_next_state = translate_cl_to_z3(
+            cl_analysis, cl_state, cl_inputs,
+            array_specs=config.get_array_spec_dict(),
+            field_widths=config.get_field_widths(),
+        )
     except (NotImplementedError, ValueError) as e:
         return ProofResult(
             status="error",

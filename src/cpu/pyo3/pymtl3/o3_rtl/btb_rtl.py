@@ -192,10 +192,12 @@ class BTBRTL(Component):
             s.flush_rdy @= Bits1(1)
 
             # Priority MUX: check each set/way for a hit.
-            # Iterate from high way index down to 0 so the lowest-indexed
-            # matching way wins (matches CL _find_way order).
+            # Iterate forward; use assoc-1-way_idx so the lowest-indexed
+            # matching way is assigned LAST (last writer wins in @update).
+            # This matches CL _find_way first-match semantics.
             for set_idx in range(s.num_sets):
-                for way in range(s.assoc - 1, -1, -1):
+                for way_idx in range(s.assoc):
+                    way = s.assoc - 1 - way_idx
                     entry = s.entries[set_idx][way]
                     is_this_set = (s.access_set_idx == SetBitsType(set_idx))
                     tag_match = entry.valid & (entry.tag == s.access_tag)

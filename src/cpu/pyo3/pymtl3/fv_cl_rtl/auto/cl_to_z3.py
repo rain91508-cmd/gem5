@@ -48,6 +48,11 @@ class CLAnalysis:
     update_ff_ast: Optional[ast.FunctionDef]
     update_once_asts: List[ast.FunctionDef]
     callee_method_asts: Dict[str, ast.FunctionDef]  # method_name → AST
+    class_method_asts: Dict[str, ast.FunctionDef] = field(
+        default_factory=dict)  # class-level helper methods → AST
+    helper_asts: Dict[str, ast.FunctionDef] = field(
+        default_factory=dict)  # all inlinable helpers (class + construct-internal)
+    entry_fields: List[str] = field(default_factory=list)  # dataclass field names for entries
 
 
 def analyze_cl_model(model_class) -> CLAnalysis:
@@ -169,6 +174,42 @@ def analyze_cl_model(model_class) -> CLAnalysis:
     # Input vars = pending vars (they represent the inputs)
     input_vars = dict(pending_vars)
 
+    # Collect construct-internal function definitions (e.g. _make_entry,
+    # _make_empty_entry) — these are inlined by the visitor when resolving
+    # bare-name calls.
+    helper_asts = {}
+    for node in ast.walk(construct_tree):
+        if isinstance(node, ast.FunctionDef):
+            helper_asts[node.name] = node
+
+    # Extract class-level methods (e.g. _index, _tag, _find_way) by parsing
+    # the full class source.  These are inlined when resolving s.method() calls.
+    import textwrap
+    class_src = textwrap.dedent(inspect.getsource(model_class))
+    class_tree = ast.parse(class_src)
+    for node in ast.walk(class_tree):
+        if isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name != "construct":
+                    helper_asts[item.name] = item
+
+    # Derive entry field names from the _make_entry construct-internal function
+    # parameter list (the canonical field order for the entry dataclass).
+    entry_fields = []
+    for node in ast.walk(construct_tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "_make_entry":
+            entry_fields = [arg.arg for arg in node.args.args]
+            break
+    if not entry_fields:
+        # Fallback: try BTBEntry-like dataclass in the module
+        import dataclasses as _dc
+        module = inspect.getmodule(model_class)
+        if module:
+            for _name, _obj in inspect.getmembers(module):
+                if _dc.is_dataclass(_obj) and "Entry" in _name:
+                    entry_fields = [f.name for f in _dc.fields(_obj)]
+                    break
+
     return CLAnalysis(
         model_name=model_name,
         config_params=config_params,
@@ -180,6 +221,8 @@ def analyze_cl_model(model_class) -> CLAnalysis:
         update_ff_ast=update_ff_ast,
         update_once_asts=update_once_asts,
         callee_method_asts=callee_method_asts,
+        helper_asts=helper_asts,
+        entry_fields=entry_fields,
     )
 
 
@@ -305,16 +348,13 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
     @update_once reads state and writes _next in the same pass.
     """
 
-    # BTBEntry dataclass field names
-    ENTRY_FIELDS = ["valid", "tag", "target", "branch_type", "is_call",
-                    "is_return", "is_indirect", "is_uncond", "inst_size"]
-    BOOL_FIELDS = {"valid", "is_call", "is_return", "is_indirect",
-                   "is_uncond", "inst_size"}
-
     def __init__(self, state_vars, input_vars, config_params,
-                 helper_asts=None, array_specs=None):
+                 helper_asts=None, array_specs=None, field_widths=None):
         super().__init__(state_vars, input_vars, config_params, helper_asts,
-                         array_specs=array_specs)
+                         array_specs=array_specs, field_widths=field_widths)
+        # Return/break tracking for helper inlining
+        self._helper_returned = False
+        self._helper_return_value = None
         self._build_flat_vars()
 
     # --------------------------------------------------
@@ -371,6 +411,22 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         cfg["way_bits"] = max(1, (cfg_assoc - 1).bit_length())
         cfg["lru_bits"] = max(1, (cfg_assoc - 1).bit_length())
 
+    def _infer_field_width(self, field_name: str) -> int:
+        """Infer bit width for a field name (0 = Bool)."""
+        if field_name == "valid" or field_name.startswith("is_") or \
+           field_name == "inst_size":
+            return 0  # Bool
+        elif field_name == "tag":
+            return self.config.get("cfg_tag_bits", 4)
+        elif field_name == "target":
+            return self.config.get("cfg_addr_bits", 8)
+        elif field_name == "branch_type":
+            return 3
+        elif field_name == "way":
+            return max(1, (self.config.get("cfg_assoc", 2) - 1).bit_length())
+        else:
+            return 8  # Default
+
     def _build_flat_vars(self):
         """Create flat Z3 variables for entries and lru arrays.
 
@@ -390,42 +446,38 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         cfg_addr_bits = cfg.get("cfg_addr_bits", 8)
         lru_bits = max(1, (cfg_assoc - 1).bit_length())
 
-        # Populate field_widths for parent's subscript read handlers
-        for f in self.ENTRY_FIELDS:
-            if f in self.BOOL_FIELDS:
-                self.field_widths[f] = 0  # Bool
-            elif f == "tag":
-                self.field_widths[f] = cfg_tag_bits
-            elif f == "target":
-                self.field_widths[f] = cfg_addr_bits
-            elif f == "branch_type":
-                self.field_widths[f] = 3
-        self.field_widths["way"] = lru_bits
+        # Derive entry fields from array_specs (set by the prover from FV config)
+        entries_spec = self.array_specs.get("entries")
+        if entries_spec:
+            entry_fields = entries_spec[2]
+        else:
+            entry_fields = ["valid", "tag", "target", "branch_type",
+                            "is_call", "is_return", "is_indirect", "is_uncond",
+                            "inst_size"]
+            self.array_specs["entries"] = (cfg_num_sets, cfg_assoc,
+                                           list(entry_fields))
 
-        # Ensure entries is in array_specs with correct dimensions
-        self.array_specs["entries"] = (cfg_num_sets, cfg_assoc,
-                                       list(self.ENTRY_FIELDS))
+        # Populate field_widths for parent's subscript read handlers
+        for f in entry_fields:
+            if f not in self.field_widths:
+                self.field_widths[f] = self._infer_field_width(f)
+        self.field_widths.setdefault("way", lru_bits)
 
         def _make_var(name, field_name, prefix):
             """Create a Z3 variable with the right sort for a field."""
             full_name = f"{prefix}_{name}"
-            if field_name in self.BOOL_FIELDS:
+            width = self.field_widths.get(field_name, 8)
+            if width == 0:
                 return Bool(f"cl_{full_name}")
-            elif field_name == "tag":
-                return BitVec(f"cl_{full_name}", cfg_tag_bits)
-            elif field_name == "target":
-                return BitVec(f"cl_{full_name}", cfg_addr_bits)
-            elif field_name == "branch_type":
-                return BitVec(f"cl_{full_name}", 3)
             else:
-                return BitVec(f"cl_{full_name}", 8)
+                return BitVec(f"cl_{full_name}", width)
 
         # Create entries flat vars (state + next)
         # Reuse state vars already provided by the prover; only create
         # fresh variables for the intermediate _next_* arrays.
         for i in range(cfg_num_sets):
             for j in range(cfg_assoc):
-                for field_name in self.ENTRY_FIELDS:
+                for field_name in entry_fields:
                     # State variable
                     sname = f"entries_{i}_{j}_{field_name}"
                     if sname not in self.state:
@@ -554,8 +606,10 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
     def _write_lru_alias_pos(self, alias: ArrayAlias, pos: Any, value: Any):
         """Write through a local LRU alias to the underlying _next_lru array.
 
-        Updates both the alias's local shadow and next_state for every concrete
-        set, guarded by the (possibly symbolic) set index.
+        Updates next_state for every concrete set, guarded by the (possibly
+        symbolic) set index.  Does NOT cache in alias.local — this ensures
+        visit_If's save/restore of next_state correctly isolates writes
+        between if-body and else-body during helper inlining.
         """
         base_name = alias.base_name
         set_idx = alias.index
@@ -565,9 +619,6 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         if isinstance(pos, int) and pos < 0:
             cfg_assoc = self.config.get("cfg_assoc", 2)
             pos = cfg_assoc + pos
-
-        # Update alias shadow
-        alias.local[pos] = value
 
         # Update next_state for each concrete set conditionally
         for s in range(cfg_num_sets):
@@ -579,6 +630,15 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                     new_val = BitVecVal(value, lru_bits)
                 else:
                     new_val = value
+                    # Coerce to lru_bits if BitVec width differs
+                    if hasattr(new_val, 'sort') and \
+                       new_val.sort().name() == 'bv' and \
+                       new_val.sort().size() != lru_bits:
+                        if new_val.sort().size() > lru_bits:
+                            new_val = Extract(lru_bits - 1, 0, new_val)
+                        else:
+                            new_val = ZeroExt(lru_bits - new_val.sort().size(),
+                                            new_val)
                 self.next_state[flat_name] = If(cond, new_val, old_val)
 
     # --------------------------------------------------
@@ -651,12 +711,239 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         return False
 
     def visit_Return(self, node: ast.Return):
-        """Handle return statements — no-op.
+        """Handle return statements during helper inlining.
 
-        Returns are eliminated by _eliminate_returns preprocessing.
-        Any remaining returns (e.g., inside loops) are ignored.
+        When inlining a helper, return sets the return value and marks
+        that the helper has returned.  Outside of inlining, returns are
+        eliminated by _eliminate_returns preprocessing and are no-ops.
         """
-        pass
+        if self._inlining_stack:
+            if node.value is not None:
+                val = self._resolve_expr(node.value)
+                # Coerce Python ints to Z3 BitVec for proper If() merging
+                if isinstance(val, int) and not isinstance(val, bool):
+                    width = max(8, val.bit_length() + 1)
+                    val = BitVecVal(val, width)
+                self._helper_return_value = val
+            self._helper_returned = True
+
+    def visit_Break(self, node: ast.Break):
+        """Handle break inside inlined helper loops.
+
+        Sets the _loop_broken flag so visit_For's post-iteration merge
+        can guard subsequent iterations.
+        """
+        self.config['_loop_broken'] = BoolVal(True)
+
+    def visit_For(self, node: ast.For):
+        """Override to support break/return inside loops during helper inlining.
+
+        When not inlining a helper, defers to the parent's unrolling.
+        When inlining, unrolls with post-iteration state merging to handle
+        conditional returns (first-match) and breaks.
+        """
+        if not self._inlining_stack:
+            return super().visit_For(node)
+
+        # Parse range() arguments
+        if not isinstance(node.iter, ast.Call) or \
+           not isinstance(node.iter.func, ast.Name) or \
+           node.iter.func.id != "range":
+            raise NotImplementedError("Only range() loops supported")
+
+        args = [self._resolve_expr(a) for a in node.iter.args]
+        if len(args) == 1:
+            start, stop, step = 0, args[0], 1
+        elif len(args) == 2:
+            start, stop, step = args[0], args[1], 1
+        elif len(args) == 3:
+            start, stop, step = args[0], args[1], args[2]
+        else:
+            raise NotImplementedError("range() with >3 args")
+
+        loop_var = node.target.id
+        saved_loop_var = self.config.get(loop_var)
+
+        # Check if loop body contains break or return
+        has_break = any(isinstance(n, ast.Break) for n in ast.walk(node))
+        has_return = any(isinstance(n, ast.Return) for n in ast.walk(node))
+        needs_merge = has_break or has_return
+
+        if needs_merge:
+            # Use post-iteration merging to handle break/return
+            saved_broken = self.config.get('_loop_broken')
+            if has_break:
+                self.config['_loop_broken'] = BoolVal(False)
+
+            for i in range(start, stop, step):
+                # Save pre-iteration state
+                pre_state = dict(self.next_state)
+                pre_config = dict(self.config)
+                pre_returned = self._helper_returned
+                pre_return_value = self._helper_return_value
+
+                self.config[loop_var] = i
+                for stmt in node.body:
+                    self.visit(stmt)
+
+                # Build guard: if returned or broken before this iteration,
+                # undo this iteration's changes
+                from z3 import BoolVal as _BV
+                guard_parts = []
+                if pre_returned:
+                    guard_parts.append(BoolVal(True))
+                elif has_return:
+                    guard_parts.append(pre_config.get('_helper_returned', _BV(False)))
+                if has_break:
+                    guard_parts.append(pre_config.get('_loop_broken', _BV(False)))
+
+                if len(guard_parts) == 1:
+                    pre_guard = guard_parts[0]
+                elif len(guard_parts) == 2:
+                    pre_guard = Or(*guard_parts)
+                else:
+                    pre_guard = BoolVal(False)
+
+                # Merge next_state: if guarded, keep pre-iteration values
+                for k in list(self.next_state.keys()):
+                    if k in pre_state:
+                        old = pre_state[k]
+                        new = self.next_state[k]
+                        if id(old) != id(new):
+                            try:
+                                if hasattr(old, 'sort') or hasattr(new, 'sort'):
+                                    cv, ov = self._coerce_pair(new, old)
+                                    self.next_state[k] = If(pre_guard, ov, cv)
+                            except Exception:
+                                pass
+
+                # Merge config keys that are Z3 expressions and changed
+                for k in list(self.config.keys()):
+                    if k == loop_var:
+                        continue
+                    pre_val = pre_config.get(k)
+                    post_val = self.config.get(k)
+                    if pre_val is None or post_val is None:
+                        continue
+                    if id(pre_val) == id(post_val):
+                        continue
+                    if not (hasattr(pre_val, 'sort') or hasattr(post_val, 'sort')):
+                        continue
+                    try:
+                        cv, ov = self._coerce_pair(post_val, pre_val)
+                        self.config[k] = If(pre_guard, ov, cv)
+                    except Exception:
+                        pass
+
+            # Restore _loop_broken
+            if has_break:
+                if saved_broken is not None:
+                    self.config['_loop_broken'] = saved_broken
+                elif '_loop_broken' in self.config:
+                    del self.config['_loop_broken']
+        else:
+            # Simple unrolling (no break/return in loop body)
+            for i in range(start, stop, step):
+                self.config[loop_var] = i
+                for stmt in node.body:
+                    self.visit(stmt)
+
+        # Restore loop var
+        if saved_loop_var is not None:
+            self.config[loop_var] = saved_loop_var
+        elif loop_var in self.config:
+            del self.config[loop_var]
+
+    # --------------------------------------------------
+    # Helper inlining (extends parent's _inline_helper)
+    # --------------------------------------------------
+
+    def _inline_helper(self, func_name: str, call_node: ast.Call) -> Any:
+        """Inline a helper by visiting its body statements.
+
+        Handles:
+        - Simple return: return expr
+        - If/else with returns (via visit_If + config merge)
+        - Loops with conditional returns (first-match, via visit_For
+          post-iteration merge)
+        - Void methods with side effects on s.* (e.g. _mru_update_next)
+        - Break inside loops (via _loop_broken flag + post-iteration merge)
+        """
+        if func_name in self._inlining_stack:
+            raise NotImplementedError(f"Recursive helper: {func_name}")
+
+        helper_ast = self.helper_asts[func_name]
+        params = [arg.arg for arg in helper_ast.args.args if arg.arg != "s"]
+
+        # Bind arguments to parameters
+        saved_config = {}
+        for param_name, arg_node in zip(params, call_node.args):
+            arg_value = self._resolve_expr(arg_node)
+            saved_config[param_name] = self.config.get(param_name)
+            self.config[param_name] = arg_value
+
+        # Find default return value (last return in body, for initialization)
+        default_return_value = None
+        for stmt in reversed(helper_ast.body):
+            if isinstance(stmt, ast.Return):
+                if stmt.value is not None:
+                    try:
+                        default_return_value = self._resolve_expr(stmt.value)
+                        if isinstance(default_return_value, int) and \
+                           not isinstance(default_return_value, bool):
+                            width = max(8, default_return_value.bit_length() + 1)
+                            default_return_value = BitVecVal(
+                                default_return_value, width)
+                    except Exception:
+                        pass
+                break
+
+        # Set up return tracking
+        saved_returned = self._helper_returned
+        saved_return_value = self._helper_return_value
+        self._helper_returned = False
+        self._helper_return_value = default_return_value
+
+        self._inlining_stack.append(func_name)
+        try:
+            # Eliminate top-level early returns (convert to if/else)
+            body = self._eliminate_returns(helper_ast.body)
+            for stmt in body:
+                if self._helper_returned:
+                    break
+                if isinstance(stmt, ast.Return):
+                    if stmt.value is not None:
+                        val = self._resolve_expr(stmt.value)
+                        if isinstance(val, int) and not isinstance(val, bool):
+                            width = max(8, val.bit_length() + 1)
+                            val = BitVecVal(val, width)
+                        self._helper_return_value = val
+                    self._helper_returned = True
+                    break
+                # Skip docstrings
+                if isinstance(stmt, ast.Expr) and \
+                   isinstance(stmt.value, ast.Constant) and \
+                   isinstance(stmt.value.value, str):
+                    continue
+                self.visit(stmt)
+
+            result = self._helper_return_value
+        finally:
+            self._inlining_stack.pop()
+            self._helper_returned = saved_returned
+            self._helper_return_value = saved_return_value
+            # Restore config
+            for param_name in params:
+                if saved_config[param_name] is not None:
+                    self.config[param_name] = saved_config[param_name]
+                elif param_name in self.config:
+                    del self.config[param_name]
+
+        if result is None and not any(
+                isinstance(n, ast.Return) for n in ast.walk(helper_ast)):
+            # Void method — no return value expected
+            return None
+        return result
 
     # --------------------------------------------------
     # Assignment handling (Python = instead of <<=)
@@ -770,7 +1057,7 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         if isinstance(val, bool):
             return BoolVal(val)
         if isinstance(val, int):
-            if field_name in self.BOOL_FIELDS:
+            if self.field_widths.get(field_name, 8) == 0:
                 return BoolVal(val != 0)
             width = self.field_widths.get(field_name, 8)
             return BitVecVal(val, width)
@@ -778,7 +1065,7 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
 
     def _default_field_value(self, field_name):
         """Get the default (zero) Z3 value for a field."""
-        if field_name in self.BOOL_FIELDS:
+        if self.field_widths.get(field_name, 8) == 0:
             return BoolVal(False)
         width = self.field_widths.get(field_name, 8)
         return BitVecVal(0, width)
@@ -864,9 +1151,7 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                         _set_pos_value(pos, z3_var)
                 elif isinstance(src, ArrayAlias):
                     for pos in range(cfg_assoc):
-                        val = src.local.get(pos)
-                        if val is None:
-                            val = self._read_lru_pos(src.base_name, src.index, pos)
+                        val = self._read_lru_pos(src.base_name, src.index, pos)
                         _set_pos_value(pos, val)
                 return
 
@@ -899,7 +1184,9 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         if spec is None:
             cfg_assoc = self.config.get("cfg_assoc", 2)
             cfg_num_sets = self.config.get("cfg_num_sets", 2)
-            spec = (cfg_num_sets, cfg_assoc, list(self.ENTRY_FIELDS))
+            entries_spec = self.array_specs.get("entries")
+            fallback_fields = entries_spec[2] if entries_spec else []
+            spec = (cfg_num_sets, cfg_assoc, fallback_fields)
 
         dim1, dim2, fields = spec
 
@@ -992,6 +1279,11 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         - s._pending_flush → flush_val input
         - s._pending_update → dict of field → input var (BTBUpdateReq dataclass)
         - s._pending_mru_update → dict of set_idx/way → input var (tuple)
+
+        NOTE: The pending→input mappings below are inherently model-specific.
+        In the future, these should be config-driven (built from the FV config's
+        input_mappings).  For now, they handle the BTB CL model's pending
+        variable patterns.
         """
         if not isinstance(node.value, ast.Name) or node.value.id != "s":
             return super()._resolve_s_attr(node)
@@ -1124,14 +1416,47 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         if isinstance(node, ast.Compare):
             if len(node.ops) == 1 and isinstance(node.ops[0], (ast.Is, ast.IsNot)):
                 return self._resolve_is_none(node)
+            # For == and != comparisons, coerce BitVec sorts before comparing.
+            # This handles cases where a helper returns a full-width BitVec
+            # (e.g. _tag returns BitVec(8)) but is compared with a narrower
+            # field (e.g. entry.tag is BitVec(4)).
+            if len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
+                left = self._resolve_expr(node.left)
+                right = self._resolve_expr(node.comparators[0])
+                left, right = self._coerce_compare_pair(left, right)
+                if isinstance(node.ops[0], ast.Eq):
+                    return left == right
+                else:
+                    return left != right
 
         # Fall back to parent resolver (handles BinOp, UnaryOp, Compare,
         # BoolOp, Call, Constant, Name, etc.)
         return super()._resolve_expr(node)
 
+    def _coerce_compare_pair(self, left, right):
+        """Coerce a pair of Z3 BitVec values to compatible sorts for comparison.
+
+        When comparing BitVecs of different widths, truncates the wider one
+        to the narrower width (Extract low bits).  This matches Python's
+        value-based comparison semantics for integers.
+        """
+        # Normalize Python bools/ints to Z3
+        if isinstance(left, bool):
+            left = BoolVal(left)
+        if isinstance(right, bool):
+            right = BoolVal(right)
+        if hasattr(left, 'sort') and hasattr(right, 'sort'):
+            if left.sort().name() == 'bv' and right.sort().name() == 'bv':
+                if left.sort().size() != right.sort().size():
+                    min_size = min(left.sort().size(), right.sort().size())
+                    if left.sort().size() > min_size:
+                        left = Extract(min_size - 1, 0, left)
+                    if right.sort().size() > min_size:
+                        right = Extract(min_size - 1, 0, right)
+        return left, right
+
     def _resolve_is_none(self, node: ast.Compare):
         """Resolve 'x is None' and 'x is not None' checks.
-
         Maps pending variable None checks to input valid signals:
         - s._pending_update is not None → update_val input
         - s._pending_flush → flush_val input (it's a bool, not None-checkable)
@@ -1204,11 +1529,10 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
             alias = self.config.get(node.value.id)
             if isinstance(alias, ArrayAlias):
                 pos = self._resolve_subscript_index(node.slice)
-                if pos in alias.local:
-                    return alias.local[pos]
-                val = self._read_lru_pos(alias.base_name, alias.index, pos)
-                alias.local[pos] = val
-                return val
+                # Always read from next_state — don't use alias.local cache.
+                # This ensures visit_If's save/restore of next_state correctly
+                # isolates reads in the else-branch from if-branch writes.
+                return self._read_lru_pos(alias.base_name, alias.index, pos)
 
         # 2D subscript: s.xxx[idx1][idx2]
         if isinstance(node.value, ast.Subscript) and \
@@ -1270,7 +1594,7 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
             return val[field_name]
 
         # Fallback: create a symbolic variable
-        if field_name in self.BOOL_FIELDS:
+        if self.field_widths.get(field_name, 8) == 0:
             return Bool(f"sym_{var_name}_{field_name}")
         width = self.field_widths.get(field_name, 8)
         return BitVec(f"sym_{var_name}_{field_name}", width)
@@ -1280,196 +1604,104 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
     # --------------------------------------------------
 
     def _resolve_call(self, node: ast.Call):
-        """Extended call resolver for CL patterns.
+        """Generalized call resolver for CL patterns.
 
         Handles:
-        - s._index(pc) → compute set index from PC (shift + mask)
-        - s._tag(pc) → compute tag from PC (shift)
-        - s._find_way(set_idx, tag) → parallel tag compare, return way index
+        - math.log2(x) → concrete float (for _tag helper)
+        - s.method() → inlined from helper_asts (e.g. _index, _tag, _find_way)
         - _make_empty_entry() → all-zero entry dict
-        - _make_entry(valid=True, tag=x, ...) → dict of field→Z3 expr
-        - BTBEntry(...) → dict of field→Z3 expr
+        - _make_entry(...) / BTBEntry(...) → dict of field→Z3 expr
+        - bare-name functions → inlined from helper_asts (construct-internal)
         - list(x) → x (pass-through for expression contexts)
         Falls back to parent for other calls.
         """
-        # Handle s.method() calls (class methods like _index, _tag, _find_way)
+        # Handle math.log2(x) and similar math module calls
+        if isinstance(node.func, ast.Attribute) and \
+           isinstance(node.func.value, ast.Name) and \
+           node.func.value.id == "math":
+            args = [self._resolve_expr(a) for a in node.args]
+            if node.func.attr == "log2":
+                if isinstance(args[0], (int, float)):
+                    return math.log2(args[0])
+                raise NotImplementedError(
+                    f"math.log2 with non-constant argument")
+            raise NotImplementedError(
+                f"math.{node.func.attr} not supported")
+
+        # Handle s.method() calls — inline from helper_asts
         if isinstance(node.func, ast.Attribute) and \
            isinstance(node.func.value, ast.Name) and \
            node.func.value.id == "s":
             method_name = node.func.attr
-            args = [self._resolve_expr(a) for a in node.args]
+            if method_name in self.helper_asts:
+                return self._inline_helper(method_name, node)
 
-            if method_name == "_index":
-                # (pc >> inst_shift) % num_sets
-                pc = args[0]
-                inst_shift = self.config.get("cfg_inst_shift", 2)
-                num_sets = self.config.get("_cfg_num_sets",
-                                           self.config.get("cfg_num_sets", 2))
-                set_bits = max(1, (num_sets - 1).bit_length())
-                shifted = LShR(pc, inst_shift)
-                return Extract(set_bits - 1, 0, shifted)
-
-            elif method_name == "_tag":
-                # (pc >> inst_shift) >> log2(num_sets)
-                pc = args[0]
-                inst_shift = self.config.get("cfg_inst_shift", 2)
-                num_sets = self.config.get("_cfg_num_sets",
-                                           self.config.get("cfg_num_sets", 2))
-                tag_bits = self.config.get("cfg_tag_bits", 4)
-                set_shift = int(math.log2(num_sets))
-                shifted = LShR(pc, inst_shift)
-                return Extract(set_shift + tag_bits - 1, set_shift, shifted)
-
-            elif method_name == "_find_way":
-                # Parallel tag compare — return way index or cfg_assoc if not found.
-                # CL _find_way returns the *first* match (return inside loop),
-                # so later matches must be disabled by a found guard.
-                set_idx = args[0]
-                tag = args[1]
-                cfg_assoc = self.config.get("cfg_assoc", 2)
-                way_bits = max(1, cfg_assoc.bit_length())
-                found = BoolVal(False)
-                way = BitVecVal(cfg_assoc, way_bits)
-                for w in range(cfg_assoc):
-                    valid = self._read_entry_field(
-                        "entries", set_idx, w, "valid")
-                    entry_tag = self._read_entry_field(
-                        "entries", set_idx, w, "tag")
-                    match = And(valid, entry_tag == tag, Not(found))
-                    way = If(match, BitVecVal(w, way_bits), way)
-                    found = Or(found, match)
-                return way
-
-            elif method_name == "_find_way_next":
-                # Same as _find_way but reads from _next_entries.
-                # First-match semantics to match CL _find_way_next.
-                set_idx = args[0]
-                tag = args[1]
-                cfg_assoc = self.config.get("cfg_assoc", 2)
-                way_bits = max(1, cfg_assoc.bit_length())
-                import os
-                if os.environ.get("DEBUG_CL_FEC"):
-                    print(f"[_find_way_next] BEFORE read next_state has:")
-                    for k in sorted(self.next_state.keys()):
-                        if "_next_entries_1" in k and "tag" in k:
-                            print(f"    {k} = {self.next_state[k]}")
-                found = BoolVal(False)
-                way = BitVecVal(cfg_assoc, way_bits)
-                for w in range(cfg_assoc):
-                    valid = self._read_entry_field(
-                        "_next_entries", set_idx, w, "valid")
-                    entry_tag = self._read_entry_field(
-                        "_next_entries", set_idx, w, "tag")
-                    if os.environ.get("DEBUG_CL_FEC"):
-                        print(f"[_find_way_next] w={w} valid={valid} tag={entry_tag}")
-                    match = And(valid, entry_tag == tag, Not(found))
-                    way = If(match, BitVecVal(w, way_bits), way)
-                    found = Or(found, match)
-                result = way
-                # Store for debugging
-                self.config['_find_way_result'] = result
-                if os.environ.get("DEBUG_CL_FEC"):
-                    print(f"[_find_way_next] set_idx={set_idx} tag={tag}")
-                    print(f"[_find_way_next] found={found}")
-                    print(f"[_find_way_next] way_expr={way}")
-                    print(f"[_find_way_next] result={result}")
-                return result
-
-            elif method_name == "_mru_update_next":
-                # s._mru_update_next(set_idx, way) — shift LRU in _next_lru
-                # This modifies _next_lru in place — handled as a side effect
-                set_idx = args[0]
-                way = args[1]
-                import os
-                if os.environ.get("DEBUG_CL_FEC"):
-                    print(f"[_mru_update_next] set_idx={set_idx} way={way}")
-                cfg_assoc = self.config.get("cfg_assoc", 2)
-                cfg_num_sets = self.config.get("cfg_num_sets", 2)
-                lru_bits = self.config.get("lru_bits", 1)
-
-                # The way argument may be wider than lru_bits because the
-                # _find_way helper reserves an extra bit for the "not found"
-                # value (cfg_assoc).  When _mru_update_next is called we have
-                # already verified a hit, so the way is a valid index and
-                # safely truncates to lru_bits.
-                way_trunc = Extract(lru_bits - 1, 0, way)
-
-                # Build new_lru for each concrete set, then conditionally update
-                for s in range(cfg_num_sets):
-                    old_lru = [self.next_state.get(f"_next_lru_{s}_{pos}_way",
-                             self.state.get(f"_next_lru_{s}_{pos}_way",
-                             BitVecVal(pos, lru_bits))) for pos in range(cfg_assoc)]
-                    new_lru = list(old_lru)
-                    new_lru[0] = way_trunc
-                    for pos in range(1, cfg_assoc):
-                        is_target = (old_lru[pos] == way_trunc)
-                        new_lru[pos] = If(is_target, old_lru[pos - 1], old_lru[pos])
-                    cond = (set_idx == s)
-                    for pos in range(cfg_assoc):
-                        flat_name = f"_next_lru_{s}_{pos}_way"
-                        old_val = self.next_state.get(flat_name,
-                            self.state.get(flat_name, BitVecVal(pos, lru_bits)))
-                        self.next_state[flat_name] = If(cond, new_lru[pos], old_val)
-                return None  # Void method
-
+        # Handle bare-name calls
         if isinstance(node.func, ast.Name):
             func_name = node.func.id
 
             # _make_empty_entry() → all-zero entry dict
-            # Check BEFORE _make_ prefix match
             if func_name == "_make_empty_entry":
                 return self._make_empty_entry_dict()
 
             # Dataclass factory functions: _make_entry(...), BTBEntry(...)
-            if func_name.startswith("_make_") or func_name == "BTBEntry":
+            if func_name.startswith("_make_") or \
+               (func_name.endswith("Entry") and func_name[0].isupper()):
                 return self._resolve_dataclass_constructor(node)
 
             # list(x) — pass-through (used in expression contexts)
             if func_name == "list" and node.args:
                 return self._resolve_expr(node.args[0])
 
+            # int(x) — convert concrete values; pass Z3 expressions as-is
+            if func_name == "int" and node.args:
+                val = self._resolve_expr(node.args[0])
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    return int(val)
+                return val  # Z3 expression — int() is identity
+
+            # Try inlining from helper_asts (construct-internal functions)
+            if func_name in self.helper_asts:
+                return self._inline_helper(func_name, node)
+
         # Fall back to parent
         return super()._resolve_call(node)
 
     def _make_empty_entry_dict(self):
-        """Return an all-zero BTBEntry as a dict of field → Z3 value."""
-        cfg_tag_bits = self.config.get("cfg_tag_bits", 4)
-        cfg_addr_bits = self.config.get("cfg_addr_bits", 8)
-        return {
-            "valid": BoolVal(False),
-            "tag": BitVecVal(0, cfg_tag_bits),
-            "target": BitVecVal(0, cfg_addr_bits),
-            "branch_type": BitVecVal(0, 3),
-            "is_call": BoolVal(False),
-            "is_return": BoolVal(False),
-            "is_indirect": BoolVal(False),
-            "is_uncond": BoolVal(False),
-            "inst_size": BoolVal(False),
-        }
+        """Return an all-zero entry dict, with fields derived from array_specs."""
+        entries_spec = self.array_specs.get("entries", (0, 0, []))
+        fields = entries_spec[2]
+        result = {}
+        for f in fields:
+            result[f] = self._default_field_value(f)
+        return result
 
     def _resolve_dataclass_constructor(self, node: ast.Call):
         """Resolve _make_entry(valid=True, tag=x, ...) → dict of field→Z3 expr.
 
         Handles both keyword arguments (valid=True, tag=tag, ...) and
         positional arguments.  Missing fields are filled with defaults.
+        Field names are derived from array_specs.
         """
+        entries_spec = self.array_specs.get("entries", (0, 0, []))
+        fields = entries_spec[2]
         result = {}
 
         # Handle keyword arguments
         for kw in node.keywords:
-            if kw.arg in self.ENTRY_FIELDS:
+            if kw.arg in fields:
                 val = self._resolve_expr(kw.value)
                 result[kw.arg] = self._coerce_to_field(kw.arg, val)
 
         # Handle positional arguments (match by position)
         for i, arg in enumerate(node.args):
-            if i < len(self.ENTRY_FIELDS):
-                field_name = self.ENTRY_FIELDS[i]
+            if i < len(fields):
+                field_name = fields[i]
                 val = self._resolve_expr(arg)
                 result[field_name] = self._coerce_to_field(field_name, val)
 
         # Fill in missing fields with defaults
-        for field_name in self.ENTRY_FIELDS:
+        for field_name in fields:
             if field_name not in result:
                 result[field_name] = self._default_field_value(field_name)
 
@@ -1477,7 +1709,9 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
 
 
 def translate_cl_to_z3(analysis: CLAnalysis, state_vars: Dict[str, Any],
-                       input_vars: Dict[str, Any]) -> Dict[str, Any]:
+                       input_vars: Dict[str, Any],
+                       array_specs: Optional[Dict[str, Any]] = None,
+                       field_widths: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
     """Translate the CL model's effective transition to Z3.
 
     The CL model's effective transition per cycle is:
@@ -1512,22 +1746,40 @@ def translate_cl_to_z3(analysis: CLAnalysis, state_vars: Dict[str, Any],
 
     config = dict(analysis.config_params)
 
-    entry_fields = ["valid", "tag", "target", "branch_type", "is_call",
-                    "is_return", "is_indirect", "is_uncond", "inst_size"]
+    # Derive entry fields from analysis (extracted from _make_entry or dataclass)
+    entry_fields = analysis.entry_fields or [
+        "valid", "tag", "target", "branch_type", "is_call",
+        "is_return", "is_indirect", "is_uncond", "inst_size",
+    ]
 
     cfg_assoc = config.get("cfg_assoc") or config.get("_cfg_assoc") or 2
     cfg_num_entries = config.get("cfg_num_entries") or 4
     cfg_num_sets = (config.get("cfg_num_sets") or config.get("_cfg_num_sets")
                     or (cfg_num_entries // cfg_assoc))
 
-    array_specs = {
-        "entries": (cfg_num_sets, cfg_assoc, entry_fields),
-        "_next_entries": (cfg_num_sets, cfg_assoc, entry_fields),
-        "lru": (cfg_num_sets, cfg_assoc, ["way"]),
-        "_next_lru": (cfg_num_sets, cfg_assoc, ["way"]),
-    }
+    # Use caller-provided array_specs (from FV config) or build from analysis
+    if array_specs:
+        spec_dict = dict(array_specs)
+    else:
+        spec_dict = {
+            "entries": (cfg_num_sets, cfg_assoc, entry_fields),
+            "_next_entries": (cfg_num_sets, cfg_assoc, entry_fields),
+            "lru": (cfg_num_sets, cfg_assoc, ["way"]),
+            "_next_lru": (cfg_num_sets, cfg_assoc, ["way"]),
+        }
 
-    visitor = CLToZ3Visitor(state_vars, input_vars, config, array_specs=array_specs)
+    # Ensure _next_* variants mirror their committed counterparts
+    if "entries" in spec_dict and "_next_entries" not in spec_dict:
+        spec_dict["_next_entries"] = spec_dict["entries"]
+    if "lru" in spec_dict and "_next_lru" not in spec_dict:
+        spec_dict["_next_lru"] = spec_dict["lru"]
+
+    visitor = CLToZ3Visitor(
+        state_vars, input_vars, config,
+        helper_asts=analysis.helper_asts,
+        array_specs=spec_dict,
+        field_widths=field_widths,
+    )
 
     # ============================================================
     # Phase 1: Translate @update_once → compute _next_* from state + pending

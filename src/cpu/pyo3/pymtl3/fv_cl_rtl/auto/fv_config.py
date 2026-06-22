@@ -93,6 +93,10 @@ class FVConfig:
     # Optional: extra RTL state (pipeline registers not in CL)
     extra_rtl_state: List[str] = field(default_factory=list)
 
+    # Optional: explicit input field widths (field_name → bit width, 0 = Bool)
+    # If provided, used instead of heuristic name-based width inference
+    input_widths: Dict[str, int] = field(default_factory=dict)
+
     @classmethod
     def from_dict(cls, d: dict) -> "FVConfig":
         """Create FVConfig from a dictionary (e.g. from a Python config file)."""
@@ -115,6 +119,7 @@ class FVConfig:
             timeout_ms=d.get("timeout_ms", 30000),
             transition_func_path=d.get("transition_func_path"),
             extra_rtl_state=d.get("extra_rtl_state", []),
+            input_widths=d.get("input_widths", {}),
         )
 
     @classmethod

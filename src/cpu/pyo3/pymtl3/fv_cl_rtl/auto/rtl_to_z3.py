@@ -773,6 +773,16 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                 return left << right
             elif isinstance(op, ast.RShift):
                 return LShR(left, right) if isinstance(left, int) else left >> right
+            elif isinstance(op, ast.Mod):
+                if isinstance(left, int) and isinstance(right, int):
+                    return left % right
+                # For BitVec, use URem (unsigned modulo)
+                from z3 import URem
+                if isinstance(left, int) and hasattr(right, 'sort'):
+                    left = BitVecVal(left, right.sort().size())
+                if isinstance(right, int) and hasattr(left, 'sort'):
+                    right = BitVecVal(right, left.sort().size())
+                return URem(left, right)
             else:
                 raise NotImplementedError(f"BinOp: {type(op).__name__}")
 
