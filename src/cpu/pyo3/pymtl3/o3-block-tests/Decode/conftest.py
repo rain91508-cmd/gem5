@@ -74,6 +74,18 @@ import pytest
 from pymtl3 import DefaultPassGroup
 
 # ---------------------------------------------------------------------------
+# Prevent global state leakage between tests (Pitfall 5)
+# Clears linecache, reseeds random, and collects stale greenlet references.
+# Without this, tests that pass in isolation may fail when run in the suite.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def reset_pymtl3_test_state():
+    from pymtl3.dsl.Component import Component
+    Component.reset_test_state()
+
+# ---------------------------------------------------------------------------
 # Test helpers
 # ---------------------------------------------------------------------------
 
