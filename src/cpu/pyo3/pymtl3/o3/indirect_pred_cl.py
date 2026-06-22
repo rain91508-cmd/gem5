@@ -128,6 +128,8 @@ class SimpleIndirectPredictorCL(Component):
         s.inst_shift = cfg_inst_shift
         s.num_threads = cfg_num_threads
         s.hist_depth = cfg_hist_depth
+        s._cfg_assoc = cfg_assoc
+        s._cfg_num_threads = cfg_num_threads
 
         # Derived parameters
         s.num_sets = s.num_entries // s.assoc
@@ -140,6 +142,7 @@ class SimpleIndirectPredictorCL(Component):
             (s.num_sets - 1).bit_length() if s.num_sets > 1 else 0
         )
 
+        s._cfg_num_sets = s.num_sets
         s._cfg_index_mask = s.num_sets - 1
         s._cfg_tag_mask = (1 << cfg_tag_bits) - 1
         s._cfg_ghr_mask = (1 << cfg_ghr_width) - 1
@@ -236,7 +239,7 @@ class SimpleIndirectPredictorCL(Component):
             # Search the set for a matching tag (indexed loop per R23 rule)
             hit = False
             target = 0
-            for way_idx in range(s.assoc):
+            for way_idx in range(s._cfg_assoc):
                 way = s.target_cache[set_idx][way_idx]
                 if way.valid and way.tag == tag:
                     hit = True
@@ -361,15 +364,15 @@ class SimpleIndirectPredictorCL(Component):
         def up_ipred_ff():
             if s.reset:
                 # Reset target cache
-                for set_idx in range(s.num_sets):
-                    for way_idx in range(s.assoc):
+                for set_idx in range(s._cfg_num_sets):
+                    for way_idx in range(s._cfg_assoc):
                         s.target_cache[set_idx][way_idx] = _make_target_entry()
                 # Reset LRU
-                for set_idx in range(s.num_sets):
-                    for way_idx in range(s.assoc):
+                for set_idx in range(s._cfg_num_sets):
+                    for way_idx in range(s._cfg_assoc):
                         s.lru[set_idx][way_idx] = 0
                 # Reset per-thread GHR and path history
-                for tid in range(s.num_threads):
+                for tid in range(s._cfg_num_threads):
                     s.ghr[tid] = 0
                     s.path_hist[tid] = 0
                 # Clear pending updates
@@ -516,7 +519,7 @@ class SimpleIndirectPredictorCL(Component):
 
         # Check for a matching valid entry
         # Parallel scan: OK for small assoc (typically 2-4 ways)
-        for i in range(len(ways)):
+        for i in range(s._cfg_assoc):
             way = ways[i]
             if way.valid and way.tag == tag:
                 way.target = target
@@ -526,7 +529,7 @@ class SimpleIndirectPredictorCL(Component):
 
         # Find an invalid way
         # Parallel scan: OK for small assoc (typically 2-4 ways)
-        for i in range(len(ways)):
+        for i in range(s._cfg_assoc):
             way = ways[i]
             if not way.valid:
                 way.valid = True
@@ -548,7 +551,7 @@ class SimpleIndirectPredictorCL(Component):
         Parallel scan: OK for small assoc (typically 2-4 ways).
         """
         s.lru[set_idx][way_idx] = 0
-        for i in range(s.assoc):
+        for i in range(s._cfg_assoc):
             if i != way_idx:
                 s.lru[set_idx][i] += 1
 
@@ -559,7 +562,7 @@ class SimpleIndirectPredictorCL(Component):
         """
         max_lru = -1
         lru_way = 0
-        for i in range(s.assoc):
+        for i in range(s._cfg_assoc):
             if s.lru[set_idx][i] > max_lru:
                 max_lru = s.lru[set_idx][i]
                 lru_way = i

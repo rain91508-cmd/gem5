@@ -96,8 +96,13 @@ class GshareCL(Component):
         s.cfg_num_threads = cfg_num_threads
         s.cfg_hist_depth = cfg_hist_depth
 
+        # Private copies for range() bounds (R_FV02 safety)
+        s._cfg_num_counters = cfg_num_counters
+        s._cfg_num_threads = cfg_num_threads
+
         if cfg_max_pending_updates is None:
             cfg_max_pending_updates = cfg_hist_depth + 4
+        s._cfg_max_pending_updates = cfg_max_pending_updates
 
         # --- Internal state ---
         s.counters = [0] * cfg_num_counters
@@ -344,9 +349,9 @@ class GshareCL(Component):
             to _next_*.  @update_ff commits _next_* → state_* next cycle.
             """
             # 1. Initialise _next_* from committed state
-            for i in range(s.cfg_num_counters):
+            for i in range(s._cfg_num_counters):
                 s._next_counters[i] = s.counters[i]
-            for tid in range(s.cfg_num_threads):
+            for tid in range(s._cfg_num_threads):
                 s._next_ghr[tid] = s.ghr[tid]
 
             # 2. Process all pending operations in order: update_hist →
@@ -355,16 +360,19 @@ class GshareCL(Component):
             # the restored GHR, and train(squashed=False) trains the
             # predictor using the predict-time checkpoint GHR and then
             # replays the actual outcome.
-            for i in range(s._pending_update_hist_count):
-                s._do_update_hist(s._pending_update_hist_req[i])
+            for i in range(s._cfg_max_pending_updates):
+                if i < s._pending_update_hist_count:
+                    s._do_update_hist(s._pending_update_hist_req[i])
             s._pending_update_hist_count = 0
 
-            for i in range(s._pending_squash_to_count):
-                s._do_squash_to(s._pending_squash_to_req[i], i)
+            for i in range(s._cfg_max_pending_updates):
+                if i < s._pending_squash_to_count:
+                    s._do_squash_to(s._pending_squash_to_req[i], i)
             s._pending_squash_to_count = 0
 
-            for i in range(s._pending_train_count):
-                s._do_train(s._pending_train_req[i], i)
+            for i in range(s._cfg_max_pending_updates):
+                if i < s._pending_train_count:
+                    s._do_train(s._pending_train_req[i], i)
             s._pending_train_count = 0
 
         s.up_process = up_process
@@ -387,18 +395,18 @@ class GshareCL(Component):
             Layer 5: no interface calls, no complex logic.
             """
             if s.reset:
-                for i in range(s.cfg_num_counters):
+                for i in range(s._cfg_num_counters):
                     s.counters[i] = 0
-                for tid in range(s.cfg_num_threads):
+                for tid in range(s._cfg_num_threads):
                     s.ghr[tid] = 0
                 s._pending_update_hist_count = 0
                 s._pending_train_count = 0
                 s._pending_squash_to_count = 0
             else:
                 # Commit _next_* → state_*
-                for i in range(s.cfg_num_counters):
+                for i in range(s._cfg_num_counters):
                     s.counters[i] = s._next_counters[i]
-                for tid in range(s.cfg_num_threads):
+                for tid in range(s._cfg_num_threads):
                     s.ghr[tid] = s._next_ghr[tid]
                 # NOTE: Layer 5 (@update_ff) MUST NOT clear pending counts here.
                 # Layer 4 (@update_once) already handles clearing them

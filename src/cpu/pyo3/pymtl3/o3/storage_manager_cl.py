@@ -261,17 +261,20 @@ class StorageManagerCL(Component):
             per valid slot.
             """
             # Check pending allocs
-            for i in range(s._pending_pa_count):
-                if s._pending_pa_idx[i] == idx:
-                    return True
+            for i in range(s._cfg_max_allocs):
+                if i < s._pending_pa_count:
+                    if s._pending_pa_idx[i] == idx:
+                        return True
             # Check pending inserts
-            for i in range(s._pending_pi_count):
-                if s._pending_pi_idx[i] == idx:
-                    return True
+            for i in range(s._cfg_max_inserts):
+                if i < s._pending_pi_count:
+                    if s._pending_pi_idx[i] == idx:
+                        return True
             # Check pending push_backs
-            for i in range(s._pending_pb_count):
-                if s._pending_pb_idx[i] == idx:
-                    return True
+            for i in range(s._cfg_max_allocs):
+                if i < s._pending_pb_count:
+                    if s._pending_pb_idx[i] == idx:
+                        return True
             return False
 
         s._is_reserved = _is_reserved
@@ -338,283 +341,317 @@ class StorageManagerCL(Component):
             execute pop_fronts -> execute clears -> execute resets.
             """
             # --- Step 0a: Cancel pending push_backs for squashed threads ---
-            for si in range(s._pending_ps_count):
-                squashed_tid = s._pending_ps_tid[si]
-                new_pb_count = 0
-                for bi in range(s._pending_pb_count):
-                    if s._pending_pb_tid[bi] == squashed_tid:
-                        # Clear the pending push_back slot
-                        s._pending_pb_idx[bi] = s.INVALID
-                        s._pending_pb_data[bi] = None
-                    else:
-                        if new_pb_count != bi:
-                            s._pending_pb_tid[new_pb_count] = s._pending_pb_tid[bi]
-                            s._pending_pb_idx[new_pb_count] = s._pending_pb_idx[bi]
-                            s._pending_pb_data[new_pb_count] = s._pending_pb_data[bi]
-                        new_pb_count += 1
-                s._pending_pb_count = new_pb_count
+            for si in range(s._cfg_max_squashes):
+                if si < s._pending_ps_count:
+                    squashed_tid = s._pending_ps_tid[si]
+                    new_pb_count = 0
+                    for bi in range(s._cfg_max_allocs):
+                        if bi < s._pending_pb_count:
+                            if s._pending_pb_tid[bi] == squashed_tid:
+                                # Clear the pending push_back slot
+                                s._pending_pb_idx[bi] = s.INVALID
+                                s._pending_pb_data[bi] = None
+                            else:
+                                if new_pb_count != bi:
+                                    s._pending_pb_tid[new_pb_count] = s._pending_pb_tid[bi]
+                                    s._pending_pb_idx[new_pb_count] = s._pending_pb_idx[bi]
+                                    s._pending_pb_data[new_pb_count] = s._pending_pb_data[bi]
+                                new_pb_count += 1
+                    s._pending_pb_count = new_pb_count
 
             # --- Step 0: Cancel allocs/inserts for squashed threads ---
-            for si in range(s._pending_ps_count):
-                squashed_tid = s._pending_ps_tid[si]
-                # Cancel pending allocs for this thread
-                new_pa_count = 0
-                for ai in range(s._pending_pa_count):
-                    if s._pending_pa_tid[ai] == squashed_tid:
-                        # Clear the pending alloc slot
-                        s._pending_pa_idx[ai] = s.INVALID
-                        s._pending_pa_data[ai] = None
-                    else:
-                        if new_pa_count != ai:
-                            s._pending_pa_tid[new_pa_count] = s._pending_pa_tid[ai]
-                            s._pending_pa_idx[new_pa_count] = s._pending_pa_idx[ai]
-                            s._pending_pa_data[new_pa_count] = s._pending_pa_data[ai]
-                        new_pa_count += 1
-                s._pending_pa_count = new_pa_count
+            for si in range(s._cfg_max_squashes):
+                if si < s._pending_ps_count:
+                    squashed_tid = s._pending_ps_tid[si]
+                    # Cancel pending allocs for this thread
+                    new_pa_count = 0
+                    for ai in range(s._cfg_max_allocs):
+                        if ai < s._pending_pa_count:
+                            if s._pending_pa_tid[ai] == squashed_tid:
+                                # Clear the pending alloc slot
+                                s._pending_pa_idx[ai] = s.INVALID
+                                s._pending_pa_data[ai] = None
+                            else:
+                                if new_pa_count != ai:
+                                    s._pending_pa_tid[new_pa_count] = s._pending_pa_tid[ai]
+                                    s._pending_pa_idx[new_pa_count] = s._pending_pa_idx[ai]
+                                    s._pending_pa_data[new_pa_count] = s._pending_pa_data[ai]
+                                new_pa_count += 1
+                    s._pending_pa_count = new_pa_count
 
-                # Cancel pending inserts for this thread
-                new_pi_count = 0
-                for ii in range(s._pending_pi_count):
-                    if s._pending_pi_tid[ii] == squashed_tid:
-                        s._pending_pi_anchor[ii] = s.INVALID
-                        s._pending_pi_idx[ii] = s.INVALID
-                        s._pending_pi_data[ii] = None
-                    else:
-                        if new_pi_count != ii:
-                            s._pending_pi_tid[new_pi_count] = s._pending_pi_tid[ii]
-                            s._pending_pi_anchor[new_pi_count] = s._pending_pi_anchor[ii]
-                            s._pending_pi_idx[new_pi_count] = s._pending_pi_idx[ii]
-                            s._pending_pi_data[new_pi_count] = s._pending_pi_data[ii]
-                        new_pi_count += 1
-                s._pending_pi_count = new_pi_count
+                    # Cancel pending inserts for this thread
+                    new_pi_count = 0
+                    for ii in range(s._cfg_max_inserts):
+                        if ii < s._pending_pi_count:
+                            if s._pending_pi_tid[ii] == squashed_tid:
+                                s._pending_pi_anchor[ii] = s.INVALID
+                                s._pending_pi_idx[ii] = s.INVALID
+                                s._pending_pi_data[ii] = None
+                            else:
+                                if new_pi_count != ii:
+                                    s._pending_pi_tid[new_pi_count] = s._pending_pi_tid[ii]
+                                    s._pending_pi_anchor[new_pi_count] = s._pending_pi_anchor[ii]
+                                    s._pending_pi_idx[new_pi_count] = s._pending_pi_idx[ii]
+                                    s._pending_pi_data[new_pi_count] = s._pending_pi_data[ii]
+                                new_pi_count += 1
+                    s._pending_pi_count = new_pi_count
 
             # --- Step 1: Commit pending allocs (append at tail) ---
-            for i in range(s._pending_pa_count):
-                tid = s._pending_pa_tid[i]
-                idx = s._pending_pa_idx[i]
-                data = s._pending_pa_data[i]
+            for i in range(s._cfg_max_allocs):
+                if i < s._pending_pa_count:
+                    tid = s._pending_pa_tid[i]
+                    idx = s._pending_pa_idx[i]
+                    data = s._pending_pa_data[i]
 
-                # Pop from free list
-                assert idx == s.free_head, (
-                    f"alloc: expected free_head={s.free_head}, got {idx}"
-                )
-                s.free_head = s._next_ptr[idx]
+                    # Pop from free list
+                    assert idx == s.free_head, (
+                        f"alloc: expected free_head={s.free_head}, got {idx}"
+                    )
+                    s.free_head = s._next_ptr[idx]
 
-                # Write payload if provided
-                if data is not None:
-                    s.data[idx] = data
+                    # Write payload if provided
+                    if data is not None:
+                        s.data[idx] = data
 
-                # Link into thread's list
-                s._next_ptr[idx] = s.INVALID
-                if s._state_head[tid] != s.INVALID:
-                    s._next_ptr[s._state_tail[tid]] = idx
-                else:
-                    s._state_head[tid] = idx
-                s._state_tail[tid] = idx
+                    # Link into thread's list
+                    s._next_ptr[idx] = s.INVALID
+                    if s._state_head[tid] != s.INVALID:
+                        s._next_ptr[s._state_tail[tid]] = idx
+                    else:
+                        s._state_head[tid] = idx
+                    s._state_tail[tid] = idx
 
-                # Update count (FTQ mode)
-                if not s._cfg_support_squash_at_idx:
-                    s._state_count[tid] += 1
+                    # Update count (FTQ mode)
+                    if not s._cfg_support_squash_at_idx:
+                        s._state_count[tid] += 1
 
             # Clear pending allocs
-            for i in range(s._pending_pa_count):
-                s._pending_pa_idx[i] = s.INVALID
-                s._pending_pa_data[i] = None
+            for i in range(s._cfg_max_allocs):
+                if i < s._pending_pa_count:
+                    s._pending_pa_idx[i] = s.INVALID
+                    s._pending_pa_data[i] = None
             s._pending_pa_count = 0
 
             # --- Step 1b: Commit pending push_backs (append at tail) ---
-            for i in range(s._pending_pb_count):
-                tid = s._pending_pb_tid[i]
-                idx = s._pending_pb_idx[i]
-                data = s._pending_pb_data[i]
+            for i in range(s._cfg_max_allocs):
+                if i < s._pending_pb_count:
+                    tid = s._pending_pb_tid[i]
+                    idx = s._pending_pb_idx[i]
+                    data = s._pending_pb_data[i]
 
-                # Pop from free list
-                assert idx == s.free_head, (
-                    f"push_back: expected free_head={s.free_head}, got {idx}"
-                )
-                s.free_head = s._next_ptr[idx]
+                    # Pop from free list
+                    assert idx == s.free_head, (
+                        f"push_back: expected free_head={s.free_head}, got {idx}"
+                    )
+                    s.free_head = s._next_ptr[idx]
 
-                # Write payload if provided
-                if data is not None:
-                    s.data[idx] = data
+                    # Write payload if provided
+                    if data is not None:
+                        s.data[idx] = data
 
-                # Link into thread's list
-                s._next_ptr[idx] = s.INVALID
-                if s._state_head[tid] != s.INVALID:
-                    s._next_ptr[s._state_tail[tid]] = idx
-                else:
-                    s._state_head[tid] = idx
-                s._state_tail[tid] = idx
+                    # Link into thread's list
+                    s._next_ptr[idx] = s.INVALID
+                    if s._state_head[tid] != s.INVALID:
+                        s._next_ptr[s._state_tail[tid]] = idx
+                    else:
+                        s._state_head[tid] = idx
+                    s._state_tail[tid] = idx
 
-                # Update count (FTQ mode)
-                if not s._cfg_support_squash_at_idx:
-                    s._state_count[tid] += 1
+                    # Update count (FTQ mode)
+                    if not s._cfg_support_squash_at_idx:
+                        s._state_count[tid] += 1
 
             # Clear pending push_backs
-            for i in range(s._pending_pb_count):
-                s._pending_pb_idx[i] = s.INVALID
-                s._pending_pb_data[i] = None
+            for i in range(s._cfg_max_allocs):
+                if i < s._pending_pb_count:
+                    s._pending_pb_idx[i] = s.INVALID
+                    s._pending_pb_data[i] = None
             s._pending_pb_count = 0
 
             # --- Step 2: Commit pending inserts (splice at anchor_idx) ---
-            for i in range(s._pending_pi_count):
-                tid = s._pending_pi_tid[i]
-                anchor_idx = s._pending_pi_anchor[i]
-                new_idx = s._pending_pi_idx[i]
-                data = s._pending_pi_data[i]
+            for i in range(s._cfg_max_inserts):
+                if i < s._pending_pi_count:
+                    tid = s._pending_pi_tid[i]
+                    anchor_idx = s._pending_pi_anchor[i]
+                    new_idx = s._pending_pi_idx[i]
+                    data = s._pending_pi_data[i]
 
-                # Pop from free list
-                assert new_idx == s.free_head, (
-                    f"insert_after: expected free_head={s.free_head}, got {new_idx}"
-                )
-                s.free_head = s._next_ptr[new_idx]
+                    # Pop from free list
+                    assert new_idx == s.free_head, (
+                        f"insert_after: expected free_head={s.free_head}, got {new_idx}"
+                    )
+                    s.free_head = s._next_ptr[new_idx]
 
-                # Write payload if provided
-                if data is not None:
-                    s.data[new_idx] = data
+                    # Write payload if provided
+                    if data is not None:
+                        s.data[new_idx] = data
 
-                if anchor_idx == s.INVALID or s._state_head[tid] == s.INVALID:
-                    # Insert at head: new entry becomes the new head
-                    old_head = s._state_head[tid]
-                    s._next_ptr[new_idx] = old_head
-                    s._state_head[tid] = new_idx
-                    if s._state_tail[tid] == s.INVALID:
-                        s._state_tail[tid] = new_idx
-                else:
-                    # Step 1: Save the old next pointer at anchor_idx -> NEXT
-                    old_next = s._next_ptr[anchor_idx]
+                    if anchor_idx == s.INVALID or s._state_head[tid] == s.INVALID:
+                        # Insert at head: new entry becomes the new head
+                        old_head = s._state_head[tid]
+                        s._next_ptr[new_idx] = old_head
+                        s._state_head[tid] = new_idx
+                        if s._state_tail[tid] == s.INVALID:
+                            s._state_tail[tid] = new_idx
+                    else:
+                        # Step 1: Save the old next pointer at anchor_idx -> NEXT
+                        old_next = s._next_ptr[anchor_idx]
 
-                    # Step 2: Link new entry's next to old_next
-                    s._next_ptr[new_idx] = old_next
+                        # Step 2: Link new entry's next to old_next
+                        s._next_ptr[new_idx] = old_next
 
-                    # Step 3: Link anchor_idx's next to new entry
-                    s._next_ptr[anchor_idx] = new_idx
+                        # Step 3: Link anchor_idx's next to new entry
+                        s._next_ptr[anchor_idx] = new_idx
 
-                    # Step 4: If anchor_idx was the tail, update tail
-                    if s._state_tail[tid] == anchor_idx:
-                        s._state_tail[tid] = new_idx
+                        # Step 4: If anchor_idx was the tail, update tail
+                        if s._state_tail[tid] == anchor_idx:
+                            s._state_tail[tid] = new_idx
 
-                # Update count (FTQ mode)
-                if not s._cfg_support_squash_at_idx:
-                    s._state_count[tid] += 1
+                    # Update count (FTQ mode)
+                    if not s._cfg_support_squash_at_idx:
+                        s._state_count[tid] += 1
 
             # Clear pending inserts
-            for i in range(s._pending_pi_count):
-                s._pending_pi_anchor[i] = s.INVALID
-                s._pending_pi_idx[i] = s.INVALID
-                s._pending_pi_data[i] = None
+            for i in range(s._cfg_max_inserts):
+                if i < s._pending_pi_count:
+                    s._pending_pi_anchor[i] = s.INVALID
+                    s._pending_pi_idx[i] = s.INVALID
+                    s._pending_pi_data[i] = None
             s._pending_pi_count = 0
 
             # --- Step 2b: Commit pending write_entries ---
-            for i in range(s._pending_we_count):
-                s.data[s._pending_we_idx[i]] = s._pending_we_data[i]
+            for i in range(s._cfg_max_write_entries):
+                if i < s._pending_we_count:
+                    s.data[s._pending_we_idx[i]] = s._pending_we_data[i]
             s._pending_we_count = 0
 
             # --- Step 3: Execute pending squashes ---
-            for i in range(s._pending_ps_count):
-                tid = s._pending_ps_tid[i]
-                anchor_idx = s._pending_ps_anchor[i]
+            for i in range(s._cfg_max_squashes):
+                if i < s._pending_ps_count:
+                    tid = s._pending_ps_tid[i]
+                    anchor_idx = s._pending_ps_anchor[i]
 
-                if s._state_head[tid] == s.INVALID or anchor_idx == s.INVALID:
-                    continue
+                    if s._state_head[tid] == s.INVALID or anchor_idx == s.INVALID:
+                        continue
 
-                # Debug assertion: anchor_idx must be reachable from _state_head[tid]
-                assert s._is_reachable(tid, anchor_idx), (
-                    f"squash_to: anchor_idx={anchor_idx} not reachable from "
-                    f"_state_head[{tid}]={s._state_head[tid]}"
-                )
+                    # Debug assertion: anchor_idx must be reachable from _state_head[tid]
+                    assert s._is_reachable(tid, anchor_idx), (
+                        f"squash_to: anchor_idx={anchor_idx} not reachable from "
+                        f"_state_head[{tid}]={s._state_head[tid]}"
+                    )
 
-                saved_next = s._next_ptr[anchor_idx]
-                if saved_next == s.INVALID:
-                    continue  # Nothing to free (anchor is already the tail)
+                    saved_next = s._next_ptr[anchor_idx]
+                    if saved_next == s.INVALID:
+                        continue  # Nothing to free (anchor is already the tail)
 
-                old_tail = s._state_tail[tid]
+                    old_tail = s._state_tail[tid]
 
-                # O(1) tail update: anchor becomes new tail
-                s._state_tail[tid] = anchor_idx
-                s._next_ptr[anchor_idx] = s.INVALID
+                    # O(1) tail update: anchor becomes new tail
+                    s._state_tail[tid] = anchor_idx
+                    s._next_ptr[anchor_idx] = s.INVALID
 
-                # O(1) free list append: link freed chain to free list head
-                s._next_ptr[old_tail] = s.free_head
-                s.free_head = saved_next
+                    # O(1) free list append: link freed chain to free list head
+                    s._next_ptr[old_tail] = s.free_head
+                    s.free_head = saved_next
 
             # Clear pending squashes
-            for i in range(s._pending_ps_count):
-                s._pending_ps_anchor[i] = s.INVALID
+            for i in range(s._cfg_max_squashes):
+                if i < s._pending_ps_count:
+                    s._pending_ps_anchor[i] = s.INVALID
             s._pending_ps_count = 0
 
             # --- Step 4: Execute pending release_heads ---
-            for i in range(s._pending_pr_count):
-                tid = s._pending_pr_tid[i]
-                if s._state_head[tid] == s.INVALID:
-                    continue
-                old = s._state_head[tid]
-                s._state_head[tid] = s._next_ptr[old]
-                # Push to free list head, O(1)
-                s._next_ptr[old] = s.free_head
-                s.free_head = old
-                s.data[old] = _make_fresh_entry()
-                if s._state_head[tid] == s.INVALID:
-                    s._state_tail[tid] = s.INVALID
-                # Update count (FTQ mode)
-                if not s._cfg_support_squash_at_idx:
-                    s._state_count[tid] -= 1
+            for i in range(s._cfg_max_releases):
+                if i < s._pending_pr_count:
+                    tid = s._pending_pr_tid[i]
+                    if s._state_head[tid] == s.INVALID:
+                        continue
+                    old = s._state_head[tid]
+                    s._state_head[tid] = s._next_ptr[old]
+                    # Push to free list head, O(1)
+                    s._next_ptr[old] = s.free_head
+                    s.free_head = old
+                    s.data[old] = _make_fresh_entry()
+                    if s._state_head[tid] == s.INVALID:
+                        s._state_tail[tid] = s.INVALID
+                    # Update count (FTQ mode)
+                    if not s._cfg_support_squash_at_idx:
+                        s._state_count[tid] -= 1
 
             # Clear pending release_heads
             s._pending_pr_count = 0
 
             # --- Step 5: Execute pending pop_fronts ---
-            for i in range(s._pending_pp_count):
-                tid = s._pending_pp_tid[i]
-                if s._state_head[tid] == s.INVALID:
-                    s._pending_pp_result[i] = None
-                    continue
-                idx = s._state_head[tid]
-                entry = s.data[idx]
-                s._state_head[tid] = s._next_ptr[idx]
-                if s._state_head[tid] == s.INVALID:
-                    s._state_tail[tid] = s.INVALID
-                # Push to free list
-                s._next_ptr[idx] = s.free_head
-                s.free_head = idx
-                s.data[idx] = _make_fresh_entry()
-                if not s._cfg_support_squash_at_idx:
-                    s._state_count[tid] -= 1
-                s._pending_pp_result[i] = entry
-
-            # Clear pending pop_fronts
-            for i in range(s._pending_pp_count):
-                s._pending_pp_tid[i] = 0
-                s._pending_pp_result[i] = None
-            s._pending_pp_count = 0
-
-            # --- Step 6: Execute pending clears ---
-            for i in range(s._pending_pc_count):
-                tid = s._pending_pc_tid[i]
-                idx = s._state_head[tid]
-                for _ in range(s._cfg_depth):
-                    if idx == s.INVALID:
-                        break
-                    next_idx = s._next_ptr[idx]
+            for i in range(s._cfg_max_pops):
+                if i < s._pending_pp_count:
+                    tid = s._pending_pp_tid[i]
+                    if s._state_head[tid] == s.INVALID:
+                        s._pending_pp_result[i] = None
+                        continue
+                    idx = s._state_head[tid]
+                    entry = s.data[idx]
+                    s._state_head[tid] = s._next_ptr[idx]
+                    if s._state_head[tid] == s.INVALID:
+                        s._state_tail[tid] = s.INVALID
+                    # Push to free list
                     s._next_ptr[idx] = s.free_head
                     s.free_head = idx
                     s.data[idx] = _make_fresh_entry()
-                    idx = next_idx
-                s._state_head[tid] = s.INVALID
-                s._state_tail[tid] = s.INVALID
-                if not s._cfg_support_squash_at_idx:
-                    s._state_count[tid] = 0
+                    if not s._cfg_support_squash_at_idx:
+                        s._state_count[tid] -= 1
+                    s._pending_pp_result[i] = entry
+
+            # Clear pending pop_fronts
+            for i in range(s._cfg_max_pops):
+                if i < s._pending_pp_count:
+                    s._pending_pp_tid[i] = 0
+                    s._pending_pp_result[i] = None
+            s._pending_pp_count = 0
+
+            # --- Step 6: Execute pending clears ---
+            for i in range(s._cfg_max_clears):
+                if i < s._pending_pc_count:
+                    tid = s._pending_pc_tid[i]
+                    idx = s._state_head[tid]
+                    for _ in range(s._cfg_depth):
+                        if idx == s.INVALID:
+                            break
+                        next_idx = s._next_ptr[idx]
+                        s._next_ptr[idx] = s.free_head
+                        s.free_head = idx
+                        s.data[idx] = _make_fresh_entry()
+                        idx = next_idx
+                    s._state_head[tid] = s.INVALID
+                    s._state_tail[tid] = s.INVALID
+                    if not s._cfg_support_squash_at_idx:
+                        s._state_count[tid] = 0
 
             # Clear pending clears
             s._pending_pc_count = 0
 
             # --- Step 7: Execute pending resets ---
-            for i in range(s._pending_prst_count):
-                tid = s._pending_prst_tid[i]
-                if tid is None:
-                    for t in range(s._cfg_num_threads):
+            for i in range(s._cfg_max_resets):
+                if i < s._pending_prst_count:
+                    tid = s._pending_prst_tid[i]
+                    if tid is None:
+                        for t in range(s._cfg_num_threads):
+                            # Walk from head and push each entry to free list head
+                            curr = s._state_head[t]
+                            for _ in range(s._cfg_depth):
+                                if curr == s.INVALID:
+                                    break
+                                next_curr = s._next_ptr[curr]
+                                s._next_ptr[curr] = s.free_head
+                                s.free_head = curr
+                                s.data[curr] = _make_fresh_entry()
+                                curr = next_curr
+                            s._state_head[t] = s.INVALID
+                            s._state_tail[t] = s.INVALID
+                            if not s._cfg_support_squash_at_idx:
+                                s._state_count[t] = 0
+                    else:
                         # Walk from head and push each entry to free list head
-                        curr = s._state_head[t]
+                        curr = s._state_head[tid]
                         for _ in range(s._cfg_depth):
                             if curr == s.INVALID:
                                 break
@@ -623,29 +660,15 @@ class StorageManagerCL(Component):
                             s.free_head = curr
                             s.data[curr] = _make_fresh_entry()
                             curr = next_curr
-                        s._state_head[t] = s.INVALID
-                        s._state_tail[t] = s.INVALID
+                        s._state_head[tid] = s.INVALID
+                        s._state_tail[tid] = s.INVALID
                         if not s._cfg_support_squash_at_idx:
-                            s._state_count[t] = 0
-                else:
-                    # Walk from head and push each entry to free list head
-                    curr = s._state_head[tid]
-                    for _ in range(s._cfg_depth):
-                        if curr == s.INVALID:
-                            break
-                        next_curr = s._next_ptr[curr]
-                        s._next_ptr[curr] = s.free_head
-                        s.free_head = curr
-                        s.data[curr] = _make_fresh_entry()
-                        curr = next_curr
-                    s._state_head[tid] = s.INVALID
-                    s._state_tail[tid] = s.INVALID
-                    if not s._cfg_support_squash_at_idx:
-                        s._state_count[tid] = 0
+                            s._state_count[tid] = 0
 
             # Clear pending resets
-            for i in range(s._pending_prst_count):
-                s._pending_prst_tid[i] = None
+            for i in range(s._cfg_max_resets):
+                if i < s._pending_prst_count:
+                    s._pending_prst_tid[i] = None
             s._pending_prst_count = 0
 
         s._process_pending = _process_pending
@@ -674,13 +697,15 @@ class StorageManagerCL(Component):
             Spec reference: Section 2.2.2 get_by_index(idx)
             """
             # Search pending allocs for a same-cycle write to this index
-            for i in range(s._pending_pa_count):
-                if s._pending_pa_idx[i] == idx and s._pending_pa_data[i] is not None:
-                    return s._pending_pa_data[i]
+            for i in range(s._cfg_max_allocs):
+                if i < s._pending_pa_count:
+                    if s._pending_pa_idx[i] == idx and s._pending_pa_data[i] is not None:
+                        return s._pending_pa_data[i]
             # Search pending inserts for a same-cycle write to this index
-            for i in range(s._pending_pi_count):
-                if s._pending_pi_idx[i] == idx and s._pending_pi_data[i] is not None:
-                    return s._pending_pi_data[i]
+            for i in range(s._cfg_max_inserts):
+                if i < s._pending_pi_count:
+                    if s._pending_pi_idx[i] == idx and s._pending_pi_data[i] is not None:
+                        return s._pending_pi_data[i]
             return s.data[idx]
 
         s.get_by_index = CalleeIfcCL(method=get_by_index_method, rdy=lambda: True)
@@ -735,12 +760,14 @@ class StorageManagerCL(Component):
             )
             # Include pending allocs and push_backs (not yet committed by @update_ff)
             pending = 0
-            for i in range(s._pending_pa_count):
-                if s._pending_pa_tid[i] == tid:
-                    pending += 1
-            for i in range(s._pending_pb_count):
-                if s._pending_pb_tid[i] == tid:
-                    pending += 1
+            for i in range(s._cfg_max_allocs):
+                if i < s._pending_pa_count:
+                    if s._pending_pa_tid[i] == tid:
+                        pending += 1
+            for i in range(s._cfg_max_allocs):
+                if i < s._pending_pb_count:
+                    if s._pending_pb_tid[i] == tid:
+                        pending += 1
             return s._state_count[tid] + pending
 
         s.count = CalleeIfcCL(method=count_method, rdy=lambda: True)

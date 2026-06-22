@@ -172,6 +172,7 @@ class BPredUnitCL(Component):
         s.updateBTBAtSquash = cfg_updateBTBAtSquash
         s.speculativeHistUpdate = cfg_speculativeHistUpdate
         s.num_threads = cfg_num_threads
+        s._cfg_num_threads = cfg_num_threads
         s.max_hist_depth = cfg_max_hist_depth
         s.inst_shift = 2  # RISC-V
 
@@ -373,7 +374,7 @@ class BPredUnitCL(Component):
                 # StorageManager reset is handled by its own @update_ff.
 
                 # Clear all pending buffers
-                for tid in range(s.num_threads):
+                for tid in range(s._cfg_num_threads):
                     s._pending_update_req[tid] = None
                     s._pending_update_valid[tid] = False
                     s._pending_squash_req[tid] = None
@@ -381,7 +382,7 @@ class BPredUnitCL(Component):
 
                 # Reset update walk FSM state
                 INVALID = StorageManager.INVALID
-                for tid in range(s.num_threads):
+                for tid in range(s._cfg_num_threads):
                     s._state_update_fsm_active[tid] = False
                     s._state_update_fsm_target[tid] = INVALID
                     s._next_update_fsm_active[tid] = False
@@ -411,7 +412,7 @@ class BPredUnitCL(Component):
                 s._next_pipe_stage1 = None
 
                 # Commit update walk FSM next state
-                for tid in range(s.num_threads):
+                for tid in range(s._cfg_num_threads):
                     s._state_update_fsm_active[tid] = s._next_update_fsm_active[tid]
                     s._state_update_fsm_target[tid] = s._next_update_fsm_target[tid]
 
@@ -439,12 +440,12 @@ class BPredUnitCL(Component):
             s._next_pipe_resp = _bpu_empty_resp()
 
             # Start from committed FSM state
-            for tid in range(s.num_threads):
+            for tid in range(s._cfg_num_threads):
                 s._next_update_fsm_active[tid] = s._state_update_fsm_active[tid]
                 s._next_update_fsm_target[tid] = s._state_update_fsm_target[tid]
 
             # Process squashes first (highest priority — cancels active walks)
-            for tid in range(s.num_threads):
+            for tid in range(s._cfg_num_threads):
                 if s._pending_squash_valid[tid]:
                     req = s._pending_squash_req[tid]
                     s._do_squash(req)
@@ -455,7 +456,7 @@ class BPredUnitCL(Component):
                     s._next_update_fsm_target[tid] = INVALID
 
             # Process new update requests (start or extend walk)
-            for tid in range(s.num_threads):
+            for tid in range(s._cfg_num_threads):
                 if s._pending_update_valid[tid]:
                     req = s._pending_update_req[tid]
                     if req.bpu_update_valid:
@@ -467,7 +468,7 @@ class BPredUnitCL(Component):
                     s._pending_update_req[tid] = None
 
             # Step active update walks one entry per cycle
-            for tid in range(s.num_threads):
+            for tid in range(s._cfg_num_threads):
                 if s._next_update_fsm_active[tid]:
                     s._do_update_step(tid)
 

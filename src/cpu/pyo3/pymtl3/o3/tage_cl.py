@@ -134,6 +134,12 @@ class TAGECL(Component):
         s.cfg_hist_depth = cfg_hist_depth
         s.cfg_speculative_hist_update = cfg_speculative_hist_update
 
+        s._cfg_num_tables = cfg_num_tables
+        s._cfg_max_hist = cfg_max_hist
+        s._cfg_base_size = cfg_base_size
+        s._cfg_tagged_size = cfg_tagged_size
+        s._cfg_num_threads = cfg_num_threads
+
         if cfg_base_size & (cfg_base_size - 1) != 0:
             raise ValueError(
                 f"cfg_base_size must be a power of 2, got {cfg_base_size}"
@@ -171,8 +177,8 @@ class TAGECL(Component):
 
         # Tagged tables: each entry has {tag, counter, useful}
         s.tagged_tables = []
-        for _ in range(s.cfg_num_tables):
-            table = [TAGETaggedEntry() for _ in range(s.cfg_tagged_size)]
+        for _ in range(s._cfg_num_tables):
+            table = [TAGETaggedEntry() for _ in range(s._cfg_tagged_size)]
             s.tagged_tables.append(table)
 
         # GHR and path history per thread
@@ -201,8 +207,8 @@ class TAGECL(Component):
         # --- Next-state wires (written by @update_once, committed by @update_ff) ---
         s._next_base_table = [0] * s.cfg_base_size
         s._next_tagged_tables = []
-        for _ in range(s.cfg_num_tables):
-            s._next_tagged_tables.append([TAGETaggedEntry() for _ in range(s.cfg_tagged_size)])
+        for _ in range(s._cfg_num_tables):
+            s._next_tagged_tables.append([TAGETaggedEntry() for _ in range(s._cfg_tagged_size)])
         s._next_ghr = [0] * s.cfg_num_threads
         s._next_path_hist = [0] * s.cfg_num_threads
 
@@ -259,7 +265,7 @@ class TAGECL(Component):
             # Search tagged tables from longest history to shortest
             provider_table = -1
             provider_idx = -1
-            for t in range(s.cfg_num_tables - 1, -1, -1):
+            for t in range(s._cfg_num_tables - 1, -1, -1):
                 idx = s._compute_tagged_index(pc, tid, t)
                 entry = s.tagged_tables[t][idx]
                 if entry.tag == s._compute_tag(pc):
@@ -338,12 +344,12 @@ class TAGECL(Component):
         def up_process():
             """Dispatch pending operations (Layer 4)."""
             # 1. Initialise _next_* from committed state
-            for i in range(s.cfg_base_size):
+            for i in range(s._cfg_base_size):
                 s._next_base_table[i] = s.base_table[i]
-            for t in range(s.cfg_num_tables):
-                for i in range(s.cfg_tagged_size):
+            for t in range(s._cfg_num_tables):
+                for i in range(s._cfg_tagged_size):
                     s._next_tagged_tables[t][i] = s.tagged_tables[t][i]
-            for tid in range(s.cfg_num_threads):
+            for tid in range(s._cfg_num_threads):
                 s._next_ghr[tid] = s.ghr[tid]
                 s._next_path_hist[tid] = s.path_hist[tid]
 
@@ -384,12 +390,12 @@ class TAGECL(Component):
             Layer 5: no interface calls, no complex logic.
             """
             if s.reset:
-                for i in range(s.cfg_base_size):
+                for i in range(s._cfg_base_size):
                     s.base_table[i] = 0
-                for t in range(s.cfg_num_tables):
-                    for i in range(s.cfg_tagged_size):
+                for t in range(s._cfg_num_tables):
+                    for i in range(s._cfg_tagged_size):
                         s.tagged_tables[t][i] = s._make_tagged_entry()
-                for tid in range(s.cfg_num_threads):
+                for tid in range(s._cfg_num_threads):
                     s.ghr[tid] = 0
                     s.path_hist[tid] = 0
                 # Reset pending flags
@@ -399,12 +405,12 @@ class TAGECL(Component):
                 return
 
             # Commit _next_* → state_*
-            for i in range(s.cfg_base_size):
+            for i in range(s._cfg_base_size):
                 s.base_table[i] = s._next_base_table[i]
-            for t in range(s.cfg_num_tables):
-                for i in range(s.cfg_tagged_size):
+            for t in range(s._cfg_num_tables):
+                for i in range(s._cfg_tagged_size):
                     s.tagged_tables[t][i] = s._next_tagged_tables[t][i]
-            for tid in range(s.cfg_num_threads):
+            for tid in range(s._cfg_num_threads):
                 s.ghr[tid] = s._next_ghr[tid]
                 s.path_hist[tid] = s._next_path_hist[tid]
 
@@ -459,7 +465,7 @@ class TAGECL(Component):
         result = 0
         remaining = hist & ((1 << hist_len) - 1)
         # Parallel scan: OK for small N (cfg_max_hist typically <= 64)
-        for _ in range(s.cfg_max_hist):
+        for _ in range(s._cfg_max_hist):
             if remaining == 0:
                 break
             result ^= remaining & mask
@@ -527,7 +533,7 @@ class TAGECL(Component):
                 s._next_base_table[base_idx] = max(counter - 1, 0)
 
             # Train tagged tables
-            for t in range(s.cfg_num_tables):
+            for t in range(s._cfg_num_tables):
                 idx = s._compute_tagged_index(pc, tid, t)
                 entry = s._next_tagged_tables[t][idx]
                 if entry.tag == s._compute_tag(pc):

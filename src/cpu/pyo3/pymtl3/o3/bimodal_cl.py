@@ -110,6 +110,7 @@ class BimodalCL(Component):
 
         if cfg_max_pending_updates is None:
             cfg_max_pending_updates = cfg_hist_depth + 4
+        s._cfg_max_pending_updates = cfg_max_pending_updates
 
         # --- Internal state ---
         s.counters = [0] * cfg_num_entries
@@ -284,12 +285,14 @@ class BimodalCL(Component):
                 s._next_counters[i] = s.counters[i]
 
             # 2. Process all buffered operations in order: train -> squash_to
-            for i in range(s._pending_train_count):
-                _do_train(s._pending_train_req[i])
+            for i in range(s._cfg_max_pending_updates):
+                if i < s._pending_train_count:
+                    _do_train(s._pending_train_req[i])
             s._pending_train_count = 0
 
-            for i in range(s._pending_squash_to_count):
-                pass  # squash_to already buffered in Layer 1 (StorageManager itself)
+            for i in range(s._cfg_max_pending_updates):
+                if i < s._pending_squash_to_count:
+                    pass  # squash_to already buffered in Layer 1 (StorageManager itself)
             s._pending_squash_to_count = 0
 
         s.up_process = up_process

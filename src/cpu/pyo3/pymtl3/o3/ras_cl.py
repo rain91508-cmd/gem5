@@ -82,6 +82,10 @@ class RASCL(Component):
         s.cfg_depth = cfg_depth
         s.cfg_checkpoint_with_addr = cfg_checkpoint_with_addr
         s.cfg_num_threads = cfg_num_threads
+        s._cfg_depth = cfg_depth
+        s._cfg_num_threads = cfg_num_threads
+        s._cfg_max_stack_writes = cfg_max_stack_writes_per_cycle
+        s._cfg_max_squash = cfg_max_squash_per_cycle
 
         if cfg_depth & (cfg_depth - 1) != 0:
             raise ValueError(
@@ -90,6 +94,7 @@ class RASCL(Component):
 
         if cfg_max_commits_per_cycle is None:
             cfg_max_commits_per_cycle = cfg_hist_depth + 4
+        s._cfg_max_commits = cfg_max_commits_per_cycle
 
         # Per-thread RAS stack (committed state — only written in @update_ff)
         s._state_stack = [[0] * cfg_depth for _ in range(cfg_num_threads)]
@@ -246,7 +251,9 @@ class RASCL(Component):
 
             # Adjust for any pending pushes from this cycle (same-cycle
             # multiple pushes must see the previously buffered push).
-            for i in range(s._pending_push_count):
+            for i in range(s._cfg_max_stack_writes):
+                if i >= s._pending_push_count:
+                    break
                 if s._pending_push_tid[i] == tid:
                     cur_tos = s._pending_push_new_tos[i]
                     cur_used = s._pending_push_new_used[i]
@@ -291,13 +298,17 @@ class RASCL(Component):
             cur_used = s._pending_used[tid]
 
             # Adjust for any pending pushes from this cycle (same-cycle push then pop)
-            for i in range(s._pending_push_count):
+            for i in range(s._cfg_max_stack_writes):
+                if i >= s._pending_push_count:
+                    break
                 if s._pending_push_tid[i] == tid:
                     cur_tos = (cur_tos + 1) % cfg_depth
                     cur_used += 1
 
             # Adjust for any pending pops already buffered this cycle
-            for i in range(s._pending_pop_count):
+            for i in range(s._cfg_max_stack_writes):
+                if i >= s._pending_pop_count:
+                    break
                 if s._pending_pop_tid[i] == tid:
                     cur_tos = s._pending_pop_new_tos[i]
                     cur_used -= 1
@@ -326,9 +337,9 @@ class RASCL(Component):
 
         def _read_stack(tid, index):
             """Read stack value, checking pending writes first for same-cycle visibility."""
-            max_pending = s._pending_pw_count
-            bound = min(max_pending, cfg_depth)
-            for i in range(bound - 1, -1, -1):
+            for i in range(s._cfg_max_stack_writes - 1, -1, -1):
+                if i >= s._pending_pw_count:
+                    continue
                 if s._pending_pw_tid[i] == tid and s._pending_pw_idx[i] == index:
                     return s._pending_pw_val[i]
             return s._state_stack[tid][index]
@@ -374,7 +385,9 @@ class RASCL(Component):
             """
             tid = req.ras_squash_to_tid
             idx = -1
-            for i in range(s._pending_ps_count):
+            for i in range(s._cfg_max_squash):
+                if i >= s._pending_ps_count:
+                    break
                 if s._pending_ps_req[i] is req:
                     idx = i
                     break
@@ -436,37 +449,47 @@ class RASCL(Component):
         def up_process():
             """Dispatch pending operations (Layer 4)."""
             # 1. Initialise _next_stack from committed state
-            for tid in range(cfg_num_threads):
-                for i in range(cfg_depth):
+            for tid in range(s._cfg_num_threads):
+                for i in range(s._cfg_depth):
                     s._next_stack[tid][i] = s._state_stack[tid][i]
 
             # 2. Process buffered stack writes into _next_stack
-            for i in range(s._pending_pw_count):
+            for i in range(s._cfg_max_stack_writes):
+                if i >= s._pending_pw_count:
+                    break
                 s._next_stack[s._pending_pw_tid[i]][s._pending_pw_idx[i]] = \
                     s._pending_pw_val[i]
             s._pending_pw_count = 0
 
             # 3. Apply pending pushes to _pending_tos/_pending_used
-            for i in range(s._pending_push_count):
+            for i in range(s._cfg_max_stack_writes):
+                if i >= s._pending_push_count:
+                    break
                 tid = s._pending_push_tid[i]
                 s._pending_tos[tid] = s._pending_push_new_tos[i]
                 s._pending_used[tid] = s._pending_push_new_used[i]
             s._pending_push_count = 0
 
             # 4. Apply pending pops to _pending_tos/_pending_used
-            for i in range(s._pending_pop_count):
+            for i in range(s._cfg_max_stack_writes):
+                if i >= s._pending_pop_count:
+                    break
                 tid = s._pending_pop_tid[i]
                 s._pending_tos[tid] = s._pending_pop_new_tos[i]
                 s._pending_used[tid] -= 1
             s._pending_pop_count = 0
 
             # 5. Process pending squash_to
-            for i in range(s._pending_ps_count):
+            for i in range(s._cfg_max_squash):
+                if i >= s._pending_ps_count:
+                    break
                 _do_squash_to(s._pending_ps_req[i])
             s._pending_ps_count = 0
 
             # 6. Process pending commits (release checkpoints)
-            for i in range(s._pending_pc_count):
+            for i in range(s._cfg_max_commits):
+                if i >= s._pending_pc_count:
+                    break
                 _do_commit_impl(s._pending_pc_req[i])
             s._pending_pc_count = 0
 
@@ -493,12 +516,12 @@ class RASCL(Component):
             Layer 5: no interface calls, no complex logic.
             """
             if s.reset:
-                for tid in range(cfg_num_threads):
+                for tid in range(s._cfg_num_threads):
                     s._state_reg_tos[tid] = 0
                     s._state_reg_used[tid] = 0
                     s._pending_tos[tid] = 0
                     s._pending_used[tid] = 0
-                    for i in range(cfg_depth):
+                    for i in range(s._cfg_depth):
                         s._state_stack[tid][i] = 0
                         s._next_stack[tid][i] = 0
                 s._pending_pw_count = 0
@@ -508,10 +531,10 @@ class RASCL(Component):
                 s._pending_pc_count = 0
             else:
                 # Commit _next_stack → _state_stack
-                for tid in range(cfg_num_threads):
+                for tid in range(s._cfg_num_threads):
                     s._state_stack[tid] = list(s._next_stack[tid])
                 # Commit pending next-state wires to registered state
-                for tid in range(cfg_num_threads):
+                for tid in range(s._cfg_num_threads):
                     s._state_reg_tos[tid] = s._pending_tos[tid]
                     s._state_reg_used[tid] = s._pending_used[tid]
 
