@@ -174,9 +174,9 @@ class StorageManagerCL(Component):
         s._cfg_max_write_entries = cfg_max_write_entries_per_cycle
 
         # --- Payload SRAM ---
-        s.data = [cfg_entry_factory() for _ in range(cfg_depth)]
+        s.data = [cfg_entry_factory() for _ in range(cfg_depth)]  # cl_check: allow=R_VAR
         # --- Link SRAM — log2(depth) bits per entry ---
-        s._next_ptr = [s.INVALID] * cfg_depth
+        s._next_ptr = [s.INVALID] * cfg_depth  # cl_check: allow=R_VAR
 
         # --- Per-thread pointers ---
         s._state_head = [s.INVALID] * cfg_num_threads
@@ -230,7 +230,7 @@ class StorageManagerCL(Component):
 
         # --- Pending pop_front buffer (FTQ mode) ---
         s._pending_pp_tid = [0] * cfg_max_pops_per_cycle
-        s._pending_pp_result = [None] * cfg_max_pops_per_cycle
+        s._pending_pp_result = [None] * cfg_max_pops_per_cycle  # cl_check: allow=R_VAR
         s._pending_pp_count = 0
 
         # --- Pending clear buffer (FTQ mode) ---

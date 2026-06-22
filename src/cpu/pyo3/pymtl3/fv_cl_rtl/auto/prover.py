@@ -664,6 +664,9 @@ def prove_with_config(config: FVConfig) -> ProofResult:
             status="error",
             message=f"CL analysis failed: {e}",
         )
+    # Warn about constraint order issues
+    for warning in cl_analysis.constraint_warnings:
+        print(f"  WARNING: {warning}")
 
     # Create independent CL state Z3 variables (cl_ prefix)
     # Inputs are shared between CL and RTL so the same inputs drive both models
@@ -680,6 +683,8 @@ def prove_with_config(config: FVConfig) -> ProofResult:
             cl_analysis, cl_state, cl_inputs,
             array_specs=config.get_array_spec_dict(),
             field_widths=config.get_field_widths(),
+            pending_mappings=config.pending_mappings,
+            scalar_mappings=config.scalar_mappings,
         )
     except (NotImplementedError, ValueError) as e:
         return ProofResult(
@@ -730,7 +735,11 @@ def prove_with_config(config: FVConfig) -> ProofResult:
                 rtl_inputs[rtl_sig] = shared_inputs[cl_field]
 
     try:
-        rtl_next_state = translate_rtl_to_z3(rtl_analysis, rtl_state, rtl_inputs)
+        rtl_next_state = translate_rtl_to_z3(
+            rtl_analysis, rtl_state, rtl_inputs,
+            array_specs=config.get_array_spec_dict(),
+            field_widths=config.get_field_widths(),
+        )
     except (NotImplementedError, ValueError) as e:
         return ProofResult(
             status="error",

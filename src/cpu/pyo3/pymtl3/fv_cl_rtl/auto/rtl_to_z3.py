@@ -58,13 +58,19 @@ def _compare_op(left, right, bv_op, unsigned_op):
         left = BoolVal(left)
     if isinstance(right, bool):
         right = BoolVal(right)
-    # Mixed BoolRef / int — compare as booleans (0/1)
+    # Mixed BoolRef / int — convert BoolRef to BitVec(1) for ordering comparisons
+    # (BoolRef supports == and != but not <, >, <=, >=)
     if isinstance(left, BoolRef) or isinstance(right, BoolRef):
         if isinstance(left, int):
-            left = BoolVal(bool(left))
+            left = BitVecVal(int(bool(left)), 1)
         if isinstance(right, int):
-            right = BoolVal(bool(right))
-        return bv_op(left, right)
+            right = BitVecVal(int(bool(right)), 1)
+        if isinstance(left, BoolRef):
+            left = If(left, BitVecVal(1, 1), BitVecVal(0, 1))
+        if isinstance(right, BoolRef):
+            right = If(right, BitVecVal(1, 1), BitVecVal(0, 1))
+        # Now both are BitVec — use unsigned comparison
+        return unsigned_op(left, right)
     # Coerce Python int to BitVec matching the other operand's width
     if hasattr(left, 'sort') and left.sort().name() == 'bv' and isinstance(right, int):
         right = BitVecVal(right, left.sort().size())
@@ -340,6 +346,96 @@ def _try_parse_2d_listcomp(node: ast.ListComp,
     return None
 
 
+def _extract_local_vars(construct_tree: ast.AST,
+                        config: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract local variable assignments from construct() top-level body.
+
+    Evaluates expressions like:
+        idx_bits = max(1, cfg_depth.bit_length())
+        count_bits = cfg_depth.bit_length() + 1
+
+    These local variables are needed for type alias resolution
+    (mk_bits(idx_bits)) and slice bounds in the RTL translator.
+    """
+    result = {}
+
+    for stmt in ast.walk(construct_tree):
+        if not isinstance(stmt, ast.Assign):
+            continue
+        # Only top-level assignments (not inside if/for)
+        # ast.walk visits all nodes, so we check the target is a simple Name
+        for target in stmt.targets:
+            if not isinstance(target, ast.Name):
+                continue
+            var_name = target.id
+            # Skip if already in config
+            if var_name in config:
+                continue
+            # Try to evaluate the RHS
+            try:
+                val = _eval_local_expr(stmt.value, config, result)
+                if val is not None:
+                    result[var_name] = val
+            except Exception:
+                pass
+
+    return result
+
+
+def _eval_local_expr(node: ast.expr, config: Dict[str, Any],
+                     local_vars: Dict[str, Any]) -> Any:
+    """Evaluate a local variable expression using config + previously eval'd locals."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        return config.get(node.id, local_vars.get(node.id))
+    if isinstance(node, ast.Attribute):
+        # s.cfg_depth → config["cfg_depth"]
+        if isinstance(node.value, ast.Name) and node.value.id == "s":
+            return config.get(node.attr)
+        return None
+    if isinstance(node, ast.BinOp):
+        left = _eval_local_expr(node.left, config, local_vars)
+        right = _eval_local_expr(node.right, config, local_vars)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.FloorDiv):
+            return left // right
+        if isinstance(node.op, ast.Div):
+            return left // right
+    if isinstance(node, ast.Call):
+        # max(1, x.bit_length()) or x.bit_length()
+        if isinstance(node.func, ast.Name):
+            if node.func.id == "max":
+                args = [_eval_local_expr(a, config, local_vars) for a in node.args]
+                if all(a is not None for a in args):
+                    return max(args)
+            elif node.func.id == "min":
+                args = [_eval_local_expr(a, config, local_vars) for a in node.args]
+                if all(a is not None for a in args):
+                    return min(args)
+            elif node.func.id == "int":
+                val = _eval_local_expr(node.args[0], config, local_vars)
+                return int(val) if val is not None else None
+            elif node.func.id == "len":
+                val = _eval_local_expr(node.args[0], config, local_vars)
+                return len(val) if val is not None else None
+        # Method calls: x.bit_length(), x.bit_length() + 1, etc.
+        if isinstance(node.func, ast.Attribute):
+            obj = _eval_local_expr(node.func.value, config, local_vars)
+            if obj is None:
+                return None
+            if node.func.attr == "bit_length":
+                return obj.bit_length()
+    return None
+
+
 def analyze_rtl_model(model_class, params: Dict[str, Any]) -> RTLAnalysis:
     """Instantiate and analyze an RTL model.
 
@@ -414,10 +510,16 @@ def analyze_rtl_model(model_class, params: Dict[str, Any]) -> RTLAnalysis:
     array_specs, field_widths, type_aliases = _extract_rtl_type_info(
         construct_tree, params)
 
+    # Extract local variables from construct() (e.g., idx_bits = max(1, ...))
+    # These are needed for type alias resolution (mk_bits(idx_bits))
+    local_vars = _extract_local_vars(construct_tree, params)
+    config_params_with_locals = dict(params)
+    config_params_with_locals.update(local_vars)
+
     return RTLAnalysis(
         model=model,
         model_name=model_name,
-        config_params=params,
+        config_params=config_params_with_locals,
         state_signals=state_signals,
         input_signals=input_signals,
         reset_values=reset_values,
@@ -751,6 +853,13 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
             raise NotImplementedError(f"Unresolved name: {node.id}")
 
         if isinstance(node, ast.Attribute):
+            # Field access on subscript result: s.entries[i][j].field
+            if isinstance(node.value, ast.Subscript):
+                val = self._resolve_expr(node.value)
+                if isinstance(val, dict) and node.attr in val:
+                    return val[node.attr]
+                # If not a dict, try flat name lookup
+                pass
             return self._resolve_s_attr(node)
 
         if isinstance(node, ast.BinOp):
@@ -1429,11 +1538,16 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
 
         # Unroll the loop
         loop_var = node.target.id
+        saved_loop_var = self.config.get(loop_var)
         for i in range(start, stop, step):
             self.config[loop_var] = i  # Set loop variable as config
             for stmt in node.body:
                 self.visit(stmt)
-        del self.config[loop_var]  # Clean up
+        # Restore: delete if not previously set, else restore old value
+        if saved_loop_var is not None:
+            self.config[loop_var] = saved_loop_var
+        elif loop_var in self.config:
+            del self.config[loop_var]
 
     def visit_Assign(self, node: ast.Assign):
         """Handle local variable assignments (e.g., entry = s.entries[i][j]).
@@ -1624,10 +1738,18 @@ def translate_rtl_to_z3(analysis: RTLAnalysis, state_vars: Dict[str, Any],
         raise ValueError("No @update_ff block found in RTL model")
 
     config = dict(analysis.config_params)
-    # Use provided array_specs/field_widths/type_aliases, or fall back to analysis
-    arr_specs = array_specs if array_specs is not None else analysis.array_specs
-    f_widths = field_widths if field_widths is not None else analysis.field_widths
-    t_aliases = type_aliases if type_aliases is not None else analysis.type_aliases
+    # Merge provided array_specs/field_widths/type_aliases with analysis defaults.
+    # Config values take priority, but analysis-discovered internal arrays
+    # (e.g., combinational wires) are preserved.
+    arr_specs = dict(analysis.array_specs)
+    if array_specs:
+        arr_specs.update(array_specs)
+    f_widths = dict(analysis.field_widths)
+    if field_widths:
+        f_widths.update(field_widths)
+    t_aliases = dict(analysis.type_aliases)
+    if type_aliases:
+        t_aliases.update(type_aliases)
 
     visitor = RTLIRToZ3Visitor(
         state_vars, input_vars, config, helper_asts,

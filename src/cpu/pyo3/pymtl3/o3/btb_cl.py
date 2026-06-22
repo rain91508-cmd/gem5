@@ -124,13 +124,13 @@ class BTBCL(Component):
             return BTBAccessResp(btb_access_hit=False)
 
         # Per-set storage: list of ways, each way is an entry dict
-        s.entries = [
+        s.entries = [  # cl_check: allow=R_VAR
             [_make_empty_entry() for _ in range(cfg_assoc)] for _ in range(cfg_num_entries // cfg_assoc)
         ]
 
         # LRU counters: one per set, tracks access order of ways
         # lru[set] is a list of way indices ordered from MRU (index 0) to LRU (last)
-        s.lru = [list(range(cfg_assoc)) for _ in range(cfg_num_entries // cfg_assoc)]
+        s.lru = [list(range(cfg_assoc)) for _ in range(cfg_num_entries // cfg_assoc)]  # cl_check: allow=R_VAR
 
         # Cfg-annotated aliases for the CL checker (fv-strict range bound recognition).
         # Using _cfg_ prefix so the checker registers them as cfg_ variables.

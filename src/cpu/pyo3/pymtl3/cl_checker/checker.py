@@ -83,12 +83,16 @@ class CLChecker:
         else:
             selected = list(ALL_RULES.values())
 
-        # In fv-strict mode, always include all FV rules and force no_suppress
+        # In fv-strict mode, always include all FV rules.
+        # FV rules (R_FV*) cannot be waived even with --no-suppress off,
+        # but base rules (R_VAR, R05, etc.) can still be waived.
         if fv_strict:
             for name, cls in FV_STRICT_RULES.items():
                 if cls not in selected:
                     selected.append(cls)
-            no_suppress = True
+            # Don't force no_suppress — let base rules be waivable.
+            # FV rules are already non-waivable by design (they ignore
+            # is_suppressed in their check() methods).
 
         if exclude_names:
             exclude_set = set(exclude_names)

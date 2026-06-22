@@ -61,8 +61,39 @@ class RFV08PureUpdateFF(Rule):
                 if not isinstance(node, ast.Call):
                     continue
 
-                # Exception: method calls rooted at s (s.XXX.rdy(), etc.)
+                # Exception: nested method calls (s.XXX.rdy(), s.XXX.msg, etc.)
+                # These are interface port accesses — always exempt.
                 if isinstance(node.func, ast.Attribute):
+                    # Check if this is a DIRECT s.method() call (not s.port.attr())
+                    if isinstance(node.func.value, ast.Name) and \
+                       node.func.value.id == "s":
+                        method_name = node.func.attr
+                        # If it's a known construct-internal helper, check it
+                        if method_name in comp.all_construct_funcs:
+                            if method_name not in purity_cache:
+                                helper_ast = comp.all_construct_funcs[method_name]
+                                purity_cache[method_name] = self._check_update_ff_helper_purity(
+                                    comp, helper_ast)
+                            is_pure, reason = purity_cache[method_name]
+                            if not is_pure:
+                                line = getattr(node, "lineno", 0)
+                                violations.append(Violation(
+                                    rule="R_FV08",
+                                    severity="error",
+                                    message=(
+                                        f"@update_ff '{func_node.name}' calls impure helper "
+                                        f"'s.{method_name}()' at line {line}. "
+                                        f"Reason: {reason}. "
+                                        "fv-strict: helpers called from @update_ff must be pure "
+                                        "(no interface calls, no dynamic alloc, "
+                                        "no while/recursion). State writes (s.*=) are allowed. "
+                                        "This cannot be waived."
+                                    ),
+                                    file=comp.file,
+                                    line=line,
+                                    col=0,
+                                ))
+                        # else: unknown s.method() — might be interface, skip
                     continue
 
                 # ast.Name call
@@ -115,7 +146,7 @@ class RFV08PureUpdateFF(Rule):
         return violations
 
     def _check_purity(self, comp: ComponentInfo, func_node: ast.FunctionDef) -> tuple:
-        """Check if a helper function is pure.
+        """Check if a helper function is pure (strict — no writes to s.*).
 
         Returns (is_pure: bool, reason: str).
         Pure means: no writes to s.*, no interface calls, no dynamic alloc,
@@ -127,8 +158,26 @@ class RFV08PureUpdateFF(Rule):
             targets = ", ".join(w.name for w in writes[:3])
             return (False, f"writes to s.{targets}")
 
+        return self._check_no_forbidden_patterns(comp, func_node)
+
+    def _check_update_ff_helper_purity(
+        self, comp: ComponentInfo, func_node: ast.FunctionDef
+    ) -> tuple:
+        """Check if an s.method() helper called from @update_ff is safe.
+
+        Unlike strict purity, state writes (s.* = ...) are ALLOWED —
+        the helper is a factored-out piece of @update_ff state transition.
+
+        Forbidden: interface calls, dynamic alloc, while loops, recursion.
+        """
+        return self._check_no_forbidden_patterns(comp, func_node)
+
+    def _check_no_forbidden_patterns(
+        self, comp: ComponentInfo, func_node: ast.FunctionDef
+    ) -> tuple:
+        """Check for forbidden patterns: interface calls, dynamic alloc,
+        while loops, recursion. State writes are NOT checked here."""
         # 2. No interface calls (CalleeIfcCL/CallerIfcCL invocations)
-        #    An interface call is s.<port_name>(...) where port_name is a known ifc
         caller_names = set(comp.caller_ifcs.keys()) if comp.caller_ifcs else set()
         callee_names = set(comp.callee_ifcs.keys()) if comp.callee_ifcs else set()
         ifc_names = caller_names | callee_names
@@ -155,7 +204,6 @@ class RFV08PureUpdateFF(Rule):
                 return (False, "while loop is unbounded")
 
         # 5. No recursion (direct or indirect through known helpers)
-        #    Check if this function calls itself or another helper that calls it
         called_funcs: Set[str] = set()
         for node in ast.walk(func_node):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
@@ -185,5 +233,4 @@ class RFV08PureUpdateFF(Rule):
                         node.iter.func.id == "range"):
                     return (False, "non-range for loop")
 
-        # All checks passed — the helper is pure
         return (True, "")

@@ -878,10 +878,21 @@ def _extract_variable(comp: ComponentInfo, attr_name: str, assign: ast.Assign,
             return
     # Skip names without leading underscore that look like method references
     # (public attributes on s are typically interfaces or methods, not state)
+    # BUT: arrays initialized with [ ... ] or [X]*N are likely state arrays.
+    # We register them so R_VAR can flag them, but with a note that they're public.
     if not attr_name.startswith("_"):
-        # Public s.XXX assignments are typically interfaces or config, not state vars
-        # Only flag private s._XXX as variables for R_VAR
-        return
+        # Only register public attributes that look like data arrays
+        # (initialized with a list literal or list comprehension)
+        if isinstance(assign.value, (ast.List, ast.ListComp)):
+            pass  # Register as a variable — R_VAR will flag the missing prefix
+        elif isinstance(assign.value, ast.BinOp) and isinstance(assign.value.op, ast.Mult):
+            # [X] * N pattern
+            if isinstance(assign.value.left, ast.List) or isinstance(assign.value.right, ast.List):
+                pass  # Register as array variable
+            else:
+                return
+        else:
+            return
 
     # Strip leading underscores for base_name
     base_name = attr_name.lstrip("_")

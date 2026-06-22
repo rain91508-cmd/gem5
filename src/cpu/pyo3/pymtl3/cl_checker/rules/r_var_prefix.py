@@ -38,6 +38,20 @@ class RVarPrefix(BaseRule):
 
         for var_name, var_info in comp.variables.items():
             if var_info.prefix != "other":
+                # Check for prefix/usage mismatch on already-prefixed variables
+                mismatch = self._check_prefix_usage_mismatch(
+                    var_name, var_info, usage_map)
+                if mismatch:
+                    line = var_info.line
+                    if not is_suppressed(source_lines, line, "R_VAR"):
+                        violations.append(Violation(
+                            rule="R_VAR",
+                            severity="error",
+                            message=mismatch,
+                            file=comp.file,
+                            line=line,
+                            col=0,
+                        ))
                 continue
 
             line = var_info.line
@@ -251,3 +265,64 @@ class RVarPrefix(BaseRule):
         if "update_ff" in usage:
             return "state"
         return "state"
+
+    def _check_prefix_usage_mismatch(
+        self, var_name: str, var_info, usage_map: dict
+    ) -> str:
+        """Check if a variable's prefix matches its actual usage.
+
+        Returns an error message string if mismatched, or empty string if OK.
+
+        Mismatches:
+        - next_ prefix but written in @update_ff (should be state_)
+        - state_ prefix but written in callee_method (should be pending_)
+        - next_ prefix but written in callee_method (should be pending_)
+        - pending_ prefix but written in @update_ff (should be state_)
+        """
+        prefix = var_info.prefix
+        usage = usage_map.get(var_name, set())
+
+        if not usage:
+            return ""  # No writes detected — can't determine mismatch
+
+        # next_ prefix but written in @update_ff → should be state_
+        if prefix == "next" and "update_ff" in usage and "update_once" not in usage:
+            return (
+                f"Variable 's.{var_name}' has 'next_' prefix but is only written "
+                f"in @update_ff. Variables written in @update_ff are persistent "
+                f"state and should use 'state_' prefix. "
+                f"Rename to 's._state_{var_info.base_name}' or add "
+                f"'# cl_check: allow' if the naming is intentional."
+            )
+
+        # state_ prefix but written in callee_method → should be pending_
+        if prefix == "state" and "callee_method" in usage and "update_ff" not in usage:
+            return (
+                f"Variable 's.{var_name}' has 'state_' prefix but is only written "
+                f"in CalleeIfcCL methods. Variables written in callee methods are "
+                f"pending buffers and should use 'pending_' prefix. "
+                f"Rename to 's._pending_{var_info.base_name}' or add "
+                f"'# cl_check: allow' if the naming is intentional."
+            )
+
+        # next_ prefix but written in callee_method → should be pending_
+        if prefix == "next" and "callee_method" in usage and "update_once" not in usage:
+            return (
+                f"Variable 's.{var_name}' has 'next_' prefix but is only written "
+                f"in CalleeIfcCL methods. Variables written in callee methods are "
+                f"pending buffers and should use 'pending_' prefix. "
+                f"Rename to 's._pending_{var_info.base_name}' or add "
+                f"'# cl_check: allow' if the naming is intentional."
+            )
+
+        # pending_ prefix but written in @update_ff (not callee) → should be state_
+        if prefix == "pending" and "update_ff" in usage and "callee_method" not in usage:
+            return (
+                f"Variable 's.{var_name}' has 'pending_' prefix but is only written "
+                f"in @update_ff. Variables written in @update_ff are persistent "
+                f"state and should use 'state_' prefix. "
+                f"Rename to 's._state_{var_info.base_name}' or add "
+                f"'# cl_check: allow' if the naming is intentional."
+            )
+
+        return ""

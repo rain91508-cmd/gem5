@@ -15,7 +15,9 @@ from .r_fv05_no_next_in_callee import RFV05NoNextInCallee
 from .r_fv06_cfg_immutable import RFV06CfgImmutable
 from .r_fv07_state_array_sized import RFV07StateArraySized
 from .r_fv08_pure_update_ff import RFV08PureUpdateFF
+from .r_fv09_no_z3_if_call import RFV09NoZ3IfCall
 from .r_fv10_permutation_array_invariant import RFV10PermutationArrayInvariant
+from .r_fv11_array_const_dim import RFV11ArrayConstDim
 
 FV_STRICT_RULES = {
     "R_FV01": RFV01NoWhileStrict,
@@ -26,5 +28,7 @@ FV_STRICT_RULES = {
     "R_FV06": RFV06CfgImmutable,
     "R_FV07": RFV07StateArraySized,
     "R_FV08": RFV08PureUpdateFF,
+    "R_FV09": RFV09NoZ3IfCall,
     "R_FV10": RFV10PermutationArrayInvariant,
+    "R_FV11": RFV11ArrayConstDim,
 }

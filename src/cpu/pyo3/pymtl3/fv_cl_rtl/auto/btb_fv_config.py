@@ -123,4 +123,29 @@ CONFIG = {
     # Extra RTL state not in CL (pipeline registers, etc.)
     # For BTB, both models have the same effective state
     "extra_rtl_state": [],
+
+    # Pending variable → input mappings (config-driven, replaces hardcoded
+    # BTB-specific patterns in the CL-to-Z3 translator).
+    # Each pending variable maps to:
+    #   valid_input: the input Z3 var name for "is not None" checks
+    #   fields: dict of CL dataclass field → input Z3 var name (empty for bools)
+    "pending_mappings": {
+        "_pending_flush": {
+            "valid_input": "flush_val",
+            "fields": {},
+        },
+        "_pending_update": {
+            "valid_input": "update_val",
+            "fields": {
+                "btb_update_pc": "update_pc",
+                "btb_update_target": "update_target",
+                "btb_update_type": "update_type",
+                "btb_update_is_call": "update_call",
+                "btb_update_is_return": "update_ret",
+                "btb_update_is_indirect": "update_ind",
+                "btb_update_is_uncond": "update_unc",
+                "btb_update_inst_size": "update_isz",
+            },
+        },
+    },
 }

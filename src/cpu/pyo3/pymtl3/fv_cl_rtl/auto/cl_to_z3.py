@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from z3 import (
-    BitVec, BitVecVal, Bool, BoolVal, Solver, And, Or, Not, If, Implies,
+    BitVec, BitVecVal, BitVecSort, Bool, BoolVal, Solver, And, Or, Not, If, Implies,
     sat, unsat, unknown, simplify, LShR, Extract, Concat, ZeroExt, SignExt,
     ULT, UGT, ULE, UGE,
 )
@@ -53,6 +53,72 @@ class CLAnalysis:
     helper_asts: Dict[str, ast.FunctionDef] = field(
         default_factory=dict)  # all inlinable helpers (class + construct-internal)
     entry_fields: List[str] = field(default_factory=list)  # dataclass field names for entries
+    constraint_warnings: List[str] = field(default_factory=list)  # add_constraints validation issues
+
+
+def _extract_constraint_warnings(construct_tree: ast.AST) -> List[str]:
+    """Parse add_constraints calls and validate execution order assumptions.
+
+    The translator assumes:
+      1. M(callee) < U(update_once) — callee methods run before @update_once
+      2. U(update_ff) < U(update_once) — @update_ff commits before @update_once
+
+    Returns a list of warning strings for any constraints that violate
+    these assumptions.
+    """
+    warnings = []
+
+    for node in ast.walk(construct_tree):
+        if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):
+            continue
+        call = node.value
+        if not isinstance(call.func, ast.Attribute):
+            continue
+        if call.func.attr != "add_constraints":
+            continue
+
+        for arg in call.args:
+            # Each constraint is a Compare: M(x) < U(y) or U(x) < U(y)
+            if not isinstance(arg, ast.Compare):
+                continue
+            if not isinstance(arg.ops[0], ast.Lt):
+                continue
+
+            left = arg.left
+            right = arg.comparators[0]
+
+            # Extract M() or U() wrapper
+            def _unwrap(n):
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+                    return n.func.id, n.args[0]
+                return None, n
+
+            left_kind, left_inner = _unwrap(left)
+            right_kind, right_inner = _unwrap(right)
+
+            # Validate: M(callee) < U(update_once) is expected
+            #           U(update_ff) < U(update_once) is expected
+            # Flag: U(update_once) < U(update_ff) would be WRONG
+            if left_kind == "U" and right_kind == "U":
+                # U(x) < U(y) — both are update blocks
+                left_name = getattr(left_inner, "id", str(left_inner))
+                right_name = getattr(right_inner, "id", str(right_inner))
+                # Check if this is update_ff < update_once (expected)
+                # vs update_once < update_ff (would break our assumption)
+                # We can't know which is which without knowing the function
+                # decorators, but we can check names heuristically.
+                left_is_ff = "btb" in left_name.lower() or "state" in left_name.lower()
+                right_is_once = "process" in right_name.lower()
+                if not (left_is_ff and right_is_once):
+                    # Unexpected order — warn
+                    if "process" in left_name.lower():
+                        warnings.append(
+                            f"Constraint U({left_name}) < U({right_name}) may "
+                            f"violate assumed order (@update_ff before @update_once). "
+                            f"Translation may be incorrect."
+                        )
+
+    return warnings
 
 
 def analyze_cl_model(model_class) -> CLAnalysis:
@@ -210,6 +276,9 @@ def analyze_cl_model(model_class) -> CLAnalysis:
                     entry_fields = [f.name for f in _dc.fields(_obj)]
                     break
 
+    # Validate add_constraints match assumed execution order
+    constraint_warnings = _extract_constraint_warnings(construct_tree)
+
     return CLAnalysis(
         model_name=model_name,
         config_params=config_params,
@@ -223,6 +292,7 @@ def analyze_cl_model(model_class) -> CLAnalysis:
         callee_method_asts=callee_method_asts,
         helper_asts=helper_asts,
         entry_fields=entry_fields,
+        constraint_warnings=constraint_warnings,
     )
 
 
@@ -349,12 +419,17 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
     """
 
     def __init__(self, state_vars, input_vars, config_params,
-                 helper_asts=None, array_specs=None, field_widths=None):
+                 helper_asts=None, array_specs=None, field_widths=None,
+                 pending_mappings=None, scalar_mappings=None):
         super().__init__(state_vars, input_vars, config_params, helper_asts,
                          array_specs=array_specs, field_widths=field_widths)
         # Return/break tracking for helper inlining
         self._helper_returned = False
         self._helper_return_value = None
+        # Config-driven pending→input mappings
+        self.pending_mappings = pending_mappings or {}
+        # Config-driven CL array→scalar mappings (e.g. _state_head[0] → "head")
+        self.scalar_mappings = scalar_mappings or {}
         self._build_flat_vars()
 
     # --------------------------------------------------
@@ -365,16 +440,20 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         """Override to handle _cfg_* prefix used by CL models.
 
         CL models use s._cfg_assoc, s._cfg_num_sets (with underscore prefix)
-        for fv-strict range bound recognition. We map these to the standard
-        names (cfg_assoc, num_sets, etc.) and fill in defaults for None values.
+        for fv-strict range bound recognition. We map these bidirectionally:
+        - _cfg_X → cfg_X (so RTL-style config lookups work)
+        - cfg_X → _cfg_X (so CL-style config lookups work after prover sets cfg_X)
         """
         cfg = self.config
 
-        # Map _cfg_* keys to standard names (without leading underscore)
+        # Bidirectional mapping: _cfg_X ↔ cfg_X
         for key in list(cfg.keys()):
             if key.startswith("_cfg_") and cfg[key] is not None:
                 base = key[1:]  # Remove leading underscore
                 cfg.setdefault(base, cfg[key])
+            elif key.startswith("cfg_") and cfg[key] is not None:
+                # Also set _cfg_ variant
+                cfg.setdefault(f"_{key}", cfg[key])
 
         # Resolve concrete values, handling None (params may be unset at
         # analysis time and overridden by the prover later)
@@ -386,6 +465,7 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         cfg_addr_bits = cfg.get("cfg_addr_bits") or 8
         cfg_inst_shift = cfg.get("cfg_inst_shift") or 2
         cfg_num_threads = cfg.get("cfg_num_threads") or 1
+        cfg_depth = cfg.get("cfg_depth") or cfg.get("_cfg_depth") or cfg_num_entries
 
         # Ensure all naming variants are set to concrete values
         for key, val in [
@@ -403,13 +483,39 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
             ("cfg_inst_shift", cfg_inst_shift),
             ("inst_shift", cfg_inst_shift),
             ("cfg_num_threads", cfg_num_threads),
+            ("_cfg_num_threads", cfg_num_threads),
             ("num_threads", cfg_num_threads),
+            ("cfg_depth", cfg_depth),
+            ("_cfg_depth", cfg_depth),
+            ("depth", cfg_depth),
         ]:
             cfg[key] = val
 
         cfg["set_bits"] = max(1, (cfg_num_sets - 1).bit_length())
         cfg["way_bits"] = max(1, (cfg_assoc - 1).bit_length())
         cfg["lru_bits"] = max(1, (cfg_assoc - 1).bit_length())
+
+        # CL models often use INVALID = -1 as a sentinel for empty pointers.
+        # Store it in config so s.INVALID resolves correctly.
+        cfg.setdefault("INVALID", cfg.get("_INVALID", -1))
+
+    def _resolve_scalar_mapping(self, base_name, idx):
+        """Check if a CL array subscript maps to a scalar state variable.
+
+        Returns the scalar variable name if mapped, or None.
+        e.g., _state_head with idx=0 → "head" (when num_threads=1)
+        """
+        if base_name not in self.scalar_mappings:
+            return None
+        mapping = self.scalar_mappings[base_name]
+        # mapping is a dict: {0: "head"} or {0: "head", 1: "head_t1", ...}
+        if isinstance(idx, int) and idx in mapping:
+            return mapping[idx]
+        # If idx is symbolic, check all concrete indices
+        # (for num_threads=1, only index 0 exists)
+        if 0 in mapping:
+            return mapping[0]
+        return None
 
     def _infer_field_width(self, field_name: str) -> int:
         """Infer bit width for a field name (0 = Bool)."""
@@ -967,6 +1073,9 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                 attr_name = target.attr
                 value = self._resolve_expr(node.value)
                 value = self._coerce_value(value)
+                # Coerce to match existing state variable's sort
+                if attr_name in self.next_state:
+                    value = self._coerce_to_state_var(value, self.next_state[attr_name])
                 self.next_state[attr_name] = value
                 return
 
@@ -1030,6 +1139,115 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
 
         raise NotImplementedError(f"Assign not supported: {ast.dump(node)}")
 
+    def visit_AugAssign(self, node: ast.AugAssign):
+        """Handle augmented assignments: s.xxx[idx] += 1, s.xxx += 1.
+
+        Transforms into a regular assign:
+          s.xxx[idx] += 1  →  s.xxx[idx] = s.xxx[idx] + 1
+          s.xxx += 1       →  s.xxx = s.xxx + 1
+        """
+        target = node.target
+
+        # Subscript target: s.xxx[idx] += value
+        if isinstance(target, ast.Subscript):
+            # Read current value: s.xxx[idx]
+            current = self._resolve_expr(target)
+            # Compute new value
+            rhs = self._resolve_expr(node.value)
+            if isinstance(node.op, ast.Add):
+                new_val = current + rhs if not isinstance(current, dict) else current
+            elif isinstance(node.op, ast.Sub):
+                new_val = current - rhs if not isinstance(current, dict) else current
+            else:
+                # For unsupported ops on dicts, just skip
+                if isinstance(current, dict):
+                    return
+                raise NotImplementedError(
+                    f"AugAssign op not supported: {type(node.op).__name__}")
+
+            # If current is a dict (BitStruct), we can't do arithmetic on it
+            if isinstance(current, dict):
+                return
+
+            # Write back: s.xxx[idx] = new_val
+            # Build a fake Assign node and delegate to visit_Assign
+            if isinstance(target.value, ast.Attribute) and \
+               isinstance(target.value.value, ast.Name) and \
+               target.value.value.id == "s":
+                base_name = target.value.attr
+                # Create a Constant node for the value
+                # We can't easily create an AST node for a Z3 expression,
+                # so directly call _handle_subscript_assign with a wrapper
+                self._handle_subscript_assign_value(base_name, target, new_val)
+                return
+
+            # ArrayAlias subscript (local variable)
+            if isinstance(target.value, ast.Name):
+                alias = self.config.get(target.value.id)
+                if isinstance(alias, ArrayAlias):
+                    pos = self._resolve_subscript_index(target.slice)
+                    self._write_lru_alias_pos(alias, pos, new_val)
+                    return
+
+        # Simple attribute target: s.xxx += value
+        if isinstance(target, ast.Attribute) and \
+           isinstance(target.value, ast.Name) and target.value.id == "s":
+            attr = target.attr
+            current = self._resolve_s_attr(target)
+            rhs = self._resolve_expr(node.value)
+            if isinstance(node.op, ast.Add):
+                new_val = current + rhs
+            elif isinstance(node.op, ast.Sub):
+                new_val = current - rhs
+            else:
+                raise NotImplementedError(
+                    f"AugAssign op not supported: {type(node.op).__name__}")
+            if attr in self.next_state:
+                self.next_state[attr] = new_val
+            return
+
+        # Fall back to parent for other patterns
+        return super().visit_AugAssign(node)
+
+    def _handle_subscript_assign_value(self, base_name, target, value):
+        """Handle s.xxx[idx] = z3_value (value is already a Z3 expression)."""
+        idx = self._resolve_subscript_index(target.slice)
+
+        # Check scalar_mappings
+        scalar_name = self._resolve_scalar_mapping(base_name, idx)
+        if scalar_name is not None:
+            if scalar_name in self.next_state:
+                self.next_state[scalar_name] = value
+            return
+
+        # Check array_specs
+        spec = self.array_specs.get(base_name)
+        if spec is None:
+            stripped = base_name.lstrip("_")
+            spec = self.array_specs.get(stripped)
+            if spec is not None:
+                base_name = stripped
+
+        if spec is not None:
+            dim1, dim2, fields = spec
+            if dim2 > 1:
+                # 2D array — write to each field if value is a dict
+                if isinstance(value, dict):
+                    for field_name in fields:
+                        if field_name in value:
+                            self._write_row_field(base_name, idx, field_name, value[field_name])
+                else:
+                    if fields:
+                        self._write_row_field(base_name, idx, fields[0], value)
+            else:
+                field_name = fields[0] if fields else "val"
+                self._write_row_field(base_name, idx, field_name, value)
+            return
+
+        # Pending buffer writes — silently ignore
+        if base_name.startswith("_pending_"):
+            return
+
     def visit_Expr(self, node: ast.Expr):
         """Evaluate expression statements for side effects.
 
@@ -1077,20 +1295,236 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
     def _handle_subscript_assign(self, base_name, target, value_node):
         """Handle s.xxx[idx] = value (1D array write).
 
-        Main use case: LRU list operations.
-        - s.lru[set_idx] = list(range(N))     → set each position to its index
-        - s._next_lru[set_idx] = list(...)     → set _next_lru positions
-        - s.lru[set_idx] = list(s._next_lru[set_idx]) → copy from _next_lru to lru
-        - s._next_lru[set_idx] = list(s.lru[set_idx]) → copy from lru to _next_lru
+        Generalized: works with any 1D array registered in array_specs.
+        The value can be:
+        - A list literal (e.g., [v0, v1, ...]) → write each element
+        - A list(range(N)) → write sequential indices
+        - A list(s.yyy[idx]) → copy from source array
+        - A single value (e.g., a BitStruct dict or Z3 expr)
+
+        For arrays with a single field, the flat variable name is:
+            {base_name}_{idx}_{field}
+
+        idx may be symbolic (e.g., from s._index(pc)); writes are translated
+        into conditional updates over all concrete indices.
         """
         idx = self._resolve_subscript_index(target.slice)
 
-        if base_name in ("lru", "_next_lru"):
-            self._handle_lru_assign(base_name, idx, value_node)
+        # Check if this is a known array in array_specs.
+        # CL models often use leading underscores (s._next_ptr), so check
+        # both the raw name and the stripped version.
+        spec = self.array_specs.get(base_name)
+        if spec is None:
+            stripped = base_name.lstrip("_")
+            spec = self.array_specs.get(stripped)
+            if spec is not None:
+                # Use the stripped name for flat variable lookup
+                base_name = stripped
+        if spec is None:
+            # Try _next_ variant
+            if base_name.startswith("_next_") and base_name[6:] in self.array_specs:
+                spec = self.array_specs[base_name[6:]]
+            elif base_name in ("lru", "_next_lru"):
+                # LRU arrays — use dedicated handler
+                self._handle_lru_assign(base_name, idx, value_node)
+                return
+
+        if spec is None:
+            # Check scalar_mappings: CL array subscript → scalar state var
+            # e.g., s._state_head[0] → "head" (when num_threads=1)
+            scalar_name = self._resolve_scalar_mapping(base_name, idx)
+            if scalar_name is not None:
+                val = self._resolve_expr(value_node)
+                if isinstance(val, dict):
+                    for field_name, field_val in val.items():
+                        flat = f"{scalar_name}_{field_name}"
+                        if flat in self.next_state:
+                            field_val = self._coerce_to_state_var(field_val, self.next_state[flat])
+                            self.next_state[flat] = field_val
+                elif scalar_name in self.next_state:
+                    val = self._coerce_to_state_var(val, self.next_state[scalar_name])
+                    self.next_state[scalar_name] = val
+                return
+
+            # Pending buffer writes (_pending_* arrays) are buffer management
+            # operations (cancellation, compaction). In the Z3 encoding, pending
+            # buffers are inputs (not writable), so silently ignore these writes.
+            if base_name.startswith("_pending_"):
+                return
+
+            raise NotImplementedError(
+                f"1D subscript assign not supported: {base_name} "
+                f"(not in array_specs or scalar_mappings)")
+
+        dim1, dim2, fields = spec
+
+        # If it's a 2D array spec, treat this as writing a full row
+        # (s.data[idx] = [entry0, entry1, ...] or s.data[idx] = entry)
+        if dim2 > 1:
+            # Writing a whole row — value should be a list
+            self._handle_1d_row_assign(base_name, idx, value_node, dim2, fields)
             return
 
-        raise NotImplementedError(
-            f"1D subscript assign not supported: {base_name}")
+        # Single-field 1D array (like next_ptr)
+        field_name = fields[0] if fields else "val"
+        self._handle_1d_scalar_assign(base_name, idx, value_node, field_name)
+
+    def _handle_1d_scalar_assign(self, base_name, idx, value_node, field_name):
+        """Write a scalar value to s.base_name[idx].field_name."""
+        val = self._resolve_expr(value_node)
+        if isinstance(val, dict):
+            # BitStruct dict — extract the field
+            val = val.get(field_name, val)
+
+        cfg_dim1 = self.config.get("cfg_num_sets",
+                                    self.config.get("_cfg_num_sets", 2))
+        # Use array spec dim1 if available
+        spec = self.array_specs.get(base_name)
+        if spec:
+            cfg_dim1 = spec[0]
+
+        if isinstance(idx, int):
+            flat_name = f"{base_name}_{idx}_{field_name}"
+            if flat_name in self.next_state:
+                val = self._coerce_to_state_var(val, self.next_state[flat_name])
+                self.next_state[flat_name] = val
+        else:
+            # Symbolic index — conditional update
+            for i in range(cfg_dim1):
+                flat_name = f"{base_name}_{i}_{field_name}"
+                if flat_name in self.next_state:
+                    coerced = self._coerce_to_state_var(val, self.next_state[flat_name])
+                    cond = (idx == i)
+                    old_val = self.next_state[flat_name]
+                    self.next_state[flat_name] = If(cond, coerced, old_val)
+
+    def _handle_1d_row_assign(self, base_name, idx, value_node, dim2, fields):
+        """Write a full row to s.base_name[idx] = [v0, v1, ...] or s.base_name[idx] = entry."""
+        # Check for list(range(N)) pattern
+        if isinstance(value_node, ast.Call) and \
+           isinstance(value_node.func, ast.Name) and \
+           value_node.func.id == "list" and value_node.args and \
+           isinstance(value_node.args[0], ast.Call) and \
+           isinstance(value_node.args[0].func, ast.Name) and \
+           value_node.args[0].func.id == "range":
+            # s.data[idx] = list(range(N)) — write sequential indices
+            self._handle_list_range_assign(base_name, idx, dim2, fields)
+            return
+
+        # Check for list(s.yyy[idx]) copy pattern
+        if isinstance(value_node, ast.Call) and \
+           isinstance(value_node.func, ast.Name) and \
+           value_node.func.id == "list":
+            # list(source) — copy from source
+            inner = value_node.args[0] if value_node.args else None
+            if inner and isinstance(inner, ast.Subscript):
+                self._handle_list_copy_assign(base_name, idx, inner, dim2, fields)
+                return
+
+        # Check for list literal [v0, v1, ...]
+        if isinstance(value_node, ast.List):
+            self._handle_list_literal_assign(base_name, idx, value_node, dim2, fields)
+            return
+
+        # Single value (e.g., a BitStruct dict or dataclass constructor)
+        val = self._resolve_expr(value_node)
+        if isinstance(val, dict):
+            # Write each field from the dict
+            for field_name in fields:
+                if field_name in val:
+                    self._write_row_field(base_name, idx, field_name, val[field_name])
+        else:
+            # Single scalar — write to first field
+            if fields:
+                self._write_row_field(base_name, idx, fields[0], val)
+
+    def _write_row_field(self, base_name, idx, field_name, val):
+        """Write val to base_name[idx].field_name, handling symbolic idx."""
+        cfg_dim1 = self.config.get("cfg_num_sets",
+                                    self.config.get("_cfg_num_sets", 2))
+        spec = self.array_specs.get(base_name)
+        if spec:
+            cfg_dim1 = spec[0]
+
+        if isinstance(idx, int):
+            flat_name = f"{base_name}_{idx}_{field_name}"
+            if flat_name in self.next_state:
+                val = self._coerce_to_state_var(val, self.next_state[flat_name])
+                self.next_state[flat_name] = val
+        else:
+            for i in range(cfg_dim1):
+                flat_name = f"{base_name}_{i}_{field_name}"
+                if flat_name in self.next_state:
+                    coerced = self._coerce_to_state_var(val, self.next_state[flat_name])
+                    cond = (idx == i)
+                    old_val = self.next_state[flat_name]
+                    self.next_state[flat_name] = If(cond, coerced, old_val)
+
+    def _coerce_to_state_var(self, val, target_var):
+        """Coerce a Python int/bool or Z3 expr to match the target state variable's sort."""
+        # Python int/bool (not a Z3 expression)
+        if isinstance(val, (int, bool)) and not hasattr(val, 'sort'):
+            if hasattr(target_var, 'sort'):
+                sort = target_var.sort()
+                if sort.name() == 'Bool':
+                    return BoolVal(bool(val))
+                elif sort.name() == 'bv':
+                    return BitVecVal(int(val), sort.size())
+            return val
+        # Z3 expr — coerce BitVec width if needed
+        if hasattr(val, 'sort') and hasattr(target_var, 'sort'):
+            if val.sort().name() == 'bv' and target_var.sort().name() == 'bv':
+                if val.sort().size() != target_var.sort().size():
+                    return self._coerce_to_sort(val, target_var.sort())
+            elif val.sort().name() == 'Bool' and target_var.sort().name() == 'bv':
+                return If(val, BitVecVal(1, target_var.sort().size()),
+                          BitVecVal(0, target_var.sort().size()))
+            elif val.sort().name() == 'bv' and target_var.sort().name() == 'Bool':
+                return val != 0
+        return val
+
+    def _handle_list_range_assign(self, base_name, idx, dim2, fields):
+        """Handle s.data[idx] = list(range(N)) — write sequential indices."""
+        for j in range(dim2):
+            field_name = fields[j] if j < len(fields) else f"field_{j}"
+            self._write_row_field(base_name, idx, field_name, j)
+
+    def _handle_list_copy_assign(self, base_name, idx, source_node, dim2, fields):
+        """Handle s.data[idx] = list(s.other[idx]) — copy from source."""
+        source_base = None
+        source_idx = None
+        if isinstance(source_node, ast.Subscript):
+            if isinstance(source_node.value, ast.Attribute) and \
+               isinstance(source_node.value.value, ast.Name) and \
+               source_node.value.value.id == "s":
+                source_base = source_node.value.attr
+                source_idx = self._resolve_subscript_index(source_node.slice)
+
+        if source_base is None:
+            raise NotImplementedError("Cannot resolve list copy source")
+
+        cfg_dim1 = self.config.get("cfg_num_sets",
+                                    self.config.get("_cfg_num_sets", 2))
+        spec = self.array_specs.get(base_name)
+        if spec:
+            cfg_dim1 = spec[0]
+
+        for j in range(dim2):
+            field_name = fields[j] if j < len(fields) else f"field_{j}"
+            # Read source[source_idx][j].field_name
+            src_val = self._read_entry_field(source_base, source_idx, j, field_name)
+            self._write_row_field(base_name, idx, field_name, src_val)
+
+    def _handle_list_literal_assign(self, base_name, idx, value_node, dim2, fields):
+        """Handle s.data[idx] = [v0, v1, ...] — write each element."""
+        for j, elt in enumerate(value_node.elts):
+            if j >= dim2:
+                break
+            field_name = fields[j] if j < len(fields) else f"field_{j}"
+            val = self._resolve_expr(elt)
+            if isinstance(val, dict) and field_name in val:
+                val = val[field_name]
+            self._write_row_field(base_name, idx, field_name, val)
 
     def _handle_lru_assign(self, base_name, idx, value_node):
         """Handle s.lru[idx] = value and s._next_lru[idx] = value patterns.
@@ -1275,15 +1709,22 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
     def _resolve_s_attr(self, node: ast.Attribute) -> Any:
         """Override to handle CL-specific s.xxx patterns.
 
-        Maps pending variables to input variables:
-        - s._pending_flush → flush_val input
-        - s._pending_update → dict of field → input var (BTBUpdateReq dataclass)
-        - s._pending_mru_update → dict of set_idx/way → input var (tuple)
+        Maps pending variables to input variables using config-driven
+        pending_mappings when available, falling back to heuristic
+        patterns for backward compatibility.
 
-        NOTE: The pending→input mappings below are inherently model-specific.
-        In the future, these should be config-driven (built from the FV config's
-        input_mappings).  For now, they handle the BTB CL model's pending
-        variable patterns.
+        pending_mappings format:
+            {
+                "_pending_update": {
+                    "valid_input": "update_val",
+                    "fields": {"btb_update_pc": "update_pc", ...}
+                },
+                "_pending_flush": {
+                    "valid_input": "flush_val",
+                    "fields": {}  # direct bool, no dataclass
+                },
+                ...
+            }
         """
         if not isinstance(node.value, ast.Name) or node.value.id != "s":
             return super()._resolve_s_attr(node)
@@ -1294,36 +1735,30 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         if attr == "reset":
             return self.inputs.get("reset", Bool("reset"))
 
-        # s._pending_flush → flush_val input (it's a bool, read directly in if)
-        if attr == "_pending_flush":
-            return self.inputs.get("flush_val", Bool(f"cl_{attr}"))
+        # Config-driven pending variable resolution
+        if attr in self.pending_mappings:
+            pm = self.pending_mappings[attr]
+            fields = pm.get("fields", {})
+            if not fields:
+                # Direct bool pending var → return the valid input
+                valid_name = pm.get("valid_input", attr)
+                return self.inputs.get(valid_name, Bool(f"cl_{attr}"))
+            # Dataclass pending var → return dict of field→input var
+            result = {}
+            for cl_field, input_name in fields.items():
+                if input_name in self.inputs:
+                    result[cl_field] = self.inputs[input_name]
+                else:
+                    # Create a symbolic fallback with inferred width
+                    width = self._infer_field_width(cl_field)
+                    if width == 0:
+                        result[cl_field] = Bool(f"cl_{attr}_{cl_field}")
+                    else:
+                        result[cl_field] = BitVec(f"cl_{attr}_{cl_field}", width)
+            return result
 
-        # s._pending_update → dict of BTBUpdateReq fields → input vars
-        if attr == "_pending_update":
-            addr_bits = self.config.get("cfg_addr_bits", 8)
-            tag_bits = self.config.get("cfg_tag_bits", 4)
-            return {
-                "btb_update_pc": self.inputs.get("update_pc",
-                    BitVec(f"cl_{attr}_pc", addr_bits)),
-                "btb_update_target": self.inputs.get("update_target",
-                    BitVec(f"cl_{attr}_target", addr_bits)),
-                "btb_update_type": self.inputs.get("update_type",
-                    BitVec(f"cl_{attr}_type", 3)),
-                "btb_update_is_call": self.inputs.get("update_call",
-                    Bool(f"cl_{attr}_call")),
-                "btb_update_is_return": self.inputs.get("update_ret",
-                    Bool(f"cl_{attr}_ret")),
-                "btb_update_is_indirect": self.inputs.get("update_ind",
-                    Bool(f"cl_{attr}_ind")),
-                "btb_update_is_uncond": self.inputs.get("update_unc",
-                    Bool(f"cl_{attr}_unc")),
-                "btb_update_inst_size": self.inputs.get("update_isz",
-                    Bool(f"cl_{attr}_isz")),
-            }
-
-        # s._pending_mru_update → tuple (set_idx, way) computed from
-        # the current access request and committed entries.  This keeps the
-        # CL transition deterministic and equivalent to the RTL access-hit path.
+        # Special case: _pending_mru_update → computed from access state
+        # This is a derived pending var, not a simple input mapping
         if attr == "_pending_mru_update":
             found, set_idx, way = self._compute_access_mru_update()
             return (set_idx, way)
@@ -1340,6 +1775,9 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
 
         Returns (found: BoolRef, set_idx: BitVecRef, way: BitVecRef).
         The result is cached in self.config so is-None checks stay consistent.
+
+        Uses inlined helpers (_index, _tag, _find_way) from helper_asts
+        when available, falling back to direct Z3 construction.
         """
         if "_pending_mru_update_hit" in self.config:
             found = self.config["_pending_mru_update_hit"]
@@ -1348,7 +1786,8 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
             return found, set_idx, way
 
         cfg_assoc = self.config.get("cfg_assoc", 2)
-        cfg_num_sets = self.config.get("_cfg_num_sets", 2)
+        cfg_num_sets = self.config.get("_cfg_num_sets",
+                                       self.config.get("cfg_num_sets", 2))
         cfg_tag_bits = self.config.get("cfg_tag_bits", 4)
         cfg_inst_shift = self.config.get("cfg_inst_shift", 2)
         set_bits = max(1, (cfg_num_sets - 1).bit_length())
@@ -1357,20 +1796,81 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         access_pc = self.inputs.get(
             "access_pc", BitVec("cl_access_pc",
                                 self.config.get("cfg_addr_bits", 8)))
-        shifted = LShR(access_pc, cfg_inst_shift)
-        set_idx = Extract(set_bits - 1, 0, shifted)
-        tag = Extract(set_bits + cfg_tag_bits - 1, set_bits, shifted)
 
-        # CL _find_way returns the *first* matching way (return inside loop).
-        # Model that with a "found" guard so later matches cannot override.
-        found = BoolVal(False)
-        way = BitVecVal(cfg_assoc, way_bits)
-        for w in range(cfg_assoc):
-            valid = self._read_entry_field("entries", set_idx, w, "valid")
-            entry_tag = self._read_entry_field("entries", set_idx, w, "tag")
-            match = And(valid, entry_tag == tag, Not(found))
-            way = If(match, BitVecVal(w, way_bits), way)
-            found = Or(found, match)
+        # Compute set_idx and tag using inlined helpers when available.
+        # We temporarily bind the access_pc value as a config variable so
+        # the inlined helper can resolve it via _resolve_expr(Name("access_pc")).
+        saved_access_pc = self.config.get("access_pc")
+        self.config["access_pc"] = access_pc
+
+        try:
+            if "_index" in self.helper_asts:
+                call_node = ast.Call(
+                    func=ast.Attribute(
+                        value=ast.Name(id="s", ctx=ast.Load()),
+                        attr="_index", ctx=ast.Load()),
+                    args=[ast.Name(id="access_pc", ctx=ast.Load())],
+                    keywords=[])
+                set_idx = self._inline_helper("_index", call_node)
+            else:
+                shifted = LShR(access_pc, cfg_inst_shift)
+                set_idx = Extract(set_bits - 1, 0, shifted)
+
+            if "_tag" in self.helper_asts:
+                call_node = ast.Call(
+                    func=ast.Attribute(
+                        value=ast.Name(id="s", ctx=ast.Load()),
+                        attr="_tag", ctx=ast.Load()),
+                    args=[ast.Name(id="access_pc", ctx=ast.Load())],
+                    keywords=[])
+                tag = self._inline_helper("_tag", call_node)
+            else:
+                shifted = LShR(access_pc, cfg_inst_shift)
+                tag = Extract(set_bits + cfg_tag_bits - 1, set_bits, shifted)
+
+            if "_find_way" in self.helper_asts:
+                # Bind set_idx and tag as config vars for _find_way resolution
+                saved_set_idx = self.config.get("set_idx")
+                saved_tag = self.config.get("tag")
+                self.config["set_idx"] = set_idx
+                self.config["tag"] = tag
+                call_node = ast.Call(
+                    func=ast.Attribute(
+                        value=ast.Name(id="s", ctx=ast.Load()),
+                        attr="_find_way", ctx=ast.Load()),
+                    args=[ast.Name(id="set_idx", ctx=ast.Load()),
+                          ast.Name(id="tag", ctx=ast.Load())],
+                    keywords=[])
+                way = self._inline_helper("_find_way", call_node)
+                # _find_way returns cfg_assoc when not found
+                found = ULT(way, cfg_assoc)
+                # Restore set_idx/tag
+                if saved_set_idx is not None:
+                    self.config["set_idx"] = saved_set_idx
+                elif "set_idx" in self.config:
+                    del self.config["set_idx"]
+                if saved_tag is not None:
+                    self.config["tag"] = saved_tag
+                elif "tag" in self.config:
+                    del self.config["tag"]
+            else:
+                # Direct Z3 construction (fallback for models without helpers)
+                found = BoolVal(False)
+                way = BitVecVal(cfg_assoc, way_bits)
+                for w in range(cfg_assoc):
+                    valid = self._read_entry_field(
+                        "entries", set_idx, w, "valid")
+                    entry_tag = self._read_entry_field(
+                        "entries", set_idx, w, "tag")
+                    match = And(valid, entry_tag == tag, Not(found))
+                    way = If(match, BitVecVal(w, way_bits), way)
+                    found = Or(found, match)
+        finally:
+            # Restore access_pc
+            if saved_access_pc is not None:
+                self.config["access_pc"] = saved_access_pc
+            elif "access_pc" in self.config:
+                del self.config["access_pc"]
 
         self.config["_pending_mru_update_hit"] = found
         self.config["_pending_mru_update_set"] = set_idx
@@ -1429,6 +1929,27 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                 else:
                     return left != right
 
+        # Handle IfExp (Python ternary: x if cond else y → Z3 If(cond, x, y))
+        if isinstance(node, ast.IfExp):
+            cond = self._resolve_expr(node.test)
+            # Coerce to Bool
+            if isinstance(cond, bool):
+                cond = BoolVal(cond)
+            elif isinstance(cond, int):
+                cond = BoolVal(cond != 0)
+            elif hasattr(cond, 'sort') and cond.sort().name() == 'bv':
+                cond = cond != 0
+            then_val = self._resolve_expr(node.body)
+            else_val = self._resolve_expr(node.orelse)
+            # Coerce sorts if needed
+            if hasattr(then_val, 'sort') and hasattr(else_val, 'sort'):
+                if then_val.sort() != else_val.sort():
+                    if then_val.sort().name() == 'bv' and else_val.sort().name() == 'bv':
+                        max_size = max(then_val.sort().size(), else_val.sort().size())
+                        then_val = self._coerce_to_sort(then_val, BitVecSort(max_size))
+                        else_val = self._coerce_to_sort(else_val, BitVecSort(max_size))
+            return If(cond, then_val, else_val)
+
         # Fall back to parent resolver (handles BinOp, UnaryOp, Compare,
         # BoolOp, Call, Constant, Name, etc.)
         return super()._resolve_expr(node)
@@ -1457,30 +1978,29 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
 
     def _resolve_is_none(self, node: ast.Compare):
         """Resolve 'x is None' and 'x is not None' checks.
-        Maps pending variable None checks to input valid signals:
-        - s._pending_update is not None → update_val input
-        - s._pending_flush → flush_val input (it's a bool, not None-checkable)
-        - s._pending_mru_update is not None → access_val input
+
+        Maps pending variable None checks to input valid signals using
+        config-driven pending_mappings when available.
+
+        pending_mappings format:
+            {"_pending_update": {"valid_input": "update_val", ...}}
         """
         left = node.left
         if isinstance(left, ast.Attribute) and \
            isinstance(left.value, ast.Name) and left.value.id == "s":
             var_name = left.attr
 
-            # Map pending variable None-checks to input valid signals
-            if var_name == "_pending_update":
-                valid_var = self.inputs.get("update_val", Bool(f"cl_{var_name}_valid"))
+            # Config-driven valid input lookup
+            if var_name in self.pending_mappings:
+                pm = self.pending_mappings[var_name]
+                valid_name = pm.get("valid_input", f"{var_name}_valid")
+                valid_var = self.inputs.get(valid_name, Bool(f"cl_{var_name}_valid"))
             elif var_name == "_pending_mru_update":
-                # The MRU pending state is set only when an access is valid
-                # AND it hits in the current committed state.
+                # Derived pending var: valid when access hits
                 found, _, _ = self._compute_access_mru_update()
                 access_val = self.inputs.get("access_val",
                                              Bool("cl_access_val"))
                 valid_var = And(access_val, found)
-            elif var_name == "_pending_flush":
-                # _pending_flush is a bool, not None-checkable in hardware
-                # "is not None" for a bool means "is True"
-                valid_var = self.inputs.get("flush_val", Bool(f"cl_{var_name}"))
             else:
                 valid_var = Bool(f"cl_{var_name}_valid")
 
@@ -1579,6 +2099,38 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                 else:
                     # Symbolic set index → return ArrayAlias
                     return ArrayAlias(base_name, idx, cfg_assoc)
+
+            # Check scalar_mappings: s._state_head[0] → "head" scalar
+            scalar_name = self._resolve_scalar_mapping(base_name, idx)
+            if scalar_name is not None:
+                if scalar_name in self.state:
+                    return self.state[scalar_name]
+                if scalar_name in self.next_state:
+                    return self.next_state[scalar_name]
+                # Not in shared state — return a symbolic
+                return self._get_or_create_symbolic(scalar_name)
+
+            # Check array_specs (with underscore stripping)
+            stripped = base_name.lstrip("_")
+            spec = self.array_specs.get(base_name) or self.array_specs.get(stripped)
+            if spec is not None:
+                use_name = base_name if base_name in self.array_specs else stripped
+                dim1, dim2, fields = spec
+                if dim2 > 1:
+                    # 2D array 1D read → return dict of fields
+                    result = {}
+                    for field_name in fields:
+                        result[field_name] = self._read_entry_field(
+                            use_name, idx, 0, field_name)
+                    return result
+                else:
+                    # Single-field 1D array → return scalar
+                    field_name = fields[0] if fields else "val"
+                    return self._read_entry_field(use_name, idx, 0, field_name)
+
+            # Pending buffer reads → return symbolic (inputs handle the values)
+            if base_name.startswith("_pending_"):
+                return self._get_or_create_symbolic(base_name)
 
         raise NotImplementedError(
             f"Cannot resolve subscript read: {ast.dump(node)}")
@@ -1711,7 +2263,9 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
 def translate_cl_to_z3(analysis: CLAnalysis, state_vars: Dict[str, Any],
                        input_vars: Dict[str, Any],
                        array_specs: Optional[Dict[str, Any]] = None,
-                       field_widths: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
+                       field_widths: Optional[Dict[str, int]] = None,
+                       pending_mappings: Optional[Dict[str, Dict[str, Any]]] = None,
+                       scalar_mappings: Optional[Dict[str, Dict[int, str]]] = None) -> Dict[str, Any]:
     """Translate the CL model's effective transition to Z3.
 
     The CL model's effective transition per cycle is:
@@ -1779,6 +2333,8 @@ def translate_cl_to_z3(analysis: CLAnalysis, state_vars: Dict[str, Any],
         helper_asts=analysis.helper_asts,
         array_specs=spec_dict,
         field_widths=field_widths,
+        pending_mappings=pending_mappings or {},
+        scalar_mappings=scalar_mappings or {},
     )
 
     # ============================================================

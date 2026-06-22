@@ -97,6 +97,23 @@ class FVConfig:
     # If provided, used instead of heuristic name-based width inference
     input_widths: Dict[str, int] = field(default_factory=dict)
 
+    # Optional: pending variable → input mappings
+    # Each entry maps a CL pending variable name to:
+    #   valid_input: the input Z3 var name for "is not None" checks
+    #   fields: dict of CL dataclass field → input Z3 var name
+    # Example:
+    #   "_pending_update": {
+    #       "valid_input": "update_val",
+    #       "fields": {"btb_update_pc": "update_pc", ...}
+    #   }
+    pending_mappings: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+    # Optional: CL array subscript → scalar state variable mapping
+    # For per-thread arrays with degenerate thread count (e.g., num_threads=1)
+    # Maps CL array name → {concrete_index: scalar_state_name}
+    # Example: {"_state_head": {0: "head"}, "_state_tail": {0: "tail"}}
+    scalar_mappings: Dict[str, Dict[int, str]] = field(default_factory=dict)
+
     @classmethod
     def from_dict(cls, d: dict) -> "FVConfig":
         """Create FVConfig from a dictionary (e.g. from a Python config file)."""
@@ -120,6 +137,8 @@ class FVConfig:
             transition_func_path=d.get("transition_func_path"),
             extra_rtl_state=d.get("extra_rtl_state", []),
             input_widths=d.get("input_widths", {}),
+            pending_mappings=d.get("pending_mappings", {}),
+            scalar_mappings=d.get("scalar_mappings", {}),
         )
 
     @classmethod
@@ -158,11 +177,17 @@ class FVConfig:
         return names
 
     def get_array_spec_dict(self) -> Dict[str, Tuple[int, int, List[str]]]:
-        """Get array specs in the format expected by CLToZ3Visitor."""
-        return {
-            aspec.cl_name: (aspec.dim1, aspec.dim2, aspec.fields)
-            for aspec in self.array_specs
-        }
+        """Get array specs in the format expected by CLToZ3Visitor.
+        
+        Includes both cl_name and rtl_name as keys so both CL and RTL
+        translators can look up arrays by their respective variable names.
+        """
+        result = {}
+        for aspec in self.array_specs:
+            result[aspec.cl_name] = (aspec.dim1, aspec.dim2, aspec.fields)
+            if aspec.rtl_name != aspec.cl_name:
+                result[aspec.rtl_name] = (aspec.dim1, aspec.dim2, aspec.fields)
+        return result
 
     def get_field_widths(self) -> Dict[str, int]:
         """Get field widths for all array fields."""
