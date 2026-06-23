@@ -1298,7 +1298,11 @@ def extract_reset_writes_values(func_node: ast.FunctionDef) -> List[Tuple[str, i
 # Construct initializer validation (R_FV12)
 # ---------------------------------------------------------------------------
 
-def is_valid_initializer(node: ast.expr, cfg_params: Set[str]) -> bool:
+def is_valid_initializer(
+    node: ast.expr,
+    cfg_params: Set[str],
+    const_funcs: Optional[Set[str]] = None
+) -> bool:
     """Check if an AST node is a valid construct initializer.
 
     Valid initializers (fv-strict):
@@ -1309,11 +1313,15 @@ def is_valid_initializer(node: ast.expr, cfg_params: Set[str]) -> bool:
     - Binary ops (+, -, <<, *, etc.) on valid operands
     - s.XXX references where XXX is NOT a pending_/next_/state_ variable
       (i.e. class constants like s.INVALID are allowed)
+    - Calls to @const-decorated factory functions (if const_funcs provided)
 
     Invalid:
-    - Method/function calls
+    - Method/function calls (unless @const)
     - References to mutable state variables (s._pending_*, s._next_*, s._state_*)
     """
+    if const_funcs is None:
+        const_funcs = set()
+
     # Constant literal
     if isinstance(node, ast.Constant):
         return True
@@ -1324,16 +1332,16 @@ def is_valid_initializer(node: ast.expr, cfg_params: Set[str]) -> bool:
 
     # List/Tuple — all elements must be valid
     if isinstance(node, (ast.List, ast.Tuple)):
-        return all(is_valid_initializer(elt, cfg_params) for elt in node.elts)
+        return all(is_valid_initializer(elt, cfg_params, const_funcs) for elt in node.elts)
 
     # UnaryOp: -N, not X
     if isinstance(node, ast.UnaryOp):
-        return is_valid_initializer(node.operand, cfg_params)
+        return is_valid_initializer(node.operand, cfg_params, const_funcs)
 
     # BinOp: arithmetic on valid operands (covers [val]*N, 1<<n, cfg-1, etc.)
     if isinstance(node, ast.BinOp):
-        return (is_valid_initializer(node.left, cfg_params)
-                and is_valid_initializer(node.right, cfg_params))
+        return (is_valid_initializer(node.left, cfg_params, const_funcs)
+                and is_valid_initializer(node.right, cfg_params, const_funcs))
 
     # s.XXX — allow if NOT a mutable tracked variable
     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "s":
@@ -1341,6 +1349,10 @@ def is_valid_initializer(node: ast.expr, cfg_params: Set[str]) -> bool:
         if base.startswith("pending_") or base.startswith("next_") or base.startswith("state_"):
             return False  # mutable variable
         return True  # class constant (s.INVALID, s.MAX_ENTRIES, etc.)
+
+    # Call to a @const-decorated function: treat as constant factory
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        return node.func.id in const_funcs
 
     # Everything else is invalid
     return False
