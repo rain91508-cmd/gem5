@@ -1,20 +1,23 @@
 """FV Config for StorageManager CL ↔ RTL formal equivalence verification.
 
-This config maps the simplified StorageManagerCL (o3/storage_manager_cl.py)
-to StorageManagerRTL (o3_rtl/storage_manager_rtl.py).
+This config maps StorageManagerCL (o3/storage_manager_cl.py) to
+StorageManagerRTL (o3_rtl/storage_manager_rtl.py).
 
-Key mapping challenges:
-  1. INVALID encoding: CL uses -1, RTL uses depth (4). This mismatch
-     means the coupling invariant (CL state == RTL state) will fail for
-     pointer variables unless a value transformation is applied.
-  2. Array structure: CL uses 1D arrays (data[i], _next_ptr[i]),
-     RTL uses 2D arrays (entries[i][0], next_ptr[i][0]).
-  3. CL variable naming: _next_ptr is classified as "next_" prefix by
-     the CL analyzer (intermediate), but it's actually persistent state.
-  4. CL entry type: CL uses Python dicts from cfg_entry_factory,
-     RTL uses StorageEntryBits BitStruct.
-  5. CL processing: CL uses _process_pending() in @update_ff (impure
-     helper that writes state), RTL uses inline if/for in @update_ff.
+Mapping challenges:
+  1. INVALID encoding: CL uses -1, RTL uses all-ones in ptr_bits.
+     Both represent "no next entry"; the bit-vector value of -1 is
+     all-ones, so the encodings coincide at the bit level.
+  2. CL state variables use the `_state_*` prefix; RTL registers use
+     `state_*` (no leading underscore).  Scalar mappings are used for
+     per-thread arrays when num_threads=1.
+  3. CL entry payload is an arbitrary Python object from
+     cfg_entry_factory (default `{}`); RTL stores a fixed-width
+     `Bits[entry_nbits]` per entry.  For verification we treat the
+     payload as an opaque `entry_nbits` value and map it through the
+     "data" array field.
+  4. CL pending buffers are parallel arrays indexed by slot; the
+     auto-translator models the presence/absence of each operation
+     with a single valid input.
 """
 
 # Model class paths
@@ -22,128 +25,244 @@ CONFIG = {
     "cl_class_path": "o3.storage_manager_cl.StorageManagerCL",
     "rtl_class_path": "o3_rtl.storage_manager_rtl.StorageManagerRTL",
 
-    # Concrete parameters for small-config proof
-    # Include _cfg_* variants because the CL model stores params as s._cfg_*
-    # and the CL analyzer extracts them with None values (since cfg_depth is
-    # a required param with no default). The prover updates cfg_depth but not
-    # _cfg_depth, so we provide both.
+    # Concrete parameters for small-config proof.
+    # These are passed directly to the RTL constructor; the CL analyzer
+    # overlays the same values onto the CL model's config_params.
     "params": {
         "cfg_depth": 4,
-        "_cfg_depth": 4,
         "cfg_num_threads": 1,
-        "_cfg_num_threads": 1,
-        "cfg_entry_factory": None,  # Handled specially — entry has {valid, data}
+        "entry_nbits": 8,
         "cfg_support_squash_at_idx": False,
-        "_cfg_support_squash_at_idx": False,
         "cfg_max_allocs_per_cycle": 1,
-        "_cfg_max_allocs": 1,
+        "cfg_max_inserts_per_cycle": 0,
+        "cfg_max_squashes_per_cycle": 0,
         "cfg_max_releases_per_cycle": 1,
-        "_cfg_max_releases": 1,
+        "cfg_max_pops_per_cycle": 1,
+        "cfg_max_clears_per_cycle": 1,
+        "cfg_max_resets_per_cycle": 1,
         "cfg_max_write_entries_per_cycle": 1,
-        "_cfg_max_write_entries": 1,
-        "_cfg_max_inserts": 0,     # 0 because squash=False
-        "_cfg_max_squashes": 0,    # 0 because squash=False
-        "_cfg_max_pops": 1,
-        "_cfg_max_clears": 1,
-        "_cfg_max_resets": 1,
     },
 
-    # Z3 solver timeout (ms) — longer for more complex model
+    # Z3 solver timeout (ms)
     "timeout_ms": 60000,
 
     # State mappings: CL variable → RTL variable
-    # CL uses 'data' for entries, '_next_ptr' for links, '_state_head[0]' for head
-    # RTL uses 'entries', 'next_ptr', 'head', 'tail'
+    # Arrays are flattened by the FV framework using array_specs below.
     "state_mappings": [
-        # 2D array: entries[depth][1] — fields: valid, data
-        # CL: s.data[i] (dict with valid, data)
-        # RTL: s.entries[i][0] (StorageEntryBits)
+        # Entry payload SRAM: CL `_state_data[i]` ↔ RTL `state_data[i]`
         {
-            "cl_name": "data",
-            "rtl_name": "entries",
+            "cl_name": "_state_data",
+            "rtl_name": "state_data",
+            "width": 0,  # Array — width per field in array_spec
+            "is_array": True,
+            "array_spec": "_state_data",
+        },
+        # Link SRAM: CL `_state_nxt_ptr[i]` ↔ RTL `state_nxt_ptr[i]`
+        {
+            "cl_name": "_state_nxt_ptr",
+            "rtl_name": "state_nxt_ptr",
             "width": 0,
             "is_array": True,
-            "array_spec": "data",
+            "array_spec": "_state_nxt_ptr",
         },
-        # 2D array: next_ptr[depth][1] — single field: value
-        # CL: s._next_ptr[i] (int, INVALID=-1)
-        # RTL: s.next_ptr[i][0] (IdxBits, INVALID=4)
+        # Per-thread head (scalar for num_threads=1)
         {
-            "cl_name": "next_ptr",
-            "rtl_name": "next_ptr",
-            "width": 3,
-            "is_array": True,
-            "array_spec": "next_ptr",
-        },
-        # Scalar: free_head
-        {
-            "cl_name": "free_head",
-            "rtl_name": "free_head",
-            "width": 3,
+            "cl_name": "_state_head",
+            "rtl_name": "state_head",
+            "width": 2,  # ptr_bits for depth=4
             "is_array": False,
         },
-        # Scalar: head (thread 0)
+        # Per-thread tail (scalar for num_threads=1)
         {
-            "cl_name": "head",
-            "rtl_name": "head",
-            "width": 3,
+            "cl_name": "_state_tail",
+            "rtl_name": "state_tail",
+            "width": 2,
             "is_array": False,
         },
-        # Scalar: tail (thread 0)
+        # Per-thread count (scalar for num_threads=1)
         {
-            "cl_name": "tail",
-            "rtl_name": "tail",
-            "width": 3,
+            "cl_name": "_state_count",
+            "rtl_name": "state_count",
+            "width": 3,  # count_bits for depth=4
+            "is_array": False,
+        },
+        # Global free-list head
+        {
+            "cl_name": "_state_free_head",
+            "rtl_name": "state_free_head",
+            "width": 2,  # ptr_bits for depth=4
             "is_array": False,
         },
     ],
 
-    # Array specs: dimensions and field layouts for Z3 flattening
+    # Array specs: dimensions and field layouts for Z3 flattening.
+    # The FV framework currently flattens every array element as
+    # {cl_name}_{i}_{j}_{field}.  1D arrays are represented with dim2=1
+    # and a single field.
     "array_specs": [
         {
-            "cl_name": "data",
-            "rtl_name": "entries",
+            "cl_name": "_state_data",
+            "rtl_name": "state_data",
             "dim1": 4,   # cfg_depth
-            "dim2": 1,   # single way (2D for translator compatibility)
-            "fields": ["valid", "data"],
+            "dim2": 1,   # single "way"
+            "fields": ["data"],
             "field_widths": {
-                "valid": 0,   # Bool
-                "data": 8,    # Bits8
+                "data": 8,  # entry_nbits
             },
         },
         {
-            "cl_name": "next_ptr",
-            "rtl_name": "next_ptr",
+            "cl_name": "_state_nxt_ptr",
+            "rtl_name": "state_nxt_ptr",
             "dim1": 4,   # cfg_depth
-            "dim2": 1,   # single way
+            "dim2": 1,
             "fields": ["value"],
             "field_widths": {
-                "value": 3,   # idx_bits = 3 for depth=4
+                "value": 2,  # ptr_bits for depth=4
+            },
+        },
+        # Next-state shadow for nxt_ptr (computed in @update_once)
+        {
+            "cl_name": "_next_nxt_ptr",
+            "rtl_name": "next_nxt_ptr",
+            "dim1": 4,
+            "dim2": 1,
+            "fields": ["value"],
+            "field_widths": {
+                "value": 2,  # ptr_bits
+            },
+        },
+        # Data-update index buffer (intermediate, used inside _compute_next)
+        {
+            "cl_name": "_next_data_upd_idx",
+            "rtl_name": "next_data_upd_idx",
+            "dim1": 8,   # _cfg_max_next_data_upd for current params
+            "dim2": 1,
+            "fields": ["idx"],
+            "field_widths": {
+                "idx": 2,  # ptr_bits
+            },
+        },
+        # Data-update value buffer (intermediate)
+        {
+            "cl_name": "_next_data_upd_val",
+            "rtl_name": "next_data_upd_val",
+            "dim1": 8,
+            "dim2": 1,
+            "fields": ["data"],
+            "field_widths": {
+                "data": 8,  # entry_nbits
+            },
+        },
+        # RTL next-state wires (not shared CL state, but needed by the
+        # RTL translator for combinational reads and @update_ff mapping).
+        {
+            "cl_name": "next_head",
+            "rtl_name": "next_head",
+            "dim1": 1,   # cfg_num_threads
+            "dim2": 1,
+            "fields": ["value"],
+            "field_widths": {
+                "value": 2,  # ptr_bits
+            },
+        },
+        {
+            "cl_name": "next_tail",
+            "rtl_name": "next_tail",
+            "dim1": 1,
+            "dim2": 1,
+            "fields": ["value"],
+            "field_widths": {
+                "value": 2,
+            },
+        },
+        {
+            "cl_name": "next_count",
+            "rtl_name": "next_count",
+            "dim1": 1,
+            "dim2": 1,
+            "fields": ["value"],
+            "field_widths": {
+                "value": 3,  # count_bits
+            },
+        },
+        {
+            "cl_name": "next_nxt_ptr",
+            "rtl_name": "next_nxt_ptr",
+            "dim1": 4,   # cfg_depth
+            "dim2": 1,
+            "fields": ["value"],
+            "field_widths": {
+                "value": 2,  # ptr_bits
+            },
+        },
+        {
+            "cl_name": "next_data",
+            "rtl_name": "next_data",
+            "dim1": 4,
+            "dim2": 1,
+            "fields": ["data"],
+            "field_widths": {
+                "data": 8,  # entry_nbits
             },
         },
     ],
 
-    # Input mappings: CL CalleeIfcCL methods → RTL input signals
+    # Input mappings: CL CalleeIfcCL methods → RTL input signals.
+    # The dict key is the RTL signal name; the value is the CL-side
+    # input name used to create the shared Z3 input variable.
+    # For max_*=1, all interface arrays have a single element [0].
     "input_mappings": [
         {
             "cl_method": "alloc",
             "rtl_signals": {
-                "alloc_req_val": "alloc_val",
-                "alloc_req_msg_data": "alloc_data",
+                "alloc_recv_0_val": "alloc_val",
+                "alloc_recv_0_msg_tid": "alloc_tid",
+                "alloc_recv_0_msg_data_valid": "alloc_data_valid",
+                "alloc_recv_0_msg_data": "alloc_data",
+            },
+        },
+        {
+            "cl_method": "push_back",
+            "rtl_signals": {
+                "push_back_recv_0_val": "push_back_val",
+                "push_back_recv_0_msg_tid": "push_back_tid",
             },
         },
         {
             "cl_method": "release_head",
             "rtl_signals": {
-                "release_req_val": "release_val",
+                "release_head_recv_0_val": "release_val",
+                "release_head_recv_0_msg_tid": "release_tid",
             },
         },
         {
             "cl_method": "write_entry",
             "rtl_signals": {
-                "write_req_val": "write_val",
-                "write_req_msg_idx": "write_idx",
-                "write_req_msg_data": "write_data",
+                "write_entry_recv_0_val": "write_val",
+                "write_entry_recv_0_msg_idx": "write_idx",
+                "write_entry_recv_0_msg_data": "write_data",
+            },
+        },
+        {
+            "cl_method": "pop_front",
+            "rtl_signals": {
+                "pop_front_recv_0_val": "pop_val",
+                "pop_front_recv_0_msg_tid": "pop_tid",
+            },
+        },
+        {
+            "cl_method": "clear",
+            "rtl_signals": {
+                "clear_recv_0_val": "clear_val",
+                "clear_recv_0_msg_tid": "clear_tid",
+            },
+        },
+        {
+            "cl_method": "reset_storage",
+            "rtl_signals": {
+                "reset_recv_0_val": "reset_val",
+                "reset_recv_0_msg_reset_all": "reset_all",
+                "reset_recv_0_msg_tid": "reset_tid",
             },
         },
         {
@@ -157,40 +276,53 @@ CONFIG = {
     # Extra RTL state not in CL (pipeline registers, etc.)
     "extra_rtl_state": [],
 
-    # Explicit input field widths
+    # Explicit input field widths (0 = Bool)
     "input_widths": {
-        "alloc_val": 0,       # Bool
-        "alloc_data": 8,      # Bits8
-        "release_val": 0,     # Bool
-        "write_val": 0,       # Bool
-        "write_idx": 3,       # idx_bits = 3
-        "write_data": 8,      # Bits8
-        "get_oldest_val": 0,  # Bool
+        "alloc_val": 0,
+        "alloc_tid": 1,
+        "alloc_data_valid": 0,
+        "alloc_data": 8,
+        "push_back_val": 0,
+        "push_back_tid": 1,
+        "release_val": 0,
+        "release_tid": 1,
+        "write_val": 0,
+        "write_idx": 3,
+        "write_data": 8,
+        "pop_val": 0,
+        "pop_tid": 1,
+        "clear_val": 0,
+        "clear_tid": 1,
+        "reset_val": 0,
+        "reset_all": 0,
+        "reset_tid": 1,
+        "get_oldest_val": 0,
     },
 
-    # Pending variable → input mappings
-    # CL model uses _pending_pa_* for alloc, _pending_pr_* for release,
-    # _pending_we_* for write_entry.
+    # Pending variable → input mappings.
+    # Each CL pending buffer variable is mapped to the valid input that
+    # indicates "this operation is present" and, for data-carrying
+    # buffers, the fields that hold the operation's payload.
     "pending_mappings": {
-        # _pending_pa_count is the alloc pending counter (scalar int)
-        # It maps to alloc_val (Bool) for "is there a pending alloc?"
         "_pending_pa_count": {
-            "valid_input": "alloc_val",
-            "fields": {},
-        },
-        # _pending_pa_data holds the alloc data (field of the alloc request)
-        # Map it directly to the alloc_data input
-        "_pending_pa_data": {
-            "valid_input": "alloc_val",
-            "fields": {},
-        },
-        "_pending_pa_idx": {
             "valid_input": "alloc_val",
             "fields": {},
         },
         "_pending_pa_tid": {
             "valid_input": "alloc_val",
+            "fields": {"tid": "alloc_tid"},
+        },
+        "_pending_pa_data": {
+            "valid_input": "alloc_val",
+            "fields": {"data": "alloc_data"},
+        },
+        "_pending_pb_count": {
+            "valid_input": "push_back_val",
             "fields": {},
+        },
+        "_pending_pb_tid": {
+            "valid_input": "push_back_val",
+            "fields": {"tid": "push_back_tid"},
         },
         "_pending_pr_count": {
             "valid_input": "release_val",
@@ -198,7 +330,7 @@ CONFIG = {
         },
         "_pending_pr_tid": {
             "valid_input": "release_val",
-            "fields": {},
+            "fields": {"tid": "release_tid"},
         },
         "_pending_we_count": {
             "valid_input": "write_val",
@@ -206,19 +338,48 @@ CONFIG = {
         },
         "_pending_we_idx": {
             "valid_input": "write_val",
-            "fields": {},
+            "fields": {"idx": "write_idx"},
         },
         "_pending_we_data": {
             "valid_input": "write_val",
+            "fields": {"data": "write_data"},
+        },
+        "_pending_pp_count": {
+            "valid_input": "pop_val",
             "fields": {},
+        },
+        "_pending_pp_tid": {
+            "valid_input": "pop_val",
+            "fields": {"tid": "pop_tid"},
+        },
+        "_pending_pc_count": {
+            "valid_input": "clear_val",
+            "fields": {},
+        },
+        "_pending_pc_tid": {
+            "valid_input": "clear_val",
+            "fields": {"tid": "clear_tid"},
+        },
+        "_pending_prst_count": {
+            "valid_input": "reset_val",
+            "fields": {},
+        },
+        "_pending_prst_tid": {
+            "valid_input": "reset_val",
+            "fields": {"tid": "reset_tid"},
         },
     },
 
-    # Scalar mappings: CL per-thread arrays → scalar state vars
-    # For num_threads=1, _state_head[0] → "head", _state_tail[0] → "tail"
+    # Scalar mappings: CL per-thread arrays → scalar state vars.
+    # For num_threads=1, `_state_head[0]` maps to `state_head`, etc.
+    # The `_next_*` shadows map to the same scalar names because the
+    # one-step transition function treats the shadow as the post-state.
     "scalar_mappings": {
-        "_state_head": {0: "head"},
-        "_state_tail": {0: "tail"},
-        "_state_count": {0: "count"},  # Not in shared state — writes dropped
+        "_state_head": {0: "_state_head"},
+        "_state_tail": {0: "_state_tail"},
+        "_state_count": {0: "_state_count"},
+        "_next_head": {0: "_state_head"},
+        "_next_tail": {0: "_state_tail"},
+        "_next_count": {0: "_state_count"},
     },
 }

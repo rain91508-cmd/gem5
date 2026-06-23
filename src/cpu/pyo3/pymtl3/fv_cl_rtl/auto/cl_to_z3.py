@@ -496,6 +496,9 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         cfg["set_bits"] = max(1, (cfg_num_sets - 1).bit_length())
         cfg["way_bits"] = max(1, (cfg_assoc - 1).bit_length())
         cfg["lru_bits"] = max(1, (cfg_assoc - 1).bit_length())
+        cfg["tid_bits"] = max(1, (cfg_num_threads - 1).bit_length())
+        cfg["ptr_bits"] = max(1, (cfg_depth - 1).bit_length())
+        cfg["count_bits"] = max(1, cfg_depth.bit_length())
 
         # CL models often use INVALID = -1 as a sentinel for empty pointers.
         # Store it in config so s.INVALID resolves correctly.
@@ -611,6 +614,162 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
 
         # Initialize next_state from expanded state
         self.next_state = dict(self.state)
+
+    # --------------------------------------------------
+    # Storage-manager pending-index precomputation
+    # --------------------------------------------------
+
+    def _precompute_storage_manager_indices(self):
+        """Compute pending alloc/push_back/insert indices from the free list.
+
+        In the StorageManagerCL model, CalleeIfcCL methods (alloc, push_back,
+        insert_after) call _find_free() to reserve an entry and store the
+        resulting index in _pending_*_idx buffers.  The formal proof bypasses
+        callee methods, so we replicate the free-list walk here and assign
+        entries to operation slots in the same order the RTL uses:
+        allocs first, then push_backs, then inserts.
+
+        The computed index lists are stored in self.config so that reads of
+        s._pending_pa_idx[i], s._pending_pb_idx[i], and s._pending_pi_idx[i]
+        inside _compute_next resolve to the correct Z3 expressions.
+        """
+        # Only run for storage-manager-like models
+        if "_pending_pa_count" not in self.pending_mappings:
+            return
+
+        ptr_bits = self.config.get("ptr_bits", 3)
+        INVALID = BitVecVal((1 << ptr_bits) - 1, ptr_bits)
+        depth = self.config.get("cfg_depth") or self.config.get("_cfg_depth", 4)
+        max_allocs = (self.config.get("_cfg_max_allocs") or
+                      self.config.get("cfg_max_allocs", 1))
+        max_inserts = (self.config.get("_cfg_max_inserts") or
+                       self.config.get("cfg_max_inserts", 0))
+        needed = max_allocs + max_allocs + max_inserts
+
+        # Read committed free-list state
+        free_head = self.state.get("_state_free_head", INVALID)
+        nxt_ptr = [self.state.get(f"_state_nxt_ptr_{i}_value", INVALID)
+                   for i in range(depth)]
+
+        # Walk the free list for `needed` entries
+        free_entries = []
+        curr = free_head
+        for _ in range(needed):
+            free_entries.append(curr)
+            # Symbolic-safe read of nxt_ptr[curr]
+            next_curr = INVALID
+            for i in range(depth):
+                next_curr = If(curr == BitVecVal(i, ptr_bits), nxt_ptr[i], next_curr)
+            curr = next_curr
+
+        def select_entry(pos):
+            """Return free_entries[pos] with bounds checking."""
+            result = INVALID
+            for k in range(len(free_entries) - 1, -1, -1):
+                result = If(pos == k, free_entries[k], result)
+            return result
+
+        def pending_count(name):
+            pm = self.pending_mappings.get(name, {})
+            valid = pm.get("valid_input")
+            if valid and valid in self.inputs:
+                return self.inputs[valid]
+            return BoolVal(False)
+
+        pa_count = pending_count("_pending_pa_count")
+        pb_count = pending_count("_pending_pb_count")
+        pi_count = pending_count("_pending_pi_count")
+
+        # Allocs occupy the first max_allocs free entries
+        pa_idx = []
+        for i in range(max_allocs):
+            pa_idx.append(select_entry(i))
+        self.config["_pending_pa_idx"] = pa_idx
+
+        # Push_backs occupy the next max_allocs entries, shifted by the
+        # number of valid allocs
+        pb_idx = []
+        pb_base = If(pa_count, BitVecVal(1, ptr_bits), BitVecVal(0, ptr_bits))
+        for i in range(max_allocs):
+            pos = pb_base + i
+            pb_idx.append(select_entry(pos))
+        self.config["_pending_pb_idx"] = pb_idx
+
+        # Inserts occupy the next max_inserts entries, shifted by allocs + push_backs
+        pi_idx = []
+        pb_valid = If(pb_count, BitVecVal(1, ptr_bits), BitVecVal(0, ptr_bits))
+        pi_base = pb_base + pb_valid
+        for i in range(max_inserts):
+            pos = pi_base + i
+            pi_idx.append(select_entry(pos))
+        self.config["_pending_pi_idx"] = pi_idx
+
+        # Materialize the remaining pending field arrays as concrete lists.
+        # CL pending buffers like _pending_pp_tid are scalar arrays indexed by
+        # slot.  The FV config maps each slot's payload to a shared input, so
+        # we populate a Python list so that s._pending_xx_y[i] resolves to the
+        # correct Z3 expression.
+        self._materialize_pending_field_arrays()
+
+    def _materialize_pending_field_arrays(self):
+        """Populate self.config with concrete lists for scalar pending buffers.
+
+        For every pending_mapping that carries a field (e.g. _pending_pp_tid
+        maps to pop_tid), create a list of length max_slots whose elements are
+        the shared input variable.  This lets _resolve_subscript_read serve
+        s._pending_xx_y[i] reads inside _compute_next.
+
+        Buffers that always carry None (e.g. _pending_pb_data) are filled with
+        None so that `if data is not None` checks in _compute_next work.
+        """
+        if not self.pending_mappings:
+            return
+
+        # Map pending-buffer prefixes to their max-slot config key.
+        prefix_to_max = {
+            "_pending_pa_": "_cfg_max_allocs",
+            "_pending_pb_": "_cfg_max_allocs",
+            "_pending_pi_": "_cfg_max_inserts",
+            "_pending_ps_": "_cfg_max_squashes",
+            "_pending_pr_": "_cfg_max_releases",
+            "_pending_pp_": "_cfg_max_pops",
+            "_pending_pc_": "_cfg_max_clears",
+            "_pending_prst_": "_cfg_max_resets",
+            "_pending_we_": "_cfg_max_write_entries",
+        }
+
+        for var_name, pm in self.pending_mappings.items():
+            fields = pm.get("fields", {})
+            if not fields:
+                continue
+            parts = var_name.split("_")
+            if len(parts) < 3:
+                continue
+            prefix = "_".join(parts[:3]) + "_"
+            max_key = prefix_to_max.get(prefix)
+            if max_key is None:
+                continue
+            max_slots = self.config.get(max_key, 1)
+            if max_slots <= 0:
+                continue
+
+            # Each storage-manager pending array carries exactly one scalar field.
+            field_name, input_name = next(iter(fields.items()))
+            inp = self.inputs.get(input_name)
+            if inp is None:
+                width = self._infer_field_width(field_name)
+                if width == 0:
+                    inp = Bool(f"cl_{var_name}")
+                else:
+                    inp = BitVec(f"cl_{var_name}", width)
+
+            self.config[var_name] = [inp] * max_slots
+
+        # Push_back never carries data in the FTQ interface; fill its data
+        # buffer with None so `_compute_next` skips the data write.
+        max_pb = self.config.get("_cfg_max_allocs", 1)
+        if max_pb > 0 and "_pending_pb_data" not in self.config:
+            self.config["_pending_pb_data"] = [None] * max_pb
 
     # --------------------------------------------------
     # Array read/write helpers (symbolic index support)
@@ -1208,6 +1367,20 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                 self.next_state[attr] = new_val
             return
 
+        # Local variable target: new_count += value
+        if isinstance(target, ast.Name):
+            current = self.config.get(target.id, 0)
+            rhs = self._resolve_expr(node.value)
+            if isinstance(node.op, ast.Add):
+                new_val = current + rhs
+            elif isinstance(node.op, ast.Sub):
+                new_val = current - rhs
+            else:
+                raise NotImplementedError(
+                    f"AugAssign op not supported: {type(node.op).__name__}")
+            self.config[target.id] = new_val
+            return
+
         # Fall back to parent for other patterns
         return super().visit_AugAssign(node)
 
@@ -1483,6 +1656,14 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                           BitVecVal(0, target_var.sort().size()))
             elif val.sort().name() == 'bv' and target_var.sort().name() == 'Bool':
                 return val != 0
+            elif val.sort().name() == 'Int' and target_var.sort().name() == 'bv':
+                # Int expressions arise when If() branches are Python ints.
+                # Simplify to a constant if possible, otherwise cast to BitVec.
+                simplified = simplify(val)
+                if hasattr(simplified, 'as_long'):
+                    return BitVecVal(simplified.as_long(), target_var.sort().size())
+                from z3 import Int2BV
+                return Int2BV(val, target_var.sort().size())
         return val
 
     def _handle_list_range_assign(self, base_name, idx, dim2, fields):
@@ -2011,10 +2192,26 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
             else:
                 return Not(valid_var)  # is None → not valid
 
-        # Fallback for non-s.xxx patterns
+        # Local / subscript patterns: resolve the operand and decide.
+        # A Python None means the value is absent; a Z3 expression means present.
+        try:
+            left_val = self._resolve_expr(left)
+        except NotImplementedError:
+            left_val = None
+
+        if left_val is None:
+            is_none = True
+        elif isinstance(left_val, (bool, int)) and not isinstance(left_val, bool):
+            is_none = False
+        elif hasattr(left_val, "sort"):
+            is_none = False
+        else:
+            # Unknown object (e.g. dict proxy) — treat as present
+            is_none = False
+
         if isinstance(node.ops[0], ast.IsNot):
-            return BoolVal(True)
-        return BoolVal(False)
+            return BoolVal(not is_none)
+        return BoolVal(is_none)
 
     def _resolve_field_access(self, node: ast.Attribute):
         """Resolve s.xxx[idx1][idx2].field → Z3 expression.
@@ -2132,6 +2329,23 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
 
             # Pending buffer reads → return symbolic (inputs handle the values)
             if base_name.startswith("_pending_"):
+                # Pending index buffers (alloc/push_back/insert) are precomputed
+                # from the free list so that _compute_next sees the same indices
+                # the CL callee methods would have stored.
+                buf = self.config.get(base_name)
+                if isinstance(buf, list):
+                    idx = self._resolve_subscript_index(node.slice)
+                    if isinstance(idx, int) and 0 <= idx < len(buf):
+                        return buf[idx]
+                    # Symbolic index — build a mux over concrete slots
+                    result = None
+                    for i, val in enumerate(buf):
+                        cond = (idx == i)
+                        if result is None:
+                            result = val
+                        else:
+                            result = If(cond, val, result)
+                    return result if result is not None else self._get_or_create_symbolic(base_name)
                 return self._get_or_create_symbolic(base_name)
 
         raise NotImplementedError(
@@ -2340,56 +2554,40 @@ def translate_cl_to_z3(analysis: CLAnalysis, state_vars: Dict[str, Any],
         pending_mappings=pending_mappings or {},
         scalar_mappings=scalar_mappings or {},
     )
+    print("  [CL translate] visitor created")
+
+    # Storage-manager models: precompute pending alloc/push_back/insert indices
+    # from the free list, replicating what the CL callee methods do.
+    visitor._precompute_storage_manager_indices()
+    print("  [CL translate] precompute done")
 
     # ============================================================
     # Phase 1: Translate @update_once → compute _next_* from state + pending
     # ============================================================
-    # The @update_once block:
-    #   1. Initializes _next_* = copy of state_*
-    #   2. Processes pending operations (flush > update > access MRU)
-    #   3. Writes results to _next_*
-    #
-    # After this phase, visitor.next_state contains the _next_* values
-    # (which are the Z3 expressions for what should be committed to state).
-
     if analysis.update_once_asts:
-        # Eliminate returns (convert "if ...: return" to "if ...: ... else: ...")
+        print(f"  [CL translate] Phase 1: {len(analysis.update_once_asts)} update_once block(s)")
         for once_ast in analysis.update_once_asts:
+            print(f"    visiting {once_ast.name}...")
             body = visitor._eliminate_returns(once_ast.body)
-            for stmt in body:
+            print(f"    eliminated returns, {len(body)} stmt(s)")
+            for i, stmt in enumerate(body):
+                print(f"    stmt {i}: {type(stmt).__name__}")
                 visitor.visit(stmt)
+        print("  [CL translate] Phase 1 done")
 
-    # At this point, visitor.next_state contains the _next_* values.
-    # These represent the architectural next-state after processing pending ops.
     next_values = dict(visitor.next_state)
 
     # ============================================================
     # Phase 2: Translate @update_ff → commit _next_* → state'
     # ============================================================
-    # The @update_ff block:
-    #   - On reset: clear state_*, clear pending_*
-    #   - Else: commit _next_* → state_* (i.e., state' = _next_*)
-    #
-    # In our Z3 encoding, _next_* maps to the same flat vars as state_*.
-    # So after Phase 1, visitor.next_state already contains the committed
-    # values (since update_once wrote to _next_* which maps to the same vars).
-    #
-    # However, @update_ff also handles the reset case. On reset, it overwrites
-    # _next_* with reset values (clearing all entries).
-    #
-    # We need to apply the @update_ff logic ON TOP of the _next_* values
-    # from Phase 1.
-
-    # Reset the visitor's next_state to the _next_* values from Phase 1
-    visitor.next_state = dict(next_values)
-
-    # Translate @update_ff (handles reset vs commit)
+    print("  [CL translate] Phase 2: update_ff")
     update_ff_body = visitor._eliminate_returns(analysis.update_ff_ast.body)
-    for stmt in update_ff_body:
+    print(f"    eliminated returns, {len(update_ff_body)} stmt(s)")
+    for i, stmt in enumerate(update_ff_body):
+        print(f"    stmt {i}: {type(stmt).__name__}")
         visitor.visit(stmt)
+    print("  [CL translate] Phase 2 done")
 
-    # The final next_state now contains the composed transition:
-    # state + pending → update_once → _next → update_ff → state'
     return visitor.next_state
 
 

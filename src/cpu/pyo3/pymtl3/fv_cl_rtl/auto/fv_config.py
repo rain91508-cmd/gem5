@@ -40,6 +40,10 @@ class ArraySpec:
 
     def flat_name(self, i: int, j: int, field_name: str) -> str:
         """Generate flat variable name for element (i,j) field."""
+        # For 1D arrays represented with dim2=1, omit the degenerate j index
+        # so the key matches the 1D-array access style used by both translators.
+        if self.dim2 == 1:
+            return f"{self.cl_name}_{i}_{field_name}"
         return f"{self.cl_name}_{i}_{j}_{field_name}"
 
 

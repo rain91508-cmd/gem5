@@ -21,11 +21,22 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
+import z3
 from z3 import (
     BitVec, BitVecVal, BitVecSort, Bool, BoolVal, BoolRef, Solver, And, Or, Not, If, Implies,
     sat, unsat, unknown, simplify, LShR, Extract, Concat, ZeroExt, SignExt,
     ULT, UGT, ULE, UGE, Xor,
 )
+
+
+def _sort_of(v):
+    """Return a human-readable sort description for a Z3 value."""
+    if hasattr(v, "sort"):
+        s = v.sort()
+        if hasattr(s, "size"):
+            return f"BitVec({s.size()})"
+        return str(s)
+    return type(v).__name__
 
 
 def _bitwise_op(left, right, bv_op, bool_op):
@@ -170,6 +181,8 @@ def _extract_rtl_type_info(construct_tree: ast.AST,
     cfg["set_bits"] = max(1, (cfg["num_sets"] - 1).bit_length())
     cfg["way_bits"] = max(1, (cfg_assoc - 1).bit_length())
     cfg["tid_bits"] = max(1, (cfg["num_threads"] - 1).bit_length())
+    cfg["ptr_bits"] = max(1, (cfg.get("cfg_depth", 4) - 1).bit_length())
+    cfg["count_bits"] = max(1, cfg.get("cfg_depth", 4).bit_length())
 
     type_aliases: Dict[str, Any] = {}
 
@@ -652,7 +665,9 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                  helper_asts: Optional[Dict[str, ast.FunctionDef]] = None,
                  array_specs: Optional[Dict[str, Tuple[int, int, List[str]]]] = None,
                  field_widths: Optional[Dict[str, int]] = None,
-                 type_aliases: Optional[Dict[str, Any]] = None):
+                 type_aliases: Optional[Dict[str, Any]] = None,
+                 state_name_map: Optional[Dict[str, str]] = None,
+                 scalar_mappings: Optional[Dict[str, Dict[int, str]]] = None):
         self.state = state_vars      # Current state (Z3 vars)
         self.inputs = input_vars     # Inputs (Z3 vars)
         self.config = dict(config_params)  # Config (concrete Python values)
@@ -662,8 +677,14 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         self.array_specs = array_specs or {}   # {name: (dim1, dim2, [fields])}
         self.field_widths = field_widths or {}  # {field_name: width}
         self.type_aliases = type_aliases or {}  # {name: {kind, ...}}
+        self.state_name_map = state_name_map or {}  # RTL name → CL/canonical name
+        self.scalar_mappings = scalar_mappings or {}  # CL array name → {idx: scalar name}
         self._sym_cache: Dict[str, Any] = {}   # Cache for symbolic variables
         self._populate_derived_config()
+
+    def _canonical_state_name(self, rtl_name: str) -> str:
+        """Map an RTL state name to the canonical (CL) shared-state key."""
+        return self.state_name_map.get(rtl_name, rtl_name)
 
     def _populate_derived_config(self):
         """Populate derived config values (tag_bits, num_sets, etc.) from cfg_*."""
@@ -764,6 +785,27 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
             cur = cur.value
         parts.reverse()
 
+        # If base is a subscript on s.xxx, e.g. s.alloc_recv[i].val,
+        # flatten to "xxx_i_val" and look it up.
+        if isinstance(cur, ast.Subscript) and \
+           isinstance(cur.value, ast.Attribute) and \
+           isinstance(cur.value.value, ast.Name) and \
+           cur.value.value.id == "s":
+            base_name = cur.value.attr
+            idx = self._resolve_subscript_index(cur.slice)
+            if isinstance(idx, int):
+                flat_parts = [base_name, str(idx)] + parts
+                flat_name = "_".join(flat_parts)
+                if flat_name in self.state:
+                    return self.state[flat_name]
+                if flat_name in self.inputs:
+                    return self.inputs[flat_name]
+                if flat_name in self.config:
+                    return self.config[flat_name]
+                if flat_name in self.next_state:
+                    return self.next_state[flat_name]
+                return self._get_or_create_symbolic(flat_name)
+
         if not isinstance(cur, ast.Name):
             raise NotImplementedError(
                 f"Cannot resolve attribute: {ast.dump(node)}")
@@ -774,7 +816,7 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
 
         # Single-level: s.xxx
         if len(parts) == 1:
-            attr = parts[0]
+            attr = self._canonical_state_name(parts[0])
             if attr == "reset":
                 return self.inputs.get("reset", Bool("reset"))
             if attr in self.state:
@@ -790,6 +832,7 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
             return self._get_or_create_symbolic(attr)
 
         # Multi-level: s.xxx.yyy.zzz → flatten to "xxx_yyy_zzz"
+        parts[0] = self._canonical_state_name(parts[0])
         flat_name = "_".join(parts)
         last_part = parts[-1]
 
@@ -850,6 +893,11 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
             # Could be a loop variable or config param
             if node.id in self.config:
                 return self.config[node.id]
+            # RTL storage manager uses INVALID as a local constant for the
+            # all-ones pointer sentinel.
+            if node.id == "INVALID":
+                ptr_bits = self.config.get("ptr_bits", 3)
+                return BitVecVal((1 << ptr_bits) - 1, ptr_bits)
             raise NotImplementedError(f"Unresolved name: {node.id}")
 
         if isinstance(node, ast.Attribute):
@@ -924,9 +972,21 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
             if debug:
                 print(f"[Compare] left={left} op={type(op).__name__} right={right}")
             if isinstance(op, ast.Eq):
-                return left == right
+                try:
+                    return left == right
+                except z3.z3types.Z3Exception as _e:
+                    print(f"[Compare Eq sort mismatch] left={left} ({_sort_of(left)}) "
+                          f"right={right} ({_sort_of(right)}) "
+                          f"ast={ast.dump(node)}")
+                    raise
             elif isinstance(op, ast.NotEq):
-                return left != right
+                try:
+                    return left != right
+                except z3.z3types.Z3Exception as _e:
+                    print(f"[Compare NotEq sort mismatch] left={left} ({_sort_of(left)}) "
+                          f"right={right} ({_sort_of(right)}) "
+                          f"ast={ast.dump(node)}")
+                    raise
             elif isinstance(op, ast.Lt):
                 return _compare_op(left, right, lambda a, b: a < b, ULT)
             elif isinstance(op, ast.Gt):
@@ -947,13 +1007,73 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
             else:
                 raise NotImplementedError(f"BoolOp: {type(node.op).__name__}")
 
+        if isinstance(node, ast.List):
+            return [self._resolve_expr(elt) for elt in node.elts]
+
         if isinstance(node, ast.Call):
             return self._resolve_call(node)
 
         if isinstance(node, ast.Subscript):
             return self._resolve_subscript_read(node)
 
+        if isinstance(node, ast.ListComp):
+            return self._resolve_listcomp(node)
+
+        if isinstance(node, ast.IfExp):
+            cond = self._resolve_expr(node.test)
+            body = self._resolve_expr(node.body)
+            orelse = self._resolve_expr(node.orelse)
+            # Coerce Python bool and BitVec(1) to Z3 Bool for If()
+            if isinstance(cond, bool):
+                cond = BoolVal(cond)
+            elif isinstance(cond, int):
+                cond = BoolVal(cond != 0)
+            elif hasattr(cond, 'sort') and cond.sort().name() == 'bv':
+                if cond.sort().size() == 1:
+                    cond = cond != BitVecVal(0, 1)
+                else:
+                    cond = cond != BitVecVal(0, cond.sort().size())
+            return If(cond, body, orelse)
+
         raise NotImplementedError(f"Cannot resolve expr: {type(node).__name__} = {ast.dump(node)}")
+
+    def _resolve_listcomp(self, node: ast.ListComp) -> List[Any]:
+        """Resolve a simple list comprehension over range(N).
+
+        Supports patterns like:
+            [s.alloc_recv[i].val for i in range(cfg_max_allocs_per_cycle)]
+        """
+        if len(node.generators) != 1:
+            raise NotImplementedError(
+                f"Only single-generator list comprehensions supported: {ast.dump(node)}"
+            )
+        gen = node.generators[0]
+        if not isinstance(gen.target, ast.Name):
+            raise NotImplementedError(
+                f"List comprehension target must be a simple name: {ast.dump(node)}"
+            )
+        loop_var = gen.target.id
+        if gen.ifs:
+            raise NotImplementedError(
+                f"List comprehension filters not supported: {ast.dump(node)}"
+            )
+
+        iter_val = self._resolve_expr(gen.iter)
+        if not isinstance(iter_val, int):
+            raise NotImplementedError(
+                f"List comprehension iterator must be a constant range: {ast.dump(node)}"
+            )
+
+        saved = self.config.get(loop_var)
+        result = []
+        for i in range(iter_val):
+            self.config[loop_var] = i
+            result.append(self._resolve_expr(node.elt))
+        if saved is not None:
+            self.config[loop_var] = saved
+        elif loop_var in self.config:
+            del self.config[loop_var]
+        return result
 
     def _resolve_subscript_read(self, node: ast.Subscript) -> Any:
         """Resolve subscript reads: s.xxx[idx], s.xxx[idx1][idx2], expr[a:b].
@@ -996,6 +1116,25 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
             base_name = node.value.attr
             idx = self._resolve_subscript_index(node.slice)
             return self._resolve_1d_subscript_read(base_name, idx)
+
+        # Local list subscript: local_var[idx]
+        if isinstance(node.value, ast.Name):
+            lst = self.config.get(node.value.id)
+            if isinstance(lst, list):
+                idx = self._resolve_subscript_index(node.slice)
+                if isinstance(idx, int) and 0 <= idx < len(lst):
+                    return lst[idx]
+                # Symbolic index: build a chain of If() expressions over elements.
+                # This works when the list length is small and bounded.
+                result = None
+                for i, elem in enumerate(lst):
+                    cond = (idx == i)
+                    if result is None:
+                        result = elem
+                    else:
+                        result = If(cond, elem, result)
+                if result is not None:
+                    return result
 
         raise NotImplementedError(
             f"Cannot resolve subscript read: {ast.dump(node)}")
@@ -1059,26 +1198,68 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
             f"Cannot resolve 2D subscript: {base_name}[{idx1}][{idx2}]")
 
     def _resolve_1d_subscript_read(self, base_name: str, idx: Any) -> Any:
-        """Read a 1D array element (e.g., s.update_is_set[set_idx])."""
+        """Read a 1D array element (e.g., s.state_nxt_ptr[idx])."""
+        canonical_base = self._canonical_state_name(base_name)
+
+        # Scalar mapping: per-thread arrays mapped to scalar state vars.
+        # The mapping is keyed by the CL/canonical array name.
+        scalar_map = self.scalar_mappings.get(canonical_base)
+        if scalar_map and isinstance(idx, int) and idx in scalar_map:
+            scalar_name = scalar_map[idx]
+            if scalar_name in self.state:
+                return self.state[scalar_name]
+            if scalar_name in self.next_state:
+                return self.next_state[scalar_name]
+            return self._get_or_create_symbolic(scalar_name)
+
+        # Array spec lookup (by canonical/CL name, fallback to RTL name)
+        spec = self.array_specs.get(canonical_base)
+        if spec is None:
+            spec = self.array_specs.get(base_name)
+            lookup_base = base_name
+        else:
+            lookup_base = canonical_base
+
+        if spec:
+            dim1, dim2, fields = spec
+            field_name = fields[0] if fields else "value"
+            if dim2 == 1:
+                # 1D-style flat key: base_idx_field
+                def _flat(i):
+                    return f"{lookup_base}_{i}_{field_name}"
+            else:
+                # 2D-style flat key: base_idx_0_field
+                def _flat(i):
+                    return f"{lookup_base}_{i}_0_{field_name}"
+
+            if isinstance(idx, int):
+                flat_name = _flat(idx)
+                if flat_name in self.state:
+                    return self.state[flat_name]
+                if flat_name in self.next_state:
+                    return self.next_state[flat_name]
+                return self._get_or_create_symbolic(
+                    flat_name, self.field_widths.get(field_name, 8))
+
+            # Symbolic index — return the first concrete element that exists in
+            # current state or next_state (wires computed by @update).
+            for i in range(dim1):
+                flat_name = _flat(i)
+                if flat_name in self.state:
+                    return self.state[flat_name]
+                if flat_name in self.next_state:
+                    return self.next_state[flat_name]
+
+        # Legacy fallback for untracked 1D arrays
         if isinstance(idx, int):
-            flat_name = f"{base_name}_{idx}"
+            flat_name = f"{lookup_base}_{idx}"
             if flat_name in self.state:
                 return self.state[flat_name]
             if flat_name in self.next_state:
                 return self.next_state[flat_name]
-            # Create symbolic variable for combinational signal arrays
             return self._get_or_create_symbolic(flat_name)
 
-        # Symbolic index — try to find any matching var
-        spec = self.array_specs.get(base_name)
-        if spec:
-            dim1, dim2, fields = spec
-            for i in range(dim1):
-                flat_name = f"{base_name}_{i}"
-                if flat_name in self.state:
-                    return self.state[flat_name]
-
-        return self._get_or_create_symbolic(base_name)
+        return self._get_or_create_symbolic(lookup_base)
 
     def _resolve_call(self, node: ast.Call) -> Any:
         """Resolve function calls.
@@ -1571,19 +1752,50 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                     print(f"[assign {target.id}] {val}")
                 return
 
+            # Local list subscript write: local_var[idx] = value
+            if isinstance(target, ast.Subscript) and \
+               isinstance(target.value, ast.Name):
+                lst_name = target.value.id
+                lst = self.config.get(lst_name)
+                if isinstance(lst, list):
+                    idx = self._resolve_subscript_index(target.slice)
+                    val = self._resolve_expr(node.value)
+                    if isinstance(idx, int) and 0 <= idx < len(lst):
+                        lst[idx] = val
+                    else:
+                        # Symbolic index: update each element conditionally
+                        for i in range(len(lst)):
+                            cond = (idx == i)
+                            lst[i] = If(cond, val, lst[i])
+                    return
+
     def visit_AugAssign(self, node: ast.AugAssign):
-        """Handle s.xxx <<= value and s.xxx[i][j] <<= value.
+        """Handle s.xxx <<= value, s.xxx[i][j] <<= value, and local var +=/-= value.
 
         Supports both <<= (sequential, @update_ff) and @= (combinational,
-        @update) assignments.
+        @update) assignments, plus ordinary Python augmented assignment on
+        local variables inside @update blocks (e.g. assign_ptr += 1).
         """
+        target = node.target
+
+        # Local variable augmented assignment: e.g. assign_ptr += 1
+        if isinstance(target, ast.Name):
+            current = self.config.get(target.id, 0)
+            rhs = self._resolve_expr(node.value)
+            if isinstance(node.op, ast.Add):
+                self.config[target.id] = current + rhs
+            elif isinstance(node.op, ast.Sub):
+                self.config[target.id] = current - rhs
+            else:
+                raise NotImplementedError(
+                    f"Local-variable AugAssign op not supported: {type(node.op).__name__}")
+            return
+
         # <<= is LShift, @= is MatMult
         is_seq = isinstance(node.op, ast.LShift)
         is_comb = isinstance(node.op, ast.MatMult)
         if not (is_seq or is_comb):
             raise NotImplementedError(f"AugAssign op not supported: {ast.dump(node)}")
-
-        target = node.target
 
         # Pattern 1: s.xxx <<= value (simple scalar write)
         # Also handles nested s.xxx.yyy.zzz by flattening to "xxx_yyy_zzz".
@@ -1617,6 +1829,35 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
            target.value.value.id == "s":
             base_name = target.value.attr
             self._handle_1d_subscript_write(base_name, target, node.value)
+            return
+
+        # Pattern 4: s.xxx[i].field @= value (subscripted interface signal write)
+        if isinstance(target, ast.Attribute) and \
+           isinstance(target.value, ast.Subscript) and \
+           isinstance(target.value.value, ast.Attribute) and \
+           isinstance(target.value.value.value, ast.Name) and \
+           target.value.value.value.id == "s":
+            base_name = target.value.value.attr
+            idx = self._resolve_subscript_index(target.value.slice)
+            field = target.attr
+            if isinstance(idx, int):
+                flat_name = f"{base_name}_{idx}_{field}"
+                self.next_state[flat_name] = self._resolve_expr(node.value)
+            else:
+                # Symbolic index — find any matching var and update conditionally
+                for key in list(self.next_state.keys()):
+                    prefix = f"{base_name}_"
+                    suffix = f"_{field}"
+                    if key.startswith(prefix) and key.endswith(suffix):
+                        try:
+                            i = int(key[len(prefix):-len(suffix)])
+                        except ValueError:
+                            continue
+                        old_val = self.next_state[key]
+                        cond = self._build_index_match(idx, i)
+                        self.next_state[key] = If(
+                            cond, self._resolve_expr(node.value), old_val)
+                        break
             return
 
         raise NotImplementedError(f"AugAssign not supported: {ast.dump(node)}")
@@ -1672,24 +1913,60 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
     def _handle_1d_subscript_write(self, base_name: str, target: ast.Subscript,
                                    value_node: ast.expr):
         """Handle s.xxx[idx] <<= value (1D array write)."""
+        canonical_base = self._canonical_state_name(base_name)
         idx = self._resolve_subscript_index(target.slice)
         resolved_value = self._resolve_expr(value_node)
 
-        if isinstance(idx, int):
-            flat_name = f"{base_name}_{idx}"
-            self.next_state[flat_name] = resolved_value
-        else:
-            # Symbolic index — need array dimensions
+        # Scalar mapping: per-thread arrays mapped to scalar state vars.
+        scalar_map = self.scalar_mappings.get(canonical_base)
+        if scalar_map and isinstance(idx, int) and idx in scalar_map:
+            scalar_name = scalar_map[idx]
+            self.next_state[scalar_name] = resolved_value
+            return
+
+        # Array spec lookup (by canonical/CL name, fallback to RTL name)
+        spec = self.array_specs.get(canonical_base)
+        if spec is None:
             spec = self.array_specs.get(base_name)
-            if spec:
-                dim1 = spec[0]
+            lookup_base = base_name
+        else:
+            lookup_base = canonical_base
+
+        if spec:
+            dim1, dim2, fields = spec
+            field_name = fields[0] if fields else "value"
+            if dim2 == 1:
+                def _flat(i):
+                    return f"{lookup_base}_{i}_{field_name}"
+            else:
+                def _flat(i):
+                    return f"{lookup_base}_{i}_0_{field_name}"
+
+            if isinstance(idx, int):
+                flat_name = _flat(idx)
+                self.next_state[flat_name] = resolved_value
+            else:
                 for i in range(dim1):
-                    flat_name = f"{base_name}_{i}"
+                    flat_name = _flat(i)
                     old_val = self.next_state.get(flat_name)
                     if old_val is not None:
                         cond = self._build_index_match(idx, i)
                         self.next_state[flat_name] = If(
                             cond, resolved_value, old_val)
+            return
+
+        # Legacy fallback for untracked 1D arrays
+        if isinstance(idx, int):
+            flat_name = f"{lookup_base}_{idx}"
+            self.next_state[flat_name] = resolved_value
+        else:
+            for i in range(16):  # arbitrary fallback bound
+                flat_name = f"{lookup_base}_{i}"
+                old_val = self.next_state.get(flat_name)
+                if old_val is not None:
+                    cond = self._build_index_match(idx, i)
+                    self.next_state[flat_name] = If(
+                        cond, resolved_value, old_val)
 
     def _build_index_match(self, idx1, i, idx2=None, j=None):
         """Build Z3 condition: idx1 == i (AND idx2 == j if provided)."""
@@ -1711,6 +1988,19 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         pass
 
     def visit_Expr(self, node):
+        """Handle expression statements, including list.append()."""
+        value = node.value
+        # list.append(value)
+        if isinstance(value, ast.Call) and \
+           isinstance(value.func, ast.Attribute) and \
+           value.func.attr == "append" and \
+           isinstance(value.func.value, ast.Name):
+            lst_name = value.func.value.id
+            lst = self.config.get(lst_name)
+            if isinstance(lst, list):
+                appended = self._resolve_expr(value.args[0]) if value.args else None
+                lst.append(appended)
+                return
         # Skip docstrings and other expressions
         pass
 
@@ -1723,7 +2013,9 @@ def translate_rtl_to_z3(analysis: RTLAnalysis, state_vars: Dict[str, Any],
                         helper_asts: Optional[Dict[str, ast.FunctionDef]] = None,
                         array_specs: Optional[Dict[str, Tuple[int, int, List[str]]]] = None,
                         field_widths: Optional[Dict[str, int]] = None,
-                        type_aliases: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                        type_aliases: Optional[Dict[str, Any]] = None,
+                        state_name_map: Optional[Dict[str, str]] = None,
+                        scalar_mappings: Optional[Dict[str, Dict[int, str]]] = None) -> Dict[str, Any]:
     """Translate the RTL @update_ff to a Z3 next-state function.
 
     Args:
@@ -1734,6 +2026,8 @@ def translate_rtl_to_z3(analysis: RTLAnalysis, state_vars: Dict[str, Any],
         array_specs: Optional {name: (dim1, dim2, [fields])} — overrides analysis
         field_widths: Optional {field_name: width} — overrides analysis
         type_aliases: Optional {name: {kind, ...}} — overrides analysis
+        state_name_map: Optional {RTL state name: canonical shared-state name}
+        scalar_mappings: Optional {array name: {index: scalar state name}}
 
     Returns:
         Dict mapping state field names to Z3 next-state expressions.
@@ -1757,7 +2051,8 @@ def translate_rtl_to_z3(analysis: RTLAnalysis, state_vars: Dict[str, Any],
 
     visitor = RTLIRToZ3Visitor(
         state_vars, input_vars, config, helper_asts,
-        array_specs=arr_specs, field_widths=f_widths, type_aliases=t_aliases)
+        array_specs=arr_specs, field_widths=f_widths, type_aliases=t_aliases,
+        state_name_map=state_name_map, scalar_mappings=scalar_mappings)
 
     # ============================================================
     # Phase 1: translate @update blocks (combinational wires)
