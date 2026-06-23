@@ -31,6 +31,7 @@ class CalleeInfo:
     type_arg: str            # Type= argument as string, or "None"
     node: ast.Assign
     line: int
+    delegate_name: str = ""  # if method is a lambda delegating to s.func(), the func name
 
 
 @dataclass
@@ -780,6 +781,7 @@ def _extract_callee_ifc(comp: ComponentInfo, port_name: str, call: ast.Call,
     rdy_lambda_node = None
     rdy_always_true = False
     type_arg = "None"
+    delegate_name = ""
 
     for kw in call.keywords:
         if kw.arg == "method":
@@ -793,6 +795,19 @@ def _extract_callee_ifc(comp: ComponentInfo, port_name: str, call: ast.Call,
                 # Inline lambda method
                 method_name = f"<lambda@{kw.value.lineno}>"
                 rdy_is_lambda = True
+                # Detect lambda delegation: lambda args: s.func(args) or
+                # lambda args: func(args).  Store the delegate name for
+                # write-tracking rules (R_VAR) to trace through without
+                # registering the delegate as a local_method (which would
+                # trigger R32 external-call checks on its internal calls).
+                if isinstance(kw.value.body, ast.Call):
+                    _call = kw.value.body
+                    if isinstance(_call.func, ast.Name):
+                        delegate_name = _call.func.id
+                    elif (isinstance(_call.func, ast.Attribute)
+                          and isinstance(_call.func.value, ast.Name)
+                          and _call.func.value.id == "s"):
+                        delegate_name = _call.func.attr
         elif kw.arg == "rdy":
             if isinstance(kw.value, ast.Name):
                 rdy_func_name = kw.value.id
@@ -819,6 +834,7 @@ def _extract_callee_ifc(comp: ComponentInfo, port_name: str, call: ast.Call,
         type_arg=type_arg,
         node=assign,
         line=assign.lineno,
+        delegate_name=delegate_name,
     )
     comp.callee_ifcs[port_name] = info
 

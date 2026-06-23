@@ -254,6 +254,18 @@ class RVarPrefix(BaseRule):
                         usage_map[write.name] = set()
                     usage_map[write.name].add("callee_method")
 
+        # Trace through lambda-delegated CalleeIfcCL methods: a lambda like
+        # (lambda msg: s._predict(msg)) delegates to a class-level function.
+        # Extract its writes without registering it as a local_method (which
+        # would trigger R32 checks on its internal constructor calls).
+        for port_name, callee in comp.callee_ifcs.items():
+            if callee.delegate_name and callee.delegate_name in comp.all_construct_funcs:
+                delegate_func = comp.all_construct_funcs[callee.delegate_name]
+                for write in extract_writes(delegate_func):
+                    if write.name not in usage_map:
+                        usage_map[write.name] = set()
+                    usage_map[write.name].add("callee_method")
+
         return usage_map
 
     def _suggest_prefix(self, usage: set) -> str:
