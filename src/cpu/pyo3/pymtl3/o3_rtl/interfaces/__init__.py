@@ -1,1 +1,1 @@
-"""RTL interfaces for O3 CPU FTQ and related components."""
+"""RTL interfaces for O3 CPU frontend speculative structures."""
