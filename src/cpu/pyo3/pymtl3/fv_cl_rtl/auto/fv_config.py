@@ -118,6 +118,12 @@ class FVConfig:
     # Example: {"_state_head": {0: "head"}, "_state_tail": {0: "tail"}}
     scalar_mappings: Dict[str, Dict[int, str]] = field(default_factory=dict)
 
+    # Optional: module-specific state invariants (constraints) to apply to
+    # the pre-state. Each entry is a dict with at least a "type" key;
+    # the prover dispatches to a registered invariant builder.
+    # Example: {"type": "lru"} or {"type": "storage_manager"}
+    state_invariants: List[Dict[str, Any]] = field(default_factory=list)
+
     @classmethod
     def from_dict(cls, d: dict) -> "FVConfig":
         """Create FVConfig from a dictionary (e.g. from a Python config file)."""
@@ -143,6 +149,7 @@ class FVConfig:
             input_widths=d.get("input_widths", {}),
             pending_mappings=d.get("pending_mappings", {}),
             scalar_mappings=d.get("scalar_mappings", {}),
+            state_invariants=d.get("state_invariants", []),
         )
 
     @classmethod

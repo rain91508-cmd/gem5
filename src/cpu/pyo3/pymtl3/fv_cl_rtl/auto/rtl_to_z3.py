@@ -56,6 +56,39 @@ def _bitwise_op(left, right, bv_op, bool_op):
     return bv_op(left, right)
 
 
+def _coerce_eq_operands(left, right):
+    """Coerce operands of == / != so Z3 can compare them.
+
+    Handles mixing Python ints with Z3 BoolRef/BitVecRef, and bools with
+    BitVec(1).
+    """
+    # bool vs BoolRef
+    if isinstance(left, bool) and isinstance(right, BoolRef):
+        left = BoolVal(left)
+    if isinstance(right, bool) and isinstance(left, BoolRef):
+        right = BoolVal(right)
+    # int vs BoolRef
+    if isinstance(left, int) and isinstance(right, BoolRef):
+        left = BoolVal(bool(left))
+    if isinstance(right, int) and isinstance(left, BoolRef):
+        right = BoolVal(bool(right))
+    # int vs BitVec
+    if isinstance(left, int) and hasattr(right, 'sort') and \
+       right.sort().name() == 'bv':
+        left = BitVecVal(left, right.sort().size())
+    if isinstance(right, int) and hasattr(left, 'sort') and \
+       left.sort().name() == 'bv':
+        right = BitVecVal(right, left.sort().size())
+    # bool vs BitVec(1)
+    if isinstance(left, bool) and hasattr(right, 'sort') and \
+       right.sort().name() == 'bv' and right.sort().size() == 1:
+        left = BitVecVal(int(left), 1)
+    if isinstance(right, bool) and hasattr(left, 'sort') and \
+       left.sort().name() == 'bv' and left.sort().size() == 1:
+        right = BitVecVal(int(right), 1)
+    return left, right
+
+
 def _compare_op(left, right, bv_op, unsigned_op):
     """Apply a comparison operator, using unsigned ordering for BitVec.
 
@@ -184,6 +217,11 @@ def _extract_rtl_type_info(construct_tree: ast.AST,
     cfg["ptr_bits"] = max(1, (cfg.get("cfg_depth", 4) - 1).bit_length())
     cfg["count_bits"] = max(1, cfg.get("cfg_depth", 4).bit_length())
 
+    # Extract local variable assignments (e.g. alloc_n = max(1, ...)) so
+    # that array-dimension expressions like range(alloc_n) can be evaluated.
+    local_vars = _extract_local_vars(construct_tree, cfg)
+    cfg.update(local_vars)
+
     type_aliases: Dict[str, Any] = {}
 
     # Extract type aliases from local variable assignments
@@ -207,7 +245,7 @@ def _extract_rtl_type_info(construct_tree: ast.AST,
     array_specs: Dict[str, Tuple[int, int, List[str]]] = {}
     extra_field_widths: Dict[str, int] = {}
 
-    # Extract 2D array declarations from list comprehensions
+    # Extract 2D and 1D array declarations from list comprehensions
     for node in ast.walk(construct_tree):
         if isinstance(node, ast.Assign):
             for target in node.targets:
@@ -218,11 +256,18 @@ def _extract_rtl_type_info(construct_tree: ast.AST,
                     if isinstance(node.value, ast.ListComp):
                         spec = _try_parse_2d_listcomp(
                             node.value, type_aliases, cfg, var_name)
+                        if spec is None:
+                            spec = _try_parse_1d_listcomp(
+                                node.value, type_aliases, cfg, var_name)
                         if spec:
                             if len(spec) == 4:
                                 dim1, dim2, fields, fw = spec
                                 array_specs[var_name] = (dim1, dim2, fields)
-                                extra_field_widths.update(fw)
+                                # Prefix 1D array field widths with the array
+                                # name so different arrays can share a field
+                                # name (e.g. "value") with different widths.
+                                for f, w in fw.items():
+                                    extra_field_widths[f"{var_name}_{f}"] = w
                             else:
                                 array_specs[var_name] = spec
 
@@ -359,6 +404,72 @@ def _try_parse_2d_listcomp(node: ast.ListComp,
     return None
 
 
+def _try_parse_1d_listcomp(node: ast.ListComp,
+                           type_aliases: Dict[str, Any],
+                           config: Dict[str, Any],
+                           var_name: str) -> Optional[Tuple]:
+    """Parse a 1D list comprehension to extract dimensions and field width.
+
+    Pattern: s.xxx = [Wire(Type) for _ in range(N)]
+    Returns: (N, 1, [field_name], {field_name: width}) or None
+    """
+    if len(node.generators) != 1:
+        return None
+    gen = node.generators[0]
+    if not isinstance(gen.iter, ast.Call) or \
+       not isinstance(gen.iter.func, ast.Name) or \
+       gen.iter.func.id != "range":
+        return None
+
+    args = [_eval_const(a, config) for a in gen.iter.args]
+    if len(args) == 1:
+        dim1 = args[0]
+    elif len(args) == 2:
+        dim1 = args[1] - args[0]
+    else:
+        return None
+    if not isinstance(dim1, int):
+        return None
+
+    elem = node.elt
+    if not (isinstance(elem, ast.Call) and isinstance(elem.func, ast.Name) and
+            elem.func.id == "Wire" and len(elem.args) >= 1):
+        return None
+
+    arg = elem.args[0]
+    width = None
+    field = "value"
+
+    if isinstance(arg, ast.Name):
+        elem_type = arg.id
+        if elem_type in type_aliases:
+            info = type_aliases[elem_type]
+            if info["kind"] == "bitstruct":
+                fields = info.get("fields") or [
+                    "valid", "tag", "target", "branch_type",
+                    "is_call", "is_return", "is_indirect", "is_uncond",
+                    "inst_size",
+                ]
+                return (dim1, 1, list(fields))
+            elif info["kind"] == "bits":
+                width_expr = info.get("width_expr")
+                if width_expr is not None:
+                    width = _eval_const(width_expr, config)
+        if elem_type.startswith("Bits"):
+            try:
+                width = int(elem_type.replace("Bits", ""))
+            except ValueError:
+                width = 8
+    elif isinstance(arg, ast.Call) and isinstance(arg.func, ast.Name):
+        if arg.func.id == "mk_bits" and len(arg.args) >= 1:
+            width = _eval_const(arg.args[0], config)
+
+    if width is None:
+        width = 8
+
+    return (dim1, 1, [field], {field: width})
+
+
 def _extract_local_vars(construct_tree: ast.AST,
                         config: Dict[str, Any]) -> Dict[str, Any]:
     """Extract local variable assignments from construct() top-level body.
@@ -439,6 +550,13 @@ def _eval_local_expr(node: ast.expr, config: Dict[str, Any],
             elif node.func.id == "len":
                 val = _eval_local_expr(node.args[0], config, local_vars)
                 return len(val) if val is not None else None
+            elif node.func.id.startswith("Bits") and node.func.id[4:].isdigit():
+                n = int(node.func.id[4:])
+                val = _eval_local_expr(node.args[0], config, local_vars) \
+                    if node.args else 0
+                if val is not None:
+                    return val & ((1 << n) - 1)
+                return None
         # Method calls: x.bit_length(), x.bit_length() + 1, etc.
         if isinstance(node.func, ast.Attribute):
             obj = _eval_local_expr(node.func.value, config, local_vars)
@@ -446,6 +564,12 @@ def _eval_local_expr(node: ast.expr, config: Dict[str, Any],
                 return None
             if node.func.attr == "bit_length":
                 return obj.bit_length()
+    if isinstance(node, ast.IfExp):
+        cond = _eval_local_expr(node.test, config, local_vars)
+        body = _eval_local_expr(node.body, config, local_vars)
+        orelse = _eval_local_expr(node.orelse, config, local_vars)
+        if cond is not None and body is not None and orelse is not None:
+            return body if cond else orelse
     return None
 
 
@@ -657,7 +781,7 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         "range", "len", "int", "bool", "max", "min",
         "mk_bits", "Bits1", "Bits2", "Bits3", "Bits4", "Bits8",
         "Bits16", "Bits32", "Bits64", "concat", "sext", "zext",
-        "reduce_and", "reduce_or", "reduce_xor",
+        "reduce_and", "reduce_or", "reduce_xor", "trunc",
     }
 
     def __init__(self, state_vars: Dict[str, Any], input_vars: Dict[str, Any],
@@ -972,6 +1096,7 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
             if debug:
                 print(f"[Compare] left={left} op={type(op).__name__} right={right}")
             if isinstance(op, ast.Eq):
+                left, right = _coerce_eq_operands(left, right)
                 try:
                     return left == right
                 except z3.z3types.Z3Exception as _e:
@@ -980,6 +1105,7 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                           f"ast={ast.dump(node)}")
                     raise
             elif isinstance(op, ast.NotEq):
+                left, right = _coerce_eq_operands(left, right)
                 try:
                     return left != right
                 except z3.z3types.Z3Exception as _e:
@@ -1238,8 +1364,10 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                     return self.state[flat_name]
                 if flat_name in self.next_state:
                     return self.next_state[flat_name]
-                return self._get_or_create_symbolic(
-                    flat_name, self.field_widths.get(field_name, 8))
+                prefixed = f"{lookup_base}_{field_name}"
+                width = self.field_widths.get(
+                    prefixed, self.field_widths.get(field_name, 8))
+                return self._get_or_create_symbolic(flat_name, width)
 
             # Symbolic index — return the first concrete element that exists in
             # current state or next_state (wires computed by @update).
@@ -1315,6 +1443,23 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                     return min(args)
                 if func_name == "len":
                     return len(args[0])
+                if func_name == "trunc":
+                    # PyMTL3 trunc(value, nbits) -> low nbits of value
+                    val, nbits = args[0], args[1]
+                    if isinstance(nbits, int) and isinstance(val, int):
+                        mask = (1 << nbits) - 1
+                        return val & mask
+                    if isinstance(nbits, int):
+                        if hasattr(val, "sort"):
+                            val_width = val.sort().size()
+                            if val_width == nbits:
+                                return val
+                            if val_width < nbits:
+                                return ZeroExt(nbits - val_width, val)
+                            return Extract(nbits - 1, 0, val)
+                        # Fallback for other numeric types
+                        return val
+                    return val
                 return args[0]  # Default: return first arg
 
             # Try to inline a pure helper

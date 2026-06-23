@@ -276,6 +276,12 @@ CONFIG = {
     # Extra RTL state not in CL (pipeline registers, etc.)
     "extra_rtl_state": [],
 
+    # Module-specific state invariants applied to the pre-state.
+    # The prover dispatches by "type" to a registered invariant builder.
+    "state_invariants": [
+        {"type": "storage_manager"},
+    ],
+
     # Explicit input field widths (0 = Bool)
     "input_widths": {
         "alloc_val": 0,

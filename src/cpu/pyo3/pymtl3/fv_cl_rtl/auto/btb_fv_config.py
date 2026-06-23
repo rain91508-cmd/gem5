@@ -124,6 +124,12 @@ CONFIG = {
     # For BTB, both models have the same effective state
     "extra_rtl_state": [],
 
+    # Module-specific state invariants applied to the pre-state.
+    # The prover dispatches by "type" to a registered invariant builder.
+    "state_invariants": [
+        {"type": "lru"},
+    ],
+
     # Pending variable → input mappings (config-driven, replaces hardcoded
     # BTB-specific patterns in the CL-to-Z3 translator).
     # Each pending variable maps to:

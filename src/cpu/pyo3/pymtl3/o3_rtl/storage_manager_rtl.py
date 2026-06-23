@@ -103,26 +103,48 @@ class StorageManagerRTL(Component):
         # --- Validate parameters ---
         assert cfg_depth & (cfg_depth - 1) == 0, \
             f"StorageManagerRTL: depth={cfg_depth} must be power of 2"
-        if not cfg_support_squash_at_idx:
-            cfg_max_inserts_per_cycle = 0
-            cfg_max_squashes_per_cycle = 0
+
+        # Capture the mode flag for use inside @update.  We keep the
+        # original cfg_max_* values (do not zero inserts/squashes in FTQ
+        # mode) and instead gate their effect with support_squash.
+        support_squash = cfg_support_squash_at_idx
+        support_squash_bit = Bits1(1) if support_squash else Bits1(0)
+
+        # PyMTL3 drops zero-length arrays during elaboration, which breaks
+        # Verilog translation when an @update block indexes them.  Use
+        # max(1, count) for the physical array length; the original count
+        # still controls how many slots the logic actually processes.
+        alloc_n = max(1, cfg_max_allocs_per_cycle)
+        insert_n = max(1, cfg_max_inserts_per_cycle)
+        squash_n = max(1, cfg_max_squashes_per_cycle)
+        release_n = max(1, cfg_max_releases_per_cycle)
+        pop_n = max(1, cfg_max_pops_per_cycle)
+        clear_n = max(1, cfg_max_clears_per_cycle)
+        reset_n = max(1, cfg_max_resets_per_cycle)
+        write_n = max(1, cfg_max_write_entries_per_cycle)
 
         # --- Derived widths ---
         s.depth = cfg_depth
         s.num_threads = cfg_num_threads
         s.entry_nbits = entry_nbits
 
+        # Compute bit widths using Python bit_length().  These assignments
+        # live outside @update blocks, so they do not affect Verilog
+        # translation; they are only evaluated once during construction.
+        # The FV local-variable extractor understands .bit_length(), so this
+        # form also gives the RTL-to-Z3 translator the correct widths.
         ptr_bits = max(1, (cfg_depth - 1).bit_length())
         tid_bits = max(1, (cfg_num_threads - 1).bit_length())
-        count_bits = max(1, (cfg_depth).bit_length())
+        count_bits = max(1, cfg_depth.bit_length())
 
         PtrType = mk_bits(ptr_bits)
         TidType = mk_bits(tid_bits)
         CountType = mk_bits(count_bits)
         EntryType = mk_bits(entry_nbits)
 
-        # INVALID sentinel = all-ones in ptr_bits
-        INVALID = PtrType(s.INVALID_SENTINEL)
+        # INVALID sentinel = all-ones in ptr_bits (kept as a Python int so
+        # the RTL-to-Z3 translator can coerce it to the correct BitVec width)
+        INVALID = (1 << ptr_bits) - 1
 
         # --- Message types ---
         AllocMsgBits = mk_alloc_msg_bits(tid_bits, entry_nbits)
@@ -140,23 +162,23 @@ class StorageManagerRTL(Component):
         # ================================================================
 
         # --- Write interfaces (RecvIfcRTL) ---
-        s.alloc_recv = [RecvIfcRTL(AllocMsgBits) for _ in range(cfg_max_allocs_per_cycle)]
-        s.push_back_recv = [RecvIfcRTL(PushBackMsgBits) for _ in range(cfg_max_allocs_per_cycle)]
-        s.insert_after_recv = [RecvIfcRTL(InsertAfterMsgBits) for _ in range(cfg_max_inserts_per_cycle)]
-        s.release_head_recv = [RecvIfcRTL(ReleaseHeadMsgBits) for _ in range(cfg_max_releases_per_cycle)]
-        s.squash_to_recv = [RecvIfcRTL(SquashToMsgBits) for _ in range(cfg_max_squashes_per_cycle)]
-        s.write_entry_recv = [RecvIfcRTL(WriteEntryMsgBits) for _ in range(cfg_max_write_entries_per_cycle)]
-        s.pop_front_recv = [RecvIfcRTL(PopFrontMsgBits) for _ in range(cfg_max_pops_per_cycle)]
-        s.clear_recv = [RecvIfcRTL(ClearMsgBits) for _ in range(cfg_max_clears_per_cycle)]
-        s.reset_recv = [RecvIfcRTL(ResetMsgBits) for _ in range(cfg_max_resets_per_cycle)]
+        s.alloc_recv = [RecvIfcRTL(AllocMsgBits) for _ in range(alloc_n)]
+        s.push_back_recv = [RecvIfcRTL(PushBackMsgBits) for _ in range(alloc_n)]
+        s.insert_after_recv = [RecvIfcRTL(InsertAfterMsgBits) for _ in range(insert_n)]
+        s.release_head_recv = [RecvIfcRTL(ReleaseHeadMsgBits) for _ in range(release_n)]
+        s.squash_to_recv = [RecvIfcRTL(SquashToMsgBits) for _ in range(squash_n)]
+        s.write_entry_recv = [RecvIfcRTL(WriteEntryMsgBits) for _ in range(write_n)]
+        s.pop_front_recv = [RecvIfcRTL(PopFrontMsgBits) for _ in range(pop_n)]
+        s.clear_recv = [RecvIfcRTL(ClearMsgBits) for _ in range(clear_n)]
+        s.reset_recv = [RecvIfcRTL(ResetMsgBits) for _ in range(reset_n)]
 
         # --- Write response ports (combinational) ---
-        s.alloc_out_idx = [OutPort(PtrType) for _ in range(cfg_max_allocs_per_cycle)]
-        s.alloc_out_valid = [OutPort(Bits1) for _ in range(cfg_max_allocs_per_cycle)]
-        s.push_back_out_idx = [OutPort(PtrType) for _ in range(cfg_max_allocs_per_cycle)]
-        s.push_back_out_valid = [OutPort(Bits1) for _ in range(cfg_max_allocs_per_cycle)]
-        s.insert_after_out_idx = [OutPort(PtrType) for _ in range(cfg_max_inserts_per_cycle)]
-        s.insert_after_out_valid = [OutPort(Bits1) for _ in range(cfg_max_inserts_per_cycle)]
+        s.alloc_out_idx = [OutPort(PtrType) for _ in range(alloc_n)]
+        s.alloc_out_valid = [OutPort(Bits1) for _ in range(alloc_n)]
+        s.push_back_out_idx = [OutPort(PtrType) for _ in range(alloc_n)]
+        s.push_back_out_valid = [OutPort(Bits1) for _ in range(alloc_n)]
+        s.insert_after_out_idx = [OutPort(PtrType) for _ in range(insert_n)]
+        s.insert_after_out_valid = [OutPort(Bits1) for _ in range(insert_n)]
 
         # --- Combinational read ports ---
         # Per-thread read outputs
@@ -205,331 +227,429 @@ class StorageManagerRTL(Component):
         s.next_count = [Wire(CountType) for _ in range(cfg_num_threads)]
         s.next_free_head = Wire(PtrType)
 
+        # Helper type for small unsigned counters used only inside @update.
+        # PyMTL3 mk_bits produces a BitsN type that is fully synthesizable.
+        SmallCountType = mk_bits(count_bits)
+
+        # Per-update scratch arrays (must be declared outside @update so
+        # Verilog translation sees them as fixed-size signals).
+        s.free_entries = [Wire(PtrType) for _ in range(cfg_depth)]
+        s.cancelled_flags = [Wire(Bits1) for _ in range(alloc_n)]
+
+        # Bit-vector cancellation flags used only inside up_combine.
+        # Declared as fixed-size Wire arrays outside @update so Verilog
+        # translation sees them as assignable signals.
+        s.pb_cancelled_bool = [Wire(Bits1) for _ in range(alloc_n)]
+        s.alloc_cancelled_bool = [Wire(Bits1) for _ in range(alloc_n)]
+        s.insert_cancelled_bool = [Wire(Bits1) for _ in range(insert_n)]
+
         # ================================================================
         # @update: combined rdy/responses + next-state computation
         # (Merged into one block to avoid cross-update wire bridging issues
         #  in PyMTL3: list[Wire] <-> scalar Wire across @update blocks can
         #  cause _resolve_value_connection errors.)
+        #
+        # Note: list comprehensions are only used in construct() for port /
+        # register declarations; inside @update all collections are declared
+        # as component wires below and accessed by index so that Verilog
+        # translation succeeds.  Local Python lists of signals are not
+        # translatable because the Verilog backend sees them as free
+        # variables of Array type.
         # ================================================================
+        # Input-pending buffers (component wires, sampled in @update)
+        s.ap_val = [Wire(Bits1) for _ in range(alloc_n)]
+        s.ap_tid = [Wire(TidType) for _ in range(alloc_n)]
+        s.ap_data_valid = [Wire(Bits1) for _ in range(alloc_n)]
+        s.ap_data = [Wire(EntryType) for _ in range(alloc_n)]
+
+        s.pb_val = [Wire(Bits1) for _ in range(alloc_n)]
+        s.pb_tid = [Wire(TidType) for _ in range(alloc_n)]
+
+        s.ia_val = [Wire(Bits1) for _ in range(insert_n)]
+        s.ia_tid = [Wire(TidType) for _ in range(insert_n)]
+        s.ia_anchor = [Wire(PtrType) for _ in range(insert_n)]
+        s.ia_data_valid = [Wire(Bits1) for _ in range(insert_n)]
+        s.ia_data = [Wire(EntryType) for _ in range(insert_n)]
+
+        s.we_val = [Wire(Bits1) for _ in range(write_n)]
+        s.we_idx = [Wire(PtrType) for _ in range(write_n)]
+        s.we_data = [Wire(EntryType) for _ in range(write_n)]
+
+        s.sq_val = [Wire(Bits1) for _ in range(squash_n)]
+        s.sq_tid = [Wire(TidType) for _ in range(squash_n)]
+        s.sq_anchor = [Wire(PtrType) for _ in range(squash_n)]
+
+        s.rh_val = [Wire(Bits1) for _ in range(release_n)]
+        s.rh_tid = [Wire(TidType) for _ in range(release_n)]
+
+        s.pp_val = [Wire(Bits1) for _ in range(pop_n)]
+        s.pp_tid = [Wire(TidType) for _ in range(pop_n)]
+
+        s.pc_val = [Wire(Bits1) for _ in range(clear_n)]
+        s.pc_tid = [Wire(TidType) for _ in range(clear_n)]
+
+        s.prst_val = [Wire(Bits1) for _ in range(reset_n)]
+        s.prst_reset_all = [Wire(Bits1) for _ in range(reset_n)]
+        s.prst_tid = [Wire(TidType) for _ in range(reset_n)]
+
+        # Free-entry assignment results
+        s.alloc_idx = [Wire(PtrType) for _ in range(alloc_n)]
+        s.pb_idx = [Wire(PtrType) for _ in range(alloc_n)]
+        s.ia_idx = [Wire(PtrType) for _ in range(insert_n)]
+
+        # Next-state scratch arrays (separate from the committed s.next_* wires)
+        s.tmp_head = [Wire(PtrType) for _ in range(cfg_num_threads)]
+        s.tmp_tail = [Wire(PtrType) for _ in range(cfg_num_threads)]
+        s.tmp_count = [Wire(CountType) for _ in range(cfg_num_threads)]
+        s.tmp_nxt_ptr = [Wire(PtrType) for _ in range(cfg_depth)]
+        s.tmp_data = [Wire(EntryType) for _ in range(cfg_depth)]
+
         @update
         def up_combine():
             # --- Step 0: Read input pending signals ---
-            ap_val = [s.alloc_recv[i].val for i in range(cfg_max_allocs_per_cycle)]
-            ap_tid = [s.alloc_recv[i].msg.tid for i in range(cfg_max_allocs_per_cycle)]
-            ap_data_valid = [s.alloc_recv[i].msg.data_valid for i in range(cfg_max_allocs_per_cycle)]
-            ap_data = [s.alloc_recv[i].msg.data for i in range(cfg_max_allocs_per_cycle)]
+            for i in range(cfg_max_allocs_per_cycle):
+                s.ap_val[i] @= s.alloc_recv[i].val
+                s.ap_tid[i] @= s.alloc_recv[i].msg.tid
+                s.ap_data_valid[i] @= s.alloc_recv[i].msg.data_valid
+                s.ap_data[i] @= s.alloc_recv[i].msg.data
 
-            pb_val = [s.push_back_recv[i].val for i in range(cfg_max_allocs_per_cycle)]
-            pb_tid = [s.push_back_recv[i].msg.tid for i in range(cfg_max_allocs_per_cycle)]
+            for i in range(cfg_max_allocs_per_cycle):
+                s.pb_val[i] @= s.push_back_recv[i].val
+                s.pb_tid[i] @= s.push_back_recv[i].msg.tid
 
-            ia_val = [s.insert_after_recv[i].val for i in range(cfg_max_inserts_per_cycle)]
-            ia_tid = [s.insert_after_recv[i].msg.tid for i in range(cfg_max_inserts_per_cycle)]
-            ia_anchor = [s.insert_after_recv[i].msg.anchor_idx for i in range(cfg_max_inserts_per_cycle)]
-            ia_data_valid = [s.insert_after_recv[i].msg.data_valid for i in range(cfg_max_inserts_per_cycle)]
-            ia_data = [s.insert_after_recv[i].msg.data for i in range(cfg_max_inserts_per_cycle)]
+            for i in range(cfg_max_inserts_per_cycle):
+                s.ia_val[i] @= s.insert_after_recv[i].val
+                s.ia_tid[i] @= s.insert_after_recv[i].msg.tid
+                s.ia_anchor[i] @= s.insert_after_recv[i].msg.anchor_idx
+                s.ia_data_valid[i] @= s.insert_after_recv[i].msg.data_valid
+                s.ia_data[i] @= s.insert_after_recv[i].msg.data
 
-            we_val = [s.write_entry_recv[i].val for i in range(cfg_max_write_entries_per_cycle)]
-            we_idx = [s.write_entry_recv[i].msg.idx for i in range(cfg_max_write_entries_per_cycle)]
-            we_data = [s.write_entry_recv[i].msg.data for i in range(cfg_max_write_entries_per_cycle)]
+            for i in range(cfg_max_write_entries_per_cycle):
+                s.we_val[i] @= s.write_entry_recv[i].val
+                s.we_idx[i] @= s.write_entry_recv[i].msg.idx
+                s.we_data[i] @= s.write_entry_recv[i].msg.data
 
-            sq_val = [s.squash_to_recv[i].val for i in range(cfg_max_squashes_per_cycle)]
-            sq_tid = [s.squash_to_recv[i].msg.tid for i in range(cfg_max_squashes_per_cycle)]
-            sq_anchor = [s.squash_to_recv[i].msg.anchor_idx for i in range(cfg_max_squashes_per_cycle)]
+            for i in range(cfg_max_squashes_per_cycle):
+                s.sq_val[i] @= s.squash_to_recv[i].val
+                s.sq_tid[i] @= s.squash_to_recv[i].msg.tid
+                s.sq_anchor[i] @= s.squash_to_recv[i].msg.anchor_idx
 
-            rh_val = [s.release_head_recv[i].val for i in range(cfg_max_releases_per_cycle)]
-            rh_tid = [s.release_head_recv[i].msg.tid for i in range(cfg_max_releases_per_cycle)]
+            for i in range(cfg_max_releases_per_cycle):
+                s.rh_val[i] @= s.release_head_recv[i].val
+                s.rh_tid[i] @= s.release_head_recv[i].msg.tid
 
-            pp_val = [s.pop_front_recv[i].val for i in range(cfg_max_pops_per_cycle)]
-            pp_tid = [s.pop_front_recv[i].msg.tid for i in range(cfg_max_pops_per_cycle)]
+            for i in range(cfg_max_pops_per_cycle):
+                s.pp_val[i] @= s.pop_front_recv[i].val
+                s.pp_tid[i] @= s.pop_front_recv[i].msg.tid
 
-            pc_val = [s.clear_recv[i].val for i in range(cfg_max_clears_per_cycle)]
-            pc_tid = [s.clear_recv[i].msg.tid for i in range(cfg_max_clears_per_cycle)]
+            for i in range(cfg_max_clears_per_cycle):
+                s.pc_val[i] @= s.clear_recv[i].val
+                s.pc_tid[i] @= s.clear_recv[i].msg.tid
 
-            prst_val = [s.reset_recv[i].val for i in range(cfg_max_resets_per_cycle)]
-            prst_reset_all = [s.reset_recv[i].msg.reset_all for i in range(cfg_max_resets_per_cycle)]
-            prst_tid = [s.reset_recv[i].msg.tid for i in range(cfg_max_resets_per_cycle)]
+            for i in range(cfg_max_resets_per_cycle):
+                s.prst_val[i] @= s.reset_recv[i].val
+                s.prst_reset_all[i] @= s.reset_recv[i].msg.reset_all
+                s.prst_tid[i] @= s.reset_recv[i].msg.tid
 
             # --- Step 1: Collect free entries from the free list ---
-            free_entries = []
+            # Use the pre-allocated scratch array and a SmallCountType counter
+            # to avoid list comprehensions / append inside @update.
+            total_free = SmallCountType(0)
             curr = s.state_free_head
+            for fi in range(cfg_depth):
+                s.free_entries[fi] @= INVALID
             for _ in range(cfg_depth):
-                if curr == INVALID:
-                    break
-                free_entries.append(curr)
-                curr = s.state_nxt_ptr[curr]
+                if curr != INVALID:
+                    s.free_entries[trunc(total_free, ptr_bits)] @= curr
+                    total_free = total_free + SmallCountType(1)
+                    curr = s.state_nxt_ptr[curr]
 
             # --- Step 2: Assign free entries to operations ---
-            assign_ptr = 0
-            total_free = len(free_entries)
+            assign_ptr = SmallCountType(0)
 
             # Per-operation-type assignments
-            alloc_idx = [INVALID] * cfg_max_allocs_per_cycle
             for i in range(cfg_max_allocs_per_cycle):
+                s.alloc_idx[i] @= INVALID
                 if assign_ptr < total_free:
-                    alloc_idx[i] = free_entries[assign_ptr]
-                    assign_ptr += 1
+                    s.alloc_idx[i] @= s.free_entries[trunc(assign_ptr, ptr_bits)]
+                    assign_ptr = assign_ptr + SmallCountType(1)
 
-            pb_idx = [INVALID] * cfg_max_allocs_per_cycle
             for i in range(cfg_max_allocs_per_cycle):
+                s.pb_idx[i] @= INVALID
                 if assign_ptr < total_free:
-                    pb_idx[i] = free_entries[assign_ptr]
-                    assign_ptr += 1
+                    s.pb_idx[i] @= s.free_entries[trunc(assign_ptr, ptr_bits)]
+                    assign_ptr = assign_ptr + SmallCountType(1)
 
-            ia_idx = [INVALID] * cfg_max_inserts_per_cycle
             for i in range(cfg_max_inserts_per_cycle):
+                s.ia_idx[i] @= INVALID
                 if assign_ptr < total_free:
-                    ia_idx[i] = free_entries[assign_ptr]
-                    assign_ptr += 1
+                    s.ia_idx[i] @= s.free_entries[trunc(assign_ptr, ptr_bits)]
+                    assign_ptr = assign_ptr + SmallCountType(1)
 
             # --- Step 3: Drive rdy signals and response ports ---
-            for i in range(cfg_max_allocs_per_cycle):
-                has_entry = (alloc_idx[i] != INVALID)
+            # Loop over the physical array length so unused slots (created
+            # when a cfg_max_* is 0) are driven to a safe default.
+            for i in range(alloc_n):
+                active = Bits1(1) if (i < cfg_max_allocs_per_cycle) else Bits1(0)
+                has_entry = active & (s.alloc_idx[i] != INVALID)
                 rdy = Bits1(1) if has_entry else Bits1(0)
                 s.alloc_recv[i].rdy @= rdy
                 s.alloc_out_valid[i] @= rdy
-                s.alloc_out_idx[i] @= alloc_idx[i]
+                s.alloc_out_idx[i] @= s.alloc_idx[i]
 
-            for i in range(cfg_max_allocs_per_cycle):
-                has_entry = (pb_idx[i] != INVALID)
+            for i in range(alloc_n):
+                active = Bits1(1) if (i < cfg_max_allocs_per_cycle) else Bits1(0)
+                has_entry = active & (s.pb_idx[i] != INVALID)
                 rdy = Bits1(1) if has_entry else Bits1(0)
                 s.push_back_recv[i].rdy @= rdy
                 s.push_back_out_valid[i] @= rdy
-                s.push_back_out_idx[i] @= pb_idx[i]
+                s.push_back_out_idx[i] @= s.pb_idx[i]
 
-            for i in range(cfg_max_inserts_per_cycle):
-                has_entry = (ia_idx[i] != INVALID)
+            for i in range(insert_n):
+                active = support_squash_bit & (Bits1(1) if (i < cfg_max_inserts_per_cycle) else Bits1(0))
+                has_entry = active & (s.ia_idx[i] != INVALID)
                 rdy = Bits1(1) if has_entry else Bits1(0)
                 s.insert_after_recv[i].rdy @= rdy
                 s.insert_after_out_valid[i] @= rdy
-                s.insert_after_out_idx[i] @= ia_idx[i]
+                s.insert_after_out_idx[i] @= s.ia_idx[i]
 
-            for i in range(cfg_max_releases_per_cycle):
-                s.release_head_recv[i].rdy @= Bits1(1)
-            for i in range(cfg_max_squashes_per_cycle):
-                s.squash_to_recv[i].rdy @= Bits1(1)
-            for i in range(cfg_max_write_entries_per_cycle):
-                s.write_entry_recv[i].rdy @= Bits1(1)
-            for i in range(cfg_max_pops_per_cycle):
-                s.pop_front_recv[i].rdy @= Bits1(1)
-            for i in range(cfg_max_clears_per_cycle):
-                s.clear_recv[i].rdy @= Bits1(1)
-            for i in range(cfg_max_resets_per_cycle):
-                s.reset_recv[i].rdy @= Bits1(1)
+            for i in range(release_n):
+                active = Bits1(1) if (i < cfg_max_releases_per_cycle) else Bits1(0)
+                s.release_head_recv[i].rdy @= active
+            for i in range(squash_n):
+                active = support_squash_bit & (Bits1(1) if (i < cfg_max_squashes_per_cycle) else Bits1(0))
+                s.squash_to_recv[i].rdy @= active
+            for i in range(write_n):
+                active = Bits1(1) if (i < cfg_max_write_entries_per_cycle) else Bits1(0)
+                s.write_entry_recv[i].rdy @= active
+            for i in range(pop_n):
+                active = Bits1(1) if (i < cfg_max_pops_per_cycle) else Bits1(0)
+                s.pop_front_recv[i].rdy @= active
+            for i in range(clear_n):
+                active = Bits1(1) if (i < cfg_max_clears_per_cycle) else Bits1(0)
+                s.clear_recv[i].rdy @= active
+            for i in range(reset_n):
+                active = Bits1(1) if (i < cfg_max_resets_per_cycle) else Bits1(0)
+                s.reset_recv[i].rdy @= active
 
-            s.is_full_out @= Bits1(1) if (total_free == 0) else Bits1(0)
+            s.is_full_out @= Bits1(1) if (total_free == SmallCountType(0)) else Bits1(0)
 
             # --- Step 4: Initialize next-state from current state ---
-            nxt_head = [s.state_head[t] for t in range(cfg_num_threads)]
-            nxt_tail = [s.state_tail[t] for t in range(cfg_num_threads)]
-            nxt_count = [s.state_count[t] for t in range(cfg_num_threads)]
             nxt_free_head = s.state_free_head
-            nxt_nxt_ptr = [s.state_nxt_ptr[i] for i in range(cfg_depth)]
-            nxt_data = [s.state_data[i] for i in range(cfg_depth)]
+            for t in range(cfg_num_threads):
+                s.tmp_head[t] @= s.state_head[t]
+                s.tmp_tail[t] @= s.state_tail[t]
+                s.tmp_count[t] @= s.state_count[t]
+            for i in range(cfg_depth):
+                s.tmp_nxt_ptr[i] @= s.state_nxt_ptr[i]
+                s.tmp_data[i] @= s.state_data[i]
 
-            # --- Step 5a: Cancel push_backs for squashed threads ---
-            pb_cancelled = [False] * cfg_max_allocs_per_cycle
+            # --- Step 5a/5b: Cancel operations for squashed threads ---
+            # Use pre-declared scratch arrays to avoid list comprehensions.
+            for bi in range(cfg_max_allocs_per_cycle):
+                s.cancelled_flags[bi] @= Bits1(0)
             for si in range(cfg_max_squashes_per_cycle):
-                if sq_val[si]:
-                    sq_thread = sq_tid[si]
+                if s.sq_val[si]:
+                    sq_thread = s.sq_tid[si]
                     for bi in range(cfg_max_allocs_per_cycle):
-                        if pb_val[bi] and (pb_tid[bi] == sq_thread):
-                            pb_cancelled[bi] = True
+                        if s.pb_val[bi] & (s.pb_tid[bi] == sq_thread):
+                            s.cancelled_flags[bi] @= Bits1(1)
 
-            # --- Step 5b: Cancel allocs/inserts for squashed threads ---
-            alloc_cancelled = [False] * cfg_max_allocs_per_cycle
+            for i in range(cfg_max_allocs_per_cycle):
+                s.pb_cancelled_bool[i] @= Bits1(1) if (s.cancelled_flags[i] != Bits1(0)) else Bits1(0)
+
+            for ai in range(cfg_max_allocs_per_cycle):
+                s.cancelled_flags[ai] @= Bits1(0)
             for si in range(cfg_max_squashes_per_cycle):
-                if sq_val[si]:
-                    sq_thread = sq_tid[si]
+                if s.sq_val[si]:
+                    sq_thread = s.sq_tid[si]
                     for ai in range(cfg_max_allocs_per_cycle):
-                        if ap_val[ai] and (ap_tid[ai] == sq_thread):
-                            alloc_cancelled[ai] = True
+                        if s.ap_val[ai] & (s.ap_tid[ai] == sq_thread):
+                            s.cancelled_flags[ai] @= Bits1(1)
 
-            insert_cancelled = [False] * cfg_max_inserts_per_cycle
+            for i in range(cfg_max_allocs_per_cycle):
+                s.alloc_cancelled_bool[i] @= Bits1(1) if (s.cancelled_flags[i] != Bits1(0)) else Bits1(0)
+
+            for ii in range(cfg_max_inserts_per_cycle):
+                s.insert_cancelled_bool[ii] @= Bits1(0)
             for si in range(cfg_max_squashes_per_cycle):
-                if sq_val[si]:
-                    sq_thread = sq_tid[si]
+                if s.sq_val[si]:
+                    sq_thread = s.sq_tid[si]
                     for ii in range(cfg_max_inserts_per_cycle):
-                        if ia_val[ii] and (ia_tid[ii] == sq_thread):
-                            insert_cancelled[ii] = True
+                        if s.ia_val[ii] & (s.ia_tid[ii] == sq_thread):
+                            s.insert_cancelled_bool[ii] @= Bits1(1)
 
             # --- Step 6: Process pending allocs ---
             for i in range(cfg_max_allocs_per_cycle):
-                if ap_val[i] and not alloc_cancelled[i]:
-                    tid = ap_tid[i]
-                    idx = alloc_idx[i]
-                    data_v = ap_data_valid[i]
-                    data = ap_data[i]
+                if s.ap_val[i] & (Bits1(1) if (s.alloc_cancelled_bool[i] != Bits1(0)) else Bits1(0)):
+                    tid = s.ap_tid[i]
+                    idx = s.alloc_idx[i]
+                    data_v = s.ap_data_valid[i]
+                    data = s.ap_data[i]
 
-                    nxt_free_head = nxt_nxt_ptr[idx]
+                    nxt_free_head = s.tmp_nxt_ptr[idx]
                     if data_v:
-                        nxt_data[idx] = data
-                    nxt_nxt_ptr[idx] = INVALID
-                    if nxt_head[tid] != INVALID:
-                        nxt_nxt_ptr[nxt_tail[tid]] = idx
+                        s.tmp_data[idx] @= data
+                    s.tmp_nxt_ptr[idx] @= INVALID
+                    if s.tmp_head[tid] != INVALID:
+                        s.tmp_nxt_ptr[s.tmp_tail[tid]] @= idx
                     else:
-                        nxt_head[tid] = idx
-                    nxt_tail[tid] = idx
-                    if not cfg_support_squash_at_idx:
-                        nxt_count[tid] = nxt_count[tid] + CountType(1)
+                        s.tmp_head[tid] @= idx
+                    s.tmp_tail[tid] @= idx
+                    if support_squash_bit == Bits1(0):
+                        s.tmp_count[tid] @= s.tmp_count[tid] + CountType(1)
 
             # --- Step 7: Process pending push_backs ---
             for i in range(cfg_max_allocs_per_cycle):
-                if pb_val[i] and not pb_cancelled[i]:
-                    tid = pb_tid[i]
-                    idx = pb_idx[i]
+                if s.pb_val[i] & (Bits1(1) if (s.pb_cancelled_bool[i] != Bits1(0)) else Bits1(0)):
+                    tid = s.pb_tid[i]
+                    idx = s.pb_idx[i]
 
-                    nxt_free_head = nxt_nxt_ptr[idx]
-                    nxt_nxt_ptr[idx] = INVALID
-                    if nxt_head[tid] != INVALID:
-                        nxt_nxt_ptr[nxt_tail[tid]] = idx
+                    nxt_free_head = s.tmp_nxt_ptr[idx]
+                    s.tmp_nxt_ptr[idx] @= INVALID
+                    if s.tmp_head[tid] != INVALID:
+                        s.tmp_nxt_ptr[s.tmp_tail[tid]] @= idx
                     else:
-                        nxt_head[tid] = idx
-                    nxt_tail[tid] = idx
-                    if not cfg_support_squash_at_idx:
-                        nxt_count[tid] = nxt_count[tid] + CountType(1)
+                        s.tmp_head[tid] @= idx
+                    s.tmp_tail[tid] @= idx
+                    if support_squash_bit == Bits1(0):
+                        s.tmp_count[tid] @= s.tmp_count[tid] + CountType(1)
 
             # --- Step 8: Process pending inserts ---
             for i in range(cfg_max_inserts_per_cycle):
-                if ia_val[i] and not insert_cancelled[i]:
-                    tid = ia_tid[i]
-                    anchor_idx = ia_anchor[i]
-                    new_idx = ia_idx[i]
-                    data_v = ia_data_valid[i]
-                    data = ia_data[i]
+                if support_squash_bit & s.ia_val[i] & (Bits1(1) if (s.insert_cancelled_bool[i] != Bits1(0)) else Bits1(0)):
+                    tid = s.ia_tid[i]
+                    anchor_idx = s.ia_anchor[i]
+                    new_idx = s.ia_idx[i]
+                    data_v = s.ia_data_valid[i]
+                    data = s.ia_data[i]
 
-                    nxt_free_head = nxt_nxt_ptr[new_idx]
+                    nxt_free_head = s.tmp_nxt_ptr[new_idx]
                     if data_v:
-                        nxt_data[new_idx] = data
-                    if anchor_idx == INVALID or nxt_head[tid] == INVALID:
-                        old_head = nxt_head[tid]
-                        nxt_nxt_ptr[new_idx] = old_head
-                        nxt_head[tid] = new_idx
-                        if nxt_tail[tid] == INVALID:
-                            nxt_tail[tid] = new_idx
+                        s.tmp_data[new_idx] @= data
+                    if (anchor_idx == INVALID) | (s.tmp_head[tid] == INVALID):
+                        old_head = s.tmp_head[tid]
+                        s.tmp_nxt_ptr[new_idx] @= old_head
+                        s.tmp_head[tid] @= new_idx
+                        if s.tmp_tail[tid] == INVALID:
+                            s.tmp_tail[tid] @= new_idx
                     else:
-                        old_next = nxt_nxt_ptr[anchor_idx]
-                        nxt_nxt_ptr[new_idx] = old_next
-                        nxt_nxt_ptr[anchor_idx] = new_idx
-                        if nxt_tail[tid] == anchor_idx:
-                            nxt_tail[tid] = new_idx
-                    if not cfg_support_squash_at_idx:
-                        nxt_count[tid] = nxt_count[tid] + CountType(1)
+                        old_next = s.tmp_nxt_ptr[anchor_idx]
+                        s.tmp_nxt_ptr[new_idx] @= old_next
+                        s.tmp_nxt_ptr[anchor_idx] @= new_idx
+                        if s.tmp_tail[tid] == anchor_idx:
+                            s.tmp_tail[tid] @= new_idx
+                    if support_squash_bit == Bits1(0):
+                        s.tmp_count[tid] @= s.tmp_count[tid] + CountType(1)
 
             # --- Step 9: Process pending write_entries ---
             for i in range(cfg_max_write_entries_per_cycle):
-                if we_val[i]:
-                    nxt_data[we_idx[i]] = we_data[i]
+                if s.we_val[i]:
+                    s.tmp_data[s.we_idx[i]] @= s.we_data[i]
 
             # --- Step 10: Execute pending squashes ---
             for i in range(cfg_max_squashes_per_cycle):
-                if sq_val[i]:
-                    tid = sq_tid[i]
-                    anchor_idx = sq_anchor[i]
-                    if nxt_head[tid] == INVALID or anchor_idx == INVALID:
-                        continue
-                    saved_next = nxt_nxt_ptr[anchor_idx]
-                    if saved_next == INVALID:
-                        continue
-                    old_tail = nxt_tail[tid]
-                    nxt_tail[tid] = anchor_idx
-                    nxt_nxt_ptr[anchor_idx] = INVALID
-                    nxt_nxt_ptr[old_tail] = nxt_free_head
-                    nxt_free_head = saved_next
+                if support_squash_bit & s.sq_val[i]:
+                    tid = s.sq_tid[i]
+                    anchor_idx = s.sq_anchor[i]
+                    if (s.tmp_head[tid] != INVALID) & (anchor_idx != INVALID):
+                        saved_next = s.tmp_nxt_ptr[anchor_idx]
+                        if saved_next != INVALID:
+                            old_tail = s.tmp_tail[tid]
+                            s.tmp_tail[tid] @= anchor_idx
+                            s.tmp_nxt_ptr[anchor_idx] @= INVALID
+                            s.tmp_nxt_ptr[old_tail] @= nxt_free_head
+                            nxt_free_head = saved_next
 
             # --- Step 11: Execute pending release_heads ---
             for i in range(cfg_max_releases_per_cycle):
-                if rh_val[i]:
-                    tid = rh_tid[i]
-                    if nxt_head[tid] == INVALID:
-                        continue
-                    old = nxt_head[tid]
-                    nxt_head[tid] = nxt_nxt_ptr[old]
-                    nxt_nxt_ptr[old] = nxt_free_head
-                    nxt_free_head = old
-                    nxt_data[old] = EntryType(0)
-                    if nxt_head[tid] == INVALID:
-                        nxt_tail[tid] = INVALID
-                    if not cfg_support_squash_at_idx:
-                        nxt_count[tid] = nxt_count[tid] - CountType(1)
+                if s.rh_val[i]:
+                    tid = s.rh_tid[i]
+                    if s.tmp_head[tid] != INVALID:
+                        old = s.tmp_head[tid]
+                        s.tmp_head[tid] @= s.tmp_nxt_ptr[old]
+                        s.tmp_nxt_ptr[old] @= nxt_free_head
+                        nxt_free_head = old
+                        s.tmp_data[old] @= EntryType(0)
+                        if s.tmp_head[tid] == INVALID:
+                            s.tmp_tail[tid] @= INVALID
+                        if support_squash_bit == Bits1(0):
+                            s.tmp_count[tid] @= s.tmp_count[tid] - CountType(1)
 
             # --- Step 12: Execute pending pop_fronts ---
             for i in range(cfg_max_pops_per_cycle):
-                if pp_val[i]:
-                    tid = pp_tid[i]
-                    if nxt_head[tid] == INVALID:
-                        continue
-                    idx = nxt_head[tid]
-                    nxt_head[tid] = nxt_nxt_ptr[idx]
-                    if nxt_head[tid] == INVALID:
-                        nxt_tail[tid] = INVALID
-                    nxt_nxt_ptr[idx] = nxt_free_head
-                    nxt_free_head = idx
-                    nxt_data[idx] = EntryType(0)
-                    if not cfg_support_squash_at_idx:
-                        nxt_count[tid] = nxt_count[tid] - CountType(1)
+                if s.pp_val[i]:
+                    tid = s.pp_tid[i]
+                    if s.tmp_head[tid] != INVALID:
+                        idx = s.tmp_head[tid]
+                        s.tmp_head[tid] @= s.tmp_nxt_ptr[idx]
+                        if s.tmp_head[tid] == INVALID:
+                            s.tmp_tail[tid] @= INVALID
+                        s.tmp_nxt_ptr[idx] @= nxt_free_head
+                        nxt_free_head = idx
+                        s.tmp_data[idx] @= EntryType(0)
+                        if support_squash_bit == Bits1(0):
+                            s.tmp_count[tid] @= s.tmp_count[tid] - CountType(1)
 
             # --- Step 13: Execute pending clears ---
             for i in range(cfg_max_clears_per_cycle):
-                if pc_val[i]:
-                    tid = pc_tid[i]
-                    idx = nxt_head[tid]
+                if s.pc_val[i]:
+                    tid = s.pc_tid[i]
+                    idx = s.tmp_head[tid]
                     for _ in range(cfg_depth):
-                        if idx == INVALID:
-                            break
-                        next_idx = nxt_nxt_ptr[idx]
-                        nxt_nxt_ptr[idx] = nxt_free_head
-                        nxt_free_head = idx
-                        nxt_data[idx] = EntryType(0)
-                        idx = next_idx
-                    nxt_head[tid] = INVALID
-                    nxt_tail[tid] = INVALID
-                    if not cfg_support_squash_at_idx:
-                        nxt_count[tid] = CountType(0)
+                        if idx != INVALID:
+                            next_idx = s.tmp_nxt_ptr[idx]
+                            s.tmp_nxt_ptr[idx] @= nxt_free_head
+                            nxt_free_head = idx
+                            s.tmp_data[idx] @= EntryType(0)
+                            idx = next_idx
+                    s.tmp_head[tid] @= INVALID
+                    s.tmp_tail[tid] @= INVALID
+                    if support_squash_bit == Bits1(0):
+                        s.tmp_count[tid] @= CountType(0)
 
             # --- Step 14: Execute pending resets ---
             for i in range(cfg_max_resets_per_cycle):
-                if prst_val[i]:
-                    reset_all = prst_reset_all[i]
-                    rst_tid = prst_tid[i]
+                if s.prst_val[i]:
+                    reset_all = s.prst_reset_all[i]
+                    rst_tid = s.prst_tid[i]
                     if reset_all:
                         for t in range(cfg_num_threads):
-                            curr = nxt_head[t]
+                            curr = s.tmp_head[t]
                             for _ in range(cfg_depth):
-                                if curr == INVALID:
-                                    break
-                                next_curr = nxt_nxt_ptr[curr]
-                                nxt_nxt_ptr[curr] = nxt_free_head
-                                nxt_free_head = curr
-                                nxt_data[curr] = EntryType(0)
-                                curr = next_curr
-                            nxt_head[t] = INVALID
-                            nxt_tail[t] = INVALID
-                            if not cfg_support_squash_at_idx:
-                                nxt_count[t] = CountType(0)
+                                if curr != INVALID:
+                                    next_curr = s.tmp_nxt_ptr[curr]
+                                    s.tmp_nxt_ptr[curr] @= nxt_free_head
+                                    nxt_free_head = curr
+                                    s.tmp_data[curr] @= EntryType(0)
+                                    curr = next_curr
+                            s.tmp_head[t] @= INVALID
+                            s.tmp_tail[t] @= INVALID
+                            if support_squash_bit == Bits1(0):
+                                s.tmp_count[t] @= CountType(0)
                     else:
-                        curr = nxt_head[rst_tid]
+                        curr = s.tmp_head[rst_tid]
                         for _ in range(cfg_depth):
-                            if curr == INVALID:
-                                break
-                            next_curr = nxt_nxt_ptr[curr]
-                            nxt_nxt_ptr[curr] = nxt_free_head
-                            nxt_free_head = curr
-                            nxt_data[curr] = EntryType(0)
-                            curr = next_curr
-                        nxt_head[rst_tid] = INVALID
-                        nxt_tail[rst_tid] = INVALID
-                        if not cfg_support_squash_at_idx:
-                            nxt_count[rst_tid] = CountType(0)
+                            if curr != INVALID:
+                                next_curr = s.tmp_nxt_ptr[curr]
+                                s.tmp_nxt_ptr[curr] @= nxt_free_head
+                                nxt_free_head = curr
+                                s.tmp_data[curr] @= EntryType(0)
+                                curr = next_curr
+                        s.tmp_head[rst_tid] @= INVALID
+                        s.tmp_tail[rst_tid] @= INVALID
+                        if support_squash_bit == Bits1(0):
+                            s.tmp_count[rst_tid] @= CountType(0)
 
             # --- Step 15: Write next-state to wires ---
             s.next_free_head @= nxt_free_head
             for t in range(cfg_num_threads):
-                s.next_head[t] @= nxt_head[t]
-                s.next_tail[t] @= nxt_tail[t]
-                s.next_count[t] @= nxt_count[t]
+                s.next_head[t] @= s.tmp_head[t]
+                s.next_tail[t] @= s.tmp_tail[t]
+                s.next_count[t] @= s.tmp_count[t]
             for i in range(cfg_depth):
-                s.next_nxt_ptr[i] @= nxt_nxt_ptr[i]
-                s.next_data[i] @= nxt_data[i]
+                s.next_nxt_ptr[i] @= s.tmp_nxt_ptr[i]
+                s.next_data[i] @= s.tmp_data[i]
 
         # ================================================================
         # @update: combinational read methods (reads from next_* wires)
@@ -569,14 +689,14 @@ class StorageManagerRTL(Component):
 
             # --- count[tid] ---
             for t in range(cfg_num_threads):
-                if cfg_support_squash_at_idx:
+                if support_squash_bit == Bits1(1):
                     s.count_out[t] @= CountType(0)
                 else:
                     s.count_out[t] @= s.next_count[t]
 
             # --- peek_front[tid] ---
             for t in range(cfg_num_threads):
-                if cfg_support_squash_at_idx:
+                if support_squash_bit == Bits1(1):
                     s.peek_front_data[t] @= EntryType(0)
                     s.peek_front_valid[t] @= Bits1(0)
                 else:
@@ -590,7 +710,7 @@ class StorageManagerRTL(Component):
 
             # --- find_oldest_bpu_anchor[tid] ---
             for t in range(cfg_num_threads):
-                if cfg_support_squash_at_idx:
+                if support_squash_bit == Bits1(1):
                     s.find_oldest_bpu_anchor_valid[t] @= Bits1(0)
                     s.find_oldest_bpu_anchor_out[t] @= EntryType(0)
                 else:
@@ -604,14 +724,13 @@ class StorageManagerRTL(Component):
 
             # --- count_entries[tid] (debug, O(N) walk) ---
             tid = s.count_entries_req
-            cnt = 0
+            cnt = CountType(0)
             curr = s.next_head[tid]
             for _ in range(cfg_depth):
-                if curr == INVALID:
-                    break
-                cnt += 1
-                curr = s.next_nxt_ptr[curr]
-            s.count_entries_resp @= CountType(cnt)
+                if curr != INVALID:
+                    cnt = cnt + CountType(1)
+                    curr = s.next_nxt_ptr[curr]
+            s.count_entries_resp @= cnt
 
         # ================================================================
         # @update_ff: commit next-state to state registers

@@ -558,6 +558,36 @@ def _build_storage_manager_invariant(state_vars: Dict[str, Any], config: FVConfi
     return And(*constraints)
 
 
+# Dispatch table for module-specific state invariant builders.
+# Each builder receives the shared Z3 state variables and the FVConfig.
+_INVARIANT_BUILDERS = {
+    "lru": _build_lru_invariant,
+    "storage_manager": _build_storage_manager_invariant,
+}
+
+
+def _build_state_invariants(state_vars: Dict[str, Any], config: FVConfig) -> Any:
+    """Build all module-specific state invariants declared in the config.
+
+    Returns a single Z3 expression (And of all invariants) or True if no
+    invariants are configured.
+    """
+    constraints = []
+    for inv in config.state_invariants:
+        inv_type = inv.get("type")
+        builder = _INVARIANT_BUILDERS.get(inv_type)
+        if builder is None:
+            raise ValueError(
+                f"Unknown state invariant type '{inv_type}'. "
+                f"Supported: {list(_INVARIANT_BUILDERS.keys())}"
+            )
+        constraints.append(builder(state_vars, config))
+
+    if not constraints:
+        return BoolVal(True)
+    return And(*constraints)
+
+
 # ============================================================
 # Pre-proof gates
 # ============================================================
@@ -633,7 +663,11 @@ def _check_verilog_synthesis(config: FVConfig) -> Optional[str]:
     except (ImportError, AttributeError) as e:
         return f"Cannot import RTL class: {e}"
 
-    # Instantiate and elaborate the RTL model
+    # Instantiate and elaborate the RTL model, then enable Verilog translation.
+    # Note: DefaultPassGroup is intentionally NOT applied here because it
+    # changes single-element interface arrays into scalar interfaces, which
+    # breaks the RTLIR type check during Verilog translation.  Elaboration
+    # alone is sufficient for the synthesis gate.
     try:
         params = dict(config.params)
         rtl = rtl_class(**params)
@@ -647,7 +681,8 @@ def _check_verilog_synthesis(config: FVConfig) -> Optional[str]:
         rtl.set_metadata(VerilogTranslationPass.no_synthesis, True)
         rtl.apply(VerilogTranslationPass())
     except Exception as e:
-        return f"Verilog translation failed: {e}"
+        import traceback
+        return f"Verilog translation failed: {e}\n{traceback.format_exc()}"
 
     return None
 
@@ -947,8 +982,7 @@ def prove_with_config(config: FVConfig) -> ProofResult:
     ])
 
     # Additional state invariants: exclude unreachable states (e.g. invalid LRU)
-    lru_invariant = _build_lru_invariant(shared_state, config)
-    sm_invariant = _build_storage_manager_invariant(shared_state, config)
+    state_invariants = _build_state_invariants(shared_state, config)
 
     # Negation of next-state equivalence: CL next != RTL next for some field
     common_keys = (set(cl_next_state.keys()) & set(rtl_next_state.keys())
@@ -990,8 +1024,7 @@ def prove_with_config(config: FVConfig) -> ProofResult:
     solver = Solver()
     solver.set("timeout", config.timeout_ms)
     solver.add(state_equiv)
-    solver.add(lru_invariant)
-    solver.add(sm_invariant)
+    solver.add(state_invariants)
     for inv in input_invariants:
         solver.add(inv)
     solver.add(next_diff)
