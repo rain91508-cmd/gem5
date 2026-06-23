@@ -113,7 +113,7 @@ class BimodalCL(Component):
         s._cfg_max_pending_updates = cfg_max_pending_updates
 
         # --- Internal state ---
-        s.counters = [0] * cfg_num_entries
+        s._state_counters = [0] * cfg_num_entries
 
         # Checkpoint storage: each entry stores GHR=0 (bimodal has no GHR)
         s.chkpt = StorageManager(  # cl_check: allow R30
@@ -179,7 +179,7 @@ class BimodalCL(Component):
 
             tid = req.cPred_lookup_tid
             idx = _compute_index(req.cPred_lookup_pc)
-            taken = s.counters[idx] >= 2
+            taken = s._state_counters[idx] >= 2
 
             # Allocate checkpoint saving GHR=0 (bimodal has no GHR)
             bb_idx = s.chkpt_alloc(
@@ -282,7 +282,7 @@ class BimodalCL(Component):
             """Dispatch pending operations (Layer 4)."""
             # 1. Initialise _next_* from committed state
             for i in range(s._cfg_num_entries):
-                s._next_counters[i] = s.counters[i]
+                s._next_counters[i] = s._state_counters[i]
 
             # 2. Process all buffered operations in order: train -> squash_to
             for i in range(s._cfg_max_pending_updates):
@@ -313,13 +313,13 @@ class BimodalCL(Component):
         @update_ff
         def up_bimodal():
             if s.reset:
-                s.counters = [0] * s._cfg_num_entries
+                s._state_counters = [0] * s._cfg_num_entries
                 s._pending_train_count = 0
                 s._pending_squash_to_count = 0
             else:
                 # Commit _next_* → state_*
                 for i in range(s._cfg_num_entries):
-                    s.counters[i] = s._next_counters[i]
+                    s._state_counters[i] = s._next_counters[i]
                 # NOTE: Layer 5 (@update_ff) MUST NOT clear _pending_train_count /
                 # _pending_squash_to_count here.  Layer 4 (@update_once) already
                 # handles clearing them after processing.  Clearing here would

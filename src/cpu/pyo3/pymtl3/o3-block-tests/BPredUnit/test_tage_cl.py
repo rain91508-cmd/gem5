@@ -76,7 +76,7 @@ class TestTAGELookup:
         t = make_tage()
         # Set a base table entry to taken (counter >= 2)
         base_idx = (0x100 >> 2) % 16
-        t.base_table[base_idx] = 2
+        t._state_base_table[base_idx] = 2
         req = CPredLookupReq(
             cPred_lookup_req_valid=True,
             cPred_lookup_pc=0x100,
@@ -125,7 +125,7 @@ class TestTAGEUpdateHist:
         t.sim_tick()  # @update_once processes pending → _next_ghr, _next_path_hist
         t.sim_tick()  # @update_ff commits _next_* → state
         # GHR was 0, shifted left | 1 = 1
-        assert t.ghr[0] == 1
+        assert t._state_ghr[0] == 1
 
     def test_update_hist_updates_path_history(self):
         """On update_hist, path history is updated with PC bits."""
@@ -142,7 +142,7 @@ class TestTAGEUpdateHist:
         # Path history should have been shifted and updated with PC bits
         # path_hist = (path_hist << 1) | ((pc >> inst_shift) & 1)
         expected = (0 << 1) | ((0x100 >> 2) & 1)
-        assert t.path_hist[0] == expected
+        assert t._state_path_hist[0] == expected
 
 
 # ---------------------------------------------------------------------------
@@ -169,9 +169,9 @@ class TestTAGESquash:
 
         # Mutate GHR and path_hist speculatively
         # Must set both state and _next for 5-layer pattern
-        t.ghr[0] = 0xFF
+        t._state_ghr[0] = 0xFF
         t._next_ghr[0] = 0xFF
-        t.path_hist[0] = 0xFF
+        t._state_path_hist[0] = 0xFF
         t._next_path_hist[0] = 0xFF
 
         # Squash should restore GHR and path_hist from checkpoint
@@ -183,8 +183,8 @@ class TestTAGESquash:
         t.squash_to_req(squash_req)
         t.sim_tick()  # @update_once processes squash → _next_ghr, _next_path_hist
         t.sim_tick()  # @update_ff commits _next_* → state
-        assert t.ghr[0] == 0
-        assert t.path_hist[0] == 0
+        assert t._state_ghr[0] == 0
+        assert t._state_path_hist[0] == 0
 
     def test_squash_releases_checkpoint(self):
         """Squash keeps the anchor entry; younger entries are released."""
@@ -234,9 +234,9 @@ class TestTAGETrainSquashed:
         idx = resp.cPred_lookup_bb_idx
         # Speculatively update GHR and path_hist
         # Must set both state and _next for 5-layer pattern
-        t.ghr[0] = 0xFF
+        t._state_ghr[0] = 0xFF
         t._next_ghr[0] = 0xFF
-        t.path_hist[0] = 0xFF
+        t._state_path_hist[0] = 0xFF
         t._next_path_hist[0] = 0xFF
         # Train with squashed=True (corrective squash)
         t.train_req(
@@ -254,11 +254,11 @@ class TestTAGETrainSquashed:
         t.sim_tick()  # @update_ff commits _next_* → state
         # GHR should be restored from checkpoint (0) then updated with correct direction
         # After restore: GHR=0, after replay taken: GHR = (0 << 1) | 1 = 1
-        assert t.ghr[0] == 1
+        assert t._state_ghr[0] == 1
         # path_hist should be restored from checkpoint (0) then updated with PC bits
         # After restore: path_hist=0, after replay: path_hist = (0 << 1) | ((0x100 >> 2) & 1) = 0
         expected_path = (0 << 1) | ((0x100 >> 2) & 1)
-        assert t.path_hist[0] == expected_path
+        assert t._state_path_hist[0] == expected_path
 
     def test_train_squashed_not_taken_replays_direction(self):
         """Train with squashed=True and not-taken: GHR restored then shifted with 0."""
@@ -272,9 +272,9 @@ class TestTAGETrainSquashed:
         )
         idx = resp.cPred_lookup_bb_idx
         # Must set both state and _next for 5-layer pattern
-        t.ghr[0] = 0xFF
+        t._state_ghr[0] = 0xFF
         t._next_ghr[0] = 0xFF
-        t.path_hist[0] = 0xFF
+        t._state_path_hist[0] = 0xFF
         t._next_path_hist[0] = 0xFF
         t.train_req(
             CPredTrainReq(
@@ -290,7 +290,7 @@ class TestTAGETrainSquashed:
         t.sim_tick()  # @update_once processes train → _next_ghr
         t.sim_tick()  # @update_ff commits _next_ghr → state
         # After restore: GHR=0, after replay not-taken: GHR = (0 << 1) | 0 = 0
-        assert t.ghr[0] == 0
+        assert t._state_ghr[0] == 0
 
     def test_train_squashed_does_not_update_base_table(self):
         """Spec Section 3.8.2: Train with squash=True does NOT update counter tables."""
@@ -304,7 +304,7 @@ class TestTAGETrainSquashed:
         )
         idx = resp.cPred_lookup_bb_idx
         base_idx = tage._compute_base_index(0x100)
-        counter_before = tage.base_table[base_idx]
+        counter_before = tage._state_base_table[base_idx]
         tage.train_req(
             CPredTrainReq(
                 cPred_train_valid=True,
@@ -318,7 +318,7 @@ class TestTAGETrainSquashed:
         )
         tage.sim_tick()  # @update_once processes train → _next_base_table
         tage.sim_tick()  # @update_ff commits _next_base_table → state
-        assert tage.base_table[base_idx] == counter_before
+        assert tage._state_base_table[base_idx] == counter_before
 
     def test_train_squashed_releases_checkpoint(self):
         """Train with squashed=True keeps the anchor checkpoint (squash_to semantics)."""

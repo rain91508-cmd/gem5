@@ -103,10 +103,11 @@ class RASCL(Component):
         s._state_reg_tos = [0] * cfg_num_threads
         s._state_reg_used = [0] * cfg_num_threads
 
-        # Pending next-state wires (written by @update_once,
-        # committed to _state_* in @update_ff)
-        s._pending_tos = [0] * cfg_num_threads
-        s._pending_used = [0] * cfg_num_threads
+        # Next-state wires for tos/used — written by @update_once,
+        # committed to _state_reg_* in @update_ff.  Read by callee methods
+        # for same-cycle visibility.
+        s._next_tos = [0] * cfg_num_threads
+        s._next_used = [0] * cfg_num_threads
 
         # Next-state copies for stack (written by @update_once, committed by @update_ff)
         s._next_stack = [[0] * cfg_depth for _ in range(cfg_num_threads)]
@@ -245,9 +246,9 @@ class RASCL(Component):
             tid = req.ras_push_tid
             addr = req.ras_push_return_addr
 
-            # Read from pending next-state wires for same-cycle visibility
-            cur_tos = s._pending_tos[tid]
-            cur_used = s._pending_used[tid]
+            # Read from next-state wires for same-cycle visibility
+            cur_tos = s._next_tos[tid]
+            cur_used = s._next_used[tid]
 
             # Adjust for any pending pushes from this cycle (same-cycle
             # multiple pushes must see the previously buffered push).
@@ -293,9 +294,9 @@ class RASCL(Component):
             """
             tid = req.ras_pop_tid
 
-            # Read from pending next-state wires, adjusted for same-cycle ops
-            cur_tos = s._pending_tos[tid]
-            cur_used = s._pending_used[tid]
+            # Read from next-state wires, adjusted for same-cycle ops
+            cur_tos = s._next_tos[tid]
+            cur_used = s._next_used[tid]
 
             # Adjust for any pending pushes from this cycle (same-cycle push then pop)
             for i in range(s._cfg_max_stack_writes):
@@ -366,12 +367,12 @@ class RASCL(Component):
                         s._pending_saved_tos[slot] = entry.tos
                         s._pending_saved_used[slot] = entry.used
                     else:
-                        s._pending_saved_tos[slot] = s._pending_tos[tid]
-                        s._pending_saved_used[slot] = s._pending_used[tid]
+                        s._pending_saved_tos[slot] = s._next_tos[tid]
+                        s._pending_saved_used[slot] = s._next_used[tid]
                     s.ckpt_squash_to(tid, bb_idx)
                 else:
-                    s._pending_saved_tos[slot] = s._pending_tos[tid]
-                    s._pending_saved_used[slot] = s._pending_used[tid]
+                    s._pending_saved_tos[slot] = s._next_tos[tid]
+                    s._pending_saved_used[slot] = s._next_used[tid]
 
                 s._pending_ps_type[slot] = RASOpType.SQUASH_TO
                 s._pending_ps_req[slot] = req
@@ -381,7 +382,7 @@ class RASCL(Component):
             """Bulk squash: restore RAS state from saved checkpoint data.
 
             Called from @update_once (not a CalleeIfcCL method).
-            Writes to _pending_tos/_pending_used (OK — not a CalleeIfcCL writer).
+            Writes to _next_tos/_next_used.
             """
             tid = req.ras_squash_to_tid
             idx = -1
@@ -392,8 +393,8 @@ class RASCL(Component):
                     idx = i
                     break
             if idx >= 0:
-                s._pending_tos[tid] = s._pending_saved_tos[idx]
-                s._pending_used[tid] = s._pending_saved_used[idx]
+                s._next_tos[tid] = s._pending_saved_tos[idx]
+                s._next_used[tid] = s._pending_saved_used[idx]
 
         def _commit_req_method(req):
             """Buffer a commit request for @update_ff.
@@ -461,22 +462,22 @@ class RASCL(Component):
                     s._pending_pw_val[i]
             s._pending_pw_count = 0
 
-            # 3. Apply pending pushes to _pending_tos/_pending_used
+            # 3. Apply pending pushes to _next_tos/_next_used
             for i in range(s._cfg_max_stack_writes):
                 if i >= s._pending_push_count:
                     break
                 tid = s._pending_push_tid[i]
-                s._pending_tos[tid] = s._pending_push_new_tos[i]
-                s._pending_used[tid] = s._pending_push_new_used[i]
+                s._next_tos[tid] = s._pending_push_new_tos[i]
+                s._next_used[tid] = s._pending_push_new_used[i]
             s._pending_push_count = 0
 
-            # 4. Apply pending pops to _pending_tos/_pending_used
+            # 4. Apply pending pops to _next_tos/_next_used
             for i in range(s._cfg_max_stack_writes):
                 if i >= s._pending_pop_count:
                     break
                 tid = s._pending_pop_tid[i]
-                s._pending_tos[tid] = s._pending_pop_new_tos[i]
-                s._pending_used[tid] -= 1
+                s._next_tos[tid] = s._pending_pop_new_tos[i]
+                s._next_used[tid] -= 1
             s._pending_pop_count = 0
 
             # 5. Process pending squash_to
@@ -519,8 +520,8 @@ class RASCL(Component):
                 for tid in range(s._cfg_num_threads):
                     s._state_reg_tos[tid] = 0
                     s._state_reg_used[tid] = 0
-                    s._pending_tos[tid] = 0
-                    s._pending_used[tid] = 0
+                    s._next_tos[tid] = 0
+                    s._next_used[tid] = 0
                     for i in range(s._cfg_depth):
                         s._state_stack[tid][i] = 0
                         s._next_stack[tid][i] = 0
@@ -533,10 +534,10 @@ class RASCL(Component):
                 # Commit _next_stack → _state_stack
                 for tid in range(s._cfg_num_threads):
                     s._state_stack[tid] = list(s._next_stack[tid])
-                # Commit pending next-state wires to registered state
+                # Commit next-state wires to registered state
                 for tid in range(s._cfg_num_threads):
-                    s._state_reg_tos[tid] = s._pending_tos[tid]
-                    s._state_reg_used[tid] = s._pending_used[tid]
+                    s._state_reg_tos[tid] = s._next_tos[tid]
+                    s._state_reg_used[tid] = s._next_used[tid]
 
         s.up_ras = up_ras
 

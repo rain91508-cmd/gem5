@@ -105,8 +105,8 @@ class GshareCL(Component):
         s._cfg_max_pending_updates = cfg_max_pending_updates
 
         # --- Internal state ---
-        s.counters = [0] * cfg_num_counters
-        s.ghr = [0] * cfg_num_threads
+        s._state_counters = [0] * cfg_num_counters
+        s._state_ghr = [0] * cfg_num_threads
         # constant: GHR bitmask, never modified after construct
         s._cfg_ghr_mask = (1 << cfg_ghr_width) - 1
 
@@ -190,13 +190,13 @@ class GshareCL(Component):
                 )
 
             tid = req.cPred_lookup_tid
-            idx = s._compute_index(req.cPred_lookup_pc, s.ghr[tid])
-            taken = s.counters[idx] >= 2
+            idx = s._compute_index(req.cPred_lookup_pc, s._state_ghr[tid])
+            taken = s._state_counters[idx] >= 2
 
             # Allocate checkpoint saving current GHR
             chkpt_idx = s.chkpt_alloc(
                 tid,
-                _local_chkpt_entry(valid=True, tid=tid, ghr=s.ghr[tid]),
+                _local_chkpt_entry(valid=True, tid=tid, ghr=s._state_ghr[tid]),
             )
 
             return _local_lookup_resp(
@@ -237,9 +237,9 @@ class GshareCL(Component):
                     if entry.valid:
                         s._pending_train_saved_ghr[slot] = entry.ghr
                     else:
-                        s._pending_train_saved_ghr[slot] = s.ghr[tid]
+                        s._pending_train_saved_ghr[slot] = s._state_ghr[tid]
                 else:
-                    s._pending_train_saved_ghr[slot] = s.ghr[tid]
+                    s._pending_train_saved_ghr[slot] = s._state_ghr[tid]
 
                 # Buffer StorageManager operation now (combinational phase)
                 if 0 <= bb_idx < s.chkpt_depth():
@@ -287,7 +287,7 @@ class GshareCL(Component):
                         if entry.valid:
                             s._pending_squash_to_saved_ghr[slot] = entry.ghr
                         else:
-                            s._pending_squash_to_saved_ghr[slot] = s.ghr[tid]
+                            s._pending_squash_to_saved_ghr[slot] = s._state_ghr[tid]
                         s.chkpt_squash_to(tid, bb_idx)
 
                 s._pending_squash_to_valid[slot] = True
@@ -350,9 +350,9 @@ class GshareCL(Component):
             """
             # 1. Initialise _next_* from committed state
             for i in range(s._cfg_num_counters):
-                s._next_counters[i] = s.counters[i]
+                s._next_counters[i] = s._state_counters[i]
             for tid in range(s._cfg_num_threads):
-                s._next_ghr[tid] = s.ghr[tid]
+                s._next_ghr[tid] = s._state_ghr[tid]
 
             # 2. Process all pending operations in order: update_hist →
             # squash_to → train.  squash_to must run before train because
@@ -396,23 +396,19 @@ class GshareCL(Component):
             """
             if s.reset:
                 for i in range(s._cfg_num_counters):
-                    s.counters[i] = 0
+                    s._state_counters[i] = 0
                 for tid in range(s._cfg_num_threads):
-                    s.ghr[tid] = 0
+                    s._state_ghr[tid] = 0
                 s._pending_update_hist_count = 0
                 s._pending_train_count = 0
                 s._pending_squash_to_count = 0
             else:
                 # Commit _next_* → state_*
                 for i in range(s._cfg_num_counters):
-                    s.counters[i] = s._next_counters[i]
+                    s._state_counters[i] = s._next_counters[i]
                 for tid in range(s._cfg_num_threads):
-                    s.ghr[tid] = s._next_ghr[tid]
+                    s._state_ghr[tid] = s._next_ghr[tid]
                 # NOTE: Layer 5 (@update_ff) MUST NOT clear pending counts here.
-                # Layer 4 (@update_once) already handles clearing them
-                # after processing.  Clearing here would destroy pending
-                # operations set by CalleeIfcCL methods between ticks, since
-                # @update_ff runs BEFORE @update_once in the CL schedule.
 
         s.up_gshare = up_gshare
 

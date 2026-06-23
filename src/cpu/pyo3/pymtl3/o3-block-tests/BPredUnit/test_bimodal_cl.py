@@ -56,7 +56,7 @@ class TestBimodalLookup:
         b = make_bimodal()
         # Index for PC=0x100: (0x100 >> 2) % 16 = 64 % 16 = 0
         idx = (0x100 >> 2) % 16
-        b.counters[idx] = 2
+        b._state_counters[idx] = 2
         req = CPredLookupReq(
             cPred_lookup_req_valid=True,
             cPred_lookup_pc=0x100,
@@ -87,7 +87,7 @@ class TestBimodalUpdateHist:
         b.sim_tick()
         # No state should have changed — no GHR exists in bimodal
         # Just verify no error and counters are untouched
-        assert all(c == 0 for c in b.counters)
+        assert all(c == 0 for c in b._state_counters)
 
 
 # ---------------------------------------------------------------------------
@@ -102,7 +102,7 @@ class TestBimodalTrain:
         """On taken, counter is incremented (capped at 3)."""
         b = make_bimodal()
         idx = (0x100 >> 2) % 16
-        assert b.counters[idx] == 0
+        assert b._state_counters[idx] == 0
         req = CPredTrainReq(
             cPred_train_valid=True,
             cPred_train_pc=0x100,
@@ -112,7 +112,7 @@ class TestBimodalTrain:
         b.train_req(req)
         b.sim_tick()  # @update_once processes pending → _next_*
         b.sim_tick()  # @update_ff commits _next_* → state_*
-        assert b.counters[idx] == 1
+        assert b._state_counters[idx] == 1
 
     def test_train_decrements_counter_on_not_taken(self):
         """On not-taken, counter is decremented (floored at 0)."""
@@ -120,7 +120,7 @@ class TestBimodalTrain:
         idx = (0x100 >> 2) % 16
         # Must set both state and _next for 5-layer pattern
         # (@update_ff overwrites state with _next before @update_once runs)
-        b.counters[idx] = 2
+        b._state_counters[idx] = 2
         b._next_counters[idx] = 2
         req = CPredTrainReq(
             cPred_train_valid=True,
@@ -131,7 +131,7 @@ class TestBimodalTrain:
         b.train_req(req)
         b.sim_tick()  # @update_once processes pending → _next_*
         b.sim_tick()  # @update_ff commits _next_* → state_*
-        assert b.counters[idx] == 1
+        assert b._state_counters[idx] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -190,7 +190,7 @@ class TestBimodalTrainSquashed:
         )
         idx = resp.cPred_lookup_bb_idx
         counter_idx = bimodal._compute_index(0x100)
-        counter_before = bimodal.counters[counter_idx]
+        counter_before = bimodal._state_counters[counter_idx]
         bimodal.train_req(
             CPredTrainReq(
                 cPred_train_valid=True,
@@ -204,7 +204,7 @@ class TestBimodalTrainSquashed:
         )
         bimodal.sim_tick()  # @update_once processes train → _next_counters
         bimodal.sim_tick()  # @update_ff commits _next_counters → state
-        assert bimodal.counters[counter_idx] == counter_before
+        assert bimodal._state_counters[counter_idx] == counter_before
 
     def test_train_squashed_releases_checkpoint(self):
         """Train with squashed=True releases the checkpoint."""

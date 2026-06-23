@@ -416,41 +416,13 @@ class StorageManagerCL(Component):
                                 new_pb_count += 1
                     s._pending_pb_count = new_pb_count
 
-            # --- Step 0b: Cancel allocs/inserts for squashed threads ---
-            for si in range(s._cfg_max_squashes):
-                if si < s._pending_ps_count:
-                    squashed_tid = s._pending_ps_tid[si]
-                    # Cancel pending allocs for this thread
-                    new_pa_count = 0
-                    for ai in range(s._cfg_max_allocs):
-                        if ai < s._pending_pa_count:
-                            if s._pending_pa_tid[ai] == squashed_tid:
-                                s._pending_pa_idx[ai] = s.INVALID
-                                s._pending_pa_data[ai] = None
-                            else:
-                                if new_pa_count != ai:
-                                    s._pending_pa_tid[new_pa_count] = s._pending_pa_tid[ai]
-                                    s._pending_pa_idx[new_pa_count] = s._pending_pa_idx[ai]
-                                    s._pending_pa_data[new_pa_count] = s._pending_pa_data[ai]
-                                new_pa_count += 1
-                    s._pending_pa_count = new_pa_count
-
-                    # Cancel pending inserts for this thread
-                    new_pi_count = 0
-                    for ii in range(s._cfg_max_inserts):
-                        if ii < s._pending_pi_count:
-                            if s._pending_pi_tid[ii] == squashed_tid:
-                                s._pending_pi_anchor[ii] = s.INVALID
-                                s._pending_pi_idx[ii] = s.INVALID
-                                s._pending_pi_data[ii] = None
-                            else:
-                                if new_pi_count != ii:
-                                    s._pending_pi_tid[new_pi_count] = s._pending_pi_tid[ii]
-                                    s._pending_pi_anchor[new_pi_count] = s._pending_pi_anchor[ii]
-                                    s._pending_pi_idx[new_pi_count] = s._pending_pi_idx[ii]
-                                    s._pending_pi_data[new_pi_count] = s._pending_pi_data[ii]
-                                new_pi_count += 1
-                    s._pending_pi_count = new_pi_count
+            # NOTE: Step 0b (cancel allocs/inserts for squashed threads) was removed.
+            # The squash_to operation (Step 3) already frees entries after the
+            # anchor, which includes any newly-allocated entries for the squashed
+            # thread.  Pre-cancelling allocs here was incorrect for the hist_buf
+            # StorageManager because it cancelled the anchor entry itself
+            # (allocated by predict) before the update walk could process it.
+            # See BPredUnitCL _do_squash → _bulk_squash_to flow.
 
             # --- Step 1: Process pending allocs (append at tail, operate on _next_*) ---
             for i in range(s._cfg_max_allocs):

@@ -173,17 +173,17 @@ class TAGECL(Component):
 
         # --- Internal state ---
         # Base table: 2-bit saturating counters
-        s.base_table = [0] * s.cfg_base_size
+        s._state_base_table = [0] * s.cfg_base_size
 
         # Tagged tables: each entry has {tag, counter, useful}
-        s.tagged_tables = []
-        for _ in range(s._cfg_num_tables):
-            table = [TAGETaggedEntry() for _ in range(s._cfg_tagged_size)]
-            s.tagged_tables.append(table)
+        s._state_tagged_tables = [
+            TAGETaggedEntry()
+            for _ in range(s._cfg_num_tables * s._cfg_tagged_size)
+        ]
 
         # GHR and path history per thread
-        s.ghr = [0] * s.cfg_num_threads
-        s.path_hist = [0] * s.cfg_num_threads
+        s._state_ghr = [0] * s.cfg_num_threads
+        s._state_path_hist = [0] * s.cfg_num_threads
 
         # Checkpoint SRAM: each entry stores GHR and path_hist snapshot
         s.chkpt = StorageManager(  # cl_check: allow R30
@@ -206,9 +206,10 @@ class TAGECL(Component):
 
         # --- Next-state wires (written by @update_once, committed by @update_ff) ---
         s._next_base_table = [0] * s.cfg_base_size
-        s._next_tagged_tables = []
-        for _ in range(s._cfg_num_tables):
-            s._next_tagged_tables.append([TAGETaggedEntry() for _ in range(s._cfg_tagged_size)])
+        s._next_tagged_tables = [
+            TAGETaggedEntry()
+            for _ in range(s._cfg_num_tables * s._cfg_tagged_size)
+        ]
         s._next_ghr = [0] * s.cfg_num_threads
         s._next_path_hist = [0] * s.cfg_num_threads
 
@@ -267,7 +268,7 @@ class TAGECL(Component):
             provider_idx = -1
             for t in range(s._cfg_num_tables - 1, -1, -1):
                 idx = s._compute_tagged_index(pc, tid, t)
-                entry = s.tagged_tables[t][idx]
+                entry = s._state_tagged_tables[t * s._cfg_tagged_size + idx]
                 if entry.tag == s._compute_tag(pc):
                     provider_table = t
                     provider_idx = idx
@@ -276,17 +277,17 @@ class TAGECL(Component):
             if provider_table >= 0:
                 # Tagged hit: use the tagged table's counter
                 taken = (
-                    s.tagged_tables[provider_table][provider_idx].counter >= 2
+                    s._state_tagged_tables[provider_table * s._cfg_tagged_size + provider_idx].counter >= 2
                 )
             else:
                 # No tagged hit: use base table
                 base_idx = s._compute_base_index(pc)
-                taken = s.base_table[base_idx] >= 2
+                taken = s._state_base_table[base_idx] >= 2
 
             # Allocate checkpoint saving current GHR and path_hist
             chkpt_idx = s.chkpt_alloc(
                 tid,
-                _make_chkpt_entry(tid, s.ghr[tid], s.path_hist[tid]),
+                _make_chkpt_entry(tid, s._state_ghr[tid], s._state_path_hist[tid]),
             )
 
             return _make_lookup_resp(taken, chkpt_idx)
@@ -345,13 +346,13 @@ class TAGECL(Component):
             """Dispatch pending operations (Layer 4)."""
             # 1. Initialise _next_* from committed state
             for i in range(s._cfg_base_size):
-                s._next_base_table[i] = s.base_table[i]
+                s._next_base_table[i] = s._state_base_table[i]
             for t in range(s._cfg_num_tables):
                 for i in range(s._cfg_tagged_size):
-                    s._next_tagged_tables[t][i] = s.tagged_tables[t][i]
+                    s._next_tagged_tables[t * s._cfg_tagged_size + i] = s._state_tagged_tables[t * s._cfg_tagged_size + i]
             for tid in range(s._cfg_num_threads):
-                s._next_ghr[tid] = s.ghr[tid]
-                s._next_path_hist[tid] = s.path_hist[tid]
+                s._next_ghr[tid] = s._state_ghr[tid]
+                s._next_path_hist[tid] = s._state_path_hist[tid]
 
             # 2. Process pending update_hist operation
             if s._pending_update_hist_valid:
@@ -391,13 +392,13 @@ class TAGECL(Component):
             """
             if s.reset:
                 for i in range(s._cfg_base_size):
-                    s.base_table[i] = 0
+                    s._state_base_table[i] = 0
                 for t in range(s._cfg_num_tables):
                     for i in range(s._cfg_tagged_size):
-                        s.tagged_tables[t][i] = s._make_tagged_entry()
+                        s._state_tagged_tables[t * s._cfg_tagged_size + i] = s._make_tagged_entry()
                 for tid in range(s._cfg_num_threads):
-                    s.ghr[tid] = 0
-                    s.path_hist[tid] = 0
+                    s._state_ghr[tid] = 0
+                    s._state_path_hist[tid] = 0
                 # Reset pending flags
                 s._pending_update_hist_valid = False
                 s._pending_train_valid = False
@@ -406,13 +407,13 @@ class TAGECL(Component):
 
             # Commit _next_* → state_*
             for i in range(s._cfg_base_size):
-                s.base_table[i] = s._next_base_table[i]
+                s._state_base_table[i] = s._next_base_table[i]
             for t in range(s._cfg_num_tables):
                 for i in range(s._cfg_tagged_size):
-                    s.tagged_tables[t][i] = s._next_tagged_tables[t][i]
+                    s._state_tagged_tables[t * s._cfg_tagged_size + i] = s._next_tagged_tables[t * s._cfg_tagged_size + i]
             for tid in range(s._cfg_num_threads):
-                s.ghr[tid] = s._next_ghr[tid]
-                s.path_hist[tid] = s._next_path_hist[tid]
+                s._state_ghr[tid] = s._next_ghr[tid]
+                s._state_path_hist[tid] = s._next_path_hist[tid]
 
         s.up_tage = up_tage
 
@@ -444,7 +445,7 @@ class TAGECL(Component):
         shifted_pc = pc >> s.cfg_inst_shift
         hist_len = s.cfg_hist_lengths[table_idx]
         # Fold GHR to cfg_tagged_size bits by XOR-ing chunks
-        folded = s._fold_history(s.ghr[tid], hist_len, s.cfg_tagged_size)
+        folded = s._fold_history(s._state_ghr[tid], hist_len, s.cfg_tagged_size)
         return (shifted_pc ^ folded) % s.cfg_tagged_size
 
     def _compute_tag(s, pc):
@@ -535,7 +536,7 @@ class TAGECL(Component):
             # Train tagged tables
             for t in range(s._cfg_num_tables):
                 idx = s._compute_tagged_index(pc, tid, t)
-                entry = s._next_tagged_tables[t][idx]
+                entry = s._next_tagged_tables[t * s._cfg_tagged_size + idx]
                 if entry.tag == s._compute_tag(pc):
                     ctr = entry.counter
                     if taken:

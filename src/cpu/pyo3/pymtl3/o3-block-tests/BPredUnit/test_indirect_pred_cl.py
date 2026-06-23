@@ -169,8 +169,9 @@ class TestIPredSquash:
         )
         ipred.spec_update_req(spec_req)
         ipred.sim_tick()
+        ipred.sim_tick()  # second tick commits _next_ghr → _state_ghr
         # GHR should now be 1 (was 0, shifted left | 1)
-        assert ipred.ghr[0] == 1
+        assert ipred._state_ghr[0] == 1
 
         # Step 3: Squash — should restore GHR to 0
         squash_req = IPredSquashToReq(
@@ -180,7 +181,8 @@ class TestIPredSquash:
         )
         ipred.squash_to_req(squash_req)
         ipred.sim_tick()
-        assert ipred.ghr[0] == 0
+        ipred.sim_tick()  # second tick commits _next_ghr → _state_ghr
+        assert ipred._state_ghr[0] == 0
 
 
 # ---------------------------------------------------------------------------

@@ -97,3 +97,15 @@ else:
     sys.modules["o3.interfaces"] = _o3_interfaces
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def reset_pymtl3_test_state():
+    """Reset PyMTL3 global state between tests.
+
+    Prevents global state leakage (linecache, random seed, greenlet refs)
+    from causing non-deterministic failures when tests run in a suite.
+    See Pitfall 5 in CL_TEST_DEBUG_PITFALLS.md.
+    """
+    from pymtl3.dsl.Component import Component
+    Component.reset_test_state()

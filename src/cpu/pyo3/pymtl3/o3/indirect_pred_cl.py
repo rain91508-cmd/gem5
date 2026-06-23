@@ -120,55 +120,52 @@ class SimpleIndirectPredictorCL(Component):
         cfg_num_threads=1,
         cfg_hist_depth=64,
     ):
-        s.num_entries = cfg_num_entries
-        s.assoc = cfg_assoc
-        s.tag_bits = cfg_tag_bits
-        s.ghr_width = cfg_ghr_width
-        s.path_hist_width = cfg_path_hist_width
-        s.inst_shift = cfg_inst_shift
-        s.num_threads = cfg_num_threads
-        s.hist_depth = cfg_hist_depth
-        s._cfg_assoc = cfg_assoc
-        s._cfg_num_threads = cfg_num_threads
+        s.cfg_num_entries = cfg_num_entries
+        s.cfg_assoc = cfg_assoc
+        s.cfg_tag_bits = cfg_tag_bits
+        s.cfg_ghr_width = cfg_ghr_width
+        s.cfg_path_hist_width = cfg_path_hist_width
+        s.cfg_inst_shift = cfg_inst_shift
+        s.cfg_num_threads = cfg_num_threads
+        s.cfg_hist_depth = cfg_hist_depth
 
         # Derived parameters
-        s.num_sets = s.num_entries // s.assoc
-        if s.num_sets & (s.num_sets - 1) != 0:
+        s.cfg_num_sets = s.cfg_num_entries // s.cfg_assoc
+        if s.cfg_num_sets & (s.cfg_num_sets - 1) != 0:
             raise ValueError(
-                f"num_sets ({s.num_sets}) must be a power of 2 for AND-mask indexing. "
+                f"num_sets ({s.cfg_num_sets}) must be a power of 2 for AND-mask indexing. "
                 f"Adjust num_entries ({cfg_num_entries}) or assoc ({cfg_assoc})."
             )
-        s.log2_num_sets = (
-            (s.num_sets - 1).bit_length() if s.num_sets > 1 else 0
+        s.cfg_log2_num_sets = (
+            (s.cfg_num_sets - 1).bit_length() if s.cfg_num_sets > 1 else 0
         )
 
-        s._cfg_num_sets = s.num_sets
-        s._cfg_index_mask = s.num_sets - 1
+        s._cfg_index_mask = s.cfg_num_sets - 1
         s._cfg_tag_mask = (1 << cfg_tag_bits) - 1
         s._cfg_ghr_mask = (1 << cfg_ghr_width) - 1
         s._cfg_path_hist_mask = (1 << cfg_path_hist_width) - 1
-        s._cfg_path_mask = s.num_sets - 1  # mask for path history update
+        s._cfg_path_mask = s.cfg_num_sets - 1  # mask for path history update
 
         # --- Internal state ---
         # Target cache: list of sets, each set is a list of ways (dicts)
-        s.target_cache = []
-        for _ in range(s.num_sets):
-            ways = []
-            for _ in range(s.assoc):
-                ways.append(IPredTargetEntry())
-            s.target_cache.append(ways)
+        s._state_target_cache = [0] * (cfg_num_entries // cfg_assoc)
+        for i in range(s.cfg_num_sets):
+            ways = [IPredTargetEntry() for _ in range(s.cfg_assoc)]
+            s._state_target_cache[i] = ways
 
-        # LRU counters per set
-        s.lru = [[0] * s.assoc for _ in range(s.num_sets)]
+        # LRU counters per set (valid permutation: 0, 1, ..., assoc-1 per set)
+        s._state_lru = [list(range(s.cfg_assoc)) for _ in range(s.cfg_num_sets)]
 
         # Per-thread GHR and path history
-        s.ghr = [0] * s.num_threads
-        s.path_hist = [0] * s.num_threads
+        s._state_ghr = [0] * s.cfg_num_threads
+        s._state_path_hist = [0] * s.cfg_num_threads
+        s._next_ghr = [0] * s.cfg_num_threads
+        s._next_path_hist = [0] * s.cfg_num_threads
 
         # Checkpoint SRAM
         s.ckpt_sram = StorageManager(  # cl_check: allow R30
-            cfg_depth=s.hist_depth,
-            cfg_num_threads=s.num_threads,
+            cfg_depth=s.cfg_hist_depth,
+            cfg_num_threads=s.cfg_num_threads,
             cfg_entry_factory=_ckpt_entry,
             cfg_max_allocs_per_cycle=8,
         )
@@ -239,8 +236,8 @@ class SimpleIndirectPredictorCL(Component):
             # Search the set for a matching tag (indexed loop per R23 rule)
             hit = False
             target = 0
-            for way_idx in range(s._cfg_assoc):
-                way = s.target_cache[set_idx][way_idx]
+            for way_idx in range(s.cfg_assoc):
+                way = s._state_target_cache[set_idx][way_idx]
                 if way.valid and way.tag == tag:
                     hit = True
                     target = way.target
@@ -250,7 +247,7 @@ class SimpleIndirectPredictorCL(Component):
             # Use CallerIfcCL interface per R26 rule
             chkpt_idx = s.ckpt_alloc(
                 tid,
-                _make_chkpt_entry(tid, s.ghr[tid], s.path_hist[tid]),
+                _make_chkpt_entry(tid, s._state_ghr[tid], s._state_path_hist[tid]),
             )
 
             return _make_lookup_resp(hit, target, chkpt_idx)
@@ -325,13 +322,33 @@ class SimpleIndirectPredictorCL(Component):
                 return  # reset is handled by dedicated @update_ff
             # Process each pending slot (one per request type)
             if s._pending_spec_update is not None:
-                s._do_spec_update(s._pending_spec_update)
+                tid, new_ghr, new_path_hist = s._do_spec_update(s._pending_spec_update)
+                next_ghr = list(s._state_ghr)
+                next_ghr[tid] = new_ghr
+                s._next_ghr = next_ghr
+                next_path_hist = list(s._state_path_hist)
+                next_path_hist[tid] = new_path_hist
+                s._next_path_hist = next_path_hist
                 s._pending_spec_update = None
             if s._pending_correct is not None:
-                s._do_correct(s._pending_correct)
+                tid, new_ghr, new_path_hist = s._do_correct(s._pending_correct)
+                next_ghr = list(s._state_ghr)
+                next_ghr[tid] = new_ghr
+                s._next_ghr = next_ghr
+                next_path_hist = list(s._state_path_hist)
+                next_path_hist[tid] = new_path_hist
+                s._next_path_hist = next_path_hist
                 s._pending_correct = None
             if s._pending_squash_to is not None:
-                s._do_squash_to(s._pending_squash_to)
+                result = s._do_squash_to(s._pending_squash_to)
+                if result is not None:
+                    tid, new_ghr, new_path_hist = result
+                    next_ghr = list(s._state_ghr)
+                    next_ghr[tid] = new_ghr
+                    s._next_ghr = next_ghr
+                    next_path_hist = list(s._state_path_hist)
+                    next_path_hist[tid] = new_path_hist
+                    s._next_path_hist = next_path_hist
                 s._pending_squash_to = None
             if s._pending_commit is not None:
                 s._do_commit(s._pending_commit)
@@ -364,23 +381,32 @@ class SimpleIndirectPredictorCL(Component):
         def up_ipred_ff():
             if s.reset:
                 # Reset target cache
-                for set_idx in range(s._cfg_num_sets):
-                    for way_idx in range(s._cfg_assoc):
-                        s.target_cache[set_idx][way_idx] = _make_target_entry()
+                s._state_target_cache = [None] * s.cfg_num_sets
+                for set_idx in range(s.cfg_num_sets):
+                    ways = [None] * s.cfg_assoc
+                    for way_idx in range(s.cfg_assoc):
+                        ways[way_idx] = _make_target_entry()
+                    s._state_target_cache[set_idx] = ways
                 # Reset LRU
-                for set_idx in range(s._cfg_num_sets):
-                    for way_idx in range(s._cfg_assoc):
-                        s.lru[set_idx][way_idx] = 0
+                s._state_lru = [None] * s.cfg_num_sets
+                for set_idx in range(s.cfg_num_sets):
+                    s._state_lru[set_idx] = list(range(s.cfg_assoc))
                 # Reset per-thread GHR and path history
-                for tid in range(s._cfg_num_threads):
-                    s.ghr[tid] = 0
-                    s.path_hist[tid] = 0
+                for tid in range(s.cfg_num_threads):
+                    s._state_ghr[tid] = 0
+                    s._state_path_hist[tid] = 0
+                    s._next_ghr[tid] = 0
+                    s._next_path_hist[tid] = 0
                 # Clear pending updates
                 s._pending_spec_update = None
                 s._pending_correct = None
                 s._pending_squash_to = None
                 s._pending_commit = None
-            # else: no state commit needed (next_ variables not used yet)
+            else:
+                # Commit next_ values to state_
+                for tid in range(s.cfg_num_threads):
+                    s._state_ghr[tid] = s._next_ghr[tid]
+                    s._state_path_hist[tid] = s._next_path_hist[tid]
 
         s.up_ipred_ff = up_ipred_ff
 
@@ -406,14 +432,14 @@ class SimpleIndirectPredictorCL(Component):
 
     def _compute_index(s, pc, tid):
         """index = ((pc >> inst_shift) ^ ghr ^ (path_hist & index_mask)) & index_mask"""
-        shifted_pc = pc >> s.inst_shift
+        shifted_pc = pc >> s.cfg_inst_shift
         return (
-            shifted_pc ^ s.ghr[tid] ^ (s.path_hist[tid] & s._cfg_index_mask)
+            shifted_pc ^ s._state_ghr[tid] ^ (s._state_path_hist[tid] & s._cfg_index_mask)
         ) & s._cfg_index_mask
 
     def _compute_tag(s, pc):
         """tag = (pc >> inst_shift) & tag_mask"""
-        return (pc >> s.inst_shift) & s._cfg_tag_mask
+        return (pc >> s.cfg_inst_shift) & s._cfg_tag_mask
 
     # ------------------------------------------------------------------
     # @update_ff implementations
@@ -425,18 +451,17 @@ class SimpleIndirectPredictorCL(Component):
         ghr = (ghr << 1) | (1 if taken else 0), masked to ghr_width
         path_hist = (path_hist << log2_num_sets) | (target & path_mask),
                     masked to path_hist_width
+        Returns (tid, new_ghr, new_path_hist).
         """
         tid = req.iPred_spec_update_tid
         taken = req.iPred_spec_update_taken
         target = req.iPred_spec_update_target
 
-        # Update GHR
-        s.ghr[tid] = ((s.ghr[tid] << 1) | (1 if taken else 0)) & s._cfg_ghr_mask
-
-        # Update path history
-        s.path_hist[tid] = (
-            (s.path_hist[tid] << s.log2_num_sets) | (target & s._cfg_path_mask)
+        new_ghr = ((s._state_ghr[tid] << 1) | (1 if taken else 0)) & s._cfg_ghr_mask
+        new_path_hist = (
+            (s._state_path_hist[tid] << s.cfg_log2_num_sets) | (target & s._cfg_path_mask)
         ) & s._cfg_path_hist_mask
+        return tid, new_ghr, new_path_hist
 
     def _do_correct(s, req):
         """Corrective operation: restore from checkpoint, update histories,
@@ -467,23 +492,21 @@ class SimpleIndirectPredictorCL(Component):
         if req.iPred_correct_taken:
             final_ghr = ((ckpt_ghr << 1) | 1) & s._cfg_ghr_mask
             final_path_hist = (
-                (ckpt_path_hist << s.log2_num_sets)
+                (ckpt_path_hist << s.cfg_log2_num_sets)
                 | (req.iPred_correct_target & s._cfg_path_mask)
             ) & s._cfg_path_hist_mask
         else:
             final_ghr = ckpt_ghr
             final_path_hist = ckpt_path_hist
 
-        s.ghr[tid] = final_ghr
-        s.path_hist[tid] = final_path_hist
-
-        # Step 4: Install correct target in target cache using CURRENT
-        # (post-restore, post-update) GHR and path_hist
+        # Step 4: Install correct target
         pc = req.iPred_correct_pc
         set_idx = s._compute_index(pc, tid)
         tag = s._compute_tag(pc)
 
         s._install_target(set_idx, tag, req.iPred_correct_target)
+
+        return tid, final_ghr, final_path_hist
 
     def _do_squash_to(s, req):
         """Bulk squash: restore GHR+path_hist from checkpoint, invalidate from bb_idx to tail.
@@ -496,9 +519,10 @@ class SimpleIndirectPredictorCL(Component):
             return
         ckpt = s.ckpt_get_by_index(bb_idx)
         if ckpt.valid:
-            s.ghr[tid] = ckpt.ghr
-            s.path_hist[tid] = ckpt.path_hist
+            s.ckpt_squash_to(tid, bb_idx)
+            return tid, ckpt.ghr, ckpt.path_hist
         s.ckpt_squash_to(tid, bb_idx)
+        return None
 
     def _do_commit(s, req):
         """Commit: release checkpoint (no state restoration needed)."""
@@ -515,11 +539,11 @@ class SimpleIndirectPredictorCL(Component):
         If a matching tag exists, update the target.
         Otherwise, find an invalid way or evict the LRU way.
         """
-        ways = s.target_cache[set_idx]
+        ways = s._state_target_cache[set_idx]
 
         # Check for a matching valid entry
         # Parallel scan: OK for small assoc (typically 2-4 ways)
-        for i in range(s._cfg_assoc):
+        for i in range(s.cfg_assoc):
             way = ways[i]
             if way.valid and way.tag == tag:
                 way.target = target
@@ -529,7 +553,7 @@ class SimpleIndirectPredictorCL(Component):
 
         # Find an invalid way
         # Parallel scan: OK for small assoc (typically 2-4 ways)
-        for i in range(s._cfg_assoc):
+        for i in range(s.cfg_assoc):
             way = ways[i]
             if not way.valid:
                 way.valid = True
@@ -550,10 +574,10 @@ class SimpleIndirectPredictorCL(Component):
 
         Parallel scan: OK for small assoc (typically 2-4 ways).
         """
-        s.lru[set_idx][way_idx] = 0
-        for i in range(s._cfg_assoc):
+        s._state_lru[set_idx][way_idx] = 0
+        for i in range(s.cfg_assoc):
             if i != way_idx:
-                s.lru[set_idx][i] += 1
+                s._state_lru[set_idx][i] += 1
 
     def _find_lru(s, set_idx):
         """Find the least recently used way in a set.
@@ -562,8 +586,8 @@ class SimpleIndirectPredictorCL(Component):
         """
         max_lru = -1
         lru_way = 0
-        for i in range(s._cfg_assoc):
-            if s.lru[set_idx][i] > max_lru:
-                max_lru = s.lru[set_idx][i]
+        for i in range(s.cfg_assoc):
+            if s._state_lru[set_idx][i] > max_lru:
+                max_lru = s._state_lru[set_idx][i]
                 lru_way = i
         return lru_way

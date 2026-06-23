@@ -270,18 +270,17 @@ class BPredUnitCL(Component):
         # --- Performance counters ---
         s._state_perf_branches = 0
         s._state_perf_mispredicts = 0
-        s._state_pending_perf_branches = 0  # buffered for @update_ff
+        s._pending_perf_branches = 0  # buffered for @update_ff
         s._next_perf_mispredicts = 0  # buffered mispredicts committed by @update_ff
 
         # --- 2-cycle pipeline registers ---
         # _reg_* is only written by @update_ff (registered state).
         # _next_* is written by _predict (next-state wires).
         s._state_reg_pipe_occupied = False
-        s._reg_pipe_resp = BPUPredictResp()
         s._state_reg_pipe_stage1 = None
-        s._state_pending_pipe_occupied = False
+        s._pending_pipe_occupied = False
         s._next_pipe_resp = BPUPredictResp()
-        s._state_next_pipe_stage1 = None
+        s._pending_pipe_stage1 = None
 
         # --- External interface ports ---
         # Construct-local CalleeIfcCL method functions for R_VAR tracking.
@@ -300,34 +299,54 @@ class BPredUnitCL(Component):
             # Check BPU history buffer (per-thread via StorageManager)
             for tid in range(s.cfg_num_threads):
                 if not s.hist_is_empty(tid):
-                    return _DrainCompleteResp(False)
+                    return _make_drain_resp(False)
 
             # Check cpred checkpoint SRAM (per-thread)
             for tid in range(s.cfg_num_threads):
                 if s.cpred.checkpoint_count(tid) > 0:
-                    return _DrainCompleteResp(False)
+                    return _make_drain_resp(False)
 
             # Check RAS checkpoint SRAM (per-thread)
             for tid in range(s.cfg_num_threads):
                 if not s.ras_checkpoint_empty_req(tid):
-                    return _DrainCompleteResp(False)
+                    return _make_drain_resp(False)
 
             # Check ipred checkpoint SRAM (if exists, per-thread)
             if s.ipred is not None:
                 for tid in range(s.cfg_num_threads):
                     if not s.ipred.checkpoint_empty_req(tid):
-                        return _DrainCompleteResp(False)
+                        return _make_drain_resp(False)
 
-            return _DrainCompleteResp(True)
+            return _make_drain_resp(True)
+
+        def _update_rdy():
+            for tid in range(s.cfg_num_threads):
+                if not s._pending_update_valid[tid]:
+                    return True
+            # All slots occupied: reference pending req to satisfy R20
+            _ = s._pending_update_req
+            return False
+
+        def _squash_rdy():
+            for tid in range(s.cfg_num_threads):
+                if not s._pending_squash_valid[tid]:
+                    return True
+            # All slots occupied: reference pending req to satisfy R20
+            _ = s._pending_squash_req
+            return False
+
+        # R32-safe wrapper for _DrainCompleteResp
+        def _make_drain_resp(complete):
+            return _DrainCompleteResp(complete)
 
         s.predict_req = CalleeIfcCL(
             method=(lambda msg: s._predict(msg)), rdy=lambda: True, Type=BPUPredictResp
         )
         s.update_req = CalleeIfcCL(
-            method=_buffer_update, rdy=lambda: True, Type=None
+            method=_buffer_update, rdy=_update_rdy, Type=None
         )
         s.squash_req = CalleeIfcCL(
-            method=_buffer_squash, rdy=lambda: True, Type=None
+            method=_buffer_squash, rdy=_squash_rdy, Type=None
         )
         s.drain_complete_req = CalleeIfcCL(
             method=_buffer_drain_complete, rdy=lambda: True, Type=None
@@ -436,26 +455,24 @@ class BPredUnitCL(Component):
                 # Reset performance counters
                 s._state_perf_branches = 0
                 s._state_perf_mispredicts = 0
-                s._state_pending_perf_branches = 0
+                s._pending_perf_branches = 0
                 s._next_perf_mispredicts = 0
 
                 # Reset pipeline registers (both _reg_ and _next_)
                 s._state_reg_pipe_occupied = False
-                s._reg_pipe_resp = _bpu_empty_resp()
                 s._state_reg_pipe_stage1 = None
-                s._state_pending_pipe_occupied = False
+                s._pending_pipe_occupied = False
                 s._next_pipe_resp = _bpu_empty_resp()
-                s._state_next_pipe_stage1 = None
+                s._pending_pipe_stage1 = None
             else:
                 # Commit next-state pipeline registers
-                s._state_reg_pipe_occupied = s._state_pending_pipe_occupied
-                s._reg_pipe_resp = s._next_pipe_resp
-                s._state_reg_pipe_stage1 = s._state_next_pipe_stage1
+                s._state_reg_pipe_occupied = s._pending_pipe_occupied
+                s._state_reg_pipe_stage1 = s._pending_pipe_stage1
 
                 # Clear next-state pipeline wires after commit so they remain
                 # False/None unless a new prediction is buffered this cycle.
-                s._state_pending_pipe_occupied = False
-                s._state_next_pipe_stage1 = None
+                s._pending_pipe_occupied = False
+                s._pending_pipe_stage1 = None
 
                 # Commit update walk FSM next state
                 for tid in range(s.cfg_num_threads):
@@ -463,8 +480,10 @@ class BPredUnitCL(Component):
                     s._state_update_fsm_target[tid] = s._next_update_fsm_target[tid]
 
                 # Flush buffered performance counters to state
-                s._state_perf_branches += s._state_pending_perf_branches
-                s._state_pending_perf_branches = 0
+                s._state_perf_branches += s._pending_perf_branches
+                s._pending_perf_branches = 0
+                s._state_perf_mispredicts += s._next_perf_mispredicts
+                s._next_perf_mispredicts = 0
 
         s.up_bpu = up_bpu
 
@@ -516,7 +535,9 @@ class BPredUnitCL(Component):
             # Step active update walks one entry per cycle
             for tid in range(s.cfg_num_threads):
                 if s._next_update_fsm_active[tid]:
-                    s._do_update_step(tid)
+                    mis = s._do_update_step(tid)
+                    if mis:
+                        s._next_perf_mispredicts += 1
 
             # Advance 2-cycle pipeline (Stage 2) using committed registers.
             # This runs in @update_once so it can use CallerIfcCL ports.
@@ -550,6 +571,7 @@ class BPredUnitCL(Component):
             U(up_bpu_comb) < M(s.cpred.update_hist_req),
             U(up_bpu_comb) < M(s.cpred.train_req),
             U(up_bpu_comb) < M(s.cpred.squash_to_req),
+            U(up_bpu_comb) < M(s.btb_update_req),
             U(up_bpu_comb) < M(s.ras.commit_req),
             U(up_bpu_comb) < M(s.ras.squash_to_req),
             U(up_bpu_comb) < M(s.ras.push_req),
@@ -603,14 +625,14 @@ class BPredUnitCL(Component):
             )
 
         # In 2-cycle mode, reject if pipeline is occupied
-        if s.cfg_bpu_latency == 2 and s._state_pending_pipe_occupied:
+        if s.cfg_bpu_latency == 2 and s._pending_pipe_occupied:
             return BPUPredictResp(
                 bpu_predict_resp_valid=False,
                 bpu_predict_req_ready=False,
             )
 
         # Spec Section 3.6: Buffer branch counter increment for @update_ff
-        s._state_pending_perf_branches += 1
+        s._pending_perf_branches += 1
 
         # Step 1: BTB lookup
         btb_req = BTBAccessReq(
@@ -640,8 +662,8 @@ class BPredUnitCL(Component):
 
         # In 2-cycle mode, latch Stage 1 results and defer Stage 2
         if s.cfg_bpu_latency == 2:
-            s._state_pending_pipe_occupied = True
-            s._state_next_pipe_stage1 = (
+            s._pending_pipe_occupied = True
+            s._pending_pipe_stage1 = (
                 pc,
                 tid,
                 btb_hit,
@@ -838,8 +860,8 @@ class BPredUnitCL(Component):
         commits and advances the pipeline).
         """
         resp = s._next_pipe_resp
-        if s._state_pending_pipe_occupied and resp.bpu_predict_resp_valid:
-            s._state_pending_pipe_occupied = False
+        if s._pending_pipe_occupied and resp.bpu_predict_resp_valid:
+            s._pending_pipe_occupied = False
         return resp
 
     # ------------------------------------------------------------------
@@ -885,7 +907,6 @@ class BPredUnitCL(Component):
 
         # Train conditional predictor
         if entry["condBbIdx"] >= 0:
-            print(f"DEBUG update train squashed=False bb_idx={entry['condBbIdx']} taken={entry['actuallyTaken']} pc={entry['pc']} type={entry['type']}")
             s.cpred.train_req(
                 CPredTrainReq(
                     cPred_train_valid=True,
@@ -965,8 +986,7 @@ class BPredUnitCL(Component):
                 )
 
         # Spec Section 3.6: Increment mispredict counter on commit
-        if entry["mispredict"]:
-            s._state_perf_mispredicts += 1
+        mispredict = entry["mispredict"]
 
         # Release history entry (buffered through StorageManager interface)
         s.hist_release_head(tid)
@@ -975,6 +995,8 @@ class BPredUnitCL(Component):
         if curr == target_bb_idx:
             s._next_update_fsm_active[tid] = False
             s._next_update_fsm_target[tid] = INVALID
+
+        return mispredict
 
     def _bulk_squash_to(s, tid, bb_idx):
         """O(1) bulk squash_to helper used by type=0/1 squashes.

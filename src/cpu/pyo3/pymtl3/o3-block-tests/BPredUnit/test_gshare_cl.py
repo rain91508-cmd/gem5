@@ -60,7 +60,7 @@ class TestGshareLookup:
         g = make_gshare()
         # Train counter at index for PC=0x100 to taken multiple times
         idx = ((0x100 >> 2) ^ 0) % 16
-        g.counters[idx] = 2
+        g._state_counters[idx] = 2
         req = CPredLookupReq(
             cPred_lookup_req_valid=True,
             cPred_lookup_pc=0x100,
@@ -120,7 +120,7 @@ class TestGshareUpdateHist:
         g.sim_tick()  # @update_once processes pending → _next_ghr
         g.sim_tick()  # @update_ff commits _next_ghr → state
         # GHR was 0, shifted left | 1 = 1
-        assert g.ghr[0] == 1
+        assert g._state_ghr[0] == 1
 
     def test_update_hist_shifts_ghr_not_taken(self):
         """On not-taken, GHR shifts left by 1 and LSB is set to 0."""
@@ -128,7 +128,7 @@ class TestGshareUpdateHist:
         # Set GHR to something non-zero first
         # Must set both state and _next for 5-layer pattern
         # (@update_ff overwrites state with _next before @update_once runs)
-        g.ghr[0] = 0b1010
+        g._state_ghr[0] = 0b1010
         g._next_ghr[0] = 0b1010
         req = CPredUpdateHistReq(
             cPred_update_hist_valid=True,
@@ -140,14 +140,14 @@ class TestGshareUpdateHist:
         g.sim_tick()  # @update_once processes pending → _next_ghr
         g.sim_tick()  # @update_ff commits _next_ghr → state
         # GHR was 0b1010, shifted left = 0b10100, masked to 4 bits = 0b0100
-        assert g.ghr[0] == 0b0100
+        assert g._state_ghr[0] == 0b0100
 
     def test_update_hist_masks_ghr_width(self):
         """GHR is masked to ghr_width bits after shift."""
         g = make_gshare(ghr_width=4)
         # Set GHR to max value
         # Must set both state and _next for 5-layer pattern
-        g.ghr[0] = 0b1111
+        g._state_ghr[0] = 0b1111
         g._next_ghr[0] = 0b1111
         req = CPredUpdateHistReq(
             cPred_update_hist_valid=True,
@@ -159,7 +159,7 @@ class TestGshareUpdateHist:
         g.sim_tick()  # @update_once processes pending → _next_ghr
         g.sim_tick()  # @update_ff commits _next_ghr → state
         # GHR was 0b1111, shifted left = 0b11110, | 1 = 0b11111, masked to 4 bits = 0b1111
-        assert g.ghr[0] == 0b1111
+        assert g._state_ghr[0] == 0b1111
 
 
 # ---------------------------------------------------------------------------
@@ -174,7 +174,7 @@ class TestGshareTrain:
         """On taken, counter is incremented (capped at 3)."""
         g = make_gshare()
         idx = ((0x100 >> 2) ^ 0) % 16
-        assert g.counters[idx] == 0
+        assert g._state_counters[idx] == 0
         req = CPredTrainReq(
             cPred_train_valid=True,
             cPred_train_pc=0x100,
@@ -184,14 +184,14 @@ class TestGshareTrain:
         g.train_req(req)
         g.sim_tick()  # @update_once processes pending → _next_counters
         g.sim_tick()  # @update_ff commits _next_counters → state
-        assert g.counters[idx] == 1
+        assert g._state_counters[idx] == 1
 
     def test_train_decrements_counter_on_not_taken(self):
         """On not-taken, counter is decremented (floored at 0)."""
         g = make_gshare()
         idx = ((0x100 >> 2) ^ 0) % 16
         # Must set both state and _next for 5-layer pattern
-        g.counters[idx] = 2
+        g._state_counters[idx] = 2
         g._next_counters[idx] = 2
         req = CPredTrainReq(
             cPred_train_valid=True,
@@ -202,7 +202,7 @@ class TestGshareTrain:
         g.train_req(req)
         g.sim_tick()  # @update_once processes pending → _next_counters
         g.sim_tick()  # @update_ff commits _next_counters → state
-        assert g.counters[idx] == 1
+        assert g._state_counters[idx] == 1
 
     def test_train_consumes_checkpoint(self):
         """Training consumes (releases) the checkpoint at bb_idx."""
@@ -258,7 +258,7 @@ class TestGshareSquash:
 
         # Mutate GHR speculatively
         # Must set both state and _next for 5-layer pattern
-        g.ghr[0] = 0b1111
+        g._state_ghr[0] = 0b1111
         g._next_ghr[0] = 0b1111
 
         # Squash should restore GHR from checkpoint
@@ -270,7 +270,7 @@ class TestGshareSquash:
         g.squash_to_req(squash_req)
         g.sim_tick()  # @update_once processes squash → _next_ghr, _next_chkpt
         g.sim_tick()  # @update_ff commits _next_* → state
-        assert g.ghr[0] == 0
+        assert g._state_ghr[0] == 0
 
     def test_squash_releases_checkpoint(self):
         """Squash keeps the anchor entry; younger entries are released."""
@@ -320,7 +320,7 @@ class TestGshareTrainSquashed:
         idx = resp.cPred_lookup_bb_idx
         # Speculatively update GHR to 0xFF
         # Must set both state and _next for 5-layer pattern
-        gshare.ghr[0] = 0xFF
+        gshare._state_ghr[0] = 0xFF
         gshare._next_ghr[0] = 0xFF
         # Train with squashed=True (corrective squash)
         gshare.train_req(
@@ -338,7 +338,7 @@ class TestGshareTrainSquashed:
         gshare.sim_tick()  # @update_ff commits _next_ghr → state
         # GHR should be restored from checkpoint (0) then updated with correct direction
         # After restore: GHR=0, after replay taken: GHR = (0 << 1) | 1 = 1
-        assert gshare.ghr[0] == 1
+        assert gshare._state_ghr[0] == 1
 
     def test_train_squashed_not_taken_replays_direction(self):
         """Train with squashed=True and not-taken: GHR restored then shifted with 0."""
@@ -352,7 +352,7 @@ class TestGshareTrainSquashed:
         )
         idx = resp.cPred_lookup_bb_idx
         # Must set both state and _next for 5-layer pattern
-        gshare.ghr[0] = 0xFF
+        gshare._state_ghr[0] = 0xFF
         gshare._next_ghr[0] = 0xFF
         gshare.train_req(
             CPredTrainReq(
@@ -368,7 +368,7 @@ class TestGshareTrainSquashed:
         gshare.sim_tick()  # @update_once processes train → _next_ghr
         gshare.sim_tick()  # @update_ff commits _next_ghr → state
         # After restore: GHR=0, after replay not-taken: GHR = (0 << 1) | 0 = 0
-        assert gshare.ghr[0] == 0
+        assert gshare._state_ghr[0] == 0
 
     def test_train_squashed_does_not_update_counter(self):
         """Spec Section 3.8.2: Train with squash=True does NOT update counter tables."""
@@ -383,8 +383,8 @@ class TestGshareTrainSquashed:
         )
         idx = resp.cPred_lookup_bb_idx
         # Record counter value before squashed train
-        counter_idx = gshare._compute_index(0x100, gshare.ghr[0])
-        counter_before = gshare.counters[counter_idx]
+        counter_idx = gshare._compute_index(0x100, gshare._state_ghr[0])
+        counter_before = gshare._state_counters[counter_idx]
         # Train with squashed=True (corrective squash) — should NOT update counter
         gshare.train_req(
             CPredTrainReq(
@@ -400,7 +400,7 @@ class TestGshareTrainSquashed:
         gshare.sim_tick()  # @update_once processes train → _next_counters
         gshare.sim_tick()  # @update_ff commits _next_counters → state
         # Counter should NOT have changed
-        assert gshare.counters[counter_idx] == counter_before
+        assert gshare._state_counters[counter_idx] == counter_before
 
     def test_train_squashed_releases_checkpoint(self):
         """Train with squashed=True keeps the anchor checkpoint (squash_to semantics)."""
