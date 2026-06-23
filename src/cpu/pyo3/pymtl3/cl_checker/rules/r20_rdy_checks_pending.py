@@ -120,7 +120,7 @@ class R20RdyChecksPending(BaseRule):
                 # rdy is a named function: check if function body references the var
                 if callee.rdy_func_name and callee.rdy_func_name in comp.local_methods:
                     rdy_func_node, _ = comp.local_methods[callee.rdy_func_name]
-                    if not func_references_var(rdy_func_node, var):
+                    if not func_references_var(rdy_func_node, var, comp.all_construct_funcs):
                         if is_suppressed(source_lines, line, "R20"):
                             continue
                         violations.append(Violation(

@@ -145,6 +145,18 @@ def _get_s_attr_name(node: ast.AST) -> Optional[str]:
     return None
 
 
+def _get_s_subscript_base(target: ast.AST) -> Optional[str]:
+    """Walk nested Subscript nodes to find the base `s.XXX` attribute.
+
+    Handles `s.entries[i]`, `s.entries[i][j]`, `s.entries[i][j][k]`, etc.
+    Returns the attribute name (e.g. "entries") or None.
+    """
+    current = target
+    while isinstance(current, ast.Subscript):
+        current = current.value
+    return _get_s_attr_name(current)
+
+
 def _get_call_func_name(node: ast.Call) -> Optional[str]:
     """Get the simple name of a call's function. E.g. s.foo() -> 'foo'."""
     if isinstance(node.func, ast.Attribute):
@@ -206,9 +218,9 @@ def extract_writes(body: ast.AST) -> List[SignalAccess]:
             attr_name = _get_s_attr_name(target)
             if attr_name:
                 writes.append(SignalAccess(attr_name, line, col))
-            # s.XXX[idx] = ...
+            # s.XXX[idx] = ... or s.XXX[i][j] = ...
             if isinstance(target, ast.Subscript):
-                attr_name = _get_s_attr_name(target.value)
+                attr_name = _get_s_subscript_base(target)
                 if attr_name:
                     writes.append(SignalAccess(attr_name, line, col))
             # s.XXX.y = ... (nested attribute write)
@@ -221,21 +233,53 @@ def extract_writes(body: ast.AST) -> List[SignalAccess]:
     return writes
 
 
-def _is_cleared_value(node: ast.expr) -> bool:
-    """Check if an AST node represents a cleared value (None or 0).
+def _is_cleared_value(node: ast.expr, init_node: Optional[ast.expr] = None) -> bool:
+    """Check if an AST node represents a cleared value.
 
-    For pending counters/variables, both None and 0 are valid "cleared" states.
+    A cleared value is:
+    - None or 0 literal
+    - The construct's initial value (if init_node is provided and matches)
     """
     if isinstance(node, ast.Constant):
-        return node.value is None or node.value == 0
+        if node.value is None or node.value == 0:
+            return True
+    if init_node is not None and ast_literal_equal(node, init_node):
+        return True
+    # Also check against the array element initial value (for subscript writes)
+    if init_node is not None:
+        elem_init = _extract_array_element_init(init_node)
+        if elem_init is not None and ast_literal_equal(node, elem_init):
+            return True
     return False
 
 
-def extract_writes_with_values(body: ast.AST) -> List[Tuple[str, int, bool]]:
+def _extract_array_element_init(node: ast.expr) -> Optional[ast.expr]:
+    """Extract the element initial value from an array initializer.
+
+    Handles:
+    - [val] * N  → BinOp(List([val]), Mult, ...)  → val
+    - [val]      → List([val])                     → val
+    - [v1, v2]   → List([v1, v2, ...])             → v1 (first element)
+    """
+    # [val] * N
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        if isinstance(node.left, (ast.List, ast.Tuple)) and len(node.left.elts) == 1:
+            return node.left.elts[0]
+    # [val] or [v1, v2, ...]
+    if isinstance(node, (ast.List, ast.Tuple)) and node.elts:
+        return node.elts[0]
+    return None
+
+
+def extract_writes_with_values(
+    body: ast.AST,
+    initial_values: Optional[Dict[str, ast.expr]] = None
+) -> List[Tuple[str, int, bool]]:
     """Extract all s.XXX write targets with a flag indicating if RHS is a cleared value.
 
     Returns list of (attr_name, line, is_cleared) tuples.
-    is_cleared is True if the RHS is None or 0.
+    is_cleared is True if the RHS is None, 0, or matches the variable's initial_value
+    from the optional initial_values dict.
     """
     writes = []
 
@@ -245,24 +289,26 @@ def extract_writes_with_values(body: ast.AST) -> List[Tuple[str, int, bool]]:
                 self._check_target(target, node.lineno, node.col_offset, node.value)
 
         def visit_AugAssign(self, node):
-            # AugAssign can't be a cleared assignment (e.g., s.x += None is invalid)
             self._check_target(node.target, node.lineno, node.col_offset, None)
             self.generic_visit(node)
 
         def _check_target(self, target, line, col, value):
             attr_name = _get_s_attr_name(target)
             if attr_name:
-                is_cleared = _is_cleared_value(value) if value else False
+                init_node = initial_values.get(attr_name) if initial_values else None
+                is_cleared = _is_cleared_value(value, init_node) if value else False
                 writes.append((attr_name, line, is_cleared))
             if isinstance(target, ast.Subscript):
-                attr_name = _get_s_attr_name(target.value)
+                attr_name = _get_s_subscript_base(target)
                 if attr_name:
-                    is_cleared = _is_cleared_value(value) if value else False
+                    init_node = initial_values.get(attr_name) if initial_values else None
+                    is_cleared = _is_cleared_value(value, init_node) if value else False
                     writes.append((attr_name, line, is_cleared))
             if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Attribute):
                 outer = _get_s_attr_name(target.value)
                 if outer:
-                    is_cleared = _is_cleared_value(value) if value else False
+                    init_node = initial_values.get(outer) if initial_values else None
+                    is_cleared = _is_cleared_value(value, init_node) if value else False
                     writes.append((outer, line, is_cleared))
 
     WriteVisitor().visit(body)
@@ -366,6 +412,7 @@ def extract_local_calls(body: ast.AST) -> List[Tuple[str, int]]:
 def extract_all_writes_recursive(
     func_node: ast.AST,
     all_funcs: Dict[str, ast.FunctionDef],
+    initial_values: Optional[Dict[str, ast.expr]] = None,
     visited: Optional[Set[str]] = None
 ) -> List[Tuple[str, int, bool]]:
     """Extract all s.XXX writes from a function and its called helpers recursively.
@@ -373,10 +420,11 @@ def extract_all_writes_recursive(
     Args:
         func_node: The starting function to analyze
         all_funcs: Dict mapping function names to their AST nodes (from construct)
+        initial_values: Optional dict of var_name -> init_node for clear-value detection
         visited: Set of already-visited function names (for cycle detection)
 
     Returns:
-        List of (attr_name, line, is_none) tuples for all writes found
+        List of (attr_name, line, is_cleared) tuples for all writes found
     """
     if visited is None:
         visited = set()
@@ -390,7 +438,7 @@ def extract_all_writes_recursive(
         visited.add(func_name)
 
         # Extract writes from this function
-        writes = extract_writes_with_values(node)
+        writes = extract_writes_with_values(node, initial_values)
         all_writes.extend(writes)
 
         # Find and traverse calls to other local functions
@@ -1048,8 +1096,21 @@ def lambda_references_var(lambda_node: ast.Lambda, var_name: str) -> bool:
     return found
 
 
-def func_references_var(func_node: ast.FunctionDef, var_name: str) -> bool:
-    """Check if a function body references s.<var_name>."""
+def func_references_var(
+    func_node: ast.FunctionDef,
+    var_name: str,
+    all_funcs: Optional[Dict[str, ast.FunctionDef]] = None,
+    visited: Optional[Set[str]] = None
+) -> bool:
+    """Check if a function body references s.<var_name>.
+
+    If all_funcs is provided, also checks called helper functions recursively.
+    """
+    if all_funcs is None:
+        all_funcs = {}
+    if visited is None:
+        visited = set()
+
     found = False
 
     class Visitor(ast.NodeVisitor):
@@ -1059,6 +1120,26 @@ def func_references_var(func_node: ast.FunctionDef, var_name: str) -> bool:
             attr = _get_s_attr_name(node)
             if attr == var_name or attr == f"_{var_name}":
                 found = True
+            self.generic_visit(node)
+
+        def visit_Call(self, node):
+            nonlocal found
+            # Follow calls to local functions
+            if isinstance(node.func, ast.Name):
+                callee_name = node.func.id
+                if callee_name in all_funcs and callee_name not in visited:
+                    visited.add(callee_name)
+                    callee_node = all_funcs[callee_name]
+                    if func_references_var(callee_node, var_name, all_funcs, visited):
+                        found = True
+            elif isinstance(node.func, ast.Attribute):
+                if isinstance(node.func.value, ast.Name) and node.func.value.id == "s":
+                    callee_name = node.func.attr
+                    if callee_name in all_funcs and callee_name not in visited:
+                        visited.add(callee_name)
+                        callee_node = all_funcs[callee_name]
+                        if func_references_var(callee_node, var_name, all_funcs, visited):
+                            found = True
             self.generic_visit(node)
 
     Visitor().visit(func_node)
@@ -1114,6 +1195,260 @@ def contains_non_range_for(node: ast.AST) -> List[Tuple[int, str]]:
 
     Visitor().visit(node)
     return results
+
+
+# ---------------------------------------------------------------------------
+# AST literal comparison
+# ---------------------------------------------------------------------------
+
+def ast_literal_equal(node_a: ast.expr, node_b: ast.expr) -> bool:
+    """Compare two AST expression nodes for literal value equality.
+
+    Handles:
+    - Constants (int, bool, None, str)
+    - Lists/tuples of literals (recursive)
+    - Name references (must match exactly)
+    - UnaryOp (-N)
+    """
+    if type(node_a) != type(node_b):
+        return False
+
+    if isinstance(node_a, ast.Constant):
+        return isinstance(node_b, ast.Constant) and node_a.value == node_b.value
+
+    if isinstance(node_a, ast.List):
+        return (isinstance(node_b, ast.List)
+                and len(node_a.elts) == len(node_b.elts)
+                and all(ast_literal_equal(a, b) for a, b in zip(node_a.elts, node_b.elts)))
+
+    if isinstance(node_a, ast.Tuple):
+        return (isinstance(node_b, ast.Tuple)
+                and len(node_a.elts) == len(node_b.elts)
+                and all(ast_literal_equal(a, b) for a, b in zip(node_a.elts, node_b.elts)))
+
+    if isinstance(node_a, ast.Name):
+        return isinstance(node_b, ast.Name) and node_a.id == node_b.id
+
+    if isinstance(node_a, ast.Attribute):
+        return (isinstance(node_b, ast.Attribute)
+                and node_a.attr == node_b.attr
+                and ast_literal_equal(node_a.value, node_b.value))
+
+    if isinstance(node_a, ast.UnaryOp):
+        if isinstance(node_a.op, ast.USub):
+            return (isinstance(node_b, ast.UnaryOp)
+                    and isinstance(node_b.op, ast.USub)
+                    and ast_literal_equal(node_a.operand, node_b.operand))
+        if isinstance(node_a.op, ast.Not):
+            return (isinstance(node_b, ast.UnaryOp)
+                    and isinstance(node_b.op, ast.Not)
+                    and ast_literal_equal(node_a.operand, node_b.operand))
+
+    # BinOp/Call support lets reset expressions like `[None] * (cfg_n // cfg_a)`
+    # or helper calls (`_make_state_entries()`) match their construct initializers.
+    if isinstance(node_a, ast.BinOp):
+        return (isinstance(node_b, ast.BinOp)
+                and type(node_a.op) == type(node_b.op)
+                and ast_literal_equal(node_a.left, node_b.left)
+                and ast_literal_equal(node_a.right, node_b.right))
+
+    if isinstance(node_a, ast.Call):
+        return (isinstance(node_b, ast.Call)
+                and ast_literal_equal(node_a.func, node_b.func)
+                and len(node_a.args) == len(node_b.args)
+                and all(ast_literal_equal(a, b) for a, b in zip(node_a.args, node_b.args))
+                and len(node_a.keywords) == len(node_b.keywords)
+                and all(ka.arg == kb.arg
+                         and ast_literal_equal(ka.value, kb.value)
+                         for ka, kb in zip(node_a.keywords, node_b.keywords)))
+
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Reset / non-reset write extraction
+# ---------------------------------------------------------------------------
+
+def extract_reset_writes_values(func_node: ast.FunctionDef) -> List[Tuple[str, int, ast.expr]]:
+    """Extract variable names and their RHS from @update_ff's 'if s.reset:' branch.
+
+    Returns list of (attr_name, line, rhs_node) for writes in the reset branch.
+    Used by R17 to verify reset values match construct initial values.
+    """
+    writes = []
+
+    for stmt in func_node.body:
+        if isinstance(stmt, ast.If) and _is_attribute_s(stmt.test, "reset"):
+            # Collect all assignments from the reset branch
+            for inner in ast.walk(stmt):
+                if isinstance(inner, ast.Assign):
+                    for target in inner.targets:
+                        attr_name = _get_s_attr_name(target)
+                        if attr_name:
+                            writes.append((attr_name, inner.lineno, inner.value))
+                        if isinstance(target, ast.Subscript):
+                            attr_name = _get_s_subscript_base(target)
+                            if attr_name:
+                                writes.append((attr_name, inner.lineno, inner.value))
+
+    return writes
+
+
+# ---------------------------------------------------------------------------
+# Construct initializer validation (R_FV12)
+# ---------------------------------------------------------------------------
+
+def is_valid_initializer(node: ast.expr, cfg_params: Set[str]) -> bool:
+    """Check if an AST node is a valid construct initializer.
+
+    Valid initializers (fv-strict):
+    - Literal constants (int, bool, None, str, float)
+    - cfg_ parameter names (plain Name references)
+    - Lists/tuples where all elements are valid
+    - Unary ops (-N, not X) on valid operands
+    - Binary ops (+, -, <<, *, etc.) on valid operands
+    - s.XXX references where XXX is NOT a pending_/next_/state_ variable
+      (i.e. class constants like s.INVALID are allowed)
+
+    Invalid:
+    - Method/function calls
+    - References to mutable state variables (s._pending_*, s._next_*, s._state_*)
+    """
+    # Constant literal
+    if isinstance(node, ast.Constant):
+        return True
+
+    # cfg parameter name
+    if isinstance(node, ast.Name):
+        return node.id in cfg_params
+
+    # List/Tuple — all elements must be valid
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return all(is_valid_initializer(elt, cfg_params) for elt in node.elts)
+
+    # UnaryOp: -N, not X
+    if isinstance(node, ast.UnaryOp):
+        return is_valid_initializer(node.operand, cfg_params)
+
+    # BinOp: arithmetic on valid operands (covers [val]*N, 1<<n, cfg-1, etc.)
+    if isinstance(node, ast.BinOp):
+        return (is_valid_initializer(node.left, cfg_params)
+                and is_valid_initializer(node.right, cfg_params))
+
+    # s.XXX — allow if NOT a mutable tracked variable
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "s":
+        base = node.attr.lstrip("_")
+        if base.startswith("pending_") or base.startswith("next_") or base.startswith("state_"):
+            return False  # mutable variable
+        return True  # class constant (s.INVALID, s.MAX_ENTRIES, etc.)
+
+    # Everything else is invalid
+    return False
+
+
+def extract_non_reset_writes(
+    func_node: ast.FunctionDef,
+    initial_values: Optional[Dict[str, ast.expr]] = None
+) -> List[Tuple[str, int, bool]]:
+    """Extract writes from @update_ff excluding the 'if s.reset:' branch.
+
+    Returns list of (attr_name, line, is_cleared) tuples from:
+    - else branch of 'if s.reset:'
+    - Any statements outside 'if s.reset:'
+
+    is_cleared takes initial_values into account if provided.
+    """
+    writes = []
+
+    for stmt in func_node.body:
+        if isinstance(stmt, ast.If):
+            if _is_attribute_s(stmt.test, "reset"):
+                if stmt.orelse:
+                    for else_stmt in stmt.orelse:
+                        writes.extend(extract_writes_with_values(else_stmt, initial_values))
+            else:
+                writes.extend(extract_writes_with_values(stmt, initial_values))
+        else:
+            writes.extend(extract_writes_with_values(stmt, initial_values))
+
+    return writes
+
+
+def extract_all_non_reset_writes_recursive(
+    func_node: ast.AST,
+    all_funcs: Dict[str, ast.FunctionDef],
+    initial_values: Optional[Dict[str, ast.expr]] = None,
+    visited: Optional[Set[str]] = None
+) -> List[Tuple[str, int, bool]]:
+    """Extract all s.XXX writes from @update_ff (excluding reset) and helpers.
+
+    Like extract_all_writes_recursive but skips 'if s.reset:' branches.
+    Used by _build_usage_map for @update_ff write tracking.
+    """
+    if visited is None:
+        visited = set()
+
+    all_writes = []
+
+    def traverse(node: ast.AST, func_name: str):
+        if func_name in visited:
+            return
+        visited.add(func_name)
+
+        if isinstance(node, ast.FunctionDef):
+            writes = extract_non_reset_writes(node, initial_values)
+        else:
+            writes = extract_writes_with_values(node, initial_values)
+        all_writes.extend(writes)
+
+        local_calls = extract_local_calls(node)
+        for callee_name, _ in local_calls:
+            if callee_name in all_funcs:
+                traverse(all_funcs[callee_name], callee_name)
+
+    traverse(func_node, getattr(func_node, 'name', '<anonymous>'))
+    return all_writes
+
+
+# ---------------------------------------------------------------------------
+# Name collision detection
+# ---------------------------------------------------------------------------
+
+def detect_name_collisions(variables: Dict[str, VarInfo]) -> List[Tuple[str, str, int]]:
+    """Detect variable pairs that differ only by a leading underscore.
+
+    Returns list of (name1, name2, line) where name1 and name2 collide.
+    """
+    collisions = []
+    seen_base = {}
+
+    for name, info in variables.items():
+        base = info.base_name
+        if base in seen_base:
+            prev_name, prev_line = seen_base[base]
+            collisions.append((prev_name, name, prev_line))
+        else:
+            seen_base[base] = (name, info.line)
+
+    return collisions
+
+
+# ---------------------------------------------------------------------------
+# Extended clear-value check
+# ---------------------------------------------------------------------------
+
+def is_cleared_or_initial(node: ast.expr, init_node: Optional[ast.expr]) -> bool:
+    """Check if an AST value node represents a cleared or initial value.
+
+    Returns True if the RHS is:
+    - None or 0 literal
+    - Equal to the construct's initial value (if provided)
+    """
+    if _is_cleared_value(node):
+        return True
+    if init_node is not None and ast_literal_equal(node, init_node):
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------

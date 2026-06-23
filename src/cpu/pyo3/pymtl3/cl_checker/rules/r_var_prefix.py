@@ -1,15 +1,17 @@
 """R_VAR: Variables must have pending_/next_/state_ prefix."""
 
 import ast
-from typing import List, Set
+from typing import Dict, List, Set, Tuple
 
 from . import Rule as BaseRule
 from ..violations import Violation
 from ..ast_utils import (
     ComponentInfo,
-    extract_writes,
+    extract_all_writes_recursive,
+    extract_all_non_reset_writes_recursive,
     classify_prefix,
     is_suppressed,
+    detect_name_collisions,
 )
 
 
@@ -22,15 +24,34 @@ class RVarPrefix(BaseRule):
     - state_*: Written only by @update_ff
     - cfg_*/_cfg_*: Configuration values (assigned from params, never modified)
 
-    Variables without a recognized prefix should be renamed.
-    If a variable is assigned only from parameters and never modified,
-    it could be a config variable with cfg_/_cfg_ prefix instead.
+    Checks:
+    1. Every variable must have a recognized prefix
+    2. Name collisions: variables differing only by leading underscore
+    3. Multiple write contexts → error (with pending_ clear exception)
+    4. Prefix-usage mismatch → error
     """
 
     def check(self, comp: ComponentInfo, source_lines: List[str]) -> List[Violation]:
         violations = []
 
-        # Build usage map: for each variable, track which contexts write to it
+        # 1. Name collision detection
+        collisions = detect_name_collisions(comp.variables)
+        for name1, name2, line in collisions:
+            if not is_suppressed(source_lines, line, "R_VAR"):
+                violations.append(Violation(
+                    rule="R_VAR",
+                    severity="error",
+                    message=(
+                        f"Name collision: 's.{name1}' and 's.{name2}' differ only "
+                        f"by a leading underscore. This is ambiguous and must be "
+                        f"resolved. Rename one of them."
+                    ),
+                    file=comp.file,
+                    line=line,
+                    col=0,
+                ))
+
+        # 2. Build usage map: which contexts write to each variable
         usage_map = self._build_usage_map(comp)
 
         # Collect parameters for config check
@@ -59,8 +80,9 @@ class RVarPrefix(BaseRule):
                 continue
 
             # Determine suggested prefix based on usage
-            usage = usage_map.get(var_name, set())
-            suggested_prefix = self._suggest_prefix(usage)
+            raw_usage = usage_map.get(var_name, set())
+            contexts = self._extract_contexts(raw_usage)
+            suggested_prefix = self._suggest_prefix(contexts)
             base_name = var_info.base_name
 
             # Check if this could be a config variable
@@ -73,11 +95,10 @@ class RVarPrefix(BaseRule):
                 )
 
             # Build usage description
-            usage_desc = ", ".join(sorted(usage)) if usage else "unknown"
+            usage_desc = ", ".join(sorted(contexts)) if contexts else "unknown"
 
             # Build message with appropriate guidance
-            if usage:
-                # Known usage → single targeted suggestion
+            if contexts:
                 message = (
                     f"Variable 's.{var_name}' lacks a recognized prefix "
                     f"(pending_/next_/state_). Based on usage ({usage_desc}), "
@@ -86,7 +107,6 @@ class RVarPrefix(BaseRule):
                     f"intentional."
                 )
             else:
-                # Unknown usage → list all options with judgement criteria
                 options = (
                     f"  pending_* : Written in CalleeIfcCL methods (buffered request data)\n"
                     f"  next_*    : Written in @update_once (next-state values, "
@@ -131,14 +151,7 @@ class RVarPrefix(BaseRule):
     def _is_likely_config(
         self, var_name: str, comp: ComponentInfo, params: Set[str]
     ) -> bool:
-        """Check if a variable looks like a config variable.
-
-        Config variables are:
-        1. Only assigned at top-level in construct()
-        2. RHS only uses parameters or constants
-        3. Never modified elsewhere
-        """
-        # Find construct function
+        """Check if a variable looks like a config variable."""
         construct_func = None
         for item in comp.node.body:
             if isinstance(item, ast.FunctionDef) and item.name == "construct":
@@ -148,39 +161,31 @@ class RVarPrefix(BaseRule):
         if not construct_func:
             return False
 
-        # Check for top-level assignment
         found_assignment = False
         for stmt in construct_func.body:
             if self._is_simple_assignment_to(stmt, var_name):
                 found_assignment = True
-                # Check if RHS uses only params/constants
                 if not self._uses_only_params_or_constants(stmt, params):
                     return False
             elif self._assigns_to(stmt, var_name):
-                # Assignment inside control flow - not config
                 return False
 
         if not found_assignment:
             return False
 
-        # Check for any modifications in update blocks
         for func_node in comp.update_ff_funcs:
             if self._assigns_to_func(func_node, var_name):
                 return False
-
         for func_node in comp.update_once_funcs:
             if self._assigns_to_func(func_node, var_name):
                 return False
-
         for method_name, (func_node, callee_port) in comp.local_methods.items():
             if callee_port != "":
                 if self._assigns_to_func(func_node, var_name):
                     return False
-
         return True
 
     def _is_simple_assignment_to(self, stmt: ast.stmt, var_name: str) -> bool:
-        """Check if stmt is a simple 's.var = ...' at top level."""
         if isinstance(stmt, ast.Assign):
             for target in stmt.targets:
                 if isinstance(target, ast.Attribute):
@@ -191,7 +196,6 @@ class RVarPrefix(BaseRule):
         return False
 
     def _assigns_to(self, stmt: ast.stmt, var_name: str) -> bool:
-        """Check if stmt or its children assign to s.var_name."""
         for node in ast.walk(stmt):
             if isinstance(node, ast.Assign):
                 for target in node.targets:
@@ -210,14 +214,12 @@ class RVarPrefix(BaseRule):
         return False
 
     def _assigns_to_func(self, func_node: ast.FunctionDef, var_name: str) -> bool:
-        """Check if func_node assigns to s.var_name."""
         for stmt in func_node.body:
             if self._assigns_to(stmt, var_name):
                 return True
         return False
 
     def _uses_only_params_or_constants(self, stmt: ast.stmt, params: Set[str]) -> bool:
-        """Check if assignment's RHS only uses params or constants."""
         if isinstance(stmt, ast.Assign):
             for node in ast.walk(stmt.value):
                 if isinstance(node, ast.Name):
@@ -225,50 +227,78 @@ class RVarPrefix(BaseRule):
                         return False
         return True
 
-    def _build_usage_map(self, comp: ComponentInfo) -> dict:
-        """Build a map of variable name -> set of usage contexts.
+    def _build_usage_map(self, comp: ComponentInfo) -> Dict[str, Set[Tuple[str, int]]]:
+        """Build a map of variable name -> set of (context, line) tuples.
+
+        Uses recursive write discovery. Reset-branch writes in @update_ff
+        are excluded. Clear writes to pending_* variables in @update_ff
+        else-branch are also excluded (they are reset/clear, not data flow).
 
         Contexts: "update_ff", "update_once", "callee_method"
         """
-        usage_map = {}
+        usage_map: Dict[str, Set[Tuple[str, int]]] = {}
 
-        # @update_ff writes
+        # Build initial values dict from component variables
+        init_values: Dict[str, ast.expr] = {}
+        for name, info in comp.variables.items():
+            init_values[name] = info.init_node
+
+        def _recursive_update_ff_entries(func_node):
+            """Extract (name, line, is_cleared) from @update_ff excluding reset branch."""
+            writes = extract_all_non_reset_writes_recursive(
+                func_node, comp.all_construct_funcs, init_values)
+            return {(name, line, is_cleared) for name, line, is_cleared in writes}
+
+        def _recursive_write_entries(func_node):
+            """Extract (name, line, is_cleared) recursively through helpers."""
+            writes = extract_all_writes_recursive(
+                func_node, comp.all_construct_funcs, init_values)
+            return {(name, line, is_cleared) for name, line, is_cleared in writes}
+
+        # @update_ff writes (non-reset only), with clear-write filtering
         for func_node in comp.update_ff_funcs:
-            for write in extract_writes(func_node):
-                if write.name not in usage_map:
-                    usage_map[write.name] = set()
-                usage_map[write.name].add("update_ff")
+            for name, line, is_cleared in _recursive_update_ff_entries(func_node):
+                var_info = comp.variables.get(name)
+                if var_info and var_info.prefix == "pending" and is_cleared:
+                    continue
+                if name not in usage_map:
+                    usage_map[name] = set()
+                usage_map[name].add(("update_ff", line))
 
-        # @update_once writes
+        # @update_once writes (recursive through helpers), with clear-write filtering
         for func_node in comp.update_once_funcs:
-            for write in extract_writes(func_node):
-                if write.name not in usage_map:
-                    usage_map[write.name] = set()
-                usage_map[write.name].add("update_once")
+            for name, line, is_cleared in _recursive_write_entries(func_node):
+                var_info = comp.variables.get(name)
+                if var_info and var_info.prefix == "pending" and is_cleared:
+                    continue
+                if name not in usage_map:
+                    usage_map[name] = set()
+                usage_map[name].add(("update_once", line))
 
-        # CalleeIfcCL method writes
+        # CalleeIfcCL method writes (recursive through helpers)
         for method_name, (func_node, callee_port) in comp.local_methods.items():
             if callee_port != "":
-                for write in extract_writes(func_node):
-                    if write.name not in usage_map:
-                        usage_map[write.name] = set()
-                    usage_map[write.name].add("callee_method")
+                for name, line, is_cleared in _recursive_write_entries(func_node):
+                    if name not in usage_map:
+                        usage_map[name] = set()
+                    usage_map[name].add(("callee_method", line))
 
-        # Trace through lambda-delegated CalleeIfcCL methods: a lambda like
-        # (lambda msg: s._predict(msg)) delegates to a class-level function.
-        # Extract its writes without registering it as a local_method (which
-        # would trigger R32 checks on its internal constructor calls).
+        # Lambda-delegated CalleeIfcCL methods
         for port_name, callee in comp.callee_ifcs.items():
             if callee.delegate_name and callee.delegate_name in comp.all_construct_funcs:
                 delegate_func = comp.all_construct_funcs[callee.delegate_name]
-                for write in extract_writes(delegate_func):
-                    if write.name not in usage_map:
-                        usage_map[write.name] = set()
-                    usage_map[write.name].add("callee_method")
+                for name, line, is_cleared in _recursive_write_entries(delegate_func):
+                    if name not in usage_map:
+                        usage_map[name] = set()
+                    usage_map[name].add(("callee_method", line))
 
         return usage_map
 
-    def _suggest_prefix(self, usage: set) -> str:
+    def _extract_contexts(self, usage: Set[Tuple[str, int]]) -> Set[str]:
+        """Extract just the context names from a usage set of (context, line) tuples."""
+        return {ctx for ctx, _ in usage}
+
+    def _suggest_prefix(self, usage: Set[str]) -> str:
         """Suggest a prefix based on usage contexts."""
         if "callee_method" in usage:
             return "pending"
@@ -285,55 +315,110 @@ class RVarPrefix(BaseRule):
 
         Returns an error message string if mismatched, or empty string if OK.
 
-        Mismatches:
-        - next_ prefix but written in @update_ff (should be state_)
-        - state_ prefix but written in callee_method (should be pending_)
-        - next_ prefix but written in callee_method (should be pending_)
-        - pending_ prefix but written in @update_ff (should be state_)
+        Checks in order:
+        1. Multiple write contexts → error (with pending_ clear exception)
+        2. Prefix-usage mismatch:
+           - next_ + ONLY {update_ff} → state_
+           - state_ + ONLY {callee_method} → pending_
+           - next_ + callee in usage (no update_once) → pending_
+           - pending_ + ONLY {update_ff} → state_
         """
         prefix = var_info.prefix
-        usage = usage_map.get(var_name, set())
+        raw_usage = usage_map.get(var_name, set())
+        contexts = self._extract_contexts(raw_usage)
 
-        if not usage:
+        if not contexts:
             return ""  # No writes detected — can't determine mismatch
 
-        # next_ prefix but written in @update_ff → should be state_
-        if prefix == "next" and "update_ff" in usage and "update_once" not in usage:
+        base = var_info.base_name
+
+        # Check 1: Multiple contexts → suggest split or unify
+        if len(contexts) > 1:
+            lines_str = ""
+            for ctx, line in sorted(raw_usage, key=lambda x: x[1]):
+                lines_str += f"\n    - line {line} ({ctx})"
+
+            contexts_str = ", ".join(sorted(contexts))
+            clear_hint = ""
+            split_hint = ""
+            if prefix == "pending":
+                clear_hint = (
+                    f"\n    Non-callee writes to 'pending_' variables should be "
+                    f"clear writes (assigning back to construct initial value, None, or 0). "
+                    f"Verify the writes above restore the cleared state."
+                )
+            if "update_once" in contexts and "callee_method" in contexts:
+                split_hint = (
+                    f"\n    Suggestion: split into 'pending_' (callee buffers incoming "
+                    f"requests) and 'next_' (@update_once drives next-state wires into "
+                    f"@update_ff)."
+                )
+            elif "update_ff" in contexts and "callee_method" in contexts:
+                split_hint = (
+                    f"\n    Suggestion: split into 'pending_' (callee buffers incoming "
+                    f"requests) and 'state_' (@update_ff manages persistent state)."
+                )
+            elif "update_once" in contexts and "update_ff" in contexts:
+                split_hint = (
+                    f"\n    Suggestion: split into 'next_' (@update_once drives next-state "
+                    f"wires) and 'state_' (@update_ff commits to persistent state)."
+                )
+
+            suggested = self._suggest_prefix(contexts)
+            if suggested == prefix:
+                return (
+                    f"Variable 's.{var_name}' has prefix '{prefix}_' but is written "
+                    f"in multiple contexts: {contexts_str}. Write locations:{lines_str}"
+                    f"{clear_hint}{split_hint}"
+                    f"\n    Add '# cl_check: allow' if this is intentional."
+                )
+            else:
+                return (
+                    f"Variable 's.{var_name}' has prefix '{prefix}_' but is written "
+                    f"in multiple contexts: {contexts_str}. Write locations:{lines_str}"
+                    f"{clear_hint}{split_hint}"
+                    f"\n    Based on write contexts, "
+                    f"'s._{suggested}_{base}' is suggested. "
+                    f"Add '# cl_check: allow' if this is intentional."
+                )
+
+        # Check 2: next_ + ONLY {update_ff} → state_
+        if prefix == "next" and contexts == {"update_ff"}:
             return (
                 f"Variable 's.{var_name}' has 'next_' prefix but is only written "
                 f"in @update_ff. Variables written in @update_ff are persistent "
                 f"state and should use 'state_' prefix. "
-                f"Rename to 's._state_{var_info.base_name}' or add "
+                f"Rename to 's._state_{base}' or add "
                 f"'# cl_check: allow' if the naming is intentional."
             )
 
-        # state_ prefix but written in callee_method → should be pending_
-        if prefix == "state" and "callee_method" in usage and "update_ff" not in usage:
+        # Check 3: state_ + ONLY {callee_method} → pending_
+        if prefix == "state" and contexts == {"callee_method"}:
             return (
                 f"Variable 's.{var_name}' has 'state_' prefix but is only written "
                 f"in CalleeIfcCL methods. Variables written in callee methods are "
                 f"pending buffers and should use 'pending_' prefix. "
-                f"Rename to 's._pending_{var_info.base_name}' or add "
+                f"Rename to 's._pending_{base}' or add "
                 f"'# cl_check: allow' if the naming is intentional."
             )
 
-        # next_ prefix but written in callee_method → should be pending_
-        if prefix == "next" and "callee_method" in usage and "update_once" not in usage:
+        # Check 4: next_ + callee_method (no update_once) → pending_
+        if prefix == "next" and "callee_method" in contexts and "update_once" not in contexts:
             return (
-                f"Variable 's.{var_name}' has 'next_' prefix but is only written "
+                f"Variable 's.{var_name}' has 'next_' prefix but is written "
                 f"in CalleeIfcCL methods. Variables written in callee methods are "
                 f"pending buffers and should use 'pending_' prefix. "
-                f"Rename to 's._pending_{var_info.base_name}' or add "
+                f"Rename to 's._pending_{base}' or add "
                 f"'# cl_check: allow' if the naming is intentional."
             )
 
-        # pending_ prefix but written in @update_ff (not callee) → should be state_
-        if prefix == "pending" and "update_ff" in usage and "callee_method" not in usage:
+        # Check 5: pending_ + ONLY {update_ff} → state_
+        if prefix == "pending" and contexts == {"update_ff"}:
             return (
                 f"Variable 's.{var_name}' has 'pending_' prefix but is only written "
                 f"in @update_ff. Variables written in @update_ff are persistent "
                 f"state and should use 'state_' prefix. "
-                f"Rename to 's._state_{var_info.base_name}' or add "
+                f"Rename to 's._state_{base}' or add "
                 f"'# cl_check: allow' if the naming is intentional."
             )
 

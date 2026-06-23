@@ -18,6 +18,7 @@ from .r_fv08_pure_update_ff import RFV08PureUpdateFF
 from .r_fv09_no_z3_if_call import RFV09NoZ3IfCall
 from .r_fv10_permutation_array_invariant import RFV10PermutationArrayInvariant
 from .r_fv11_array_const_dim import RFV11ArrayConstDim
+from .r_fv12_init_const import RFV12InitConst
 
 FV_STRICT_RULES = {
     "R_FV01": RFV01NoWhileStrict,
@@ -31,4 +32,5 @@ FV_STRICT_RULES = {
     "R_FV09": RFV09NoZ3IfCall,
     "R_FV10": RFV10PermutationArrayInvariant,
     "R_FV11": RFV11ArrayConstDim,
+    "R_FV12": RFV12InitConst,
 }

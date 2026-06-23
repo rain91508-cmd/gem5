@@ -22,7 +22,7 @@ from typing import List, Set, Dict
 from ..violations import Violation
 from ..ast_utils import (
     ComponentInfo,
-    extract_writes,
+    extract_all_writes_recursive,
     extract_calls_on_s,
 )
 from . import Rule
@@ -151,11 +151,12 @@ class RFV08PureUpdateFF(Rule):
         Returns (is_pure: bool, reason: str).
         Pure means: no writes to s.*, no interface calls, no dynamic alloc,
         no while loops, no recursion, for-range only.
+        Tracks through helper function calls recursively.
         """
-        # 1. No writes to s.* attributes
-        writes = extract_writes(func_node)
+        # 1. No writes to s.* attributes (recursive through helpers)
+        writes = extract_all_writes_recursive(func_node, comp.all_construct_funcs)
         if writes:
-            targets = ", ".join(w.name for w in writes[:3])
+            targets = ", ".join(name for name, _, _ in writes[:3])
             return (False, f"writes to s.{targets}")
 
         return self._check_no_forbidden_patterns(comp, func_node)
