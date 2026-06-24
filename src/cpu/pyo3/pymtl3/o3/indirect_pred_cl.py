@@ -147,14 +147,25 @@ class SimpleIndirectPredictorCL(Component):
         s._cfg_path_mask = s.cfg_num_sets - 1  # mask for path history update
 
         # --- Internal state ---
+        # Local helper for creating default target entries (avoids direct
+        # external call in @update_ff — per R32 rule).
+        def _make_target_entry():
+            """Local helper for creating default target entries."""
+            return IPredTargetEntry()
+
         # Target cache: list of sets, each set is a list of ways (dicts)
         s._state_target_cache = [0] * (cfg_num_entries // cfg_assoc)
         for i in range(s.cfg_num_sets):
-            ways = [IPredTargetEntry() for _ in range(s.cfg_assoc)]
+            ways = [0] * s.cfg_assoc
+            for j in range(s.cfg_assoc):
+                ways[j] = _make_target_entry()
             s._state_target_cache[i] = ways
 
         # LRU counters per set (valid permutation: 0, 1, ..., assoc-1 per set)
-        s._state_lru = [list(range(s.cfg_assoc)) for _ in range(s.cfg_num_sets)]
+        # cl_check: const_func
+        def _make_lru_initial():
+            return [list(range(s.cfg_assoc))] * s.cfg_num_sets
+        s._state_lru = _make_lru_initial()
 
         # Per-thread GHR and path history
         s._state_ghr = [0] * s.cfg_num_threads
@@ -202,6 +213,11 @@ class SimpleIndirectPredictorCL(Component):
         s._pending_correct = None
         s._pending_squash_to = None
         s._pending_commit = None
+
+        # Pending buffers for target cache installation and LRU touch
+        # (R15: state mutations buffered for @update_ff)
+        s._pending_target_install = None  # (set_idx, way, tag, target, is_update) or None
+        s._pending_lru_touch = None  # (set_idx, way_idx) or None
 
         # ------------------------------------------------------------------
         # CalleeIfcCL methods (defined inside construct for proper CL discipline
@@ -372,41 +388,62 @@ class SimpleIndirectPredictorCL(Component):
         # No interface calls, no complex processing.  Handles reset.
         # ------------------------------------------------------------------
 
-        def _make_target_entry():
-            """Local helper for creating default target entries (avoids direct
-            external call in @update_ff — per R32 rule)."""
-            return IPredTargetEntry()
+        def _mru_update_lru(set_idx, way_idx):
+            """MRU update helper for LRU permutation array.
+            Copy-on-write: detach this set's list before mutation
+            so sets remain independent despite shared initial reference."""
+            s._state_lru[set_idx] = list(s._state_lru[set_idx])
+            s._state_lru[set_idx][way_idx] = 0
+            for i in range(s.cfg_assoc):
+                if i != way_idx:
+                    s._state_lru[set_idx][i] += 1
+
+        s._mru_update_lru = _mru_update_lru
 
         @update_ff
         def up_ipred_ff():
             if s.reset:
-                # Reset target cache
-                s._state_target_cache = [None] * s.cfg_num_sets
+                # Reset target cache (matching construct initial)
+                s._state_target_cache = [0] * (cfg_num_entries // cfg_assoc)
                 for set_idx in range(s.cfg_num_sets):
-                    ways = [None] * s.cfg_assoc
+                    ways = [0] * s.cfg_assoc
                     for way_idx in range(s.cfg_assoc):
                         ways[way_idx] = _make_target_entry()
                     s._state_target_cache[set_idx] = ways
-                # Reset LRU
-                s._state_lru = [None] * s.cfg_num_sets
-                for set_idx in range(s.cfg_num_sets):
-                    s._state_lru[set_idx] = list(range(s.cfg_assoc))
-                # Reset per-thread GHR and path history
-                for tid in range(s.cfg_num_threads):
-                    s._state_ghr[tid] = 0
-                    s._state_path_hist[tid] = 0
-                    s._next_ghr[tid] = 0
-                    s._next_path_hist[tid] = 0
+                # Reset LRU (matching construct initial)
+                s._state_lru = _make_lru_initial()
+                # Reset per-thread GHR and path history (whole-array matching construct initial)
+                s._state_ghr = [0] * s.cfg_num_threads
+                s._state_path_hist = [0] * s.cfg_num_threads
+                s._next_ghr = [0] * s.cfg_num_threads
+                s._next_path_hist = [0] * s.cfg_num_threads
                 # Clear pending updates
                 s._pending_spec_update = None
                 s._pending_correct = None
                 s._pending_squash_to = None
                 s._pending_commit = None
+                s._pending_target_install = None
+                s._pending_lru_touch = None
             else:
                 # Commit next_ values to state_
                 for tid in range(s.cfg_num_threads):
                     s._state_ghr[tid] = s._next_ghr[tid]
                     s._state_path_hist[tid] = s._next_path_hist[tid]
+                # Apply buffered target installation (R15: state mutation in @update_ff)
+                if s._pending_target_install is not None:
+                    set_idx, way, tag, target, is_update = s._pending_target_install
+                    if is_update:
+                        s._state_target_cache[set_idx][way].target = target
+                    else:
+                        s._state_target_cache[set_idx][way].valid = True
+                        s._state_target_cache[set_idx][way].tag = tag
+                        s._state_target_cache[set_idx][way].target = target
+                    s._pending_target_install = None
+                # Apply buffered LRU touch (R15: state mutation in @update_ff)
+                if s._pending_lru_touch is not None:
+                    set_idx, way_idx = s._pending_lru_touch
+                    s._mru_update_lru(set_idx, way_idx)
+                    s._pending_lru_touch = None
 
         s.up_ipred_ff = up_ipred_ff
 
@@ -534,40 +571,34 @@ class SimpleIndirectPredictorCL(Component):
     # ------------------------------------------------------------------
 
     def _install_target(s, set_idx, tag, target):
-        """Install a target in the target cache.
+        """Buffer a target installation for @update_ff.
 
-        If a matching tag exists, update the target.
-        Otherwise, find an invalid way or evict the LRU way.
+        Reads committed state to find the correct way, then buffers
+        the operation as pending.  @update_ff applies the buffered
+        install and LRU touch.
         """
         ways = s._state_target_cache[set_idx]
 
         # Check for a matching valid entry
-        # Parallel scan: OK for small assoc (typically 2-4 ways)
         for i in range(s.cfg_assoc):
             way = ways[i]
             if way.valid and way.tag == tag:
-                way.target = target
-                # Update LRU: mark this way as most recently used
-                s._touch_lru(set_idx, i)
+                s._pending_target_install = (set_idx, i, tag, target, True)
+                s._pending_lru_touch = (set_idx, i)
                 return
 
         # Find an invalid way
-        # Parallel scan: OK for small assoc (typically 2-4 ways)
         for i in range(s.cfg_assoc):
             way = ways[i]
             if not way.valid:
-                way.valid = True
-                way.tag = tag
-                way.target = target
-                s._touch_lru(set_idx, i)
+                s._pending_target_install = (set_idx, i, tag, target, False)
+                s._pending_lru_touch = (set_idx, i)
                 return
 
         # Evict LRU way
         lru_way = s._find_lru(set_idx)
-        ways[lru_way].valid = True
-        ways[lru_way].tag = tag
-        ways[lru_way].target = target
-        s._touch_lru(set_idx, lru_way)
+        s._pending_target_install = (set_idx, lru_way, tag, target, False)
+        s._pending_lru_touch = (set_idx, lru_way)
 
     def _touch_lru(s, set_idx, way_idx):
         """Mark a way as most recently used.

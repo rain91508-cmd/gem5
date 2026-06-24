@@ -126,7 +126,8 @@ class TestIPredCorrect:
             iPred_correct_bb_idx=bb_idx,
         )
         ipred.correct_req(correct_req)
-        ipred.sim_tick()
+        ipred.sim_tick()  # @update_once processes pending, sets _pending_target_install
+        ipred.sim_tick()  # @update_ff commits target install to _state_target_cache
 
         # Step 3: Lookup again — should now hit with the corrected target
         resp2 = ipred.lookup_req(lookup_req)

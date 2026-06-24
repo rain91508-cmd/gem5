@@ -134,30 +134,6 @@ class TestBACThreadStatusFSM:
         bac.sim_tick()
         assert bac.get_status(0) == BACStatus.Running
 
-    def test_running_to_ftqlocked(self):
-        """FTQ locked -> FTQLocked (priority 8)."""
-        bac = make_bac()
-        bac.set_status(0, BACStatus.Running)
-        bac.ftq.lock(0)
-        tick_ftq(bac.ftq)
-
-        tick_req = make_tick_req()
-        bac.tick_req_ifc(tick_req)
-        bac.sim_tick()
-        assert bac.get_status(0) == BACStatus.FTQLocked
-
-    def test_ftqlocked_to_running(self):
-        """FTQ unlocked -> Running from FTQLocked (priority 9)."""
-        bac = make_bac()
-        bac.set_status(0, BACStatus.FTQLocked)
-        # FTQ is not locked (default)
-        assert bac.ftq.is_locked(0) is False
-
-        tick_req = make_tick_req()
-        bac.tick_req_ifc(tick_req)
-        bac.sim_tick()
-        assert bac.get_status(0) == BACStatus.Running
-
     def test_drain_to_idle(self):
         """Drain stall -> Idle (priority 5)."""
         bac = make_bac()
@@ -380,16 +356,12 @@ class TestBacResteer:
     def test_resteer_clear_states(self):
         """clearStates resets FTQ, sets Running, reloads PC."""
         bac = make_bac()
-        bac.set_status(0, BACStatus.FTQLocked)
-        bac.ftq.lock(0)
-        tick_ftq(bac.ftq)
-        assert bac.ftq.is_locked(0) is True
+        bac.set_status(0, BACStatus.Running)
 
         bac.clear_states(0, committed_pc=0x5000)
         tick_ftq(bac.ftq)
         assert bac.get_status(0) == BACStatus.Running
         assert bac.get_pc(0) == 0x5000
-        assert bac.ftq.is_locked(0) is False
 
     def test_resteer_protocol_timing(self):
         """Cycle N: request, N+1: Squashing, N+2: Running."""
@@ -418,7 +390,7 @@ class TestClearStates:
     def test_clear_states(self):
         """clearStates resets all per-thread state."""
         bac = make_bac()
-        bac.set_status(0, BACStatus.FTQLocked)
+        bac.set_status(0, BACStatus.Running)
         bac.set_pc(0, 0x1000)
 
         bac.clear_states(0, committed_pc=0x5000)
@@ -989,10 +961,8 @@ class TestUpdatePreDecode:
         resp = bac._update_pre_decode(req)
         tick_ftq(bac.ftq)
 
-        # Case 2: squash + lock FTQ
-        assert resp.updatepd_ft_locked is True
+        # Case 2: squash + hist assigned
         assert resp.updatepd_hist_assigned is True
-        assert bac.ftq.is_locked(0) is True
 
 
 class TestBacResteerAck:
@@ -1578,15 +1548,10 @@ class TestSpecCrossCheckMisc:
         bac = make_bac()
         bac.set_status(0, BACStatus.Running)
         bac.set_pc(0, 0x1000)
-        bac.ftq.lock(0)
-        tick_ftq(bac.ftq)
-        assert bac.ftq.is_locked(0) is True
 
         bac.deactivate_thread(0)
         bac.sim_tick()  # Process buffered deactivate_thread in up_tick
         bac.sim_tick()  # Commit FTQ state (reset_state -> _state_ftq_status)
-        # reset_state() unlocks and sets Valid; squash() does not unlock
-        assert bac.ftq.is_locked(0) is False
         assert bac.ftq.is_ready(0) is True
 
     def test_deactivate_thread_ifc_exists(self):
@@ -1670,10 +1635,8 @@ class TestUpdatePreDecodeTypeMismatch:
         resp = bac._update_pre_decode(req)
         tick_ftq(bac.ftq)
 
-        # Case 2: squash + lock FTQ
-        assert resp.updatepd_ft_locked is True
+        # Case 2: squash + hist assigned
         assert resp.updatepd_hist_assigned is True
-        assert bac.ftq.is_locked(0) is True
 
     def test_type_match_normal_path(self):
         """BTB type=DirectCond, pre-decode type=DirectCond -> Case 1 normal.

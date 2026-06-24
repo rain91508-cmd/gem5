@@ -104,7 +104,7 @@ def install_btb_entry(
     ) & ((1 << bpu.btb._cfg_tag_bits) - 1)
     # Find an invalid way or use LRU
     for way in range(bpu.btb._cfg_assoc):
-        entry = bpu.btb.entries[set_idx][way]
+        entry = bpu.btb._state_entries[set_idx][way]
         if not entry.valid:
             entry.valid = True
             entry.tag = tag
@@ -115,11 +115,14 @@ def install_btb_entry(
             entry.is_indirect = is_indirect
             entry.is_uncond = is_uncond
             entry.inst_size = 1
-            bpu.btb.lru[set_idx].append(way)
+            # Move this way to MRU (index 0)
+            lru_list = bpu.btb._state_lru[set_idx]
+            lru_list.remove(way)
+            lru_list.insert(0, way)
             return
-    # Evict LRU
-    lru_way = bpu.btb.lru[set_idx].pop(0)
-    entry = bpu.btb.entries[set_idx][lru_way]
+    # Evict LRU (last element)
+    lru_way = bpu.btb._state_lru[set_idx][-1]
+    entry = bpu.btb._state_entries[set_idx][lru_way]
     entry.valid = True
     entry.tag = tag
     entry.target = target
@@ -129,7 +132,10 @@ def install_btb_entry(
     entry.is_indirect = is_indirect
     entry.is_uncond = is_uncond
     entry.inst_size = 4
-    bpu.btb.lru[set_idx].append(lru_way)
+    # Move this way to MRU (index 0)
+    lru_list = bpu.btb._state_lru[set_idx]
+    lru_list.remove(lru_way)
+    lru_list.insert(0, lru_way)
 
 
 # ===========================================================================
@@ -172,7 +178,7 @@ class TestBasicPrediction:
         )
         # Set the gshare counter to taken (>=2)
         # Index = ((pc >> 2) ^ ghr) % num_counters; ghr=0 initially
-        idx = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
+        idx = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx] = 2  # weakly taken
 
         req = BPUPredictReq(
@@ -209,7 +215,7 @@ class TestRAS:
             is_call=True,
         )
         # Set counter to taken
-        idx = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
+        idx = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx] = 2
 
         req = BPUPredictReq(
@@ -242,7 +248,7 @@ class TestRAS:
             br_type=BranchType.CallDirect,
             is_call=True,
         )
-        idx = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
+        idx = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx] = 2
         call_req = BPUPredictReq(
             bpu_predict_req_valid=True,
@@ -259,7 +265,7 @@ class TestRAS:
             br_type=BranchType.Return,
             is_return=True,
         )
-        idx2 = (0x2000 >> 2) % bpu.cpred.cfg_num_counters
+        idx2 = (0x2000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx2] = 2
         ret_req = BPUPredictReq(
             bpu_predict_req_valid=True,
@@ -297,7 +303,7 @@ class TestTargetPriority:
             br_type=BranchType.CallDirect,
             is_call=True,
         )
-        idx = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
+        idx = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx] = 2
         bpu.predict_req(
             BPUPredictReq(
@@ -315,7 +321,7 @@ class TestTargetPriority:
             br_type=BranchType.Return,
             is_return=True,
         )
-        idx2 = (0x2000 >> 2) % bpu.cpred.cfg_num_counters
+        idx2 = (0x2000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx2] = 2
         resp = bpu.predict_req(
             BPUPredictReq(
@@ -364,7 +370,7 @@ class TestSquash:
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(
@@ -378,7 +384,7 @@ class TestSquash:
         install_btb_entry(
             bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond
         )
-        idx2 = (0x2000 >> 2) % bpu.cpred.cfg_num_counters
+        idx2 = (0x2000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx2] = 2
         bpu.predict_req(
             BPUPredictReq(
@@ -418,7 +424,7 @@ class TestSquash:
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
         resp = bpu.predict_req(
             BPUPredictReq(
@@ -468,7 +474,7 @@ class TestUpdate:
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(
@@ -481,7 +487,7 @@ class TestUpdate:
         install_btb_entry(
             bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond
         )
-        idx2 = (0x2000 >> 2) % bpu.cpred.cfg_num_counters
+        idx2 = (0x2000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx2] = 2
         resp2 = bpu.predict_req(
             BPUPredictReq(
@@ -578,7 +584,7 @@ class TestBTBUpdateAtSquash:
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
 
         resp = bpu.predict_req(
@@ -758,7 +764,7 @@ class TestDrainComplete:
             br_type=BranchType.IndirectCond,
             is_indirect=True,
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
         bpu.predict_req(
             BPUPredictReq(
@@ -865,7 +871,7 @@ class TestHistFullBackPressure:
             br_type=BranchType.CallDirect,
             is_call=True,
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
         bpu.predict_req(
             BPUPredictReq(
@@ -919,14 +925,14 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
             count = 0
             for set_idx in range(bpu.btb._cfg_num_sets):
                 for way in range(bpu.btb._cfg_assoc):
-                    if bpu.btb.entries[set_idx][way].valid:
+                    if bpu.btb._state_entries[set_idx][way].valid:
                         count += 1
             return count
 
         # --- Case 1: Call branch → BTB update expected ---
         entries_before = btb_entry_count()
         install_btb_entry(bpu, pc=0x500, target=0x1000, br_type=BranchType.CallDirect, is_call=True)
-        idx_call = (0x500 >> 2) % bpu.cpred.cfg_num_counters
+        idx_call = (0x500 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx_call] = 2
         resp1 = bpu.predict_req(BPUPredictReq(
             bpu_predict_req_valid=True, bpu_predict_pc=0x500, bpu_predict_tid=0,
@@ -940,7 +946,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
 
         # --- Case 2: Return branch → BTB update skipped ---
         install_btb_entry(bpu, pc=0x1000, target=0x0, br_type=BranchType.Return, is_return=True)
-        idx_ret = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
+        idx_ret = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx_ret] = 2
         resp2 = bpu.predict_req(BPUPredictReq(
             bpu_predict_req_valid=True, bpu_predict_pc=0x1000, bpu_predict_tid=0,
@@ -956,7 +962,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
 
         # --- Case 3: Conditional branch → BTB update expected ---
         install_btb_entry(bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond)
-        idx3 = (0x2000 >> 2) % bpu.cpred.cfg_num_counters
+        idx3 = (0x2000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx3] = 2
         resp3 = bpu.predict_req(BPUPredictReq(
             bpu_predict_req_valid=True, bpu_predict_pc=0x2000, bpu_predict_tid=0,
@@ -970,7 +976,7 @@ class TestSkipBTBUpdateNoRequiresBTBHit:
 
         # --- Case 4: Indirect branch (with ipred) → BTB update skipped ---
         install_btb_entry(bpu, pc=0x3000, target=0x4000, br_type=BranchType.IndirectCond, is_indirect=True)
-        idx4 = (0x3000 >> 2) % bpu.cpred.cfg_num_counters
+        idx4 = (0x3000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx4] = 2
         resp4 = bpu.predict_req(BPUPredictReq(
             bpu_predict_req_valid=True, bpu_predict_pc=0x3000, bpu_predict_tid=0,
@@ -1229,7 +1235,7 @@ class TestPlaceholderAllocation:
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(
@@ -1244,7 +1250,7 @@ class TestPlaceholderAllocation:
         install_btb_entry(
             bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond
         )
-        idx2 = (0x2000 >> 2) % bpu.cpred.cfg_num_counters
+        idx2 = (0x2000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx2] = 2
         resp2 = bpu.predict_req(
             BPUPredictReq(
@@ -1309,7 +1315,7 @@ class TestPlaceholderAllocation:
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(
@@ -1421,7 +1427,7 @@ class TestPlaceholderAllocation:
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(
@@ -1433,7 +1439,7 @@ class TestPlaceholderAllocation:
         install_btb_entry(
             bpu, pc=0x2000, target=0x3000, br_type=BranchType.DirectCond
         )
-        idx2 = (0x2000 >> 2) % bpu.cpred.cfg_num_counters
+        idx2 = (0x2000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx2] = 2
         bpu.predict_req(
             BPUPredictReq(
@@ -1481,7 +1487,7 @@ class TestPlaceholderAllocation:
         install_btb_entry(
             bpu, pc=0x1000, target=0x2000, br_type=BranchType.DirectCond
         )
-        idx1 = (0x1000 >> 2) % bpu.cpred.cfg_num_counters
+        idx1 = (0x1000 >> 2) % bpu.cpred._cfg_num_counters
         bpu.cpred._state_counters[idx1] = 2
         resp1 = bpu.predict_req(
             BPUPredictReq(

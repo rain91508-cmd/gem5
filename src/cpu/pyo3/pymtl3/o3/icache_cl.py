@@ -36,6 +36,9 @@ from .params import O3Params as P
 
 
 # Fault codes (Spec Section 3.1)
+# NOTE: These module-level constants are kept for backward compatibility
+# with external code that imports them.  The CL model uses s.* class
+# constants internally for checker compliance.
 FAULT_NONE = 0
 FAULT_PERM_DENIED = 1
 FAULT_PAGE_FAULT = 2
@@ -98,6 +101,19 @@ class ICacheCL(Component):
         cfg_thread_id_width=P.ThreadIdWidth,
     ):
         # ------------------------------------------------------------------
+        # Class-level constants (for checker compliance)
+        # ------------------------------------------------------------------
+        s._cfg_INVALID_MSHR_ID = -1
+        s._cfg_FLUSH_INVALIDATE_ALL = 0
+        s._cfg_FLUSH_INVALIDATE_BY_VA = 1
+        s._cfg_FLUSH_INVALIDATE_BY_RANGE = 2
+        s._cfg_FAULT_NONE = 0
+        s._cfg_FAULT_PERM_DENIED = 1
+        s._cfg_FAULT_PAGE_FAULT = 2
+        s._cfg_FAULT_MEMORY_ERROR = 3
+        s._cfg_PERM_EXECUTE = 0x4
+
+        # ------------------------------------------------------------------
         # Derived parameters (Spec Section 2.1)
         # ------------------------------------------------------------------
         s._cfg_addr_width = cfg_addr_width
@@ -124,8 +140,6 @@ class ICacheCL(Component):
         s._cfg_max_threads = cfg_max_threads
         s._cfg_thread_id_width = cfg_thread_id_width
 
-        resp_q_depth = cfg_num_mshrs * cfg_max_waiters * 2
-
         # ------------------------------------------------------------------
         # External interfaces (Spec Section 1)
         # ------------------------------------------------------------------
@@ -138,37 +152,96 @@ class ICacheCL(Component):
         # defined.
 
         # ------------------------------------------------------------------
+        # Const factory functions for initializers (checker-compliant)
+        # ------------------------------------------------------------------
+
+        # cl_check: const_func
+        def _make_tag_row():
+            return [0] * cfg_assoc
+
+        # cl_check: const_func
+        def _make_tag_valid_row():
+            return [False] * cfg_assoc
+
+        # cl_check: const_func
+        def _make_tag_array():
+            result = [None] * s._cfg_num_sets
+            for i in range(s._cfg_num_sets):
+                result[i] = [0] * cfg_assoc
+            return result
+
+        # cl_check: const_func
+        def _make_tag_valid_array():
+            result = [None] * s._cfg_num_sets
+            for i in range(s._cfg_num_sets):
+                result[i] = [False] * cfg_assoc
+            return result
+
+        # cl_check: const_func
+        def _make_default_mshr_entry():
+            return _MSHREntry(waiters=[0] * cfg_max_waiters)
+
+        # cl_check: const_func
+        def _make_mshr_entries():
+            result = [None] * cfg_num_mshrs
+            for i in range(cfg_num_mshrs):
+                result[i] = _make_default_mshr_entry()
+            return result
+
+        # cl_check: const_func
+        def _make_mshr_free_list():
+            result = [0] * cfg_num_mshrs
+            for i in range(cfg_num_mshrs):
+                result[i] = cfg_num_mshrs - 1 - i
+            return result
+
+        # cl_check: const_func
+        def _make_default_resp():
+            return ICacheToFetchResp()
+
+        # cl_check: const_func
+        def _make_resp_queue():
+            n = cfg_num_mshrs * cfg_max_waiters * 2
+            result = [None] * n
+            for i in range(cfg_num_mshrs * cfg_max_waiters * 2):
+                result[i] = _make_default_resp()
+            return result
+
+        # cl_check: const_func
+        def _make_resp_push_data():
+            result = [None] * cfg_max_waiters
+            for i in range(cfg_max_waiters):
+                result[i] = _make_default_resp()
+            return result
+
+        # cl_check: const_func
+        def _make_plru_bits():
+            return [0] * s._cfg_num_sets
+
+        # cl_check: const_func
+        def _make_asid_array():
+            return [0] * cfg_max_threads
+
+        # ------------------------------------------------------------------
         # State: VIVT tag/data arrays (Spec Section 2.1)
         # ------------------------------------------------------------------
-        s._state_tag_vtag = [
-            [0] * cfg_assoc for _ in range(s._cfg_num_sets)
-        ]
-        s._state_tag_valid = [
-            [False] * cfg_assoc for _ in range(s._cfg_num_sets)
-        ]
-        s._state_tag_perm = [
-            [0] * cfg_assoc for _ in range(s._cfg_num_sets)
-        ]
-        s._state_data = [
-            [0] * cfg_assoc for _ in range(s._cfg_num_sets)
-        ]
-        s._state_plru = [0] * s._cfg_num_sets
+        s._state_tag_vtag = _make_tag_array()
+        s._state_tag_valid = _make_tag_valid_array()
+        s._state_tag_perm = _make_tag_array()
+        s._state_data = _make_tag_array()
+        s._state_repl_bits = _make_plru_bits()
 
         # ------------------------------------------------------------------
         # State: MSHRs (Spec Section 2.3)
         # ------------------------------------------------------------------
-        s._state_mshr = [_MSHREntry() for _ in range(cfg_num_mshrs)]
-        for m in s._state_mshr:
-            m.waiters = [0] * cfg_max_waiters
-
-        # Fixed-size free list.  Top of stack is at index (count - 1).
-        s._state_mshr_free_list = list(range(cfg_num_mshrs - 1, -1, -1))
+        s._state_mshr = _make_mshr_entries()
+        s._state_mshr_free_list = _make_mshr_free_list()
         s._state_mshr_free_count = cfg_num_mshrs
 
         # ------------------------------------------------------------------
         # State: response queue for coalesced responses and backpressure
         # ------------------------------------------------------------------
-        s._state_resp_queue_data = [ICacheToFetchResp()] * resp_q_depth
+        s._state_resp_queue_data = _make_resp_queue()
         s._state_resp_queue_count = 0
         s._state_resp_queue_head = 0
         s._state_resp_queue_tail = 0
@@ -176,7 +249,7 @@ class ICacheCL(Component):
         # ------------------------------------------------------------------
         # State: per-thread ASID and global flags (Spec Section 2.4-2.5)
         # ------------------------------------------------------------------
-        s._state_asid = [0] * cfg_max_threads
+        s._state_asid = _make_asid_array()
         s._state_cache_active = False
         s._state_flush_in_progress = False
 
@@ -188,36 +261,34 @@ class ICacheCL(Component):
         s._pending_mem_resp = None
         s._pending_itlb_resp = None
 
-        # Flags indicating that a pending input was consumed this cycle.
-        # Pending buffers are cleared in @update_ff, not in @update_once, so
-        # that iterative CL evaluation can re-run up_process_request safely.
+        # ------------------------------------------------------------------
+        # Next-state outputs produced by @update_once and consumed by @update_ff
+        # ------------------------------------------------------------------
+        # Consumed flags — set by @update_once, reset at start of @update_once
         s._next_fetch_consumed = False
         s._next_mem_resp_consumed = False
         s._next_itlb_resp_consumed = False
         s._next_flush_consumed = False
 
-        # ------------------------------------------------------------------
-        # Next-state outputs produced by @update_once and consumed by @update_ff
-        # ------------------------------------------------------------------
         s._next_resp_push_valid = False
         s._next_resp_push_count = 0
-        s._next_resp_push_data = [ICacheToFetchResp()] * cfg_max_waiters
+        s._next_resp_push_data = _make_resp_push_data()
         s._next_resp_push_forwarded_count = 0
 
         s._next_resp_pop_valid = False
 
         s._next_mshr_alloc = None
         s._next_mshr_coalesce = None
-        s._next_mshr_issue_id = INVALID_MSHR_ID
+        s._next_mshr_issue_id = s._cfg_INVALID_MSHR_ID
         s._next_mem_req = None
         s._next_mem_req_sent = False
         s._next_mshr_fill = None
-        s._next_mshr_free_id = INVALID_MSHR_ID
+        s._next_mshr_free_id = s._cfg_INVALID_MSHR_ID
         s._next_mshr_itlb_hit = None
-        s._next_plru_update = None
+        s._next_repl_update = None
         s._next_flush_ack = False
         s._next_flush_ack_sent = False
-        s._next_flush_type = FLUSH_INVALIDATE_ALL
+        s._next_flush_type = s._cfg_FLUSH_INVALIDATE_ALL
         s._next_flush_vaddr = 0
         s._next_flush_vaddr_end = 0
 
@@ -306,7 +377,7 @@ class ICacheCL(Component):
             """
             node = 0
             for _ in range(s._cfg_assoc_levels):
-                bit = (s._state_plru[index] >> node) & 1
+                bit = (s._state_repl_bits[index] >> node) & 1
                 node = node * 2 + 1 + bit
             return node - (s._cfg_assoc - 1)
 
@@ -315,8 +386,8 @@ class ICacheCL(Component):
             way = 0
             for level in range(s._cfg_assoc_levels):
                 bit = (accessed_way >> (s._cfg_assoc_levels - 1 - level)) & 1
-                s._state_plru[index] &= ~(1 << way)
-                s._state_plru[index] |= ((1 - bit) << way)
+                s._state_repl_bits[index] &= ~(1 << way)
+                s._state_repl_bits[index] |= ((1 - bit) << way)
                 way = way * 2 + 1 + bit
 
         def _enqueue_response(resp: ICacheToFetchResp):
@@ -379,11 +450,26 @@ class ICacheCL(Component):
         def up_process_request():
             """Process pending fetch, mem_resp, itlb_resp, and flush inputs.
 
-            Next-state variables are reset in @update_ff after they are
-            consumed; this block only writes them when an input is processed.
-            Consumed flags ensure each pending input is handled once even when
-            the block is evaluated multiple times per cycle.
+            All next-state outputs are reset to defaults at the start of this
+            block (5-layer CL pattern: @update_once drives all _next_* values).
             """
+            # Reset next-state outputs for this cycle (no @update_ff clearing)
+            s._next_fetch_consumed = False
+            s._next_mem_resp_consumed = False
+            s._next_itlb_resp_consumed = False
+            s._next_flush_consumed = False
+            s._next_mshr_alloc = None
+            s._next_mshr_coalesce = None
+            s._next_mshr_free_id = s._cfg_INVALID_MSHR_ID
+            s._next_mshr_itlb_hit = None
+            s._next_repl_update = None
+            s._next_flush_ack = False
+            s._next_flush_type = s._cfg_FLUSH_INVALIDATE_ALL
+            s._next_flush_vaddr = 0
+            s._next_flush_vaddr_end = 0
+            s._next_resp_push_valid = False
+            s._next_resp_push_count = 0
+            s._next_mshr_fill = None
 
             # ----------------------------------------------------------------
             # Process pending memory response (cache fill)
@@ -404,7 +490,7 @@ class ICacheCL(Component):
                                             s._make_response(
                                                 m.waiters[w],
                                                 0,
-                                                FAULT_MEMORY_ERROR,
+                                                s._cfg_FAULT_MEMORY_ERROR,
                                             )
                                         )
                                 s._next_mshr_free_id = mshr_id
@@ -418,7 +504,7 @@ class ICacheCL(Component):
                                             s._make_response(
                                                 m.waiters[w],
                                                 resp.mem_resp_data,
-                                                FAULT_NONE,
+                                                s._cfg_FAULT_NONE,
                                             )
                                         )
                                 s._next_mshr_fill = (
@@ -438,7 +524,7 @@ class ICacheCL(Component):
                     if 0 <= mshr_id < s._cfg_num_mshrs:
                         m = s._state_mshr[mshr_id]
                         if m.valid and not m.itlb_hit:
-                            if resp.itlb_resp_fault != FAULT_NONE:
+                            if resp.itlb_resp_fault != s._cfg_FAULT_NONE:
                                 for w in range(s._cfg_max_waiters):
                                     if w < m.num_waiters:
                                         s._enqueue_response(
@@ -449,14 +535,14 @@ class ICacheCL(Component):
                                             )
                                         )
                                 s._next_mshr_free_id = mshr_id
-                            elif (resp.itlb_resp_perm & PERM_EXECUTE) == 0:
+                            elif (resp.itlb_resp_perm & s._cfg_PERM_EXECUTE) == 0:
                                 for w in range(s._cfg_max_waiters):
                                     if w < m.num_waiters:
                                         s._enqueue_response(
                                             s._make_response(
                                                 m.waiters[w],
                                                 0,
-                                                FAULT_PERM_DENIED,
+                                                s._cfg_FAULT_PERM_DENIED,
                                             )
                                         )
                                 s._next_mshr_free_id = mshr_id
@@ -480,15 +566,15 @@ class ICacheCL(Component):
                 s._next_flush_consumed = True
                 s._next_flush_ack = True
                 ftype = flush.flush_req_type
-                if ftype == FLUSH_INVALIDATE_ALL:
-                    s._next_flush_type = FLUSH_INVALIDATE_ALL
-                elif ftype == FLUSH_INVALIDATE_BY_VA:
+                if ftype == s._cfg_FLUSH_INVALIDATE_ALL:
+                    s._next_flush_type = s._cfg_FLUSH_INVALIDATE_ALL
+                elif ftype == s._cfg_FLUSH_INVALIDATE_BY_VA:
                     s._next_flush_vaddr = flush.flush_req_vaddr
-                    s._next_flush_type = FLUSH_INVALIDATE_BY_VA
-                elif ftype == FLUSH_INVALIDATE_BY_RANGE:
+                    s._next_flush_type = s._cfg_FLUSH_INVALIDATE_BY_VA
+                elif ftype == s._cfg_FLUSH_INVALIDATE_BY_RANGE:
                     s._next_flush_vaddr = flush.flush_req_vaddr
                     s._next_flush_vaddr_end = flush.flush_req_vaddr_end
-                    s._next_flush_type = FLUSH_INVALIDATE_BY_RANGE
+                    s._next_flush_type = s._cfg_FLUSH_INVALIDATE_BY_RANGE
 
             # ----------------------------------------------------------------
             # Process pending fetch request
@@ -514,20 +600,20 @@ class ICacheCL(Component):
                 if hit_way >= 0:
                     # Cache hit: validate stored execute permission
                     s._next_fetch_consumed = True
-                    if (s._state_tag_perm[index][hit_way] & PERM_EXECUTE) == 0:
+                    if (s._state_tag_perm[index][hit_way] & s._cfg_PERM_EXECUTE) == 0:
                         s._enqueue_response(
-                            s._make_response(txn_id, 0, FAULT_PERM_DENIED)
+                            s._make_response(txn_id, 0, s._cfg_FAULT_PERM_DENIED)
                         )
                     else:
                         data = s._state_data[index][hit_way]
                         s._enqueue_response(
-                            s._make_response(txn_id, data, FAULT_NONE)
+                            s._make_response(txn_id, data, s._cfg_FAULT_NONE)
                         )
-                        s._next_plru_update = (index, hit_way)
+                        s._next_repl_update = (index, hit_way)
                 else:
                     # Cache miss: try to allocate MSHR and issue ITLB request
                     # Coalesce with an existing MSHR for the same line if any
-                    coalesce_mshr_id = INVALID_MSHR_ID
+                    coalesce_mshr_id = s._cfg_INVALID_MSHR_ID
                     for i in range(s._cfg_num_mshrs):
                         m = s._state_mshr[i]
                         if (
@@ -539,7 +625,7 @@ class ICacheCL(Component):
                                 coalesce_mshr_id = i
                             break
 
-                    if coalesce_mshr_id != INVALID_MSHR_ID:
+                    if coalesce_mshr_id != s._cfg_INVALID_MSHR_ID:
                         # Coalesce: add the new waiter to the existing MSHR.
                         # State mutation is deferred to @update_ff.
                         s._next_fetch_consumed = True
@@ -562,16 +648,16 @@ class ICacheCL(Component):
                             itlb_resp is not None
                             and itlb_resp.itlb_resp_valid
                         ):
-                            if itlb_resp.itlb_resp_fault != FAULT_NONE:
+                            if itlb_resp.itlb_resp_fault != s._cfg_FAULT_NONE:
                                 s._enqueue_response(
                                     s._make_response(
                                         txn_id, 0, itlb_resp.itlb_resp_fault
                                     )
                                 )
-                            elif (itlb_resp.itlb_resp_perm & PERM_EXECUTE) == 0:
+                            elif (itlb_resp.itlb_resp_perm & s._cfg_PERM_EXECUTE) == 0:
                                 s._enqueue_response(
                                     s._make_response(
-                                        txn_id, 0, FAULT_PERM_DENIED
+                                        txn_id, 0, s._cfg_FAULT_PERM_DENIED
                                     )
                                 )
                             else:
@@ -593,11 +679,11 @@ class ICacheCL(Component):
         def up_issue_requests():
             """Issue memory requests for MSHRs that have ITLB translation.
 
-            Next-state variables are reset in @update_ff.  If this block is
-            re-evaluated, the sent flag prevents a second issue.
+            Next-state outputs are reset at the start of this block
+            (5-layer CL pattern: @update_once drives all _next_* values).
             """
-            if s._next_mshr_issue_id != INVALID_MSHR_ID:
-                return
+            s._next_mem_req = None
+            s._next_mshr_issue_id = s._cfg_INVALID_MSHR_ID
 
             for i in range(s._cfg_num_mshrs):
                 m = s._state_mshr[i]
@@ -613,9 +699,12 @@ class ICacheCL(Component):
         def up_forward_outputs():
             """Forward queued responses, memory requests, and flush acks.
 
-            Next-state forwarding flags are reset in @update_ff.  The guards
-            below ensure each action is performed at most once per cycle.
+            Next-state outputs are reset at the start of this block
+            (5-layer CL pattern: @update_once drives all _next_* values).
             """
+            s._next_mem_req_sent = False
+            s._next_resp_push_forwarded_count = 0
+            s._next_resp_pop_valid = False
 
             # Send responses to Fetch.  Drain the queued responses first;
             # if the queue is empty, bypass any responses produced this cycle
@@ -670,33 +759,25 @@ class ICacheCL(Component):
         def up_commit():
             if s.reset:
                 # Reset VIVT arrays and PLRU (Spec Section 6.6)
-                for st in range(s._cfg_num_sets):
-                    s._state_tag_vtag[st] = [0] * s._cfg_assoc
-                for st in range(s._cfg_num_sets):
-                    s._state_tag_valid[st] = [False] * s._cfg_assoc
-                for st in range(s._cfg_num_sets):
-                    s._state_tag_perm[st] = [0] * s._cfg_assoc
-                for st in range(s._cfg_num_sets):
-                    s._state_data[st] = [0] * s._cfg_assoc
-                s._state_plru = [0] * s._cfg_num_sets
+                s._state_tag_vtag = _make_tag_array()
+                s._state_tag_valid = _make_tag_valid_array()
+                s._state_tag_perm = _make_tag_array()
+                s._state_data = _make_tag_array()
+                s._state_repl_bits = _make_plru_bits()
 
                 # Reset MSHRs (Spec Section 6.6)
-                for msh_i in range(s._cfg_num_mshrs):
-                    s._state_mshr[msh_i] = s._make_mshr_entry()
-                for i in range(s._cfg_num_mshrs):
-                    s._state_mshr[i].waiters = [0] * s._cfg_max_waiters
-                s._state_mshr_free_count = s._cfg_num_mshrs
-                for i in range(s._cfg_num_mshrs):
-                    s._state_mshr_free_list[i] = s._cfg_num_mshrs - 1 - i
+                s._state_mshr = _make_mshr_entries()
+                s._state_mshr_free_list = _make_mshr_free_list()
+                s._state_mshr_free_count = cfg_num_mshrs
 
                 # Reset response queue
+                s._state_resp_queue_data = _make_resp_queue()
                 s._state_resp_queue_count = 0
                 s._state_resp_queue_head = 0
                 s._state_resp_queue_tail = 0
 
                 # Reset ASIDs and global flags (Spec Section 6.6)
-                for t in range(s._cfg_max_threads):
-                    s._state_asid[t] = 0
+                s._state_asid = _make_asid_array()
                 s._state_cache_active = False
                 s._state_flush_in_progress = False
 
@@ -709,20 +790,21 @@ class ICacheCL(Component):
                 # Clear next-state outputs
                 s._next_resp_push_valid = False
                 s._next_resp_push_count = 0
+                s._next_resp_push_data = _make_resp_push_data()
                 s._next_resp_push_forwarded_count = 0
                 s._next_resp_pop_valid = False
                 s._next_mshr_alloc = None
                 s._next_mshr_coalesce = None
-                s._next_mshr_issue_id = INVALID_MSHR_ID
+                s._next_mshr_issue_id = s._cfg_INVALID_MSHR_ID
                 s._next_mem_req = None
                 s._next_mem_req_sent = False
                 s._next_mshr_fill = None
-                s._next_mshr_free_id = INVALID_MSHR_ID
+                s._next_mshr_free_id = s._cfg_INVALID_MSHR_ID
                 s._next_mshr_itlb_hit = None
-                s._next_plru_update = None
+                s._next_repl_update = None
                 s._next_flush_ack = False
                 s._next_flush_ack_sent = False
-                s._next_flush_type = FLUSH_INVALIDATE_ALL
+                s._next_flush_type = s._cfg_FLUSH_INVALIDATE_ALL
                 s._next_flush_vaddr = 0
                 s._next_flush_vaddr_end = 0
                 s._next_fetch_consumed = False
@@ -731,8 +813,8 @@ class ICacheCL(Component):
                 s._next_flush_consumed = False
             else:
                 # Apply PLRU update from cache hit
-                if s._next_plru_update is not None:
-                    idx, way = s._next_plru_update
+                if s._next_repl_update is not None:
+                    idx, way = s._next_repl_update
                     s._plru_update(idx, way)
 
                 # Apply cache fill from memory response (Spec Section 3.6)
@@ -745,7 +827,6 @@ class ICacheCL(Component):
                     s._state_tag_perm[m.index][victim_way] = m.perm
                     s._state_data[m.index][victim_way] = fill_data
                     s._plru_update(m.index, victim_way)
-                    s._next_mshr_free_id = mshr_id
 
                 # Apply external ITLB translation to waiting MSHR
                 if s._next_mshr_itlb_hit is not None:
@@ -757,14 +838,14 @@ class ICacheCL(Component):
                     m.issued = False
 
                 # Free completed MSHR
-                if s._next_mshr_free_id != INVALID_MSHR_ID:
+                if s._next_mshr_free_id != s._cfg_INVALID_MSHR_ID:
                     mshr_id = s._next_mshr_free_id
                     m = s._state_mshr[mshr_id]
                     m.valid = False
                     m.num_waiters = 0
                     m.issued = False
                     m.itlb_hit = False
-                    m.fault = FAULT_NONE
+                    m.fault = s._cfg_FAULT_NONE
                     m.paddr = 0
                     m.perm = 0
                     s._state_mshr_free_list[s._state_mshr_free_count] = mshr_id
@@ -812,12 +893,12 @@ class ICacheCL(Component):
                     m.waiters[0] = txn_id
                     m.issued = False
                     m.itlb_hit = itlb_hit
-                    m.fault = FAULT_NONE
+                    m.fault = s._cfg_FAULT_NONE
                     m.paddr = paddr
                     m.perm = perm
 
                 # Mark issued MSHR
-                if s._next_mshr_issue_id != INVALID_MSHR_ID:
+                if s._next_mshr_issue_id != s._cfg_INVALID_MSHR_ID:
                     s._state_mshr[s._next_mshr_issue_id].issued = True
 
                 # Push responses produced by @update_once (skip any already
@@ -845,11 +926,11 @@ class ICacheCL(Component):
                 if s._next_flush_ack:
                     s._state_flush_in_progress = True
                     ftype = s._next_flush_type
-                    if ftype == FLUSH_INVALIDATE_ALL:
+                    if ftype == s._cfg_FLUSH_INVALIDATE_ALL:
                         for st in range(s._cfg_num_sets):
                             for way in range(s._cfg_assoc):
                                 s._state_tag_valid[st][way] = False
-                    elif ftype == FLUSH_INVALIDATE_BY_VA:
+                    elif ftype == s._cfg_FLUSH_INVALIDATE_BY_VA:
                         vaddr = s._next_flush_vaddr
                         index = s._extract_index(vaddr)
                         vtag = s._extract_vtag(vaddr)
@@ -859,7 +940,7 @@ class ICacheCL(Component):
                                 and s._state_tag_vtag[index][way] == vtag
                             ):
                                 s._state_tag_valid[index][way] = False
-                    elif ftype == FLUSH_INVALIDATE_BY_RANGE:
+                    elif ftype == s._cfg_FLUSH_INVALIDATE_BY_RANGE:
                         vstart = s._next_flush_vaddr
                         vend = s._next_flush_vaddr_end
                         for st in range(s._cfg_num_sets):
@@ -885,32 +966,6 @@ class ICacheCL(Component):
                     s._pending_itlb_resp = None
                 if s._next_flush_consumed:
                     s._pending_flush_req = None
-
-                # Reset consumed flags
-                s._next_fetch_consumed = False
-                s._next_mem_resp_consumed = False
-                s._next_itlb_resp_consumed = False
-                s._next_flush_consumed = False
-
-                # Reset next-state outputs for the next cycle
-                s._next_resp_push_valid = False
-                s._next_resp_push_count = 0
-                s._next_resp_push_forwarded_count = 0
-                s._next_resp_pop_valid = False
-                s._next_mshr_alloc = None
-                s._next_mshr_coalesce = None
-                s._next_mshr_issue_id = INVALID_MSHR_ID
-                s._next_mem_req = None
-                s._next_mem_req_sent = False
-                s._next_mshr_fill = None
-                s._next_mshr_free_id = INVALID_MSHR_ID
-                s._next_mshr_itlb_hit = None
-                s._next_plru_update = None
-                s._next_flush_ack = False
-                s._next_flush_ack_sent = False
-                s._next_flush_type = FLUSH_INVALIDATE_ALL
-                s._next_flush_vaddr = 0
-                s._next_flush_vaddr_end = 0
 
                 # Update cache active flag
                 active = False

@@ -63,7 +63,12 @@ class TestBbIdxRename:
         internal entry structure.
         """
         ftq = make_ftq()
-        entry = ftq.sm.data[0]
+        # Insert an entry first so _state_data has a populated FTQEntry
+        req = make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000, ftq_bb_idx=42)
+        ftq.insert(0, req)
+        tick_commit(ftq)
+        # After insert+commit, _state_data has the FTQEntry
+        entry = ftq.sm._state_data[0]
         assert hasattr(entry, "bb_idx"), (
             "FTQEntry should have bb_idx attribute "
             "(currently has bpred_hist)"
@@ -75,7 +80,11 @@ class TestBbIdxRename:
         Spec reference: Section 9.2 - bpred_hist renamed to bb_idx.
         """
         ftq = make_ftq()
-        entry = ftq.sm.data[0]
+        # Insert an entry first so _state_data has a populated FTQEntry
+        req = make_ftq_insert_req(ftq_tid=0, ftq_start_pc=0x1000, ftq_bb_idx=42)
+        ftq.insert(0, req)
+        tick_commit(ftq)
+        entry = ftq.sm._state_data[0]
         assert not hasattr(entry, "bpred_hist"), (
             "FTQEntry should not have bpred_hist attribute "
             "(renamed to bb_idx per spec)"

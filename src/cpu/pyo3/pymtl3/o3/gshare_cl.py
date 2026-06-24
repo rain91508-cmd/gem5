@@ -86,19 +86,15 @@ class GshareCL(Component):
         cfg_hist_depth=64,
         cfg_max_pending_updates=None,
     ):
-        s.cfg_ghr_width = cfg_ghr_width
-        s.cfg_num_counters = cfg_num_counters
+        s._cfg_ghr_width = cfg_ghr_width
+        s._cfg_num_counters = cfg_num_counters
         if cfg_num_counters & (cfg_num_counters - 1) != 0:
             raise ValueError(
                 f"cfg_num_counters must be a power of 2, got {cfg_num_counters}"
             )
-        s.cfg_inst_shift = cfg_inst_shift
-        s.cfg_num_threads = cfg_num_threads
-        s.cfg_hist_depth = cfg_hist_depth
-
-        # Private copies for range() bounds (R_FV02 safety)
-        s._cfg_num_counters = cfg_num_counters
+        s._cfg_inst_shift = cfg_inst_shift
         s._cfg_num_threads = cfg_num_threads
+        s._cfg_hist_depth = cfg_hist_depth
 
         if cfg_max_pending_updates is None:
             cfg_max_pending_updates = cfg_hist_depth + 4
@@ -234,7 +230,7 @@ class GshareCL(Component):
                 # Read checkpoint GHR now (combinational) and save for @update_ff
                 if 0 <= bb_idx < s.chkpt_depth():
                     entry = s.chkpt_get_by_index(bb_idx)
-                    if entry.valid:
+                    if entry is not None and entry.valid:
                         s._pending_train_saved_ghr[slot] = entry.ghr
                     else:
                         s._pending_train_saved_ghr[slot] = s._state_ghr[tid]
@@ -395,13 +391,22 @@ class GshareCL(Component):
             Layer 5: no interface calls, no complex logic.
             """
             if s.reset:
-                for i in range(s._cfg_num_counters):
-                    s._state_counters[i] = 0
-                for tid in range(s._cfg_num_threads):
-                    s._state_ghr[tid] = 0
+                s._state_counters = [0] * cfg_num_counters
+                s._state_ghr = [0] * cfg_num_threads
+                s._pending_update_hist_valid = [False] * cfg_max_pending_updates
+                s._pending_update_hist_req = [None] * cfg_max_pending_updates
                 s._pending_update_hist_count = 0
+                s._pending_train_valid = [False] * cfg_max_pending_updates
+                s._pending_train_req = [None] * cfg_max_pending_updates
+                s._pending_train_saved_ghr = [0] * cfg_max_pending_updates
                 s._pending_train_count = 0
+                s._pending_squash_to_valid = [False] * cfg_max_pending_updates
+                s._pending_squash_to_req = [None] * cfg_max_pending_updates
+                s._pending_squash_to_saved_ghr = [0] * cfg_max_pending_updates
+                s._pending_squash_to_saved_entry = [None] * cfg_max_pending_updates
                 s._pending_squash_to_count = 0
+                s._next_counters = [0] * cfg_num_counters
+                s._next_ghr = [0] * cfg_num_threads
             else:
                 # Commit _next_* → state_*
                 for i in range(s._cfg_num_counters):
@@ -430,8 +435,8 @@ class GshareCL(Component):
 
     def _compute_index(s, pc, ghr):
         """index = ((pc >> cfg_inst_shift) ^ ghr) % cfg_num_counters"""
-        shifted_pc = pc >> s.cfg_inst_shift
-        return (shifted_pc ^ ghr) % s.cfg_num_counters
+        shifted_pc = pc >> s._cfg_inst_shift
+        return (shifted_pc ^ ghr) % s._cfg_num_counters
 
     # ------------------------------------------------------------------
     # @update_once implementations (write to _next_*)

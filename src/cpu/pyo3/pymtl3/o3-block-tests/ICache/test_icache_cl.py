@@ -117,7 +117,7 @@ class TestICacheConstruction:
         """I-4: PLRU state is zero after reset (Spec Section 6.6)."""
         dut = make_icache()
         for st in range(dut._cfg_num_sets):
-            assert dut._state_plru[st] == 0
+            assert dut._state_repl_bits[st] == 0
 
     def test_i5_initial_mshr_free(self):
         """I-5: All MSHRs are free after reset (Spec Section 6.6)."""
@@ -206,11 +206,11 @@ class TestCacheHit:
         _fill_cache_line(dut, vaddr, 0x1234, way=0)
         _fill_cache_line(dut, vaddr + 0x1000, 0x5678, way=1)
 
-        initial_plru = dut._state_plru[dut._extract_index(vaddr)]
+        initial_plru = dut._state_repl_bits[dut._extract_index(vaddr)]
         _inject_fetch(harness, txn_id=1, vaddr=vaddr)
         _tick(harness)
         _tick(harness)  # PLRU state commit is visible after next @update_ff
-        updated_plru = dut._state_plru[dut._extract_index(vaddr)]
+        updated_plru = dut._state_repl_bits[dut._extract_index(vaddr)]
 
         assert updated_plru != initial_plru
 
@@ -719,13 +719,13 @@ class TestPLRU:
     def test_i46_plru_replace_initial(self):
         """I-46: Initial PLRU replacement selects way 0."""
         dut = make_icache(cfg_assoc=2)
-        dut._state_plru[0] = 0
+        dut._state_repl_bits[0] = 0
         assert dut._plru_replace(0) == 0
 
     def test_i47_plru_replace_after_access(self):
         """I-47: Accessing way 0 makes way 1 the next victim."""
         dut = make_icache(cfg_assoc=2)
-        dut._state_plru[0] = 0
+        dut._state_repl_bits[0] = 0
         dut._plru_update(0, 0)
         assert dut._plru_replace(0) == 1
 
@@ -763,12 +763,12 @@ class TestPLRU:
 
         index = dut._extract_index(vaddr)
         victim = dut._plru_replace(index)
-        before = dut._state_plru[index]
+        before = dut._state_repl_bits[index]
         mshr_id = harness.mem.reqs[0].mem_req_mshr_id
         _inject_mem_resp(harness, mshr_id=mshr_id, data=0xABCD)
         _tick(harness)
         _tick(harness)  # cache fill and PLRU update committed
-        after = dut._state_plru[index]
+        after = dut._state_repl_bits[index]
 
         assert after != before
         assert dut._plru_replace(index) != victim

@@ -76,7 +76,6 @@ class BACStatus(IntEnum):
     Running = 1
     Squashing = 2
     FTQFull = 3
-    FTQLocked = 4
 
 
 # ---------------------------------------------------------------------------
@@ -130,7 +129,6 @@ class BACCL(Component):
       - resteer_ack_output reads from _reg_pending_resteer_ack (1-cycle delay)
       - Squashing is a one-cycle transient: set in cycle N, cleared in cycle N+1
       - FTQFull implies ftq.is_full() == True
-      - FTQLocked implies ftq.is_locked(tid) == True
 
     Interface contract:
       - tick_req_ifc: Buffer a single BACBackwardCtrlBus (covers all threads)
@@ -231,7 +229,7 @@ class BACCL(Component):
         # --- Per-thread registered state (BAC Block Spec Section 2.8, 9.4) ---
         # _reg_* is only written by @update_ff (registered state).
         s._state_reg_bacPC = [0] * cfg_num_threads  # Per-thread PC register
-        s._state_reg_bacStatus = [BACStatus.Idle] * cfg_num_threads  # Per-thread status
+        s._state_reg_bacStatus = [0] * cfg_num_threads  # BACStatus.Idle
         # Per-thread pending bac_resteer_ack (BAC Block Spec Section 3.6)
         # ack is asserted one cycle after resteer, when Squashing -> Running
         s._state_reg_pending_resteer_ack = [False] * cfg_num_threads
@@ -242,7 +240,7 @@ class BACCL(Component):
         # --- Per-thread next-state wires (Checklist Item 1) ---
         # All state mutations write to _next_*; @update_ff commits to _reg_*.
         s._next_bacPC = [0] * cfg_num_threads
-        s._next_bacStatus = [BACStatus.Idle] * cfg_num_threads
+        s._next_bacStatus = [0] * cfg_num_threads  # BACStatus.Idle
         s._next_pending_resteer_ack = [False] * cfg_num_threads
         s._next_resteer_ack_output = [False] * cfg_num_threads
 
@@ -256,7 +254,7 @@ class BACCL(Component):
         s._pending_deactivate_thread = [False] * cfg_num_threads
 
         # --- Per-thread tick response (written by @update_once up_tick, readable after sim_tick) ---
-        s._next_tick_resp = [_make_bac_tick_resp() for _ in range(cfg_num_threads)]
+        s._next_tick_resp = [None] * cfg_num_threads
 
         # --- BPU split interface callers (BAC -> BPU) ---
         # BAC accesses BTB directly via s.bpu.btb for branch scanning.
@@ -276,11 +274,9 @@ class BACCL(Component):
         s.ftq_read_head = CallerIfcCL(Type=None)  # Returns ReadHeadResp
         s.ftq_squash = CallerIfcCL(Type=None)
         s.ftq_invalidate = CallerIfcCL(Type=None)
-        s.ftq_lock = CallerIfcCL(Type=None)
         s.ftq_reset_state = CallerIfcCL(Type=None)
         s.ftq_is_full = CallerIfcCL(Type=None)  # Returns bool
         s.ftq_is_ready = CallerIfcCL(Type=None)  # Returns bool
-        s.ftq_is_locked = CallerIfcCL(Type=None)  # Returns bool
         s.ftq_get_by_bb_idx = CallerIfcCL(Type=None)  # Returns entry dict
         s.ftq_get_oldest_bpu_anchor = CallerIfcCL(Type=None)
         # NOTE: _squash_bpu_histories uses get_oldest_bpu_anchor() + bulk
@@ -291,13 +287,11 @@ class BACCL(Component):
         s.ftq_insert //= s.ftq.bac_to_ftq
         s.ftq_read_head //= s.ftq.read_head
         s.ftq_squash //= s.ftq.squash
-        s.ftq_invalidate //= s.ftq.invalidate
-        s.ftq_lock //= s.ftq.lock
+        s.ftq_invalidate //= s.ftq.invalidate_ifc
         s.ftq_reset_state //= s.ftq.reset_state
         s.ftq_is_full //= s.ftq.is_full
         s.ftq_is_ready //= s.ftq.is_ready
-        s.ftq_is_locked //= s.ftq.is_locked
-        s.ftq_get_by_bb_idx //= s.ftq.get_by_bb_idx
+        s.ftq_get_by_bb_idx //= s.ftq.get_by_bb_idx_ifc
         s.ftq_get_oldest_bpu_anchor //= s.ftq.get_oldest_bpu_anchor
         s.ftq_clear_bpu_history //= s.ftq.clear_head_history
 
@@ -505,22 +499,6 @@ class BACCL(Component):
                 s._next_bacStatus[tid] = BACStatus.Idle
                 return s._next_bacStatus[tid] != old_status
 
-            # Priority 8: FTQ locked while Running
-            if (
-                s.ftq_is_locked(tid)
-                and s._next_bacStatus[tid] == BACStatus.Running
-            ):
-                s._next_bacStatus[tid] = BACStatus.FTQLocked
-                return s._next_bacStatus[tid] != old_status
-
-            # Priority 9: FTQ unlocked while FTQLocked
-            if (
-                not s.ftq_is_locked(tid)
-                and s._next_bacStatus[tid] == BACStatus.FTQLocked
-            ):
-                s._next_bacStatus[tid] = BACStatus.Running
-                return s._next_bacStatus[tid] != old_status
-
             # Priority 10: FTQ not full while FTQFull
             if (
                 not s.ftq_is_full(tid)
@@ -708,7 +686,7 @@ class BACCL(Component):
               2. Call BPU squash_to(anchor) which bulk-restores all 4
                  sub-predictor checkpoint SRAMs in O(1)
               3. FTQ cleanup is performed separately by the caller
-                 (ftq.squash or ftq.lock)
+                 (ftq.squash)
 
             No per-entry iteration or scanning required.
             """
@@ -980,15 +958,14 @@ class BACCL(Component):
 
             # --- Case 2: Type mismatch (BAC Block Spec Section 2.5 Case 2) ---
             # Exit branch with valid history BUT BTB type differs from
-            # pre-decoded type. Must squash histories and lock the FTQ.
+            # pre-decoded type. Must squash histories.
             elif (
                 is_exit
                 and ft_entry.get("bpu_history_valid", False)
                 and ft_entry.get("branch_type", 0) != req.updatepd_branch_type
             ):
-                # Type mismatch detected: squash histories and lock FTQ
+                # Type mismatch detected: squash histories
                 s._squash_bpu_histories(tid)
-                s.ftq_lock(tid)
                 ft_locked = True
                 hist_assigned = True
                 # Fresh prediction for the branch
@@ -999,13 +976,11 @@ class BACCL(Component):
             # --- Case 3: Multi-branch microcoded (BAC Block Spec Section 2.5 Case 3) ---
             # Must be checked before Case 4 to prevent misrouting.
             # A non-last microop at the exit with no history needs
-            # a fresh prediction and FTQ lock.
+            # a fresh prediction.
             elif req.updatepd_is_microop and not req.updatepd_is_last_microop:
                 # Step 1: squashBpuHistories
                 s._squash_bpu_histories(tid)
 
-                # Step 2: Lock FTQ
-                s.ftq_lock(tid)
                 ft_locked = True
                 hist_assigned = True
 
@@ -1145,18 +1120,19 @@ class BACCL(Component):
         @update_ff
         def up_bac():
             if s.reset:
-                # Reset all per-thread state (both registered and next-state)
-                for tid in range(s._cfg_num_threads):
-                    s._state_reg_bacPC[tid] = 0
-                    s._next_bacPC[tid] = 0
-                    s._state_reg_bacStatus[tid] = BACStatus.Idle
-                    s._next_bacStatus[tid] = BACStatus.Idle
-                    s._state_reg_pending_resteer_ack[tid] = False
-                    s._next_pending_resteer_ack[tid] = False
-                    s._state_reg_resteer_ack_output[tid] = False
-                    s._next_resteer_ack_output[tid] = False
-                    s._pending_tick_req[tid] = None
-                    s._next_tick_resp[tid] = _make_bac_tick_resp()
+                # Reset all per-thread state (whole-array matching construct initial)
+                s._state_reg_bacPC = [0] * cfg_num_threads
+                s._next_bacPC = [0] * cfg_num_threads
+                s._state_reg_bacStatus = [0] * cfg_num_threads
+                s._next_bacStatus = [0] * cfg_num_threads
+                s._state_reg_pending_resteer_ack = [False] * cfg_num_threads
+                s._next_pending_resteer_ack = [False] * cfg_num_threads
+                s._state_reg_resteer_ack_output = [False] * cfg_num_threads
+                s._next_resteer_ack_output = [False] * cfg_num_threads
+                s._pending_tick_req = [None] * cfg_num_threads
+                s._pending_bac_resteer = [None] * cfg_num_threads
+                s._pending_deactivate_thread = [False] * cfg_num_threads
+                s._next_tick_resp = [None] * cfg_num_threads
             else:
                 # Commit: copy _next_* to _state_reg_*
                 for tid in range(s._cfg_num_threads):

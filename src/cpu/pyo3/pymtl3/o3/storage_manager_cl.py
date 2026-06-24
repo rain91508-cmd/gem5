@@ -174,7 +174,7 @@ class StorageManagerCL(Component):
         s._cfg_max_write_entries = cfg_max_write_entries_per_cycle
 
         # --- Payload SRAM ---
-        s._state_data = [cfg_entry_factory() for _ in range(cfg_depth)] 
+        s._state_data = [None] * cfg_depth 
         # --- Link SRAM — log2(depth) bits per entry ---
         s._state_nxt_ptr = [s.INVALID] * cfg_depth 
 
@@ -192,11 +192,17 @@ class StorageManagerCL(Component):
         s._state_nxt_ptr[cfg_depth - 1] = s.INVALID
 
         # --- _next_* shadow state (committed by @update_ff per 5-layer pattern) ---
-        s._next_nxt_ptr = [s.INVALID] * cfg_depth
+        # IMPORTANT: _next_* initial values MUST match _state_* to prevent
+        # @update_ff from committing stale values if it runs without
+        # @update_once having re-initialized _next_* from _state_* first.
+        s._next_nxt_ptr = [0] * cfg_depth
+        for i in range(cfg_depth - 1):
+            s._next_nxt_ptr[i] = i + 1
+        s._next_nxt_ptr[cfg_depth - 1] = s.INVALID
         s._next_head = [s.INVALID] * cfg_num_threads
         s._next_tail = [s.INVALID] * cfg_num_threads
         s._next_count = [0] * cfg_num_threads
-        s._next_free_head = s.INVALID
+        s._next_free_head = 0
 
         # --- Data update buffer: @update_once records which _state_data[] entries
         #     to update, @update_ff applies them.  Sized for worst case
@@ -398,23 +404,17 @@ class StorageManagerCL(Component):
             s._next_data_upd_count = 0
 
             # --- Step 0a: Cancel pending push_backs for squashed threads ---
+            # Only clear writes (set to INVALID/None) — no compaction,
+            # so R_VAR allows these non-callee writes to pending_* arrays.
             for si in range(s._cfg_max_squashes):
                 if si < s._pending_ps_count:
                     squashed_tid = s._pending_ps_tid[si]
-                    new_pb_count = 0
                     for bi in range(s._cfg_max_allocs):
                         if bi < s._pending_pb_count:
                             if s._pending_pb_tid[bi] == squashed_tid:
-                                # Clear the pending push_back slot
+                                # Mark cancelled (clear write)
                                 s._pending_pb_idx[bi] = s.INVALID
                                 s._pending_pb_data[bi] = None
-                            else:
-                                if new_pb_count != bi:
-                                    s._pending_pb_tid[new_pb_count] = s._pending_pb_tid[bi]
-                                    s._pending_pb_idx[new_pb_count] = s._pending_pb_idx[bi]
-                                    s._pending_pb_data[new_pb_count] = s._pending_pb_data[bi]
-                                new_pb_count += 1
-                    s._pending_pb_count = new_pb_count
 
             # NOTE: Step 0b (cancel allocs/inserts for squashed threads) was removed.
             # The squash_to operation (Step 3) already frees entries after the
@@ -465,7 +465,7 @@ class StorageManagerCL(Component):
 
             # --- Step 1b: Process pending push_backs (append at tail, _next_*) ---
             for i in range(s._cfg_max_allocs):
-                if i < s._pending_pb_count:
+                if i < s._pending_pb_count and s._pending_pb_idx[i] != s.INVALID:
                     tid = s._pending_pb_tid[i]
                     idx = s._pending_pb_idx[i]
                     data = s._pending_pb_data[i]
@@ -1162,50 +1162,69 @@ class StorageManagerCL(Component):
         @update_ff
         def up_storage_manager():
             if s.reset:
-                # Reset all state — every variable gets an explicit reset value
-                for i in range(s._cfg_depth):
-                    s._state_data[i] = _make_fresh_entry()
-                    s._state_nxt_ptr[i] = (
-                        (i + 1) if i < s._cfg_depth - 1 else s.INVALID
-                    )
+                # State variables — whole-array reset matching construct initial values
+                s._state_data = [None] * cfg_depth
+                s._state_nxt_ptr = [s.INVALID] * cfg_depth
+                s._state_head = [s.INVALID] * cfg_num_threads
+                s._state_tail = [s.INVALID] * cfg_num_threads
+                s._state_count = [0] * cfg_num_threads
                 s._state_free_head = 0
-                for tid in range(s._cfg_num_threads):
-                    s._state_head[tid] = s.INVALID
-                    s._state_tail[tid] = s.INVALID
-                    s._state_count[tid] = 0
-                # Clear pending_* during reset (pragmatic exception to 5-layer pattern:
-                # stale pending ops from before reset would assert-fail if consumed
-                # against freshly reset state)
-                for i in range(s._cfg_max_allocs):
-                    s._pending_pa_tid[i] = 0
-                    s._pending_pa_idx[i] = s.INVALID
-                    s._pending_pa_data[i] = None
+                # Free list initialization (separate from per-element reset)
+                for i in range(cfg_depth - 1):
+                    s._state_nxt_ptr[i] = i + 1
+                s._state_nxt_ptr[cfg_depth - 1] = s.INVALID
+
+                # Next-state variables — MUST match _state_* values to prevent
+                # @update_ff from committing stale _next_* if @update_once
+                # hasn't re-initialized them from _state_* yet.
+                s._next_nxt_ptr = [0] * cfg_depth
+                for i in range(cfg_depth - 1):
+                    s._next_nxt_ptr[i] = i + 1
+                s._next_nxt_ptr[cfg_depth - 1] = s.INVALID
+                s._next_head = [s.INVALID] * cfg_num_threads
+                s._next_tail = [s.INVALID] * cfg_num_threads
+                s._next_count = [0] * cfg_num_threads
+                s._next_free_head = 0
+                s._next_data_upd_idx = [s.INVALID] * s._cfg_max_next_data_upd
+                s._next_data_upd_val = [None] * s._cfg_max_next_data_upd
+                s._next_data_upd_count = 0
+
+                # Pending buffers — clear during reset (stale pending ops from before
+                # reset would assert-fail if consumed against freshly reset state)
+                s._pending_pa_tid = [0] * cfg_max_allocs_per_cycle
+                s._pending_pa_idx = [s.INVALID] * cfg_max_allocs_per_cycle
+                s._pending_pa_data = [None] * cfg_max_allocs_per_cycle
                 s._pending_pa_count = 0
-                for i in range(s._cfg_max_allocs):
-                    s._pending_pb_tid[i] = 0
-                    s._pending_pb_idx[i] = s.INVALID
-                    s._pending_pb_data[i] = None
+
+                s._pending_pb_tid = [0] * cfg_max_allocs_per_cycle
+                s._pending_pb_idx = [s.INVALID] * cfg_max_allocs_per_cycle
+                s._pending_pb_data = [None] * cfg_max_allocs_per_cycle
                 s._pending_pb_count = 0
-                for i in range(s._cfg_max_write_entries):
-                    s._pending_we_idx[i] = s.INVALID
-                    s._pending_we_data[i] = None
+
+                s._pending_we_idx = [s.INVALID] * cfg_max_write_entries_per_cycle
+                s._pending_we_data = [None] * cfg_max_write_entries_per_cycle
                 s._pending_we_count = 0
-                for i in range(s._cfg_max_inserts):
-                    s._pending_pi_tid[i] = 0
-                    s._pending_pi_anchor[i] = s.INVALID
-                    s._pending_pi_idx[i] = s.INVALID
-                    s._pending_pi_data[i] = None
+
+                s._pending_pi_tid = [0] * cfg_max_inserts_per_cycle
+                s._pending_pi_anchor = [s.INVALID] * cfg_max_inserts_per_cycle
+                s._pending_pi_idx = [s.INVALID] * cfg_max_inserts_per_cycle
+                s._pending_pi_data = [None] * cfg_max_inserts_per_cycle
                 s._pending_pi_count = 0
-                for i in range(s._cfg_max_squashes):
-                    s._pending_ps_anchor[i] = s.INVALID
+
+                s._pending_ps_tid = [0] * cfg_max_squashes_per_cycle
+                s._pending_ps_anchor = [s.INVALID] * cfg_max_squashes_per_cycle
                 s._pending_ps_count = 0
+
+                s._pending_pr_tid = [0] * cfg_max_releases_per_cycle
                 s._pending_pr_count = 0
-                for i in range(s._cfg_max_pops):
-                    s._pending_pp_tid[i] = 0
+
+                s._pending_pp_tid = [0] * cfg_max_pops_per_cycle
                 s._pending_pp_count = 0
+
+                s._pending_pc_tid = [0] * cfg_max_clears_per_cycle
                 s._pending_pc_count = 0
-                for i in range(s._cfg_max_resets):
-                    s._pending_prst_tid[i] = None
+
+                s._pending_prst_tid = [None] * cfg_max_resets_per_cycle
                 s._pending_prst_count = 0
             else:
                 # Commit _next_* → _state_* (computed by up_process)

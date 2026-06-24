@@ -120,17 +120,24 @@ def make_ftq_insert_req(**kwargs):
 def tick_ftq(ftq):
     """Advance FTQ by one cycle (processes pending operations).
 
-    Calls ftq.up_ftq_sm() then ftq.up_ftq() to process buffered inserts,
-    pops, squashes, locks, etc. without running a full sim_tick on the
-    parent BAC component.
+    Processes buffered inserts, pops, squashes, locks, etc. without
+    running a full sim_tick on the parent BAC component.
 
-    Also calls the SM's up_storage_manager (@update_ff) to commit
-    pending push_backs, so that sm_is_full() and sm_push_back() observe
-    correct state on subsequent cycles.
+    Order: FTQ @update_once → SM @update_once → SM @update_ff → FTQ @update_ff.
+
+    This ensures:
+      - FTQ processes pending ops (up_ftq_sm), which may buffer SM push_backs
+      - SM processes those push_backs (up_process), updating _next_free_head
+      - SM commits _next_* → _state_* (up_storage_manager)
+      - FTQ commits _next_* → _state_* (up_ftq), making changes visible
     """
-    ftq.up_ftq_sm()
-    ftq.sm.up_storage_manager()
-    ftq.up_ftq()
+    # Phase 1: @update_once — process pending ops, compute _next_*
+    ftq.up_ftq_sm()                 # FTQ processing — may call SM push_back
+    ftq.sm.up_process()             # SM processing — processes pending allocs
+
+    # Phase 2: @update_ff — commit _next_* → _state_*
+    ftq.sm.up_storage_manager()     # SM commit
+    ftq.up_ftq()                    # FTQ commit
 
 
 def make_resteer_req(**kwargs):

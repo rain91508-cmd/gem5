@@ -18,11 +18,11 @@ Notes on the checkpoint scheme:
     in lockstep.
 
 State invariants:
-  - s.entries: list[list[BTBEntry]], fixed size num_sets × assoc.
+  - s._state_entries: list[list[BTBEntry]], fixed size num_sets × assoc.
     Each entry has a "valid" flag; invalid entries have valid=False.
     Within a set, at most one valid entry has a given tag.
-  - s.lru: list[list[int]], one per set, ordered MRU→LRU.
-    s.lru[set][0] is the MRU way, s.lru[set][-1] is the LRU way.
+  - s._state_lru: list[list[int]], one per set, ordered MRU→LRU.
+    s._state_lru[set][0] is the MRU way, s._state_lru[set][-1] is the LRU way.
     All ways 0..assoc-1 appear exactly once per set.
   - All state mutation occurs exclusively in the @update_ff block
     (up_btb), which is invoked automatically by sim_tick().
@@ -96,8 +96,13 @@ class BTBCL(Component):
         ), f"BTBCL: num_sets={s._cfg_num_sets} is not a power of 2"
 
         # Local factory functions for RTL convertibility (R32 fix)
+        # cl_check: const_func
         def _make_empty_entry():
             return BTBEntry()
+
+        # cl_check: const_func
+        def _make_lru_initial():
+            return list(range(cfg_assoc))
 
         def _make_entry(valid, tag, target, branch_type, is_call, is_return,
                         is_indirect, is_uncond, inst_size):
@@ -124,13 +129,18 @@ class BTBCL(Component):
             return BTBAccessResp(btb_access_hit=False)
 
         # Per-set storage: list of ways, each way is an entry dict
-        s.entries = [  # cl_check: allow=R_VAR
-            [_make_empty_entry() for _ in range(cfg_assoc)] for _ in range(cfg_num_entries // cfg_assoc)
-        ]
+        s._state_entries = [0] * (cfg_num_entries // cfg_assoc)
+        for i in range(s._cfg_num_sets):
+            ways = [0] * cfg_assoc
+            for j in range(cfg_assoc):
+                ways[j] = _make_empty_entry()
+            s._state_entries[i] = ways
 
         # LRU counters: one per set, tracks access order of ways
         # lru[set] is a list of way indices ordered from MRU (index 0) to LRU (last)
-        s.lru = [list(range(cfg_assoc)) for _ in range(cfg_num_entries // cfg_assoc)]  # cl_check: allow=R_VAR
+        s._state_lru = [_make_lru_initial()] * s._cfg_num_sets
+        for i in range(s._cfg_num_sets):
+            s._state_lru[i] = _make_lru_initial()
 
         # Cfg-annotated aliases for the CL checker (fv-strict range bound recognition).
         # Using _cfg_ prefix so the checker registers them as cfg_ variables.
@@ -145,16 +155,21 @@ class BTBCL(Component):
         s._pending_mru_update = None  # (set_idx, way) — from _access
 
         # --- Next-state wires (written by @update_once, committed by @update_ff) ---
-        s._next_entries = [
-            [_make_empty_entry() for _ in range(cfg_assoc)] for _ in range(cfg_num_entries // cfg_assoc)
-        ]
-        s._next_lru = [list(range(cfg_assoc)) for _ in range(cfg_num_entries // cfg_assoc)]
+        s._next_entries = [0] * (cfg_num_entries // cfg_assoc)
+        for i in range(s._cfg_num_sets):
+            ways = [0] * cfg_assoc
+            for j in range(cfg_assoc):
+                ways[j] = _make_empty_entry()
+            s._next_entries[i] = ways
+        s._next_lru = [_make_lru_initial()] * s._cfg_num_sets
+        for i in range(s._cfg_num_sets):
+            s._next_lru[i] = _make_lru_initial()
 
         # --- CalleeIfcCL methods (defined as closures inside construct for R34 compliance) ---
         def _access(req):
             """BTB access: lookup with MRU update (buffered). Returns BTBAccessResp.
 
-            Layer 1: reads from committed state_* (s.entries, s.lru).
+            Layer 1: reads from committed state_* (s._state_entries, s._state_lru).
             The MRU update is buffered in _pending_mru_update and applied in
             up_process (@update_once) for RTL convertibility.
             """
@@ -163,7 +178,7 @@ class BTBCL(Component):
             way = s._find_way(set_idx, tag)
 
             if 0 <= way < s._cfg_assoc:
-                entry = s.entries[set_idx][way]
+                entry = s._state_entries[set_idx][way]
                 # Buffer MRU update — processed in up_process @update_once
                 s._pending_mru_update = (set_idx, way)
                 return _make_access_resp_hit(
@@ -210,9 +225,9 @@ class BTBCL(Component):
             # 1. Initialise _next_* from committed state
             for set_idx in range(s._cfg_num_sets):
                 for way in range(s._cfg_assoc):
-                    s._next_entries[set_idx][way] = s.entries[set_idx][way]
+                    s._next_entries[set_idx][way] = s._state_entries[set_idx][way]
                 # Copy LRU as a new list (not a reference)
-                s._next_lru[set_idx] = list(s.lru[set_idx])
+                s._next_lru[set_idx] = list(s._state_lru[set_idx])
 
             # 2. Process pending operations in priority order.
             #    All writes go to _next_* — state_* is never mutated here.
@@ -280,10 +295,24 @@ class BTBCL(Component):
             Layer 5: no interface calls, no complex logic.
             """
             if s.reset:
-                for set_idx in range(s._cfg_num_sets):
-                    for way in range(s._cfg_assoc):
-                        s.entries[set_idx][way] = _make_empty_entry()
-                    s.lru[set_idx] = list(range(s._cfg_assoc))
+                s._state_entries = [0] * (cfg_num_entries // cfg_assoc)
+                for i in range(s._cfg_num_sets):
+                    ways = [0] * cfg_assoc
+                    for j in range(cfg_assoc):
+                        ways[j] = _make_empty_entry()
+                    s._state_entries[i] = ways
+                s._state_lru = [_make_lru_initial()] * s._cfg_num_sets
+                for i in range(s._cfg_num_sets):
+                    s._state_lru[i] = _make_lru_initial()
+                s._next_entries = [0] * (cfg_num_entries // cfg_assoc)
+                for i in range(s._cfg_num_sets):
+                    ways = [0] * cfg_assoc
+                    for j in range(cfg_assoc):
+                        ways[j] = _make_empty_entry()
+                    s._next_entries[i] = ways
+                s._next_lru = [_make_lru_initial()] * s._cfg_num_sets
+                for i in range(s._cfg_num_sets):
+                    s._next_lru[i] = _make_lru_initial()
                 s._pending_update = None
                 s._pending_flush = False
                 s._pending_mru_update = None
@@ -292,8 +321,8 @@ class BTBCL(Component):
             # Commit _next_* → state_*
             for set_idx in range(s._cfg_num_sets):
                 for way in range(s._cfg_assoc):
-                    s.entries[set_idx][way] = s._next_entries[set_idx][way]
-                s.lru[set_idx] = list(s._next_lru[set_idx])
+                    s._state_entries[set_idx][way] = s._next_entries[set_idx][way]
+                s._state_lru[set_idx] = list(s._next_lru[set_idx])
 
             # NOTE: Layer 5 (@update_ff) MUST NOT clear pending_* here.
             # Layer 4 (@update_once) already handles clearing _pending_*
@@ -332,7 +361,7 @@ class BTBCL(Component):
         # Parallel scan: OK for small assoc (typically 2-4 ways)
         # Iteration order: way 0..assoc-1. Order is irrelevant — at most one valid entry matches a given tag (enforced by invariant).
         for way in range(s._cfg_assoc):
-            entry = s.entries[set_idx][way]
+            entry = s._state_entries[set_idx][way]
             if entry.valid and entry.tag == tag:
                 return way
         return s._cfg_assoc
@@ -344,7 +373,7 @@ class BTBCL(Component):
         Uses a loop-based shift (no dynamic list insert/remove) for RTL
         convertibility (R24 compliance).
         """
-        lru = s.lru[set_idx]
+        lru = s._state_lru[set_idx]
         # Find way and shift all elements before it right by 1
         for i in range(s._cfg_assoc):
             if lru[i] == way:

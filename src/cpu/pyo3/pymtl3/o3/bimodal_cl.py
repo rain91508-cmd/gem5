@@ -313,9 +313,12 @@ class BimodalCL(Component):
         @update_ff
         def up_bimodal():
             if s.reset:
-                s._state_counters = [0] * s._cfg_num_entries
+                s._state_counters = [0] * cfg_num_entries
+                s._pending_train_req = [None] * cfg_max_pending_updates
                 s._pending_train_count = 0
+                s._pending_squash_to_req = [None] * cfg_max_pending_updates
                 s._pending_squash_to_count = 0
+                s._next_counters = [0] * cfg_num_entries
             else:
                 # Commit _next_* → state_*
                 for i in range(s._cfg_num_entries):

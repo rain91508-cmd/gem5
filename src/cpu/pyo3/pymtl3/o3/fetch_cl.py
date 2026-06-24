@@ -163,6 +163,26 @@ class FetchCL(Component):
             getattr(s, f"pt_drain_{i}").__ifloordiv__(pt.drain_ifc)
 
         # ===================================================================
+        # Const factory functions for RTL-compatible initial values
+        # ===================================================================
+
+        # cl_check: const_func
+        def _make_priority_list():
+            return list(range(cfg_max_threads))
+
+        # cl_check: const_func
+        def _make_default_stall_flags():
+            result = [None] * cfg_max_threads
+            for i in range(cfg_max_threads):
+                result[i] = StallFlags()
+            return result
+
+        # cl_check: const_func
+        def _make_fq_free_next():
+            n = cfg_fetch_queue_size * cfg_max_threads
+            return [0] + list(range(2, n + 1)) + [0]
+
+        # ===================================================================
         # Current-cycle state (latched in @update_ff)
         # ===================================================================
 
@@ -173,14 +193,14 @@ class FetchCL(Component):
         # Activity tracking flag (Fetch Block Spec Section 2.20 step 7)
         s._state_wrote_to_time_buffer = False
         # Round-robin priority list for SMT (Fetch Block Spec Section 2.10)
-        s._state_priority_list = list(range(cfg_max_threads))
+        s._state_priority_list = _make_priority_list()
         # Current priority index (Fetch Block Spec Section 2.10)
         s._state_priority_idx = 0
         # Global fetch status: Active/Inactive (Fetch Block Spec Section 5.3)
-        s._state_global_status = FetchGlobalStatus.Inactive
+        s._state_global_status = 0  # FetchGlobalStatus.Inactive
         s._cfg_trace_enabled = False
         # Per-thread stall flags (Fetch Block Spec Section 2.9)
-        s._state_stalls = [StallFlags() for _ in range(cfg_max_threads)]
+        s._state_stalls = _make_default_stall_flags()
         # Per-thread pipelined prefetch flags (Fetch Block Spec Section 2.20 step 5)
         s._state_issue_pipelined_ifetch = [False] * cfg_max_threads
 
@@ -189,19 +209,18 @@ class FetchCL(Component):
         # Per-thread linked lists in a shared pool for CL model
         # Fixed-size arrays instead of dynamic dicts for performance
         # ===================================================================
-        total_size = cfg_fetch_queue_size * cfg_max_threads
-        s._cfg_fq_total_size = total_size  # compile-time constant for bounded iteration
-        s._state_fq_data = [None] * (total_size + 1)    # Index 0 = INVALID, 1..total_size are entries
-        s._state_fq_next = [0] * (total_size + 1)       # Next pointer (0 = INVALID)
-        s._state_fq_valid = [False] * (total_size + 1)  # Valid flag per entry
+        s._cfg_fq_total_size = cfg_fetch_queue_size * cfg_max_threads  # compile-time constant for bounded iteration
+        s._state_fq_data = [None] * (cfg_fetch_queue_size * cfg_max_threads + 1)    # Index 0 = INVALID, 1..total_size are entries
+        s._state_fq_next = [0] * (cfg_fetch_queue_size * cfg_max_threads + 1)       # Next pointer (0 = INVALID)
+        s._state_fq_valid = [False] * (cfg_fetch_queue_size * cfg_max_threads + 1)  # Valid flag per entry
         s._state_fq_head = [0] * cfg_max_threads            # Per-thread head (0 = INVALID)
         s._state_fq_tail = [0] * cfg_max_threads            # Per-thread tail (0 = INVALID)
         s._state_fq_count = [0] * cfg_max_threads           # Per-thread count
 
         # Free list as a linked list instead of Python list
         s._state_fq_free_head = 1                       # Head of free list
-        s._state_fq_free_next = [0] + list(range(2, total_size + 1)) + [0]  # Linked free list: 1->2->...->total_size->0
-        s._state_fq_free_tail = total_size              # Tail of free list (for appending freed entries)
+        s._state_fq_free_next = _make_fq_free_next()    # Linked free list: 1->2->...->total_size->0
+        s._state_fq_free_tail = cfg_fetch_queue_size * cfg_max_threads  # Tail of free list (for appending freed entries)
 
         # Per-thread cached state (latched from pending buffers in @update_ff)
         s._state_ftq_head = [None] * cfg_max_threads
@@ -213,12 +232,12 @@ class FetchCL(Component):
         # Next-cycle wire variables (written by tick(), latched in @update_ff)
         # ===================================================================
 
-        s._next_seq_num_counter = s._state_seq_num_counter
+        s._next_seq_num_counter = 1
         s._next_num_inst = 0
         s._next_wrote_to_time_buffer = False
-        s._next_priority_list = list(s._state_priority_list)
+        s._next_priority_list = _make_priority_list()
         s._next_priority_idx = 0
-        s._next_global_status = s._state_global_status
+        s._next_global_status = 0
         s._next_stalls_decode = [False] * cfg_max_threads
         s._next_stalls_drain = [False] * cfg_max_threads
         s._next_issue_pipelined_ifetch = [False] * cfg_max_threads
@@ -808,29 +827,28 @@ class FetchCL(Component):
             s._next_seq_num_counter = 1
             s._next_num_inst = 0
             s._next_wrote_to_time_buffer = False
-            s._next_priority_list = list(range(s._cfg_max_threads))
+            s._next_priority_list = _make_priority_list()
             s._next_priority_idx = 0
-            s._next_global_status = FetchGlobalStatus.Inactive
-            for tid in range(s._cfg_max_threads):
+            s._next_global_status = 0  # FetchGlobalStatus.Inactive
+            for tid in range(cfg_max_threads):
                 s._cfg_per_thread[tid].reset_stage()
-                s._next_stalls_decode[tid] = False
-                s._next_stalls_drain[tid] = False
-                s._state_ftq_head[tid] = None
-                s._state_icache_resp_buf[tid] = None
-                s._state_bac_resteer_ack_buf[tid] = None
-                s._next_issue_pipelined_ifetch[tid] = False
-                s._next_thread_skip[tid] = False
+            s._next_stalls_decode = [False] * cfg_max_threads
+            s._next_stalls_drain = [False] * cfg_max_threads
+            s._state_ftq_head = [None] * cfg_max_threads
+            s._state_icache_resp_buf = [None] * cfg_max_threads
+            s._state_bac_resteer_ack_buf = [None] * cfg_max_threads
+            s._next_issue_pipelined_ifetch = [False] * cfg_max_threads
+            s._next_thread_skip = [False] * cfg_max_threads
             # Reset shared fetchQueue StorageManager (B2)
-            total_size = s._cfg_fetch_queue_size * s._cfg_max_threads
-            s._state_fq_data = [None] * (total_size + 1)
-            s._state_fq_next = [0] * (total_size + 1)
-            s._state_fq_valid = [False] * (total_size + 1)
-            s._state_fq_head = [0] * s._cfg_max_threads
-            s._state_fq_tail = [0] * s._cfg_max_threads
-            s._state_fq_count = [0] * s._cfg_max_threads
+            s._state_fq_data = [None] * (cfg_fetch_queue_size * cfg_max_threads + 1)
+            s._state_fq_next = [0] * (cfg_fetch_queue_size * cfg_max_threads + 1)
+            s._state_fq_valid = [False] * (cfg_fetch_queue_size * cfg_max_threads + 1)
+            s._state_fq_head = [0] * cfg_max_threads
+            s._state_fq_tail = [0] * cfg_max_threads
+            s._state_fq_count = [0] * cfg_max_threads
             s._state_fq_free_head = 1
-            s._state_fq_free_next = [0] + list(range(2, total_size + 1)) + [0]
-            s._state_fq_free_tail = total_size
+            s._state_fq_free_next = _make_fq_free_next()
+            s._state_fq_free_tail = cfg_fetch_queue_size * cfg_max_threads
 
         s.reset_stage = reset_stage
 
@@ -1201,46 +1219,47 @@ class FetchCL(Component):
                 s._state_seq_num_counter = 1
                 s._state_num_inst = 0
                 s._state_wrote_to_time_buffer = False
-                s._state_priority_list = list(range(s._cfg_max_threads))
+                s._state_priority_list = _make_priority_list()
                 s._state_priority_idx = 0
-                s._state_global_status = FetchGlobalStatus.Inactive
-                for tid in range(s._cfg_max_threads):
+                s._state_global_status = 0  # FetchGlobalStatus.Inactive
+                # Per-thread sub-component reset + whole-array state reset
+                for tid in range(cfg_max_threads):
                     # Direct call during reset (bypasses CallerIfcCL since
                     # @update_ff cannot call CL method ports)
                     s._cfg_per_thread[tid].reset_stage()
-                    s._state_stalls[tid] = s._make_stall_flags(False, False)
-                    s._state_ftq_head[tid] = None
-                    s._state_bc_snapshot[tid] = None
-                    s._state_icache_resp_buf[tid] = None
-                    s._state_bac_resteer_ack_buf[tid] = None
-                    s._state_issue_pipelined_ifetch[tid] = False
+                s._state_stalls = _make_default_stall_flags()
+                s._state_ftq_head = [None] * cfg_max_threads
+                s._state_bc_snapshot = [None] * cfg_max_threads
+                s._state_icache_resp_buf = [None] * cfg_max_threads
+                s._state_bac_resteer_ack_buf = [None] * cfg_max_threads
+                s._state_issue_pipelined_ifetch = [False] * cfg_max_threads
 
                 # Reset next-state wires
                 s._next_seq_num_counter = 1
                 s._next_num_inst = 0
                 s._next_wrote_to_time_buffer = False
-                s._next_priority_list = list(range(s._cfg_max_threads))
+                s._next_priority_list = _make_priority_list()
                 s._next_priority_idx = 0
-                s._next_global_status = FetchGlobalStatus.Inactive
-                for tid in range(s._cfg_max_threads):
-                    s._next_stalls_decode[tid] = False
-                    s._next_stalls_drain[tid] = False
-                    s._next_issue_pipelined_ifetch[tid] = False
-                    s._next_thread_skip[tid] = False
+                s._next_global_status = 0
+                s._next_stalls_decode = [False] * cfg_max_threads
+                s._next_stalls_drain = [False] * cfg_max_threads
+                s._next_issue_pipelined_ifetch = [False] * cfg_max_threads
+                s._next_thread_skip = [False] * cfg_max_threads
 
                 # Reset pending buffer wires
                 s._pending_bc_valid = False
                 s._pending_bc = None
                 s._pending_decode_squash = None
                 s._pending_decode_squash_valid = False
-                for tid in range(s._cfg_max_threads):
-                    s._pending_ftq_head_valid[tid] = False
-                    s._pending_icache_resp_valid[tid] = False
-                    s._pending_bac_resteer_ack_valid[tid] = False
-                    s._pending_ftq_head[tid] = None
-                    s._pending_icache_resp[tid] = None
-                    s._pending_bac_resteer_ack[tid] = None
-                    s._pending_icache_resp_consumed[tid] = False
+                s._pending_ftq_head_valid = [False] * cfg_max_threads
+                s._pending_icache_resp_valid = [False] * cfg_max_threads
+                s._pending_bac_resteer_ack_valid = [False] * cfg_max_threads
+                s._pending_ftq_head = [None] * cfg_max_threads
+                s._pending_icache_resp = [None] * cfg_max_threads
+                s._pending_bac_resteer_ack = [None] * cfg_max_threads
+                s._pending_icache_resp_consumed = [False] * cfg_max_threads
+                s._pending_ftq_clear_head_history = [False] * cfg_max_threads
+                s._pending_ftq_pop_req = [False] * cfg_max_threads
 
                 # Reset CallerIfcCL buffers
                 s._next_caller_icache_req_valid = False
@@ -1255,23 +1274,25 @@ class FetchCL(Component):
                 s._pending_decode_drain_req_valid = False
 
                 # Reset pending FQ operation buffers
-                for tid in range(s._cfg_max_threads):
-                    s._pending_fq_push_valid[tid] = False
-                    s._pending_fq_pop_valid[tid] = False
-                    s._pending_fq_pop_count[tid] = 0
-                    s._pending_fq_flush_valid[tid] = False
+                s._pending_fq_push_tid = [0] * cfg_max_threads
+                s._pending_fq_push_inst = [None] * cfg_max_threads
+                s._pending_fq_push_valid = [False] * cfg_max_threads
+                s._pending_fq_pop_tid = [0] * cfg_max_threads
+                s._pending_fq_pop_valid = [False] * cfg_max_threads
+                s._pending_fq_pop_count = [0] * cfg_max_threads
+                s._pending_fq_flush_tid = [0] * cfg_max_threads
+                s._pending_fq_flush_valid = [False] * cfg_max_threads
 
                 # Reset shared fetchQueue StorageManager (B2)
-                total_size = s._cfg_fetch_queue_size * s._cfg_max_threads
-                s._state_fq_data = [None] * (total_size + 1)
-                s._state_fq_next = [0] * (total_size + 1)
-                s._state_fq_valid = [False] * (total_size + 1)
-                s._state_fq_head = [0] * s._cfg_max_threads
-                s._state_fq_tail = [0] * s._cfg_max_threads
-                s._state_fq_count = [0] * s._cfg_max_threads
+                s._state_fq_data = [None] * (cfg_fetch_queue_size * cfg_max_threads + 1)
+                s._state_fq_next = [0] * (cfg_fetch_queue_size * cfg_max_threads + 1)
+                s._state_fq_valid = [False] * (cfg_fetch_queue_size * cfg_max_threads + 1)
+                s._state_fq_head = [0] * cfg_max_threads
+                s._state_fq_tail = [0] * cfg_max_threads
+                s._state_fq_count = [0] * cfg_max_threads
                 s._state_fq_free_head = 1
-                s._state_fq_free_next = [0] + list(range(2, total_size + 1)) + [0]
-                s._state_fq_free_tail = total_size
+                s._state_fq_free_next = _make_fq_free_next()
+                s._state_fq_free_tail = cfg_fetch_queue_size * cfg_max_threads
             else:
                 # --- Apply pending CalleeIfcCL buffers to state ---
 
@@ -1338,7 +1359,7 @@ class FetchCL(Component):
                             s._state_fq_data[idx] = None
                             s._state_fq_valid[idx] = False
                             s._state_fq_next[idx] = 0
-                            _fq_free_index(idx)
+                            s._fq_free_index(idx)
                             idx = next_idx
                         s._state_fq_head[tid] = 0
                         s._state_fq_tail[tid] = 0
@@ -1362,7 +1383,7 @@ class FetchCL(Component):
                             s._state_fq_valid[idx] = False
                             s._state_fq_head[tid] = s._state_fq_next[idx]
                             s._state_fq_next[idx] = 0
-                            _fq_free_index(idx)
+                            s._fq_free_index(idx)
                             s._state_fq_count[tid] -= 1
                             if s._state_fq_count[tid] == 0:
                                 s._state_fq_tail[tid] = 0
@@ -1371,7 +1392,7 @@ class FetchCL(Component):
 
                     # Push last (after pop so tail pointer is correct)
                     if s._pending_fq_push_valid[tid]:
-                        idx = _fq_alloc_index()
+                        idx = s._fq_alloc_index()
                         if idx != 0:
                             inst = s._pending_fq_push_inst[tid]
                             s._state_fq_data[idx] = inst

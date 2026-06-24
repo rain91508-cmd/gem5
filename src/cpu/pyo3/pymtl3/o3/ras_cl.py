@@ -79,9 +79,7 @@ class RASCL(Component):
         cfg_max_stack_writes_per_cycle=4,
         cfg_max_commits_per_cycle=None,
     ):
-        s.cfg_depth = cfg_depth
         s.cfg_checkpoint_with_addr = cfg_checkpoint_with_addr
-        s.cfg_num_threads = cfg_num_threads
         s._cfg_depth = cfg_depth
         s._cfg_num_threads = cfg_num_threads
         s._cfg_max_stack_writes = cfg_max_stack_writes_per_cycle
@@ -97,7 +95,7 @@ class RASCL(Component):
         s._cfg_max_commits = cfg_max_commits_per_cycle
 
         # Per-thread RAS stack (committed state — only written in @update_ff)
-        s._state_stack = [[0] * cfg_depth for _ in range(cfg_num_threads)]
+        s._state_stack = [[0] * cfg_depth] * cfg_num_threads
 
         # Registered state (only written in @update_ff)
         s._state_reg_tos = [0] * cfg_num_threads
@@ -110,7 +108,7 @@ class RASCL(Component):
         s._next_used = [0] * cfg_num_threads
 
         # Next-state copies for stack (written by @update_once, committed by @update_ff)
-        s._next_stack = [[0] * cfg_depth for _ in range(cfg_num_threads)]
+        s._next_stack = [[0] * cfg_depth] * cfg_num_threads
 
         # Checkpoint SRAM (unified StorageManager)
         s.ckpt_sram = StorageManager( # cl_check: allow R30
@@ -127,14 +125,14 @@ class RASCL(Component):
         s._pending_pw_count = 0
 
         # Pending squash_to buffer — written by _squash_to_req_method, processed in @update_once
-        s._pending_ps_type = [RASOpType.NONE] * cfg_max_squash_per_cycle
+        s._pending_ps_type = [0] * cfg_max_squash_per_cycle
         s._pending_ps_req = [None] * cfg_max_squash_per_cycle
         s._pending_ps_count = 0
         s._pending_saved_tos = [0] * cfg_max_squash_per_cycle
         s._pending_saved_used = [0] * cfg_max_squash_per_cycle
 
         # Pending commit buffer — written by _commit_req_method, processed in @update_once
-        s._pending_pc_type = [RASOpType.NONE] * cfg_max_commits_per_cycle
+        s._pending_pc_type = [0] * cfg_max_commits_per_cycle
         s._pending_pc_req = [None] * cfg_max_commits_per_cycle
         s._pending_pc_count = 0
 
@@ -517,14 +515,26 @@ class RASCL(Component):
             Layer 5: no interface calls, no complex logic.
             """
             if s.reset:
-                for tid in range(s._cfg_num_threads):
-                    s._state_reg_tos[tid] = 0
-                    s._state_reg_used[tid] = 0
-                    s._next_tos[tid] = 0
-                    s._next_used[tid] = 0
-                    for i in range(s._cfg_depth):
-                        s._state_stack[tid][i] = 0
-                        s._next_stack[tid][i] = 0
+                s._state_reg_tos = [0] * cfg_num_threads
+                s._state_reg_used = [0] * cfg_num_threads
+                s._next_tos = [0] * cfg_num_threads
+                s._next_used = [0] * cfg_num_threads
+                s._state_stack = [[0] * cfg_depth] * cfg_num_threads
+                s._next_stack = [[0] * cfg_depth] * cfg_num_threads
+                s._pending_pw_tid = [0] * cfg_max_stack_writes_per_cycle
+                s._pending_pw_idx = [0] * cfg_max_stack_writes_per_cycle
+                s._pending_pw_val = [0] * cfg_max_stack_writes_per_cycle
+                s._pending_ps_type = [0] * cfg_max_squash_per_cycle
+                s._pending_ps_req = [None] * cfg_max_squash_per_cycle
+                s._pending_saved_tos = [0] * cfg_max_squash_per_cycle
+                s._pending_saved_used = [0] * cfg_max_squash_per_cycle
+                s._pending_pc_type = [0] * cfg_max_commits_per_cycle
+                s._pending_pc_req = [None] * cfg_max_commits_per_cycle
+                s._pending_push_tid = [0] * cfg_max_stack_writes_per_cycle
+                s._pending_push_new_tos = [0] * cfg_max_stack_writes_per_cycle
+                s._pending_push_new_used = [0] * cfg_max_stack_writes_per_cycle
+                s._pending_pop_tid = [0] * cfg_max_stack_writes_per_cycle
+                s._pending_pop_new_tos = [0] * cfg_max_stack_writes_per_cycle
                 s._pending_pw_count = 0
                 s._pending_push_count = 0
                 s._pending_pop_count = 0

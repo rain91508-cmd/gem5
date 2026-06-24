@@ -251,7 +251,7 @@ class BPredUnitCL(Component):
             cfg_max_allocs_per_cycle=max(cfg_num_threads * 2, 2),
         )
 
-        INVALID = StorageManager.INVALID
+        s._cfg_INVALID = StorageManager.INVALID
 
         # --- Buffered operations (fixed per-thread slots, written by CalleeIfcCL) ---
         s._pending_update_req = [None] * s.cfg_num_threads
@@ -261,11 +261,11 @@ class BPredUnitCL(Component):
 
         # --- Update walk FSM state (committed by @update_ff) ---
         s._state_update_fsm_active = [False] * s.cfg_num_threads
-        s._state_update_fsm_target = [INVALID] * s.cfg_num_threads
+        s._state_update_fsm_target = [s._cfg_INVALID] * s.cfg_num_threads
 
         # --- Update walk FSM next state (written by @update_once) ---
         s._next_update_fsm_active = [False] * s.cfg_num_threads
-        s._next_update_fsm_target = [INVALID] * s.cfg_num_threads
+        s._next_update_fsm_target = [s._cfg_INVALID] * s.cfg_num_threads
 
         # --- Performance counters ---
         s._state_perf_branches = 0
@@ -438,19 +438,16 @@ class BPredUnitCL(Component):
                 # StorageManager reset is handled by its own @update_ff.
 
                 # Clear all pending buffers
-                for tid in range(s.cfg_num_threads):
-                    s._pending_update_req[tid] = None
-                    s._pending_update_valid[tid] = False
-                    s._pending_squash_req[tid] = None
-                    s._pending_squash_valid[tid] = False
+                s._pending_update_req = [None] * s.cfg_num_threads
+                s._pending_update_valid = [False] * s.cfg_num_threads
+                s._pending_squash_req = [None] * s.cfg_num_threads
+                s._pending_squash_valid = [False] * s.cfg_num_threads
 
                 # Reset update walk FSM state
-                INVALID = StorageManager.INVALID
-                for tid in range(s.cfg_num_threads):
-                    s._state_update_fsm_active[tid] = False
-                    s._state_update_fsm_target[tid] = INVALID
-                    s._next_update_fsm_active[tid] = False
-                    s._next_update_fsm_target[tid] = INVALID
+                s._state_update_fsm_active = [False] * s.cfg_num_threads
+                s._state_update_fsm_target = [s._cfg_INVALID] * s.cfg_num_threads
+                s._next_update_fsm_active = [False] * s.cfg_num_threads
+                s._next_update_fsm_target = [s._cfg_INVALID] * s.cfg_num_threads
 
                 # Reset performance counters
                 s._state_perf_branches = 0
@@ -483,7 +480,6 @@ class BPredUnitCL(Component):
                 s._state_perf_branches += s._pending_perf_branches
                 s._pending_perf_branches = 0
                 s._state_perf_mispredicts += s._next_perf_mispredicts
-                s._next_perf_mispredicts = 0
 
         s.up_bpu = up_bpu
 
@@ -499,7 +495,9 @@ class BPredUnitCL(Component):
             buffers sub-component operations, and computes next FSM state.
             Squash has priority over update; update extends an active walk.
             """
-            INVALID = StorageManager.INVALID
+
+            # Reset next-state accumulators
+            s._next_perf_mispredicts = 0
 
             # Default next-state pipeline response (updated only in 2-cycle mode)
             s._next_pipe_resp = _bpu_empty_resp()
@@ -518,7 +516,7 @@ class BPredUnitCL(Component):
                     s._pending_squash_req[tid] = None
                     # Cancel any active update walk for this thread
                     s._next_update_fsm_active[tid] = False
-                    s._next_update_fsm_target[tid] = INVALID
+                    s._next_update_fsm_target[tid] = s._cfg_INVALID
 
             # Process new update requests (start or extend walk)
             for tid in range(s.cfg_num_threads):
@@ -876,33 +874,32 @@ class BPredUnitCL(Component):
         operations and one release_head for the StorageManager. Sets
         _next_update_fsm_active to False when the walk reaches the target.
         """
-        INVALID = StorageManager.INVALID
         target_bb_idx = s._next_update_fsm_target[tid]
 
         if s.hist_is_empty(tid):
             s._next_update_fsm_active[tid] = False
-            s._next_update_fsm_target[tid] = INVALID
+            s._next_update_fsm_target[tid] = s._cfg_INVALID
             return
 
         curr = s.hist_head(tid)
-        if curr == INVALID:
+        if curr == s._cfg_INVALID:
             s._next_update_fsm_active[tid] = False
-            s._next_update_fsm_target[tid] = INVALID
+            s._next_update_fsm_target[tid] = s._cfg_INVALID
             return
 
         entry = s.hist_get_by_index(curr)
-        if not entry["valid"]:
+        if entry is None or not entry["valid"]:
             s._next_update_fsm_active[tid] = False
-            s._next_update_fsm_target[tid] = INVALID
+            s._next_update_fsm_target[tid] = s._cfg_INVALID
             return
 
         # Stop if we have passed the target boundary. Because entries are
         # released from the head, the head always points to the oldest
         # remaining entry; if it is already newer than the target, stop.
-        if curr != target_bb_idx and s.hist_next_ptr(curr) == INVALID:
+        if curr != target_bb_idx and s.hist_next_ptr(curr) == s._cfg_INVALID:
             # Last remaining entry is newer than target — walk is done.
             s._next_update_fsm_active[tid] = False
-            s._next_update_fsm_target[tid] = INVALID
+            s._next_update_fsm_target[tid] = s._cfg_INVALID
             return
 
         # Train conditional predictor
@@ -994,7 +991,7 @@ class BPredUnitCL(Component):
         # Walk completes when the released entry was the target
         if curr == target_bb_idx:
             s._next_update_fsm_active[tid] = False
-            s._next_update_fsm_target[tid] = INVALID
+            s._next_update_fsm_target[tid] = s._cfg_INVALID
 
         return mispredict
 
@@ -1009,7 +1006,7 @@ class BPredUnitCL(Component):
             return
 
         entry = s.hist_get_by_index(bb_idx)
-        if not entry["valid"]:
+        if entry is None or not entry["valid"]:
             return
 
         # cPred squash_to
@@ -1069,7 +1066,7 @@ class BPredUnitCL(Component):
             return
 
         entry = s.hist_get_by_index(bb_idx)
-        if not entry["valid"]:
+        if entry is None or not entry["valid"]:
             return
 
         # Placeholder allocation (type=2) does not squash younger entries
@@ -1084,7 +1081,7 @@ class BPredUnitCL(Component):
         if squash_type == 1:
             # Re-read entry (squash_to preserves the anchor)
             entry = s.hist_get_by_index(bb_idx)
-            if not entry["valid"]:
+            if entry is None or not entry["valid"]:
                 return
 
             # Mark as mispredict

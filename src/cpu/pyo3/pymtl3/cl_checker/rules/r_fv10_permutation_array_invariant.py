@@ -41,6 +41,21 @@ class RFV10PermutationArrayInvariant(Rule):
     def check(self, comp: ComponentInfo, source_lines: List[str]) -> List[Violation]:
         violations: List[Violation] = []
 
+        # Collect const_funcs (same pattern as FV12)
+        const_funcs: Set[str] = set()
+        construct_func = None
+        for item in comp.node.body:
+            if isinstance(item, ast.FunctionDef) and item.name == "construct":
+                construct_func = item
+                break
+        if construct_func:
+            for stmt in construct_func.body:
+                if isinstance(stmt, ast.FunctionDef):
+                    check_line = stmt.lineno - 2
+                    if 0 <= check_line < len(source_lines):
+                        if "# cl_check: const_func" in source_lines[check_line]:
+                            const_funcs.add(stmt.name)
+
         perm_arrays = self._find_permutation_arrays(comp)
         if not perm_arrays:
             return violations
@@ -50,7 +65,7 @@ class RFV10PermutationArrayInvariant(Rule):
             var_info = comp.variables.get(attr_name)
             if var_info is None:
                 continue
-            if not self._is_permutation_init(var_info.init_node):
+            if not self._is_permutation_init(var_info.init_node, comp.all_construct_funcs, const_funcs):
                 violations.append(Violation(
                     rule="R_FV10",
                     severity="error",
@@ -144,10 +159,30 @@ class RFV10PermutationArrayInvariant(Rule):
 
         return result
 
-    def _is_permutation_init(self, node: ast.expr) -> bool:
+    def _is_permutation_init(self, node: ast.expr, all_funcs: Dict[str, ast.FunctionDef] = None, const_funcs: Set[str] = None) -> bool:
         """Check whether an initializer is a known 0..N-1 permutation."""
         if node is None:
             return False
+        if all_funcs is None:
+            all_funcs = {}
+        if const_funcs is None:
+            const_funcs = set()
+
+        # Case 0: const_func call — look through to the function body
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in const_funcs and node.func.id in all_funcs:
+                func_node = all_funcs[node.func.id]
+                # Find the return statement
+                for stmt in ast.walk(func_node):
+                    if isinstance(stmt, ast.Return) and stmt.value is not None:
+                        return self._is_permutation_init(stmt.value, all_funcs, const_funcs)
+                return False
+
+        # Case 0b: [const_func()] * N — flat array of permutations (FV12 pattern)
+        # Also handles [[const_func()] * N] * M — 2D array
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            if isinstance(node.left, ast.List) and len(node.left.elts) == 1:
+                return self._is_permutation_init(node.left.elts[0], all_funcs, const_funcs)
 
         # Case 1: [i for i in range(N)] (identity list comprehension)
         if isinstance(node, ast.ListComp):

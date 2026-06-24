@@ -323,12 +323,43 @@ class DecodeCL(Component):
         cfg_preload_buf_size=16,
         cfg_decode_rename_buf_size=16,
         cfg_rename_width=P.MaxWidth,  # Spec Section 7: rename pipeline width
+        cfg_total_preload_slots=None,
+        cfg_total_dr_slots=None,
     ):
         s._cfg_decode_width = cfg_decode_width
         s._cfg_max_threads = cfg_max_threads
         s._cfg_preload_buf_size = cfg_preload_buf_size
         s._cfg_decode_rename_buf_size = cfg_decode_rename_buf_size
         s._cfg_rename_width = cfg_rename_width
+
+        # Compute total slot counts (dedicated cfg_ params for checker compliance)
+        if cfg_total_preload_slots is None:
+            cfg_total_preload_slots = cfg_preload_buf_size * cfg_max_threads + 1
+        if cfg_total_dr_slots is None:
+            cfg_total_dr_slots = cfg_decode_rename_buf_size * cfg_max_threads + 1
+        s._cfg_total_preload_slots = cfg_total_preload_slots
+        s._cfg_total_dr_slots = cfg_total_dr_slots
+
+        # cl_check: const_func
+        def _make_pb_free_next_list():
+            """Create free list for preload buffer: [0, 2, 3, ..., n-2, 0] of length n."""
+            n = s._cfg_total_preload_slots
+            result = [0] * n
+            for i in range(1, s._cfg_total_preload_slots - 1):
+                result[i] = i + 1
+            return result
+
+        # cl_check: const_func
+        def _make_dr_free_next_list():
+            """Create free list for DR buffer: [0, 2, 3, ..., n-2, 0] of length n."""
+            n = s._cfg_total_dr_slots
+            result = [0] * n
+            for i in range(1, s._cfg_total_dr_slots - 1):
+                result[i] = i + 1
+            return result
+
+        s._make_pb_free_next_list = _make_pb_free_next_list
+        s._make_dr_free_next_list = _make_dr_free_next_list
 
         # pyisa decoder instance (Spec Section 6)
         _decoder = RiscvDecoder()
@@ -338,52 +369,56 @@ class DecodeCL(Component):
         # _reg_* is only written by @update_ff
         # ===================================================================
 
-        s._state_reg_decode_status = [DecodeStatus.Idle] * cfg_max_threads
-        s._state_reg_stalls_rename = [False] * cfg_max_threads
+        s._state_reg_decode_status = [1] * s._cfg_max_threads
+        s._state_reg_stalls_rename = [False] * s._cfg_max_threads
         s._state_reg_rr_ptr = 0
         s._state_reg_wrote_to_time_buffer = False
         s._state_reg_tid_sel = 0
         s._state_reg_tid_sel_valid = False
 
         # Per-thread next-state wires (written by methods, committed by @update_ff)
-        s._next_decode_status = [DecodeStatus.Idle] * cfg_max_threads
-        s._next_stalls_rename = [False] * cfg_max_threads
+        s._next_decode_status = [1] * s._cfg_max_threads
+        s._next_stalls_rename = [False] * s._cfg_max_threads
         s._next_rr_ptr = 0
         s._next_wrote_to_time_buffer = False
         s._next_tid_sel = 0
         s._cfg_trace_enabled = False
         s._next_tid_sel_valid = False
 
+        # Status name lookup — avoids PyMTL3 AST analysis error on .name
+        # when status values are plain ints (IntEnum values).
+        _status_name = {0: "Running", 1: "Idle", 2: "Squashing"}
+
         # ===================================================================
         # Preload Buffer — inline StorageManager (Spec Section 2.1)
         # Shared pool with per-thread linked lists (FetchCL fetchQueue pattern)
         # ===================================================================
 
-        total_preload = cfg_preload_buf_size * cfg_max_threads
-        s._state_pb_data = [None] * (total_preload + 1)  # Index 0 = INVALID
-        s._state_pb_next = [0] * (total_preload + 1)
-        s._state_pb_valid = [False] * (total_preload + 1)
-        s._state_pb_head = [0] * cfg_max_threads
-        s._state_pb_tail = [0] * cfg_max_threads
-        s._state_pb_count = [0] * cfg_max_threads
+        total_preload = s._cfg_total_preload_slots - 1
+        s._state_pb_data = [None] * s._cfg_total_preload_slots  # Index 0 = INVALID
+        s._state_pb_next = [0] * s._cfg_total_preload_slots
+        s._state_pb_valid = [False] * s._cfg_total_preload_slots
+        s._state_pb_head = [0] * s._cfg_max_threads
+        s._state_pb_tail = [0] * s._cfg_max_threads
+        s._state_pb_count = [0] * s._cfg_max_threads
         s._state_pb_free_head = 1
-        s._state_pb_free_next = [0] + list(range(2, total_preload + 1)) + [0]
-        s._state_pb_free_tail = total_preload
+        s._state_pb_free_next = _make_pb_free_next_list()
+        s._state_pb_free_tail = s._cfg_total_preload_slots - 1
 
         # ===================================================================
         # Decode-to-Rename Buffer — inline StorageManager (Spec Section 2.2)
         # ===================================================================
 
-        total_dr = cfg_decode_rename_buf_size * cfg_max_threads
-        s._state_dr_data = [None] * (total_dr + 1)
-        s._state_dr_next = [0] * (total_dr + 1)
-        s._state_dr_valid = [False] * (total_dr + 1)
-        s._state_dr_head = [0] * cfg_max_threads
-        s._state_dr_tail = [0] * cfg_max_threads
-        s._state_dr_count = [0] * cfg_max_threads
+        total_dr = s._cfg_total_dr_slots - 1
+        s._state_dr_data = [None] * s._cfg_total_dr_slots
+        s._state_dr_next = [0] * s._cfg_total_dr_slots
+        s._state_dr_valid = [False] * s._cfg_total_dr_slots
+        s._state_dr_head = [0] * s._cfg_max_threads
+        s._state_dr_tail = [0] * s._cfg_max_threads
+        s._state_dr_count = [0] * s._cfg_max_threads
         s._state_dr_free_head = 1
-        s._state_dr_free_next = [0] + list(range(2, total_dr + 1)) + [0]
-        s._state_dr_free_tail = total_dr
+        s._state_dr_free_next = _make_dr_free_next_list()
+        s._state_dr_free_tail = s._cfg_total_dr_slots - 1
 
         # ===================================================================
         # Pending buffer wires — written by CalleeIfcCL methods,
@@ -402,15 +437,15 @@ class DecodeCL(Component):
         # ===================================================================
 
         # Pending PB push operations (flat buffer, max decode_width pushes per cycle)
-        s._pending_pb_push_buf_tid = [0] * cfg_decode_width
-        s._pending_pb_push_buf_inst = [None] * cfg_decode_width
-        s._pending_pb_push_buf_valid = [False] * cfg_decode_width
+        s._pending_pb_push_buf_tid = [0] * s._cfg_decode_width
+        s._pending_pb_push_buf_inst = [None] * s._cfg_decode_width
+        s._pending_pb_push_buf_valid = [False] * s._cfg_decode_width
         # Pending PB pop operations (multiple pops per cycle tracked by count)
-        s._pending_pb_pop_count = [0] * cfg_max_threads
-        s._pending_pb_pop_valid = [False] * cfg_max_threads
+        s._pending_pb_pop_count = [0] * s._cfg_max_threads
+        s._pending_pb_pop_valid = [False] * s._cfg_max_threads
         # Pending PB flush operations
-        s._pending_pb_flush_tid = [0] * cfg_max_threads
-        s._pending_pb_flush_valid = [False] * cfg_max_threads
+        s._pending_pb_flush_tid = [0] * s._cfg_max_threads
+        s._pending_pb_flush_valid = [False] * s._cfg_max_threads
 
         # ===================================================================
         # Pending Decode-to-Rename (DR) buffer operation buffers
@@ -418,16 +453,16 @@ class DecodeCL(Component):
         # ===================================================================
 
         # Pending DR push operations (flat buffer, max decode_width pushes per cycle)
-        s._pending_dr_push_buf_tid = [0] * cfg_decode_width
-        s._pending_dr_push_buf_inst = [None] * cfg_decode_width
-        s._pending_dr_push_buf_valid = [False] * cfg_decode_width
+        s._pending_dr_push_buf_tid = [0] * s._cfg_decode_width
+        s._pending_dr_push_buf_inst = [None] * s._cfg_decode_width
+        s._pending_dr_push_buf_valid = [False] * s._cfg_decode_width
         # Pending DR pop operations (from _dr_pop_method CalleeIfcCL)
-        s._pending_dr_pop_tid = [0] * cfg_max_threads
-        s._pending_dr_pop_count = [0] * cfg_max_threads
-        s._pending_dr_pop_valid = [False] * cfg_max_threads
+        s._pending_dr_pop_tid = [0] * s._cfg_max_threads
+        s._pending_dr_pop_count = [0] * s._cfg_max_threads
+        s._pending_dr_pop_valid = [False] * s._cfg_max_threads
         # Pending DR flush operations
-        s._pending_dr_flush_tid = [0] * cfg_max_threads
-        s._pending_dr_flush_valid = [False] * cfg_max_threads
+        s._pending_dr_flush_tid = [0] * s._cfg_max_threads
+        s._pending_dr_flush_valid = [False] * s._cfg_max_threads
 
         # ===================================================================
         # CallerIfcCL request buffers — written by @update_once,
@@ -1475,7 +1510,7 @@ class DecodeCL(Component):
             if s._cfg_trace_enabled:
                 for tid in range(s._cfg_max_threads):
                     if s._next_decode_status[tid] != s._state_reg_decode_status[tid]:
-                        print(f'  [Decode] T{tid}: {s._state_reg_decode_status[tid].name} -> {s._next_decode_status[tid].name}')
+                        print(f'  [Decode] T{tid}: {_status_name[s._state_reg_decode_status[tid]]} -> {_status_name[s._next_decode_status[tid]]}')
 
         # ===================================================================
         # @update_ff — sequential state updates (Spec Section 4.1)
@@ -1485,44 +1520,42 @@ class DecodeCL(Component):
         def up_decode():
             if s.reset:
                 # Reset all per-thread state (Spec Section 6)
-                for tid in range(s._cfg_max_threads):
-                    s._state_reg_decode_status[tid] = DecodeStatus.Idle
-                    s._state_reg_stalls_rename[tid] = False
-                    s._next_decode_status[tid] = DecodeStatus.Idle
-                    s._next_stalls_rename[tid] = False
-
+                s._state_reg_decode_status = [1] * s._cfg_max_threads
+                s._state_reg_stalls_rename = [False] * s._cfg_max_threads
                 s._state_reg_rr_ptr = 0
                 s._state_reg_wrote_to_time_buffer = False
-                s._next_rr_ptr = 0
-                s._next_wrote_to_time_buffer = False
                 s._state_reg_tid_sel = 0
                 s._state_reg_tid_sel_valid = False
+
+                # Reset next-state wires
+                s._next_decode_status = [1] * s._cfg_max_threads
+                s._next_stalls_rename = [False] * s._cfg_max_threads
+                s._next_rr_ptr = 0
+                s._next_wrote_to_time_buffer = False
                 s._next_tid_sel = 0
                 s._next_tid_sel_valid = False
 
                 # Reset preload buffer (Spec Section 2.1)
-                total_preload = s._cfg_preload_buf_size * s._cfg_max_threads
-                s._state_pb_data = [None] * (total_preload + 1)
-                s._state_pb_next = [0] * (total_preload + 1)
-                s._state_pb_valid = [False] * (total_preload + 1)
+                s._state_pb_data = [None] * s._cfg_total_preload_slots
+                s._state_pb_next = [0] * s._cfg_total_preload_slots
+                s._state_pb_valid = [False] * s._cfg_total_preload_slots
                 s._state_pb_head = [0] * s._cfg_max_threads
                 s._state_pb_tail = [0] * s._cfg_max_threads
                 s._state_pb_count = [0] * s._cfg_max_threads
                 s._state_pb_free_head = 1
-                s._state_pb_free_next = [0] + list(range(2, total_preload + 1)) + [0]
-                s._state_pb_free_tail = total_preload
+                s._state_pb_free_next = _make_pb_free_next_list()
+                s._state_pb_free_tail = s._cfg_total_preload_slots - 1
 
                 # Reset decode-to-rename buffer (Spec Section 2.2)
-                total_dr = s._cfg_decode_rename_buf_size * s._cfg_max_threads
-                s._state_dr_data = [None] * (total_dr + 1)
-                s._state_dr_next = [0] * (total_dr + 1)
-                s._state_dr_valid = [False] * (total_dr + 1)
+                s._state_dr_data = [None] * s._cfg_total_dr_slots
+                s._state_dr_next = [0] * s._cfg_total_dr_slots
+                s._state_dr_valid = [False] * s._cfg_total_dr_slots
                 s._state_dr_head = [0] * s._cfg_max_threads
                 s._state_dr_tail = [0] * s._cfg_max_threads
                 s._state_dr_count = [0] * s._cfg_max_threads
                 s._state_dr_free_head = 1
-                s._state_dr_free_next = [0] + list(range(2, total_dr + 1)) + [0]
-                s._state_dr_free_tail = total_dr
+                s._state_dr_free_next = _make_dr_free_next_list()
+                s._state_dr_free_tail = s._cfg_total_dr_slots - 1
 
                 # Reset pending wires
                 s._pending_fetch_req_valid = False
@@ -1542,61 +1575,53 @@ class DecodeCL(Component):
                 s._pending_reset_stage = False
 
                 # Reset pending PB/DR operation buffers
-                for i in range(s._cfg_decode_width):
-                    s._pending_pb_push_buf_valid[i] = False
-                    s._pending_pb_push_buf_tid[i] = 0
-                    s._pending_pb_push_buf_inst[i] = None
-                    s._pending_dr_push_buf_valid[i] = False
-                    s._pending_dr_push_buf_tid[i] = 0
-                    s._pending_dr_push_buf_inst[i] = None
-                for tid in range(s._cfg_max_threads):
-                    s._pending_pb_pop_valid[tid] = False
-                    s._pending_pb_pop_count[tid] = 0
-                    s._pending_pb_flush_valid[tid] = False
-                    s._pending_dr_pop_valid[tid] = False
-                    s._pending_dr_pop_count[tid] = 0
-                    s._pending_dr_flush_valid[tid] = False
+                s._pending_pb_push_buf_valid = [False] * s._cfg_decode_width
+                s._pending_pb_push_buf_tid = [0] * s._cfg_decode_width
+                s._pending_pb_push_buf_inst = [None] * s._cfg_decode_width
+                s._pending_dr_push_buf_valid = [False] * s._cfg_decode_width
+                s._pending_dr_push_buf_tid = [0] * s._cfg_decode_width
+                s._pending_dr_push_buf_inst = [None] * s._cfg_decode_width
+                s._pending_pb_pop_valid = [False] * s._cfg_max_threads
+                s._pending_pb_pop_count = [0] * s._cfg_max_threads
+                s._pending_pb_flush_tid = [0] * s._cfg_max_threads
+                s._pending_pb_flush_valid = [False] * s._cfg_max_threads
+                s._pending_dr_pop_tid = [0] * s._cfg_max_threads
+                s._pending_dr_pop_valid = [False] * s._cfg_max_threads
+                s._pending_dr_pop_count = [0] * s._cfg_max_threads
+                s._pending_dr_flush_tid = [0] * s._cfg_max_threads
+                s._pending_dr_flush_valid = [False] * s._cfg_max_threads
             else:
                 # Process pending reset_stage
                 if s._pending_reset_stage:
                     s._pending_reset_stage = False
-                    for tid in range(s._cfg_max_threads):
-                        s._state_reg_decode_status[tid] = DecodeStatus.Idle
-                        s._state_reg_stalls_rename[tid] = False
-                        s._next_decode_status[tid] = DecodeStatus.Idle
-                        s._next_stalls_rename[tid] = False
+                    s._state_reg_decode_status = [1] * s._cfg_max_threads
+                    s._state_reg_stalls_rename = [False] * s._cfg_max_threads
                     s._state_reg_rr_ptr = 0
                     s._state_reg_wrote_to_time_buffer = False
-                    s._next_rr_ptr = 0
-                    s._next_wrote_to_time_buffer = False
                     s._state_reg_tid_sel = 0
                     s._state_reg_tid_sel_valid = False
-                    s._next_tid_sel = 0
-                    s._next_tid_sel_valid = False
 
                     # Reset preload buffer
-                    total_preload = s._cfg_preload_buf_size * s._cfg_max_threads
-                    s._state_pb_data = [None] * (total_preload + 1)
-                    s._state_pb_next = [0] * (total_preload + 1)
-                    s._state_pb_valid = [False] * (total_preload + 1)
+                    s._state_pb_data = [None] * s._cfg_total_preload_slots
+                    s._state_pb_next = [0] * s._cfg_total_preload_slots
+                    s._state_pb_valid = [False] * s._cfg_total_preload_slots
                     s._state_pb_head = [0] * s._cfg_max_threads
                     s._state_pb_tail = [0] * s._cfg_max_threads
                     s._state_pb_count = [0] * s._cfg_max_threads
                     s._state_pb_free_head = 1
-                    s._state_pb_free_next = [0] + list(range(2, total_preload + 1)) + [0]
-                    s._state_pb_free_tail = total_preload
+                    s._state_pb_free_next = _make_pb_free_next_list()
+                    s._state_pb_free_tail = s._cfg_total_preload_slots - 1
 
                     # Reset decode-to-rename buffer
-                    total_dr = s._cfg_decode_rename_buf_size * s._cfg_max_threads
-                    s._state_dr_data = [None] * (total_dr + 1)
-                    s._state_dr_next = [0] * (total_dr + 1)
-                    s._state_dr_valid = [False] * (total_dr + 1)
+                    s._state_dr_data = [None] * s._cfg_total_dr_slots
+                    s._state_dr_next = [0] * s._cfg_total_dr_slots
+                    s._state_dr_valid = [False] * s._cfg_total_dr_slots
                     s._state_dr_head = [0] * s._cfg_max_threads
                     s._state_dr_tail = [0] * s._cfg_max_threads
                     s._state_dr_count = [0] * s._cfg_max_threads
                     s._state_dr_free_head = 1
-                    s._state_dr_free_next = [0] + list(range(2, total_dr + 1)) + [0]
-                    s._state_dr_free_tail = total_dr
+                    s._state_dr_free_next = _make_dr_free_next_list()
+                    s._state_dr_free_tail = s._cfg_total_dr_slots - 1
 
                     # Reset pending wires
                     s._pending_fetch_req_valid = False
@@ -1605,37 +1630,31 @@ class DecodeCL(Component):
                     s._pending_bc = None
 
                     # Reset pending PB/DR operation buffers
-                    for i in range(s._cfg_decode_width):
-                        s._pending_pb_push_buf_valid[i] = False
-                        s._pending_pb_push_buf_tid[i] = 0
-                        s._pending_pb_push_buf_inst[i] = None
-                        s._pending_dr_push_buf_valid[i] = False
-                        s._pending_dr_push_buf_tid[i] = 0
-                        s._pending_dr_push_buf_inst[i] = None
+                    s._pending_pb_push_buf_valid = [False] * s._cfg_decode_width
+                    s._pending_pb_push_buf_tid = [0] * s._cfg_decode_width
+                    s._pending_pb_push_buf_inst = [None] * s._cfg_decode_width
+                    s._pending_dr_push_buf_valid = [False] * s._cfg_decode_width
+                    s._pending_dr_push_buf_tid = [0] * s._cfg_decode_width
+                    s._pending_dr_push_buf_inst = [None] * s._cfg_decode_width
+                    s._pending_pb_pop_valid = [False] * s._cfg_max_threads
+                    s._pending_pb_pop_count = [0] * s._cfg_max_threads
+                    s._pending_pb_flush_tid = [0] * s._cfg_max_threads
+                    s._pending_pb_flush_valid = [False] * s._cfg_max_threads
+                    s._pending_dr_pop_tid = [0] * s._cfg_max_threads
+                    s._pending_dr_pop_valid = [False] * s._cfg_max_threads
+                    s._pending_dr_pop_count = [0] * s._cfg_max_threads
+                    s._pending_dr_flush_tid = [0] * s._cfg_max_threads
+                    s._pending_dr_flush_valid = [False] * s._cfg_max_threads
+
+                else:
+                    # Commit: copy _next_* to _reg_*
                     for tid in range(s._cfg_max_threads):
-                        s._pending_pb_pop_valid[tid] = False
-                        s._pending_pb_pop_count[tid] = 0
-                        s._pending_pb_flush_valid[tid] = False
-                        s._pending_dr_pop_valid[tid] = False
-                        s._pending_dr_pop_count[tid] = 0
-                        s._pending_dr_flush_valid[tid] = False
-
-                    # Reset CallerIfcCL buffers
-                    s._next_caller_decode_to_rename_valid = False
-                    s._next_caller_decode_to_rename_req = None
-                    s._next_caller_decode_squash_to_fetch_valid = False
-                    s._next_caller_decode_squash_to_fetch_req = None
-                    s._next_caller_decode_bpu_correction_valid = False
-                    s._next_caller_decode_bpu_correction_req = None
-
-                # Commit: copy _next_* to _reg_*
-                for tid in range(s._cfg_max_threads):
-                    s._state_reg_decode_status[tid] = s._next_decode_status[tid]
-                    s._state_reg_stalls_rename[tid] = s._next_stalls_rename[tid]
-                s._state_reg_rr_ptr = s._next_rr_ptr
-                s._state_reg_wrote_to_time_buffer = s._next_wrote_to_time_buffer
-                s._state_reg_tid_sel = s._next_tid_sel
-                s._state_reg_tid_sel_valid = s._next_tid_sel_valid
+                        s._state_reg_decode_status[tid] = s._next_decode_status[tid]
+                        s._state_reg_stalls_rename[tid] = s._next_stalls_rename[tid]
+                    s._state_reg_rr_ptr = s._next_rr_ptr
+                    s._state_reg_wrote_to_time_buffer = s._next_wrote_to_time_buffer
+                    s._state_reg_tid_sel = s._next_tid_sel
+                    s._state_reg_tid_sel_valid = s._next_tid_sel_valid
 
                 # --- Apply pending PB pushes ---
                 for i in range(s._cfg_decode_width):
@@ -1923,5 +1942,5 @@ class DecodeCL(Component):
             status = s._next_decode_status[tid]
             pb_count = s._state_pb_count[tid]
             dr_count = s._state_dr_count[tid]
-            parts.append(f"T{tid}:{status.name}:pb={pb_count}:dr={dr_count}")
+            parts.append(f"T{tid}:{_status_name[status]}:pb={pb_count}:dr={dr_count}")
         return "Decode:[" + " ".join(parts) + "]"

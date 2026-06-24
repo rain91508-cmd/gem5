@@ -149,7 +149,7 @@ class TestBPUTrainPipeline:
 
         # Debug after predict
         ghr_at_predict = bpu.cpred._state_ghr[0]
-        idx_at_predict = (0 >> bpu.cfg_inst_shift) ^ ghr_at_predict % bpu.cpred.cfg_num_counters
+        idx_at_predict = (0 >> bpu.cfg_inst_shift) ^ ghr_at_predict % bpu.cpred._cfg_num_counters
         cnt_at_predict = bpu.cpred._state_counters[idx_at_predict]
         print(f"\nPOST-PREDICT: ghr={ghr_at_predict} idx={idx_at_predict} counter[idx]={cnt_at_predict} "
               f"pred_taken={final.bpu_predict_taken}")

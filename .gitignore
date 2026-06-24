@@ -42,3 +42,4 @@ logs/
 .venv/
 run_parser_test.py
 src/cpu/pyo3/pymtl3/decoder/test_executor.py
+.atomcode.user.md
