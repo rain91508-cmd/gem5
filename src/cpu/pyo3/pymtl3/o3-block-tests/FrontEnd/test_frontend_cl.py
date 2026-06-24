@@ -30,7 +30,7 @@ from .conftest import (
     make_icache_resp,
 )
 
-from o3.bac_cl import BACStatus
+from o3.bac_cl import BACStatus, SquashType
 from o3.fetch_cl import FetchGlobalStatus, FetchStatus
 from o3.decode_cl import DecodeStatus, DecodeBPUCorrectionReq, DecodeSquashToFetchReq
 from o3.interfaces.backward_ctrl_ifc import (
@@ -98,25 +98,19 @@ def _tick_ftq(ftq):
     """Advance an FTQ sub-component by one internal CL cycle.
 
     Replicates the real sim_tick() order for a CL component:
-      1. @update_ff commits _next_* -> _state_*
-      2. @update_ff commits StorageManager pending ops
-      3. @update_once (up_ftq_sm) reads committed state, processes
-         pending requests, and computes new _next_*
+      1. @update_ff commits previous _next_* -> _state_*
+      2. @update_once computes new _next_* from committed _state_*
 
-    This keeps shadow registers consistent so a later sim_tick() does
-    not overwrite _state_* with stale _next_* values (Pitfall 3).
+    SM up_process must run before FTQ up_ftq_sm because up_ftq_sm
+    calls SM CalleeIfcCL methods (push_back/peek_front) that read the
+    _next_* shadow state initialized by up_process.
     """
-    # Step 1: @update_ff — commit previous cycle's next-state to state
-    for tid in range(ftq._cfg_max_threads):
-        ftq._state_ftq_status[tid] = ftq._next_ftq_status[tid]
-        ftq._state_ftq_count[tid] = ftq._next_ftq_count[tid]
-        ftq._state_head_reg[tid] = ftq._next_head_reg[tid]
-        ftq._state_head_valid[tid] = ftq._next_head_valid[tid]
-        ftq._state_sram_read_pending[tid] = ftq._next_sram_read_pending[tid]
-    ftq._process_update_ff()
-    # Step 2: @update_ff — commit previous cycle's StorageManager ops
-    ftq.sm._process_pending()
-    # Step 3: @update_once — consume pending_* and compute new _next_*
+    # Phase 1: @update_ff — commit previous cycle's _next_* -> _state_*
+    ftq.sm.up_storage_manager()
+    ftq.up_ftq()
+
+    # Phase 2: @update_once — compute new _next_* from committed _state_*
+    ftq.sm.up_process()
     ftq.up_ftq_sm()
 
 
@@ -311,11 +305,12 @@ class TestBACPredictionFlow:
         _tick_frontend(fe, tick_req=tick_req)
         assert fe.bac.get_status(0) == BACStatus.Idle
 
-    def test_bac_commit_bb_idx_triggers_bpu_update(self):
-        """bc_commit_bb_idx triggers BPU update (training) (Section 3.4.2.1).
+    def test_bac_commit_done_seqnum_triggers_bpu_update(self):
+        """commit_info.doneSeqNum triggers BPU update (training) (Section 3.4.2.1).
 
         Spec reference: BAC Block Spec Section 3.4.2.1 — BAC receives
-        bc_commit_bb_idx from the backward bus and sends a BPU update.
+        commit_info[tid].doneSeqNum from the backward bus and sends a BPU
+        update.  The walk boundary is carried by bc_commit_bb_idx.
         """
         fe = make_frontend()
         # Get BAC to Running
@@ -330,8 +325,11 @@ class TestBACPredictionFlow:
 
         fe.bac.bpu_update_req.method = mock_update
 
-        # Tick with bc_commit_bb_idx
-        tick_req = make_tick_req(bc_commit_bb_idx=[42])
+        # Tick with doneSeqNum and bc_commit_bb_idx walk boundary
+        tick_req = make_tick_req(
+            bc_commit_bb_idx=[42],
+            commit_info=[CommitInfo(doneSeqNum=1)],
+        )
         _tick_frontend(fe, tick_req=tick_req)
 
         assert len(update_calls) == 1
@@ -580,7 +578,10 @@ class TestSquashFlow:
         # BPU squash should have been called
         assert len(squash_calls) == 1
         assert squash_calls[0].bpu_squash_valid is True
-        assert squash_calls[0].bpu_squash_pc == 0x2000
+        assert squash_calls[0].bpu_squash_type == SquashType.Corrective
+        assert squash_calls[0].bpu_squash_bb_idx == 100
+        # Corrective squash carries the corrected target in bpu_squash_target
+        assert squash_calls[0].bpu_squash_target == 0x2000
 
         # Restore
         fe.bac.bpu_squash_req.method = original_method
@@ -676,8 +677,9 @@ class TestBACResteerFlow:
     def test_resteer_basic(self):
         """bacResteer redirects BAC PC and sets Squashing (Section 3.6).
 
-        When Fetch issues a resteer request, BAC sets bacPC to the
-        resteer PC and transitions to Squashing.
+        When Fetch issues a resteer request, BAC buffers it; up_tick
+        processes it and sets bacPC to the resteer PC and transitions
+        to Squashing one cycle later.
         """
         fe = make_frontend()
         # Get BAC to Running
@@ -693,14 +695,21 @@ class TestBACResteerFlow:
         )
         resp = fe.bac.bac_resteer_from_fetch(req)
 
+        # Request is buffered; ack is deferred (Section 3.6)
+        assert resp.bac_resteer_ack is False
+
+        # Process the buffered request
+        _tick_frontend(fe, tick_req=make_tick_req())
+
         assert fe.bac.get_pc(0) == 0x4000
         assert fe.bac.get_status(0) == BACStatus.Squashing
 
-    def test_resteer_ack_visible_same_cycle(self):
-        """bac_resteer_ack is visible in the same cycle as the request (Section 3.6).
+    def test_resteer_ack_deferred_one_cycle(self):
+        """bac_resteer_ack is deferred one cycle (Section 3.6).
 
         Spec reference: BAC Block Spec Section 3.6 — ack is a single-cycle
-        registered pulse. get_resteer_ack() returns True immediately.
+        registered pulse. get_resteer_ack() returns True one cycle after
+        the resteer request, when Squashing -> Running transitions.
         """
         fe = make_frontend()
         # Get BAC to Running
@@ -714,14 +723,23 @@ class TestBACResteerFlow:
         )
         fe.bac.bac_resteer_from_fetch(req)
 
-        # Ack should be visible immediately
+        # Ack is NOT visible in the same cycle as the request
+        assert fe.bac.get_resteer_ack(0) is False
+
+        # Cycle N+1: process resteer -> Squashing
+        _tick_frontend(fe, tick_req=make_tick_req())
+        assert fe.bac.get_status(0) == BACStatus.Squashing
+
+        # Cycle N+2: Squashing -> Running, ack becomes visible
+        _tick_frontend(fe, tick_req=make_tick_req())
         assert fe.bac.get_resteer_ack(0) is True
 
     def test_resteer_ack_cleared_after_tick(self):
-        """After sim_tick(), resteer_ack is cleared (Section 3.6).
+        """resteer_ack is a single-cycle pulse cleared after the next tick (Section 3.6).
 
-        The ack is a single-cycle pulse: set in cycle N, cleared
-        by up_bac() after sim_tick().
+        Cycle N: request -> ack False.
+        Cycle N+2: ack True (Squashing -> Running).
+        Cycle N+3: ack False again.
         """
         fe = make_frontend()
         # Get BAC to Running
@@ -734,10 +752,18 @@ class TestBACResteerFlow:
             bac_resteer_req_tid=0,
         )
         fe.bac.bac_resteer_from_fetch(req)
+        assert fe.bac.get_resteer_ack(0) is False
+
+        # Cycle N+1: process -> Squashing
+        _tick_frontend(fe, tick_req=make_tick_req())
+        assert fe.bac.get_status(0) == BACStatus.Squashing
+
+        # Cycle N+2: ack pulse
+        _tick_frontend(fe, tick_req=make_tick_req())
         assert fe.bac.get_resteer_ack(0) is True
 
-        # After tick, ack should be cleared
-        fe.sim_tick()
+        # Cycle N+3: ack cleared
+        _tick_frontend(fe, tick_req=make_tick_req())
         assert fe.bac.get_resteer_ack(0) is False
 
     def test_resteer_protocol_timing(self):
@@ -753,10 +779,10 @@ class TestBACResteerFlow:
             bac_resteer_req_tid=0,
         )
         fe.bac.bac_resteer_from_fetch(req)
-        assert fe.bac.get_status(0) == BACStatus.Squashing
 
-        # Cycle N+1: Commit Squashing state
+        # Cycle N+1: up_tick processes buffered request -> Squashing
         _tick_frontend(fe, tick_req=make_tick_req())
+        assert fe.bac.get_status(0) == BACStatus.Squashing
 
         # Cycle N+2: Squashing -> Running
         _tick_frontend(fe, tick_req=make_tick_req())
@@ -773,7 +799,7 @@ class TestBACResteerFlow:
         # Get BAC to Running
         _tick_frontend(fe, tick_req=make_tick_req())
 
-        # First resteer
+        # First resteer (buffered)
         from o3.interfaces.fetch_bac_ifc import FetchToBACResteerReq
         req = FetchToBACResteerReq(
             bac_resteer_req_valid=True,
@@ -781,6 +807,9 @@ class TestBACResteerFlow:
             bac_resteer_req_tid=0,
         )
         fe.bac.bac_resteer_from_fetch(req)
+
+        # Process first resteer -> Squashing
+        _tick_frontend(fe, tick_req=make_tick_req())
         assert fe.bac.get_status(0) == BACStatus.Squashing
         assert fe.bac.get_pc(0) == 0x4000
 
@@ -811,9 +840,9 @@ class TestBACResteerFlow:
 
         Verifies the full resteer path through the Frontend wiring:
           1. FetchCL dispatches a bac_resteer request via its CallerIfcCL
-          2. The request reaches BACCL via //= wiring
-          3. BAC redirects PC, sets Squashing status
-          4. BAC ack is visible via get_resteer_ack()
+          2. The request reaches BACCL via //= wiring and is buffered
+          3. Next tick, BAC redirects PC and sets Squashing status
+          4. Ack is visible one cycle later via get_resteer_ack()
         """
         fe = make_frontend()
         # Get BAC to Running
@@ -830,14 +859,17 @@ class TestBACResteerFlow:
         )
         fe.fetch.bac_resteer_to_bac(req)
 
-        # BAC PC should be redirected immediately (bac_resteer is combinational)
+        # Request is buffered; state updates happen on the next tick
+        _tick_frontend(fe, tick_req=make_tick_req())
         assert fe.bac.get_pc(0) == 0x4000, (
             f"Expected BAC PC=0x4000, got 0x{fe.bac.get_pc(0):x}"
         )
         assert fe.bac.get_status(0) == BACStatus.Squashing, (
             f"Expected BAC Squashing, got {fe.bac.get_status(0)}"
         )
-        # Ack should be visible in same cycle
+
+        # Ack visible one cycle after Squashing -> Running
+        _tick_frontend(fe, tick_req=make_tick_req())
         assert fe.bac.get_resteer_ack(0) is True
 
 
@@ -1780,9 +1812,12 @@ class TestEndToEndBTBMissAndTraining:
 
         bb_idx = placeholder_calls[0].bpu_squash_bb_idx if placeholder_calls else 42
 
-        # Phase 2: Training via bc_commit_bb_idx
-        # Use the bb_idx from the placeholder
-        tick_req = make_tick_req(bc_commit_bb_idx=[bb_idx])
+        # Phase 2: Training via bc_commit_bb_idx / doneSeqNum
+        # Use the bb_idx from the placeholder; doneSeqNum is the trigger.
+        tick_req = make_tick_req(
+            bc_commit_bb_idx=[bb_idx],
+            commit_info=[CommitInfo(doneSeqNum=1)],
+        )
         _tick_frontend(fe, tick_req=tick_req)
 
         # Verify: BPU update request was made
@@ -1894,6 +1929,7 @@ class TestEndToEndBTBMissAndTraining:
             bc_commit_bb_idx=[bb_idx],
             commit_info=[CommitInfo(
                 branchTaken=True,
+                doneSeqNum=1,
                 mispredictInst=BcMispredictInst(
                     bc_misp_inst_tid=0,
                     bc_misp_inst_pc=0,
@@ -1906,7 +1942,7 @@ class TestEndToEndBTBMissAndTraining:
         # Phase 3: Second training cycle (simulating another committed branch)
         tick_req = make_tick_req(
             bc_commit_bb_idx=[bb_idx],
-            commit_info=[CommitInfo(branchTaken=True)],
+            commit_info=[CommitInfo(branchTaken=True, doneSeqNum=2)],
         )
         _tick_frontend(fe, tick_req=tick_req)
 
@@ -1932,17 +1968,18 @@ class TestEndToEndBTBMissAndTraining:
         fe.bac.bpu_update_req.method = original_update
 
 
-class TestBPUSquashRespInPlaceholder:
-    """bpu_squash_resp returns new bb_idx after PlaceholderOnly squash.
+class TestBPUSquashInPlaceholder:
+    """BAC issues PlaceholderOnly squash on decode-detected BTB miss.
 
     Spec reference: BAC Block Spec Section 3.4.3, BPredUnit Block Spec Section 3.6.
-    After a BTB miss PlaceholderOnly squash, the BPU allocates a new hist_buf
-    entry and returns its bb_idx via squash_resp. BAC must capture this bb_idx
-    and propagate it to subsequent non-branch FTQ entries.
+    After a BTB miss, BAC sends a PlaceholderOnly (type=2) squash request to
+    the BPU so the BPU can allocate a placeholder history entry and update
+    the BTB.  The current CL interface is unidirectional (bpu_squash_req);
+    there is no bpu_squash_resp port.
     """
 
-    def test_bpu_squash_resp_returns_bb_idx(self):
-        """After PlaceholderOnly, bpu_squash_resp returns valid bb_idx."""
+    def test_bpu_placeholder_squash_issued(self):
+        """After decode BTB miss, BAC issues PlaceholderOnly squash."""
         fe = make_frontend()
 
         # Intercept bpu_squash_req to verify PlaceholderOnly type
@@ -1951,21 +1988,9 @@ class TestBPUSquashRespInPlaceholder:
 
         def mock_squash(req):
             squash_calls.append(req)
-            # Call through to original so _buffer_squash runs (same-cycle response)
             original_squash(req)
 
         fe.bac.bpu_squash_req.method = mock_squash
-
-        # Intercept bpu_squash_resp to capture the response
-        squash_resp_calls = []
-        original_squash_resp = fe.bac.bpu_squash_resp.method
-
-        def mock_squash_resp():
-            resp = original_squash_resp()
-            squash_resp_calls.append(resp)
-            return resp
-
-        fe.bac.bpu_squash_resp.method = mock_squash_resp
 
         # Run the BTB miss flow (same approach as test_btb_miss_placeholder_detection)
         # Cycle 1: BAC Idle → Running
@@ -2012,28 +2037,8 @@ class TestBPUSquashRespInPlaceholder:
         ]
         assert len(placeholder_calls) > 0, "PlaceholderOnly squash should have occurred"
 
-        # Verify: bpu_squash_resp was called and returned a valid bb_idx
-        assert len(squash_resp_calls) > 0, (
-            "bpu_squash_resp should have been called after PlaceholderOnly"
-        )
-        last_resp = squash_resp_calls[-1]
-        assert last_resp.bpu_squash_resp_valid is True, (
-            "bpu_squash_resp should be valid after PlaceholderOnly"
-        )
-        assert last_resp.bpu_squash_resp_bb_idx >= 0, (
-            f"Expected valid bb_idx >= 0, got {last_resp.bpu_squash_resp_bb_idx}"
-        )
-
-        # Verify: BAC captured the new bb_idx in _last_valid_bb_idx
-        # (_pending_last_valid_bb_idx is committed to _last_valid_bb_idx by @update_ff)
-        assert fe.bac._state_last_valid_bb_idx[0] == last_resp.bpu_squash_resp_bb_idx, (
-            f"BAC should propagate new bb_idx={last_resp.bpu_squash_resp_bb_idx} "
-            f"to _last_valid_bb_idx, got {fe.bac._state_last_valid_bb_idx[0]}"
-        )
-
         # Restore
         fe.bac.bpu_squash_req.method = original_squash
-        fe.bac.bpu_squash_resp.method = original_squash_resp
 
 
 # ======================================================================

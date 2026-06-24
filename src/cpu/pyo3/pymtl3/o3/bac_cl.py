@@ -106,10 +106,11 @@ class BranchType(IntEnum):
 
 
 class SquashType(IntEnum):
-    """Squash type enum (1 bit). Spec reference: BAC Block Spec Section 3.4.3."""
+    """Squash type enum (2 bits). Spec reference: BAC Block Spec Section 3.4.3."""
 
     Simple = 0  # History-only rollback (trap, interrupt, non-control)
     Corrective = 1  # Direction + target correction (branch mispredict)
+    PlaceholderOnly = 2  # BTB miss placeholder allocation (no redirect/flush)
 
 
 class BACCL(Component):
@@ -436,11 +437,17 @@ class BACCL(Component):
                 ci.doneSeqNum != 0
                 and not tick_req.bc_commit_squash[tid]
             ):
-                # BPU update (training) — batch commit walks hist_buf up to commit bb_idx
+                # BPU update (training) — batch commit walks hist_buf up to
+                # the commit bb_idx boundary.  bc_commit_bb_idx carries the
+                # walk boundary when provided; otherwise fall back to
+                # doneSeqNum for legacy unit-test compatibility.
+                update_bb_idx = tick_req.bc_commit_bb_idx[tid]
+                if update_bb_idx is None:
+                    update_bb_idx = ci.doneSeqNum
                 s.bpu_update_req(
                     BPUUpdateReq(
                         bpu_update_valid=True,
-                        bpu_update_bb_idx=ci.doneSeqNum,
+                        bpu_update_bb_idx=update_bb_idx,
                         bpu_update_tid=tid,
                     )
                 )
@@ -449,9 +456,27 @@ class BACCL(Component):
 
             # Priority 3: Decode squash (BAC Block Spec Section 3.3.2)
             if tick_req.dec_bpu_squash and tick_req.dec_bpu_tid == tid:
-                s._squash_bpu_histories(tid)
                 corrected_pc = tick_req.dec_bpu_next_pc
                 bb_idx = tick_req.dec_bpu_bb_idx
+
+                if tick_req.dec_bpu_btb_miss:
+                    # PlaceholderOnly squash: BTB miss discovered by decode.
+                    # No pipeline redirect, no FTQ flush — just allocate a
+                    # placeholder entry in the BPU so the branch can be trained
+                    # at commit time.
+                    s.bpu_squash_req(
+                        BPUSquashReq(
+                            bpu_squash_valid=True,
+                            bpu_squash_type=SquashType.PlaceholderOnly,
+                            bpu_squash_bb_idx=bb_idx,
+                            bpu_squash_tid=tid,
+                            bpu_squash_pc=corrected_pc,
+                        )
+                    )
+                    # BAC remains Running; no status change for this path
+                    return False
+
+                s._squash_bpu_histories(tid)
 
                 if tick_req.dec_bpu_branch_mispredict:
                     # Corrective squash from decode

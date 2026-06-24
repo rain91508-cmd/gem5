@@ -41,8 +41,8 @@ class BACBackwardCtrlBus:
         default_factory=lambda: [0] * P.MaxThreads
     )  # BasicBlockIdxWidth per thread (for squash)
     bc_commit_bb_idx: List[int] = field(
-        default_factory=lambda: [0] * P.MaxThreads
-    )  # BasicBlockIdxWidth per thread (for training walk boundary)
+        default_factory=lambda: [None] * P.MaxThreads
+    )  # BasicBlockIdxWidth per thread (for training walk boundary); None means not provided
 
     # --- Decode signals (Section 3.3.2) ---
     # Decode squash can only occur for one thread per cycle (scalar + tid)
@@ -69,7 +69,9 @@ class BACBackwardCtrlBus:
             "bc_commit_squash": list(self.bc_commit_squash),
             "commit_info": [ci.to_dict() for ci in self.commit_info],
             "bc_bb_idx": [_u8(v) for v in self.bc_bb_idx],
-            "bc_commit_bb_idx": [_u8(v) for v in self.bc_commit_bb_idx],
+            "bc_commit_bb_idx": [
+                _u8(v) if v is not None else None for v in self.bc_commit_bb_idx
+            ],
             "dec_bpu_squash": bool(self.dec_bpu_squash),
             "dec_bpu_tid": self.dec_bpu_tid,
             "dec_bpu_next_pc": _u64(self.dec_bpu_next_pc),
@@ -93,7 +95,7 @@ class BACBackwardCtrlBus:
                 )
             ],
             bc_bb_idx=d.get("bc_bb_idx", [0] * P.MaxThreads),
-            bc_commit_bb_idx=d.get("bc_commit_bb_idx", [0] * P.MaxThreads),
+            bc_commit_bb_idx=d.get("bc_commit_bb_idx", [None] * P.MaxThreads),
             dec_bpu_squash=d.get("dec_bpu_squash", False),
             dec_bpu_tid=d.get("dec_bpu_tid", 0),
             dec_bpu_next_pc=d.get("dec_bpu_next_pc", 0),

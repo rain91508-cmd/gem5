@@ -110,6 +110,10 @@ class CPredTrainReq:
     cPred_train_bb_idx: int = 0  # basic block index
     cPred_train_squashed: bool = False  # squashed flag
     cPred_train_target: int = 0  # branch target (AddrWidth)
+    # When False, only the counter table is trained; GHR/path history are NOT
+    # replayed.  Used by BPredUnitCL for commit-time update of an entry that
+    # was already corrected by a squash in a previous cycle.
+    cPred_train_update_ghr: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -120,6 +124,7 @@ class CPredTrainReq:
             "cPred_train_bb_idx": _u8(self.cPred_train_bb_idx),
             "cPred_train_squashed": bool(self.cPred_train_squashed),
             "cPred_train_target": _u64(self.cPred_train_target),
+            "cPred_train_update_ghr": bool(self.cPred_train_update_ghr),
         }
 
     @classmethod
@@ -132,6 +137,7 @@ class CPredTrainReq:
             cPred_train_bb_idx=d.get("cPred_train_bb_idx", 0),
             cPred_train_squashed=d.get("cPred_train_squashed", False),
             cPred_train_target=d.get("cPred_train_target", 0),
+            cPred_train_update_ghr=d.get("cPred_train_update_ghr", True),
         )
 
 

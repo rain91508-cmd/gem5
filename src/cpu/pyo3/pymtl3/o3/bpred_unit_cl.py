@@ -550,11 +550,14 @@ class BPredUnitCL(Component):
 
         s.up_bpu_comb = up_bpu_comb
 
-        # Constraint: @update_ff (up_bpu) commits pipeline/FSM state before
-        # @update_once (up_bpu_comb) overwrites it with the next cycle's
-        # next-state values.
+        # ------------------------------------------------------------------
+        # Cross-component constraints (once→once, same DAG phase).
+        # PyMTL3 globally orders all @update_ff before all @update_once,
+        # so only same-phase @update_once blocks need explicit U() edges.
+        # ------------------------------------------------------------------
         s.add_constraints(
-            U(up_bpu) < U(up_bpu_comb),
+            U(s.hist_buf.up_process) < U(up_bpu_comb),
+            U(s.cpred.chkpt.up_process) < U(up_bpu_comb),
         )
 
         # ------------------------------------------------------------------
@@ -902,7 +905,12 @@ class BPredUnitCL(Component):
             s._next_update_fsm_target[tid] = s._cfg_INVALID
             return
 
-        # Train conditional predictor
+        # Train conditional predictor.
+        # If this entry was already corrected by a squash, the squash-time
+        # train has already replayed the correct direction into the GHR.
+        # Commit-time training must still update the counter table, but it
+        # should preserve the squash-corrected GHR rather than replaying from
+        # the stale predict-time checkpoint.
         if entry["condBbIdx"] >= 0:
             s.cpred.train_req(
                 CPredTrainReq(
@@ -913,6 +921,7 @@ class BPredUnitCL(Component):
                     cPred_train_bb_idx=entry["condBbIdx"],
                     cPred_train_squashed=False,
                     cPred_train_target=entry["target"],
+                    cPred_train_update_ghr=not entry["mispredict"],
                 )
             )
 

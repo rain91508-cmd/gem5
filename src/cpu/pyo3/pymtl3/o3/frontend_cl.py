@@ -28,9 +28,9 @@ State Invariants:
 
 from pymtl3 import *
 
-from .bac_cl import BACCL
-from .decode_cl import DecodeCL
-from .fetch_cl import FetchCL
+from .bac_cl import BACCL, BACStatus
+from .decode_cl import DecodeCL, DecodeStatus
+from .fetch_cl import FetchCL, FetchGlobalStatus
 from .storage_manager_cl import StorageManagerCL
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from .interfaces.bac_ctrl_ifc import BACBackwardCtrlBus, BACTickResp
@@ -170,9 +170,9 @@ class FrontendCL(Component):
         s.call_fetch_icache = CallerIfcCL()
         s.call_fetch_icache //= s.fetch.icache_resp
 
-        # backward_ctrl to BAC
+        # backward_ctrl to BAC (BAC exposes tick_req_ifc)
         s.call_bac_bc = CallerIfcCL()
-        s.call_bac_bc //= s.bac.backward_ctrl
+        s.call_bac_bc //= s.bac.tick_req_ifc
 
         # ------------------------------------------------------------------
         # Pending buffer wires — written by CalleeIfcCL methods,
@@ -411,9 +411,14 @@ class FrontendCL(Component):
         # BAC status (inline — read attributes directly)
         bac_parts = [None] * s._cfg_max_threads
         for tid in range(s._cfg_max_threads):
-            status = s.bac._next_bacStatus[tid]
+            status_val = s.bac._next_bacStatus[tid]
+            status_name = (
+                BACStatus(status_val).name
+                if isinstance(status_val, int)
+                else str(status_val)
+            )
             pc = s.bac._next_bacPC[tid]
-            ack = s.bac._next_resteer_ack[tid]
+            ack = s.bac._next_resteer_ack_output[tid]
             ftq_cnt = 0
             sm = s.bac.ftq.sm
             curr = sm.head(tid)
@@ -423,7 +428,7 @@ class FrontendCL(Component):
                 ftq_cnt += 1
                 curr = sm.next_ptr(curr)
             bac_parts[tid] = (
-                f"T{tid}:{status.name}:0x{pc:x}:ack={int(ack)}:ftq={ftq_cnt}"
+                f"T{tid}:{status_name}:0x{pc:x}:ack={int(ack)}:ftq={ftq_cnt}"
             )
         bpu_hist = 0
         for tid in range(s._cfg_max_threads):
@@ -468,15 +473,25 @@ class FrontendCL(Component):
                 f"T{tid}:{status_name}:0x{pc_val:x}:fq={fq_cnt}"
             )
         fetch_global = s.fetch._state_global_status
+        fetch_global_name = (
+            FetchGlobalStatus(fetch_global).name
+            if isinstance(fetch_global, int)
+            else str(fetch_global)
+        )
         parts[idx] = (
-            f"Fetch:{fetch_global.name} [" + " ".join(fetch_parts) + "]"
+            f"Fetch:{fetch_global_name} [" + " ".join(fetch_parts) + "]"
         )
         idx += 1
 
         # Decode status (inline — read attributes directly)
         decode_parts = [None] * s._cfg_max_threads
         for tid in range(s._cfg_max_threads):
-            status_name = s.decode._next_decode_status[tid].name
+            dec_status_val = s.decode._next_decode_status[tid]
+            status_name = (
+                DecodeStatus(dec_status_val).name
+                if isinstance(dec_status_val, int)
+                else str(dec_status_val)
+            )
             pb_count = s.decode._state_pb_count[tid]
             dr_count = s.decode._state_dr_count[tid]
             decode_parts[tid] = (

@@ -147,16 +147,9 @@ class TestBPUTrainPipeline:
             )
         )
 
-        # Debug after predict
-        ghr_at_predict = bpu.cpred._state_ghr[0]
-        idx_at_predict = (0 >> bpu.cfg_inst_shift) ^ ghr_at_predict % bpu.cpred._cfg_num_counters
-        cnt_at_predict = bpu.cpred._state_counters[idx_at_predict]
-        print(f"\nPOST-PREDICT: ghr={ghr_at_predict} idx={idx_at_predict} counter[idx]={cnt_at_predict} "
-              f"pred_taken={final.bpu_predict_taken}")
-
         assert final.bpu_predict_taken is True, "predictor should predict taken"
         assert final.bpu_predict_target == target_pc, (
-            f"expected counter[4095]=2, got {bpu.cpred._state_counters[4095]}"
+            f"expected target={target_pc:#x}, got {final.bpu_predict_target:#x}"
         )
 
         # --- Phase 2: Clean commit (correctly-predicted) ---

@@ -160,6 +160,7 @@ class StorageManagerCL(Component):
         s._cfg_num_threads = cfg_num_threads
         s._cfg_entry_factory = cfg_entry_factory
 
+        # cl_check: const_func
         def _make_fresh_entry():
             """Create a fresh default entry (local helper avoids R32 external call in @update_ff)."""
             return cfg_entry_factory()
@@ -174,7 +175,7 @@ class StorageManagerCL(Component):
         s._cfg_max_write_entries = cfg_max_write_entries_per_cycle
 
         # --- Payload SRAM ---
-        s._state_data = [None] * cfg_depth 
+        s._state_data = [_make_fresh_entry()] * cfg_depth 
         # --- Link SRAM — log2(depth) bits per entry ---
         s._state_nxt_ptr = [s.INVALID] * cfg_depth 
 
@@ -1163,7 +1164,7 @@ class StorageManagerCL(Component):
         def up_storage_manager():
             if s.reset:
                 # State variables — whole-array reset matching construct initial values
-                s._state_data = [None] * cfg_depth
+                s._state_data = [_make_fresh_entry()] * cfg_depth
                 s._state_nxt_ptr = [s.INVALID] * cfg_depth
                 s._state_head = [s.INVALID] * cfg_num_threads
                 s._state_tail = [s.INVALID] * cfg_num_threads
@@ -1247,7 +1248,9 @@ class StorageManagerCL(Component):
                         s._state_data[s._next_data_upd_idx[i]] = s._next_data_upd_val[i]
 
         # ------------------------------------------------------------------
-        # Constraints: callee methods store pending_* before up_process reads
+        # Constraints: callee methods store pending_* before up_process reads.
+        # PyMTL3 globally orders all @update_ff before all @update_once,
+        # so up_storage_manager (@update_ff) needs no explicit edge.
         # ------------------------------------------------------------------
         s.add_constraints(
             M(s.alloc) < U(up_process),

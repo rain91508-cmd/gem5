@@ -480,13 +480,12 @@ class GshareCL(Component):
             ) & s._cfg_ghr_mask
             # Step 3: DO NOT update counter tables
         else:
-            # Step 1: Restore predict-time GHR from saved checkpoint data
+            # Non-squashed commit-time training
             chkpt_ghr = s._next_ghr[tid]
             if 0 <= bb_idx < s.chkpt_depth():
                 chkpt_ghr = s._pending_train_saved_ghr[slot_idx]
 
             # Step 2: Train counter with predict-time GHR
-            s._next_ghr[tid] = chkpt_ghr
             idx = s._compute_index(req.cPred_train_pc, chkpt_ghr)
             counter = s._next_counters[idx]
             if req.cPred_train_taken:
@@ -494,10 +493,14 @@ class GshareCL(Component):
             else:
                 s._next_counters[idx] = max(counter - 1, 0)
 
-            # Step 3: Replay actual outcome into GHR
-            s._next_ghr[tid] = (
-                (chkpt_ghr << 1) | (1 if req.cPred_train_taken else 0)
-            ) & s._cfg_ghr_mask
+            # Step 3: Replay actual outcome into GHR only when requested.
+            # For entries already corrected by a squash, BPredUnitCL sets
+            # cPred_train_update_ghr=False so the squash-corrected GHR is
+            # preserved while the counter is still trained at commit time.
+            if req.cPred_train_update_ghr:
+                s._next_ghr[tid] = (
+                    (chkpt_ghr << 1) | (1 if req.cPred_train_taken else 0)
+                ) & s._cfg_ghr_mask
 
     def _do_squash_to(s, req, slot_idx=0):
         """Bulk squash: restore GHR from saved checkpoint data. (writes to _next_*)"""
