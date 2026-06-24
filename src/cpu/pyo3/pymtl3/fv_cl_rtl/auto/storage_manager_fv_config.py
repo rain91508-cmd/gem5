@@ -265,13 +265,7 @@ CONFIG = {
                 "reset_recv_0_msg_tid": "reset_tid",
             },
         },
-        {
-            "cl_method": "get_oldest",
-            "rtl_signals": {
-                "get_oldest_req_val": "get_oldest_val",
-            },
-        },
-    ],
+        ],
 
     # Extra RTL state not in CL (pipeline registers, etc.)
     "extra_rtl_state": [],
@@ -293,7 +287,7 @@ CONFIG = {
         "release_val": 0,
         "release_tid": 1,
         "write_val": 0,
-        "write_idx": 3,
+        "write_idx": 2,  # ptr_bits for depth=4
         "write_data": 8,
         "pop_val": 0,
         "pop_tid": 1,
@@ -302,7 +296,6 @@ CONFIG = {
         "reset_val": 0,
         "reset_all": 0,
         "reset_tid": 1,
-        "get_oldest_val": 0,
     },
 
     # Pending variable → input mappings.

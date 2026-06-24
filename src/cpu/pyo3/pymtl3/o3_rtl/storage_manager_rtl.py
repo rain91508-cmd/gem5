@@ -480,8 +480,12 @@ class StorageManagerRTL(Component):
                             s.insert_cancelled_bool[ii] @= Bits1(1)
 
             # --- Step 6: Process pending allocs ---
+            # CL model does NOT cancel allocs for squashed threads (Step 0b was
+            # removed from _compute_next). The squash_to operation (Step 10)
+            # already frees entries after the anchor, which includes any
+            # newly-allocated entries for the squashed thread.
             for i in range(cfg_max_allocs_per_cycle):
-                if s.ap_val[i] & (Bits1(1) if (s.alloc_cancelled_bool[i] != Bits1(0)) else Bits1(0)):
+                if s.ap_val[i]:
                     tid = s.ap_tid[i]
                     idx = s.alloc_idx[i]
                     data_v = s.ap_data_valid[i]
@@ -500,8 +504,10 @@ class StorageManagerRTL(Component):
                         s.tmp_count[tid] @= s.tmp_count[tid] + CountType(1)
 
             # --- Step 7: Process pending push_backs ---
+            # CL model cancels push_backs for squashed threads (Step 0a),
+            # then skips cancelled ones. Process only NON-cancelled push_backs.
             for i in range(cfg_max_allocs_per_cycle):
-                if s.pb_val[i] & (Bits1(1) if (s.pb_cancelled_bool[i] != Bits1(0)) else Bits1(0)):
+                if s.pb_val[i] & (Bits1(1) if (s.pb_cancelled_bool[i] == Bits1(0)) else Bits1(0)):
                     tid = s.pb_tid[i]
                     idx = s.pb_idx[i]
 
@@ -516,8 +522,10 @@ class StorageManagerRTL(Component):
                         s.tmp_count[tid] @= s.tmp_count[tid] + CountType(1)
 
             # --- Step 8: Process pending inserts ---
+            # CL model does NOT cancel inserts for squashed threads (Step 0b was
+            # removed from _compute_next). Same reasoning as allocs.
             for i in range(cfg_max_inserts_per_cycle):
-                if support_squash_bit & s.ia_val[i] & (Bits1(1) if (s.insert_cancelled_bool[i] != Bits1(0)) else Bits1(0)):
+                if support_squash_bit & s.ia_val[i]:
                     tid = s.ia_tid[i]
                     anchor_idx = s.ia_anchor[i]
                     new_idx = s.ia_idx[i]
