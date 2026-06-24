@@ -1,0 +1,207 @@
+from dataclasses import (
+    dataclass,
+    field,
+)
+from typing import (
+    Any,
+    Dict,
+    List,
+)
+
+from ..params import O3Params as P
+from .types import (
+    PhysRegId,
+    RegId,
+    _u48,
+    _u64,
+)
+
+
+@dataclass
+class DynInstRename:
+    """Dynamic instruction fields for the Rename stage (Section 3.4.2).
+
+    Extends DynInstDecodeRename with source/dest physical mappings,
+    scoreboard readiness, serialization, and classification flags needed
+    by the Rename block spec.
+    """
+
+    # --- Carried from Decode (Section 3.4.2) ---
+    ri_inst_seqnum: int = 0  # Global sequence number (from decode)
+    ri_inst_tid: int = 0  # Thread ID
+    ri_inst_pc: int = 0  # PC
+    ri_inst_num_srcs: int = 0  # Number of source registers
+    ri_inst_num_dests: int = 0  # Number of destination registers
+
+    # --- Architectural register IDs ---
+    ri_inst_flat_src_reg: List[RegId] = field(
+        default_factory=lambda: [RegId()] * P.MaxSrcRegs
+    )  # Flattened architectural source register IDs
+    ri_inst_flat_dest_reg: List[RegId] = field(
+        default_factory=lambda: [RegId()] * P.MaxDestRegs
+    )  # Flattened architectural dest register IDs
+
+    # --- Physical mappings filled by Rename ---
+    ri_inst_phys_src_reg: List[PhysRegId] = field(
+        default_factory=lambda: [PhysRegId()] * P.MaxSrcRegs
+    )  # Physical source register IDs (filled by Rename)
+    ri_inst_src_ready: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxSrcRegs
+    )  # Per-source ready flag from Scoreboard
+    ri_inst_phys_dest_reg: List[PhysRegId] = field(
+        default_factory=lambda: [PhysRegId()] * P.MaxDestRegs
+    )  # New physical dest register IDs
+    ri_inst_prev_phys_reg: List[PhysRegId] = field(
+        default_factory=lambda: [PhysRegId()] * P.MaxDestRegs
+    )  # Previous physical mapping for each dest
+
+    # --- Op class / classification ---
+    ri_inst_op_class: int = 0  # Operation class
+    ri_inst_is_nop: bool = False  # NOP (bypasses IQ)
+    ri_inst_is_load: bool = False  # Load instruction
+    ri_inst_is_store: bool = False  # Store instruction
+    ri_inst_is_atomic: bool = False  # Atomic instruction
+
+    # --- Serialization flags ---
+    ri_inst_serialize_before: bool = False  # Serialization before flag
+    ri_inst_serialize_after: bool = False  # Serialization after flag
+    ri_inst_serialize_before_temporary: bool = (
+        False  # Temporary SerializeBefore (from WAW)
+    )
+    ri_inst_serialize_handled: bool = False  # Serialize flag already handled
+
+    # --- Speculation / barrier flags ---
+    ri_inst_is_non_speculative: bool = False  # Non-speculative instruction
+    ri_inst_is_barrier: bool = False  # Barrier instruction
+    ri_inst_is_store_conditional: bool = False  # Store conditional instruction
+    ri_inst_is_squashed: bool = False  # Squashed instruction flag
+
+    # --- Misc / issue / control ---
+    ri_inst_has_misc_dest: bool = False  # Has misc register destination
+    ri_inst_can_issue: bool = False  # Can issue flag
+    ri_inst_pred_pc: int = 0  # Predicted PC
+    ri_inst_size: int = 0  # Instruction size
+    ri_inst_fault: int = 0  # Fault code
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ri_inst_seqnum": _u48(self.ri_inst_seqnum),
+            "ri_inst_tid": self.ri_inst_tid,
+            "ri_inst_pc": _u64(self.ri_inst_pc),
+            "ri_inst_num_srcs": self.ri_inst_num_srcs,
+            "ri_inst_num_dests": self.ri_inst_num_dests,
+            "ri_inst_flat_src_reg": [
+                r.to_dict() for r in self.ri_inst_flat_src_reg
+            ],
+            "ri_inst_flat_dest_reg": [
+                r.to_dict() for r in self.ri_inst_flat_dest_reg
+            ],
+            "ri_inst_phys_src_reg": [
+                r.to_dict() for r in self.ri_inst_phys_src_reg
+            ],
+            "ri_inst_src_ready": [bool(v) for v in self.ri_inst_src_ready],
+            "ri_inst_phys_dest_reg": [
+                r.to_dict() for r in self.ri_inst_phys_dest_reg
+            ],
+            "ri_inst_prev_phys_reg": [
+                r.to_dict() for r in self.ri_inst_prev_phys_reg
+            ],
+            "ri_inst_op_class": self.ri_inst_op_class & 0xF,
+            "ri_inst_is_nop": bool(self.ri_inst_is_nop),
+            "ri_inst_is_load": bool(self.ri_inst_is_load),
+            "ri_inst_is_store": bool(self.ri_inst_is_store),
+            "ri_inst_is_atomic": bool(self.ri_inst_is_atomic),
+            "ri_inst_serialize_before": bool(self.ri_inst_serialize_before),
+            "ri_inst_serialize_after": bool(self.ri_inst_serialize_after),
+            "ri_inst_serialize_before_temporary": bool(
+                self.ri_inst_serialize_before_temporary
+            ),
+            "ri_inst_serialize_handled": bool(self.ri_inst_serialize_handled),
+            "ri_inst_is_non_speculative": bool(
+                self.ri_inst_is_non_speculative
+            ),
+            "ri_inst_is_barrier": bool(self.ri_inst_is_barrier),
+            "ri_inst_is_store_conditional": bool(
+                self.ri_inst_is_store_conditional
+            ),
+            "ri_inst_is_squashed": bool(self.ri_inst_is_squashed),
+            "ri_inst_has_misc_dest": bool(self.ri_inst_has_misc_dest),
+            "ri_inst_can_issue": bool(self.ri_inst_can_issue),
+            "ri_inst_pred_pc": _u64(self.ri_inst_pred_pc),
+            "ri_inst_size": self.ri_inst_size & 0xFF,
+            "ri_inst_fault": self.ri_inst_fault,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "DynInstRename":
+        return cls(
+            ri_inst_seqnum=d.get("ri_inst_seqnum", 0),
+            ri_inst_tid=d.get("ri_inst_tid", 0),
+            ri_inst_pc=d.get("ri_inst_pc", 0),
+            ri_inst_num_srcs=d.get("ri_inst_num_srcs", 0),
+            ri_inst_num_dests=d.get("ri_inst_num_dests", 0),
+            ri_inst_flat_src_reg=[
+                RegId.from_dict(r)
+                for r in d.get(
+                    "ri_inst_flat_src_reg",
+                    [RegId().to_dict()] * P.MaxSrcRegs,
+                )
+            ],
+            ri_inst_flat_dest_reg=[
+                RegId.from_dict(r)
+                for r in d.get(
+                    "ri_inst_flat_dest_reg",
+                    [RegId().to_dict()] * P.MaxDestRegs,
+                )
+            ],
+            ri_inst_phys_src_reg=[
+                PhysRegId.from_dict(r)
+                for r in d.get(
+                    "ri_inst_phys_src_reg",
+                    [PhysRegId().to_dict()] * P.MaxSrcRegs,
+                )
+            ],
+            ri_inst_src_ready=d.get(
+                "ri_inst_src_ready", [False] * P.MaxSrcRegs
+            ),
+            ri_inst_phys_dest_reg=[
+                PhysRegId.from_dict(r)
+                for r in d.get(
+                    "ri_inst_phys_dest_reg",
+                    [PhysRegId().to_dict()] * P.MaxDestRegs,
+                )
+            ],
+            ri_inst_prev_phys_reg=[
+                PhysRegId.from_dict(r)
+                for r in d.get(
+                    "ri_inst_prev_phys_reg",
+                    [PhysRegId().to_dict()] * P.MaxDestRegs,
+                )
+            ],
+            ri_inst_op_class=d.get("ri_inst_op_class", 0),
+            ri_inst_is_nop=d.get("ri_inst_is_nop", False),
+            ri_inst_is_load=d.get("ri_inst_is_load", False),
+            ri_inst_is_store=d.get("ri_inst_is_store", False),
+            ri_inst_is_atomic=d.get("ri_inst_is_atomic", False),
+            ri_inst_serialize_before=d.get("ri_inst_serialize_before", False),
+            ri_inst_serialize_after=d.get("ri_inst_serialize_after", False),
+            ri_inst_serialize_before_temporary=d.get(
+                "ri_inst_serialize_before_temporary", False
+            ),
+            ri_inst_serialize_handled=d.get(
+                "ri_inst_serialize_handled", False
+            ),
+            ri_inst_is_non_speculative=d.get(
+                "ri_inst_is_non_speculative", False
+            ),
+            ri_inst_is_barrier=d.get("ri_inst_is_barrier", False),
+            ri_inst_is_store_conditional=d.get(
+                "ri_inst_is_store_conditional", False
+            ),
+            ri_inst_is_squashed=d.get("ri_inst_is_squashed", False),
+            ri_inst_has_misc_dest=d.get("ri_inst_has_misc_dest", False),
+            ri_inst_can_issue=d.get("ri_inst_can_issue", False),
+            ri_inst_pred_pc=d.get("ri_inst_pred_pc", 0),
+            ri_inst_size=d.get("ri_inst_size", 0),
+            ri_inst_fault=d.get("ri_inst_fault", 0),
+        )

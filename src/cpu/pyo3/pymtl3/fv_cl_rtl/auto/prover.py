@@ -894,6 +894,9 @@ def prove_with_config(config: FVConfig) -> ProofResult:
             cl_state[k] = BitVec(f"cl_{k}", v.size())
     cl_inputs = shared_inputs
 
+    print(f"  DEBUG: cfg_depth={cl_analysis.config_params.get('cfg_depth')}, "
+          f"cfg_num_threads={cl_analysis.config_params.get('cfg_num_threads')}, "
+          f"cfg_max_allocs={cl_analysis.config_params.get('cfg_max_allocs_per_cycle')}")
     try:
         cl_next_state = translate_cl_to_z3(
             cl_analysis, cl_state, cl_inputs,
@@ -902,7 +905,9 @@ def prove_with_config(config: FVConfig) -> ProofResult:
             pending_mappings=config.pending_mappings,
             scalar_mappings=config.scalar_mappings,
         )
-    except (NotImplementedError, ValueError) as e:
+    except (NotImplementedError, ValueError, TypeError) as e:
+        import traceback
+        traceback.print_exc()
         return ProofResult(
             status="error",
             message=f"CL→Z3 translation failed: {e}",

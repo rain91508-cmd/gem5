@@ -539,7 +539,7 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
             return 8  # Default
 
     def _build_flat_vars(self):
-        """Create flat Z3 variables for entries and lru arrays.
+        """Create flat Z3 variables for all array specs (entries, lru, storage-manager).
 
         Creates TWO sets of variables:
         - State vars: entries_{set}_{way}_{field}, lru_{set}_{pos}
@@ -549,6 +549,11 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
 
         This separation prevents read-after-write hazards when @update_once
         reads state_* and writes _next_* in the same translation pass.
+
+        Additionally, creates flat variables for ALL array_specs registered
+        in the FV config (e.g. _state_data, _state_nxt_ptr, _next_nxt_ptr,
+        next_data, etc.) so that subscript writes and reads inside
+        @update_once / @update_ff have a backing Z3 variable.
         """
         cfg = self.config
         cfg_assoc = cfg.get("cfg_assoc", 2)
@@ -611,6 +616,28 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                 nname = f"_next_lru_{i}_{pos}_way"
                 if nname not in self.state:
                     self.state[nname] = BitVec(f"cl_{nname}", lru_bits)
+
+        # --- Generic flat-variable creation for all array_specs ---
+        # Storage-manager and other modules register arrays (e.g. _state_data,
+        # _state_nxt_ptr, _next_nxt_ptr, next_data, etc.) in array_specs.
+        # These are NOT in the shared state (only _state_* mappings are), so
+        # we must create Z3 variables for them here so that subscript writes
+        # and reads inside @update_once/@update_ff have a backing variable.
+        for spec_name, spec_tuple in self.array_specs.items():
+            # Skip entries/lru — already handled above
+            if spec_name in ("entries", "_next_entries", "lru", "_next_lru"):
+                continue
+            dim1, dim2, fields = spec_tuple
+            for i in range(dim1):
+                for j in range(dim2):
+                    for field_name in fields:
+                        flat_name = f"{spec_name}_{i}_{j}_{field_name}"
+                        if flat_name not in self.state:
+                            width = self.field_widths.get(field_name, 8)
+                            if width == 0:
+                                self.state[flat_name] = Bool(f"cl_{flat_name}")
+                            else:
+                                self.state[flat_name] = BitVec(f"cl_{flat_name}", width)
 
         # Initialize next_state from expanded state
         self.next_state = dict(self.state)
@@ -1236,7 +1263,11 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                 value = self._coerce_value(value)
                 # Coerce to match existing state variable's sort
                 if attr_name in self.next_state:
-                    value = self._coerce_to_state_var(value, self.next_state[attr_name])
+                    try:
+                        value = self._coerce_to_state_var(value, self.next_state[attr_name])
+                    except Exception as e:
+                        print(f"  [DEBUG visit_Assign] attr_name={attr_name} val={value} val_type={type(value).__name__} target={self.next_state[attr_name]} target_type={type(self.next_state[attr_name]).__name__}")
+                        raise
                 self.next_state[attr_name] = value
                 return
 
@@ -1637,8 +1668,23 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
 
     def _coerce_to_state_var(self, val, target_var):
         """Coerce a Python int/bool or Z3 expr to match the target state variable's sort."""
+        # Python list/tuple: extract first element (for scalar-mapped arrays
+        # where the CL model assigns a whole list like s._state_head = [INVALID]).
+        if isinstance(val, (list, tuple)):
+            if len(val) > 0:
+                return self._coerce_to_state_var(val[0], target_var)
+            return val
+        # Python None
+        if val is None:
+            return val
+        # Python dict: treat as a single entry; extract the first field value
+        if isinstance(val, dict):
+            if len(val) > 0:
+                first_val = next(iter(val.values()))
+                return self._coerce_to_state_var(first_val, target_var)
+            return val
         # Python int/bool (not a Z3 expression)
-        if isinstance(val, (int, bool)) and not hasattr(val, 'sort'):
+        if isinstance(val, (int, bool)):
             if hasattr(target_var, 'sort'):
                 sort = target_var.sort()
                 if sort.name() == 'Bool':
@@ -1646,8 +1692,12 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                 elif sort.name() == 'bv':
                     return BitVecVal(int(val), sort.size())
             return val
-        # Z3 expr — coerce BitVec width if needed
-        if hasattr(val, 'sort') and hasattr(target_var, 'sort'):
+        # Z3 expr — coerce BitVec width if needed.
+        # Use a more specific check: AstRef is the base class for all Z3
+        # expressions.  Avoids false positives on Python objects that happen
+        # to have a .sort() method (e.g. list.sort returns None).
+        from z3 import AstRef
+        if isinstance(val, AstRef) and hasattr(target_var, 'sort'):
             if val.sort().name() == 'bv' and target_var.sort().name() == 'bv':
                 if val.sort().size() != target_var.sort().size():
                     return self._coerce_to_sort(val, target_var.sort())
@@ -2517,6 +2567,34 @@ def translate_cl_to_z3(analysis: CLAnalysis, state_vars: Dict[str, Any],
         raise ValueError("No @update_ff block found in CL model")
 
     config = dict(analysis.config_params)
+
+    # Recompute derived config values that depend on overridden params.
+    # The CL analyzer evaluates these with the original (possibly None)
+    # parameter values; after the FV config overrides them we must
+    # recompute derived values so the translator sees concrete numbers.
+    _cfg_depth = config.get("cfg_depth", 0)
+    _cfg_num_threads = config.get("cfg_num_threads", 1)
+    _cfg_max_allocs = config.get("cfg_max_allocs_per_cycle", 1)
+    _cfg_max_releases = config.get("cfg_max_releases_per_cycle", 1)
+    _cfg_max_pops = config.get("cfg_max_pops_per_cycle", 1)
+    _cfg_max_writes = config.get("cfg_max_write_entries_per_cycle", 1)
+    if config.get("_cfg_max_next_data_upd") is None:
+        config["_cfg_max_next_data_upd"] = (
+            _cfg_depth * _cfg_num_threads
+            + _cfg_max_writes
+            + _cfg_max_allocs
+            + _cfg_max_releases
+            + _cfg_max_pops
+        )
+    # Copy overridden cfg_* values to their _cfg_* counterparts (set in
+    # construct via s._cfg_xxx = cfg_xxx).  The analyzer records these
+    # with the original None values; the FV config provides concrete
+    # numbers only for the bare cfg_* keys.
+    for _key in list(config.keys()):
+        if _key.startswith("_cfg_") and config[_key] is None:
+            _bare = _key[1:]  # strip leading underscore
+            if _bare in config and config[_bare] is not None:
+                config[_key] = config[_bare]
 
     # Derive entry fields from analysis (extracted from _make_entry or dataclass)
     entry_fields = analysis.entry_fields or [

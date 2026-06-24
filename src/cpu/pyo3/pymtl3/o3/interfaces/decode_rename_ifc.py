@@ -35,6 +35,17 @@ class DynInstDecodeRename:
     dr_inst_flat_dest_reg: List[RegId] = field(
         default_factory=lambda: [RegId()] * P.MaxDestRegs
     )
+    dr_inst_flat_src_reg: List[RegId] = field(
+        default_factory=lambda: [RegId()] * P.MaxSrcRegs
+    )  # Flattened architectural source register IDs (Spec Section 1.1)
+    dr_inst_is_load: bool = False  # Load instruction
+    dr_inst_is_store: bool = False  # Store instruction
+    dr_inst_is_atomic: bool = False  # Atomic instruction
+    dr_inst_serialize_before: bool = False  # Serialization before flag
+    dr_inst_serialize_after: bool = False  # Serialization after flag
+    dr_inst_is_non_speculative: bool = False  # Non-speculative instruction
+    dr_inst_is_barrier: bool = False  # Barrier instruction
+    dr_inst_is_store_conditional: bool = False  # Store conditional instruction
     dr_inst_is_nop: bool = False
     dr_inst_can_issue: bool = False
     dr_inst_pred_taken: bool = False
@@ -61,6 +72,21 @@ class DynInstDecodeRename:
             "dr_inst_flat_dest_reg": [
                 r.to_dict() for r in self.dr_inst_flat_dest_reg
             ],
+            "dr_inst_flat_src_reg": [
+                r.to_dict() for r in self.dr_inst_flat_src_reg
+            ],
+            "dr_inst_is_load": bool(self.dr_inst_is_load),
+            "dr_inst_is_store": bool(self.dr_inst_is_store),
+            "dr_inst_is_atomic": bool(self.dr_inst_is_atomic),
+            "dr_inst_serialize_before": bool(self.dr_inst_serialize_before),
+            "dr_inst_serialize_after": bool(self.dr_inst_serialize_after),
+            "dr_inst_is_non_speculative": bool(
+                self.dr_inst_is_non_speculative
+            ),
+            "dr_inst_is_barrier": bool(self.dr_inst_is_barrier),
+            "dr_inst_is_store_conditional": bool(
+                self.dr_inst_is_store_conditional
+            ),
             "dr_inst_is_nop": bool(self.dr_inst_is_nop),
             "dr_inst_can_issue": bool(self.dr_inst_can_issue),
             "dr_inst_pred_taken": bool(self.dr_inst_pred_taken),
@@ -93,6 +119,25 @@ class DynInstDecodeRename:
                     [RegId().to_dict()] * P.MaxDestRegs,
                 )
             ],
+            dr_inst_flat_src_reg=[
+                RegId.from_dict(r)
+                for r in d.get(
+                    "dr_inst_flat_src_reg",
+                    [RegId().to_dict()] * P.MaxSrcRegs,
+                )
+            ],
+            dr_inst_is_load=d.get("dr_inst_is_load", False),
+            dr_inst_is_store=d.get("dr_inst_is_store", False),
+            dr_inst_is_atomic=d.get("dr_inst_is_atomic", False),
+            dr_inst_serialize_before=d.get("dr_inst_serialize_before", False),
+            dr_inst_serialize_after=d.get("dr_inst_serialize_after", False),
+            dr_inst_is_non_speculative=d.get(
+                "dr_inst_is_non_speculative", False
+            ),
+            dr_inst_is_barrier=d.get("dr_inst_is_barrier", False),
+            dr_inst_is_store_conditional=d.get(
+                "dr_inst_is_store_conditional", False
+            ),
             dr_inst_is_nop=d.get("dr_inst_is_nop", False),
             dr_inst_can_issue=d.get("dr_inst_can_issue", False),
             dr_inst_pred_taken=d.get("dr_inst_pred_taken", False),

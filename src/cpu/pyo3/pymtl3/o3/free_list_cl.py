@@ -1,45 +1,553 @@
+"""FreeListCL — Free List (CL implementation).
+
+Spec reference: FreeList_Block_Spec.md Sections 1-8.
+
+Manages the pool of available physical registers for each renameable
+register class (0-6). Allocates registers on demand from Rename and
+reclaims freed registers from Commit. Supports checkpoint save/restore
+for squash recovery.
+
+Interface Contract:
+  - CalleeIfcCL: alloc_req (Rename -> FreeList allocation request/response),
+                 free_req (Commit -> FreeList reclamation, fire-and-forget),
+                 checkpoint_save (Rename -> FreeList checkpoint save),
+                 checkpoint_restore (Rename -> FreeList checkpoint restore)
+
+State Invariants:
+  - _state_* is only written by @update_ff (registered state)
+  - _pending_* is written by CalleeIfcCL methods, consumed/cleared by @update_ff
+  - FreeListCL is a passive storage component (no @update_once, no CallerIfcCL)
+"""
+
 import os
 import sys
-_pymtl3_dir = os.path.join(os.path.dirname(__file__), '..')
+
+# ---------------------------------------------------------------------------
+# Path setup: pymtl3
+# ---------------------------------------------------------------------------
+
+_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import *
+
+from .interfaces.rename_freelist_ifc import RenameFreeListReq, RenameFreeListResp
+from .interfaces.commit_freelist_ifc import CommitFreeListReq
+from .interfaces.free_list_checkpoint_ifc import (
+    FreeListCheckpointSaveReq,
+    FreeListCheckpointRestoreReq,
+    FreeListCheckpointRestoreResp,
+)
+from .interfaces.types import PhysRegId, RegId
 from .params import O3Params as P
 
 
-class FreeListCL(Component):
-    """Free List Cycle-Level component.
+# ---------------------------------------------------------------------------
+# FreeListCL
+# ---------------------------------------------------------------------------
 
-    Manages available physical registers. Allocates registers on demand
-    from Rename and reclaims freed registers from Commit.
+
+class FreeListCL(Component):
+    """Free List -- Cycle-Level component.
+
+    Spec reference: FreeList_Block_Spec.md Sections 1-8.
+
+    Manages the pool of available physical registers for each renameable
+    register class (0-6). Allocates registers on demand from Rename and
+    reclaims freed registers from Commit. Supports checkpoint save/restore
+    for squash recovery.
+
+    State invariants:
+      - _state_* is only written by @update_ff (registered state)
+      - _pending_* is written by CalleeIfcCL methods, consumed/cleared
+        by @update_ff
+      - FreeListCL is a passive storage component (no @update_once,
+        no CallerIfcCL)
+
+    Interface contract:
+      - CalleeIfcCL: alloc_req -- Rename -> FreeList allocation (returns
+                     RenameFreeListResp combinationally),
+                     free_req -- Commit -> FreeList reclamation
+                     (fire-and-forget),
+                     checkpoint_save -- Rename -> FreeList checkpoint save,
+                     checkpoint_restore -- Rename -> FreeList checkpoint
+                     restore
     """
 
-    def construct(s, cfg_num_phys_regs=P.NumPhysIntRegs, cfg_max_threads=P.MaxThreads):
-        s.num_phys_regs = cfg_num_phys_regs
-        s.max_threads = cfg_max_threads
+    def construct(
+        s,
+        cfg_num_phys_regs_per_class=None,
+        cfg_max_threads=P.MaxThreads,
+        cfg_alloc_width=None,
+        cfg_num_checkpoints=P.MaxCheckpoints,
+        cfg_init_consumed_per_class=None,
+    ):
+        # ------------------------------------------------------------------
+        # Config parameters (s._cfg_*)
+        # ------------------------------------------------------------------
 
-        def alloc_req_method(req):
-            pass
+        if cfg_num_phys_regs_per_class is None:
+            cfg_num_phys_regs_per_class = [
+                P.NumPhysIntRegs,      # 0: Int (256)
+                P.NumPhysFloatRegs,    # 1: Float (256)
+                P.NumPhysVecRegs,      # 2: Vec (256)
+                P.NumPhysVecRegs,      # 3: VecElem (256)
+                P.NumPhysVecPredRegs,  # 4: VecPred (32)
+                P.NumPhysMatRegs,      # 5: Mat (2)
+                P.NumPhysCCRegs,       # 6: CC (0)
+            ]
+        s._cfg_num_phys_regs_per_class = list(cfg_num_phys_regs_per_class)
+        s._cfg_max_threads = cfg_max_threads
+        if cfg_alloc_width is None:
+            cfg_alloc_width = P.MaxWidth * P.MaxDestRegs
+        s._cfg_alloc_width = cfg_alloc_width
+        s._cfg_num_checkpoints = cfg_num_checkpoints
+        s._cfg_num_renameable_classes = 7
+        # Per-class consumed count (for initial arch mappings consumed by RenameMap)
+        if cfg_init_consumed_per_class is None:
+            cfg_init_consumed_per_class = [0] * 7
+        s._cfg_init_consumed_per_class = list(cfg_init_consumed_per_class)
 
-        def alloc_req_rdy():
-            return True
+        N = s._cfg_alloc_width
+        NUM_CKPT = s._cfg_num_checkpoints
+        NUM_CLASS = s._cfg_num_renameable_classes
 
-        s.alloc_req = CalleeIfcCL(method=alloc_req_method, rdy=alloc_req_rdy)
+        # ------------------------------------------------------------------
+        # const_func helpers for initial array construction
+        # (Spec Section 4.5: reset initialization)
+        # ------------------------------------------------------------------
 
-        def free_req_method(req):
-            pass
+        # cl_check: const_func
+        def _make_free_list():
+            """Create initial free list: PhysRegId(c, i) per class.
 
-        def free_req_rdy():
-            return True
+            Spec Section 4.5: each per-class FIFO is loaded with all
+            physical registers of that class in ascending index order.
+            free_list[c][i] = PhysRegId(reg_class=c, index=i,
+                                        flat_index=offset + i)
+            for i in 0..NumPhysRegs[c]-1.
+            """
+            result = []
+            flat_offset = 0
+            for c in range(NUM_CLASS):
+                n = s._cfg_num_phys_regs_per_class[c]
+                class_list = []
+                for i in range(n):
+                    class_list.append(  # cl_check: allow=R24
+                        PhysRegId(
+                            reg_class=c,
+                            index=i,
+                            flat_index=flat_offset + i,
+                        )
+                    )
+                result.append(class_list)  # cl_check: allow=R24
+                flat_offset += n
+            return result
 
-        s.free_req = CalleeIfcCL(method=free_req_method, rdy=free_req_rdy)
+        # cl_check: const_func
+        def _make_head():
+            """Create initial head pointers: consumed[c] per class.
 
-        s.alloc_resp = CallerIfcCL(Type=None)  # @export
+            Spec Section 4.5 + 8.5: the first NumArchRegs[c] physical
+            registers are consumed by the RenameMap initial mappings.
+            """
+            return [s._cfg_init_consumed_per_class[c] for c in range(NUM_CLASS)]
+
+        # cl_check: const_func
+        def _make_tail():
+            """Create initial tail pointers: all 0 (Spec Section 4.5).
+
+            tail wraps to 0 after filling all N positions; count
+            disambiguates full vs empty.
+            """
+            return [0] * NUM_CLASS
+
+        # cl_check: const_func
+        def _make_count():
+            """Create initial count: NumPhysRegs[c] - consumed[c] per class.
+
+            Spec Section 4.5 + 8.5: consumed regs are removed from the
+            free pool for initial architectural mappings.
+            """
+            return [
+                s._cfg_num_phys_regs_per_class[c] - s._cfg_init_consumed_per_class[c]
+                for c in range(NUM_CLASS)
+            ]
+
+        # cl_check: const_func
+        def _make_ckpt_storage():
+            """Create checkpoint storage: NUM_CLASS x NUM_CKPT, all 0.
+
+            Spec Section 3.2: per-class per-checkpoint head/tail/count.
+            """
+            return [[0] * NUM_CKPT for _ in range(NUM_CLASS)]
+
+        # cl_check: const_func
+        def _make_pending_free_reg():
+            """Create pending free-reg array: all default PhysRegId."""
+            return [PhysRegId() for _ in range(N)]
+
+        s._make_free_list = _make_free_list
+        s._make_head = _make_head
+        s._make_tail = _make_tail
+        s._make_count = _make_count
+        s._make_ckpt_storage = _make_ckpt_storage
+        s._make_pending_free_reg = _make_pending_free_reg
+
+        # ------------------------------------------------------------------
+        # State variables (s._state_* -- written only by @update_ff)
+        # Spec Section 3.1: per-class FIFO queues
+        # Spec Section 3.2: checkpoint storage
+        # ------------------------------------------------------------------
+
+        s._state_free_list = _make_free_list()
+        s._state_head = _make_head()
+        s._state_tail = _make_tail()
+        s._state_count = _make_count()
+        s._state_ckpt_head = _make_ckpt_storage()
+        s._state_ckpt_tail = _make_ckpt_storage()
+        s._state_ckpt_count = _make_ckpt_storage()
+        s._state_restore_done = False
+
+        # ------------------------------------------------------------------
+        # Pending variables (s._pending_* -- written by CalleeIfcCL,
+        # consumed/cleared by @update_ff)
+        # ------------------------------------------------------------------
+
+        s._pending_alloc_valid = [False] * N
+        s._pending_alloc_class = [0] * N
+        s._pending_free_valid = [False] * N
+        s._pending_free_reg = _make_pending_free_reg()
+        s._pending_ckpt_save_valid = False
+        s._pending_ckpt_save_id = 0
+        s._pending_ckpt_restore_valid = False
+        s._pending_ckpt_restore_id = 0
+
+        # ------------------------------------------------------------------
+        # Pre-allocated response object (reused across alloc_req calls,
+        # like DecodeCL's _pre_dr_pop_resp pattern)
+        # ------------------------------------------------------------------
+
+        s._pre_alloc_resp = RenameFreeListResp()
+
+        # ==================================================================
+        # Layer 1: CalleeIfcCL methods
+        # (write pending_* only, read state_* only)
+        # ==================================================================
+
+        # ------------------------------------------------------------------
+        # CalleeIfcCL -- alloc_req (Spec Section 4.1: getReg)
+        # ------------------------------------------------------------------
+
+        def _alloc_req_method(req):
+            """Process allocation request from Rename.
+
+            Spec reference: FreeList_Block_Spec.md Section 4.1.
+
+            Combinational response based on committed state. Reads
+            state_head/state_count, tracks per-class virtual head
+            advancement using local variables, and returns the
+            pre-allocated response object. Buffers successful allocations
+            in pending_* for @update_ff to apply.
+
+            For each valid slot i:
+              - If class c has available registers (available[c] > 0),
+                reads free_list[c][virtual_head[c]], returns it in resp,
+                advances virtual_head, decrements available.
+              - If class c is empty, resp.fl_alloc_resp_valid[i] = False.
+
+            Sets resp.fl_alloc_empty[c] for all 7 classes based on
+            final available counts.
+
+            rdy(): always True (can always accept allocation requests).
+            """
+            resp = s._pre_alloc_resp
+
+            # Reset response fields for this call
+            for i in range(N):
+                resp.fl_alloc_resp_valid[i] = False
+                resp.fl_alloc_resp_phys_reg[i] = PhysRegId()
+            for c in range(NUM_CLASS):
+                resp.fl_alloc_empty[c] = False
+
+            # Track virtual head advancement and available count per class.
+            # These are local copies -- state_* is never modified here.
+            virtual_head = list(s._state_head)
+            available = list(s._state_count)
+
+            # Process each valid slot in order (Spec Section 4.1)
+            for i in range(N):
+                if req.fl_alloc_req_valid[i]:
+                    c = req.fl_alloc_req_reg_class[i]
+                    if c < NUM_CLASS and available[c] > 0:
+                        depth = max(1, s._cfg_num_phys_regs_per_class[c])
+                        resp.fl_alloc_resp_valid[i] = True
+                        resp.fl_alloc_resp_phys_reg[i] = (
+                            s._state_free_list[c][virtual_head[c]]
+                        )
+                        virtual_head[c] = (virtual_head[c] + 1) % depth
+                        available[c] -= 1
+                        # Buffer pending alloc for @update_ff to apply
+                        s._pending_alloc_valid[i] = True
+                        s._pending_alloc_class[i] = c
+                    else:
+                        # Class empty or invalid -- alloc fails
+                        resp.fl_alloc_resp_valid[i] = False
+
+            # Set empty flags based on final available counts
+            for c in range(NUM_CLASS):
+                resp.fl_alloc_empty[c] = (available[c] == 0)
+
+            return resp
+
+        s.alloc_req = CalleeIfcCL(  # cl_check: allow=R20
+            method=_alloc_req_method,
+            rdy=lambda: True,
+            Type=RenameFreeListResp,
+        )
+
+        # ------------------------------------------------------------------
+        # CalleeIfcCL -- free_req (Spec Section 4.2: addReg)
+        # ------------------------------------------------------------------
+
+        def _free_req_method(req):
+            """Process reclamation request from Commit.
+
+            Spec reference: FreeList_Block_Spec.md Section 4.2.
+
+            Fire-and-forget: buffers free requests in pending_* for
+            @update_ff to apply. Target class is derived from the
+            physical register's reg_class field.
+
+            Spec Constraint 8.1: per-class isolation -- a physical
+            register must be pushed only to the FIFO matching its
+            reg_class.
+
+            rdy(): always True.
+            """
+            for i in range(N):
+                if req.cmt_fl_free_req_valid[i]:
+                    phys_reg = req.cmt_fl_free_phys_reg[i]
+                    s._pending_free_valid[i] = True
+                    s._pending_free_reg[i] = phys_reg
+
+        s.free_req = CalleeIfcCL(  # cl_check: allow=R20
+            method=_free_req_method,
+            rdy=lambda: True,
+        )
+
+        # ------------------------------------------------------------------
+        # CalleeIfcCL -- checkpoint_save (Spec Section 4.3)
+        # ------------------------------------------------------------------
+
+        def _checkpoint_save_method(req):
+            """Buffer checkpoint save request.
+
+            Spec reference: FreeList_Block_Spec.md Section 4.3.
+
+            Buffers the save request in pending_* for @update_ff to apply.
+            Checkpoint save captures head, tail, and count for each class.
+
+            rdy(): returns not s._pending_ckpt_save_valid (can't save if
+            already pending).
+            """
+            s._pending_ckpt_save_valid = True
+            s._pending_ckpt_save_id = req.fl_ckpt_save_id
+
+        s.checkpoint_save = CalleeIfcCL(  # cl_check: allow=R20
+            method=_checkpoint_save_method,
+            rdy=lambda: not s._pending_ckpt_save_valid,
+        )
+
+        # ------------------------------------------------------------------
+        # CalleeIfcCL -- checkpoint_restore (Spec Section 4.4)
+        # ------------------------------------------------------------------
+
+        def _checkpoint_restore_method(req):
+            """Buffer checkpoint restore request.
+
+            Spec reference: FreeList_Block_Spec.md Section 4.4.
+
+            Buffers the restore request in pending_* for @update_ff to
+            apply. Restore is a registered 1-cycle operation; state is
+            updated in the next @update_ff. fl_ckpt_restore_done is
+            asserted one cycle after the restore request (tracked via
+            state_restore_done / is_restore_done()).
+
+            rdy(): returns not s._pending_ckpt_restore_valid (can't
+            restore if already pending).
+            """
+            s._pending_ckpt_restore_valid = True
+            s._pending_ckpt_restore_id = req.fl_ckpt_restore_id
+
+        s.checkpoint_restore = CalleeIfcCL(  # cl_check: allow=R20
+            method=_checkpoint_restore_method,
+            rdy=lambda: not s._pending_ckpt_restore_valid,
+        )
+
+        # ==================================================================
+        # Layer 5: @update_ff -- apply pending operations to state
+        # (Spec Sections 4.1-4.5)
+        # ==================================================================
 
         @update_ff
         def up_free_list():
+            """Apply pending operations to FreeList state.
+
+            Spec reference: FreeList_Block_Spec.md Sections 4.1-4.5.
+
+            Priority order (Spec Section 4):
+              1. Checkpoint restore (highest priority, supersedes alloc/free)
+              2. Checkpoint save
+              3. Frees (push to FIFO)
+              4. Allocations (pop from FIFO)
+
+            On reset (Spec Section 4.5): initialize all FIFOs with
+            physical registers in ascending order per class, clear
+            checkpoint storage and pending buffers.
+            """
             if s.reset:
-                pass
+                # Initialize FIFOs (Spec Section 4.5)
+                s._state_free_list = _make_free_list()
+                s._state_head = _make_head()
+                s._state_tail = _make_tail()
+                s._state_count = _make_count()
+
+                # Clear checkpoint storage (Spec Section 4.5)
+                s._state_ckpt_head = _make_ckpt_storage()
+                s._state_ckpt_tail = _make_ckpt_storage()
+                s._state_ckpt_count = _make_ckpt_storage()
+
+                # Clear restore done flag
+                s._state_restore_done = False
+
+                # Clear pending buffers
+                s._pending_alloc_valid = [False] * N
+                s._pending_alloc_class = [0] * N
+                s._pending_free_valid = [False] * N
+                s._pending_free_reg = _make_pending_free_reg()
+                s._pending_ckpt_save_valid = False
+                s._pending_ckpt_save_id = 0
+                s._pending_ckpt_restore_valid = False
+                s._pending_ckpt_restore_id = 0
             else:
-                pass
+                # 1. Apply pending checkpoint restore (highest priority,
+                #    supersedes alloc/free) (Spec Section 4.4)
+                if s._pending_ckpt_restore_valid:
+                    restore_id = s._pending_ckpt_restore_id
+                    for c in range(NUM_CLASS):
+                        s._state_head[c] = s._state_ckpt_head[c][restore_id]
+                        s._state_tail[c] = s._state_ckpt_tail[c][restore_id]
+                        s._state_count[c] = s._state_ckpt_count[c][restore_id]
+                    s._state_restore_done = True
+                    s._pending_ckpt_restore_valid = False
+                else:
+                    s._state_restore_done = False
+
+                # 2. Apply pending checkpoint save (Spec Section 4.3)
+                if s._pending_ckpt_save_valid:
+                    save_id = s._pending_ckpt_save_id
+                    for c in range(NUM_CLASS):
+                        s._state_ckpt_head[c][save_id] = s._state_head[c]
+                        s._state_ckpt_tail[c][save_id] = s._state_tail[c]
+                        s._state_ckpt_count[c][save_id] = s._state_count[c]
+                    s._pending_ckpt_save_valid = False
+
+                # 3. Apply pending frees (push to FIFO) (Spec Section 4.2)
+                for i in range(N):
+                    if s._pending_free_valid[i]:
+                        c = s._pending_free_reg[i].reg_class
+                        if (
+                            c < NUM_CLASS
+                            and s._cfg_num_phys_regs_per_class[c] > 0
+                        ):
+                            depth = max(
+                                1, s._cfg_num_phys_regs_per_class[c]
+                            )
+                            s._state_free_list[c][s._state_tail[c]] = (
+                                s._pending_free_reg[i]
+                            )
+                            s._state_tail[c] = (
+                                s._state_tail[c] + 1
+                            ) % depth
+                            s._state_count[c] += 1
+                        s._pending_free_valid[i] = False
+
+                # 4. Apply pending allocations (pop from FIFO)
+                #    (Spec Section 4.1)
+                for i in range(N):
+                    if s._pending_alloc_valid[i]:
+                        c = s._pending_alloc_class[i]
+                        if (
+                            c < NUM_CLASS
+                            and s._state_count[c] > 0
+                        ):
+                            depth = max(
+                                1, s._cfg_num_phys_regs_per_class[c]
+                            )
+                            s._state_head[c] = (
+                                s._state_head[c] + 1
+                            ) % depth
+                            s._state_count[c] -= 1
+                        s._pending_alloc_valid[i] = False
+
+        s.up_free_list = up_free_list
+
+        # ==================================================================
+        # Public accessors (for testing)
+        # ==================================================================
+
+        def get_count(c):
+            """Return the number of free registers in class c."""
+            return s._state_count[c]
+
+        s.get_count = get_count
+
+        def get_head(c):
+            """Return the head pointer for class c."""
+            return s._state_head[c]
+
+        s.get_head = get_head
+
+        def get_tail(c):
+            """Return the tail pointer for class c."""
+            return s._state_tail[c]
+
+        s.get_tail = get_tail
+
+        def is_empty(c):
+            """Return True if class c has no free registers."""
+            return s._state_count[c] == 0
+
+        s.is_empty = is_empty
+
+        def is_restore_done():
+            """Return True if a checkpoint restore completed this cycle.
+
+            Spec Section 2.4: fl_ckpt_restore_done is asserted one cycle
+            after the restore request (1-cycle latency).
+            """
+            return s._state_restore_done
+
+        s.is_restore_done = is_restore_done
+
+        def get_free_list_entry(c, i):
+            """Return the PhysRegId at position i in class c's free list."""
+            return s._state_free_list[c][i]
+
+        s.get_free_list_entry = get_free_list_entry
+
+    # ------------------------------------------------------------------
+    # Trace helpers
+    # ------------------------------------------------------------------
+
+    def line_trace(s):
+        """Return a formatted string showing FreeList per-class counts.
+
+        Format: FreeList:[C0:256 C1:256 C2:256 C3:256 C4:32 C5:2 C6:0]
+        """
+        parts = []
+        for c in range(s._cfg_num_renameable_classes):
+            parts.append(f"C{c}:{s._state_count[c]}")
+        return "FreeList:[" + " ".join(parts) + "]"
