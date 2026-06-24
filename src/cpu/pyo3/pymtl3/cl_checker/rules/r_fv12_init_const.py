@@ -146,7 +146,7 @@ class RFV12InitConst(Rule):
                             f"Variable 's.{attr_name}' initial value at line "
                             f"{stmt.lineno} is not a constant expression. "
                             f"Allowed: literals (0, None, False), cfg_ params, "
-                            f"# cl_check: const_func calls, class constants "
+                            f"method calls with '# cl_check: const_func' annotation at previous line of method declaration, class constants "
                             f"(s.INVALID), cfg aliases (s._cfg_*), "
                             f"and [val] * N (flat/2D). "
                             f"Use [[val]*col]*row for 2D arrays. "
