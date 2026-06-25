@@ -154,13 +154,15 @@ class RenameMapCL(Component):
         s._cfg_max_src_regs = cfg_max_src_regs
         s._cfg_max_dest_regs = cfg_max_dest_regs
         s._cfg_num_renameable_classes = 7
+        s._cfg_squash_width = P.SquashWidth
+        s._cfg_max_arch_regs = max(s._cfg_num_arch_regs_per_class)
 
         NUM_CLASS = s._cfg_num_renameable_classes  # 7
         NUM_THREADS = s._cfg_max_threads
         NUM_CKPT = s._cfg_num_checkpoints
         N_LOOKUP = s._cfg_max_width * s._cfg_max_src_regs
         N_RENAME = s._cfg_max_width * s._cfg_max_dest_regs
-        N_SQUASH = P.SquashWidth * s._cfg_max_dest_regs
+        N_SQUASH = s._cfg_squash_width * s._cfg_max_dest_regs
 
         # Flat offset for Misc register identity mapping (Spec Section 4.4).
         # Misc registers are not in the FreeList; their flat_index starts
@@ -182,25 +184,26 @@ class RenameMapCL(Component):
             earlier classes.  This matches the FreeList initialization:
             the first NumArchRegs[c] physical registers of each class
             are consumed by the initial architectural mappings.
+
+            Pure helper (no .append, no comprehensions) — safe for
+            @update_ff under fv-strict.
             """
-            result = []
-            for _t in range(NUM_THREADS):
-                thread_map = []
+            result = [None] * s._cfg_max_threads
+            for _t in range(s._cfg_max_threads):
+                thread_map = [None] * s._cfg_num_renameable_classes
                 flat_offset = 0
-                for c in range(NUM_CLASS):
-                    n_arch = s._cfg_num_arch_regs_per_class[c]
-                    class_map = []
-                    for a in range(n_arch):
-                        class_map.append(  # cl_check: allow=R24
-                            PhysRegId(
+                for c in range(s._cfg_num_renameable_classes):
+                    class_map = [None] * s._cfg_max_arch_regs
+                    for a in range(s._cfg_max_arch_regs):
+                        if a < s._cfg_num_arch_regs_per_class[c]:
+                            class_map[a] = _make_phys_reg_id(
                                 reg_class=c,
                                 index=a,
                                 flat_index=flat_offset + a,
                             )
-                        )
-                    thread_map.append(class_map)  # cl_check: allow=R24
+                    thread_map[c] = class_map
                     flat_offset += s._cfg_num_phys_regs_per_class[c]
-                result.append(thread_map)  # cl_check: allow=R24
+                result[_t] = thread_map
             return result
 
         # cl_check: const_func
@@ -210,15 +213,20 @@ class RenameMapCL(Component):
             Spec Section 3.4: ckpt_map[slot][class][arch_idx] stores
             saved speculative mappings.  Initialized to default
             (invalid) PhysRegId on reset.
+
+            Pure helper (no .append, no comprehensions) — safe for
+            @update_ff under fv-strict.
             """
-            result = []
-            for _slot in range(NUM_CKPT):
-                slot_map = []
-                for c in range(NUM_CLASS):
-                    n_arch = s._cfg_num_arch_regs_per_class[c]
-                    class_map = [PhysRegId() for _ in range(n_arch)]
-                    slot_map.append(class_map)  # cl_check: allow=R24
-                result.append(slot_map)  # cl_check: allow=R24
+            result = [None] * s._cfg_num_checkpoints
+            for _slot in range(s._cfg_num_checkpoints):
+                slot_map = [None] * s._cfg_num_renameable_classes
+                for c in range(s._cfg_num_renameable_classes):
+                    class_map = [None] * s._cfg_max_arch_regs
+                    for a in range(s._cfg_max_arch_regs):
+                        if a < s._cfg_num_arch_regs_per_class[c]:
+                            class_map[a] = _make_phys_reg_id()
+                    slot_map[c] = class_map
+                result[_slot] = slot_map
             return result
 
         # cl_check: const_func
@@ -228,15 +236,16 @@ class RenameMapCL(Component):
             Spec Section 4.2: pin counters track pinned writes per
             arch register.  Since PhysRegId does not carry pin fields,
             counters are stored separately.  Initialized to 0.
+
+            Pure helper (no .append, no comprehensions) — safe for
+            @update_ff under fv-strict.
             """
-            result = []
-            for _t in range(NUM_THREADS):
-                thread_count = []
-                for c in range(NUM_CLASS):
-                    n_arch = s._cfg_num_arch_regs_per_class[c]
-                    class_count = [0] * n_arch
-                    thread_count.append(class_count)  # cl_check: allow=R24
-                result.append(thread_count)  # cl_check: allow=R24
+            result = [None] * s._cfg_max_threads
+            for _t in range(s._cfg_max_threads):
+                thread_count = [None] * s._cfg_num_renameable_classes
+                for c in range(s._cfg_num_renameable_classes):
+                    thread_count[c] = [0] * s._cfg_max_arch_regs
+                result[_t] = thread_count
             return result
 
         s._make_spec_map = _make_spec_map
@@ -245,16 +254,27 @@ class RenameMapCL(Component):
 
         # cl_check: const_func
         def _make_bypass_phys_reg():
-            """Create bypass phys-reg array: all default PhysRegId."""
-            return [PhysRegId() for _ in range(N_RENAME)]
+            """Create bypass phys-reg array: all default PhysRegId.
+            Pure helper (no comprehensions) — safe for @update_ff under fv-strict."""
+            return [_make_phys_reg_id()] * (s._cfg_max_width * s._cfg_max_dest_regs)
 
         # cl_check: const_func
         def _make_set_phys_reg():
-            """Create set phys-reg array: all default PhysRegId."""
-            return [PhysRegId() for _ in range(N_SQUASH)]
+            """Create set phys-reg array: all default PhysRegId.
+            Pure helper (no comprehensions) — safe for @update_ff under fv-strict."""
+            return [_make_phys_reg_id()] * (s._cfg_squash_width * s._cfg_max_dest_regs)
 
         s._make_bypass_phys_reg = _make_bypass_phys_reg
         s._make_set_phys_reg = _make_set_phys_reg
+
+        # cl_check: const_func
+        def _make_phys_reg_id(reg_class=0, index=0, flat_index=0):
+            """Create a PhysRegId (wrapper for R32 compliance)."""
+            return PhysRegId(
+                reg_class=reg_class, index=index, flat_index=flat_index
+            )
+
+        s._make_phys_reg_id = _make_phys_reg_id
 
         # ------------------------------------------------------------------
         # FreeList sub-component (Spec Section 4.2, 4.7)
@@ -301,16 +321,16 @@ class RenameMapCL(Component):
         # Written by rename_bundle, read within the same call for
         # same-cycle rename->lookup visibility, applied to spec_map
         # by @update_ff.
-        s._pending_bypass_valid = [False] * N_RENAME
-        s._pending_bypass_class = [0] * N_RENAME
-        s._pending_bypass_arch_idx = [0] * N_RENAME
+        s._pending_bypass_valid = [False] * (s._cfg_max_width * s._cfg_max_dest_regs)
+        s._pending_bypass_class = [0] * (s._cfg_max_width * s._cfg_max_dest_regs)
+        s._pending_bypass_arch_idx = [0] * (s._cfg_max_width * s._cfg_max_dest_regs)
         s._pending_bypass_phys_reg = _make_bypass_phys_reg()
         s._pending_bypass_tid = 0
 
         # Squash-recovery batch setEntry (Spec Section 4.3, 4.6)
-        s._pending_set_valid = [False] * N_SQUASH
-        s._pending_set_class = [0] * N_SQUASH
-        s._pending_set_arch_idx = [0] * N_SQUASH
+        s._pending_set_valid = [False] * (s._cfg_squash_width * s._cfg_max_dest_regs)
+        s._pending_set_class = [0] * (s._cfg_squash_width * s._cfg_max_dest_regs)
+        s._pending_set_arch_idx = [0] * (s._cfg_squash_width * s._cfg_max_dest_regs)
         s._pending_set_phys_reg = _make_set_phys_reg()
         s._pending_set_tid = 0
 
@@ -318,7 +338,7 @@ class RenameMapCL(Component):
         s._pending_commit_valid = False
         s._pending_commit_class = 0
         s._pending_commit_arch_idx = 0
-        s._pending_commit_phys_reg = PhysRegId()
+        s._pending_commit_phys_reg = _make_phys_reg_id()
         s._pending_commit_is_commit = False
         s._pending_commit_tid = 0
 
@@ -384,16 +404,16 @@ class RenameMapCL(Component):
             rename_resp = s._pre_rename_resp
 
             # Reset response fields for this call
-            for i in range(N_LOOKUP):
+            for i in range(s._cfg_max_width * s._cfg_max_src_regs):
                 lookup_resp.lookup_resp_valid[i] = False
-                lookup_resp.lookup_phys_reg[i] = PhysRegId()
-            for i in range(N_RENAME):
+                lookup_resp.lookup_phys_reg[i] = _make_phys_reg_id()
+            for i in range(s._cfg_max_width * s._cfg_max_dest_regs):
                 rename_resp.rename_resp_valid[i] = False
-                rename_resp.rename_new_phys_reg[i] = PhysRegId()
-                rename_resp.rename_prev_phys_reg[i] = PhysRegId()
+                rename_resp.rename_new_phys_reg[i] = _make_phys_reg_id()
+                rename_resp.rename_prev_phys_reg[i] = _make_phys_reg_id()
 
             # Clear bypass buffer for this cycle (Spec Section 3.3)
-            for i in range(N_RENAME):
+            for i in range(s._cfg_max_width * s._cfg_max_dest_regs):
                 s._pending_bypass_valid[i] = False  # cl_check: allow=R14a
             s._pending_bypass_tid = tid
 
@@ -403,13 +423,13 @@ class RenameMapCL(Component):
             # valid slots in one combinational call.
             # ----------------------------------------------------------
             fl_req = s._pre_fl_alloc_req
-            for i in range(N_RENAME):
+            for i in range(s._cfg_max_width * s._cfg_max_dest_regs):
                 fl_req.fl_alloc_req_valid[i] = False
                 fl_req.fl_alloc_req_reg_class[i] = 0
                 if rename_req.rename_req_valid[i]:
                     arch_reg = rename_req.rename_arch_reg[i]
                     c = arch_reg.reg_class
-                    if c < NUM_CLASS:
+                    if c < s._cfg_num_renameable_classes:
                         fl_req.fl_alloc_req_valid[i] = True
                         fl_req.fl_alloc_req_reg_class[i] = c
 
@@ -427,7 +447,7 @@ class RenameMapCL(Component):
                 src_base = inst_idx * s._cfg_max_src_regs
                 for s_idx in range(s._cfg_max_src_regs):
                     slot = src_base + s_idx
-                    if slot >= N_LOOKUP:
+                    if slot >= s._cfg_max_width * s._cfg_max_src_regs:
                         break
                     if not lookup_req.lookup_req_valid[slot]:
                         continue
@@ -440,24 +460,24 @@ class RenameMapCL(Component):
                         # Misc: identity mapping (Spec Section 4.4)
                         flat = s._cfg_misc_flat_offset + arch_idx
                         lookup_resp.lookup_resp_valid[slot] = True
-                        lookup_resp.lookup_phys_reg[slot] = PhysRegId(
+                        lookup_resp.lookup_phys_reg[slot] = _make_phys_reg_id(
                             reg_class=7,
                             index=arch_idx,
                             flat_index=flat,
                         )
-                    elif c < 0 or c >= NUM_CLASS:
+                    elif c < 0 or c >= s._cfg_num_renameable_classes:
                         # Invalid class
                         lookup_resp.lookup_resp_valid[slot] = False
-                        lookup_resp.lookup_phys_reg[slot] = PhysRegId()
+                        lookup_resp.lookup_phys_reg[slot] = _make_phys_reg_id()
                     elif arch_idx >= s._cfg_num_arch_regs_per_class[c]:
                         # Out of bounds
                         lookup_resp.lookup_resp_valid[slot] = False
-                        lookup_resp.lookup_phys_reg[slot] = PhysRegId()
+                        lookup_resp.lookup_phys_reg[slot] = _make_phys_reg_id()
                     else:
                         # Check bypass buffer (latest matching entry wins,
                         # Spec Section 3.3)
                         phys = None
-                        for j in range(N_RENAME - 1, -1, -1):
+                        for j in range(s._cfg_max_width * s._cfg_max_dest_regs - 1, -1, -1):
                             if (
                                 s._pending_bypass_valid[j]
                                 and s._pending_bypass_class[j] == c
@@ -474,7 +494,7 @@ class RenameMapCL(Component):
                 dst_base = inst_idx * s._cfg_max_dest_regs
                 for d_idx in range(s._cfg_max_dest_regs):
                     slot = dst_base + d_idx
-                    if slot >= N_RENAME:
+                    if slot >= s._cfg_max_width * s._cfg_max_dest_regs:
                         break
                     if not rename_req.rename_req_valid[slot]:
                         continue
@@ -487,7 +507,7 @@ class RenameMapCL(Component):
                         # Misc: identity mapping, no FreeList alloc
                         # (Spec Section 4.4)
                         flat = s._cfg_misc_flat_offset + arch_idx
-                        phys = PhysRegId(
+                        phys = _make_phys_reg_id(
                             reg_class=7,
                             index=arch_idx,
                             flat_index=flat,
@@ -497,21 +517,21 @@ class RenameMapCL(Component):
                         rename_resp.rename_prev_phys_reg[slot] = phys
                         # No bypass update (identity mapping doesn't
                         # change spec_map)
-                    elif c < 0 or c >= NUM_CLASS:
+                    elif c < 0 or c >= s._cfg_num_renameable_classes:
                         # Invalid class
                         rename_resp.rename_resp_valid[slot] = False
-                        rename_resp.rename_new_phys_reg[slot] = PhysRegId()
-                        rename_resp.rename_prev_phys_reg[slot] = PhysRegId()
+                        rename_resp.rename_new_phys_reg[slot] = _make_phys_reg_id()
+                        rename_resp.rename_prev_phys_reg[slot] = _make_phys_reg_id()
                     elif arch_idx >= s._cfg_num_arch_regs_per_class[c]:
                         # Out of bounds
                         rename_resp.rename_resp_valid[slot] = False
-                        rename_resp.rename_new_phys_reg[slot] = PhysRegId()
-                        rename_resp.rename_prev_phys_reg[slot] = PhysRegId()
+                        rename_resp.rename_new_phys_reg[slot] = _make_phys_reg_id()
+                        rename_resp.rename_prev_phys_reg[slot] = _make_phys_reg_id()
                     else:
                         # Read prev from spec_map (with bypass,
                         # Spec Section 4.2)
                         prev_phys = None
-                        for j in range(N_RENAME - 1, -1, -1):
+                        for j in range(s._cfg_max_width * s._cfg_max_dest_regs - 1, -1, -1):
                             if (
                                 s._pending_bypass_valid[j]
                                 and s._pending_bypass_class[j] == c
@@ -553,8 +573,8 @@ class RenameMapCL(Component):
                             else:
                                 # Alloc failed (FreeList empty for class)
                                 rename_resp.rename_resp_valid[slot] = False
-                                rename_resp.rename_new_phys_reg[slot] = PhysRegId()
-                                rename_resp.rename_prev_phys_reg[slot] = PhysRegId()
+                                rename_resp.rename_new_phys_reg[slot] = _make_phys_reg_id()
+                                rename_resp.rename_prev_phys_reg[slot] = _make_phys_reg_id()
 
             return (lookup_resp, rename_resp)
 
@@ -580,13 +600,13 @@ class RenameMapCL(Component):
             rdy(): always True.
             """
             resp = s._pre_set_resp
-            for i in range(N_SQUASH):
+            for i in range(s._cfg_squash_width * s._cfg_max_dest_regs):
                 resp.set_resp_done[i] = False
                 if req.set_req_valid[i]:
                     arch_reg = req.set_arch_reg[i]
                     c = arch_reg.reg_class
                     a = arch_reg.index
-                    if c < NUM_CLASS and a < s._cfg_num_arch_regs_per_class[c]:
+                    if c < s._cfg_num_renameable_classes and a < s._cfg_num_arch_regs_per_class[c]:
                         s._pending_set_valid[i] = True
                         s._pending_set_class[i] = c
                         s._pending_set_arch_idx[i] = a
@@ -625,7 +645,7 @@ class RenameMapCL(Component):
                 arch_reg = req.cmt_map_arch_reg
                 c = arch_reg.reg_class
                 a = arch_reg.index
-                if c < NUM_CLASS and a < s._cfg_num_arch_regs_per_class[c]:
+                if c < s._cfg_num_renameable_classes and a < s._cfg_num_arch_regs_per_class[c]:
                     s._pending_commit_valid = True
                     s._pending_commit_class = c
                     s._pending_commit_arch_idx = a
@@ -721,7 +741,7 @@ class RenameMapCL(Component):
             to discard any speculative rename-map writes that were
             buffered for the current cycle.
             """
-            for i in range(N_RENAME):
+            for i in range(s._cfg_max_width * s._cfg_max_dest_regs):
                 s._pending_bypass_valid[i] = False  # cl_check: allow=R14a
 
         s.clear_bypass = CalleeIfcCL(  # cl_check: allow=R20
@@ -752,7 +772,7 @@ class RenameMapCL(Component):
             storage and pending buffers.
             """
             if s.reset:
-                # Initialize maps (Spec Section 4.7)
+                # Re-initialize state maps (Spec Section 4.7)
                 s._state_spec_map = _make_spec_map()
                 s._state_arch_map = _make_spec_map()
                 s._state_ckpt_map = _make_ckpt_map()
@@ -762,20 +782,20 @@ class RenameMapCL(Component):
                 s._state_save_id = 0
 
                 # Clear all pending buffers
-                s._pending_bypass_valid = [False] * N_RENAME
-                s._pending_bypass_class = [0] * N_RENAME
-                s._pending_bypass_arch_idx = [0] * N_RENAME
+                s._pending_bypass_valid = [False] * (s._cfg_max_width * s._cfg_max_dest_regs)
+                s._pending_bypass_class = [0] * (s._cfg_max_width * s._cfg_max_dest_regs)
+                s._pending_bypass_arch_idx = [0] * (s._cfg_max_width * s._cfg_max_dest_regs)
                 s._pending_bypass_phys_reg = _make_bypass_phys_reg()
                 s._pending_bypass_tid = 0
-                s._pending_set_valid = [False] * N_SQUASH
-                s._pending_set_class = [0] * N_SQUASH
-                s._pending_set_arch_idx = [0] * N_SQUASH
+                s._pending_set_valid = [False] * (s._cfg_squash_width * s._cfg_max_dest_regs)
+                s._pending_set_class = [0] * (s._cfg_squash_width * s._cfg_max_dest_regs)
+                s._pending_set_arch_idx = [0] * (s._cfg_squash_width * s._cfg_max_dest_regs)
                 s._pending_set_phys_reg = _make_set_phys_reg()
                 s._pending_set_tid = 0
                 s._pending_commit_valid = False
                 s._pending_commit_class = 0
                 s._pending_commit_arch_idx = 0
-                s._pending_commit_phys_reg = PhysRegId()
+                s._pending_commit_phys_reg = _make_phys_reg_id()
                 s._pending_commit_is_commit = False
                 s._pending_commit_tid = 0
                 s._pending_ckpt_save_valid = False
@@ -790,15 +810,14 @@ class RenameMapCL(Component):
                 if s._pending_ckpt_restore_valid:
                     restore_id = s._pending_ckpt_restore_id
                     restore_tid = s._pending_ckpt_restore_tid
-                    for c in range(NUM_CLASS):
-                        for a in range(
-                            s._cfg_num_arch_regs_per_class[c]
-                        ):
-                            s._state_spec_map[restore_tid][c][a] = (
-                                s._state_ckpt_map[restore_id][c][a]
-                            )
+                    for c in range(s._cfg_num_renameable_classes):
+                        for a in range(s._cfg_max_arch_regs):
+                            if a < s._cfg_num_arch_regs_per_class[c]:
+                                s._state_spec_map[restore_tid][c][a] = (
+                                    s._state_ckpt_map[restore_id][c][a]
+                                )
                     # Invalidate bypass buffer (stale pre-restore entries)
-                    for i in range(N_RENAME):
+                    for i in range(s._cfg_max_width * s._cfg_max_dest_regs):
                         s._pending_bypass_valid[i] = False
                     s._state_restore_done = True
                     s._pending_ckpt_restore_valid = False
@@ -808,7 +827,7 @@ class RenameMapCL(Component):
                 # 2. Apply pending bypass (rename_bundle results) to
                 #    spec_map (Spec Section 4.2, 3.3)
                 bypass_tid = s._pending_bypass_tid
-                for i in range(N_RENAME):
+                for i in range(s._cfg_max_width * s._cfg_max_dest_regs):
                     if s._pending_bypass_valid[i]:
                         c = s._pending_bypass_class[i]
                         a = s._pending_bypass_arch_idx[i]
@@ -820,7 +839,7 @@ class RenameMapCL(Component):
                 # 3. Apply pending setEntry (squash recovery) to spec_map
                 #    (Spec Section 4.3, 4.6)
                 set_tid = s._pending_set_tid
-                for i in range(N_SQUASH):
+                for i in range(s._cfg_squash_width * s._cfg_max_dest_regs):
                     if s._pending_set_valid[i]:
                         c = s._pending_set_class[i]
                         a = s._pending_set_arch_idx[i]
@@ -849,13 +868,12 @@ class RenameMapCL(Component):
                 if s._pending_ckpt_save_valid:
                     save_id = s._pending_ckpt_save_id
                     save_tid = s._pending_ckpt_save_tid
-                    for c in range(NUM_CLASS):
-                        for a in range(
-                            s._cfg_num_arch_regs_per_class[c]
-                        ):
-                            s._state_ckpt_map[save_id][c][a] = (
-                                s._state_spec_map[save_tid][c][a]
-                            )
+                    for c in range(s._cfg_num_renameable_classes):
+                        for a in range(s._cfg_max_arch_regs):
+                            if a < s._cfg_num_arch_regs_per_class[c]:
+                                s._state_ckpt_map[save_id][c][a] = (
+                                    s._state_spec_map[save_tid][c][a]
+                                )
                     s._state_save_done = True
                     s._state_save_id = save_id
                     s._pending_ckpt_save_valid = False
@@ -914,7 +932,7 @@ class RenameMapCL(Component):
             Spec Section 4.5: rmap_can_rename_result is true when every
             renameable class has at least one free register.
             """
-            for c in range(NUM_CLASS):
+            for c in range(s._cfg_num_renameable_classes):
                 if s.free_list.is_empty(c):
                     return False
             return True

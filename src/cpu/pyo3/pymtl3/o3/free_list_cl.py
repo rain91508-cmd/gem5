@@ -108,6 +108,7 @@ class FreeListCL(Component):
         if cfg_init_consumed_per_class is None:
             cfg_init_consumed_per_class = [0] * 7
         s._cfg_init_consumed_per_class = list(cfg_init_consumed_per_class)
+        s._cfg_max_phys_regs = max(s._cfg_num_phys_regs_per_class)
 
         N = s._cfg_alloc_width
         NUM_CKPT = s._cfg_num_checkpoints
@@ -128,20 +129,18 @@ class FreeListCL(Component):
                                         flat_index=offset + i)
             for i in 0..NumPhysRegs[c]-1.
             """
-            result = []
+            result = [None] * s._cfg_num_renameable_classes
             flat_offset = 0
-            for c in range(NUM_CLASS):
+            for c in range(s._cfg_num_renameable_classes):
                 n = s._cfg_num_phys_regs_per_class[c]
-                class_list = []
-                for i in range(n):
-                    class_list.append(  # cl_check: allow=R24
-                        PhysRegId(
-                            reg_class=c,
-                            index=i,
+                class_list = [None] * n
+                for i in range(s._cfg_max_phys_regs):
+                    if i < n:
+                        class_list[i] = _make_phys_reg_id(
+                            reg_class=c, index=i,
                             flat_index=flat_offset + i,
                         )
-                    )
-                result.append(class_list)  # cl_check: allow=R24
+                result[c] = class_list
                 flat_offset += n
             return result
 
@@ -152,7 +151,10 @@ class FreeListCL(Component):
             Spec Section 4.5 + 8.5: the first NumArchRegs[c] physical
             registers are consumed by the RenameMap initial mappings.
             """
-            return [s._cfg_init_consumed_per_class[c] for c in range(NUM_CLASS)]
+            result = [None] * s._cfg_num_renameable_classes
+            for c in range(s._cfg_num_renameable_classes):
+                result[c] = s._cfg_init_consumed_per_class[c]
+            return result
 
         # cl_check: const_func
         def _make_tail():
@@ -161,7 +163,7 @@ class FreeListCL(Component):
             tail wraps to 0 after filling all N positions; count
             disambiguates full vs empty.
             """
-            return [0] * NUM_CLASS
+            return [0] * s._cfg_num_renameable_classes
 
         # cl_check: const_func
         def _make_count():
@@ -170,10 +172,12 @@ class FreeListCL(Component):
             Spec Section 4.5 + 8.5: consumed regs are removed from the
             free pool for initial architectural mappings.
             """
-            return [
-                s._cfg_num_phys_regs_per_class[c] - s._cfg_init_consumed_per_class[c]
-                for c in range(NUM_CLASS)
-            ]
+            result = [None] * s._cfg_num_renameable_classes
+            for c in range(s._cfg_num_renameable_classes):
+                result[c] = (
+                    s._cfg_num_phys_regs_per_class[c] - s._cfg_init_consumed_per_class[c]
+                )
+            return result
 
         # cl_check: const_func
         def _make_ckpt_storage():
@@ -181,12 +185,24 @@ class FreeListCL(Component):
 
             Spec Section 3.2: per-class per-checkpoint head/tail/count.
             """
-            return [[0] * NUM_CKPT for _ in range(NUM_CLASS)]
+            result = [None] * s._cfg_num_renameable_classes
+            ckpt_row = [0] * s._cfg_num_checkpoints
+            for c in range(s._cfg_num_renameable_classes):
+                result[c] = ckpt_row[:]
+            return result
 
         # cl_check: const_func
         def _make_pending_free_reg():
             """Create pending free-reg array: all default PhysRegId."""
-            return [PhysRegId() for _ in range(N)]
+            result = [None] * s._cfg_alloc_width
+            for i in range(s._cfg_alloc_width):
+                result[i] = _make_phys_reg_id()
+            return result
+
+        # cl_check: const_func
+        def _make_phys_reg_id(reg_class=0, index=0, flat_index=0):
+            """Create a PhysRegId with optional fields."""
+            return PhysRegId(reg_class=reg_class, index=index, flat_index=flat_index)
 
         s._make_free_list = _make_free_list
         s._make_head = _make_head
@@ -194,6 +210,7 @@ class FreeListCL(Component):
         s._make_count = _make_count
         s._make_ckpt_storage = _make_ckpt_storage
         s._make_pending_free_reg = _make_pending_free_reg
+        s._make_phys_reg_id = _make_phys_reg_id
 
         # ------------------------------------------------------------------
         # State variables (s._state_* -- written only by @update_ff)
@@ -215,9 +232,9 @@ class FreeListCL(Component):
         # consumed/cleared by @update_ff)
         # ------------------------------------------------------------------
 
-        s._pending_alloc_valid = [False] * N
-        s._pending_alloc_class = [0] * N
-        s._pending_free_valid = [False] * N
+        s._pending_alloc_valid = [False] * s._cfg_alloc_width
+        s._pending_alloc_class = [0] * s._cfg_alloc_width
+        s._pending_free_valid = [False] * s._cfg_alloc_width
         s._pending_free_reg = _make_pending_free_reg()
         s._pending_ckpt_save_valid = False
         s._pending_ckpt_save_id = 0
@@ -265,10 +282,10 @@ class FreeListCL(Component):
             resp = s._pre_alloc_resp
 
             # Reset response fields for this call
-            for i in range(N):
+            for i in range(s._cfg_alloc_width):
                 resp.fl_alloc_resp_valid[i] = False
-                resp.fl_alloc_resp_phys_reg[i] = PhysRegId()
-            for c in range(NUM_CLASS):
+                resp.fl_alloc_resp_phys_reg[i] = _make_phys_reg_id()
+            for c in range(s._cfg_num_renameable_classes):
                 resp.fl_alloc_empty[c] = False
 
             # Track virtual head advancement and available count per class.
@@ -277,10 +294,10 @@ class FreeListCL(Component):
             available = list(s._state_count)
 
             # Process each valid slot in order (Spec Section 4.1)
-            for i in range(N):
+            for i in range(s._cfg_alloc_width):
                 if req.fl_alloc_req_valid[i]:
                     c = req.fl_alloc_req_reg_class[i]
-                    if c < NUM_CLASS and available[c] > 0:
+                    if c < s._cfg_num_renameable_classes and available[c] > 0:
                         depth = max(1, s._cfg_num_phys_regs_per_class[c])
                         resp.fl_alloc_resp_valid[i] = True
                         resp.fl_alloc_resp_phys_reg[i] = (
@@ -296,7 +313,7 @@ class FreeListCL(Component):
                         resp.fl_alloc_resp_valid[i] = False
 
             # Set empty flags based on final available counts
-            for c in range(NUM_CLASS):
+            for c in range(s._cfg_num_renameable_classes):
                 resp.fl_alloc_empty[c] = (available[c] == 0)
 
             return resp
@@ -326,7 +343,7 @@ class FreeListCL(Component):
 
             rdy(): always True.
             """
-            for i in range(N):
+            for i in range(s._cfg_alloc_width):
                 if req.cmt_fl_free_req_valid[i]:
                     phys_reg = req.cmt_fl_free_phys_reg[i]
                     s._pending_free_valid[i] = True
@@ -408,24 +425,19 @@ class FreeListCL(Component):
             checkpoint storage and pending buffers.
             """
             if s.reset:
-                # Initialize FIFOs (Spec Section 4.5)
+                # Initialize state using const_func helpers (Spec Section 4.5)
                 s._state_free_list = _make_free_list()
                 s._state_head = _make_head()
                 s._state_tail = _make_tail()
                 s._state_count = _make_count()
-
-                # Clear checkpoint storage (Spec Section 4.5)
                 s._state_ckpt_head = _make_ckpt_storage()
                 s._state_ckpt_tail = _make_ckpt_storage()
                 s._state_ckpt_count = _make_ckpt_storage()
-
-                # Clear restore done flag
                 s._state_restore_done = False
-
                 # Clear pending buffers
-                s._pending_alloc_valid = [False] * N
-                s._pending_alloc_class = [0] * N
-                s._pending_free_valid = [False] * N
+                s._pending_alloc_valid = [False] * s._cfg_alloc_width
+                s._pending_alloc_class = [0] * s._cfg_alloc_width
+                s._pending_free_valid = [False] * s._cfg_alloc_width
                 s._pending_free_reg = _make_pending_free_reg()
                 s._pending_ckpt_save_valid = False
                 s._pending_ckpt_save_id = 0
@@ -436,7 +448,7 @@ class FreeListCL(Component):
                 #    supersedes alloc/free) (Spec Section 4.4)
                 if s._pending_ckpt_restore_valid:
                     restore_id = s._pending_ckpt_restore_id
-                    for c in range(NUM_CLASS):
+                    for c in range(s._cfg_num_renameable_classes):
                         s._state_head[c] = s._state_ckpt_head[c][restore_id]
                         s._state_tail[c] = s._state_ckpt_tail[c][restore_id]
                         s._state_count[c] = s._state_ckpt_count[c][restore_id]
@@ -448,18 +460,18 @@ class FreeListCL(Component):
                 # 2. Apply pending checkpoint save (Spec Section 4.3)
                 if s._pending_ckpt_save_valid:
                     save_id = s._pending_ckpt_save_id
-                    for c in range(NUM_CLASS):
+                    for c in range(s._cfg_num_renameable_classes):
                         s._state_ckpt_head[c][save_id] = s._state_head[c]
                         s._state_ckpt_tail[c][save_id] = s._state_tail[c]
                         s._state_ckpt_count[c][save_id] = s._state_count[c]
                     s._pending_ckpt_save_valid = False
 
                 # 3. Apply pending frees (push to FIFO) (Spec Section 4.2)
-                for i in range(N):
+                for i in range(s._cfg_alloc_width):
                     if s._pending_free_valid[i]:
                         c = s._pending_free_reg[i].reg_class
                         if (
-                            c < NUM_CLASS
+                            c < s._cfg_num_renameable_classes
                             and s._cfg_num_phys_regs_per_class[c] > 0
                         ):
                             depth = max(
@@ -476,11 +488,11 @@ class FreeListCL(Component):
 
                 # 4. Apply pending allocations (pop from FIFO)
                 #    (Spec Section 4.1)
-                for i in range(N):
+                for i in range(s._cfg_alloc_width):
                     if s._pending_alloc_valid[i]:
                         c = s._pending_alloc_class[i]
                         if (
-                            c < NUM_CLASS
+                            c < s._cfg_num_renameable_classes
                             and s._state_count[c] > 0
                         ):
                             depth = max(

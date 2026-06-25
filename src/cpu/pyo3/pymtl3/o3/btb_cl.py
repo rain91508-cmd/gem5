@@ -296,22 +296,32 @@ class BTBCL(Component):
             Layer 5: no interface calls, no complex logic.
             """
             if s.reset:
+                # Initialize _state_entries per set (matching construct)
                 s._state_entries = [0] * s._cfg_num_sets
+                for i in range(s._cfg_num_sets):
+                    ways = [0] * s._cfg_assoc
+                    for j in range(s._cfg_assoc):
+                        ways[j] = _make_empty_entry()
+                    s._state_entries[i] = ways
+
+                # Initialize LRU per set (matching construct)
                 s._state_lru = [_make_lru_initial()] * s._cfg_num_sets
+                for i in range(s._cfg_num_sets):
+                    s._state_lru[i] = _make_lru_initial()
+
+                # Initialize _next_entries per set (matching construct)
                 s._next_entries = [0] * s._cfg_num_sets
+                for i in range(s._cfg_num_sets):
+                    ways = [0] * s._cfg_assoc
+                    for j in range(s._cfg_assoc):
+                        ways[j] = _make_empty_entry()
+                    s._next_entries[i] = ways
+
+                # Initialize next LRU per set (matching construct)
                 s._next_lru = [_make_lru_initial()] * s._cfg_num_sets
                 for i in range(s._cfg_num_sets):
-                    for j in range(s._cfg_assoc):
-                        s._state_entries[i][j] = _make_empty_entry()
-                for i in range(s._cfg_num_sets):
-                    for j in range(s._cfg_assoc):
-                        s._state_lru[i][j] = j
-                for i in range(s._cfg_num_sets):
-                    for j in range(s._cfg_assoc):
-                        s._next_entries[i][j] = _make_empty_entry()
-                for i in range(s._cfg_num_sets):
-                    for j in range(s._cfg_assoc):
-                        s._next_lru[i][j] = j
+                    s._next_lru[i] = _make_lru_initial()
+
                 s._pending_update = None
                 s._pending_flush = False
                 s._pending_mru_update = None

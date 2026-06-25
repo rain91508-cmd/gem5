@@ -181,6 +181,22 @@ class O3ControlCL(Component):
         s.backward_ctrl_out = CallerIfcCL(Type=None)
 
         # ------------------------------------------------------------------
+        # Helper functions (wrapped to satisfy cl_check const_func rules)
+        # ------------------------------------------------------------------
+
+        # cl_check: const_func
+        def _make_backward_ctrl_bus():
+            return BackwardCtrlBus()
+
+        # cl_check: const_func
+        def _make_squash_walk_req(rob_squash_walk_req, rob_squash_walk_thread, rob_squash_walk_start_seqnum):
+            return RenameROBSquashWalkReq(
+                rob_squash_walk_req=rob_squash_walk_req,
+                rob_squash_walk_thread=rob_squash_walk_thread,
+                rob_squash_walk_start_seqnum=rob_squash_walk_start_seqnum,
+            )
+
+        # ------------------------------------------------------------------
         # @update_once: Backward bus bridge
         # Reads commit's _next_bc_* and pushes to rename.backward_ctrl.
         # Also merges IEW backward bus (from _pending_bc_in) and exports
@@ -193,7 +209,7 @@ class O3ControlCL(Component):
 
             Spec reference: O3_Control_Spec.md Section 3.3.
             """
-            bus = BackwardCtrlBus()
+            bus = _make_backward_ctrl_bus()
 
             # Merge IEW backward bus if available
             iew_bus = s._pending_bc_in
@@ -318,7 +334,7 @@ class O3ControlCL(Component):
                 rob_squashing = s.commit._next_bc_rename_rob_squashing[tid]
 
                 if squash:
-                    walk_req = RenameROBSquashWalkReq(
+                    walk_req = _make_squash_walk_req(
                         rob_squash_walk_req=True,
                         rob_squash_walk_thread=tid,
                         rob_squash_walk_start_seqnum=(
@@ -326,7 +342,7 @@ class O3ControlCL(Component):
                         ),
                     )
                 elif rob_squashing:
-                    walk_req = RenameROBSquashWalkReq(
+                    walk_req = _make_squash_walk_req(
                         rob_squash_walk_req=False,
                         rob_squash_walk_thread=tid,
                         rob_squash_walk_start_seqnum=0,

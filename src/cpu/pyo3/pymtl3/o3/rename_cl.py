@@ -173,6 +173,7 @@ class RenameCL(Component):
         s._cfg_lq_size = cfg_lq_size
         s._cfg_sq_size = cfg_sq_size
         s._cfg_squash_width = cfg_squash_width
+        s._cfg_max_width = P.MaxWidth
 
         if cfg_num_phys_regs_per_class is None:
             cfg_num_phys_regs_per_class = [
@@ -195,11 +196,6 @@ class RenameCL(Component):
         s._cfg_skid_buffer_max = cfg_skid_buffer_max
         s._cfg_insts_buf_size = cfg_insts_buf_size
 
-        NUM_THREADS = s._cfg_max_threads
-        N_LOOKUP = P.MaxWidth * s._cfg_max_src_regs
-        N_RENAME = P.MaxWidth * s._cfg_max_dest_regs
-        N_SQUASH = s._cfg_squash_width * s._cfg_max_dest_regs
-
         # ------------------------------------------------------------------
         # const_func helpers for initial array construction
         # ------------------------------------------------------------------
@@ -207,9 +203,24 @@ class RenameCL(Component):
         # cl_check: const_func
         def _make_empty_lists():
             """Create a list of empty lists, one per thread."""
-            return [[] for _ in range(NUM_THREADS)]
+            result = [None] * s._cfg_max_threads
+            for i in range(s._cfg_max_threads):
+                result[i] = []
+            return result
 
         s._make_empty_lists = _make_empty_lists
+
+        # cl_check: const_func
+        def _make_reg_id():
+            return RegId()
+
+        s._make_reg_id = _make_reg_id
+
+        # cl_check: const_func
+        def _make_phys_reg_id():
+            return PhysRegId()
+
+        s._make_phys_reg_id = _make_phys_reg_id
 
         # ------------------------------------------------------------------
         # RenameMapCL sub-component (Spec Section 1.3)
@@ -236,13 +247,13 @@ class RenameCL(Component):
         # _state_* is only written by @update_ff
         # ------------------------------------------------------------------
 
-        s._state_rename_status = [RenameStatus.Idle] * NUM_THREADS
-        s._state_stalls_iew = [False] * NUM_THREADS
-        s._state_serialize_inst = [None] * NUM_THREADS
-        s._state_resume_serialize = [False] * NUM_THREADS
-        s._state_resume_unblocking = [False] * NUM_THREADS
-        s._state_squash_seqnum = [0] * NUM_THREADS
-        s._state_rob_squashing = [False] * NUM_THREADS
+        s._state_rename_status = [0] * s._cfg_max_threads
+        s._state_stalls_iew = [False] * s._cfg_max_threads
+        s._state_serialize_inst = [None] * s._cfg_max_threads
+        s._state_resume_serialize = [False] * s._cfg_max_threads
+        s._state_resume_unblocking = [False] * s._cfg_max_threads
+        s._state_squash_seqnum = [0] * s._cfg_max_threads
+        s._state_rob_squashing = [False] * s._cfg_max_threads
 
         # Instruction queues (Python lists with pending push/pop/flush)
         s._state_insts = _make_empty_lists()
@@ -271,28 +282,28 @@ class RenameCL(Component):
 
         # insts[tid] pending operations
         s._pending_insts_push = _make_empty_lists()  # cl_check: allow=R_VAR
-        s._pending_insts_pop_count = [0] * NUM_THREADS
-        s._pending_insts_flush_valid = [False] * NUM_THREADS
-        s._pending_insts_push_front = [None] * NUM_THREADS
+        s._pending_insts_pop_count = [0] * s._cfg_max_threads
+        s._pending_insts_flush_valid = [False] * s._cfg_max_threads
+        s._pending_insts_push_front = [None] * s._cfg_max_threads
 
         # skidBuffer[tid] pending operations
         s._pending_skid_push = _make_empty_lists()  # cl_check: allow=R_VAR
-        s._pending_skid_pop_count = [0] * NUM_THREADS
-        s._pending_skid_flush_valid = [False] * NUM_THREADS
+        s._pending_skid_pop_count = [0] * s._cfg_max_threads
+        s._pending_skid_flush_valid = [False] * s._cfg_max_threads
 
         # ------------------------------------------------------------------
         # Next-state wires (s._next_* — written by @update_once,
         # committed by @update_ff)
         # ------------------------------------------------------------------
 
-        s._next_rename_status = [RenameStatus.Idle] * NUM_THREADS
-        s._next_stalls_iew = [False] * NUM_THREADS
-        s._next_resume_serialize = [False] * NUM_THREADS
-        s._next_resume_unblocking = [False] * NUM_THREADS
+        s._next_rename_status = [0] * s._cfg_max_threads
+        s._next_stalls_iew = [False] * s._cfg_max_threads
+        s._next_resume_serialize = [False] * s._cfg_max_threads
+        s._next_resume_unblocking = [False] * s._cfg_max_threads
         s._next_rr_ptr = 0
         s._next_wrote_to_time_buffer = False
-        s._next_bc_rename_block = [False] * NUM_THREADS
-        s._next_bc_rename_unblock = [False] * NUM_THREADS
+        s._next_bc_rename_block = [False] * s._cfg_max_threads
+        s._next_bc_rename_unblock = [False] * s._cfg_max_threads
 
         # CallerIfcCL request buffer for rename_to_iew
         s._next_caller_rename_to_iew_req = None
@@ -587,14 +598,14 @@ class RenameCL(Component):
             cmt_fip_req = s._pre_cmt_fip_write_req
             sb_set_req = s._pre_sb_set_req
 
-            for i in range(N_SQUASH):
+            for i in range(s._cfg_squash_width * s._cfg_max_dest_regs):
                 set_req.set_req_valid[i] = False
-                set_req.set_arch_reg[i] = RegId()
-                set_req.set_phys_reg[i] = PhysRegId()
+                set_req.set_arch_reg[i] = s._make_reg_id()
+                set_req.set_phys_reg[i] = s._make_phys_reg_id()
                 cmt_fip_req.cmt_fip_write_valid[i] = False
-                cmt_fip_req.cmt_fip_write_phys_reg[i] = PhysRegId()
+                cmt_fip_req.cmt_fip_write_phys_reg[i] = s._make_phys_reg_id()
                 sb_set_req.sq_sb_set_valid[i] = False
-                sb_set_req.sq_sb_set_phys_reg[i] = PhysRegId()
+                sb_set_req.sq_sb_set_phys_reg[i] = s._make_phys_reg_id()
 
             cmt_fip_req.cmt_fip_write_thread = tid
 
@@ -602,9 +613,11 @@ class RenameCL(Component):
                 if not walk.rob_squash_walk_valid[slot_idx]:
                     continue
                 num_dests = walk.rob_squash_walk_num_dests[slot_idx]
-                for d in range(num_dests):
+                for d in range(s._cfg_max_dest_regs):
+                    if d >= num_dests:
+                        break
                     i = slot_idx * s._cfg_max_dest_regs + d
-                    if i >= N_SQUASH:
+                    if i >= s._cfg_squash_width * s._cfg_max_dest_regs:
                         break
                     arch_reg = walk.rob_squash_walk_arch_reg[slot_idx][d]
                     prev_phys = walk.rob_squash_walk_prev_phys_reg[slot_idx][d]
@@ -659,7 +672,7 @@ class RenameCL(Component):
             # --------------------------------------------------------------
             s._next_wrote_to_time_buffer = False
             s._next_rr_ptr = s._state_rr_ptr
-            for tid in range(NUM_THREADS):
+            for tid in range(s._cfg_max_threads):
                 s._next_rename_status[tid] = s._state_rename_status[tid]
                 s._next_stalls_iew[tid] = s._state_stalls_iew[tid]
                 s._next_resume_serialize[tid] = s._state_resume_serialize[tid]
@@ -677,7 +690,7 @@ class RenameCL(Component):
                 s._pending_skid_flush_valid[tid] = False
 
             # Reset rename_to_iew request buffer
-            for i in range(P.MaxWidth):
+            for i in range(s._cfg_max_width):
                 s._pre_rename_to_iew_req.ri_valid[i] = False
                 s._pre_rename_to_iew_req.ri_insts[i] = None
             s._pre_rename_to_iew_req.ri_size = 0
@@ -685,11 +698,11 @@ class RenameCL(Component):
             s._next_caller_rename_to_iew_req = None
 
             # Default occupancy values (used when backward bus not connected)
-            free_rob = [s._cfg_rob_size] * NUM_THREADS
-            free_iq = [s._cfg_iq_size] * NUM_THREADS
-            free_lq = [s._cfg_lq_size] * NUM_THREADS
-            free_sq = [s._cfg_sq_size] * NUM_THREADS
-            rob_empty = [True] * NUM_THREADS
+            free_rob = [s._cfg_rob_size] * s._cfg_max_threads
+            free_iq = [s._cfg_iq_size] * s._cfg_max_threads
+            free_lq = [s._cfg_lq_size] * s._cfg_max_threads
+            free_sq = [s._cfg_sq_size] * s._cfg_max_threads
+            rob_empty = [True] * s._cfg_max_threads
 
             # --------------------------------------------------------------
             # Phase 2: Process backward control bus (Spec Section 1.9, 3.1)
@@ -699,7 +712,7 @@ class RenameCL(Component):
             s._pending_bc_valid = False
 
             if bc is not None:
-                for tid in range(NUM_THREADS):
+                for tid in range(s._cfg_max_threads):
                     # Squash signal (Spec Section 3.8)
                     if bc.bc_rename_squash[tid]:
                         # Save resume flags (Spec Section 3.8 step 2)
@@ -752,7 +765,7 @@ class RenameCL(Component):
                     if decode_req.dr_valid[i]:
                         inst = decode_req.dr_insts[i]
                         tid = inst.dr_inst_tid
-                        if tid < NUM_THREADS:
+                        if tid < s._cfg_max_threads:
                             # Capture to skid if Blocked or SerializeStall
                             # (Spec Section 3.10)
                             if s._state_rename_status[tid] in (
@@ -769,8 +782,8 @@ class RenameCL(Component):
             # --------------------------------------------------------------
             to_iew_index = 0
 
-            for i in range(NUM_THREADS):
-                tid = (s._next_rr_ptr + i) % NUM_THREADS
+            for i in range(s._cfg_max_threads):
+                tid = (s._next_rr_ptr + i) % s._cfg_max_threads
                 status = s._next_rename_status[tid]
 
                 # Skip if no rename bandwidth left
@@ -878,7 +891,9 @@ class RenameCL(Component):
                     s._cfg_rename_width - to_iew_index,
                 )
                 collected = []
-                for offset in range(max_insts):
+                for offset in range(s._cfg_max_width):
+                    if offset >= max_insts:
+                        break
                     inst = _queue_peek(source, tid, offset)
                     if inst is None:
                         break
@@ -935,29 +950,35 @@ class RenameCL(Component):
                 # --------------------------------------------------
                 lookup_req = s._pre_lookup_req
                 rename_req = s._pre_rename_req
-                for slot in range(N_LOOKUP):
+                for slot in range(s._cfg_max_width * s._cfg_max_src_regs):
                     lookup_req.lookup_req_valid[slot] = False
-                    lookup_req.lookup_arch_reg[slot] = RegId()
-                for slot in range(N_RENAME):
+                    lookup_req.lookup_arch_reg[slot] = s._make_reg_id()
+                for slot in range(s._cfg_max_width * s._cfg_max_dest_regs):
                     rename_req.rename_req_valid[slot] = False
-                    rename_req.rename_arch_reg[slot] = RegId()
+                    rename_req.rename_arch_reg[slot] = s._make_reg_id()
 
-                for inst_idx in range(num_renamed):
+                for inst_idx in range(s._cfg_max_width * s._cfg_max_dest_regs):
+                    if inst_idx >= num_renamed:
+                        break
                     _, ri_inst = collected[inst_idx]
                     # Sources (lookup)
                     src_base = inst_idx * s._cfg_max_src_regs
-                    for s_idx in range(ri_inst.ri_inst_num_srcs):
+                    for s_idx in range(s._cfg_max_src_regs):
+                        if s_idx >= ri_inst.ri_inst_num_srcs:
+                            break
                         slot = src_base + s_idx
-                        if slot < N_LOOKUP:
+                        if slot < P.MaxWidth * s._cfg_max_src_regs:
                             lookup_req.lookup_req_valid[slot] = True
                             lookup_req.lookup_arch_reg[slot] = (
                                 ri_inst.ri_inst_flat_src_reg[s_idx]
                             )
                     # Destinations (rename)
                     dst_base = inst_idx * s._cfg_max_dest_regs
-                    for d_idx in range(ri_inst.ri_inst_num_dests):
+                    for d_idx in range(s._cfg_max_dest_regs):
+                        if d_idx >= ri_inst.ri_inst_num_dests:
+                            break
                         slot = dst_base + d_idx
-                        if slot < N_RENAME:
+                        if slot < P.MaxWidth * s._cfg_max_dest_regs:
                             rename_req.rename_req_valid[slot] = True
                             rename_req.rename_arch_reg[slot] = (
                                 ri_inst.ri_inst_flat_dest_reg[d_idx]
@@ -970,9 +991,13 @@ class RenameCL(Component):
 
                 # Check if all dest regs were successfully renamed
                 all_valid = True
-                for inst_idx in range(num_renamed):
+                for inst_idx in range(s._cfg_max_width * s._cfg_max_dest_regs):
+                    if inst_idx >= num_renamed:
+                        break
                     _, ri_inst = collected[inst_idx]
-                    for d_idx in range(ri_inst.ri_inst_num_dests):
+                    for d_idx in range(s._cfg_max_dest_regs):
+                        if d_idx >= ri_inst.ri_inst_num_dests:
+                            break
                         slot = inst_idx * s._cfg_max_dest_regs + d_idx
                         if not rename_resp.rename_resp_valid[slot]:
                             all_valid = False
@@ -991,15 +1016,19 @@ class RenameCL(Component):
                 # Build sb_query request and call (Spec Section 3.3)
                 # --------------------------------------------------
                 sb_query_req = s._pre_sb_query_req
-                for slot in range(N_LOOKUP):
+                for slot in range(s._cfg_max_width * s._cfg_max_src_regs):
                     sb_query_req.sb_query_valid[slot] = False
-                    sb_query_req.sb_query_phys_reg[slot] = PhysRegId()
-                for inst_idx in range(num_renamed):
+                    sb_query_req.sb_query_phys_reg[slot] = s._make_phys_reg_id()
+                for inst_idx in range(s._cfg_max_width * s._cfg_max_dest_regs):
+                    if inst_idx >= num_renamed:
+                        break
                     _, ri_inst = collected[inst_idx]
                     src_base = inst_idx * s._cfg_max_src_regs
-                    for s_idx in range(ri_inst.ri_inst_num_srcs):
+                    for s_idx in range(s._cfg_max_src_regs):
+                        if s_idx >= ri_inst.ri_inst_num_srcs:
+                            break
                         slot = src_base + s_idx
-                        if slot < N_LOOKUP:
+                        if slot < P.MaxWidth * s._cfg_max_src_regs:
                             sb_query_req.sb_query_valid[slot] = True
                             sb_query_req.sb_query_phys_reg[slot] = (
                                 lookup_resp.lookup_phys_reg[slot]
@@ -1012,22 +1041,26 @@ class RenameCL(Component):
                 else:
                     # Unconnected or not ready: default all ready
                     sb_query_resp = s._pre_sb_query_resp
-                    for slot in range(N_LOOKUP):
+                    for slot in range(s._cfg_max_width * s._cfg_max_src_regs):
                         sb_query_resp.sb_query_ready[slot] = True
 
                 # --------------------------------------------------
                 # Build sb_unset request and call (Spec Section 3.4)
                 # --------------------------------------------------
                 sb_unset_req = s._pre_sb_unset_req
-                for slot in range(N_RENAME):
+                for slot in range(s._cfg_max_width * s._cfg_max_dest_regs):
                     sb_unset_req.sb_unset_valid[slot] = False
-                    sb_unset_req.sb_unset_phys_reg[slot] = PhysRegId()
-                for inst_idx in range(num_renamed):
+                    sb_unset_req.sb_unset_phys_reg[slot] = s._make_phys_reg_id()
+                for inst_idx in range(s._cfg_max_width * s._cfg_max_dest_regs):
+                    if inst_idx >= num_renamed:
+                        break
                     _, ri_inst = collected[inst_idx]
                     dst_base = inst_idx * s._cfg_max_dest_regs
-                    for d_idx in range(ri_inst.ri_inst_num_dests):
+                    for d_idx in range(s._cfg_max_dest_regs):
+                        if d_idx >= ri_inst.ri_inst_num_dests:
+                            break
                         slot = dst_base + d_idx
-                        if slot < N_RENAME:
+                        if slot < P.MaxWidth * s._cfg_max_dest_regs:
                             sb_unset_req.sb_unset_valid[slot] = True
                             sb_unset_req.sb_unset_phys_reg[slot] = (
                                 rename_resp.rename_new_phys_reg[slot]
@@ -1041,25 +1074,31 @@ class RenameCL(Component):
                 # Fill in physical registers and src_ready
                 # (Spec Section 3.3, 3.4)
                 # --------------------------------------------------
-                for inst_idx in range(num_renamed):
+                for inst_idx in range(s._cfg_max_width * s._cfg_max_dest_regs):
+                    if inst_idx >= num_renamed:
+                        break
                     _, ri_inst = collected[inst_idx]
                     # Sources
                     src_base = inst_idx * s._cfg_max_src_regs
-                    for s_idx in range(ri_inst.ri_inst_num_srcs):
+                    for s_idx in range(s._cfg_max_src_regs):
+                        if s_idx >= ri_inst.ri_inst_num_srcs:
+                            break
                         slot = src_base + s_idx
-                        if slot < N_LOOKUP and lookup_resp.lookup_resp_valid[slot]:
+                        if slot < P.MaxWidth * s._cfg_max_src_regs and lookup_resp.lookup_resp_valid[slot]:
                             ri_inst.ri_inst_phys_src_reg[s_idx] = (
                                 lookup_resp.lookup_phys_reg[slot]
                             )
-                        if slot < N_LOOKUP:
+                        if slot < P.MaxWidth * s._cfg_max_src_regs:
                             ri_inst.ri_inst_src_ready[s_idx] = (
                                 sb_query_resp.sb_query_ready[slot]
                             )
                     # Destinations
                     dst_base = inst_idx * s._cfg_max_dest_regs
-                    for d_idx in range(ri_inst.ri_inst_num_dests):
+                    for d_idx in range(s._cfg_max_dest_regs):
+                        if d_idx >= ri_inst.ri_inst_num_dests:
+                            break
                         slot = dst_base + d_idx
-                        if slot < N_RENAME:
+                        if slot < P.MaxWidth * s._cfg_max_dest_regs:
                             ri_inst.ri_inst_phys_dest_reg[d_idx] = (
                                 rename_resp.rename_new_phys_reg[slot]
                             )
@@ -1071,14 +1110,16 @@ class RenameCL(Component):
                 # Build rob_insert request and call (Spec Section 3.7)
                 # --------------------------------------------------
                 rob_insert_req = s._pre_rob_insert_req
-                for j in range(P.MaxWidth):
+                for j in range(s._cfg_max_width):
                     rob_insert_req.rob_insert_req_valid[j] = False
                     rob_insert_req.rob_insert_inst[j] = None
                     rob_insert_req.rob_insert_set_can_commit[j] = False
                     rob_insert_req.rob_insert_set_executed[j] = False
                 rob_insert_req.rob_insert_thread = tid
 
-                for inst_idx in range(num_renamed):
+                for inst_idx in range(s._cfg_max_width * s._cfg_max_dest_regs):
+                    if inst_idx >= num_renamed:
+                        break
                     _, ri_inst = collected[inst_idx]
                     rob_insert_req.rob_insert_req_valid[inst_idx] = True
                     rob_insert_req.rob_insert_inst[inst_idx] = ri_inst.to_dict()
@@ -1099,7 +1140,7 @@ class RenameCL(Component):
                 else:
                     # Unconnected or not ready: default all ack
                     rob_insert_resp = s._pre_rob_insert_resp
-                    for j in range(P.MaxWidth):
+                    for j in range(s._cfg_max_width):
                         rob_insert_resp.rob_insert_ack[j] = True
                     rob_insert_resp.rob_free_entries = s._cfg_rob_size
                     rob_insert_resp.rob_is_full = False
@@ -1107,7 +1148,9 @@ class RenameCL(Component):
 
                 # Check acks (Spec Section 3.7)
                 num_accepted = 0
-                for inst_idx in range(num_renamed):
+                for inst_idx in range(s._cfg_max_width * s._cfg_max_dest_regs):
+                    if inst_idx >= num_renamed:
+                        break
                     if rob_insert_resp.rob_insert_ack[inst_idx]:
                         num_accepted += 1
                     else:
@@ -1121,11 +1164,15 @@ class RenameCL(Component):
                     continue
 
                 # Pop accepted instructions from queue
-                for _ in range(num_accepted):
+                for _ in range(s._cfg_max_width * s._cfg_max_dest_regs):
+                    if _ >= num_accepted:
+                        break
                     _queue_pop(source, tid)
 
                 # Build rename_to_iew request (Spec Section 1.2)
-                for inst_idx in range(num_accepted):
+                for inst_idx in range(s._cfg_max_width * s._cfg_max_dest_regs):
+                    if inst_idx >= num_accepted:
+                        break
                     _, ri_inst = collected[inst_idx]
                     s._pre_rename_to_iew_req.ri_valid[
                         to_iew_index + inst_idx
@@ -1147,8 +1194,8 @@ class RenameCL(Component):
                         s._next_rename_status[tid] = RenameStatus.Blocked
 
             # Advance round-robin pointer
-            if NUM_THREADS > 1:
-                s._next_rr_ptr = (s._state_rr_ptr + 1) % NUM_THREADS
+            if s._cfg_max_threads > 1:
+                s._next_rr_ptr = (s._state_rr_ptr + 1) % s._cfg_max_threads
 
             # --------------------------------------------------------------
             # Phase 5: Dispatch rename_to_iew (Spec Section 1.2)
@@ -1181,32 +1228,34 @@ class RenameCL(Component):
             """
             if s.reset:
                 # Reset per-thread state (Spec Section 6.4)
-                s._state_rename_status = [RenameStatus.Idle] * NUM_THREADS
-                s._state_stalls_iew = [False] * NUM_THREADS
-                s._state_serialize_inst = [None] * NUM_THREADS
-                s._state_resume_serialize = [False] * NUM_THREADS
-                s._state_resume_unblocking = [False] * NUM_THREADS
-                s._state_squash_seqnum = [0] * NUM_THREADS
-                s._state_rob_squashing = [False] * NUM_THREADS
+                s._state_rename_status = [0] * s._cfg_max_threads
+                s._state_stalls_iew = [False] * s._cfg_max_threads
+                s._state_serialize_inst = [None] * s._cfg_max_threads
+                s._state_resume_serialize = [False] * s._cfg_max_threads
+                s._state_resume_unblocking = [False] * s._cfg_max_threads
+                s._state_squash_seqnum = [0] * s._cfg_max_threads
+                s._state_rob_squashing = [False] * s._cfg_max_threads
+
+                # Reset per-thread queues using pure helper
                 s._state_insts = _make_empty_lists()
                 s._state_skid_buffer = _make_empty_lists()
 
                 # Reset pending queue operations
                 s._pending_insts_push = _make_empty_lists()
-                s._pending_insts_pop_count = [0] * NUM_THREADS
-                s._pending_insts_flush_valid = [False] * NUM_THREADS
-                s._pending_insts_push_front = [None] * NUM_THREADS
+                s._pending_insts_pop_count = [0] * s._cfg_max_threads
+                s._pending_insts_flush_valid = [False] * s._cfg_max_threads
+                s._pending_insts_push_front = [None] * s._cfg_max_threads
                 s._pending_skid_push = _make_empty_lists()
-                s._pending_skid_pop_count = [0] * NUM_THREADS
-                s._pending_skid_flush_valid = [False] * NUM_THREADS
+                s._pending_skid_pop_count = [0] * s._cfg_max_threads
+                s._pending_skid_flush_valid = [False] * s._cfg_max_threads
 
                 # Reset next-state
-                s._next_rename_status = [RenameStatus.Idle] * NUM_THREADS
-                s._next_stalls_iew = [False] * NUM_THREADS
-                s._next_resume_serialize = [False] * NUM_THREADS
-                s._next_resume_unblocking = [False] * NUM_THREADS
-                s._next_bc_rename_block = [False] * NUM_THREADS
-                s._next_bc_rename_unblock = [False] * NUM_THREADS
+                s._next_rename_status = [0] * s._cfg_max_threads
+                s._next_stalls_iew = [False] * s._cfg_max_threads
+                s._next_resume_serialize = [False] * s._cfg_max_threads
+                s._next_resume_unblocking = [False] * s._cfg_max_threads
+                s._next_bc_rename_block = [False] * s._cfg_max_threads
+                s._next_bc_rename_unblock = [False] * s._cfg_max_threads
 
                 # Reset global state
                 s._state_rr_ptr = 0
@@ -1227,7 +1276,7 @@ class RenameCL(Component):
                 s._next_caller_rename_to_iew_req = None
             else:
                 # Commit next-state to state
-                for tid in range(NUM_THREADS):
+                for tid in range(s._cfg_max_threads):
                     s._state_rename_status[tid] = s._next_rename_status[tid]
                     s._state_stalls_iew[tid] = s._next_stalls_iew[tid]
                     s._state_resume_serialize[tid] = (
@@ -1240,7 +1289,7 @@ class RenameCL(Component):
                 s._state_wrote_to_time_buffer = s._next_wrote_to_time_buffer
 
                 # Apply pending queue operations for each thread
-                for tid in range(NUM_THREADS):
+                for tid in range(s._cfg_max_threads):
                     # --- insts[tid] ---
                     # 1. Flush (highest priority)
                     if s._pending_insts_flush_valid[tid]:
@@ -1342,7 +1391,7 @@ class RenameCL(Component):
 
         def is_active():
             """Check if Rename stage is active (any thread not Idle)."""
-            for tid in range(NUM_THREADS):
+            for tid in range(s._cfg_max_threads):
                 if s._next_rename_status[tid] != RenameStatus.Idle:
                     return True
             return False
