@@ -83,16 +83,28 @@ def reset_pymtl3_test_state():
 class MockROB(Component):
     """Mock ROB callee that captures CommitToROBReq calls."""
 
-    def construct(s):
+    def construct(s, max_threads=1):
         s.captured_reqs = []
         s.next_resp = None
+        s._max_threads = max_threads
 
         def _rob_commit_method(req):
             s.captured_reqs.append(req)
             if s.next_resp is not None:
                 return s.next_resp
             from o3.interfaces.commit_rob_ifc import ROBToCommitResp
-            return ROBToCommitResp()
+            resp = ROBToCommitResp()
+            # Size per-thread arrays to match the caller's thread config
+            nt = s._max_threads
+            if nt > len(resp.rob_youngest_seqnum):
+                resp.rob_head_valid_per_thread = [False] * nt
+                resp.rob_head_ready_per_thread = [False] * nt
+                resp.rob_free_entries_per_thread = [0] * nt
+                resp.rob_is_empty_per_thread = [False] * nt
+                resp.rob_youngest_seqnum = [0] * nt
+                resp.rob_squash_done = [False] * nt
+                resp.rob_entries_changed = [False] * nt
+            return resp
 
         def _rob_commit_rdy():
             return True
@@ -188,7 +200,7 @@ class CommitTestHarness(Component):
         from o3.commit_cl import CommitCL
 
         s.commit = CommitCL(**kwargs)
-        s.rob_mock = MockROB()
+        s.rob_mock = MockROB(max_threads=kwargs.get("cfg_max_threads", 1))
         s.rmap_mock = MockRenameMap()
         s.fl_mock = MockFreeList()
         s.trap_mock = MockCpuTrap()

@@ -19,8 +19,9 @@ inputs** — not just tested ones. The approach uses Z3's bitvector theory
 
 The **FV config-based approach** is the primary flow. It uses a config file
 (produced during CL→RTL conversion) that defines the CL↔RTL state mapping,
-array specs, and input mappings. The prover reads this config and runs the
-Z3 proof automatically.
+array specs, input mappings, and output mappings. The prover reads this config
+and runs the Z3 proof automatically, checking both **state transition
+equivalence** and **output equivalence** (per ADR-0006).
 
 The **manual Z3 encoding** approach (described in the "Step-by-Step Workflow"
 section below) is a fallback for when:
@@ -68,10 +69,48 @@ CONFIG = {
         {"cl_method": "access_req",
          "rtl_signals": {"access_req_val": "req_valid", ...}},
     ],
+    "output_mappings": [
+        # Combinational read: method return fields ↔ RTL @update wires
+        {"cl_method": "access_req",
+         "return_fields": ["btb_access_hit", "btb_access_target", ...],
+         "rtl_val": "access_resp_val",
+         "rtl_rdy": "access_req_rdy",
+         "method_args": {"pc": "access_req_pc", "type": "access_req_type", ...}},
+        # Void method: only rdy is checked (no return value)
+        {"cl_method": "update_req", "rtl_rdy": "update_req_rdy",
+         "method_args": {...}},
+        {"cl_method": "flush_req", "rtl_rdy": "flush_req_rdy"},
+    ],
 }
 ```
 
+**`output_mappings` (ADR-0006):** Each entry maps a CL method's observable
+outputs to RTL signals. Outputs are proof **GOALS** (negated and checked by
+the solver via `Or(next_diff, output_diff)`), not assumptions. Only `val`
+consistency (send-side) remains an assumption.
+
+| Field | Description |
+|-------|-------------|
+| `cl_method` | Name of the CL method whose outputs are checked |
+| `return_fields` | List of CL method return field names (omit for void methods) |
+| `rtl_val` | RTL `val` signal name (SendIfcRTL output handshake, module-driven) |
+| `rtl_rdy` | RTL `rdy` signal name (module-driven ready, e.g. `recv.rdy`) |
+| `method_args` | Maps runtime method args to shared Z3 inputs — string (scalar), dict (struct fields), or int (constant for degenerate params) |
+
+**Three output categories** (all are proof goals unless noted):
+1. **Combinational read outputs** — method return values ↔ RTL `@update` wires
+2. **SendIfcRTL output handshake** — `val`/`msg` are module-driven (goal)
+3. **Status mirrors** — e.g. `alloc_out_valid` mirrors `recv.rdy` (goal)
+
+> **Note:** Consumer-driven `send.rdy` is a free Z3 input — it must NOT appear
+> in `output_mappings` (the module does not drive it).
+
 ### Running the Proof
+
+The prover checks two kinds of equivalence:
+1. **State transition equivalence** — CL and RTL produce the same next-state
+2. **Output equivalence** (per ADR-0006) — CL method returns and RTL output
+   signals match, and module-driven `val`/`rdy` handshakes match
 
 ```python
 from fv_cl_rtl.auto.fv_config import FVConfig
@@ -80,7 +119,8 @@ from fv_cl_rtl.auto.prover import prove_with_config
 config = FVConfig.load('btb_fv_config.py')
 result = prove_with_config(config)
 
-print(result.status)  # "proven" | "counterexample" | "unknown" | "error"
+print(result.status)      # "proven" | "counterexample" | "unknown" | "error"
+print(result.num_goals)   # number of state + output goals checked
 ```
 
 Or via CLI:
@@ -100,14 +140,24 @@ Config-Based CL ↔ RTL Formal Equivalence Proof
 Step 1: Created 40 shared Z3 state variables
 Step 2: Created 19 Z3 input variables
 Step 3: Transition function built successfully
-Step 4: Setting up equivalence proof...
+Step 4: Setting up equivalence proof (state + output goals)...
 Step 5: Running Z3 solver...
-  PROVEN: Next states are equivalent for all states/inputs.
+  PROVEN: 12 goals — next states and outputs equivalent for all states/inputs.
 
 ============================================================
-Status: PROVEN
+Status: PROVEN (12 goals)
 ============================================================
 ```
+
+**Goal count = state goals + output goals.** For example:
+- **BTB (12 goals):** state goals for each `entries[i][j].field` and
+  `lru[i][j].way`, plus output goals for 8 `access_resp_msg_*` fields,
+  `access_resp_val`, `update_req_rdy`, `flush_req_rdy`
+- **StorageManager (17 goals):** state goals for `state_data`, `state_nxt_ptr`,
+  `state_head`, `state_tail`, `state_count`, `state_free_head`, plus output
+  goals for 7 void-method `rdy` signals and 8 combinational read returns
+  (`is_empty`, `head`, `tail`, `count`, `get_oldest`, `free_head`,
+  `next_ptr`, `depth`)
 
 ### Generating the FV Config During CL→RTL Conversion
 
@@ -119,7 +169,10 @@ an FV config file that captures:
 2. **Array specs** — For 2D arrays (e.g., `entries[set][way]`), specify
    dimensions and field layouts
 3. **Input mappings** — Map each CL CalleeIfcCL method to RTL input signals
-4. **Small parameters** — Use small values (4 entries, 2 ways, 8-bit addr)
+4. **Output mappings** — Map each CL method's return fields and module-driven
+   `val`/`rdy` to RTL signals (per ADR-0006). Include `method_args` for any
+   method taking runtime arguments. Do NOT map consumer-driven `send.rdy`.
+5. **Small parameters** — Use small values (4 entries, 2 ways, 8-bit addr)
    for Z3 tractability
 
 **Rules:**
@@ -128,6 +181,11 @@ an FV config file that captures:
 - `fields` must match the CL dataclass fields exactly
 - `field_widths` must match the RTL BitStruct field widths
 - Include `extra_rtl_state` for any RTL-only pipeline registers
+- `method_args` takes three forms: string (scalar shared input), dict
+  (struct field → shared input name), or int (constant for degenerate params,
+  e.g. `tid: 0` when `cfg_num_threads=1`)
+- If the CL state uses an `EntryType` dataclass, provide `cfg_entry_factory()`
+  returning a fresh all-zero entry dict (must match RTL's `EntryType(0)` reset)
 
 ### When the Primary Flow Fails
 
@@ -137,7 +195,12 @@ an FV config file that captures:
 | `pymtl3_to_verilog.py` fails | RTL not synthesizable | Fix RTLIR errors (MultiWriter, If(), slice bounds) |
 | Z3 returns `unknown` | Model too complex for Z3 timeout | Reduce parameters, increase timeout, or use manual approach |
 | Z3 returns `counterexample` | CL and RTL actually differ | Fix the bug in CL or RTL, then re-run |
-| FV config missing fields | Incomplete config | Regenerate config with all state/input mappings |
+| FV config missing fields | Incomplete config | Regenerate config with all state/input/output mappings |
+| Counterexample on an output goal | CL method return or RTL `val`/`rdy` mismatch | Check the offending `output_mappings` entry; verify combinational `@update` logic and `rdy` derivation in RTL |
+| Sort mismatch (`BitVec + ArithRef`) | Mixing Z3 `BitVec` with Python `int` in arithmetic | Wrap constants with `BitVecVal(n, width)`; ensure all operands are `BitVec` of the same width |
+| Missing `output_mappings` in config | Outputs not verified — only state equivalence proven | Add `output_mappings` for every observable output (method returns + module-driven `val`/`rdy`) |
+| `send.rdy` mapped in `output_mappings` | Consumer-driven ready treated as a goal | Remove it — `send.rdy` is a free input the module does not drive |
+| Missing `method_args` for parameterized method | Z3 cannot call the CL method (missing runtime args) | Add `method_args` (string/dict/int per the schema) for each method taking args |
 
 If the primary flow cannot be made to work, fall back to the **Manual Z3
 Encoding** approach described in the "Step-by-Step Workflow" section below.

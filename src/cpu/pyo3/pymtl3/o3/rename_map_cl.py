@@ -364,6 +364,24 @@ class RenameMapCL(Component):
         s._pre_fl_ckpt_save_req = FreeListCheckpointSaveReq()
         s._pre_fl_ckpt_restore_req = FreeListCheckpointRestoreReq()
 
+        # ------------------------------------------------------------------
+        # Internal CallerIfcCL ports (connected to FreeListCL sub-component
+        # for CalleeIfcCL method forwarding — avoids direct sub-component
+        # calls from CalleeIfcCL methods)
+        # ------------------------------------------------------------------
+
+        # free_list_alloc -> free_list.alloc_req
+        s.call_free_list_alloc = CallerIfcCL(Type=RenameFreeListResp)
+        s.call_free_list_alloc //= s.free_list.alloc_req
+
+        # free_list_ckpt_save -> free_list.checkpoint_save
+        s.call_free_list_ckpt_save = CallerIfcCL(Type=None)
+        s.call_free_list_ckpt_save //= s.free_list.checkpoint_save
+
+        # free_list_ckpt_restore -> free_list.checkpoint_restore
+        s.call_free_list_ckpt_restore = CallerIfcCL(Type=None)
+        s.call_free_list_ckpt_restore //= s.free_list.checkpoint_restore
+
         # ==================================================================
         # Layer 1: CalleeIfcCL methods
         # (write pending_* only, read state_* only)
@@ -435,7 +453,7 @@ class RenameMapCL(Component):
 
             # Call FreeList alloc (combinational, returns pre-allocated
             # response with per-slot phys regs and per-class empty flags)
-            fl_resp = s.free_list.alloc_req(fl_req)  # cl_check: allow=R26
+            fl_resp = s.call_free_list_alloc(fl_req)
 
             # ----------------------------------------------------------
             # Process each instruction in instruction order
@@ -686,7 +704,7 @@ class RenameMapCL(Component):
             fl_req = s._pre_fl_ckpt_save_req
             fl_req.fl_ckpt_save_valid = True
             fl_req.fl_ckpt_save_id = req.rmap_checkpoint_id
-            s.free_list.checkpoint_save(fl_req)  # cl_check: allow=R26
+            s.call_free_list_ckpt_save(fl_req)
 
         s.checkpoint_save = CalleeIfcCL(  # cl_check: allow=R20
             method=_checkpoint_save_method,
@@ -719,7 +737,7 @@ class RenameMapCL(Component):
             fl_req = s._pre_fl_ckpt_restore_req
             fl_req.fl_ckpt_restore_valid = True
             fl_req.fl_ckpt_restore_id = req.rmap_checkpoint_restore_id
-            s.free_list.checkpoint_restore(fl_req)  # cl_check: allow=R26
+            s.call_free_list_ckpt_restore(fl_req)
 
         s.checkpoint_restore = CalleeIfcCL(  # cl_check: allow=R20
             method=_checkpoint_restore_method,

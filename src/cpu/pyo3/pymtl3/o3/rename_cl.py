@@ -421,6 +421,24 @@ class RenameCL(Component):
         # Rename -> Commit FIP write (Spec Section 1.8)
         s.cmt_fip_write = CallerIfcCL(Type=RenameCommitFIPWriteResp)
 
+        # ------------------------------------------------------------------
+        # Internal CallerIfcCL ports (connected to RenameMapCL sub-component
+        # for CalleeIfcCL method forwarding — avoids direct sub-component
+        # calls)
+        # ------------------------------------------------------------------
+
+        # rename_map_set -> rename_map.set_req
+        s.call_rename_map_set = CallerIfcCL(Type=RenameMapSetResp)
+        s.call_rename_map_set //= s.rename_map.set_req
+
+        # rename_map_clear_bypass -> rename_map.clear_bypass
+        s.call_rename_map_clear_bypass = CallerIfcCL(Type=None)
+        s.call_rename_map_clear_bypass //= s.rename_map.clear_bypass
+
+        # rename_map_bundle -> rename_map.rename_bundle
+        s.call_rename_map_bundle = CallerIfcCL(Type=None)
+        s.call_rename_map_bundle //= s.rename_map.rename_bundle
+
         # ==================================================================
         # Queue operation helpers (insts and skidBuffer)
         # Python lists with pending push/pop/flush pattern.
@@ -637,8 +655,8 @@ class RenameCL(Component):
                     sb_set_req.sq_sb_set_valid[i] = True
                     sb_set_req.sq_sb_set_phys_reg[i] = new_phys
 
-            # Call rename_map.set_req (internal sub-component)
-            s.rename_map.set_req(set_req, tid)  # cl_check: allow=R26
+            # Call rename_map.set_req (via CallerIfcCL //= rename_map.set_req)
+            s.call_rename_map_set(set_req, tid)
 
             # Call cmt_fip_write (external CallerIfcCL)
             if s.cmt_fip_write.rdy.method is not None and s.cmt_fip_write.rdy():
@@ -801,7 +819,7 @@ class RenameCL(Component):
                         else:
                             # Squash walk aborted: clear speculative rename-map
                             # write buffer (Spec Section 3.8)
-                            s.rename_map.clear_bypass()  # cl_check: allow=R26
+                            s.call_rename_map_clear_bypass()
                             # NOTE: freeingInProgress entries accumulated for
                             # this thread are cleared externally by Commit.
                         if walk.rob_squash_walk_done:
@@ -985,7 +1003,7 @@ class RenameCL(Component):
                             )
 
                 # Call rename_map.rename_bundle (Spec Section 3.3, 3.4)
-                lookup_resp, rename_resp = s.rename_map.rename_bundle(  # cl_check: allow=R26
+                lookup_resp, rename_resp = s.call_rename_map_bundle(
                     lookup_req, rename_req, tid
                 )
 

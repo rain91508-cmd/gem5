@@ -409,11 +409,23 @@ class CommitCL(Component):
                     iew_has_stores[tid] = bc_in.bc_iew_has_stores_to_wb[tid]
                 s._pending_bc_in = None
 
-            # Get buffered ROB response
+            # Get buffered ROB response.
+            # If no async response (standalone test pushes via commit.rob_resp),
+            # fall back to synchronous rob_req call (the //= wired path).
             rob_resp = None
             if s._pending_rob_resp is not None:
                 rob_resp = s._pending_rob_resp
                 s._pending_rob_resp = None
+            else:
+                poll_req = s._pre_rob_req
+                poll_req.rob_read_head_req = False
+                poll_req.rob_retire_req = False
+                poll_req.rob_squash_req = False
+                poll_req.rob_find_req = False
+                poll_req.rob_clear_can_commit_req = False
+                poll_req.rob_retire_count = 0
+                poll_req.rob_retire_thread = 0
+                rob_resp = s.rob_req(poll_req)
 
             # Update youngest_seqnum from ROB response (Spec Section 2.1)
             if rob_resp is not None:
@@ -430,6 +442,7 @@ class CommitCL(Component):
             # _next_* at top level for PyMTL3 AST detection)
             commit_new_pc = [None] * s._cfg_max_threads
             commit_new_status = [-1] * s._cfg_max_threads
+            commit_squash_triggered = [False] * s._cfg_max_threads
             commit_new_youngest = [None] * s._cfg_max_threads
             commit_committed_stores_flag = [False] * s._cfg_max_threads
             commit_last_committed_sn = [0] * s._cfg_max_threads
@@ -548,7 +561,8 @@ class CommitCL(Component):
                             if iew.ic_include_squash_inst[tid]:
                                 squashed_inst -= 1
                             commit_new_youngest[tid] = squashed_inst
-                            s._next_commit_status[tid] = (
+                            commit_squash_triggered[tid] = True
+                            commit_new_status[tid] = (
                                 CommitStatus.ROBSquashing
                             )
                             s._next_bc_squash[tid] = True

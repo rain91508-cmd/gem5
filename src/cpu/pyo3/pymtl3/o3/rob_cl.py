@@ -894,6 +894,18 @@ class ROBCL(Component):
             return s._state_youngest_seqnum[tid]
         s.get_youngest_seqnum = get_youngest_seqnum
 
+        def get_head_ready(tid):
+            """Return whether the head instruction is ready to commit."""
+            if s._state_count[tid] == 0:
+                return False
+            max_e = s._state_max_entries[tid]
+            logical_ptr = s._state_head_ptr[tid]
+            if max_e > 0:
+                logical_ptr = logical_ptr % max_e
+            phys_idx = s._phys_index(tid, logical_ptr)
+            return s._state_rob_entries[phys_idx].can_commit
+        s.get_head_ready = get_head_ready
+
         def get_free_entries(tid):
             return s._free_entries(s._state_count, tid)
         s.get_free_entries = get_free_entries

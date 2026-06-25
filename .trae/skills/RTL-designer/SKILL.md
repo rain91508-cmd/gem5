@@ -437,6 +437,10 @@ mapping between CL and RTL state. See "FV Config Generation" below.
 
 **Step 7d: Run Z3 formal equivalence proof**
 
+The prover checks two kinds of equivalence:
+1. **State transition equivalence** — CL and RTL produce the same next-state
+2. **Output equivalence** (per ADR-0006) — CL method returns and RTL output signals match, and module-driven `val`/`rdy` handshakes match
+
 ```python
 from fv_cl_rtl.auto.fv_config import FVConfig
 from fv_cl_rtl.auto.prover import prove_with_config
@@ -444,12 +448,21 @@ from fv_cl_rtl.auto.prover import prove_with_config
 config = FVConfig.load('btb_fv_config.py')
 result = prove_with_config(config)
 # result.status == "proven" or "counterexample"
+# result.num_goals == number of state + output goals checked
 ```
 
 Or via CLI:
 ```bash
 python -m fv_cl_rtl.auto.prover --config btb_fv_config.py -I src/cpu/pyo3/pymtl3
 ```
+
+**What gets proven (BTB example — 12 goals):**
+- State goals: each `entries[i][j].field` and `lru[i][j].way` next-state equivalence
+- Output goals: 8 `access_resp_msg_*` fields, `access_resp_val`, `update_req_rdy`, `flush_req_rdy`
+
+**What gets proven (StorageManager example — 17 goals):**
+- State goals: `state_data`, `state_nxt_ptr`, `state_head`, `state_tail`, `state_count`, `state_free_head` next-state equivalence
+- Output goals: 7 void-method `rdy` signals + 8 combinational read returns (`is_empty`, `head`, `tail`, `count`, `get_oldest`, `free_head`, `next_ptr`, `depth`)
 
 **Step 7e: If Z3 times out or model is too complex**
 
@@ -465,6 +478,9 @@ It defines:
 2. **State mappings**: How CL state variables map to RTL state variables
 3. **Array specs**: 2D array dimensions and field layouts for Z3 flattening
 4. **Input mappings**: How CL CalleeIfcCL methods map to RTL input signals
+5. **Output mappings**: How CL method return values map to RTL output signals (per ADR-0006)
+6. **Pending mappings**: How CL `_pending_*` buffer variables map to RTL inputs
+7. **State invariants**: Module-specific constraints on the pre-state (e.g., LRU consistency)
 
 ```python
 # btb_fv_config.py — product of CL→RTL conversion
@@ -486,6 +502,37 @@ CONFIG = {
          "fields": ["way"], "field_widths": {"way": 1}},
     ],
     "input_mappings": [...],
+    "output_mappings": [
+        # access_req returns BTBAccessResp (8 fields) + SendIfcRTL.val + RecvIfcRTL.rdy
+        {
+            "cl_method": "access_req",
+            "return_fields": {
+                "btb_access_hit":     "access_resp_msg_hit",
+                "btb_access_target":  "access_resp_msg_target",
+                # ... 6 more fields ...
+            },
+            "rtl_val": "access_resp_val",  # SendIfcRTL.val (module-driven) — GOAL
+            "rtl_rdy": "access_req_rdy",   # RecvIfcRTL.rdy (module-driven) — GOAL
+            "method_args": {               # req argument is a struct
+                "req": {"btb_access_pc": "access_pc"},
+            },
+        },
+        # update_req is void — only rdy is verified
+        {
+            "cl_method": "update_req",
+            "return_fields": {},
+            "rtl_rdy": "update_req_rdy",
+            "method_args": {
+                "req": {"btb_update_pc": "update_pc", ...},
+            },
+        },
+        # flush_req is void — only rdy is verified
+        {
+            "cl_method": "flush_req",
+            "return_fields": {},
+            "rtl_rdy": "flush_req_rdy",
+        },
+    ],
 }
 ```
 
@@ -495,6 +542,89 @@ CONFIG = {
 - For 2D arrays, specify `dim1`, `dim2`, `fields`, and `field_widths`
 - Width 0 = Bool; other values = BitVec(width)
 - Include all CalleeIfcCL methods in `input_mappings`
+- Include all observable outputs (method returns, SendIfcRTL.val, RecvIfcRTL.rdy) in `output_mappings`
+
+##### Output Mappings (ADR-0006)
+
+`output_mappings` declares which CL method returns and RTL output signals
+must be proven equivalent. Each entry is an `OutputMapping`:
+
+| Field | Type | Purpose |
+|-------|------|---------|
+| `cl_method` | `str` | CL CalleeIfcCL method name (e.g., `"access_req"`) |
+| `return_fields` | `Dict[str, str]` | CL return field → RTL signal name. Use `"_return"` for scalar (int/bool) returns |
+| `rtl_val` | `Optional[str]` | SendIfcRTL `.val` output name (module-driven valid) — verified as a GOAL |
+| `rtl_rdy` | `Optional[str]` | RecvIfcRTL `.rdy` output name (module-driven ready on input side) — verified as a GOAL |
+| `method_args` | `Dict[str, Any]` | Method argument bindings (see below) |
+
+**Proof structure — outputs are GOALS, not assumptions:**
+
+Per ADR-0006, output and rdy equivalence is **negated and checked by the
+solver** (`Or(next_diff, output_diff)`). Only `val` consistency (when the
+module deasserts `val`, the response is irrelevant) remains an assumption.
+Consumer-driven `send.rdy` is a **free Z3 input** — it is NOT mapped and
+NOT verified, because the module does not drive it.
+
+This means the prover actively tries to find a counterexample where CL and
+RTL outputs diverge. If it cannot, the outputs are proven equivalent.
+
+**Three categories of outputs:**
+
+| Category | Example | What's Verified |
+|----------|---------|-----------------|
+| Combinational read (method return ↔ `@update` wire) | `access_req` return, `head(tid)`, `count(tid)` | Each `return_fields` entry as a goal |
+| SendIfcRTL output handshake (module-driven `val`/`msg`) | `access_resp_val`, `access_resp_msg_*` | `rtl_val` + each `return_fields` entry |
+| Status mirror (RTL output mirrors CL `rdy()`) | `alloc_out_valid` mirrors `recv.rdy` | `rtl_val` mirrors the rdy behavior |
+
+**`method_args` — three forms:**
+
+The `method_args` dict maps a CL method parameter name to one of:
+
+1. **String** — a shared Z3 input variable name (scalar argument):
+   ```python
+   "method_args": {"idx": "write_idx"}  # idx is a runtime signal
+   ```
+
+2. **Dict** — a struct argument (parameter is a dataclass/BitStruct);
+   each field maps to a shared input:
+   ```python
+   "method_args": {
+       "req": {                          # req is a BTBAccessReq struct
+           "btb_access_pc": "access_pc",
+           "btb_update_target": "update_target",
+       },
+   }
+   ```
+
+3. **Int** — a constant integer value (parameter is fixed at proof time):
+   ```python
+   "method_args": {"tid": 0}  # cfg_num_threads=1 → tid always 0
+   ```
+
+   Use this when a parameter is degenerate (e.g., `tid` when
+   `cfg_num_threads=1`). The prover creates a `BitVecVal` of the
+   appropriate width (from `input_widths`).
+
+**`cfg_entry_factory()` handling:**
+
+When a CL helper calls `cfg_entry_factory()` (e.g., StorageManager's
+`_make_fresh_entry()`), the translator treats it as producing a fresh
+all-zero entry dict — matching RTL's `EntryType(0)` reset value. No
+mapping is needed; the translator handles it automatically.
+
+**When a method has no return value (void):**
+
+Set `return_fields: {}` and provide only `rtl_rdy` (the module-driven
+ready on the input side). The prover verifies that CL's `rdy()` and
+RTL's `.rdy` agree.
+
+**When a method returns a struct/dict:**
+
+Map each field of interest in `return_fields`. For StorageManager's
+`get_oldest(tid)` which returns an entry dict, map the `"data"` key:
+```python
+"return_fields": {"data": "get_oldest_data_0"},
+```
 
 ## CL-to-RTL Conversion
 
@@ -1445,8 +1575,11 @@ Before declaring RTL conversion complete, verify:
 12. [ ] **Priority MUX defaults:** Does every priority MUX assign a default value before the `if` overrides?
 13. [ ] **Formal equivalence (if applicable):** Has the Z3 prover confirmed CL↔RTL equivalence? If RTL has extra pipeline state, use refinement mapping (abstraction function + coupling invariant). See [formal-equivalence-checking.md](formal-equivalence-checking.md).
 14. [ ] **Pure helpers in @update_ff:** If using `--fv-strict`, helpers called from `@update_ff` must be pure (no writes to `s.*`, no interface calls, no dynamic alloc, no while/recursion). Pure helpers are auto-inlined by the Z3 translator. Impure helpers must be moved to `@update_once` or inlined manually.
-15. [ ] **FV config generated:** Has an FV config file been generated during CL→RTL conversion? It must capture all state mappings, array specs, and input mappings. See "FV Config Generation" in Step 7.
+15. [ ] **FV config generated:** Has an FV config file been generated during CL→RTL conversion? It must capture all state mappings, array specs, input mappings, **and output mappings**. See "FV Config Generation" in Step 7.
 16. [ ] **Z3 proof passes:** Does `prove_with_config(config)` return `PROVEN`? If `COUNTEREXAMPLE`, fix the bug. If `UNKNOWN` (timeout), reduce parameters or use the legacy manual approach.
+17. [ ] **Output mappings complete:** Does `output_mappings` include every observable output — method return values (combinational reads), SendIfcRTL `.val`/`.msg` (module-driven output handshake), and RecvIfcRTL `.rdy` (module-driven ready on input side)? Per ADR-0006, these are proof GOALS (negated and checked by the solver), not assumptions.
+18. [ ] **`method_args` correct:** For methods taking runtime arguments, are `method_args` provided? Use a string (shared input name) for scalar args, a dict (field→input) for struct args, or an int (constant) for degenerate parameters (e.g., `tid: 0` when `cfg_num_threads=1`).
+19. [ ] **Consumer-driven `send.rdy` NOT mapped:** Is `send.rdy` (downstream consumer ready) left as a free Z3 input? It must NOT appear in `output_mappings` — the module does not drive it, so it cannot be a proof goal.
 
 ## Common Mistakes
 
@@ -1480,3 +1613,7 @@ Before declaring RTL conversion complete, verify:
 | **Importing `BitStruct` from `pymtl3.datatypes`** | **The decorator is `@bitstruct` (lowercase), available via `from pymtl3 import *`.** Do not `from pymtl3.datatypes import BitStruct`. |
 | **Not verifying Verilog translation before formal verification** | **Always run `pymtl3_to_verilog.py` first** to catch RTLIR issues. Formal verification on non-synthesizable RTL is meaningless. |
 | **Priority MUX written as nested `if` without default** | **Always assign a default value first**, then override with `if` conditions in priority order. Without a default, unselected paths leave signals unwritten. |
+| **Missing `output_mappings` in FV config** | **Per ADR-0006, output equivalence is a proof GOAL, not an assumption.** Every observable output — method return values, SendIfcRTL `.val`/`.msg`, RecvIfcRTL `.rdy` — must be listed in `output_mappings`. Without it, the prover only checks state transitions, not interface outputs. |
+| **Mapping consumer-driven `send.rdy` in `output_mappings`** | **`send.rdy` is driven by the downstream consumer, NOT by the module.** It is a free Z3 input and must NOT appear in `output_mappings`. Only module-driven signals (`.val`, `.msg`, and the module's own `recv.rdy`) are proof goals. |
+| **Missing `method_args` for parameterized methods** | **Methods like `head(tid)`, `count(tid)`, `get_by_index(idx)` take runtime arguments.** If `method_args` is omitted, the translator raises `Unresolved name: tid`. Provide a string (shared input), dict (struct fields), or int (constant for degenerate params). |
+| **Sort mismatch: `BitVec + ArithRef`** | **`If(cond, 1, 0)` with Python ints produces a Z3 ArithRef (Int sort), not a BitVec.** Adding it to a BitVec state variable raises `sort mismatch`. The translator's `_coerce_arith_operands` handles this, but if you see the error, ensure the `visit_If` merge produces a BitVec sort for int-typed branches. |

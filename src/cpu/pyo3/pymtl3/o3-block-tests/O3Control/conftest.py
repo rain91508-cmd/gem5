@@ -113,3 +113,107 @@ def make_o3_control(**kwargs):
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     return dut
+
+
+# ---------------------------------------------------------------------------
+# Mock receiver component and factory
+# ---------------------------------------------------------------------------
+
+from pymtl3 import Component, CalleeIfcCL
+
+
+class MockCapture(Component):
+    """Component with a CalleeIfcCL that captures received messages.
+
+    Captured messages are accessible via .calls / .num_calls.
+    rdy() always returns True — the mock is always ready to receive.
+    """
+
+    def construct(s, msg_type=None):
+        s._captured = []
+
+        def _method(msg):
+            s._captured.append(msg)
+
+        s.recv = CalleeIfcCL(method=_method, rdy=lambda: True, Type=msg_type)
+
+    @property
+    def calls(self):
+        """Return the list of captured messages."""
+        try:
+            return list(object.__getattribute__(self, "_captured"))
+        except AttributeError:
+            return []
+
+    @property
+    def num_calls(self):
+        """Number of messages received."""
+        return len(self.calls)
+
+
+class O3ControlWithMocks(Component):
+    """Wrapper that instantiates O3ControlCL and connects mock receivers.
+
+    Mock receivers capture calls on the external CallerIfcCL ports.
+    Access via .rename_to_iew_mock.calls, .backward_ctrl_out_mock.calls,
+    .cpu_trap_mock.calls.
+    """
+
+    def construct(s, **kwargs):
+        from o3.o3_control_cl import O3ControlCL
+        s.dut = O3ControlCL(**kwargs)
+
+        s.rename_to_iew_mock = MockCapture()
+        s.backward_ctrl_out_mock = MockCapture()
+        s.cpu_trap_mock = MockCapture()
+
+        # Connect mocks to the actual sub-component CallerIfcCL ports.
+        # O3ControlCL's own rename_to_iew is a standalone port; the real
+        # output comes from RenameCL's rename_to_iew.
+        s.dut.rename.rename_to_iew //= s.rename_to_iew_mock.recv
+
+        # backward_ctrl_out is driven by O3ControlCL's up_backward_bus
+        # bridge, NOT by a sub-component port.
+        s.dut.backward_ctrl_out //= s.backward_ctrl_out_mock.recv
+
+        # cpu_trap is driven by CommitCL
+        s.dut.commit.cpu_trap //= s.cpu_trap_mock.recv
+
+
+def make_o3_control_with_mocks(**kwargs):
+    """Create O3ControlCL with connected mock receivers.
+
+    Accepts same kwargs as make_o3_control().  Returns the wrapper,
+    which has:
+      - .dut: the O3ControlCL instance
+      - .rename_to_iew_mock: MockCapture (with .calls / .num_calls)
+      - .backward_ctrl_out_mock: MockCapture
+      - .cpu_trap_mock: MockCapture
+    """
+    from o3.o3_control_cl import O3ControlCL
+
+    param_map = {
+        "max_threads": "cfg_max_threads",
+        "rob_size": "cfg_rob_size",
+        "rename_width": "cfg_rename_width",
+        "commit_width": "cfg_commit_width",
+        "num_phys_regs_per_class": "cfg_num_phys_regs_per_class",
+        "num_arch_regs_per_class": "cfg_num_arch_regs_per_class",
+    }
+    translated = {}
+    for k, v in kwargs.items():
+        translated[param_map.get(k, k)] = v
+
+    defaults = {
+        "cfg_max_threads": 1,
+        "cfg_rob_size": 16,
+        "cfg_rename_width": 8,
+        "cfg_commit_width": 4,
+        "cfg_num_phys_regs_per_class": [16, 16, 8, 8, 4, 2, 0],
+        "cfg_num_arch_regs_per_class": [8, 8, 4, 4, 2, 1, 0],
+    }
+    defaults.update(translated)
+    wrapper = O3ControlWithMocks(**defaults)
+    wrapper.apply(DefaultPassGroup())
+    wrapper.sim_reset()
+    return wrapper

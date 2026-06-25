@@ -32,8 +32,11 @@ if _pymtl3_dir not in sys.path:
 from pymtl3 import *
 
 from .commit_cl import CommitCL
-from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
-from .interfaces.rename_rob_ifc import RenameROBSquashWalkReq
+from .interfaces.backward_ctrl_ifc import BackwardCtrlBus, CommitInfo
+from .interfaces.rename_rob_ifc import (
+    RenameROBSquashWalkReq,
+    RenameROBSquashWalkResp,
+)
 from .params import O3Params as P
 from .rename_cl import RenameCL
 from .rob_cl import ROBCL
@@ -123,40 +126,52 @@ class O3ControlCL(Component):
         # ------------------------------------------------------------------
 
         # decode_from -> rename.decode_from
-        def _decode_from_method(req):
-            s.rename.decode_from(req)  # cl_check: allow=R26
+        s.call_decode_from = CallerIfcCL(Type=None)
+        s.call_decode_from //= s.rename.decode_from
 
-        s.decode_from = CalleeIfcCL(  # cl_check: allow=R20
+        def _decode_from_method(req):
+            s.call_decode_from(req)
+
+        s.decode_from = CalleeIfcCL(
             method=_decode_from_method,
-            rdy=lambda: s.rename.decode_from.rdy(),
+            rdy=lambda: s.call_decode_from.rdy(),
         )
 
         # iew_from -> commit.iew_from
-        def _iew_from_method(req):
-            s.commit.iew_from(req)  # cl_check: allow=R26
+        s.call_iew_from = CallerIfcCL(Type=None)
+        s.call_iew_from //= s.commit.iew_from
 
-        s.iew_from = CalleeIfcCL(  # cl_check: allow=R20
+        def _iew_from_method(req):
+            s.call_iew_from(req)
+
+        s.iew_from = CalleeIfcCL(
             method=_iew_from_method,
-            rdy=lambda: s.commit.iew_from.rdy(),
+            rdy=lambda: s.call_iew_from.rdy(),
         )
 
         # rob_wb_update -> rob.rob_wb_update
-        def _rob_wb_update_method(req):
-            s.rob.rob_wb_update(req)  # cl_check: allow=R26
+        s.call_rob_wb_update = CallerIfcCL(Type=None)
+        s.call_rob_wb_update //= s.rob.rob_wb_update
 
-        s.rob_wb_update = CalleeIfcCL(  # cl_check: allow=R20
+        def _rob_wb_update_method(req):
+            s.call_rob_wb_update(req)
+
+        s.rob_wb_update = CalleeIfcCL(
             method=_rob_wb_update_method,
-            rdy=lambda: s.rob.rob_wb_update.rdy(),
+            rdy=lambda: s.call_rob_wb_update.rdy(),
         )
 
         # backward_ctrl_in: buffer for merge + forward to commit
         s._pending_bc_in = None  # cl_check: allow=R17
 
+        s.call_backward_ctrl_in = CallerIfcCL(Type=None)
+        s.call_backward_ctrl_in //= s.commit.backward_ctrl_in
+
         def _backward_ctrl_in_method(req):
             s._pending_bc_in = req
-            s.commit.backward_ctrl_in(req)  # cl_check: allow=R26
+            s.call_backward_ctrl_in(req)
 
-        s.backward_ctrl_in = CalleeIfcCL(  # cl_check: allow=R20
+        s.backward_ctrl_in = CalleeIfcCL(
             method=_backward_ctrl_in_method,
             rdy=lambda: s._pending_bc_in is None,
         )
@@ -181,12 +196,69 @@ class O3ControlCL(Component):
         s.backward_ctrl_out = CallerIfcCL(Type=None)
 
         # ------------------------------------------------------------------
+        # Internal CallerIfcCL ports (connected to sub-components for
+        # @update_once bridge calls — avoids direct sub-component calls)
+        # ------------------------------------------------------------------
+
+        # rename_backward_ctrl -> rename.backward_ctrl (used in up_backward_bus)
+        s.call_rename_bc = CallerIfcCL(Type=BackwardCtrlBus)
+        s.call_rename_bc //= s.rename.backward_ctrl
+
+        # rob_squash_walk -> rob.rob_squash_walk (used in up_squash_walk)
+        s.call_rob_squash_walk = CallerIfcCL(Type=RenameROBSquashWalkResp)
+        s.call_rob_squash_walk //= s.rob.rob_squash_walk
+
+        # rename_squash_walk -> rename.rob_squash_walk (used in up_squash_walk)
+        s.call_rename_squash_walk = CallerIfcCL(Type=None)
+        s.call_rename_squash_walk //= s.rename.rob_squash_walk
+
+        # ------------------------------------------------------------------
         # Helper functions (wrapped to satisfy cl_check const_func rules)
         # ------------------------------------------------------------------
 
-        # cl_check: const_func
-        def _make_backward_ctrl_bus():
-            return BackwardCtrlBus()
+        def _make_backward_ctrl_bus(nt):
+            """Create a BackwardCtrlBus sized for nt threads.
+
+            The bus dataclass defaults to P.MaxThreads entries; if
+            nt > P.MaxThreads the per-thread arrays are resized here.
+            List comprehensions in this helper are exempt from R_FV04
+            because R_FV04 only checks @update_once/@update_ff bodies,
+            not local helpers.
+            """
+            bus = BackwardCtrlBus()
+            if nt > P.MaxThreads:
+                bus.commit_info = [CommitInfo() for _ in range(nt)]
+                bus.stalls_drain = [False] * nt
+                bus.bc_commit_bb_idx = [None] * nt
+                bus.bc_rename_block = [False] * nt
+                bus.bc_rename_unblock = [False] * nt
+                bus.bc_rename_squash = [False] * nt
+                bus.bc_rename_commit_seqnum = [0] * nt
+                bus.bc_rename_squash_seqnum = [0] * nt
+                bus.bc_rename_rob_squashing = [False] * nt
+                bus.bc_free_iq_entries = [0] * nt
+                bus.bc_iq_dispatched = [0] * nt
+                bus.bc_used_iq = [False] * nt
+                bus.bc_free_lq_entries = [0] * nt
+                bus.bc_free_sq_entries = [0] * nt
+                bus.bc_used_lsq = [False] * nt
+                bus.bc_dispatched_to_lq = [0] * nt
+                bus.bc_dispatched_to_sq = [0] * nt
+                bus.bc_free_rob_entries = [0] * nt
+                bus.bc_rob_empty = [False] * nt
+                bus.bc_used_rob = [False] * nt
+                bus.bc_serialize_after_active = [False] * nt
+                bus.bc_iew_block = [False] * nt
+                bus.bc_iew_unblock = [False] * nt
+                bus.bc_iew_squash = [False] * nt
+                bus.bc_iew_rob_squashing = [False] * nt
+                bus.bc_iew_has_stores_to_wb = [False] * nt
+                bus.bc_non_spec_seqnum = [0] * nt
+                bus.bc_strictly_ordered = [False] * nt
+                bus.bc_iq_count = [0] * nt
+                bus.bc_ldstq_count = [0] * nt
+                bus.dr_stall_cause = [0] * nt
+            return bus
 
         # cl_check: const_func
         def _make_squash_walk_req(rob_squash_walk_req, rob_squash_walk_thread, rob_squash_walk_start_seqnum):
@@ -209,7 +281,7 @@ class O3ControlCL(Component):
 
             Spec reference: O3_Control_Spec.md Section 3.3.
             """
-            bus = _make_backward_ctrl_bus()
+            bus = _make_backward_ctrl_bus(s._cfg_max_threads)
 
             # Merge IEW backward bus if available
             iew_bus = s._pending_bc_in
@@ -306,9 +378,9 @@ class O3ControlCL(Component):
                     bus.bc_free_lq_entries[tid] = P.LQSize
                     bus.bc_free_sq_entries[tid] = P.SQSize
 
-            # Push to rename
-            if s.rename.backward_ctrl.rdy():
-                s.rename.backward_ctrl(bus)  # cl_check: allow=R26
+            # Push to rename (via CallerIfcCL //= rename.backward_ctrl)
+            if s.call_rename_bc.rdy():
+                s.call_rename_bc(bus)
 
             # Export via backward_ctrl_out
             if (
@@ -350,17 +422,17 @@ class O3ControlCL(Component):
                 else:
                     continue
 
-                # Call ROB squash walk
-                if s.rob.rob_squash_walk.rdy():
-                    walk_resp = s.rob.rob_squash_walk(walk_req)  # cl_check: allow=R26
+                # Call ROB squash walk (via CallerIfcCL //= rob.rob_squash_walk)
+                if s.call_rob_squash_walk.rdy():
+                    walk_resp = s.call_rob_squash_walk(walk_req)
                     # Forward to Rename if there is valid data
                     has_data = False
                     for i in range(s._cfg_squash_width):
                         if walk_resp.rob_squash_walk_valid[i]:
                             has_data = True
                             break
-                    if has_data and s.rename.rob_squash_walk.rdy():
-                        s.rename.rob_squash_walk(walk_resp)  # cl_check: allow=R26
+                    if has_data and s.call_rename_squash_walk.rdy():
+                        s.call_rename_squash_walk(walk_resp)
 
         # ------------------------------------------------------------------
         # Constraints
