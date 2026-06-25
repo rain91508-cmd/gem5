@@ -1267,17 +1267,22 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
 
     def _resolve_2d_subscript_read(self, base_name: str, idx1: Any,
                                    idx2: Any) -> Any:
-        """Read a 2D array element. Returns dict (multi-field) or Z3 var (single-field)."""
+        """Read a 2D array element. Returns dict (multi-field) or Z3 var (single-field).
+        
+        base_name is canonicalized via state_name_map so RTL names (e.g. 'entries')
+        map to the shared CL names (e.g. '_state_entries') used by the prover.
+        """
         spec = self.array_specs.get(base_name)
         if spec is None:
             raise NotImplementedError(f"Unknown 2D array: {base_name}")
 
         dim1, dim2, fields = spec
+        canonical_base = self._canonical_state_name(base_name)
 
         if isinstance(idx1, int) and isinstance(idx2, int):
             if len(fields) == 1:
                 # Single-field array (e.g., lru) → return Z3 var directly
-                flat_name = f"{base_name}_{idx1}_{idx2}_{fields[0]}"
+                flat_name = f"{canonical_base}_{idx1}_{idx2}_{fields[0]}"
                 if flat_name in self.state:
                     return self.state[flat_name]
                 if flat_name in self.next_state:
@@ -1288,7 +1293,7 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                 # Multi-field array (e.g., entries) → return dict
                 result = {}
                 for field in fields:
-                    flat_name = f"{base_name}_{idx1}_{idx2}_{field}"
+                    flat_name = f"{canonical_base}_{idx1}_{idx2}_{field}"
                     if flat_name in self.state:
                         result[field] = self.state[flat_name]
                     elif flat_name in self.next_state:
@@ -1302,18 +1307,18 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         if isinstance(idx1, int):
             for j in range(dim2):
                 for field in fields:
-                    flat_name = f"{base_name}_{idx1}_{j}_{field}"
+                    flat_name = f"{canonical_base}_{idx1}_{j}_{field}"
                     if flat_name in self.state:
                         if len(fields) == 1:
                             return self.state[flat_name]
                         return {f: self.state.get(
-                            f"{base_name}_{idx1}_{j}_{f}") for f in fields}
+                            f"{canonical_base}_{idx1}_{j}_{f}") for f in fields}
 
         # Both symbolic — return first match
         for i in range(dim1):
             for j in range(dim2):
                 for field in fields:
-                    flat_name = f"{base_name}_{i}_{j}_{field}"
+                    flat_name = f"{canonical_base}_{i}_{j}_{field}"
                     if flat_name in self.state:
                         if len(fields) == 1:
                             return self.state[flat_name]

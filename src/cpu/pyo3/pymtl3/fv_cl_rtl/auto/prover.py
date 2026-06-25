@@ -419,7 +419,7 @@ def _build_lru_invariant(state_vars: Dict[str, Any], config: FVConfig) -> Any:
 
     constraints = []
     for aspec in config.array_specs:
-        if aspec.cl_name != "lru":
+        if aspec.cl_name not in ("lru", "_state_lru"):
             continue
         for i in range(aspec.dim1):
             positions = []
@@ -796,7 +796,7 @@ def prove_with_config(config: FVConfig) -> ProofResult:
                         shared_state_names.append(flat_name)
 
             # Special handling for LRU arrays (single "way" field)
-            if aspec.cl_name == "lru":
+            if aspec.cl_name in ("lru", "_state_lru"):
                 for i in range(aspec.dim1):
                     for j in range(aspec.dim2):
                         # LRU uses "way" as the field name
