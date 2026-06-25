@@ -151,6 +151,65 @@ CONFIG = {
         },
     ],
 
+    # Output mappings (ADR-0006): CL method return values ↔ RTL output signals.
+    # Output and rdy equivalence are proof GOALS (negated and checked),
+    # not assumptions.  Only val consistency is an assumption.
+    "output_mappings": [
+        # access_req returns BTBAccessResp — 8 fields mapped to access_resp.msg.*
+        # The _access method takes `req` (a BTBAccessReq dataclass) as argument.
+        # We inject req as a dict of field→shared input so req.btb_access_pc
+        # resolves to the shared access_pc input.
+        {
+            "cl_method": "access_req",
+            "return_fields": {
+                "btb_access_hit": "access_resp_msg_hit",
+                "btb_access_target": "access_resp_msg_target",
+                "btb_access_type": "access_resp_msg_branch_type",
+                "btb_access_is_call": "access_resp_msg_is_call",
+                "btb_access_is_return": "access_resp_msg_is_return",
+                "btb_access_is_indirect": "access_resp_msg_is_indirect",
+                "btb_access_is_uncond": "access_resp_msg_is_uncond",
+                "btb_access_inst_size": "access_resp_msg_inst_size",
+            },
+            # SendIfcRTL.val — the module-driven valid for the response
+            "rtl_val": "access_resp_val",
+            # RecvIfcRTL.rdy — the module-driven ready on the input side
+            "rtl_rdy": "access_req_rdy",
+            # Method arguments: req is a BTBAccessReq struct with one field
+            # we care about (btb_access_pc).  Map it to the shared access_pc input.
+            "method_args": {
+                "req": {
+                    "btb_access_pc": "access_pc",
+                },
+            },
+        },
+        # update_req has no return value (void method) — only rdy to verify
+        # The _buffer_update method takes `req` (a BTBUpdateReq dataclass).
+        {
+            "cl_method": "update_req",
+            "return_fields": {},
+            "rtl_rdy": "update_req_rdy",
+            "method_args": {
+                "req": {
+                    "btb_update_pc": "update_pc",
+                    "btb_update_target": "update_target",
+                    "btb_update_type": "update_type",
+                    "btb_update_is_call": "update_call",
+                    "btb_update_is_return": "update_ret",
+                    "btb_update_is_indirect": "update_ind",
+                    "btb_update_is_uncond": "update_unc",
+                    "btb_update_inst_size": "update_isz",
+                },
+            },
+        },
+        # flush_req has no return value (void method) — only rdy to verify
+        {
+            "cl_method": "flush_req",
+            "return_fields": {},
+            "rtl_rdy": "flush_rdy",
+        },
+    ],
+
     # Extra RTL state not in CL (pipeline registers, etc.)
     # For BTB, both models have the same effective state
     "extra_rtl_state": [],

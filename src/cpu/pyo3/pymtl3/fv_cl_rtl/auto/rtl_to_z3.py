@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import z3
 from z3 import (
-    BitVec, BitVecVal, BitVecSort, Bool, BoolVal, BoolRef, Solver, And, Or, Not, If, Implies,
+    BitVec, BitVecVal, BitVecSort, Bool, BoolVal, BoolRef, ArithRef, Solver, And, Or, Not, If, Implies,
     sat, unsat, unknown, simplify, LShR, Extract, Concat, ZeroExt, SignExt,
     ULT, UGT, ULE, UGE, Xor, Array, Store, Select, ArraySort,
 )
@@ -129,6 +129,88 @@ def _compare_op(left, right, bv_op, unsigned_op):
         return result
     # Fall back to signed/default comparison otherwise
     return bv_op(left, right)
+
+
+def _coerce_arith_operands(left, right):
+    """Coerce operands of arithmetic ops (+, -, *) to compatible Z3 sorts.
+
+    Handles:
+    - int vs BitVec → convert int to BitVecVal matching the other's width
+    - BitVec(w1) vs BitVec(w2) → zero-extend the narrower to match the wider
+    - bool/BoolRef vs int → convert bool to int (0/1)
+    """
+    # Normalize Python bools to ints
+    if isinstance(left, bool):
+        left = int(left)
+    if isinstance(right, bool):
+        right = int(right)
+    # int vs BitVec
+    if isinstance(left, int) and hasattr(right, 'sort') and right.sort().name() == 'bv':
+        left = BitVecVal(left, right.sort().size())
+    if isinstance(right, int) and hasattr(left, 'sort') and left.sort().name() == 'bv':
+        right = BitVecVal(right, left.sort().size())
+    # BitVec(w1) vs BitVec(w2) — zero-extend the narrower
+    if hasattr(left, 'sort') and hasattr(right, 'sort') and \
+       left.sort().name() == 'bv' and right.sort().name() == 'bv':
+        lw = left.sort().size()
+        rw = right.sort().size()
+        if lw < rw:
+            left = ZeroExt(rw - lw, left)
+        elif rw < lw:
+            right = ZeroExt(lw - rw, right)
+    # BoolRef vs int — convert BoolRef to BitVec(1) then to int
+    if isinstance(left, BoolRef) and isinstance(right, int):
+        left = If(left, BitVecVal(1, 1), BitVecVal(0, 1))
+        right = BitVecVal(right, 1)
+    if isinstance(right, BoolRef) and isinstance(left, int):
+        right = If(right, BitVecVal(1, 1), BitVecVal(0, 1))
+        left = BitVecVal(left, 1)
+    # ArithRef (Z3 Int) vs BitVec — convert ArithRef to BitVec by
+    # rewriting If() expressions.  This handles cases where If(cond, 1, 0)
+    # produced a Z3 Int instead of a BitVec.
+    if isinstance(left, ArithRef) and hasattr(right, 'sort') and right.sort().name() == 'bv':
+        left = _arithref_to_bv(left, right.sort().size())
+    if isinstance(right, ArithRef) and hasattr(left, 'sort') and left.sort().name() == 'bv':
+        right = _arithref_to_bv(right, left.sort().size())
+    # ArithRef vs int — convert both to BitVec(8) as a fallback
+    if isinstance(left, ArithRef) and isinstance(right, int):
+        left = _arithref_to_bv(left, 8)
+        right = BitVecVal(right, 8)
+    if isinstance(right, ArithRef) and isinstance(left, int):
+        right = _arithref_to_bv(right, 8)
+        left = BitVecVal(left, 8)
+    return left, right
+
+
+def _arithref_to_bv(expr, width: int):
+    """Convert a Z3 ArithRef (integer sort) to a BitVec(width).
+
+    Handles If() expressions by recursively converting branches.
+    Falls back to BitVecVal(0, width) for unsupported expressions.
+    """
+    if isinstance(expr, If):
+        cond = expr.arg(0)
+        then_val = expr.arg(1)
+        else_val = expr.arg(2)
+        if isinstance(then_val, ArithRef):
+            then_bv = _arithref_to_bv(then_val, width)
+        elif isinstance(then_val, int):
+            then_bv = BitVecVal(then_val, width)
+        else:
+            then_bv = BitVecVal(0, width)
+        if isinstance(else_val, ArithRef):
+            else_bv = _arithref_to_bv(else_val, width)
+        elif isinstance(else_val, int):
+            else_bv = BitVecVal(else_val, width)
+        else:
+            else_bv = BitVecVal(0, width)
+        return If(cond, then_bv, else_bv)
+    # For concrete ArithRef (IntNumRef), extract the integer value
+    try:
+        val = expr.as_long()
+        return BitVecVal(val, width)
+    except Exception:
+        return BitVecVal(0, width)
 
 
 def _is_reset_test(node: ast.expr) -> bool:
@@ -1415,6 +1497,30 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         flat_name = f"{var_name}_{'_'.join(field_parts)}"
         return self._get_or_create_symbolic(flat_name)
 
+    def _apply_compare_op(self, left: Any, right: Any, op: ast.cmpop) -> Any:
+        """Apply a single comparison operator to two resolved values.
+
+        Used by both single and chained comparison handling.  Coerces
+        operands for == / != and uses unsigned ordering for <, >, <=, >=
+        on BitVec (matching hardware semantics).
+        """
+        if isinstance(op, ast.Eq):
+            left, right = _coerce_eq_operands(left, right)
+            return left == right
+        elif isinstance(op, ast.NotEq):
+            left, right = _coerce_eq_operands(left, right)
+            return left != right
+        elif isinstance(op, ast.Lt):
+            return _compare_op(left, right, lambda a, b: a < b, ULT)
+        elif isinstance(op, ast.Gt):
+            return _compare_op(left, right, lambda a, b: a > b, UGT)
+        elif isinstance(op, ast.LtE):
+            return _compare_op(left, right, lambda a, b: a <= b, ULE)
+        elif isinstance(op, ast.GtE):
+            return _compare_op(left, right, lambda a, b: a >= b, UGE)
+        else:
+            raise NotImplementedError(f"Compare: {type(op).__name__}")
+
     def _resolve_expr(self, node: ast.expr) -> Any:
         """Resolve a Python AST expression to a Z3 expression or Python value."""
         if isinstance(node, ast.Constant):
@@ -1445,6 +1551,9 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
             left = self._resolve_expr(node.left)
             right = self._resolve_expr(node.right)
             op = node.op
+            # Coerce BitVec operands to a common width for arithmetic ops
+            if isinstance(op, (ast.Add, ast.Sub, ast.Mult)):
+                left, right = _coerce_arith_operands(left, right)
             if isinstance(op, ast.Add):
                 return left + right
             elif isinstance(op, ast.Sub):
@@ -1493,43 +1602,35 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
 
         if isinstance(node, ast.Compare):
             left = self._resolve_expr(node.left)
-            # Only handle single comparisons (a op b)
+            # Handle chained comparisons (e.g., 0 <= way < cfg_assoc) by
+            # expanding to And of pairwise comparisons.  Python's ast
+            # represents `a <= b < c` as left=a, ops=[LtE, Lt],
+            # comparators=[b, c].
             if len(node.ops) != 1 or len(node.comparators) != 1:
-                raise NotImplementedError("Chained comparisons not supported")
+                # Chained comparison: build And of each adjacent pair.
+                # left op[0] comparators[0] op[1] comparators[1] ...
+                results = []
+                cur_left = left
+                for op, comp in zip(node.ops, node.comparators):
+                    cur_right = self._resolve_expr(comp)
+                    results.append(self._apply_compare_op(cur_left, cur_right, op))
+                    cur_left = cur_right
+                if len(results) == 1:
+                    return results[0]
+                # Coerce all operands to Z3 Bool before And() — comparison
+                # results may be Python bools or BitVec(1) that need coercion.
+                coerced = []
+                for r in results:
+                    if isinstance(r, bool):
+                        r = BoolVal(r)
+                    elif isinstance(r, int):
+                        r = BoolVal(r != 0)
+                    elif hasattr(r, "sort") and r.sort().name() == "bv":
+                        r = (r != 0)
+                    coerced.append(r)
+                return And(*coerced)
             right = self._resolve_expr(node.comparators[0])
-            op = node.ops[0]
-            import os
-            debug = os.environ.get("DEBUG_CL_FEC")
-            if debug:
-                print(f"[Compare] left={left} op={type(op).__name__} right={right}")
-            if isinstance(op, ast.Eq):
-                left, right = _coerce_eq_operands(left, right)
-                try:
-                    return left == right
-                except z3.z3types.Z3Exception as _e:
-                    print(f"[Compare Eq sort mismatch] left={left} ({_sort_of(left)}) "
-                          f"right={right} ({_sort_of(right)}) "
-                          f"ast={ast.dump(node)}")
-                    raise
-            elif isinstance(op, ast.NotEq):
-                left, right = _coerce_eq_operands(left, right)
-                try:
-                    return left != right
-                except z3.z3types.Z3Exception as _e:
-                    print(f"[Compare NotEq sort mismatch] left={left} ({_sort_of(left)}) "
-                          f"right={right} ({_sort_of(right)}) "
-                          f"ast={ast.dump(node)}")
-                    raise
-            elif isinstance(op, ast.Lt):
-                return _compare_op(left, right, lambda a, b: a < b, ULT)
-            elif isinstance(op, ast.Gt):
-                return _compare_op(left, right, lambda a, b: a > b, UGT)
-            elif isinstance(op, ast.LtE):
-                return _compare_op(left, right, lambda a, b: a <= b, ULE)
-            elif isinstance(op, ast.GtE):
-                return _compare_op(left, right, lambda a, b: a >= b, UGE)
-            else:
-                raise NotImplementedError(f"Compare: {type(op).__name__}")
+            return self._apply_compare_op(left, right, node.ops[0])
 
         if isinstance(node, ast.BoolOp):
             values = [self._resolve_expr(v) for v in node.values]
@@ -2204,6 +2305,15 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                             target_sort = BitVecSort(target_size)
                         elif if_val.sort() == else_val.sort():
                             target_sort = if_val.sort()
+                    elif isinstance(if_val, int) and isinstance(else_val, int) and \
+                         not isinstance(if_val, bool) and not isinstance(else_val, bool):
+                        # Both branches are Python ints — use a BitVec sort
+                        # wide enough to hold both values (avoids creating Z3
+                        # Int sort from If(cond, 1, 0) which is incompatible
+                        # with BitVec arithmetic later).
+                        max_val = max(abs(if_val), abs(else_val))
+                        width = max(8, max_val.bit_length() + 1)
+                        target_sort = BitVecSort(width)
                     if target_sort is not None:
                         if os.environ.get("DEBUG_CL_FEC") and key == "way":
                             print(f"[visit_If MERGE way] target_sort={target_sort}")

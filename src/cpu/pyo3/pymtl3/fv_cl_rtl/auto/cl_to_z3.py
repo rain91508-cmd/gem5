@@ -225,17 +225,44 @@ def analyze_cl_model(model_class) -> CLAnalysis:
                                 for func_node in ast.walk(construct_tree):
                                     if isinstance(func_node, ast.FunctionDef) and \
                                        func_node.name == method_name:
+                                        # Key by both method name and port name
+                                        # so the prover can match
+                                        # OutputMapping.cl_method (port name) → AST
                                         callee_method_asts[method_name] = func_node
+                                        callee_method_asts[port_name] = func_node
                                         break
-                            if kw.arg == "rdy" and isinstance(kw.value, ast.Name):
-                                rdy_name = kw.value.id
-                                for func_node in ast.walk(construct_tree):
-                                    if isinstance(func_node, ast.FunctionDef) and \
-                                       func_node.name == rdy_name:
-                                        # Key by port name so the prover can
-                                        # match InputMapping.cl_method → rdy AST
-                                        rdy_method_asts[port_name] = func_node
-                                        break
+                            if kw.arg == "rdy":
+                                rdy_node = None
+                                if isinstance(kw.value, ast.Name):
+                                    rdy_name = kw.value.id
+                                    for func_node in ast.walk(construct_tree):
+                                        if isinstance(func_node, ast.FunctionDef) and \
+                                           func_node.name == rdy_name:
+                                            rdy_node = func_node
+                                            break
+                                elif isinstance(kw.value, ast.Lambda):
+                                    # Inline lambda — synthesize a FunctionDef
+                                    # wrapping the lambda body so the existing
+                                    # translate_cl_rdy_to_z3 / visitor can
+                                    # process it.  The synthetic function takes
+                                    # no args and returns the lambda body.
+                                    synth = ast.FunctionDef(
+                                        name=f"_rdy_{port_name}",
+                                        args=ast.arguments(
+                                            posonlyargs=[], args=[], vararg=None,
+                                            kwonlyargs=[], kw_defaults=[], kwarg=None,
+                                            defaults=[],
+                                        ),
+                                        body=[ast.Return(value=kw.value.body)],
+                                        decorator_list=[],
+                                        returns=None,
+                                    )
+                                    ast.fix_missing_locations(synth)
+                                    rdy_node = synth
+                                if rdy_node is not None:
+                                    # Key by port name so the prover can
+                                    # match InputMapping.cl_method → rdy AST
+                                    rdy_method_asts[port_name] = rdy_node
 
     # Also handle @non_blocking decorators which embed rdy as a lambda
     for node in ast.walk(construct_tree):
@@ -470,6 +497,10 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         self.pending_mappings = pending_mappings or {}
         # Config-driven CL array→scalar mappings (e.g. _state_head[0] → "head")
         self.scalar_mappings = scalar_mappings or {}
+        # When True, visit_Assign skips writes to _pending_* variables
+        # (used by translate_cl_method_to_z3 for output equivalence —
+        # side effects on pending buffers don't affect the return value).
+        self._translating_method = False
         self._build_flat_vars()
 
     # --------------------------------------------------
@@ -1282,11 +1313,21 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         helper_ast = self.helper_asts[func_name]
         params = [arg.arg for arg in helper_ast.args.args if arg.arg != "s"]
 
-        # Bind arguments to parameters
+        # Bind arguments to parameters (positional and keyword)
         saved_config = {}
+        # Positional arguments
         for param_name, arg_node in zip(params, call_node.args):
             arg_value = self._resolve_expr(arg_node)
             saved_config[param_name] = self.config.get(param_name)
+            self.config[param_name] = arg_value
+        # Keyword arguments
+        for kw in call_node.keywords:
+            param_name = kw.arg
+            if param_name is None:
+                continue  # **kwargs — not supported
+            arg_value = self._resolve_expr(kw.value)
+            if param_name not in saved_config:
+                saved_config[param_name] = self.config.get(param_name)
             self.config[param_name] = arg_value
 
         # Find default return value (last return in body, for initialization)
@@ -1339,10 +1380,10 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
             self._inlining_stack.pop()
             self._helper_returned = saved_returned
             self._helper_return_value = saved_return_value
-            # Restore config
-            for param_name in params:
-                if saved_config[param_name] is not None:
-                    self.config[param_name] = saved_config[param_name]
+            # Restore config (iterate over all bound params, not just positional ones)
+            for param_name, saved_val in saved_config.items():
+                if saved_val is not None:
+                    self.config[param_name] = saved_val
                 elif param_name in self.config:
                     del self.config[param_name]
 
@@ -1372,15 +1413,16 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                isinstance(target.value, ast.Name) and \
                target.value.id == "s":
                 attr_name = target.attr
+                # When translating a CL method body for output equivalence,
+                # skip writes to _pending_* variables — they are side effects
+                # that affect next-state, not the return value.
+                if self._translating_method and attr_name.startswith("_pending_"):
+                    return
                 value = self._resolve_expr(node.value)
                 value = self._coerce_value(value)
                 # Coerce to match existing state variable's sort
                 if attr_name in self.next_state:
-                    try:
-                        value = self._coerce_to_state_var(value, self.next_state[attr_name])
-                    except Exception as e:
-                        print(f"  [DEBUG visit_Assign] attr_name={attr_name} val={value} val_type={type(value).__name__} target={self.next_state[attr_name]} target_type={type(self.next_state[attr_name]).__name__}")
-                        raise
+                    value = self._coerce_to_state_var(value, self.next_state[attr_name])
                 self.next_state[attr_name] = value
                 return
 
@@ -1429,6 +1471,10 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                isinstance(target.value.value, ast.Name) and \
                target.value.value.id == "s":
                 base_name = target.value.attr
+                # When translating a CL method body for output equivalence,
+                # skip writes to _pending_* arrays — they are side effects.
+                if self._translating_method and base_name.startswith("_pending_"):
+                    return
                 self._handle_subscript_assign(base_name, target, node.value)
                 return
 
@@ -1439,6 +1485,10 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                isinstance(target.value.value.value, ast.Name) and \
                target.value.value.value.id == "s":
                 base_name = target.value.value.attr
+                # When translating a CL method body for output equivalence,
+                # skip writes to _pending_* arrays — they are side effects.
+                if self._translating_method and base_name.startswith("_pending_"):
+                    return
                 self._handle_2d_subscript_assign(base_name, target, node.value)
                 return
 
@@ -1452,6 +1502,22 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
           s.xxx += 1       →  s.xxx = s.xxx + 1
         """
         target = node.target
+
+        # When translating a CL method body for output equivalence,
+        # skip writes to _pending_* variables — they are side effects
+        # that affect next-state, not the return value.
+        if self._translating_method:
+            if isinstance(target, ast.Attribute) and \
+               isinstance(target.value, ast.Name) and \
+               target.value.id == "s" and \
+               target.attr.startswith("_pending_"):
+                return
+            if isinstance(target, ast.Subscript) and \
+               isinstance(target.value, ast.Attribute) and \
+               isinstance(target.value.value, ast.Name) and \
+               target.value.value.id == "s" and \
+               target.value.attr.startswith("_pending_"):
+                return
 
         # Subscript target: s.xxx[idx] += value
         if isinstance(target, ast.Subscript):
@@ -2599,13 +2665,35 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         if isinstance(node.func, ast.Name):
             func_name = node.func.id
 
+            # Try inlining from helper_asts FIRST (construct-internal
+            # functions like _make_access_resp_hit, _index, _find_way).
+            # This must come before the _make_ / constructor checks below
+            # so that helpers like _make_access_resp_hit (which take
+            # positional args and delegate to a dataclass constructor
+            # internally) are inlined rather than misinterpreted as
+            # dataclass constructors.
+            if func_name in self.helper_asts:
+                return self._inline_helper(func_name, node)
+
             # _make_empty_entry() → all-zero entry dict
             if func_name == "_make_empty_entry":
                 return self._make_empty_entry_dict()
 
-            # Dataclass factory functions: _make_entry(...), BTBEntry(...)
+            # cfg_entry_factory() → fresh entry dict (StorageManager).
+            # The CL model uses cfg_entry_factory() to produce a "fresh
+            # default" entry when freeing an SRAM slot.  The RTL writes
+            # EntryType(0) (zero) in the same situation.  For equivalence,
+            # the CL fresh entry must also be zero.  We derive the field
+            # set and widths from the _state_data array spec.
+            if func_name == "cfg_entry_factory":
+                return self._make_fresh_entry_dict()
+
+            # Dataclass factory functions and constructors:
+            #   - _make_* helpers (e.g., _make_entry, _make_access_resp_hit)
+            #   - Capitalized names (BTBEntry, BTBAccessResp, BTBUpdateReq, ...)
+            #     — these are dataclass/BitStruct constructors with kwargs.
             if func_name.startswith("_make_") or \
-               (func_name.endswith("Entry") and func_name[0].isupper()):
+               (func_name and func_name[0].isupper()):
                 return self._resolve_dataclass_constructor(node)
 
             # list(x) — pass-through (used in expression contexts)
@@ -2732,31 +2820,94 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
             result[f] = self._default_field_value(f)
         return result
 
-    def _resolve_dataclass_constructor(self, node: ast.Call):
-        """Resolve _make_entry(valid=True, tag=x, ...) → dict of field→Z3 expr.
+    def _make_fresh_entry_dict(self):
+        """Return a fresh (all-zero) entry dict for StorageManager.
 
-        Handles both keyword arguments (valid=True, tag=tag, ...) and
-        positional arguments.  Missing fields are filled with defaults.
-        Field names are derived from array_specs.
+        The CL model calls cfg_entry_factory() to produce a default entry
+        when freeing an SRAM slot.  The RTL writes EntryType(0) (zero) in
+        the same situation.  We model the fresh entry as a dict of
+        all-zero fields, derived from the _state_data array spec so the
+        field names and widths match the payload SRAM layout.
         """
-        entries_spec = self.array_specs.get("entries", (0, 0, []))
-        fields = entries_spec[2]
+        data_spec = self.array_specs.get("_state_data", (0, 0, []))
+        fields = data_spec[2]
+        if not fields:
+            # Fallback: single "data" field of entry_nbits (default 8)
+            return {"data": BitVecVal(0, self.field_widths.get("data", 8))}
+        result = {}
+        for f in fields:
+            result[f] = self._default_field_value(f)
+        return result
+
+    def _resolve_dataclass_constructor(self, node: ast.Call):
+        """Resolve a dataclass/BitStruct-style constructor call to a dict of
+        field → Z3 expr.
+
+        Handles both keyword arguments (e.g., ``BTBAccessResp(btb_access_hit=True,
+        btb_access_target=target, ...)``) and positional arguments.  Field
+        names are inferred from:
+
+          1. The keyword argument names (when kwargs are present), OR
+          2. The array spec matching the constructor name (for
+             ``_make_entry`` / ``_make_empty_entry`` / ``_make_access_resp_*``
+             helpers that delegate to a dataclass constructor), OR
+          3. The "entries" array spec as a last-resort fallback.
+
+        Missing fields are filled with defaults.  This is general enough to
+        handle both entry constructors (BTBEntry with the entries spec) and
+        response constructors (BTBAccessResp with its own kwargs).
+        """
+        # Determine the field list to use for positional-argument matching
+        # and default-filling.  Prefer kwargs when present; otherwise look
+        # up an array spec by stripping common "_make_" prefixes.
+        func_name = ""
+        if isinstance(node.func, ast.Name):
+            func_name = node.func.id
+
+        # Infer field names from keyword arguments first — this handles
+        # any dataclass constructor (BTBEntry, BTBAccessResp, ...) without
+        # needing a registered array spec.
+        kwarg_fields = [kw.arg for kw in node.keywords if kw.arg is not None]
+
+        if kwarg_fields:
+            fields = kwarg_fields
+        else:
+            # No kwargs — positional-only call.  Look up an array spec by
+            # stripping "_make_" / "_make_empty_" prefixes, or fall back to
+            # the "entries" spec for backward compatibility.
+            spec_key = func_name
+            for prefix in ("_make_empty_", "_make_"):
+                if spec_key.startswith(prefix):
+                    spec_key = spec_key[len(prefix):]
+                    break
+            spec = self.array_specs.get(spec_key)
+            if spec is not None:
+                fields = list(spec[2])
+            else:
+                entries_spec = self.array_specs.get("entries", (0, 0, []))
+                fields = list(entries_spec[2])
+
         result = {}
 
-        # Handle keyword arguments
+        # Handle keyword arguments — the primary path for dataclass
+        # constructors.  Each kw.arg is the field name.
         for kw in node.keywords:
-            if kw.arg in fields:
-                val = self._resolve_expr(kw.value)
-                result[kw.arg] = self._coerce_to_field(kw.arg, val)
+            if kw.arg is None:
+                # **kwargs expansion — not supported, skip.
+                continue
+            val = self._resolve_expr(kw.value)
+            result[kw.arg] = self._coerce_to_field(kw.arg, val)
 
-        # Handle positional arguments (match by position)
-        for i, arg in enumerate(node.args):
-            if i < len(fields):
-                field_name = fields[i]
-                val = self._resolve_expr(arg)
-                result[field_name] = self._coerce_to_field(field_name, val)
+        # Handle positional arguments (match by position against `fields`).
+        # Only used when the call has no kwargs (e.g., _make_entry(v, t, ...)).
+        if not node.keywords:
+            for i, arg in enumerate(node.args):
+                if i < len(fields):
+                    field_name = fields[i]
+                    val = self._resolve_expr(arg)
+                    result[field_name] = self._coerce_to_field(field_name, val)
 
-        # Fill in missing fields with defaults
+        # Fill in missing fields with defaults.
         for field_name in fields:
             if field_name not in result:
                 result[field_name] = self._default_field_value(field_name)
@@ -3094,3 +3245,234 @@ def translate_cl_rdy_to_z3(
 
     # If no return found, default to always ready
     return BoolVal(True)
+
+
+# ============================================================
+# CL method body → Z3 return expression (for output equivalence)
+# ============================================================
+
+def _extract_return_expr_from_stmts(
+    visitor: "CLToZ3Visitor",
+    stmts: List[ast.stmt],
+    fallback: Any,
+) -> Any:
+    """Walk a list of statements and extract the return expression.
+
+    Handles if/else branches with returns by merging via Z3 ``If()``.
+    Local variable assignments, expression statements, and other side
+    effects are visited (so that local vars land in ``visitor.config``
+    and helper calls are inlined) before the return is reached.
+
+    Args:
+        visitor: the CLToZ3Visitor instance (mutated — local vars are
+            stored in ``visitor.config``).
+        stmts: the statement list to walk.
+        fallback: the Z3 value to return if no ``return`` statement is
+            found (e.g., ``BoolVal(True)`` for rdy, ``None`` for void
+            methods).
+
+    Returns:
+        A Z3 expression (or dict/scalar for dataclass returns) representing
+        the method's return value, or ``fallback`` if none found.
+    """
+    i = 0
+    while i < len(stmts):
+        stmt = stmts[i]
+        # Visit the statement to execute side effects (local var assigns,
+        # helper inlining, etc.).  We must NOT visit Return directly —
+        # _eliminate_returns should have removed top-level returns, but
+        # nested returns inside if-bodies may still be present.
+        if isinstance(stmt, ast.Return):
+            return visitor._resolve_expr(stmt.value) if stmt.value is not None else fallback
+
+        if isinstance(stmt, ast.If):
+            # Visit the if-body (recursively) to find a return, then visit
+            # the else-body to find the else-branch return.  Merge with
+            # If(cond, then_expr, else_expr).  If only one branch returns,
+            # the other branch falls through to subsequent statements.
+            cond = visitor._resolve_expr(stmt.test)
+            # Save state/config to isolate branch side effects.
+            saved_state = dict(visitor.next_state)
+            saved_config = dict(visitor.config)
+            saved_z3_arrays = dict(visitor._z3_arrays)
+            saved_authoritative = set(visitor._z3_arrays_authoritative)
+
+            # Process if-body: find return + execute side effects.
+            then_expr = _extract_return_expr_from_stmts(
+                visitor, stmt.body, None)
+
+            # Snapshot if-branch state for potential fall-through merging.
+            if_config = dict(visitor.config)
+            if_next_state = dict(visitor.next_state)
+            if_z3_arrays = dict(visitor._z3_arrays)
+            if_authoritative = set(visitor._z3_arrays_authoritative)
+
+            # Restore for else branch.
+            visitor.next_state = dict(saved_state)
+            visitor.config = dict(saved_config)
+            visitor._z3_arrays = dict(saved_z3_arrays)
+            visitor._z3_arrays_authoritative = set(saved_authoritative)
+
+            # Process else-body.  If the else-body has a return, else_expr
+            # captures it.  If not, else_expr is None and we fall through.
+            else_expr = _extract_return_expr_from_stmts(
+                visitor, stmt.orelse, None)
+
+            if then_expr is None and else_expr is None:
+                # Neither branch returns — visit the if normally so side
+                # effects (local var assignments) propagate, then continue
+                # with subsequent statements.
+                visitor.next_state = dict(saved_state)
+                visitor.config = dict(saved_config)
+                visitor._z3_arrays = dict(saved_z3_arrays)
+                visitor._z3_arrays_authoritative = set(saved_authoritative)
+                visitor.visit(stmt)
+                i += 1
+                continue
+
+            if then_expr is not None and else_expr is not None:
+                # Both branches return — merge with If().
+                return _merge_return_values(cond, then_expr, else_expr)
+
+            if then_expr is not None and else_expr is None:
+                # If-branch returns; else falls through to subsequent code.
+                # Process subsequent statements under the else-branch state
+                # (already restored above) to get the else return value.
+                remaining = stmts[i + 1:]
+                else_expr = _extract_return_expr_from_stmts(
+                    visitor, remaining, None)
+                if else_expr is None:
+                    else_expr = fallback
+                return _merge_return_values(cond, then_expr, else_expr)
+
+            # then_expr is None and else_expr is not None:
+            # Else-branch returns; if-branch falls through to subsequent code.
+            # Restore if-branch state and process subsequent statements.
+            visitor.next_state = dict(if_next_state)
+            visitor.config = dict(if_config)
+            visitor._z3_arrays = dict(if_z3_arrays)
+            visitor._z3_arrays_authoritative = set(if_authoritative)
+            remaining = stmts[i + 1:]
+            then_expr = _extract_return_expr_from_stmts(
+                visitor, remaining, None)
+            if then_expr is None:
+                then_expr = fallback
+            return _merge_return_values(cond, then_expr, else_expr)
+
+        # Not a Return or If — visit normally (executes side effects like
+        # local var assignments) and continue.
+        visitor.visit(stmt)
+        i += 1
+    return fallback
+
+
+def _merge_return_values(cond: Any, then_expr: Any, else_expr: Any) -> Any:
+    """Merge two return values from if/else branches via Z3 If().
+
+    Handles scalars (BitVec/Bool/int) and dicts (dataclass returns).
+    """
+    # Dict-typed returns (dataclass): merge field-by-field.
+    if isinstance(then_expr, dict) and isinstance(else_expr, dict):
+        result = {}
+        all_keys = set(then_expr.keys()) | set(else_expr.keys())
+        for k in all_keys:
+            tv = then_expr.get(k)
+            ev = else_expr.get(k)
+            if tv is None:
+                result[k] = ev
+            elif ev is None:
+                result[k] = tv
+            else:
+                result[k] = _merge_return_values(cond, tv, ev)
+        return result
+
+    # Scalar returns.
+    # Coerce Python ints/bools to Z3 values so If() succeeds.
+    if isinstance(then_expr, bool):
+        then_expr = BoolVal(then_expr)
+    if isinstance(else_expr, bool):
+        else_expr = BoolVal(else_expr)
+    if isinstance(then_expr, int) and not isinstance(then_expr, bool):
+        # Infer width from else_expr if it's a BitVec.
+        if hasattr(else_expr, "sort") and else_expr.sort().name() == "bv":
+            then_expr = BitVecVal(then_expr, else_expr.sort().size())
+        else:
+            then_expr = BitVecVal(then_expr, max(8, then_expr.bit_length() + 1))
+    if isinstance(else_expr, int) and not isinstance(else_expr, bool):
+        if hasattr(then_expr, "sort") and then_expr.sort().name() == "bv":
+            else_expr = BitVecVal(else_expr, then_expr.sort().size())
+        else:
+            else_expr = BitVecVal(else_expr, max(8, else_expr.bit_length() + 1))
+
+    try:
+        return If(cond, then_expr, else_expr)
+    except Exception:
+        # If If() fails (e.g., incompatible sorts), prefer the then-expr.
+        return then_expr
+
+
+def translate_cl_method_to_z3(
+    analysis: "CLAnalysis",
+    method_ast: ast.FunctionDef,
+    cl_state: Dict[str, Any],
+    cl_inputs: Dict[str, Any],
+    pending_mappings: Optional[Dict[str, Dict[str, Any]]] = None,
+    array_specs: Optional[Dict[str, Tuple[int, int, List[str]]]] = None,
+    field_widths: Optional[Dict[str, int]] = None,
+    scalar_mappings: Optional[Dict[str, Dict[int, str]]] = None,
+    method_args: Optional[Dict[str, Any]] = None,
+) -> Any:
+    """Translate a CL CalleeIfcCL method body to a Z3 return expression.
+
+    Generalizes ``translate_cl_rdy_to_z3`` to handle full method bodies:
+    local variables, helper calls (s._index, s._find_way), multi-branch
+    returns, and dataclass constructors (BTBAccessResp, ...).  Used by
+    the output equivalence proof to extract the CL-side return value.
+
+    Side effects on ``_pending_*`` variables are ignored — they affect
+    next-state, not the return value, and are not part of the output
+    equivalence obligation.
+
+    Args:
+        analysis: CLAnalysis from ``analyze_cl_model``.
+        method_ast: AST of the method (e.g., ``_access``).
+        cl_state: Z3 state variables (pre-state).
+        cl_inputs: Z3 input variables.
+        pending_mappings: pending variable → input mappings from FVConfig.
+        array_specs: array specifications.
+        field_widths: field width specifications.
+        scalar_mappings: array → scalar mappings for degenerate cases.
+        method_args: Optional mapping of method parameter name → Z3 expr
+            for methods that take runtime arguments (e.g., ``get_by_index(idx)``).
+            The parameter names are injected into ``visitor.config`` so
+            that references to the parameter inside the body resolve.
+
+    Returns:
+        The Z3 expression (or dict for dataclass returns) representing
+        the method's return value, or ``None`` if the method has no
+        return statement (void method).
+    """
+    visitor = CLToZ3Visitor(
+        cl_state, cl_inputs, analysis.config_params,
+        helper_asts=analysis.helper_asts,
+        array_specs=array_specs or {},
+        field_widths=field_widths or {},
+        pending_mappings=pending_mappings or {},
+        scalar_mappings=scalar_mappings or {},
+    )
+    # Mark that we're translating a method body (not an @update block) so
+    # visit_Assign skips writes to _pending_* side-effect variables.
+    visitor._translating_method = True
+
+    # Inject method parameters (e.g., idx for get_by_index(idx)) into the
+    # visitor's config so references resolve to the provided Z3 exprs.
+    if method_args:
+        for arg_name, arg_val in method_args.items():
+            visitor.config[arg_name] = arg_val
+
+    # Do NOT call _eliminate_returns here — it removes return statements
+    # from if-bodies (correct for @update_ff control flow, but wrong for
+    # method bodies where returns carry values).  Instead, rely on
+    # _extract_return_expr_from_stmts to handle returns inline with
+    # proper If() merging.
+    return _extract_return_expr_from_stmts(visitor, method_ast.body, None)

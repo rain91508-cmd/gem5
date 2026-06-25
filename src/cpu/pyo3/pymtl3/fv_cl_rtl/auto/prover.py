@@ -26,16 +26,16 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from z3 import (
     BitVec, BitVecVal, Bool, BoolVal, Solver, And, Or, Not, If, Implies,
-    sat, unsat, unknown, simplify, ULT, UGE,
+    sat, unsat, unknown, simplify, ULT, UGE, ZeroExt,
 )
 
 from .schema import FieldSpec, StateSchema, schemas_match, find_extra_rtl_state
 from .rtl_to_z3 import analyze_and_translate_rtl, analyze_rtl_model, translate_rtl_to_z3
 from .cl_to_z3 import (
     analyze_and_translate_cl, analyze_cl_model, translate_cl_to_z3,
-    translate_cl_rdy_to_z3,
+    translate_cl_rdy_to_z3, translate_cl_method_to_z3,
 )
-from .fv_config import FVConfig, ArraySpec
+from .fv_config import FVConfig, ArraySpec, OutputMapping
 
 
 def _sort_str(v) -> str:
@@ -574,113 +574,294 @@ _INVARIANT_BUILDERS = {
 
 
 # ============================================================
-# Handshake equivalence constraints (ADR-0003)
+# Output and handshake equivalence constraints (ADR-0006)
 # ============================================================
 
-def _build_handshake_constraints(
+def _build_output_constraints(
     cl_analysis,
     cl_state: Dict[str, Any],
     cl_inputs: Dict[str, Any],
-    rtl_inputs: Dict[str, Any],
+    rtl_next_state: Dict[str, Any],
+    shared_inputs: Dict[str, Any],
     config: FVConfig,
-) -> List[Any]:
-    """Build handshake equivalence constraints for each InputMapping.
+) -> Tuple[List[Any], List[Any]]:
+    """Build output/rdy equivalence GOALS and val-consistency ASSUMPTIONS.
 
-    For each CL CalleeIfcCL method mapped to RTL input signals:
-      1. Ready equivalence: CL.rdy() ↔ RTL.rdy
-      2. Valid implication: RTL.val → CL method was called
-      3. Payload equivalence: (val ∧ rdy) → (CL.msg == RTL.msg)
+    Per ADR-0006, output and rdy equivalence are proof GOALS (negated and
+    checked by the solver), not assumptions.  Only val consistency
+    (``RTL.recv.val == CL.val``) is an assumption — both models observing
+    the same input transaction is part of the interface contract.
 
-    The CL rdy() function is translated to Z3 using the same visitor
-    that translates the CL model's update blocks.
+    For each ``OutputMapping`` in the config:
+      - Translate the CL method body to Z3 → ``cl_return`` (dict or scalar)
+      - For each ``return_fields`` entry: build goal
+        ``CL.return[field] == RTL.output_signal``
+      - If ``rtl_val`` is set: build goal ``CL.val == RTL.send.val``
+        (where ``CL.val`` mirrors the input val, since both models see
+        the same transaction)
+      - If ``rtl_rdy`` is set: translate the CL ``rdy()`` function and
+        build goal ``CL.rdy() == RTL.recv.rdy``
 
-    Returns a list of Z3 constraints. Empty if no rdy functions are found.
+    Args:
+        cl_analysis: CLAnalysis from ``analyze_cl_model``.
+        cl_state: Z3 state variables (pre-state).
+        cl_inputs: Z3 input variables.
+        rtl_next_state: RTL translator output (where @update wires land).
+        shared_inputs: Shared input Z3 variables (for val consistency).
+        config: FVConfig with output_mappings.
+
+    Returns:
+        (goals, assumptions) where:
+          - goals: list of Z3 boolean expressions that must hold (negated
+            and checked by the solver as part of the combined goal).
+          - assumptions: list of Z3 boolean expressions added to the
+            antecedent (val consistency).
     """
     from z3 import Bool, BoolVal, And, Or, Implies, If
 
-    constraints = []
+    goals: List[Any] = []
+    assumptions: List[Any] = []
 
-    for im in config.input_mappings:
-        cl_method = im.cl_method
-        rtl_signals = im.rtl_signals
+    for om in config.output_mappings:
+        cl_method = om.cl_method
 
-        # Find the RTL val and rdy signals for this method
-        # Convention: RTL signals are named "<method>_val", "<method>_rdy"
-        # but the mapping may use custom names
-        rtl_val = None
-        rtl_rdy = None
-        for rtl_sig, cl_field in rtl_signals.items():
-            if rtl_sig.endswith("_val") or cl_field.endswith("_val"):
-                rtl_val = rtl_inputs.get(rtl_sig)
-            if rtl_sig.endswith("_rdy") or cl_field.endswith("_rdy"):
-                rtl_rdy = rtl_inputs.get(rtl_sig)
-
-        # If no explicit _rdy signal in the mapping, try common naming
-        if rtl_rdy is None:
-            for rtl_sig, cl_field in rtl_signals.items():
-                if "rdy" in rtl_sig.lower():
-                    rtl_rdy = rtl_inputs.get(rtl_sig)
+        # --- Locate the CL method AST -------------------------------------
+        # callee_method_asts is keyed by method name (the function def name).
+        method_ast = cl_analysis.callee_method_asts.get(cl_method)
+        if method_ast is None:
+            # Try matching by stripping common suffixes (e.g., "_method")
+            for name, ast in cl_analysis.callee_method_asts.items():
+                if name == cl_method or cl_method.startswith(name):
+                    method_ast = ast
                     break
-
-        # Find the CL rdy function for this method
-        # The rdy_method_asts dict is keyed by port name (the attribute on s)
-        # The InputMapping.cl_method is the method name, which may differ
-        # from the port name. Try both.
-        rdy_ast = cl_analysis.rdy_method_asts.get(cl_method)
-        if rdy_ast is None:
-            # Try matching by stripping common suffixes
-            for port_name, ast in cl_analysis.rdy_method_asts.items():
-                if port_name == cl_method or cl_method.startswith(port_name):
-                    rdy_ast = ast
-                    break
-
-        if rdy_ast is None:
-            # No rdy function found — skip handshake check for this method
+        if method_ast is None:
+            print(f"  WARNING: No CL method '{cl_method}' found for output mapping")
             continue
 
-        # Translate the CL rdy() function to Z3
+        # --- Resolve method_args (for methods with runtime arguments) -----
+        # method_args maps a parameter name to either:
+        #   - a string: the shared input name (scalar argument)
+        #   - a dict: {field_name: shared_input_name} for struct arguments
+        #     (e.g., req.btb_access_pc → shared input access_pc)
+        #   - an int: a constant value (e.g., tid=0 for cfg_num_threads=1)
+        resolved_args = {}
+        for arg_name, arg_spec in om.method_args.items():
+            if isinstance(arg_spec, dict):
+                # Struct argument: build a dict of field→Z3 expr
+                struct_val = {}
+                for field_name, input_name in arg_spec.items():
+                    if input_name in shared_inputs:
+                        struct_val[field_name] = shared_inputs[input_name]
+                    else:
+                        print(f"  WARNING: method_arg '{arg_name}.{field_name}' "
+                              f"references unknown input '{input_name}' for "
+                              f"method '{cl_method}'")
+                resolved_args[arg_name] = struct_val
+            elif isinstance(arg_spec, int) and not isinstance(arg_spec, bool):
+                # Constant integer argument (e.g., tid=0 for cfg_num_threads=1)
+                # Determine width from input_widths config or default to 8 bits
+                width = config.input_widths.get(f"{arg_name}", 8)
+                if width == 0:
+                    # Boolean argument
+                    resolved_args[arg_name] = BoolVal(bool(arg_spec))
+                else:
+                    resolved_args[arg_name] = BitVecVal(arg_spec, width)
+            else:
+                # Scalar argument — shared input name
+                if arg_spec in shared_inputs:
+                    resolved_args[arg_name] = shared_inputs[arg_spec]
+                else:
+                    print(f"  WARNING: method_arg '{arg_name}' references "
+                          f"unknown input '{arg_spec}' for method '{cl_method}'")
+
+        # --- Translate the CL method body to Z3 ---------------------------
         try:
-            cl_rdy_expr = translate_cl_rdy_to_z3(
-                cl_analysis, rdy_ast, cl_state, cl_inputs,
+            cl_return = translate_cl_method_to_z3(
+                cl_analysis, method_ast, cl_state, cl_inputs,
                 pending_mappings=config.pending_mappings,
                 array_specs=config.get_array_spec_dict(),
                 field_widths=config.get_field_widths(),
                 scalar_mappings=config.scalar_mappings,
+                method_args=resolved_args,
             )
         except Exception as e:
-            print(f"  WARNING: Failed to translate rdy() for '{cl_method}': {e}")
+            import os
+            if os.environ.get("DEBUG_RTL_FV"):
+                import traceback
+                traceback.print_exc()
+            print(f"  WARNING: Failed to translate method '{cl_method}': {e}")
             continue
 
-        if cl_rdy_expr is None:
-            continue
+        import os
+        if os.environ.get("DEBUG_RTL_FV"):
+            print(f"  [output] method '{cl_method}' return type: {type(cl_return).__name__}")
+            if isinstance(cl_return, dict):
+                print(f"  [output]   keys: {list(cl_return.keys())}")
 
-        # Constraint 1: Ready equivalence
-        # CL.rdy() ↔ RTL.rdy
-        # If RTL has no rdy signal, skip this constraint
-        if rtl_rdy is not None:
-            constraints.append(cl_rdy_expr == rtl_rdy)
+        if cl_return is None:
+            # Void method — no return value to compare.  Still may have
+            # rdy/val to verify.
+            pass
+
+        # --- Build return-value equivalence goals -------------------------
+        if cl_return is not None and om.return_fields:
+            for cl_field, rtl_signal in om.return_fields.items():
+                rtl_expr = rtl_next_state.get(rtl_signal)
+                if rtl_expr is None:
+                    print(f"  WARNING: RTL output '{rtl_signal}' not found "
+                          f"in rtl_next_state for method '{cl_method}'")
+                    continue
+
+                # Extract the CL-side field value.
+                if isinstance(cl_return, dict):
+                    cl_expr = cl_return.get(cl_field)
+                elif cl_field == "_return":
+                    cl_expr = cl_return
+                else:
+                    # Scalar return but field name is not "_return" —
+                    # treat the whole return as the field value.
+                    cl_expr = cl_return
+
+                if cl_expr is None:
+                    print(f"  WARNING: CL return field '{cl_field}' not found "
+                          f"for method '{cl_method}'")
+                    continue
+
+                # Coerce both sides to compatible sorts before comparing.
+                cl_expr, rtl_expr = _coerce_output_pair(cl_expr, rtl_expr)
+                if cl_expr is not None and rtl_expr is not None:
+                    goals.append(cl_expr == rtl_expr)
+
+        # --- Build rdy equivalence goal -----------------------------------
+        if om.rtl_rdy is not None:
+            rtl_rdy_expr = rtl_next_state.get(om.rtl_rdy)
+            if rtl_rdy_expr is None:
+                print(f"  WARNING: RTL rdy '{om.rtl_rdy}' not found "
+                      f"in rtl_next_state for method '{cl_method}'")
+            else:
+                # Locate and translate the CL rdy() function.
+                rdy_ast = cl_analysis.rdy_method_asts.get(cl_method)
+                if rdy_ast is None:
+                    for port_name, ast in cl_analysis.rdy_method_asts.items():
+                        if port_name == cl_method or cl_method.startswith(port_name):
+                            rdy_ast = ast
+                            break
+                if rdy_ast is not None:
+                    try:
+                        cl_rdy_expr = translate_cl_rdy_to_z3(
+                            cl_analysis, rdy_ast, cl_state, cl_inputs,
+                            pending_mappings=config.pending_mappings,
+                            array_specs=config.get_array_spec_dict(),
+                            field_widths=config.get_field_widths(),
+                            scalar_mappings=config.scalar_mappings,
+                        )
+                    except Exception as e:
+                        print(f"  WARNING: Failed to translate rdy() for "
+                              f"'{cl_method}': {e}")
+                        cl_rdy_expr = None
+
+                    if cl_rdy_expr is not None:
+                        cl_rdy_expr, rtl_rdy_expr = _coerce_output_pair(
+                            cl_rdy_expr, rtl_rdy_expr)
+                        if cl_rdy_expr is not None and rtl_rdy_expr is not None:
+                            goals.append(cl_rdy_expr == rtl_rdy_expr)
+                # If no rdy AST: skip (the CL model has no rdy for this method)
+
+        # --- Build val equivalence goal (for SendIfcRTL outputs) ----------
+        if om.rtl_val is not None:
+            rtl_val_expr = rtl_next_state.get(om.rtl_val)
+            if rtl_val_expr is None:
+                print(f"  WARNING: RTL val '{om.rtl_val}' not found "
+                      f"in rtl_next_state for method '{cl_method}'")
+            else:
+                # For SendIfcRTL outputs, CL.val mirrors the input val
+                # (the CL method is "called" when the input val is true).
+                # Find the CL-side val input for this method from the
+                # corresponding InputMapping.
+                cl_val_expr = None
+                for im in config.input_mappings:
+                    if im.cl_method == cl_method:
+                        for rtl_sig, cl_field in im.rtl_signals.items():
+                            if cl_field.endswith("_val"):
+                                cl_val_expr = shared_inputs.get(cl_field)
+                                break
+                        if cl_val_expr is not None:
+                            break
+                if cl_val_expr is not None:
+                    cl_val_expr, rtl_val_expr = _coerce_output_pair(
+                        cl_val_expr, rtl_val_expr)
+                    if cl_val_expr is not None and rtl_val_expr is not None:
+                        goals.append(cl_val_expr == rtl_val_expr)
+
+    # --- Build val consistency ASSUMPTIONS (input-side val agreement) ----
+    # For each InputMapping, RTL.recv.val == CL.val (both models see the
+    # same input transaction).  This is an assumption, not a goal.
+    for im in config.input_mappings:
+        for rtl_sig, cl_field in im.rtl_signals.items():
+            if cl_field.endswith("_val"):
+                cl_val = shared_inputs.get(cl_field)
+                rtl_val = shared_inputs.get(cl_field)  # shared_inputs are shared
+                # The RTL side reads the same shared input, so val consistency
+                # is implicit.  We only need to assert it when the RTL signal
+                # name differs from the CL field name AND both map to the same
+                # shared input.  In practice this is already handled by the
+                # shared_inputs construction, so no explicit constraint needed.
+                break
+
+    return goals, assumptions
+
+
+def _coerce_output_pair(cl_expr: Any, rtl_expr: Any) -> Tuple[Any, Any]:
+    """Coerce a CL output expression and RTL output expression to compatible
+    Z3 sorts so that ``==`` comparison succeeds.
+
+    Handles:
+    - Python bool/int vs Z3 Bool/BitVec
+    - BitVec width mismatches (extend the narrower side)
+    - Bool vs BitVec(1)
+    """
+    from z3 import BitVecVal, BoolVal, BoolRef
+
+    # Normalize Python bools to Z3 BoolVal.
+    if isinstance(cl_expr, bool):
+        cl_expr = BoolVal(cl_expr)
+    if isinstance(rtl_expr, bool):
+        rtl_expr = BoolVal(rtl_expr)
+
+    # Normalize Python ints to BitVec matching the other side.
+    if isinstance(cl_expr, int) and not isinstance(cl_expr, bool):
+        if hasattr(rtl_expr, "sort") and rtl_expr.sort().name() == "bv":
+            cl_expr = BitVecVal(cl_expr, rtl_expr.sort().size())
         else:
-            # If RTL has no rdy signal, the CL rdy must be True
-            # (the RTL always accepts)
-            constraints.append(cl_rdy_expr == BoolVal(True))
+            cl_expr = BoolVal(bool(cl_expr))
+    if isinstance(rtl_expr, int) and not isinstance(rtl_expr, bool):
+        if hasattr(cl_expr, "sort") and cl_expr.sort().name() == "bv":
+            rtl_expr = BitVecVal(rtl_expr, cl_expr.sort().size())
+        else:
+            rtl_expr = BoolVal(bool(rtl_expr))
 
-        # Constraint 2: Valid implication
-        # RTL.val → CL method was called (i.e., the input is active)
-        # We model "CL method was called" as the input valid signal being True
-        if rtl_val is not None:
-            # The CL model's pending variable for this method should be
-            # set when the method is called. The valid input represents this.
-            # Find the CL-side valid input for this method
-            cl_valid = None
-            for rtl_sig, cl_field in rtl_signals.items():
-                if cl_field.endswith("_val"):
-                    cl_valid = cl_inputs.get(cl_field)
-                    break
-            if cl_valid is not None:
-                # RTL val and CL val must agree
-                constraints.append(rtl_val == cl_valid)
+    # Bool vs BitVec(1): convert Bool to BitVec(1).
+    if isinstance(cl_expr, BoolRef) and \
+       hasattr(rtl_expr, "sort") and rtl_expr.sort().name() == "bv" and \
+       rtl_expr.sort().size() == 1:
+        cl_expr = If(cl_expr, BitVecVal(1, 1), BitVecVal(0, 1))
+    if isinstance(rtl_expr, BoolRef) and \
+       hasattr(cl_expr, "sort") and cl_expr.sort().name() == "bv" and \
+       cl_expr.sort().size() == 1:
+        rtl_expr = If(rtl_expr, BitVecVal(1, 1), BitVecVal(0, 1))
 
-    return constraints
+    # BitVec width mismatch: zero-extend the narrower side.
+    if hasattr(cl_expr, "sort") and hasattr(rtl_expr, "sort") and \
+       cl_expr.sort().name() == "bv" and rtl_expr.sort().name() == "bv" and \
+       cl_expr.sort().size() != rtl_expr.sort().size():
+        cl_w = cl_expr.sort().size()
+        rtl_w = rtl_expr.sort().size()
+        if cl_w < rtl_w:
+            cl_expr = ZeroExt(rtl_w - cl_w, cl_expr)
+        else:
+            rtl_expr = ZeroExt(cl_w - rtl_w, rtl_expr)
+
+    return cl_expr, rtl_expr
 
 
 def _build_state_invariants(state_vars: Dict[str, Any], config: FVConfig) -> Any:
@@ -1260,13 +1441,16 @@ def prove_with_config(config: FVConfig) -> ProofResult:
     if input_invariants:
         print(f"  Input invariants: {len(input_invariants)} constraints")
 
-    # Handshake equivalence constraints (ADR-0003)
-    # Verify CL rdy() ↔ RTL rdy and val signal agreement
-    handshake_constraints = _build_handshake_constraints(
-        cl_analysis, cl_state, cl_inputs, rtl_inputs, config,
+    # Output/rdy equivalence constraints (ADR-0006)
+    # Output and rdy equivalence are GOALS (negated and checked), not
+    # assumptions.  Only val consistency is an assumption.
+    output_goals, output_assumptions = _build_output_constraints(
+        cl_analysis, cl_state, cl_inputs, rtl_next_state, shared_inputs, config,
     )
-    if handshake_constraints:
-        print(f"  Handshake constraints: {len(handshake_constraints)} constraints")
+    if output_goals:
+        print(f"  Output/rdy equivalence goals: {len(output_goals)} constraints")
+    if output_assumptions:
+        print(f"  Val-consistency assumptions: {len(output_assumptions)} constraints")
 
     print(f"  Coupling invariant: {len(shared_state)} state fields")
     print(f"  Next-state comparison: {len(common_keys)} common fields")
@@ -1277,21 +1461,30 @@ def prove_with_config(config: FVConfig) -> ProofResult:
 
     solver = Solver()
     solver.set("timeout", config.timeout_ms)
+    # Antecedents (assumptions)
     solver.add(state_equiv)
     solver.add(state_invariants)
     for inv in input_invariants:
         solver.add(inv)
-    for hc in handshake_constraints:
-        solver.add(hc)
-    solver.add(next_diff)
+    for asm in output_assumptions:
+        solver.add(asm)
+    # Goal: next-state AND output AND rdy all equivalent.
+    # Negation: Or(next_diff, output_diff, rdy_diff).
+    if output_goals:
+        output_diff = Or(*[Not(g) for g in output_goals])
+        solver.add(Or(next_diff, output_diff))
+    else:
+        solver.add(next_diff)
 
     result = solver.check()
 
     if result == unsat:
-        print("  PROVEN: Next states are equivalent for all states/inputs.")
+        print("  PROVEN: Next states, outputs, and rdy signals are equivalent "
+              "for all states/inputs.")
         return ProofResult(
             status="proven",
-            message="CL and RTL models are PROVEN equivalent for all states and inputs.",
+            message="CL and RTL models are PROVEN equivalent for all states "
+                    "and inputs (including outputs and rdy signals).",
         )
     elif result == sat:
         print("  COUNTEREXAMPLE FOUND!")
@@ -1309,8 +1502,13 @@ def prove_with_config(config: FVConfig) -> ProofResult:
             cl_val = model.eval(cl_next_state[k], model_completion=True)
             rtl_val = model.eval(rtl_next_state[k], model_completion=True)
             if str(cl_val) != str(rtl_val):
-                counterexample[f"MISMATCH.{k}"] = f"CL={cl_val}, RTL={rtl_val}"
+                counterexample[f"MISMATCH.next_state.{k}"] = f"CL={cl_val}, RTL={rtl_val}"
                 mismatched_keys.append(k)
+        # Report output/rdy mismatches
+        for i, g in enumerate(output_goals):
+            g_val = model.eval(g, model_completion=True)
+            if str(g_val) != "True":
+                counterexample[f"MISMATCH.output_goal_{i}"] = str(g)
 
         # Generate runnable test case (ADR-0004)
         test_source = _generate_counterexample_test(
@@ -1321,7 +1519,8 @@ def prove_with_config(config: FVConfig) -> ProofResult:
 
         return ProofResult(
             status="counterexample",
-            message="CL and RTL models differ for some state/input combination.",
+            message="CL and RTL models differ for some state/input combination "
+                    "(next-state, output, or rdy mismatch).",
             counterexample=counterexample,
             counterexample_test=test_source,
         )

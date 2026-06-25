@@ -267,6 +267,134 @@ CONFIG = {
         },
         ],
 
+    # Output mappings (ADR-0006): CL method return values ↔ RTL output signals.
+    # Output and rdy equivalence are proof GOALS (negated and checked),
+    # not assumptions.  Only val consistency is an assumption.
+    # For cfg_num_threads=1, all per-thread arrays collapse to [0].
+    "output_mappings": [
+        # alloc returns an int (the allocated index) — scalar return
+        {
+            "cl_method": "alloc",
+            "return_fields": {
+                "_return": "alloc_out_idx_0",
+            },
+            "rtl_rdy": "alloc_recv_0_rdy",
+            # alloc_out_valid mirrors alloc_recv_0_rdy — covered by rdy goal
+        },
+        # push_back returns an int (the allocated index) — scalar return
+        {
+            "cl_method": "push_back",
+            "return_fields": {
+                "_return": "push_back_out_idx_0",
+            },
+            "rtl_rdy": "push_back_recv_0_rdy",
+        },
+        # release_head — void method, only rdy
+        {
+            "cl_method": "release_head",
+            "return_fields": {},
+            "rtl_rdy": "release_head_recv_0_rdy",
+        },
+        # write_entry — void method, always-ready (rdy=lambda: True)
+        # The RTL drives write_entry_recv_0_rdy to active (always 1 for slot 0)
+        {
+            "cl_method": "write_entry",
+            "return_fields": {},
+            "rtl_rdy": "write_entry_recv_0_rdy",
+        },
+        # pop_front — void method, only rdy
+        {
+            "cl_method": "pop_front",
+            "return_fields": {},
+            "rtl_rdy": "pop_front_recv_0_rdy",
+        },
+        # clear — void method, only rdy
+        {
+            "cl_method": "clear",
+            "return_fields": {},
+            "rtl_rdy": "clear_recv_0_rdy",
+        },
+        # reset_storage — void method, only rdy
+        {
+            "cl_method": "reset_storage",
+            "return_fields": {},
+            "rtl_rdy": "reset_recv_0_rdy",
+        },
+        # is_full returns bool — scalar return
+        {
+            "cl_method": "is_full",
+            "return_fields": {
+                "_return": "is_full_out",
+            },
+            # No rdy — always-available combinational read
+        },
+        # is_empty returns bool — scalar return
+        {
+            "cl_method": "is_empty",
+            "return_fields": {
+                "_return": "is_empty_out_0",
+            },
+            "method_args": {"tid": 0},  # cfg_num_threads=1 → tid always 0
+        },
+        # head returns int — scalar return
+        {
+            "cl_method": "head",
+            "return_fields": {
+                "_return": "head_out_0",
+            },
+            "method_args": {"tid": 0},
+        },
+        # tail returns int — scalar return
+        {
+            "cl_method": "tail",
+            "return_fields": {
+                "_return": "tail_out_0",
+            },
+            "method_args": {"tid": 0},
+        },
+        # free_head returns int — scalar return
+        {
+            "cl_method": "free_head",
+            "return_fields": {
+                "_return": "free_head_out",
+            },
+        },
+        # count returns int — scalar return (FTQ mode only)
+        {
+            "cl_method": "count",
+            "return_fields": {
+                "_return": "count_out_0",
+            },
+            "method_args": {"tid": 0},
+        },
+        # get_oldest returns entry data — maps to get_oldest_data[0] (Bits[entry_nbits])
+        # Note: CL returns the entry dict; we compare the "data" field of the entry
+        # to the RTL get_oldest_data[0] OutPort.  The CL return is a dict, so we
+        # use the "data" key as the return field.
+        {
+            "cl_method": "get_oldest",
+            "return_fields": {
+                "data": "get_oldest_data_0",
+            },
+            "method_args": {"tid": 0},
+            # Also verify get_oldest_valid mirrors CL's "is not None" semantics
+            # (CL returns None when empty, RTL drives get_oldest_valid to 0)
+        },
+        # next_ptr returns int — maps to next_ptr_resp (RTL uses index input)
+        # The CL method takes idx as a runtime argument; the RTL reads
+        # next_ptr_req to index the array.  We map the CL idx argument
+        # to the shared input next_ptr_req.
+        {
+            "cl_method": "next_ptr",
+            "return_fields": {
+                "_return": "next_ptr_resp",
+            },
+            "method_args": {
+                "idx": "write_idx",  # reuse write_idx as the index input
+            },
+        },
+    ],
+
     # Extra RTL state not in CL (pipeline registers, etc.)
     "extra_rtl_state": [],
 

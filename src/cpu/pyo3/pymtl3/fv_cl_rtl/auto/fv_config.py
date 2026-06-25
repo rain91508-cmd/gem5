@@ -65,6 +65,30 @@ class InputMapping:
 
 
 @dataclass
+class OutputMapping:
+    """Mapping between CL CalleeIfcCL method return values and RTL output signals.
+
+    Used by the output equivalence proof (ADR-0006) to build goals:
+      - return_fields:  CL return field → RTL output signal name
+        (use "_return" for scalar returns — int/bool)
+      - rtl_val:  optional SendIfcRTL.val output name (verified as a goal)
+      - rtl_rdy:  optional RecvIfcRTL.rdy output name (the module-driven
+        ready on the input side — verified as a goal)
+
+    Consumer-driven `send.rdy` is NOT mapped here — it is a free Z3 input.
+    """
+    cl_method: str                       # CL CalleeIfcCL method name
+    return_fields: Dict[str, str]        # CL return field → RTL signal name
+    rtl_val: Optional[str] = None        # SendIfcRTL.val output name (optional)
+    rtl_rdy: Optional[str] = None        # RecvIfcRTL.rdy output name (optional)
+    # Optional: method_args maps a method parameter name to a shared input
+    # variable name.  Used for methods that take runtime arguments (e.g.,
+    # get_by_index(idx)).  The named input variable is injected as the
+    # method argument when translating the CL method body to Z3.
+    method_args: Dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class FVConfig:
     """Formal verification configuration.
 
@@ -86,6 +110,10 @@ class FVConfig:
 
     # Input mappings (CL method → RTL signals)
     input_mappings: List[InputMapping]
+
+    # Output mappings (CL method return values → RTL output signals)
+    # Used by the output equivalence proof (ADR-0006).
+    output_mappings: List[OutputMapping] = field(default_factory=list)
 
     # Z3 solver timeout (ms)
     timeout_ms: int = 30000
@@ -136,6 +164,9 @@ class FVConfig:
         input_mappings = [
             InputMapping(**im) for im in d.get("input_mappings", [])
         ]
+        output_mappings = [
+            OutputMapping(**om) for om in d.get("output_mappings", [])
+        ]
         return cls(
             cl_class_path=d["cl_class_path"],
             rtl_class_path=d["rtl_class_path"],
@@ -143,6 +174,7 @@ class FVConfig:
             state_mappings=state_mappings,
             array_specs=array_specs,
             input_mappings=input_mappings,
+            output_mappings=output_mappings,
             timeout_ms=d.get("timeout_ms", 30000),
             transition_func_path=d.get("transition_func_path"),
             extra_rtl_state=d.get("extra_rtl_state", []),

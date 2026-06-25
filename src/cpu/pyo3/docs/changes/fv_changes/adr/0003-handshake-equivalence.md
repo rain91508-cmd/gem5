@@ -1,7 +1,8 @@
 # ADR-0003: Handshake Equivalence in Formal Proof
 
 **Date:** 2026-06-24
-**Status:** Accepted
+**Status:** Superseded by ADR-0006
+**Superseded by:** [ADR-0006: Output and Handshake Verification as Proof Goals](./0006-output-verification-as-goal.md)
 
 ## Context
 
