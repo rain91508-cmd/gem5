@@ -47,3 +47,11 @@ The proof only compares fields that both models produce. Pipeline registers are 
 - **Positive**: The CL model remains the single source of truth for timing. If the RTL pipeline adds latency beyond what CL models, the proof will catch it (the shared state will diverge).
 - **Negative**: The proof does not verify that pipeline registers themselves are correct (e.g., that a skid buffer correctly holds data during stall). This is acceptable because pipeline registers are simple (they just latch data) and their correctness is verified by the fact that the shared state matches — if a pipeline register corrupted data, the shared output state would diverge.
 - **Negative**: If the CL model does NOT capture correct cycle timing (e.g., it produces output 1 cycle early), the proof will pass but the RTL will have wrong timing relative to the spec. This is a CL modeling issue, not a verification issue — the CL model must be correct first.
+
+### Exception: Redundant RTL Flags (ADR-0008)
+
+The "no new machinery" decision covers **pipeline registers** (informationally equivalent to CL state, just delayed) but does NOT cover **redundant flags** — RTL state that is a *function* of shared state (e.g., `s.valid_dirty == any(entries[i].valid)`). Redundant flags are excluded by `common_keys` (they have no CL counterpart), so their correctness is never checked by the base proof.
+
+If a redundant flag drifts from its defining function (e.g., `valid_dirty` is `False` but some `entries[i].valid` is `True`), the base proof still passes — the flag is invisible to `common_keys`.
+
+To close this gap, FVConfig supports a `redundant_state_invariants` field (ADR-0008) that declares the flag's defining function and verifies it as a proof GOAL (negated). This is a narrow exception to "no new machinery" — it adds a declarative config field, not new prover architecture. See ADR-0008 for the design.

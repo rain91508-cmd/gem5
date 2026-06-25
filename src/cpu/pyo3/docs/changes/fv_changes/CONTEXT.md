@@ -32,6 +32,14 @@
 
 - **Counterexample**: When Z3 finds `sat`, the solver model is extracted. The counterexample includes: input values, pre-state values (CL and RTL), and mismatched next-state fields with both CL and RTL values. The goal is to produce a runnable Python test case from this model.
 
+- **Redundant state invariant**: A proof GOAL (negated) asserting that a redundant RTL flag equals its defining function of shared state (e.g., `valid_dirty == any(entries[i].valid)`). Declared in FVConfig's `redundant_state_invariants` field. Distinct from `state_invariant` (an antecedent on the pre-state) — this is a goal because the flag's correctness must be verified, not assumed. Without this, `common_keys` intersection would exclude the redundant flag and its drift from the defining function would go uncaught. See ADR-0008.
+
+- **CL assert lifting**: Translating CL `assert` statements into Z3 constraints. Semantics are context-dependent (ADR-0007): asserts in `@update_ff` become transition-preservation GOALS (prove the assert holds on the next state); asserts in `@update_once`/callees become state-invariant antecedents (assume the assert holds for the current state, narrowing the proof space to reachable states). This generalizes the declarative `state_invariants` mechanism (ADR-0001) to inline-declared invariants in CL source.
+
+- **Transition preservation goal**: A proof goal (negated) asserting that an `@update_ff` assert holds on the next state after the transition. Distinct from `state_invariant` (an antecedent on the pre-state) and `redundant state invariant` (a goal on a redundant flag's defining function). Verifies that the CL model's post-conditions are preserved by every transition. See ADR-0007.
+
+- **Level 1 skeleton generator**: A CLI tool (`fv_cl_rtl generate-skeleton`) that emits a per-module `prove_<module>.py` template with pre-filled state/schema boilerplate derived from FVConfig. The lowest-automation tier — used when `--fv-strict` fails or CL is too complex for `cl_to_z3.py` to translate automatically. Distinct from Level 2 (`prove_equivalence()` auto/manual mode) and Level 3 (`prove_with_config()` full automation).
+
 ## Key Design Decisions
 
 - **Pipeline verification needs no new machinery**: The existing `common_keys` intersection in `prove_with_config()` already excludes extra RTL pipeline registers from the equivalence check. CL models already capture cycle timing. The only requirement is that the FVConfig correctly maps shared state fields. See ADR-0002.
@@ -45,3 +53,11 @@
 - **Output verification is config-driven via `output_mappings`**: Rather than special-casing each module's outputs, the FVConfig declares a list of `OutputMapping` entries pairing CL method return fields to RTL output signal names. The prover builds Z3 goals from these declarations, mirroring the declarative pattern of `input_mappings` and `state_invariants`. See ADR-0006.
 
 - **CL method return values are translated by generalizing the existing visitor**: `translate_cl_method_to_z3` reuses `CLToZ3Visitor` with `_eliminate_returns` for multi-branch returns, inlines helpers from `helper_asts`, and fixes `_resolve_dataclass_constructor` to infer field names from kwargs (rather than hardcoding the "entries" array spec). This avoids per-module hand-written Z3 expressions. See ADR-0006.
+
+- **CL asserts are lifted with context-dependent semantics**: Asserts in `@update_ff` become transition-preservation goals (prove the assert holds on the next state); asserts in `@update_once`/callees become state-invariant antecedents (narrow the proof space to reachable states). This matches how asserts are actually used: `@update_ff` asserts check post-conditions of state transitions; `@update_once`/callee asserts check pre-conditions/invariants of the current state. See ADR-0007.
+
+- **Redundant RTL flags are verified as proof goals**: ADR-0002's "no new machinery" decision covers pipeline registers (informationally equivalent, auto-excluded by `common_keys`) but NOT redundant flags (functionally derived). Redundant flags are declared in FVConfig's `redundant_state_invariants` field and verified as negated goals — if the flag drifts from its defining function, the proof surfaces a counterexample. See ADR-0008.
+
+- **Level 1 skeleton generator derives from FVConfig, not from CL/RTL analysis**: The skeleton generator (`fv_cl_rtl generate-skeleton --config <path>`) emits a per-module `prove_<module>.py` template with pre-filled state/schema boilerplate. It is a pure function `FVConfig -> str` — it does not import or elaborate the CL/RTL models, so it remains usable as an escape hatch for modules that fail `--fv-strict` or whose CL is too complex for `cl_to_z3.py`. This is consistent with the config-driven pattern of the rest of the tool (ADR-0001, ADR-0006, ADR-0008) and avoids re-analysis. See ADR-0009.
+
+- **Complex rdy/return functions must be simplified, not escaped**: ADR-0006 originally referenced an `rdy_expr` escape hatch (per ADR-0003) for when `cl_to_z3.py` cannot translate a CL rdy/return function. This escape hatch was never implemented and is removed. The fv-strict philosophy is that CL models must be mechanically translatable — if `cl_to_z3.py` fails, the right fix is to improve the translator or simplify the CL model, not add hand-written Z3 expression strings.

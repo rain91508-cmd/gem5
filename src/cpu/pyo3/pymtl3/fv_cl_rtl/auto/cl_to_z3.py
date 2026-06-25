@@ -487,7 +487,8 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
 
     def __init__(self, state_vars, input_vars, config_params,
                  helper_asts=None, array_specs=None, field_widths=None,
-                 pending_mappings=None, scalar_mappings=None):
+                 pending_mappings=None, scalar_mappings=None,
+                 lift_cl_asserts=True):
         super().__init__(state_vars, input_vars, config_params, helper_asts,
                          array_specs=array_specs, field_widths=field_widths)
         # Return/break tracking for helper inlining
@@ -501,6 +502,14 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         # (used by translate_cl_method_to_z3 for output equivalence —
         # side effects on pending buffers don't affect the return value).
         self._translating_method = False
+        # CL assert lifting (ADR-0007).  Context tracks which function the
+        # visitor is currently translating so visit_Assert can classify
+        # each assert as an antecedent (@update_once/callee) or a goal
+        # (@update_ff).  Collections hold (ast.Assert, z3_expr) pairs.
+        self._lift_cl_asserts = lift_cl_asserts
+        self._current_context = "update_once"  # default: assume invariant
+        self.cl_asserts_antecedents = []  # @update_once/callee asserts
+        self.cl_asserts_goals = []        # @update_ff asserts
         self._build_flat_vars()
 
     # --------------------------------------------------
@@ -1642,6 +1651,51 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         updates.  We resolve the call so the side effect is recorded.
         """
         self._resolve_expr(node.value)
+
+    def visit_Assert(self, node: ast.Assert):
+        """Lift CL `assert` statements into Z3 constraints (ADR-0007).
+
+        Context-dependent semantics based on ``_current_context``:
+          - ``"update_ff"``: assert is a transition post-condition on the
+            next state → recorded in ``cl_asserts_goals`` (verified by
+            the prover as a negated goal).
+          - ``"update_once"`` / ``"callee"``: assert is a state invariant
+            on the current state → recorded in ``cl_asserts_antecedents``
+            (added to the solver as an assumption).
+
+        When ``_lift_cl_asserts`` is False, asserts are silently ignored
+        (pre-ADR-0007 behavior).  When the assert's test expression
+        cannot be translated (raises NotImplementedError), a warning is
+        printed and the assert is skipped — this keeps translation
+        resilient to asserts that reference unsupported constructs.
+        """
+        if not self._lift_cl_asserts:
+            return
+        try:
+            test_expr = self._resolve_expr(node.test)
+        except (NotImplementedError, ValueError, AttributeError) as e:
+            import ast as _ast
+            try:
+                src = _ast.unparse(node.test)
+            except Exception:
+                src = "<unparseable>"
+            print(f"  WARNING: CL assert lifting skipped (unsupported "
+                  f"expression '{src}'): {e}")
+            return
+        # Coerce BitVec to Bool: a non-zero BitVec is "true" for assert
+        # purposes (CL asserts typically use boolean comparisons, but
+        # some use bare integers like `assert s.count`).
+        if (hasattr(test_expr, "sort") and test_expr.sort().name() == "bv"):
+            from z3 import BitVecVal
+            test_expr = test_expr != BitVecVal(0, test_expr.sort().size())
+        elif not hasattr(test_expr, "sort"):
+            # Python bool/int — wrap as BoolVal
+            test_expr = BoolVal(bool(test_expr))
+        # Record in the context-appropriate collection.
+        if self._current_context == "update_ff":
+            self.cl_asserts_goals.append((node, test_expr))
+        else:
+            self.cl_asserts_antecedents.append((node, test_expr))
 
     def _coerce_value(self, value):
         """Coerce Python None/bool/int to Z3 values for next_state storage."""
@@ -2920,7 +2974,8 @@ def translate_cl_to_z3(analysis: CLAnalysis, state_vars: Dict[str, Any],
                        array_specs: Optional[Dict[str, Any]] = None,
                        field_widths: Optional[Dict[str, int]] = None,
                        pending_mappings: Optional[Dict[str, Dict[str, Any]]] = None,
-                       scalar_mappings: Optional[Dict[str, Dict[int, str]]] = None) -> Dict[str, Any]:
+                       scalar_mappings: Optional[Dict[str, Dict[int, str]]] = None,
+                       lift_cl_asserts: bool = True) -> Tuple[Dict[str, Any], List[Any], List[Any]]:
     """Translate the CL model's effective transition to Z3.
 
     The CL model's effective transition per cycle is:
@@ -2949,6 +3004,16 @@ def translate_cl_to_z3(analysis: CLAnalysis, state_vars: Dict[str, Any],
     to update_ff input. In the Z3 encoding, _next_entries maps to the same
     flat vars as entries (since _next_* is a copy of state_* that gets
     modified by update_once and then committed by update_ff).
+
+    Returns:
+        (next_state, cl_asserts_antecedents, cl_asserts_goals) where:
+          - next_state: dict of state_name → Z3 next-state expression
+          - cl_asserts_antecedents: list of (ast.Assert, z3_bool) for asserts
+            in @update_once/callee contexts — assumed true of current state
+            (ADR-0007).  Empty list when lift_cl_asserts=False.
+          - cl_asserts_goals: list of (ast.Assert, z3_bool) for asserts in
+            @update_ff context — verified true of next state (ADR-0007).
+            Empty list when lift_cl_asserts=False.
     """
     if analysis.update_ff_ast is None:
         raise ValueError("No @update_ff block found in CL model")
@@ -3020,6 +3085,7 @@ def translate_cl_to_z3(analysis: CLAnalysis, state_vars: Dict[str, Any],
         field_widths=field_widths,
         pending_mappings=pending_mappings or {},
         scalar_mappings=scalar_mappings or {},
+        lift_cl_asserts=lift_cl_asserts,
     )
     if dbg:
         print("  [CL translate] visitor created")
@@ -3032,7 +3098,9 @@ def translate_cl_to_z3(analysis: CLAnalysis, state_vars: Dict[str, Any],
 
     # ============================================================
     # Phase 1: Translate @update_once → compute _next_* from state + pending
+    # Context: "update_once" — asserts here are state invariants (antecedents)
     # ============================================================
+    visitor._current_context = "update_once"
     if analysis.update_once_asts:
         if dbg:
             print(f"  [CL translate] Phase 1: {len(analysis.update_once_asts)} update_once block(s)")
@@ -3053,7 +3121,9 @@ def translate_cl_to_z3(analysis: CLAnalysis, state_vars: Dict[str, Any],
 
     # ============================================================
     # Phase 2: Translate @update_ff → commit _next_* → state'
+    # Context: "update_ff" — asserts here are transition post-conditions (goals)
     # ============================================================
+    visitor._current_context = "update_ff"
     if dbg:
         print("  [CL translate] Phase 2: update_ff")
     update_ff_body = visitor._eliminate_returns(analysis.update_ff_ast.body)
@@ -3070,7 +3140,11 @@ def translate_cl_to_z3(analysis: CLAnalysis, state_vars: Dict[str, Any],
     if dbg:
         print("  [CL translate] Phase 2 done")
 
-    return visitor.next_state
+    return (
+        visitor.next_state,
+        visitor.cl_asserts_antecedents,
+        visitor.cl_asserts_goals,
+    )
 
 
 def _strip_reset_branch(stmts: List[ast.stmt]) -> List[ast.stmt]:
@@ -3152,7 +3226,10 @@ def analyze_and_translate_cl(model_class):
 
     # Translate @update_ff to Z3
     try:
-        next_state = translate_cl_to_z3(analysis, state_vars, input_vars)
+        # translate_cl_to_z3 now returns (next_state, antecedents, goals);
+        # this convenience wrapper discards the lifted asserts (callers
+        # who need them should call translate_cl_to_z3 directly).
+        next_state, _, _ = translate_cl_to_z3(analysis, state_vars, input_vars)
     except NotImplementedError as e:
         print(f"Warning: CL→Z3 translation incomplete: {e}", file=sys.stderr)
         print("Falling back to manual transition function.", file=sys.stderr)

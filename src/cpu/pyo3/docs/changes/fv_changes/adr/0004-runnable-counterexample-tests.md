@@ -92,3 +92,12 @@ def test_counterexample():
 - **Positive**: The test is self-documenting — it shows exactly what inputs and state produce the mismatch.
 - **Negative**: The generated test may not be directly runnable if the CL model's state is not directly settable (e.g., computed properties, private attributes). This is a limitation of the CL model's Python API, not the counterexample generator. The raw counterexample dict remains available as fallback.
 - **Negative**: For models with large state (hundreds of fields), the generated test will be verbose. A `--compact` flag could elide fields that match.
+
+### Limitation: Directly-Settable State Requirement
+
+The generated test sets CL state via direct attribute assignment (e.g., `cl.entries[0][0].valid = False`) and RTL state via `@=` (e.g., `rtl.entries[0][0].valid @= True`). This requires:
+
+1. **CL state attributes are settable** — not computed properties, not read-only descriptors. CL models that derive state from other state (e.g., `count = len(entries)`) cannot be directly set.
+2. **RTL state signals are assignable** — the RTL model must expose its state registers as assignable signals (standard PyMTL3 RTL pattern via `@=`).
+
+If either condition fails, the generated test will raise an `AttributeError` or `TypeError` at runtime. In this case, the user falls back to the raw counterexample dict (preserved as comments in the test file) and manually reconstructs the state-setting logic. The test generator detects common failure patterns (e.g., `property` objects, `@cached_property`) and emits a warning comment, but does not attempt to work around them — the CL model's API design is the user's responsibility.

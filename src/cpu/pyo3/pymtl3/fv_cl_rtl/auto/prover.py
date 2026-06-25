@@ -1014,6 +1014,257 @@ _DECLARATIVE_INVARIANT_BUILDERS = {
 
 
 # ============================================================
+# Redundant state invariants (ADR-0008)
+#
+# These are proof GOALS (negated and checked by the solver), not
+# antecedents.  Each entry declares a redundant RTL flag and the Z3
+# expression it should equal as a function of shared state.  The prover
+# builds `rtl_next[flag] == defining_expr(shared_state)` and adds its
+# negation to the goal disjunction — if sat, the counterexample shows
+# the flag's RTL value and the expected value, making drift visible.
+# ============================================================
+
+def _resolve_redundant_array_spec(
+    array_name: str, config: FVConfig,
+) -> Optional[ArraySpec]:
+    """Look up an ArraySpec by cl_name or rtl_name (or either stripped of '_')."""
+    for aspec in config.array_specs:
+        if aspec.cl_name == array_name or aspec.rtl_name == array_name:
+            return aspec
+        if aspec.cl_name.lstrip("_") == array_name.lstrip("_"):
+            return aspec
+        if aspec.rtl_name.lstrip("_") == array_name.lstrip("_"):
+            return aspec
+    return None
+
+
+def _collect_array_field_terms(
+    state_vars: Dict[str, Any], aspec: ArraySpec, field_name: str,
+) -> List[Any]:
+    """Collect the Z3 terms for every (i,j) element's `field_name` of `aspec`.
+
+    Uses ArraySpec.flat_name to match the convention used to flatten the
+    array into Z3 variables.  Returns only the terms actually present in
+    `state_vars` (skips missing keys silently — callers decide whether
+    an empty list is an error).
+    """
+    terms = []
+    for i in range(aspec.dim1):
+        for j in range(aspec.dim2):
+            flat = aspec.flat_name(i, j, field_name)
+            var = state_vars.get(flat)
+            if var is not None:
+                terms.append(var)
+    return terms
+
+
+def _build_redundant_any_valid(
+    state_vars: Dict[str, Any], config: FVConfig, spec: Dict[str, Any],
+) -> Any:
+    """Build Z3 expr: Or(arr[i][j].field for all elements).
+
+    The redundant flag should equal this OR-reduction.  Used for flags
+    like `valid_dirty == any(entries[i].valid)`.
+
+    Declaration format:
+        {"rtl_signal": "valid_dirty", "defining_expr": "any_valid",
+         "array": "_state_entries", "field": "valid"}
+    """
+    array_name = spec.get("array", "")
+    field_name = spec.get("field", "valid")
+    aspec = _resolve_redundant_array_spec(array_name, config)
+    if aspec is None:
+        print(f"  WARNING: redundant_state_invariants: array '{array_name}' "
+              f"not found in config.array_specs")
+        return BoolVal(False)
+    terms = _collect_array_field_terms(state_vars, aspec, field_name)
+    if not terms:
+        print(f"  WARNING: redundant_state_invariants: no state vars found "
+              f"for array '{array_name}' field '{field_name}'")
+        return BoolVal(False)
+    return Or(*terms)
+
+
+def _build_redundant_all_valid(
+    state_vars: Dict[str, Any], config: FVConfig, spec: Dict[str, Any],
+) -> Any:
+    """Build Z3 expr: And(arr[i][j].field for all elements).
+
+    The redundant flag should equal this AND-reduction.  Used for flags
+    like `all_valid == all(entries[i].valid)`.
+
+    Declaration format:
+        {"rtl_signal": "all_valid", "defining_expr": "all_valid",
+         "array": "_state_entries", "field": "valid"}
+    """
+    array_name = spec.get("array", "")
+    field_name = spec.get("field", "valid")
+    aspec = _resolve_redundant_array_spec(array_name, config)
+    if aspec is None:
+        print(f"  WARNING: redundant_state_invariants: array '{array_name}' "
+              f"not found in config.array_specs")
+        return BoolVal(False)
+    terms = _collect_array_field_terms(state_vars, aspec, field_name)
+    if not terms:
+        print(f"  WARNING: redundant_state_invariants: no state vars found "
+              f"for array '{array_name}' field '{field_name}'")
+        return BoolVal(False)
+    return And(*terms)
+
+
+def _build_redundant_count_eq(
+    state_vars: Dict[str, Any], config: FVConfig, spec: Dict[str, Any],
+) -> Any:
+    """Build Z3 expr: (count of arr[i][j].field == constant).
+
+    The redundant flag (Bool) should be True iff the number of array
+    elements whose `field` is True equals `constant`.  Used for flags
+    like `is_full == (count == cfg_depth)`.
+
+    Declaration format:
+        {"rtl_signal": "is_full", "defining_expr": "count_eq",
+         "array": "_state_entries", "field": "valid",
+         "constant": "cfg_depth"}    # int or config param name
+
+    The count is computed as a Z3 Int (sum of If(field, 1, 0)) and
+    compared to the constant; the result is a Bool, matching a 1-bit
+    redundant flag.
+    """
+    from z3 import If, Int, Sum
+
+    array_name = spec.get("array", "")
+    field_name = spec.get("field", "valid")
+    constant_spec = spec.get("constant", 0)
+    aspec = _resolve_redundant_array_spec(array_name, config)
+    if aspec is None:
+        print(f"  WARNING: redundant_state_invariants: array '{array_name}' "
+              f"not found in config.array_specs")
+        return BoolVal(False)
+    terms = _collect_array_field_terms(state_vars, aspec, field_name)
+    if not terms:
+        print(f"  WARNING: redundant_state_invariants: no state vars found "
+              f"for array '{array_name}' field '{field_name}'")
+        return BoolVal(False)
+    # Resolve constant: either an int or a config param name (string).
+    if isinstance(constant_spec, str):
+        constant = config.params.get(constant_spec, 0)
+    else:
+        constant = constant_spec
+    count_expr = Sum([If(t, 1, 0) for t in terms])
+    return count_expr == constant
+
+
+def _build_redundant_range_eq(
+    state_vars: Dict[str, Any], config: FVConfig, spec: Dict[str, Any],
+) -> Any:
+    """Build Z3 expr: (min <= scalar_field < max).
+
+    The redundant flag (Bool) should be True iff a scalar shared-state
+    field lies in [min, max).  Used for flags like
+    `head_in_range == (0 <= head < cfg_depth)`.
+
+    Declaration format:
+        {"rtl_signal": "head_in_range", "defining_expr": "range_eq",
+         "field": "_state_head_0",          # flat Z3 name of the scalar
+         "min": 0, "max": "cfg_depth"}      # int or config param name
+
+    `min` defaults to 0; `max` may be an int or a config param name.
+    """
+    from z3 import BitVecVal, And, ULT, UGE
+
+    field_name = spec.get("field", "")
+    min_spec = spec.get("min", 0)
+    max_spec = spec.get("max", 0)
+    var = state_vars.get(field_name)
+    if var is None:
+        print(f"  WARNING: redundant_state_invariants: field '{field_name}' "
+              f"not found in shared state")
+        return BoolVal(False)
+    min_val = (config.params.get(min_spec, 0)
+               if isinstance(min_spec, str) else min_spec)
+    max_val = (config.params.get(max_spec, 0)
+               if isinstance(max_spec, str) else max_spec)
+    return And(
+        UGE(var, BitVecVal(min_val, var.size())),
+        ULT(var, BitVecVal(max_val, var.size())),
+    )
+
+
+# Dispatch table for redundant-flag defining-function builders.
+_REDUNDANT_FLAG_BUILDERS = {
+    "any_valid": _build_redundant_any_valid,
+    "all_valid": _build_redundant_all_valid,
+    "count_eq": _build_redundant_count_eq,
+    "range_eq": _build_redundant_range_eq,
+}
+
+
+def _build_redundant_state_goals(
+    shared_state: Dict[str, Any],
+    rtl_next_state: Dict[str, Any],
+    config: FVConfig,
+) -> List[Tuple[Dict[str, Any], Any]]:
+    """Build redundant-flag proof GOALS (ADR-0008).
+
+    For each entry in ``config.redundant_state_invariants``:
+      - Look up the builder by ``defining_expr``.
+      - Build the expected value expression from ``shared_state``.
+      - Build the goal ``rtl_next_state[rtl_signal] == expected``.
+
+    Returns a list of (spec, goal_expr) pairs so callers can correlate
+    diagnostics with the original declaration (entries may be skipped
+    if the ``rtl_signal`` is missing from ``rtl_next_state``).
+
+    Raises ValueError if a builder name is unknown.  Emits a warning
+    and skips the entry if the ``rtl_signal`` is not found in
+    ``rtl_next_state`` (the flag is RTL-only; if the translator did not
+    surface it, we cannot verify it).
+    """
+    pairs: List[Tuple[Dict[str, Any], Any]] = []
+    for spec in config.redundant_state_invariants:
+        rtl_signal = spec.get("rtl_signal", "")
+        defining_expr = spec.get("defining_expr", "")
+        builder = _REDUNDANT_FLAG_BUILDERS.get(defining_expr)
+        if builder is None:
+            raise ValueError(
+                f"Unknown redundant_state_invariants defining_expr "
+                f"'{defining_expr}' (rtl_signal='{rtl_signal}'). "
+                f"Supported: {list(_REDUNDANT_FLAG_BUILDERS.keys())}"
+            )
+        expected = builder(shared_state, config, spec)
+        rtl_actual = rtl_next_state.get(rtl_signal)
+        if rtl_actual is None:
+            print(f"  WARNING: redundant_state_invariants: rtl_signal "
+                  f"'{rtl_signal}' not found in rtl_next_state "
+                  f"(available keys: {sorted(rtl_next_state.keys())[:10]}...). "
+                  f"Skipping this goal.")
+            continue
+        # Coerce Bool expected to match a 1-bit BitVec flag if needed.
+        # RTL flags are typically Bits1; expected may be a Z3 Bool from Or/And.
+        # Z3 sort names: BitVec → "bv", Bool → "Bool" (capitalized).
+        if (hasattr(rtl_actual, "sort") and rtl_actual.sort().name() == "bv"
+                and not hasattr(expected, "sort")):
+            # expected is a Python bool — wrap it.
+            expected = BoolVal(expected)
+        if (hasattr(rtl_actual, "sort") and hasattr(expected, "sort")
+                and rtl_actual.sort().name() == "bv"
+                and expected.sort().name() == "Bool"):
+            # rtl flag is Bits1, expected is Bool — compare via != 0
+            from z3 import BitVecVal
+            zero = BitVecVal(0, rtl_actual.sort().size())
+            pairs.append((spec, (rtl_actual != zero) == expected))
+        elif (hasattr(rtl_actual, "sort") and hasattr(expected, "sort")
+                and rtl_actual.sort().name() == "Bool"
+                and expected.sort().name() == "bv"):
+            from z3 import BitVecVal
+            zero = BitVecVal(0, expected.sort().size())
+            pairs.append((spec, rtl_actual == (expected != zero)))
+        else:
+            pairs.append((spec, rtl_actual == expected))
+    return pairs
+
+
+# ============================================================
 # Pre-proof gates
 # ============================================================
 
@@ -1320,12 +1571,15 @@ def prove_with_config(config: FVConfig) -> ProofResult:
     cl_inputs = shared_inputs
 
     try:
-        cl_next_state = translate_cl_to_z3(
-            cl_analysis, cl_state, cl_inputs,
-            array_specs=config.get_array_spec_dict(),
-            field_widths=config.get_field_widths(),
-            pending_mappings=config.pending_mappings,
-            scalar_mappings=config.scalar_mappings,
+        cl_next_state, cl_asserts_antecedents, cl_asserts_goals = (
+            translate_cl_to_z3(
+                cl_analysis, cl_state, cl_inputs,
+                array_specs=config.get_array_spec_dict(),
+                field_widths=config.get_field_widths(),
+                pending_mappings=config.pending_mappings,
+                scalar_mappings=config.scalar_mappings,
+                lift_cl_asserts=config.lift_cl_asserts,
+            )
         )
     except (NotImplementedError, ValueError, TypeError) as e:
         import traceback
@@ -1340,6 +1594,11 @@ def prove_with_config(config: FVConfig) -> ProofResult:
             message="CL→Z3 translation produced no result.",
         )
     print(f"  CL next-state: {len(cl_next_state)} fields")
+    if cl_asserts_antecedents:
+        print(f"  CL assert antecedents (@update_once/callee): "
+              f"{len(cl_asserts_antecedents)}")
+    if cl_asserts_goals:
+        print(f"  CL assert goals (@update_ff): {len(cl_asserts_goals)}")
 
     # Step 4: Import and translate RTL model to Z3
     print("\nStep 4: Importing and translating RTL model...")
@@ -1452,6 +1711,16 @@ def prove_with_config(config: FVConfig) -> ProofResult:
     if output_assumptions:
         print(f"  Val-consistency assumptions: {len(output_assumptions)} constraints")
 
+    # Redundant state invariants (ADR-0008): proof GOALS, not antecedents.
+    # Each goal is `rtl_next[flag] == defining_expr(shared_state)`.  If the
+    # flag drifts, the solver finds a counterexample showing the mismatch.
+    redundant_goal_pairs = _build_redundant_state_goals(
+        shared_state, rtl_next_state, config,
+    )
+    redundant_goals = [g for _, g in redundant_goal_pairs]
+    if redundant_goals:
+        print(f"  Redundant-flag goals: {len(redundant_goals)} constraints")
+
     print(f"  Coupling invariant: {len(shared_state)} state fields")
     print(f"  Next-state comparison: {len(common_keys)} common fields")
 
@@ -1468,23 +1737,35 @@ def prove_with_config(config: FVConfig) -> ProofResult:
         solver.add(inv)
     for asm in output_assumptions:
         solver.add(asm)
-    # Goal: next-state AND output AND rdy all equivalent.
-    # Negation: Or(next_diff, output_diff, rdy_diff).
-    if output_goals:
-        output_diff = Or(*[Not(g) for g in output_goals])
-        solver.add(Or(next_diff, output_diff))
+    # CL assert antecedents (@update_once/callee asserts — ADR-0007):
+    # these are state invariants assumed true of the current state.
+    for _, ant in cl_asserts_antecedents:
+        solver.add(ant)
+    # Goal: next-state AND output AND rdy AND redundant-flag AND
+    # CL-assert-post-conditions all hold.
+    # Negation: Or(next_diff, ¬output_goal, ¬redundant_goal, ¬cl_assert_goal).
+    cl_assert_goal_exprs = [g for _, g in cl_asserts_goals]
+    goal_negations = (
+        [Not(g) for g in output_goals]
+        + [Not(g) for g in redundant_goals]
+        + [Not(g) for g in cl_assert_goal_exprs]
+    )
+    if goal_negations:
+        solver.add(Or(next_diff, *goal_negations))
     else:
         solver.add(next_diff)
 
     result = solver.check()
 
     if result == unsat:
-        print("  PROVEN: Next states, outputs, and rdy signals are equivalent "
-              "for all states/inputs.")
+        print("  PROVEN: Next states, outputs, rdy signals, redundant "
+              "flags, and CL post-condition asserts are equivalent for "
+              "all states/inputs.")
         return ProofResult(
             status="proven",
             message="CL and RTL models are PROVEN equivalent for all states "
-                    "and inputs (including outputs and rdy signals).",
+                    "and inputs (including outputs, rdy signals, redundant "
+                    "flags, and CL post-condition asserts).",
         )
     elif result == sat:
         print("  COUNTEREXAMPLE FOUND!")
@@ -1509,6 +1790,38 @@ def prove_with_config(config: FVConfig) -> ProofResult:
             g_val = model.eval(g, model_completion=True)
             if str(g_val) != "True":
                 counterexample[f"MISMATCH.output_goal_{i}"] = str(g)
+        # Report redundant-flag drift (ADR-0008)
+        for spec, g in redundant_goal_pairs:
+            g_val = model.eval(g, model_completion=True)
+            if str(g_val) != "True":
+                rtl_sig = spec.get("rtl_signal", "?")
+                desc = spec.get("description", "")
+                rtl_actual = rtl_next_state.get(rtl_sig)
+                rtl_val_str = (
+                    str(model.eval(rtl_actual, model_completion=True))
+                    if rtl_actual is not None else "?"
+                )
+                counterexample[f"MISMATCH.redundant_flag.{rtl_sig}"] = (
+                    f"rtl_next={rtl_val_str}, expected={desc}"
+                )
+        # Report violated CL post-condition asserts (ADR-0007)
+        import ast as _ast
+        for assert_node, g in cl_asserts_goals:
+            g_val = model.eval(g, model_completion=True)
+            if str(g_val) != "True":
+                try:
+                    src = _ast.unparse(assert_node.test)
+                except Exception:
+                    src = "<unparseable>"
+                msg = ""
+                if assert_node.msg is not None:
+                    try:
+                        msg = _ast.unparse(assert_node.msg)
+                    except Exception:
+                        msg = "<unparseable>"
+                counterexample["MISMATCH.cl_assert_goal"] = (
+                    f"assert {src} violated (msg: {msg})"
+                )
 
         # Generate runnable test case (ADR-0004)
         test_source = _generate_counterexample_test(
@@ -1553,6 +1866,74 @@ def _decode_z3_value(val) -> str:
         return s
 
 
+def _decode_z3_value_as_literal(val) -> str:
+    """Decode a Z3 model value to a Python literal expression.
+
+    Like _decode_z3_value but returns a value suitable for embedding in
+    generated Python source (e.g., `0xFF` for an 8-bit BitVec, `True`
+    for a Bool). Used by _generate_counterexample_test.
+    """
+    return _decode_z3_value(val)
+
+
+def _build_flat_name_to_path_maps(
+    config: FVConfig,
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Build maps from flat Z3 state names to CL and RTL attribute paths.
+
+    For scalar state (e.g., "head"), the path is just the name.
+    For 1D array elements (e.g., "free_head_0_ptr" with dim2=1), the
+    path is "free_head[0].ptr".
+    For 2D array elements (e.g., "entries_0_0_valid"), the path is
+    "entries[0][0].valid".
+
+    Returns:
+        (cl_path_map, rtl_path_map) — flat_name → attribute path for
+        CL and RTL respectively. CL uses cl_name (e.g., "_state_entries"),
+        RTL uses rtl_name (e.g., "entries").
+    """
+    cl_paths = {}
+    rtl_paths = {}
+    for sm in config.state_mappings:
+        if sm.is_array and sm.array_spec:
+            # Find the ArraySpec by name
+            aspec = None
+            for a in config.array_specs:
+                if a.cl_name == sm.array_spec or a.rtl_name == sm.array_spec:
+                    aspec = a
+                    break
+            if aspec is None:
+                continue
+            for i in range(aspec.dim1):
+                for j in range(aspec.dim2):
+                    for field_name in aspec.fields:
+                        flat = aspec.flat_name(i, j, field_name)
+                        if aspec.dim2 == 1:
+                            cl_paths[flat] = f"{sm.cl_name}[{i}].{field_name}"
+                            rtl_paths[flat] = f"{sm.rtl_name}[{i}].{field_name}"
+                        else:
+                            cl_paths[flat] = f"{sm.cl_name}[{i}][{j}].{field_name}"
+                            rtl_paths[flat] = f"{sm.rtl_name}[{i}][{j}].{field_name}"
+        else:
+            cl_paths[sm.cl_name] = sm.cl_name
+            rtl_paths[sm.cl_name] = sm.rtl_name
+    return cl_paths, rtl_paths
+
+
+def _build_input_cl_to_rtl_signal_map(
+    config: FVConfig,
+) -> Dict[str, str]:
+    """Build a map from CL input field name → RTL signal name.
+
+    Used to emit `rtl.<signal> @= <value>` lines in the generated test.
+    """
+    cl_to_rtl = {}
+    for im in config.input_mappings:
+        for rtl_sig, cl_field in im.rtl_signals.items():
+            cl_to_rtl[cl_field] = rtl_sig
+    return cl_to_rtl
+
+
 def _generate_counterexample_test(
     model,
     config: FVConfig,
@@ -1570,10 +1951,23 @@ def _generate_counterexample_test(
     pre-state and inputs from the counterexample, runs one cycle, and
     asserts that the mismatched fields match (the assertions will fail,
     demonstrating the bug).
+
+    Per ADR-0004, the generated test emits ACTIVE state-setting and
+    assertion code (not commented-out templates). The raw counterexample
+    values are also preserved in comments for fallback debugging when
+    the CL model's state is not directly settable.
     """
     cl_class_path = config.cl_class_path
     rtl_class_path = config.rtl_class_path
     params = config.params
+    cl_module = cl_class_path.rsplit('.', 1)[0]
+    cl_cls = cl_class_path.rsplit('.', 1)[1]
+    rtl_module = rtl_class_path.rsplit('.', 1)[0]
+    rtl_cls = rtl_class_path.rsplit('.', 1)[1]
+
+    # Build path maps for state and input signals
+    cl_state_paths, rtl_state_paths = _build_flat_name_to_path_maps(config)
+    cl_input_to_rtl = _build_input_cl_to_rtl_signal_map(config)
 
     lines = [
         '"""Auto-generated counterexample test — CL↔RTL mismatch.',
@@ -1582,8 +1976,8 @@ def _generate_counterexample_test(
         '"""',
         "",
         "from pymtl3 import *",
-        f"from {cl_class_path.rsplit('.', 1)[0]} import {cl_class_path.rsplit('.', 1)[1]}",
-        f"from {rtl_class_path.rsplit('.', 1)[0]} import {rtl_class_path.rsplit('.', 1)[1]}",
+        f"from {cl_module} import {cl_cls}",
+        f"from {rtl_module} import {rtl_cls}",
         "",
         "",
         "def test_counterexample():",
@@ -1591,68 +1985,84 @@ def _generate_counterexample_test(
         f"    params = {params}",
         "",
         "    # Instantiate models",
-        f"    cl = {cl_class_path.rsplit('.', 1)[1]}()",
+        f"    cl = {cl_cls}()",
         "    cl.elaborate()",
         "    cl.apply(DefaultPassGroup())",
         "    cl.sim_reset()",
         "",
-        f"    rtl = {rtl_class_path.rsplit('.', 1)[1]}(**params)",
+        f"    rtl = {rtl_cls}(**params)",
         "    rtl.elaborate()",
         "    rtl.apply(DefaultPassGroup())",
         "    rtl.sim_reset()",
         "",
         "    # --- Pre-state (from counterexample) ---",
-        "    # NOTE: Setting internal state directly may require model-specific",
-        "    # accessors. The values below are from the Z3 counterexample model.",
+        "    # NOTE: If a state attribute is not directly settable (computed",
+        "    # property, @cached_property, etc.), the assignment will raise",
+        "    # AttributeError. In that case, fall back to the raw values in",
+        "    # the comments and manually reconstruct the state-setting logic.",
     ]
 
-    # Write state values
+    # Emit CL state-setting lines (active assignments)
+    lines.append("    # CL pre-state:")
     for k in sorted(shared_state.keys()):
         cl_val = model.eval(cl_state[k], model_completion=True)
-        rtl_val = model.eval(rtl_state[k], model_completion=True)
-        cl_decoded = _decode_z3_value(cl_val)
-        rtl_decoded = _decode_z3_value(rtl_val)
-        lines.append(f"    # state.{k}: CL={cl_decoded}, RTL={rtl_decoded}")
+        cl_decoded = _decode_z3_value_as_literal(cl_val)
+        cl_path = cl_state_paths.get(k, k)
+        lines.append(f"    # state.{k}: CL={cl_decoded}")
+        lines.append(f"    cl.{cl_path} = {cl_decoded}")
 
+    # Emit RTL state-setting lines (active @= assignments)
     lines.append("")
-    lines.append("    # --- Inputs (from counterexample) ---")
+    lines.append("    # RTL pre-state:")
+    for k in sorted(shared_state.keys()):
+        rtl_val = model.eval(rtl_state[k], model_completion=True)
+        rtl_decoded = _decode_z3_value_as_literal(rtl_val)
+        rtl_path = rtl_state_paths.get(k, k)
+        lines.append(f"    # state.{k}: RTL={rtl_decoded}")
+        lines.append(f"    rtl.{rtl_path} @= {rtl_decoded}")
 
-    # Write input values
+    # Emit input-setting lines
+    lines.append("")
+    lines.append("    # --- Apply inputs (from counterexample) ---")
     for k in sorted(shared_inputs.keys()):
         val = model.eval(shared_inputs[k], model_completion=True)
-        decoded = _decode_z3_value(val)
+        decoded = _decode_z3_value_as_literal(val)
+        rtl_sig = cl_input_to_rtl.get(k)
         lines.append(f"    # input.{k} = {decoded}")
+        if rtl_sig:
+            lines.append(f"    rtl.{rtl_sig} @= {decoded}")
+        else:
+            lines.append(f"    # (no RTL signal mapping for CL input '{k}')")
 
+    # Emit sim_tick calls
     lines.append("")
-    lines.append("    # --- Apply inputs and tick ---")
-    lines.append("    # (Model-specific input application code goes here)")
-    lines.append("    # cl.<method>(...)")
-    lines.append("    # rtl.<port> @= ...")
-    lines.append("    # cl.sim_tick()")
-    lines.append("    # rtl.sim_tick()")
-    lines.append("")
-    lines.append("    # --- Assert equivalence (these will fail) ---")
+    lines.append("    # --- Advance one cycle ---")
+    lines.append("    cl.sim_tick()")
+    lines.append("    rtl.sim_tick()")
 
-    # Write assertions for mismatched fields
+    # Emit active assertions for mismatched fields
+    lines.append("")
+    lines.append("    # --- Assert equivalence (these will fail, showing the mismatch) ---")
     for k in mismatched_keys[:20]:  # Limit to 20 assertions
         cl_val = model.eval(cl_next_state[k], model_completion=True)
         rtl_val = model.eval(rtl_next_state[k], model_completion=True)
-        cl_decoded = _decode_z3_value(cl_val)
-        rtl_decoded = _decode_z3_value(rtl_val)
+        cl_decoded = _decode_z3_value_as_literal(cl_val)
+        rtl_decoded = _decode_z3_value_as_literal(rtl_val)
+        cl_path = cl_state_paths.get(k, k)
+        rtl_path = rtl_state_paths.get(k, k)
+        lines.append(f"    # MISMATCH {k}: CL={cl_decoded}, RTL={rtl_decoded}")
         lines.append(
-            f'    # MISMATCH {k}: CL={cl_decoded}, RTL={rtl_decoded}'
+            f'    assert cl.{cl_path} == rtl.{rtl_path}, \\'
         )
         lines.append(
-            f'    # assert cl.{k} == rtl.{k}, \\'
-        )
-        lines.append(
-            f'    #     f"MISMATCH {k}: CL={{cl.{k}}}, RTL={{rtl.{k}}}"'
+            f'        f"MISMATCH {k}: CL={{cl.{cl_path}}}, RTL={{rtl.{rtl_path}}}"'
         )
 
     lines.append("")
-    lines.append("    # NOTE: This test is a template. Uncomment and adapt the")
-    lines.append("    # input application and assertion code for your specific model.")
-    lines.append("    # The raw counterexample values are preserved in comments above.")
+    lines.append("    # NOTE: If state-setting assignments above raised AttributeError,")
+    lines.append("    # the CL model's state is not directly settable. Comment out the")
+    lines.append("    # `cl.<path> = <value>` lines and use the raw values in comments")
+    lines.append("    # to manually reconstruct the pre-state via the model's API.")
 
     return "\n".join(lines)
 
@@ -1661,8 +2071,8 @@ def _generate_counterexample_test(
 # CLI Entry Point
 # ============================================================
 
-def main():
-    """CLI entry point for the automated prover.
+def _run_prove_cli(argv):
+    """Existing flag-based proof CLI (backward-compatible).
 
     Two modes:
       1. Config-based:  --config path/to/fv_config.py
@@ -1694,7 +2104,7 @@ def main():
     parser.add_argument("--check-fv-strict", action="store_true",
                         help="Run cl_checker --fv-strict before proving")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     # Add include paths
     for p in args.include_path:
@@ -1776,6 +2186,102 @@ def main():
     print("=" * 60)
 
     return 0 if result.status == "proven" else 1
+
+
+def _run_generate_skeleton_cli(argv):
+    """Level 1 skeleton generator CLI (ADR-0009).
+
+    Emits a per-module ``prove_<module>.py`` template with pre-filled
+    state/schema boilerplate derived from an FVConfig.
+
+    Usage:
+        python -m fv_cl_rtl.auto.prover generate-skeleton \\
+            --config btb_fv_config.py -o prove_btb.py
+    """
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="fv_cl_rtl generate-skeleton",
+        description="Generate a Level 1 proof skeleton (ADR-0009) from an FVConfig",
+    )
+    parser.add_argument("--config", required=True,
+                        help="Path to FV config file")
+    parser.add_argument("-o", "--output", default=None,
+                        help="Output file path (default: prove_<module>.py)")
+    parser.add_argument("-I", "--include-path", action="append", default=[],
+                        help="Add to Python path (for FVConfig imports)")
+
+    args = parser.parse_args(argv)
+
+    # Add include paths (needed if the FVConfig imports model modules)
+    for p in args.include_path:
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+    # Load the FVConfig
+    config = FVConfig.load(args.config)
+
+    # Generate the skeleton
+    from .skeleton import (
+        _collect_state_entries, _collect_input_entries,
+        default_output_path, generate_skeleton,
+    )
+    src = generate_skeleton(config)
+    n_state = len(_collect_state_entries(config))
+    n_inputs = len(_collect_input_entries(config))
+
+    # Write to the output file (default: prove_<module>.py)
+    out_path = args.output or default_output_path(config)
+    with open(out_path, "w") as f:
+        f.write(src)
+
+    print(f"Generated Level 1 proof skeleton: {out_path}")
+    print(f"  CL:  {config.cl_class_path}")
+    print(f"  RTL: {config.rtl_class_path}")
+    print(f"  State fields: {n_state}")
+    print(f"  Input fields: {n_inputs}")
+    print(f"  Output: {out_path}")
+    print()
+    print("Next steps:")
+    print(f"  1. Edit {out_path} — fill in cl_next_state() and rtl_next_state()")
+    print(f"  2. Run:  python3 {out_path}")
+    print(f"  3. unsat = PROVEN, sat = COUNTEREXAMPLE (printed)")
+    return 0
+
+
+def main(argv=None):
+    """CLI entry point for the automated prover.
+
+    Subcommands:
+      generate-skeleton    Generate a Level 1 proof skeleton (ADR-0009)
+
+    If no subcommand is given, falls back to the legacy flag-based proof CLI
+    (``--config`` / ``--cl`` / ``--rtl`` / ``--params`` / ``-I`` / ``--timeout``
+    / ``--check-fv-strict``) for backward compatibility.
+
+    Usage (generate-skeleton):
+        python -m fv_cl_rtl.auto.prover generate-skeleton \\
+            --config btb_fv_config.py -o prove_btb.py
+
+    Usage (config-based proof, legacy):
+        python -m fv_cl_rtl.auto.prover --config btb_fv_config.py \\
+            -I src/cpu/pyo3/pymtl3
+
+    Usage (auto-mode proof, legacy):
+        python -m fv_cl_rtl.auto.prover --cl o3.btb_cl.BTBCL --rtl o3_rtl.btb_rtl.BTBRTL \\
+            --params "cfg_num_entries=4,cfg_assoc=2,..." -I src/cpu/pyo3/pymtl3
+    """
+    if argv is None:
+        argv = sys.argv[1:]
+    else:
+        argv = list(argv)
+
+    # Dispatch to the skeleton subcommand if requested.
+    if argv and argv[0] == "generate-skeleton":
+        return _run_generate_skeleton_cli(argv[1:])
+
+    # Legacy flag-based proof CLI.
+    return _run_prove_cli(argv)
 
 
 if __name__ == "__main__":

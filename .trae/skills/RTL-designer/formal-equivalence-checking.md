@@ -205,6 +205,33 @@ an FV config file that captures:
 If the primary flow cannot be made to work, fall back to the **Manual Z3
 Encoding** approach described in the "Step-by-Step Workflow" section below.
 
+### Non-Goals (Out of Scope)
+
+The FV tool verifies **one-step safety equivalence** only. The following are
+explicitly out of scope:
+
+- **Liveness / deadlock freedom** — Z3 is an SMT solver, not a model checker. It proves one-step state/output/rdy equivalence, not temporal properties like "the BTB always eventually accepts a request" or "every `alloc` eventually returns a valid index." Liveness verification requires IC3/PDR or bounded model checking with induction — a different tool category. For liveness, use simulation-based checks (the `block_testplan/` directory contains test plans) as a complementary approach. Do not attempt to add liveness to `prove_with_config()` without a separate ADR.
+- **Pipeline register internal correctness** — Pipeline registers (extra RTL state with no CL counterpart) are excluded by `common_keys` intersection (ADR-0002). Their correctness is inferred from shared-state matching. Exception: redundant flags (functionally derived, not delayed) are verified via `redundant_state_invariants` (ADR-0008).
+- **CL model correctness vs. an external spec** — The CL model is the golden reference. If the CL is wrong, the proof is meaningless (ADR-0002 "Negative" consequence). CL-internal correctness properties can be expressed via CL `assert` statements (lifted per ADR-0007) or `state_invariants` (ADR-0001).
+- **Multi-cycle input protocols** — The current `InputMapping` assumes single-cycle val/rdy. A request that takes 2 cycles to assert is not modeled.
+- **Parameterized verification across array sizes** — The config fixes one parameterization. Verifying `cfg_assoc ∈ {2,4,8}` requires three separate proof runs.
+- **Compositional / hierarchical verification** — Each `prove_with_config` call covers one module. No assume-guarantee reasoning across module boundaries.
+
+### Design Rationale (ADRs)
+
+The FV tool's design is documented in six accepted ADRs (plus two new ones from this review). When making edge-case decisions, consult the ADR for the rationale:
+
+| ADR | Decision | When to Consult |
+|-----|----------|-----------------|
+| [ADR-0001](file:///home/cp/gem5/src/cpu/pyo3/docs/changes/fv_changes/adr/0001-declarative-state-invariants.md) | Invariants are declarative in FVConfig (not hand-written Z3) | Adding a new invariant pattern; deciding antecedent vs. goal |
+| [ADR-0002](file:///home/cp/gem5/src/cpu/pyo3/docs/changes/fv_changes/adr/0002-pipeline-verification-no-new-machinery.md) | Pipeline verification needs no new machinery (`common_keys` auto-excludes extra RTL state) | Handling pipeline registers, skid buffers; understanding the redundant-flag exception (ADR-0008) |
+| [ADR-0003](file:///home/cp/gem5/src/cpu/pyo3/docs/changes/fv_changes/adr/0003-handshake-equivalence.md) | (Superseded by ADR-0006) Originally placed rdy in antecedent | Historical context only — do not follow this design |
+| [ADR-0004](file:///home/cp/gem5/src/cpu/pyo3/docs/changes/fv_changes/adr/0004-runnable-counterexample-tests.md) | Counterexamples produce runnable Python tests | Implementing counterexample generation; understanding the "directly settable state" limitation |
+| [ADR-0005](file:///home/cp/gem5/src/cpu/pyo3/docs/changes/fv_changes/adr/0005-cl-translator-builtins.md) | Which CL builtins are translatable to Z3 | Adding new builtins; understanding `NotImplementedError` paths |
+| [ADR-0006](file:///home/cp/gem5/src/cpu/pyo3/docs/changes/fv_changes/adr/0006-output-verification-as-goal.md) | Output/rdy equivalence are proof goals, not assumptions | Adding output mappings; understanding the proof structure |
+| [ADR-0007](file:///home/cp/gem5/src/cpu/pyo3/docs/changes/fv_changes/adr/0007-cl-assert-lifting.md) | CL asserts are lifted with context-dependent semantics | Writing CL asserts; understanding antecedent vs. goal semantics |
+| [ADR-0008](file:///home/cp/gem5/src/cpu/pyo3/docs/changes/fv_changes/adr/0008-redundant-state-invariants.md) | Redundant RTL flags are verified as proof goals | Adding `redundant_state_invariants`; understanding the ADR-0002 exception |
+
 ---
 
 ## Fallback Flow: Manual Z3 Encoding
@@ -1251,9 +1278,11 @@ Z3-convertible** — enabling Level 3 automation.
 | **`next_` writes in callee are warning** | R19 allows `next_` writes in CalleeIfcCL methods | Breaks single-writer assumption for Z3 | **R_FV05**: `--fv-strict` upgrades `next_` writes in callee to error |
 | **`cfg_` mutability never verified** | No rule checks that `cfg_` vars are never written in update blocks | Z3 treats `cfg_` as symbolic constant; mutation breaks this | **R_FV06**: `--fv-strict` verifies `cfg_` vars are never assigned in `@update`/`@update_ff`/`@update_once`/callee |
 | **State arrays may be empty-initialized** | R24 prevents growth but `s._state_buf = []` is allowed | Z3 needs fixed-size arrays with known dimensions | **R_FV07**: `--fv-strict` requires state arrays to be pre-allocated with explicit size: `[None] * N` or `[Type() for _ in range(N)]` |
-| **Helper functions in @update_ff** | R16 prevents interface calls but not internal helper calls | Z3 translator inlines pure helpers; impure helpers are forbidden by R_FV08 | **R_FV08**: `--fv-strict` checks each helper called from `@update_ff` for purity (no writes to `s.*`, no interface calls, no dynamic alloc, no while/recursion). **Pure helpers are allowed and auto-inlined by the Z3 translator.** |
+| **Helper functions in @update_ff** | R16 prevents interface calls but not internal helper calls | Z3 translator inlines pure helpers; impure helpers are forbidden by R_FV08 | **R_FV08**: `--fv-strict` checks each helper called from `@update_ff` for purity. **Two paths:** (a) plain helper *functions* — no writes to `s.*`, no interface calls, no dynamic alloc, no while/recursion; (b) `s.method()` helpers called from `@update_ff` (the "factored-out transition logic" pattern) — state writes (`s.*=`) ARE allowed, but interface calls/dynamic alloc/while/recursion are still forbidden. Pure helpers are auto-inlined by the Z3 translator. |
 | **Permutation arrays (LRU) not tracked** | No rule ensures LRU lists stay permutations | Z3 sees unreachable duplicate states (`lru = [1,1]`) and returns false counterexamples | **R_FV10**: `--fv-strict` requires permutation arrays (e.g. `lru`) to be initialized as `0..N-1` and updated only through `_mru_update`/`_lru_update` helpers. The prover then asserts the permutation invariant. |
-| **Suppressions disable safety net** | `# cl_check: allow` bypasses all rules | Suppressed variables escape the entire discipline chain | **R_FV09**: `--fv-strict` mode ignores all `# cl_check: allow` suppressions (equivalent to `--no-suppress`) |
+| **Z3 `If()` calls in CL source** | No rule forbids SMT-level `If()` in CL models | CL models must use Python `if/elif/else` (lowered to `z3.If` by the visitor); calling `If()` directly bypasses the lowering | **R_FV09**: `--fv-strict` forbids `z3.If()` function calls in CL models. (Note: suppression-ignoring is handled separately — when `fv_strict=True`, the `CLChecker` orchestrator makes ALL FV rules non-waivable, regardless of `# cl_check: allow` comments. R_FV09 itself only checks for `If()` calls.) |
+| **State array dimensions not constant** | R_FV07 requires pre-allocation but doesn't verify dimensions are compile-time constants | Z3 needs static array dimensions for flattening | **R_FV11**: `--fv-strict` requires state array dimensions to be compile-time constants (`cfg_` params or integer literals). Variable dimensions would make Z3 array flattening impossible. |
+| **Construct-time init not constant** | No rule verifies that construct-time initial values are constant expressions | Z3 needs to know the reset value of each state element; non-constant init (e.g., reading a file, calling a factory) is unrepresentable | **R_FV12**: `--fv-strict` requires construct-time initial values to be constant expressions. Supports a `# cl_check: const_func` annotation for factory functions that return constant values (e.g., `EntryType(0)`). |
 
 #### Proposed `--fv-strict` Mode
 
@@ -1269,9 +1298,11 @@ new FV rules. A model that passes `--fv-strict` is guaranteed to have:
 2. **No variable-length data structures** (R_FV03, R_FV04, R_FV07)
 3. **Single-writer for all variables** (R14/R14a/R14b + R_FV05)
 4. **No mutable config** (R_FV06)
-5. **Pure @update_ff with no helper calls or interface calls** (R16 + R_FV08)
+5. **Pure @update_ff helpers** (R16 + R_FV08) — plain helpers are read-only; `s.method()` factored-transition helpers may write `s.*` but cannot call interfaces or allocate
 6. **Permutation arrays maintained invariants** (R_FV10)
-7. **No suppressions** (R_FV09)
+7. **No Z3 `If()` calls in CL source** (R_FV09) — CL models must use Python `if/elif/else`; all FV rules are non-waivable when `fv_strict=True` (suppressions ignored at the orchestrator level)
+8. **Constant array dimensions** (R_FV11) — state array sizes must be `cfg_` params or integer literals
+9. **Constant construct-time initialization** (R_FV12) — initial values must be constant expressions (factory functions allowed with `# cl_check: const_func` annotation)
 
 Such a model can be **mechanically translated to Z3** by:
 

@@ -152,6 +152,32 @@ class FVConfig:
     # Example: {"type": "lru"} or {"type": "storage_manager"}
     state_invariants: List[Dict[str, Any]] = field(default_factory=list)
 
+    # Optional: redundant RTL state invariants (ADR-0008).
+    # Each entry declares a redundant RTL flag and its defining function
+    # over shared state, verified as a proof GOAL (negated), not an
+    # antecedent.  Catches stale dirty bits, full/empty summaries, and
+    # valid aggregates that the base equivalence check would otherwise miss.
+    # Schema:
+    #   {
+    #     "rtl_signal": "valid_dirty",        # name in rtl_next_state
+    #     "defining_expr": "any_valid",       # registered builder name
+    #     "array": "_state_entries",          # for array-based builders
+    #     "field": "valid",                   # field name within array element
+    #     "constant": 4,                      # for count_eq / range_eq
+    #     "description": "valid_dirty == any(entries[i].valid)"
+    #   }
+    redundant_state_invariants: List[Dict[str, Any]] = field(default_factory=list)
+
+    # Optional: lift CL `assert` statements into Z3 constraints (ADR-0007).
+    # When True (default), CL asserts are translated to Z3 with context-
+    # dependent semantics:
+    #   - @update_ff asserts → transition-preservation GOALS (verified)
+    #   - @update_once/callee asserts → state-invariant ANTECEDENTS (assumed)
+    # When False, asserts are silently ignored (pre-ADR-0007 behavior).
+    # Set to False for CL models with asserts that reference unsupported
+    # constructs (the translator will warn on each skipped assert).
+    lift_cl_asserts: bool = True
+
     @classmethod
     def from_dict(cls, d: dict) -> "FVConfig":
         """Create FVConfig from a dictionary (e.g. from a Python config file)."""
@@ -182,6 +208,8 @@ class FVConfig:
             pending_mappings=d.get("pending_mappings", {}),
             scalar_mappings=d.get("scalar_mappings", {}),
             state_invariants=d.get("state_invariants", []),
+            redundant_state_invariants=d.get("redundant_state_invariants", []),
+            lift_cl_asserts=d.get("lift_cl_asserts", True),
         )
 
     @classmethod
@@ -208,9 +236,19 @@ class FVConfig:
         For scalars, returns the variable name directly.
         """
         names = []
+        # Build a name → ArraySpec lookup so state_mappings can reference
+        # array specs by name (the config-file format stores the name as a
+        # string, not an ArraySpec instance).
+        aspec_by_name = {a.cl_name: a for a in self.array_specs}
+        aspec_by_name.update({a.rtl_name: a for a in self.array_specs})
         for sm in self.state_mappings:
             if sm.is_array and sm.array_spec:
-                aspec = sm.array_spec
+                aspec = aspec_by_name.get(sm.array_spec)
+                if aspec is None:
+                    raise ValueError(
+                        f"Array spec '{sm.array_spec}' referenced by state "
+                        f"mapping '{sm.cl_name}' not found in config.array_specs"
+                    )
                 for i in range(aspec.dim1):
                     for j in range(aspec.dim2):
                         for field_name in aspec.fields:

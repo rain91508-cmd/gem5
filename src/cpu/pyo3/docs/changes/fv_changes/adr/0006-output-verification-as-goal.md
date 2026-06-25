@@ -123,7 +123,7 @@ If certain `@update` patterns (e.g., nested `s.access_resp.msg.hit @= value`) ar
 - **Positive**: Single solver call — minimal performance overhead beyond translating CL method bodies once per output.
 - **Positive**: Config-driven — adding outputs for a new block requires only an `output_mappings` entry, no prover code changes.
 - **Positive**: Generalizes the CL translator rather than per-module hand-written Z3.
-- **Negative**: CL method bodies must be translatable to Z3. Complex control flow (loops, multiple helper calls) may expose visitor limitations. The fallback is a manual `rdy_expr`-style override in FVConfig (per ADR-0003's escape hatch).
+- **Negative**: CL method bodies must be translatable to Z3. Complex control flow (loops, multiple helper calls) may expose visitor limitations. There is no `rdy_expr`-style escape hatch — if `cl_to_z3.py` cannot translate a CL rdy/return function, the CL model must be simplified (the fv-strict philosophy is that CL models must be mechanically translatable). The previously-referenced ADR-0003 escape hatch was never implemented and is removed.
 - **Negative**: `_resolve_dataclass_constructor` fix is a behavior change — existing callers that relied on the hardcoded "entries" field list need re-validation.
 - **Negative**: Supersedes ADR-0003's assumption model. Any code or docs that assumed `solver.add(cl_rdy == rtl_rdy)` was the final word must be updated.
 
