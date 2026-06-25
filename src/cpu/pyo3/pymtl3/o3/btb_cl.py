@@ -98,7 +98,8 @@ class BTBCL(Component):
         # Local factory functions for RTL convertibility (R32 fix)
         # cl_check: const_func
         def _make_empty_entry():
-            return BTBEntry()
+            # inst_size=0 matches BTBRTL reset (all fields zeroed)
+            return BTBEntry(inst_size=0)
 
         # cl_check: const_func
         def _make_lru_initial():
@@ -129,7 +130,7 @@ class BTBCL(Component):
             return BTBAccessResp(btb_access_hit=False)
 
         # Per-set storage: list of ways, each way is an entry dict
-        s._state_entries = [0] * (cfg_num_entries // cfg_assoc)
+        s._state_entries = [0] * s._cfg_num_sets
         for i in range(s._cfg_num_sets):
             ways = [0] * cfg_assoc
             for j in range(cfg_assoc):
@@ -155,7 +156,7 @@ class BTBCL(Component):
         s._pending_mru_update = None  # (set_idx, way) — from _access
 
         # --- Next-state wires (written by @update_once, committed by @update_ff) ---
-        s._next_entries = [0] * (cfg_num_entries // cfg_assoc)
+        s._next_entries = [0] * s._cfg_num_sets
         for i in range(s._cfg_num_sets):
             ways = [0] * cfg_assoc
             for j in range(cfg_assoc):
@@ -295,24 +296,22 @@ class BTBCL(Component):
             Layer 5: no interface calls, no complex logic.
             """
             if s.reset:
-                s._state_entries = [0] * (cfg_num_entries // cfg_assoc)
-                for i in range(s._cfg_num_sets):
-                    ways = [0] * cfg_assoc
-                    for j in range(cfg_assoc):
-                        ways[j] = _make_empty_entry()
-                    s._state_entries[i] = ways
+                s._state_entries = [0] * s._cfg_num_sets
                 s._state_lru = [_make_lru_initial()] * s._cfg_num_sets
-                for i in range(s._cfg_num_sets):
-                    s._state_lru[i] = _make_lru_initial()
-                s._next_entries = [0] * (cfg_num_entries // cfg_assoc)
-                for i in range(s._cfg_num_sets):
-                    ways = [0] * cfg_assoc
-                    for j in range(cfg_assoc):
-                        ways[j] = _make_empty_entry()
-                    s._next_entries[i] = ways
+                s._next_entries = [0] * s._cfg_num_sets
                 s._next_lru = [_make_lru_initial()] * s._cfg_num_sets
                 for i in range(s._cfg_num_sets):
-                    s._next_lru[i] = _make_lru_initial()
+                    for j in range(s._cfg_assoc):
+                        s._state_entries[i][j] = _make_empty_entry()
+                for i in range(s._cfg_num_sets):
+                    for j in range(s._cfg_assoc):
+                        s._state_lru[i][j] = j
+                for i in range(s._cfg_num_sets):
+                    for j in range(s._cfg_assoc):
+                        s._next_entries[i][j] = _make_empty_entry()
+                for i in range(s._cfg_num_sets):
+                    for j in range(s._cfg_assoc):
+                        s._next_lru[i][j] = j
                 s._pending_update = None
                 s._pending_flush = False
                 s._pending_mru_update = None

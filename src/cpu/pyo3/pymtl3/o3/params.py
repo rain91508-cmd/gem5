@@ -107,3 +107,24 @@ class O3Params:
     CondHistDepth = MaxBPUHistoryDepth
     IndHistDepth = MaxBPUHistoryDepth
     RASHistDepth = MaxBPUHistoryDepth
+
+    # --- O3 Control Subsystem Parameters (ROB_Block_Spec Section 7, Commit_Block_Spec Section 7) ---
+    commitWidth = 8  # Max instructions retired per cycle per thread
+    CommitPolicy = "RoundRobin"  # SMT commit arbitration: RoundRobin or OldestReady
+    robPolicy = "Dynamic"  # ROB SMT sharing: Dynamic, Partitioned, Threshold
+    smtROBThreshold = 0  # Per-thread cap for Threshold policy
+    trapLatency = 1  # Cycles from trap event to squash initiation
+    syscallRetryLatency = 10000  # Latency for SyscallRetryFault
+    iewToCommitDelay = 1  # IEW→Commit forward bus latency
+    # partitionSize computed in construct (depends on MaxThreads)
+    partitionSize = ROBSize  # Default; overwritten if MaxThreads > 1
+
+    # Additional arch register counts (O3_Control_Spec Section 2.2)
+    NumArchVecRegs = 32
+    NumArchVecElemRegs = 32
+    NumArchVecPredRegs = 32
+    NumArchMatRegs = 2
+    NumArchCCRegs = 0
+
+    # Additional physical register counts (O3_Control_Spec Section 2.3)
+    NumPhysVecElemRegs = 32

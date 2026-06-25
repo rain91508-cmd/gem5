@@ -1,0 +1,310 @@
+"""Shared test infrastructure for ROB CL component tests.
+
+Uses real PyMTL3 (v3.1+) for simulation with DefaultPassGroup(),
+sim_reset(), and sim_tick().
+
+Import strategy:
+  1. Import real pymtl3 FIRST (before any local path manipulation)
+  2. Add local pymtl3/ directory to sys.path for o3.* imports
+  3. Create dummy 'o3' package module to prevent o3/__init__.py
+     from importing the full pipeline (O3CoreCL)
+"""
+
+import os
+import sys
+import types
+
+# ---------------------------------------------------------------------------
+# Step 1: Import real pymtl3 FIRST
+# ---------------------------------------------------------------------------
+
+import pymtl3
+
+# ---------------------------------------------------------------------------
+# Step 2: Add local pymtl3/ directory to sys.path for o3.* imports
+# ---------------------------------------------------------------------------
+
+_o3_dir = os.path.join(os.path.dirname(__file__), "..", "..")
+_o3_dir = os.path.abspath(_o3_dir)
+if _o3_dir not in sys.path:
+    sys.path.insert(0, _o3_dir)
+
+# ---------------------------------------------------------------------------
+# Step 3: Create dummy 'o3' and 'o3.interfaces' package modules
+# ---------------------------------------------------------------------------
+
+_o3_path = os.path.join(_o3_dir, "o3")
+if "o3" in sys.modules:
+    _existing = sys.modules["o3"]
+    _existing_path = getattr(_existing, "__path__", None)
+    if _existing_path is None or _existing_path != [_o3_path]:
+        _existing.__path__ = [_o3_path]
+    if not hasattr(_existing, "__package__") or _existing.__package__ != "o3":
+        _existing.__package__ = "o3"
+else:
+    _o3_module = types.ModuleType("o3")
+    _o3_module.__path__ = [_o3_path]
+    _o3_module.__package__ = "o3"
+    sys.modules["o3"] = _o3_module
+
+_o3_interfaces_path = os.path.join(_o3_dir, "o3", "interfaces")
+if "o3.interfaces" in sys.modules:
+    _existing = sys.modules["o3.interfaces"]
+    _existing_path = getattr(_existing, "__path__", None)
+    if _existing_path is None or _existing_path != [_o3_interfaces_path]:
+        _existing.__path__ = [_o3_interfaces_path]
+    if not hasattr(_existing, "__package__") or _existing.__package__ != "o3.interfaces":
+        _existing.__package__ = "o3.interfaces"
+else:
+    _o3_interfaces = types.ModuleType("o3.interfaces")
+    _o3_interfaces.__path__ = [_o3_interfaces_path]
+    _o3_interfaces.__package__ = "o3.interfaces"
+    sys.modules["o3.interfaces"] = _o3_interfaces
+
+import pytest
+
+from pymtl3 import DefaultPassGroup
+
+
+# ---------------------------------------------------------------------------
+# Prevent global state leakage between tests (Pitfall 5)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def reset_pymtl3_test_state():
+    from pymtl3.dsl.Component import Component
+    Component.reset_test_state()
+
+
+# ---------------------------------------------------------------------------
+# Factory functions
+# ---------------------------------------------------------------------------
+
+def make_rob(**kwargs):
+    """Create a ROBCL DUT with real pymtl3 simulation setup.
+
+    Accepts short parameter names and translates to cfg_ prefixed names.
+    Default config uses small ROB size for faster testing.
+    """
+    from o3.rob_cl import ROBCL
+
+    param_map = {
+        "rob_size": "cfg_rob_size",
+        "max_threads": "cfg_max_threads",
+        "insert_width": "cfg_insert_width",
+        "commit_width": "cfg_commit_width",
+        "squash_width": "cfg_squash_width",
+        "rob_policy": "cfg_rob_policy",
+        "smt_rob_threshold": "cfg_smt_rob_threshold",
+    }
+    translated = {}
+    for k, v in kwargs.items():
+        translated[param_map.get(k, k)] = v
+
+    defaults = {
+        "cfg_rob_size": 16,
+        "cfg_max_threads": 2,
+        "cfg_insert_width": 4,
+        "cfg_commit_width": 4,
+        "cfg_squash_width": 4,
+        "cfg_rob_policy": "Dynamic",
+    }
+    defaults.update(translated)
+    rob = ROBCL(**defaults)
+    rob.apply(DefaultPassGroup())
+    rob.sim_reset()
+    return rob
+
+
+# ---------------------------------------------------------------------------
+# Helper: create insert request
+# ---------------------------------------------------------------------------
+
+def make_insert_req(valid_list, thread=0, inst_list=None,
+                    set_can_commit=None, set_executed=None):
+    """Create a RenameROBInsertReq for insertion.
+
+    Args:
+        valid_list: list of bools for each slot's valid flag
+        thread: thread ID for the insert
+        inst_list: list of instruction dicts (seqnum, pc, etc.)
+        set_can_commit: list of bools for can_commit at insert
+        set_executed: list of bools for is_executed at insert
+    """
+    from o3.interfaces.rename_rob_ifc import RenameROBInsertReq
+    from o3.params import O3Params as P
+
+    N = P.MaxWidth
+    req = RenameROBInsertReq()
+    for i in range(min(len(valid_list), N)):
+        req.rob_insert_req_valid[i] = valid_list[i]
+    req.rob_insert_thread = thread
+
+    if inst_list is not None:
+        for i in range(min(len(inst_list), N)):
+            req.rob_insert_inst[i] = inst_list[i]
+
+    if set_can_commit is not None:
+        for i in range(min(len(set_can_commit), N)):
+            req.rob_insert_set_can_commit[i] = set_can_commit[i]
+
+    if set_executed is not None:
+        for i in range(min(len(set_executed), N)):
+            req.rob_insert_set_executed[i] = set_executed[i]
+
+    return req
+
+
+def make_inst(seqnum, tid=0, pc=0, num_dests=0,
+              flat_dest_reg=None, phys_dest_reg=None, prev_phys_reg=None,
+              is_store=False, serialize_after=False,
+              num_misc_dests=0, dest_misc_reg_idx=None):
+    """Create an instruction dict for insertion into the ROB.
+
+    Returns a dict with the fields needed by ROBEntry (spec Section 2.2).
+    """
+    from o3.interfaces.types import RegId, PhysRegId
+    from o3.params import O3Params as P
+
+    return {
+        "seqnum": seqnum,
+        "tid": tid,
+        "pc": pc,
+        "num_dests": num_dests,
+        "flat_dest_reg": flat_dest_reg or [RegId() for _ in range(P.MaxDestRegs)],
+        "phys_dest_reg": phys_dest_reg or [PhysRegId() for _ in range(P.MaxDestRegs)],
+        "prev_phys_reg": prev_phys_reg or [PhysRegId() for _ in range(P.MaxDestRegs)],
+        "is_store": is_store,
+        "serialize_after": serialize_after,
+        "num_misc_dests": num_misc_dests,
+        "dest_misc_reg_idx": dest_misc_reg_idx or [0] * P.MaxMiscRegs,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Helper: create commit request
+# ---------------------------------------------------------------------------
+
+def make_commit_req(read_head=False, retire=False, squash=False, find=False,
+                    thread=0, retire_count=0, squash_seqnum=0, find_seqnum=0,
+                    clear_can_commit=False, clear_seqnum=0):
+    """Create a CommitToROBReq.
+
+    Args:
+        read_head: read head entry
+        retire: retire request
+        squash: squash request
+        find: find by seqnum
+        thread: thread ID
+        retire_count: max instructions to retire
+        squash_seqnum: squash target seqnum
+        find_seqnum: seqnum to find
+        clear_can_commit: clear can_commit on head
+        clear_seqnum: seqnum of head entry being cleared
+    """
+    from o3.interfaces.commit_rob_ifc import CommitToROBReq
+
+    return CommitToROBReq(
+        rob_read_head_req=read_head,
+        rob_read_head_thread=thread,
+        rob_retire_req=retire,
+        rob_retire_thread=thread,
+        rob_retire_count=retire_count,
+        rob_squash_req=squash,
+        rob_squash_seqnum=squash_seqnum,
+        rob_squash_thread=thread,
+        rob_find_req=find,
+        rob_find_thread=thread,
+        rob_find_seqnum=find_seqnum,
+        rob_clear_can_commit_req=clear_can_commit,
+        rob_clear_can_commit_thread=thread,
+        rob_clear_can_commit_seqnum=clear_seqnum,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Helper: create WB update
+# ---------------------------------------------------------------------------
+
+def make_wb_update(valid_list, seqnum_list, set_completed=None,
+                    set_can_commit=None, fault_list=None):
+    """Create a WBToROBUpdate.
+
+    Args:
+        valid_list: list of bools for each update's valid flag
+        seqnum_list: list of seqnums for each update
+        set_completed: list of bools to set is_executed and can_commit
+        set_can_commit: list of bools to set can_commit
+        fault_list: list of FaultInfo for each update
+    """
+    from o3.interfaces.wb_rob_ifc import WBToROBUpdate
+    from o3.interfaces.types import FaultInfo
+    from o3.params import O3Params as P
+
+    N = P.MaxWidth
+    req = WBToROBUpdate()
+    count = sum(1 for v in valid_list if v)
+    req.wb_rob_update_size = count
+
+    for i in range(min(len(valid_list), N)):
+        req.wb_rob_update_valid[i] = valid_list[i]
+        if i < len(seqnum_list):
+            req.wb_rob_update_seqnum[i] = seqnum_list[i]
+
+    if set_completed is not None:
+        for i in range(min(len(set_completed), N)):
+            req.wb_rob_update_set_completed[i] = set_completed[i]
+
+    if set_can_commit is not None:
+        for i in range(min(len(set_can_commit), N)):
+            req.wb_rob_update_set_can_commit[i] = set_can_commit[i]
+
+    if fault_list is not None:
+        for i in range(min(len(fault_list), N)):
+            req.wb_rob_update_fault[i] = fault_list[i]
+
+    return req
+
+
+# ---------------------------------------------------------------------------
+# Helper: create squash walk request
+# ---------------------------------------------------------------------------
+
+def make_walk_req(req=False, thread=0, start_seqnum=0):
+    """Create a RenameROBSquashWalkReq."""
+    from o3.interfaces.rename_rob_ifc import RenameROBSquashWalkReq
+
+    return RenameROBSquashWalkReq(
+        rob_squash_walk_req=req,
+        rob_squash_walk_thread=thread,
+        rob_squash_walk_start_seqnum=start_seqnum,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Helper: create an ROBHeadInst for test assertions
+# ---------------------------------------------------------------------------
+
+def make_rob_entry(seqnum, tid=0, pc=0, can_commit=False, executed=False,
+                   squashed=False):
+    """Create an ROBHeadInst for test comparison.
+
+    Args:
+        seqnum: instruction sequence number
+        tid: thread ID
+        pc: instruction PC
+        can_commit: can_commit flag
+        executed: is_executed flag
+        squashed: is_squashed flag (sets status to Squashed=2)
+    """
+    from o3.interfaces.commit_rob_ifc import ROBHeadInst
+
+    status = 2 if squashed else (1 if can_commit else 0)
+    return ROBHeadInst(
+        robhi_seqnum=seqnum,
+        robhi_tid=tid,
+        robhi_pc=pc,
+        robhi_can_commit=can_commit,
+        robhi_status=status,
+        robhi_executed=executed,
+    )

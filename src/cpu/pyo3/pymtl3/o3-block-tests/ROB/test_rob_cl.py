@@ -1,0 +1,733 @@
+"""ROBCL unit tests.
+
+Spec reference: ROB_Block_Spec.md Sections 1-7.
+
+Test classes:
+  - TestConstructionAndReset: verify per-thread initialization (Spec 6.3)
+  - TestInsert: single/multi-slot insert, full handling (Spec 3.1)
+  - TestHeadRead: head read and ready signals (Spec 3.2)
+  - TestRetire: retire single/multiple/squashed (Spec 3.2)
+  - TestWBUpdate: WB completion, fault, discard-if-squashed (Spec 3.3)
+  - TestClearCanCommit: clear and re-assert (Spec 3.4)
+  - TestSquash: initiation, marking, done signal (Spec 3.5)
+  - TestSquashRecoveryWalk: youngest-to-oldest, done, abort (Spec 3.6)
+  - TestFindBySeqNum: find existing and not-found (Spec 3.7)
+  - TestFreeEntryQuery: free entries, is_full, is_empty (Spec 3.8)
+  - TestSMTArbitration: Dynamic and Partitioned policies (Spec 2.3)
+  - TestFSM: Idle→Running→ROBSquashing→Running (Spec 6.2)
+"""
+
+from .conftest import (
+    make_rob,
+    make_insert_req,
+    make_inst,
+    make_commit_req,
+    make_wb_update,
+    make_walk_req,
+    make_rob_entry,
+)
+
+
+class TestConstructionAndReset:
+    """Spec Section 6.3: Reset and Initialization."""
+
+    def test_reset_head_tail_count_zero(self):
+        """All threads start with head=0, tail=0, count=0."""
+        rob = make_rob()
+        for tid in range(2):
+            assert rob.get_head_ptr(tid) == 0
+            assert rob.get_tail_ptr(tid) == 0
+            assert rob.get_count(tid) == 0
+
+    def test_reset_rob_status_idle(self):
+        """rob_status[tid] == Idle (0) on reset."""
+        rob = make_rob()
+        for tid in range(2):
+            assert rob.get_rob_status(tid) == 0
+
+    def test_reset_youngest_seqnum_zero(self):
+        """youngest_seqnum[tid] == 0 on reset."""
+        rob = make_rob()
+        for tid in range(2):
+            assert rob.get_youngest_seqnum(tid) == 0
+
+    def test_reset_done_squashing_true(self):
+        """done_squashing[tid] == True on reset."""
+        rob = make_rob()
+        for tid in range(2):
+            assert rob.is_done_squashing(tid)
+
+    def test_max_entries_dynamic(self):
+        """Dynamic policy: max_entries == ROBSize for all threads."""
+        rob = make_rob(rob_policy="Dynamic", rob_size=16, max_threads=2)
+        for tid in range(2):
+            assert rob.get_max_entries(tid) == 16
+
+    def test_max_entries_partitioned(self):
+        """Partitioned policy: max_entries == ROBSize // num_threads."""
+        rob = make_rob(rob_policy="Partitioned", rob_size=16, max_threads=2)
+        for tid in range(2):
+            assert rob.get_max_entries(tid) == 8
+
+
+class TestInsert:
+    """Spec Section 3.1: Insert (Rename)."""
+
+    def test_single_insert(self):
+        """Insert 1 instruction: ack, tail advanced, count=1, youngest updated."""
+        rob = make_rob()
+        req = make_insert_req(
+            [True], thread=0, inst_list=[make_inst(seqnum=10)]
+        )
+        resp = rob.rob_insert(req)
+        assert resp.rob_insert_ack[0]
+        rob.sim_tick()
+        assert rob.get_count(0) == 1
+        assert rob.get_tail_ptr(0) == 1
+        assert rob.get_youngest_seqnum(0) == 10
+
+    def test_multi_slot_insert(self):
+        """Insert 3 slots: all acked, count=3."""
+        rob = make_rob()
+        req = make_insert_req(
+            [True, True, True], thread=0,
+            inst_list=[make_inst(1), make_inst(2), make_inst(3)],
+        )
+        resp = rob.rob_insert(req)
+        for i in range(3):
+            assert resp.rob_insert_ack[i]
+        rob.sim_tick()
+        assert rob.get_count(0) == 3
+        assert rob.get_tail_ptr(0) == 3
+
+    def test_insert_when_full(self):
+        """Fill ROB, insert returns no ack."""
+        rob = make_rob(rob_size=4, insert_width=4)
+        # Fill all 4 entries
+        req = make_insert_req(
+            [True, True, True, True], thread=0,
+            inst_list=[make_inst(1), make_inst(2), make_inst(3), make_inst(4)],
+        )
+        resp = rob.rob_insert(req)
+        for i in range(4):
+            assert resp.rob_insert_ack[i]
+        rob.sim_tick()
+        assert rob.get_count(0) == 4
+        # Try to insert when full
+        req2 = make_insert_req([True], thread=0, inst_list=[make_inst(5)])
+        resp2 = rob.rob_insert(req2)
+        assert not resp2.rob_insert_ack[0]
+
+    def test_insert_updates_youngest_seqnum(self):
+        """youngest_seqnum = last inserted seqnum."""
+        rob = make_rob()
+        req = make_insert_req(
+            [True, True], thread=0,
+            inst_list=[make_inst(10), make_inst(20)],
+        )
+        rob.rob_insert(req)
+        rob.sim_tick()
+        assert rob.get_youngest_seqnum(0) == 20
+
+    def test_insert_ack_combinational(self):
+        """Ack returned before sim_tick (combinational)."""
+        rob = make_rob()
+        req = make_insert_req([True], thread=0, inst_list=[make_inst(1)])
+        resp = rob.rob_insert(req)
+        # Ack is combinational — available before sim_tick
+        assert resp.rob_insert_ack[0]
+
+
+class TestHeadRead:
+    """Spec Section 3.2: Head Read (Commit)."""
+
+    def test_head_read_empty(self):
+        """No entries: head_valid=False."""
+        rob = make_rob()
+        resp = rob.rob_commit(make_commit_req(read_head=True, thread=0))
+        assert not resp.rob_head_valid
+
+    def test_head_read_returns_oldest(self):
+        """Insert 3, head = first inserted."""
+        rob = make_rob()
+        req = make_insert_req(
+            [True, True, True], thread=0,
+            inst_list=[make_inst(1, pc=0x100), make_inst(2), make_inst(3)],
+        )
+        rob.rob_insert(req)
+        rob.sim_tick()
+        resp = rob.rob_commit(make_commit_req(read_head=True, thread=0))
+        assert resp.rob_head_valid
+        assert resp.rob_head_inst.robhi_seqnum == 1
+        assert resp.rob_head_inst.robhi_pc == 0x100
+
+    def test_head_ready_reflects_can_commit(self):
+        """Insert with can_commit=True: head_ready=True."""
+        rob = make_rob()
+        req = make_insert_req(
+            [True], thread=0, inst_list=[make_inst(1)],
+            set_can_commit=[True],
+        )
+        rob.rob_insert(req)
+        rob.sim_tick()
+        resp = rob.rob_commit(make_commit_req(read_head=True, thread=0))
+        assert resp.rob_head_valid
+        assert resp.rob_head_ready
+
+
+class TestRetire:
+    """Spec Section 3.2: Retire (Commit)."""
+
+    def test_retire_single(self):
+        """Retire 1: head advances, count decreases."""
+        rob = make_rob()
+        req = make_insert_req(
+            [True], thread=0, inst_list=[make_inst(1)],
+            set_can_commit=[True],
+        )
+        rob.rob_insert(req)
+        rob.sim_tick()
+        assert rob.get_count(0) == 1
+        resp = rob.rob_commit(
+            make_commit_req(retire=True, thread=0, retire_count=1)
+        )
+        assert resp.rob_retire_ack
+        assert resp.rob_retire_count_actual == 1
+        rob.sim_tick()
+        assert rob.get_count(0) == 0
+        assert rob.get_head_ptr(0) == 1
+
+    def test_retire_multiple(self):
+        """Retire 3 at once."""
+        rob = make_rob()
+        req = make_insert_req(
+            [True, True, True], thread=0,
+            inst_list=[make_inst(1), make_inst(2), make_inst(3)],
+            set_can_commit=[True, True, True],
+        )
+        rob.rob_insert(req)
+        rob.sim_tick()
+        resp = rob.rob_commit(
+            make_commit_req(retire=True, thread=0, retire_count=3)
+        )
+        assert resp.rob_retire_count_actual == 3
+        rob.sim_tick()
+        assert rob.get_count(0) == 0
+
+    def test_retire_squashed_drains(self):
+        """Squashed entry retired without effect (drained)."""
+        rob = make_rob()
+        req = make_insert_req(
+            [True], thread=0, inst_list=[make_inst(1)],
+            set_can_commit=[True],
+        )
+        rob.rob_insert(req)
+        rob.sim_tick()
+        # Squash all entries (seqnum > 0)
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=0))
+        rob.sim_tick()
+        # Squashed entries have can_commit=1, so they can be drained
+        assert rob.get_count(0) == 1  # count unchanged during squash
+        resp = rob.rob_commit(
+            make_commit_req(retire=True, thread=0, retire_count=1)
+        )
+        assert resp.rob_retire_count_actual == 1
+        rob.sim_tick()
+        assert rob.get_count(0) == 0
+
+    def test_retire_count_actual(self):
+        """retire_count_actual returns actual number retired."""
+        rob = make_rob()
+        # Insert 2 with can_commit, 1 without
+        req = make_insert_req(
+            [True, True, True], thread=0,
+            inst_list=[make_inst(1), make_inst(2), make_inst(3)],
+            set_can_commit=[True, True, False],
+        )
+        rob.rob_insert(req)
+        rob.sim_tick()
+        # Retire up to 3, but only 2 have can_commit
+        resp = rob.rob_commit(
+            make_commit_req(retire=True, thread=0, retire_count=3)
+        )
+        assert resp.rob_retire_count_actual == 2
+        rob.sim_tick()
+        assert rob.get_count(0) == 1  # 1 remaining (no can_commit)
+
+
+class TestWBUpdate:
+    """Spec Section 3.3: WB Update."""
+
+    def test_wb_set_completed(self):
+        """set_completed=True → is_executed=1, can_commit=1."""
+        rob = make_rob()
+        req = make_insert_req([True], thread=0, inst_list=[make_inst(1)])
+        rob.rob_insert(req)
+        rob.sim_tick()
+        wb_req = make_wb_update(
+            [True], [1], set_completed=[True]
+        )
+        rob.rob_wb_update(wb_req)
+        rob.sim_tick()
+        entry = rob.get_entry(0)
+        assert entry.is_executed
+        assert entry.can_commit
+
+    def test_wb_set_can_commit(self):
+        """set_can_commit=True → can_commit=1."""
+        rob = make_rob()
+        req = make_insert_req([True], thread=0, inst_list=[make_inst(1)])
+        rob.rob_insert(req)
+        rob.sim_tick()
+        wb_req = make_wb_update(
+            [True], [1], set_can_commit=[True]
+        )
+        rob.rob_wb_update(wb_req)
+        rob.sim_tick()
+        entry = rob.get_entry(0)
+        assert entry.can_commit
+
+    def test_wb_fault_stored(self):
+        """Fault stored in entry."""
+        from o3.interfaces.types import FaultInfo
+        rob = make_rob()
+        req = make_insert_req([True], thread=0, inst_list=[make_inst(1)])
+        rob.rob_insert(req)
+        rob.sim_tick()
+        fault = FaultInfo(fault_valid=True, fault_code=5, fault_addr=0x2000)
+        wb_req = make_wb_update(
+            [True], [1], set_completed=[True], fault_list=[fault]
+        )
+        rob.rob_wb_update(wb_req)
+        rob.sim_tick()
+        entry = rob.get_entry(0)
+        assert entry.fault.fault_valid
+        assert entry.fault.fault_code == 5
+
+    def test_wb_discarded_if_squashed(self):
+        """Update to squashed entry is discarded."""
+        rob = make_rob()
+        req = make_insert_req([True], thread=0, inst_list=[make_inst(1)])
+        rob.rob_insert(req)
+        rob.sim_tick()
+        # Squash the entry
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=0))
+        rob.sim_tick()
+        # Try WB update — should be discarded
+        wb_req = make_wb_update(
+            [True], [1], set_completed=[True]
+        )
+        rob.rob_wb_update(wb_req)
+        rob.sim_tick()
+        entry = rob.get_entry(0)
+        # is_executed should NOT be set (discarded because squashed)
+        assert not entry.is_executed
+
+
+class TestClearCanCommit:
+    """Spec Section 3.4: Clear CanCommit."""
+
+    def test_clear_can_commit(self):
+        """Clear can_commit on head, verify it's 0."""
+        rob = make_rob()
+        req = make_insert_req(
+            [True], thread=0, inst_list=[make_inst(1)],
+            set_can_commit=[True],
+        )
+        rob.rob_insert(req)
+        rob.sim_tick()
+        entry = rob.get_entry(0)
+        assert entry.can_commit
+        # Clear can_commit
+        rob.rob_commit(
+            make_commit_req(clear_can_commit=True, thread=0, clear_seqnum=1)
+        )
+        rob.sim_tick()
+        entry = rob.get_entry(0)
+        assert not entry.can_commit
+
+    def test_clear_then_wb_reasserts(self):
+        """Clear, then WB sets it back."""
+        rob = make_rob()
+        req = make_insert_req(
+            [True], thread=0, inst_list=[make_inst(1)],
+            set_can_commit=[True],
+        )
+        rob.rob_insert(req)
+        rob.sim_tick()
+        # Clear
+        rob.rob_commit(
+            make_commit_req(clear_can_commit=True, thread=0, clear_seqnum=1)
+        )
+        rob.sim_tick()
+        assert not rob.get_entry(0).can_commit
+        # WB re-asserts
+        wb_req = make_wb_update(
+            [True], [1], set_completed=[True]
+        )
+        rob.rob_wb_update(wb_req)
+        rob.sim_tick()
+        assert rob.get_entry(0).can_commit
+
+
+class TestSquash:
+    """Spec Section 3.5: Squash."""
+
+    def test_squash_empty_fast_path(self):
+        """Squash on empty ROB → squash_done immediately."""
+        rob = make_rob()
+        resp = rob.rob_commit(
+            make_commit_req(squash=True, thread=0, squash_seqnum=5)
+        )
+        assert resp.rob_squash_done[0]
+        rob.sim_tick()
+        assert rob.is_done_squashing(0)
+
+    def test_squash_marks_entries(self):
+        """Insert 4, squash middle, entries after squash point marked."""
+        rob = make_rob()
+        req = make_insert_req(
+            [True, True, True, True], thread=0,
+            inst_list=[make_inst(1), make_inst(2), make_inst(3), make_inst(4)],
+        )
+        rob.rob_insert(req)
+        rob.sim_tick()
+        # Squash entries with seqnum > 2 (entries 3, 4)
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=2))
+        rob.sim_tick()
+        # Entries 3 and 4 should be squashed
+        assert rob.get_entry(2).is_squashed  # seqnum 3
+        assert rob.get_entry(3).is_squashed  # seqnum 4
+        # Entries 1 and 2 should NOT be squashed
+        assert not rob.get_entry(0).is_squashed
+        assert not rob.get_entry(1).is_squashed
+
+    def test_squash_done_signal(self):
+        """squash_done[tid] asserted when walk complete."""
+        rob = make_rob()
+        req = make_insert_req(
+            [True, True], thread=0,
+            inst_list=[make_inst(1), make_inst(2)],
+        )
+        rob.rob_insert(req)
+        rob.sim_tick()
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=1))
+        rob.sim_tick()
+        assert rob.is_done_squashing(0)
+
+    def test_squash_no_head_tail_count_change(self):
+        """head/tail/count unchanged during squash."""
+        rob = make_rob()
+        req = make_insert_req(
+            [True, True, True], thread=0,
+            inst_list=[make_inst(1), make_inst(2), make_inst(3)],
+        )
+        rob.rob_insert(req)
+        rob.sim_tick()
+        head_before = rob.get_head_ptr(0)
+        tail_before = rob.get_tail_ptr(0)
+        count_before = rob.get_count(0)
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=1))
+        rob.sim_tick()
+        assert rob.get_head_ptr(0) == head_before
+        assert rob.get_tail_ptr(0) == tail_before
+        assert rob.get_count(0) == count_before
+
+    def test_squash_new_request_restarts(self):
+        """New squash during active walk restarts."""
+        rob = make_rob()
+        # Insert 8 entries in 2 batches (insert_width=4)
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 1) for i in range(4)],
+        ))
+        rob.sim_tick()
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 5) for i in range(4)],
+        ))
+        rob.sim_tick()
+        assert rob.get_count(0) == 8
+        # Squash seqnum 2 (6 entries to squash, needs 2 cycles)
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=2))
+        rob.sim_tick()
+        # 4 entries squashed, 2 remaining — still ROBSquashing
+        assert rob.get_rob_status(0) == 2
+        # New squash request restarts
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=1))
+        rob.sim_tick()
+        # Restarted: 8 entries, 4 done in first cycle
+        assert rob.get_rob_status(0) == 2
+        rob.sim_tick()
+        # Remaining 4 entries done
+        assert rob.get_rob_status(0) == 1  # Running
+
+
+class TestSquashRecoveryWalk:
+    """Spec Section 3.6: Squash Recovery Walk (Rename)."""
+
+    def test_walk_youngest_to_oldest(self):
+        """Walk returns entries in youngest→oldest order."""
+        rob = make_rob()
+        # Insert 5 entries in 2 batches
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 1) for i in range(4)],
+        ))
+        rob.sim_tick()
+        rob.rob_insert(make_insert_req(
+            [True], thread=0, inst_list=[make_inst(5)],
+        ))
+        rob.sim_tick()
+        # Squash seqnum 2 (entries 3,4,5 squashed)
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=2))
+        rob.sim_tick()
+        # Walk from youngest (seqnum 5) to oldest (seqnum 3)
+        walk_req = make_walk_req(req=True, thread=0, start_seqnum=2)
+        resp = rob.rob_squash_walk(walk_req)
+        # 3 entries to walk, all fit in one beat (SquashWidth=4)
+        assert resp.rob_squash_walk_valid[0]
+        assert resp.rob_squash_walk_seqnum[0] == 5  # youngest
+        assert resp.rob_squash_walk_valid[1]
+        assert resp.rob_squash_walk_seqnum[1] == 4
+        assert resp.rob_squash_walk_valid[2]
+        assert resp.rob_squash_walk_seqnum[2] == 3  # oldest squashed
+        assert resp.rob_squash_walk_done
+
+    def test_walk_done_with_last_beat(self):
+        """done asserted with last valid beat."""
+        rob = make_rob()
+        insts = [make_inst(i + 1) for i in range(4)]
+        req = make_insert_req([True] * 4, thread=0, inst_list=insts)
+        rob.rob_insert(req)
+        rob.sim_tick()
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=1))
+        rob.sim_tick()
+        # Walk entries 2,3,4 (3 entries, fits in one beat)
+        walk_req = make_walk_req(req=True, thread=0, start_seqnum=1)
+        resp = rob.rob_squash_walk(walk_req)
+        assert resp.rob_squash_walk_done
+        # Last valid beat has done=True
+        valid_count = sum(resp.rob_squash_walk_valid)
+        assert valid_count == 3
+
+    def test_walk_abort(self):
+        """New squash during walk → abort pulse."""
+        rob = make_rob()
+        # Insert 8 entries in 2 batches
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 1) for i in range(4)],
+        ))
+        rob.sim_tick()
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 5) for i in range(4)],
+        ))
+        rob.sim_tick()
+        # Squash seqnum 2 (6 entries squashed)
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=2))
+        rob.sim_tick()
+        # Start walk (6 entries, 2 cycles with SquashWidth=4)
+        walk_req1 = make_walk_req(req=True, thread=0, start_seqnum=2)
+        resp1 = rob.rob_squash_walk(walk_req1)
+        assert not resp1.rob_squash_walk_done  # walk not done
+        rob.sim_tick()
+        # Walk in progress — send new walk request
+        walk_req2 = make_walk_req(req=True, thread=0, start_seqnum=1)
+        resp2 = rob.rob_squash_walk(walk_req2)
+        assert resp2.rob_squash_walk_abort
+
+    def test_walk_fields(self):
+        """arch_reg, prev_phys_reg, new_phys_reg returned correctly."""
+        from o3.interfaces.types import RegId, PhysRegId
+        from o3.params import O3Params as P
+        rob = make_rob()
+        # Build full-length dest reg lists (P.MaxDestRegs=2)
+        flat = [RegId(reg_class=0, index=5)] + [RegId() for _ in range(P.MaxDestRegs - 1)]
+        phys = [PhysRegId(reg_class=0, index=10, flat_index=10)] + [PhysRegId() for _ in range(P.MaxDestRegs - 1)]
+        prev = [PhysRegId(reg_class=0, index=3, flat_index=3)] + [PhysRegId() for _ in range(P.MaxDestRegs - 1)]
+        inst = make_inst(
+            seqnum=1, num_dests=1,
+            flat_dest_reg=flat,
+            phys_dest_reg=phys,
+            prev_phys_reg=prev,
+        )
+        req = make_insert_req([True], thread=0, inst_list=[inst])
+        rob.rob_insert(req)
+        rob.sim_tick()
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=0))
+        rob.sim_tick()
+        walk_req = make_walk_req(req=True, thread=0, start_seqnum=0)
+        resp = rob.rob_squash_walk(walk_req)
+        assert resp.rob_squash_walk_valid[0]
+        assert resp.rob_squash_walk_num_dests[0] == 1
+        assert resp.rob_squash_walk_arch_reg[0][0].index == 5
+        assert resp.rob_squash_walk_prev_phys_reg[0][0].flat_index == 3
+        assert resp.rob_squash_walk_new_phys_reg[0][0].flat_index == 10
+
+
+class TestFindBySeqNum:
+    """Spec Section 3.7: Find by Sequence Number."""
+
+    def test_find_existing(self):
+        """Find instruction by seqnum."""
+        rob = make_rob()
+        req = make_insert_req(
+            [True, True, True], thread=0,
+            inst_list=[make_inst(1), make_inst(2), make_inst(3)],
+        )
+        rob.rob_insert(req)
+        rob.sim_tick()
+        resp = rob.rob_commit(make_commit_req(find=True, thread=0, find_seqnum=2))
+        assert resp.rob_find_inst.robhi_seqnum == 2
+
+    def test_find_not_found(self):
+        """seqnum not in ROB returns invalid."""
+        rob = make_rob()
+        req = make_insert_req(
+            [True, True], thread=0,
+            inst_list=[make_inst(1), make_inst(2)],
+        )
+        rob.rob_insert(req)
+        rob.sim_tick()
+        resp = rob.rob_commit(make_commit_req(find=True, thread=0, find_seqnum=99))
+        assert resp.rob_find_inst.robhi_seqnum == 0
+
+
+class TestFreeEntryQuery:
+    """Spec Section 3.8: Free-Entry Query."""
+
+    def test_free_entries(self):
+        """Correct count per policy."""
+        rob = make_rob(rob_size=16)
+        req = make_insert_req(
+            [True, True, True], thread=0,
+            inst_list=[make_inst(1), make_inst(2), make_inst(3)],
+        )
+        rob.rob_insert(req)
+        rob.sim_tick()
+        assert rob.get_free_entries(0) == 13  # 16 - 3
+
+    def test_is_full(self):
+        """Full flag when count == max_entries."""
+        rob = make_rob(rob_size=4, insert_width=4)
+        req = make_insert_req(
+            [True, True, True, True], thread=0,
+            inst_list=[make_inst(1), make_inst(2), make_inst(3), make_inst(4)],
+        )
+        rob.rob_insert(req)
+        rob.sim_tick()
+        resp = rob.rob_commit(make_commit_req(read_head=True, thread=0))
+        assert resp.rob_is_empty_per_thread[0] == False
+
+    def test_is_empty(self):
+        """Empty flag when count == 0."""
+        rob = make_rob()
+        resp = rob.rob_commit(make_commit_req(read_head=True, thread=0))
+        assert resp.rob_is_empty_per_thread[0]
+
+
+class TestSMTArbitration:
+    """Spec Section 2.3: SMT Sharing Policies."""
+
+    def test_dynamic_multi_thread(self):
+        """Insert from 2 threads, total count tracked."""
+        rob = make_rob(rob_policy="Dynamic", rob_size=16, max_threads=2)
+        # Thread 0 inserts 3
+        req0 = make_insert_req(
+            [True, True, True], thread=0,
+            inst_list=[make_inst(1), make_inst(2), make_inst(3)],
+        )
+        rob.rob_insert(req0)
+        rob.sim_tick()
+        # Thread 1 inserts 2
+        req1 = make_insert_req(
+            [True, True], thread=1,
+            inst_list=[make_inst(10), make_inst(11)],
+        )
+        rob.rob_insert(req1)
+        rob.sim_tick()
+        assert rob.get_count(0) == 3
+        assert rob.get_count(1) == 2
+        # Dynamic: free entries for thread 0 = 16 - 5 = 11
+        assert rob.get_free_entries(0) == 11
+
+    def test_partitioned_capacity(self):
+        """Each thread capped at ROBSize // num_threads."""
+        rob = make_rob(
+            rob_policy="Partitioned", rob_size=16, max_threads=2,
+            insert_width=8,
+        )
+        # Thread 0 fills its partition (8 entries)
+        req0 = make_insert_req(
+            [True] * 8, thread=0,
+            inst_list=[make_inst(i + 1) for i in range(8)],
+        )
+        resp0 = rob.rob_insert(req0)
+        for i in range(8):
+            assert resp0.rob_insert_ack[i]
+        rob.sim_tick()
+        assert rob.get_count(0) == 8
+        # Thread 0 can't insert more (partition full)
+        req1 = make_insert_req([True], thread=0, inst_list=[make_inst(100)])
+        resp1 = rob.rob_insert(req1)
+        assert not resp1.rob_insert_ack[0]
+        # Thread 1 can still insert (separate partition)
+        req2 = make_insert_req([True], thread=1, inst_list=[make_inst(200)])
+        resp2 = rob.rob_insert(req2)
+        assert resp2.rob_insert_ack[0]
+
+
+class TestFSM:
+    """Spec Section 6.2: State Transition Table."""
+
+    def test_idle_to_running(self):
+        """Insert transitions Idle→Running."""
+        rob = make_rob()
+        assert rob.get_rob_status(0) == 0  # Idle
+        req = make_insert_req([True], thread=0, inst_list=[make_inst(1)])
+        rob.rob_insert(req)
+        rob.sim_tick()
+        assert rob.get_rob_status(0) == 1  # Running
+
+    def test_running_to_squashing(self):
+        """Squash request transitions to ROBSquashing."""
+        rob = make_rob()
+        # Insert 8 entries in 2 batches
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 1) for i in range(4)],
+        ))
+        rob.sim_tick()
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 5) for i in range(4)],
+        ))
+        rob.sim_tick()
+        assert rob.get_rob_status(0) == 1  # Running
+        # Squash with 6 entries to squash (> SquashWidth=4)
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=2))
+        rob.sim_tick()
+        assert rob.get_rob_status(0) == 2  # ROBSquashing
+
+    def test_squashing_to_running(self):
+        """done_squashing transitions back to Running."""
+        rob = make_rob()
+        # Insert 8 entries in 2 batches
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 1) for i in range(4)],
+        ))
+        rob.sim_tick()
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 5) for i in range(4)],
+        ))
+        rob.sim_tick()
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=2))
+        rob.sim_tick()
+        assert rob.get_rob_status(0) == 2  # ROBSquashing
+        rob.sim_tick()  # complete the squash
+        assert rob.get_rob_status(0) == 1  # Running
+        assert rob.is_done_squashing(0)

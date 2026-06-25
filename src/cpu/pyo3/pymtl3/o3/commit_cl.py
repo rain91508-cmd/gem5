@@ -1,3 +1,20 @@
+"""CommitCL — Commit Stage (CL implementation).
+
+Spec reference: Commit_Block_Spec.md Sections 1-8.
+
+Retires instructions in program order from the ROB head. Handles
+trap/fault processing, squash initiation, interrupt handling, and
+register reclamation. Produces backward control bus signals.
+
+5-Layer CL Pattern:
+  Layer 1: CalleeIfcCL methods (iew_from, rob_resp, fip_write,
+           backward_ctrl_in) — write pending_* only.
+  Layer 4: @update_once (up_commit) — copy state_* → next_*,
+           process pending_*, make CallerIfcCL calls, compute next.
+  Layer 5: @update_ff (up_commit_ff) — reset initializes state;
+           else commit next_* → state_*.
+"""
+
 import os
 import sys
 
@@ -7,46 +24,1277 @@ if _pymtl3_dir not in sys.path:
 
 from pymtl3 import *
 
+from .interfaces.iew_commit_ifc import IEWToCommitReq
+from .interfaces.commit_rob_ifc import (
+    CommitToROBReq,
+    ROBToCommitResp,
+    ROBHeadInst,
+)
+from .interfaces.commit_renamemap_ifc import (
+    CommitRenameMapReq,
+    CommitRenameMapResp,
+)
+from .interfaces.commit_freelist_ifc import CommitFreeListReq
+from .interfaces.rename_commit_fip_ifc import (
+    RenameCommitFIPWriteReq,
+    RenameCommitFIPWriteResp,
+)
+from .interfaces.backward_ctrl_ifc import (
+    BackwardCtrlBus,
+    CommitInfo,
+    BcMispredictInst,
+    BcSquashInst,
+    BcStrictlyOrderedLoad,
+)
+from .interfaces.types import PhysRegId, RegId, FaultInfo
 from .params import O3Params as P
 
 
+# ---------------------------------------------------------------------------
+# CommitStatus — Per-thread commit FSM states (Spec Section 6.1)
+# ---------------------------------------------------------------------------
+
+class CommitStatus:
+    """Per-thread commit FSM states (Spec Section 6.1).
+
+    Running          — Normal commit operation.
+    ROBSquashing     — ROB is walking and removing younger instructions.
+    TrapPending      — Trap event scheduled; waiting for trapLatency.
+    SquashAfterPending — Phase 1 of squashAfter; instruction committed.
+    """
+    Running = 0
+    ROBSquashing = 1
+    TrapPending = 2
+    SquashAfterPending = 3
+
+
+COMMIT_POLICY_ROUND_ROBIN = 0
+COMMIT_POLICY_OLDEST_READY = 1
+
+
+# ---------------------------------------------------------------------------
+# CommitCL
+# ---------------------------------------------------------------------------
+
 class CommitCL(Component):
-    """Commit stage - retires instructions from the ROB and generates trace packets."""
+    """Commit Stage -- Cycle-Level component.
 
-    def construct(s, cfg_commit_width=P.MaxWidth, cfg_max_threads=P.MaxThreads):
+    Spec reference: Commit_Block_Spec.md Sections 1-8.
 
-        def iew_from_method(req):
-            pass
+    State invariants:
+      - _state_* is only written by @update_ff (up_commit_ff)
+      - _pending_* is written by CalleeIfcCL methods, consumed/cleared
+        by @update_once (up_commit)
+      - _next_* is written by @update_once, committed by @update_ff
+    """
 
-        def iew_from_rdy():
-            return True
+    def construct(s, cfg_commit_width=P.commitWidth,
+                  cfg_max_threads=P.MaxThreads,
+                  cfg_commit_policy=P.CommitPolicy,
+                  cfg_trap_latency=P.trapLatency,
+                  cfg_max_width=P.MaxWidth,
+                  cfg_max_dest_regs=P.MaxDestRegs,
+                  cfg_squash_width=P.SquashWidth,
+                  cfg_rob_size=P.ROBSize):
 
-        s.iew_from = CalleeIfcCL(method=iew_from_method, rdy=iew_from_rdy)
+        # ------------------------------------------------------------------
+        # Config parameters (s._cfg_*)
+        # ------------------------------------------------------------------
 
-        def rob_resp_method(req):
-            pass
+        s._cfg_commit_width = cfg_commit_width
+        s._cfg_max_threads = cfg_max_threads
+        if cfg_commit_policy == "OldestReady":
+            s._cfg_commit_policy = COMMIT_POLICY_OLDEST_READY
+        else:
+            s._cfg_commit_policy = COMMIT_POLICY_ROUND_ROBIN
+        s._cfg_trap_latency = cfg_trap_latency
+        s._cfg_max_width = cfg_max_width
+        s._cfg_max_dest_regs = cfg_max_dest_regs
+        s._cfg_squash_width = cfg_squash_width
+        s._cfg_rob_size = cfg_rob_size
+        s._cfg_n_free = cfg_max_width * cfg_max_dest_regs
+        s._cfg_n_fip = cfg_squash_width * cfg_max_dest_regs
+        s._cfg_max_misc_regs = P.MaxMiscRegs
 
-        def rob_resp_rdy():
-            return True
+        NT = cfg_max_threads
+        NFREE = s._cfg_n_free
+        NFIP = s._cfg_n_fip
 
-        s.rob_resp = CalleeIfcCL(method=rob_resp_method, rdy=rob_resp_rdy)
+        # ------------------------------------------------------------------
+        # Const factory helpers (pure — no s.* writes, no comprehensions)
+        # ------------------------------------------------------------------
 
-        def backward_ctrl_in_method(req):
-            pass
+        # cl_check: const_func
+        def _make_fault_info():
+            return FaultInfo()
 
-        def backward_ctrl_in_rdy():
-            return True
+        # cl_check: const_func
+        def _make_empty_list_list():
+            result = [None] * s._cfg_max_threads
+            for i in range(s._cfg_max_threads):
+                result[i] = []
+            return result
 
-        s.backward_ctrl_in = CalleeIfcCL(method=backward_ctrl_in_method, rdy=backward_ctrl_in_rdy)
+        # cl_check: const_func
+        def _make_fault_info_list():
+            result = [None] * s._cfg_max_threads
+            for i in range(s._cfg_max_threads):
+                result[i] = _make_fault_info()
+            return result
 
-        s.rob_req = CallerIfcCL(Type=None)  # @export
-        s.cmt_rmap_req = CallerIfcCL(Type=None)  # @export
-        s.cmt_fl_req = CallerIfcCL(Type=None)  # @export
-        s.trace_request = CallerIfcCL(Type=None)  # @export
+        # ------------------------------------------------------------------
+        # State variables (s._state_* — written only by @update_ff)
+        # Spec Section 2.1: per-thread state
+        # ------------------------------------------------------------------
+
+        s._state_commit_status = [0] * s._cfg_max_threads
+        s._state_pc = [0] * s._cfg_max_threads
+        s._state_youngest_seqnum = [0] * s._cfg_max_threads
+        s._state_last_committed_seqnum = [0] * s._cfg_max_threads
+        s._state_trap_in_flight = [False] * s._cfg_max_threads
+        s._state_trap_pending = [False] * s._cfg_max_threads
+        s._state_trap_count = [0] * s._cfg_max_threads
+        s._state_committed_stores = [False] * s._cfg_max_threads
+        s._state_check_empty_rob = [False] * s._cfg_max_threads
+        s._state_changed_rob_num_entries = [False] * s._cfg_max_threads
+        s._state_squash_after_seqnum = [0] * s._cfg_max_threads
+        s._state_squash_after_pc = [0] * s._cfg_max_threads
+        s._state_no_squash_from_tc = [False] * s._cfg_max_threads
+        s._state_fip_fifo = _make_empty_list_list()
+        s._state_can_handle_interrupts = [True] * s._cfg_max_threads
+        s._state_avoid_quiesce_live_lock = [False] * s._cfg_max_threads
+        s._state_trap_squash = [False] * s._cfg_max_threads
+        s._state_tc_squash = [False] * s._cfg_max_threads
+        s._state_interrupt = _make_fault_info_list()
+
+        # Global state (Spec Section 2.2)
+        s._state_selected_thread = 0
+        s._state_rr_ptr = 0
+        s._state_drain_pending = False
+        s._state_drain_imminent = False
+
+        # ------------------------------------------------------------------
+        # Next variables (s._next_* — written by @update_once)
+        # ------------------------------------------------------------------
+
+        s._next_commit_status = [0] * s._cfg_max_threads
+        s._next_pc = [0] * s._cfg_max_threads
+        s._next_youngest_seqnum = [0] * s._cfg_max_threads
+        s._next_last_committed_seqnum = [0] * s._cfg_max_threads
+        s._next_trap_in_flight = [False] * s._cfg_max_threads
+        s._next_trap_pending = [False] * s._cfg_max_threads
+        s._next_trap_count = [0] * s._cfg_max_threads
+        s._next_committed_stores = [False] * s._cfg_max_threads
+        s._next_check_empty_rob = [False] * s._cfg_max_threads
+        s._next_changed_rob_num_entries = [False] * s._cfg_max_threads
+        s._next_squash_after_seqnum = [0] * s._cfg_max_threads
+        s._next_squash_after_pc = [0] * s._cfg_max_threads
+        s._next_no_squash_from_tc = [False] * s._cfg_max_threads
+        s._next_fip_fifo = _make_empty_list_list()
+        s._next_can_handle_interrupts = [True] * s._cfg_max_threads
+        s._next_avoid_quiesce_live_lock = [False] * s._cfg_max_threads
+        s._next_trap_squash = [False] * s._cfg_max_threads
+        s._next_tc_squash = [False] * s._cfg_max_threads
+        s._next_interrupt = _make_fault_info_list()
+
+        s._next_selected_thread = 0
+        s._next_rr_ptr = 0
+        s._next_drain_pending = False
+        s._next_drain_imminent = False
+
+        # ------------------------------------------------------------------
+        # Backward bus output signals (s._next_bc_* — written by @update_once)
+        # ------------------------------------------------------------------
+
+        s._next_bc_squash = [False] * s._cfg_max_threads
+        s._next_bc_commit_pc = [0] * s._cfg_max_threads
+        s._next_bc_done_seqnum = [0] * s._cfg_max_threads
+        s._next_bc_branch_taken = [False] * s._cfg_max_threads
+        s._next_bc_interrupt_pending = [False] * s._cfg_max_threads
+        s._next_bc_clear_interrupt = [False] * s._cfg_max_threads
+        s._next_bc_trap_pending = [False] * s._cfg_max_threads
+        s._next_bc_mispredict_inst = [None] * s._cfg_max_threads
+        s._next_bc_squash_inst = [None] * s._cfg_max_threads
+        s._next_bc_rename_squash = [False] * s._cfg_max_threads
+        s._next_bc_rename_commit_seqnum = [0] * s._cfg_max_threads
+        s._next_bc_rename_squash_seqnum = [0] * s._cfg_max_threads
+        s._next_bc_rename_rob_squashing = [False] * s._cfg_max_threads
+        s._next_bc_free_rob_entries = [0] * s._cfg_max_threads
+        s._next_bc_rob_empty = [False] * s._cfg_max_threads
+        s._next_bc_used_rob = [False] * s._cfg_max_threads
+        s._next_bc_iew_squash = [False] * s._cfg_max_threads
+        s._next_bc_iew_rob_squashing = [False] * s._cfg_max_threads
+        s._next_bc_non_spec_seqnum = [0] * s._cfg_max_threads
+        s._next_bc_strictly_ordered = [False] * s._cfg_max_threads
+        s._next_bc_serialize_after_active = [False] * s._cfg_max_threads
+        s._next_bc_decode_squash = [False] * s._cfg_max_threads
+
+        # ------------------------------------------------------------------
+        # Pending variables (s._pending_* — written by CalleeIfcCL,
+        # consumed/cleared by @update_once)
+        # ------------------------------------------------------------------
+
+        s._pending_iew = None
+        s._pending_rob_resp = None
+        s._pending_fip = None
+        s._pending_bc_in = None
+
+        # ------------------------------------------------------------------
+        # Pre-allocated request/response objects (reused across calls)
+        # ------------------------------------------------------------------
+
+        s._pre_rob_req = CommitToROBReq()
+        s._pre_rmap_req = CommitRenameMapReq()
+        s._pre_fl_req = CommitFreeListReq()
+        s._pre_fault_info = FaultInfo()
+        s._pre_bc_squash_inst = BcSquashInst()
+        s._pre_bc_mispredict_inst = BcMispredictInst()
+
+        # ==================================================================
+        # Layer 1: CalleeIfcCL methods
+        # (write pending_* only, read state_* only)
+        # ==================================================================
+
+        # ------------------------------------------------------------------
+        # iew_from — Spec Section 1.1: IEW → Commit (Registered)
+        # ------------------------------------------------------------------
+
+        def _iew_from_method(req):
+            """Buffer IEWToCommitReq (squash/redirect from IEW)."""
+            s._pending_iew = req
+
+        s.iew_from = CalleeIfcCL(
+            method=_iew_from_method,
+            rdy=lambda: s._pending_iew is None,
+        )
+
+        # ------------------------------------------------------------------
+        # rob_resp — Spec Section 1.2: ROB → Commit (Combinational push)
+        # ------------------------------------------------------------------
+
+        def _rob_resp_method(req):
+            """Buffer ROBToCommitResp (ROB head data, squash done, free entries)."""
+            s._pending_rob_resp = req
+
+        s.rob_resp = CalleeIfcCL(
+            method=_rob_resp_method,
+            rdy=lambda: s._pending_rob_resp is None,
+        )
+
+        # ------------------------------------------------------------------
+        # fip_write — Spec Section 1.5: Rename → Commit FIP push
+        # ------------------------------------------------------------------
+
+        def _fip_write_method(req):
+            """Buffer RenameCommitFIPWriteReq (FIP pushes from Rename)."""
+            s._pending_fip = req
+
+        s.fip_write = CalleeIfcCL(
+            method=_fip_write_method,
+            rdy=lambda: s._pending_fip is None,
+        )
+
+        # ------------------------------------------------------------------
+        # backward_ctrl_in — Spec Section 1.7: IEW → Commit stores signal
+        # ------------------------------------------------------------------
+
+        def _backward_ctrl_in_method(req):
+            """Buffer BackwardCtrlBus (for iew_has_stores_to_wb signal)."""
+            s._pending_bc_in = req
+
+        s.backward_ctrl_in = CalleeIfcCL(
+            method=_backward_ctrl_in_method,
+            rdy=lambda: s._pending_bc_in is None,
+        )
+
+        # ==================================================================
+        # Layer 4: CallerIfcCL ports (drive side)
+        # ==================================================================
+
+        s.rob_req = CallerIfcCL(Type=ROBToCommitResp)
+        s.cmt_rmap_req = CallerIfcCL(Type=CommitRenameMapResp)
+        s.cmt_fl_req = CallerIfcCL()
+        s.cpu_trap = CallerIfcCL()
+
+        # ==================================================================
+        # Layer 4: @update_once — per-cycle pipeline (Spec Section 3.1)
+        # ==================================================================
+
+        @update_once
+        def up_commit():
+            """Per-cycle commit pipeline (Spec Section 3.1).
+
+            1. Copy state → next, clear per-cycle flags
+            2. Process pending inputs (FIP, backward_ctrl_in, rob_resp)
+            3. Process squash sources (trap > TC > squashAfter > IEW)
+            4. Continue ROB squash (check squash_done)
+            5. commitInsts() (if not all threads squashing)
+            6. FIP drain to FreeList
+            7. Set backward bus outputs
+            """
+
+            # --------------------------------------------------------------
+            # 1. Copy state → next, clear per-cycle flags (Spec 3.1)
+            # --------------------------------------------------------------
+
+            for tid in range(s._cfg_max_threads):
+                s._next_commit_status[tid] = s._state_commit_status[tid]
+                s._next_pc[tid] = s._state_pc[tid]
+                s._next_youngest_seqnum[tid] = s._state_youngest_seqnum[tid]
+                s._next_last_committed_seqnum[tid] = (
+                    s._state_last_committed_seqnum[tid]
+                )
+                s._next_trap_in_flight[tid] = s._state_trap_in_flight[tid]
+                s._next_trap_pending[tid] = s._state_trap_pending[tid]
+                s._next_trap_count[tid] = s._state_trap_count[tid]
+                s._next_committed_stores[tid] = False
+                s._next_check_empty_rob[tid] = False
+                s._next_changed_rob_num_entries[tid] = False
+                s._next_squash_after_seqnum[tid] = (
+                    s._state_squash_after_seqnum[tid]
+                )
+                s._next_squash_after_pc[tid] = s._state_squash_after_pc[tid]
+                # Per-cycle flag: cleared each cycle, set in trap handling
+                s._next_no_squash_from_tc[tid] = False
+                s._next_fip_fifo[tid] = list(s._state_fip_fifo[tid])
+                s._next_can_handle_interrupts[tid] = (
+                    s._state_can_handle_interrupts[tid]
+                )
+                s._next_avoid_quiesce_live_lock[tid] = (
+                    s._state_avoid_quiesce_live_lock[tid]
+                )
+                s._next_trap_squash[tid] = s._state_trap_squash[tid]
+                s._next_tc_squash[tid] = s._state_tc_squash[tid]
+                s._next_interrupt[tid] = s._state_interrupt[tid]
+
+            s._next_selected_thread = s._state_selected_thread
+            s._next_rr_ptr = s._state_rr_ptr
+            s._next_drain_pending = s._state_drain_pending
+            s._next_drain_imminent = s._state_drain_imminent
+
+            # Clear backward bus outputs
+            for tid in range(s._cfg_max_threads):
+                s._next_bc_squash[tid] = False
+                s._next_bc_commit_pc[tid] = 0
+                s._next_bc_done_seqnum[tid] = 0
+                s._next_bc_branch_taken[tid] = False
+                s._next_bc_interrupt_pending[tid] = False
+                s._next_bc_clear_interrupt[tid] = False
+                s._next_bc_trap_pending[tid] = False
+                s._next_bc_mispredict_inst[tid] = None
+                s._next_bc_squash_inst[tid] = None
+                s._next_bc_rename_squash[tid] = False
+                s._next_bc_rename_commit_seqnum[tid] = 0
+                s._next_bc_rename_squash_seqnum[tid] = 0
+                s._next_bc_rename_rob_squashing[tid] = False
+                s._next_bc_free_rob_entries[tid] = 0
+                s._next_bc_rob_empty[tid] = False
+                s._next_bc_used_rob[tid] = False
+                s._next_bc_iew_squash[tid] = False
+                s._next_bc_iew_rob_squashing[tid] = False
+                s._next_bc_non_spec_seqnum[tid] = 0
+                s._next_bc_strictly_ordered[tid] = False
+                s._next_bc_serialize_after_active[tid] = False
+                s._next_bc_decode_squash[tid] = False
+
+            # --------------------------------------------------------------
+            # 2. Process pending inputs
+            # --------------------------------------------------------------
+
+            # Capture iew_has_stores_to_wb from backward_ctrl_in
+            iew_has_stores = [False] * s._cfg_max_threads
+            if s._pending_bc_in is not None:
+                bc_in = s._pending_bc_in
+                for tid in range(s._cfg_max_threads):
+                    iew_has_stores[tid] = bc_in.bc_iew_has_stores_to_wb[tid]
+                s._pending_bc_in = None
+
+            # Get buffered ROB response
+            rob_resp = None
+            if s._pending_rob_resp is not None:
+                rob_resp = s._pending_rob_resp
+                s._pending_rob_resp = None
+
+            # Update youngest_seqnum from ROB response (Spec Section 2.1)
+            if rob_resp is not None:
+                for tid in range(s._cfg_max_threads):
+                    if rob_resp.rob_youngest_seqnum[tid] > s._next_youngest_seqnum[tid]:
+                        s._next_youngest_seqnum[tid] = rob_resp.rob_youngest_seqnum[tid]
+
+            # --------------------------------------------------------------
+            # 3. Process squash sources (Spec Section 3.7)
+            # Priority: trapSquash > tcSquash > squashAfter > IEW
+            # --------------------------------------------------------------
+
+            # Local result variables (written in nested blocks, applied to
+            # _next_* at top level for PyMTL3 AST detection)
+            commit_new_pc = [None] * s._cfg_max_threads
+            commit_new_status = [-1] * s._cfg_max_threads
+            commit_new_youngest = [None] * s._cfg_max_threads
+            commit_committed_stores_flag = [False] * s._cfg_max_threads
+            commit_last_committed_sn = [0] * s._cfg_max_threads
+            commit_trap_flag = [False] * s._cfg_max_threads
+            commit_trap_in_flight_flag = [False] * s._cfg_max_threads
+            commit_trap_count_val = [0] * s._cfg_max_threads
+            commit_trap_squash_flag = [False] * s._cfg_max_threads
+            commit_selected = 0
+            commit_fip_append = _make_empty_list_list()
+
+            # Process trap in-flight countdown (Spec Section 3.6)
+            for tid in range(s._cfg_max_threads):
+                if s._state_trap_in_flight[tid]:
+                    if s._state_trap_count[tid] <= 0:
+                        commit_trap_squash_flag[tid] = True
+                        s._next_trap_in_flight[tid] = False
+                        s._next_trap_count[tid] = 0
+                    else:
+                        s._next_trap_count[tid] = (
+                            s._state_trap_count[tid] - 1
+                        )
+
+            squash_active = [False] * s._cfg_max_threads
+
+            for tid in range(s._cfg_max_threads):
+                if squash_active[tid]:
+                    continue
+
+                # trapSquash (Spec Section 3.6)
+                if s._state_trap_squash[tid]:
+                    s._next_trap_squash[tid] = False
+                    s._next_trap_pending[tid] = False
+                    # squashAll: use lastCommitedSeqNum if ROB empty
+                    sq_seqnum = s._state_last_committed_seqnum[tid]
+                    if rob_resp is not None:
+                        if not rob_resp.rob_is_empty_per_thread[tid]:
+                            if rob_resp.rob_head_valid:
+                                head_sn = (
+                                    rob_resp.rob_head_inst.robhi_seqnum
+                                )
+                                sq_seqnum = head_sn - 1
+                    commit_new_youngest[tid] = sq_seqnum
+                    commit_new_status[tid] = CommitStatus.ROBSquashing
+                    s._next_bc_squash[tid] = True
+                    s._next_bc_rename_squash[tid] = True
+                    s._next_bc_iew_squash[tid] = True
+                    s._next_bc_decode_squash[tid] = True
+                    s._next_bc_rename_rob_squashing[tid] = True
+                    s._next_bc_iew_rob_squashing[tid] = True
+                    s._next_bc_rename_squash_seqnum[tid] = sq_seqnum
+                    s._next_bc_done_seqnum[tid] = sq_seqnum
+                    squash_active[tid] = True
+                    continue
+
+                # tcSquash (Spec Section 3.7)
+                if s._state_tc_squash[tid]:
+                    s._next_tc_squash[tid] = False
+                    sq_seqnum = s._state_last_committed_seqnum[tid]
+                    if rob_resp is not None:
+                        if not rob_resp.rob_is_empty_per_thread[tid]:
+                            if rob_resp.rob_head_valid:
+                                head_sn = (
+                                    rob_resp.rob_head_inst.robhi_seqnum
+                                )
+                                sq_seqnum = head_sn - 1
+                    commit_new_youngest[tid] = sq_seqnum
+                    commit_new_status[tid] = CommitStatus.ROBSquashing
+                    s._next_bc_squash[tid] = True
+                    s._next_bc_rename_squash[tid] = True
+                    s._next_bc_iew_squash[tid] = True
+                    s._next_bc_decode_squash[tid] = True
+                    s._next_bc_rename_rob_squashing[tid] = True
+                    s._next_bc_iew_rob_squashing[tid] = True
+                    s._next_bc_rename_squash_seqnum[tid] = sq_seqnum
+                    s._next_bc_done_seqnum[tid] = sq_seqnum
+                    squash_active[tid] = True
+                    continue
+
+                # squashAfter Phase 2 (Spec Section 3.8)
+                if (s._state_commit_status[tid] ==
+                        CommitStatus.SquashAfterPending):
+                    sq_seqnum = s._state_squash_after_seqnum[tid]
+                    commit_new_youngest[tid] = sq_seqnum
+                    commit_new_status[tid] = CommitStatus.ROBSquashing
+                    s._next_bc_squash[tid] = True
+                    s._next_bc_rename_squash[tid] = True
+                    s._next_bc_iew_squash[tid] = True
+                    s._next_bc_decode_squash[tid] = True
+                    s._next_bc_rename_rob_squashing[tid] = True
+                    s._next_bc_iew_rob_squashing[tid] = True
+                    s._next_bc_rename_squash_seqnum[tid] = sq_seqnum
+                    s._next_bc_done_seqnum[tid] = sq_seqnum
+                    # Drive bc_squash_inst from buffered instruction
+                    s._next_bc_squash_inst[tid] = BcSquashInst(  # cl_check: allow=R32
+                        bc_sq_inst_seqnum=sq_seqnum,
+                        bc_sq_inst_tid=tid,
+                    )
+                    s._next_bc_commit_pc[tid] = (
+                        s._state_squash_after_pc[tid]
+                    )
+                    squash_active[tid] = True
+                    continue
+
+            # IEW squash (Spec Section 3.7)
+            if s._pending_iew is not None:
+                iew = s._pending_iew
+                for tid in range(s._cfg_max_threads):
+                    if squash_active[tid]:
+                        continue
+                    if (iew.ic_squash[tid] and
+                            s._state_commit_status[tid] !=
+                            CommitStatus.TrapPending):
+                        if (iew.ic_squash_seqnum[tid] <=
+                                s._next_youngest_seqnum[tid]):
+                            squashed_inst = iew.ic_squash_seqnum[tid]
+                            if iew.ic_include_squash_inst[tid]:
+                                squashed_inst -= 1
+                            commit_new_youngest[tid] = squashed_inst
+                            s._next_commit_status[tid] = (
+                                CommitStatus.ROBSquashing
+                            )
+                            s._next_bc_squash[tid] = True
+                            s._next_bc_rename_squash[tid] = True
+                            s._next_bc_iew_squash[tid] = True
+                            s._next_bc_decode_squash[tid] = True
+                            s._next_bc_rename_rob_squashing[tid] = True
+                            s._next_bc_iew_rob_squashing[tid] = True
+                            s._next_bc_rename_squash_seqnum[tid] = (
+                                squashed_inst
+                            )
+                            s._next_bc_done_seqnum[tid] = squashed_inst
+                            s._next_bc_commit_pc[tid] = (
+                                iew.ic_next_pc[tid]
+                            )
+                            # Set bc_squash_inst for IEW squash.
+                            # Simplification: synthesize a minimal BcSquashInst
+                            # with just seqnum and tid. A full implementation
+                            # would set rob_req.rob_find_req=True with the
+                            # squashed_inst seqnum and thread, and the ROB would
+                            # return the found instruction in rob_resp.rob_find_inst
+                            # the following cycle. That instruction would then
+                            # populate the full bc_squash_inst fields.
+                            s._next_bc_squash_inst[tid] = BcSquashInst(  # cl_check: allow=R32
+                                bc_sq_inst_seqnum=squashed_inst,
+                                bc_sq_inst_tid=tid,
+                            )
+                            # Set mispredict info if available
+                            if iew.ic_mispredict_inst:
+                                for mi in range(s._cfg_commit_width):
+                                    if mi >= len(iew.ic_mispredict_inst):
+                                        break
+                                    mp = iew.ic_mispredict_inst[mi]
+                                    if mp.ic_misp_inst_tid == tid:
+                                        s._next_bc_mispredict_inst[tid] = (
+                                            BcMispredictInst(  # cl_check: allow=R32
+                                                bc_misp_inst_seqnum=(
+                                                    mp.ic_misp_inst_seqnum
+                                                ),
+                                                bc_misp_inst_tid=tid,
+                                                bc_misp_inst_pc=(
+                                                    mp.ic_misp_inst_pc
+                                                ),
+                                            )
+                                        )
+                                        s._next_bc_branch_taken[tid] = (
+                                            iew.ic_branch_taken[tid]
+                                        )
+                                        break
+                            squash_active[tid] = True
+                s._pending_iew = None
+
+            # --------------------------------------------------------------
+            # 4. Continue ROB squash (Spec Section 3.1)
+            # --------------------------------------------------------------
+
+            if rob_resp is not None:
+                for tid in range(s._cfg_max_threads):
+                    if (s._next_commit_status[tid] ==
+                            CommitStatus.ROBSquashing):
+                        if rob_resp.rob_squash_done[tid]:
+                            commit_new_status[tid] = CommitStatus.Running
+
+            # --------------------------------------------------------------
+            # 5. commitInsts() (Spec Section 3.2)
+            # --------------------------------------------------------------
+
+            all_squashing = True
+            for tid in range(s._cfg_max_threads):
+                if (s._next_commit_status[tid] !=
+                        CommitStatus.ROBSquashing):
+                    all_squashing = False
+
+            # Build rob_req for squash commands if any squash was initiated
+            rob_req = s._pre_rob_req
+            rob_req.rob_read_head_req = False
+            rob_req.rob_retire_req = False
+            rob_req.rob_squash_req = False
+            rob_req.rob_find_req = False
+            rob_req.rob_clear_can_commit_req = False
+            rob_req.rob_retire_count = 0
+            rob_req.rob_retire_thread = 0
+            rob_req.rob_squash_thread = 0
+            rob_req.rob_squash_seqnum = 0
+            rob_req.rob_find_thread = 0
+            rob_req.rob_find_seqnum = 0
+            rob_req.rob_clear_can_commit_thread = 0
+            rob_req.rob_read_head_thread = 0
+
+            # Accumulate commit-time FreeList frees (Spec Section 3.4.3)
+            commit_free_list = []
+
+            squash_rob_req = False
+            squash_rob_tid = 0
+            squash_rob_seqnum = 0
+
+            for tid in range(s._cfg_max_threads):
+                if squash_active[tid]:
+                    squash_rob_req = True
+                    squash_rob_tid = tid
+                    squash_rob_seqnum = commit_new_youngest[tid] if commit_new_youngest[tid] is not None else s._next_youngest_seqnum[tid]
+                    break
+
+            if not all_squashing and rob_resp is not None:
+                # Select thread via SMT policy (Spec Section 2.4)
+                selected_tid = 0
+                if s._cfg_commit_policy == COMMIT_POLICY_ROUND_ROBIN:
+                    # Round-robin: find next ready thread
+                    found = False
+                    for i in range(s._cfg_max_threads):
+                        t = (s._state_rr_ptr + i) % s._cfg_max_threads
+                        if (s._next_commit_status[t] ==
+                                CommitStatus.Running):
+                            if rob_resp.rob_head_valid_per_thread[t]:
+                                selected_tid = t
+                                found = True
+                                break
+                    if not found:
+                        for i in range(s._cfg_max_threads):
+                            t = (s._state_rr_ptr + i) % s._cfg_max_threads
+                            if (s._next_commit_status[t] ==
+                                    CommitStatus.Running):
+                                selected_tid = t
+                                found = True
+                                break
+                    s._next_rr_ptr = (selected_tid + 1) % s._cfg_max_threads
+                else:
+                    # OldestReady: select thread with smallest head seqnum
+                    best_seqnum = -1
+                    found = False
+                    for t in range(s._cfg_max_threads):
+                        if (s._next_commit_status[t] ==
+                                CommitStatus.Running):
+                            if rob_resp.rob_head_valid_per_thread[t]:
+                                sn = rob_resp.rob_youngest_seqnum[t]
+                                if not found or sn < best_seqnum:
+                                    best_seqnum = sn
+                                    selected_tid = t
+                                    found = True
+                    if not found:
+                        for t in range(s._cfg_max_threads):
+                            if (s._next_commit_status[t] ==
+                                    CommitStatus.Running):
+                                selected_tid = t
+                                break
+                commit_selected = selected_tid
+
+                if (s._next_commit_status[selected_tid] ==
+                        CommitStatus.Running):
+                    # commitInsts loop (Spec Section 3.2)
+                    if (rob_resp.rob_head_valid and
+                            rob_resp.rob_head_ready):
+                        head = rob_resp.rob_head_inst
+
+                        # Update PC to head instruction's PC
+                        commit_new_pc[selected_tid] = head.robhi_pc
+
+                        # Step 6: If head is squashed, silently retire
+                        if head.robhi_status == 2:
+                            rob_req.rob_retire_req = True
+                            rob_req.rob_retire_thread = selected_tid
+                            rob_req.rob_retire_count = 1
+                        # Step 7: FU check (simplified — always pass)
+                        # Step 8: commitHead
+                        elif (not head.robhi_executed and
+                              head.robhi_status == 0):
+                            # Non-speculative handling (Spec Section 3.5)
+                            if (rob_req.rob_retire_count == 0 and
+                                    not iew_has_stores[selected_tid]):
+                                s._next_bc_non_spec_seqnum[
+                                    selected_tid
+                                ] = head.robhi_seqnum
+                                rob_req.rob_clear_can_commit_req = True
+                                rob_req.rob_clear_can_commit_thread = (
+                                    selected_tid
+                                )
+                                # Strictly-ordered load handling (Spec 3.5)
+                                # Simplification: use head.robhi_is_store as a
+                                # proxy for strictly-ordered (stores can be
+                                # strictly-ordered). A full implementation would
+                                # check a dedicated robhi_strictly_ordered flag.
+                                if head.robhi_is_store:
+                                    s._next_bc_strictly_ordered[
+                                        selected_tid
+                                    ] = True
+                        elif head.robhi_fault.fault_valid:
+                            # Fault/trap handling (Spec Section 3.6)
+                            if (rob_req.rob_retire_count == 0 and
+                                    not iew_has_stores[selected_tid]):
+                                # Guard met — process trap
+                                commit_trap_flag[selected_tid] = True
+                                s._next_commit_status[selected_tid] = (
+                                    CommitStatus.TrapPending
+                                )
+                                s._next_bc_trap_pending[selected_tid] = (
+                                    True
+                                )
+                                # noSquashFromTC: prevent TC squash during
+                                # trap critical section (Spec Section 3.6)
+                                s._next_no_squash_from_tc[selected_tid] = (
+                                    True
+                                )
+                                # Call cpu_trap
+                                if (s.cpu_trap.rdy.method is not None and
+                                        s.cpu_trap.rdy()):
+                                    s.cpu_trap(head.robhi_fault)
+                                # Schedule trap squash
+                                if s._cfg_trap_latency <= 1:
+                                    s._next_trap_squash[selected_tid] = (
+                                        True
+                                    )
+                                    s._next_trap_in_flight[selected_tid] = (
+                                        False
+                                    )
+                                else:
+                                    s._next_trap_in_flight[selected_tid] = (
+                                        True
+                                    )
+                                    s._next_trap_count[selected_tid] = (
+                                        s._cfg_trap_latency - 1
+                                    )
+                        else:
+                            # Normal commit (Spec Section 3.4)
+                            # RenameMap update
+                            for d in range(s._cfg_max_dest_regs):
+                                if d >= head.robhi_num_dests:
+                                    break
+                                rmap_req = s._pre_rmap_req
+                                rmap_req.cmt_map_set_req_valid = True
+                                rmap_req.cmt_map_arch_reg = (
+                                    head.robhi_flat_dest_reg[d]
+                                )
+                                rmap_req.cmt_map_phys_reg = (
+                                    head.robhi_phys_dest_reg[d]
+                                )
+                                rmap_req.cmt_map_is_commit = True
+                                if (s.cmt_rmap_req.rdy.method is not None
+                                        and s.cmt_rmap_req.rdy()):
+                                    s.cmt_rmap_req(rmap_req)
+
+                            # FreeList reclamation (Spec Section 3.4.3)
+                            for d in range(s._cfg_max_dest_regs):
+                                if d >= head.robhi_num_dests:
+                                    break
+                                prev_reg = head.robhi_prev_phys_reg[d]
+                                new_reg = head.robhi_phys_dest_reg[d]
+                                if (prev_reg.flat_index !=
+                                        new_reg.flat_index):
+                                    commit_free_list.append(prev_reg)  # cl_check: allow=R24
+
+                            # ROB retire
+                            rob_req.rob_retire_req = True
+                            rob_req.rob_retire_thread = selected_tid
+                            rob_req.rob_retire_count = 1
+
+                            # Broadcast done_seqnum
+                            s._next_bc_done_seqnum[selected_tid] = (
+                                head.robhi_seqnum
+                            )
+                            s._next_last_committed_seqnum[selected_tid] = (
+                                head.robhi_seqnum
+                            )
+
+                            # Store flag
+                            commit_committed_stores_flag[selected_tid] = True
+
+                            # Interrupt gating
+                            s._next_can_handle_interrupts[selected_tid] = True
+
+                            # MiscReg/CSR update on commit (Spec Section 3.4.2)
+                            # Simplification: the CL model does not update CSR
+                            # state here. A full implementation would call a CPU
+                            # CSR interface with head.robhi_dest_misc_reg_idx and
+                            # head.robhi_dest_misc_reg_val for each misc dest
+                            # when head.robhi_num_misc_dests > 0.
+
+                            # PC advance
+                            commit_new_pc[selected_tid] = head.robhi_pc + 4
+
+                            # SerializeAfter Phase 1 / squashAfter (Spec 3.8)
+                            # Simplification: use head.robhi_is_store as a proxy
+                            # for serialize_after (atomic/store-conditional).
+                            # A full implementation would check a dedicated
+                            # robhi_serialize_after flag on the head instruction.
+                            if head.robhi_is_store:
+                                s._next_commit_status[selected_tid] = (
+                                    CommitStatus.SquashAfterPending
+                                )
+                                s._next_squash_after_seqnum[selected_tid] = (
+                                    head.robhi_seqnum
+                                )
+                                s._next_squash_after_pc[selected_tid] = (
+                                    head.robhi_pc + 4
+                                )
+
+            # --------------------------------------------------------------
+            # Build and send rob_req (Spec Section 1.2)
+            # --------------------------------------------------------------
+
+            # If squash was initiated, set squash fields
+            if squash_rob_req:
+                rob_req.rob_squash_req = True
+                rob_req.rob_squash_thread = squash_rob_tid
+                rob_req.rob_squash_seqnum = squash_rob_seqnum
+
+            # Send rob_req if any operation is needed
+            rob_req_needed = (
+                rob_req.rob_retire_req or
+                rob_req.rob_squash_req or
+                rob_req.rob_find_req or
+                rob_req.rob_clear_can_commit_req
+            )
+            if rob_req_needed:
+                if (s.rob_req.rdy.method is not None and
+                        s.rob_req.rdy()):
+                    s.rob_req(rob_req)
+
+            # --------------------------------------------------------------
+            # 6. FIP drain to FreeList (Spec Section 3.10)
+            # --------------------------------------------------------------
+
+            fl_req = s._pre_fl_req
+            for i in range(s._cfg_n_free):
+                fl_req.cmt_fl_free_req_valid[i] = False
+            fl_free_idx = 0
+
+            # Commit-time frees have priority (Spec Section 3.10)
+            for d in range(s._cfg_max_dest_regs):
+                if d >= len(commit_free_list):
+                    break
+                if fl_free_idx >= s._cfg_n_free:
+                    break
+                fl_req.cmt_fl_free_req_valid[fl_free_idx] = True
+                fl_req.cmt_fl_free_phys_reg[fl_free_idx] = (
+                    commit_free_list[d]
+                )
+                fl_free_idx += 1
+
+            # Drain FIP FIFO if not squashing
+            for tid in range(s._cfg_max_threads):
+                if (s._next_commit_status[tid] !=
+                        CommitStatus.ROBSquashing):
+                    fip_fifo = s._next_fip_fifo[tid]
+                    fip_pop_count = 0
+                    for i in range(s._cfg_n_free):
+                        if len(fip_fifo) <= fip_pop_count:
+                            break
+                        if fl_free_idx >= s._cfg_n_free:
+                            break
+                        phys_reg = fip_fifo[fip_pop_count]
+                        fip_pop_count += 1
+                        fl_req.cmt_fl_free_req_valid[fl_free_idx] = True
+                        fl_req.cmt_fl_free_phys_reg[fl_free_idx] = (
+                            phys_reg
+                        )
+                        fl_free_idx += 1
+                    if fip_pop_count > 0:
+                        s._next_fip_fifo[tid] = fip_fifo[fip_pop_count:]
+
+            # Send fl_req if any frees
+            fl_req_needed = False
+            for i in range(s._cfg_n_free):
+                if fl_req.cmt_fl_free_req_valid[i]:
+                    fl_req_needed = True
+                    break
+            if fl_req_needed:
+                if (s.cmt_fl_req.rdy.method is not None and
+                        s.cmt_fl_req.rdy()):
+                    s.cmt_fl_req(fl_req)
+
+            # Process FIP writes from Rename AFTER drain (Spec Section 1.5)
+            # New entries are not drained in the same cycle they arrive
+            if s._pending_fip is not None:
+                fip = s._pending_fip
+                fip_tid = fip.cmt_fip_write_thread
+                if fip_tid < s._cfg_max_threads:
+                    for i in range(s._cfg_n_fip):
+                        if fip.cmt_fip_write_valid[i]:
+                            commit_fip_append[fip_tid].append(  # cl_check: allow=R24
+                                fip.cmt_fip_write_phys_reg[i]
+                            )
+                s._pending_fip = None
+
+            # --------------------------------------------------------------
+            # Apply commit results to _next_* (top level for AST detection)
+            # --------------------------------------------------------------
+            for tid in range(s._cfg_max_threads):
+                if commit_new_pc[tid] is not None:
+                    s._next_pc[tid] = commit_new_pc[tid]
+                if commit_new_status[tid] >= 0:
+                    s._next_commit_status[tid] = commit_new_status[tid]
+                if commit_new_youngest[tid] is not None:
+                    s._next_youngest_seqnum[tid] = commit_new_youngest[tid]
+                if commit_committed_stores_flag[tid]:
+                    s._next_committed_stores[tid] = True
+                if commit_last_committed_sn[tid] > 0:
+                    s._next_last_committed_seqnum[tid] = commit_last_committed_sn[tid]
+                if commit_trap_flag[tid]:
+                    s._next_trap_pending[tid] = True
+                if commit_trap_in_flight_flag[tid]:
+                    s._next_trap_in_flight[tid] = True
+                if commit_trap_count_val[tid] > 0:
+                    s._next_trap_count[tid] = commit_trap_count_val[tid]
+                if commit_trap_squash_flag[tid]:
+                    s._next_trap_squash[tid] = True
+            s._next_selected_thread = commit_selected
+            for tid in range(s._cfg_max_threads):
+                for fip_idx in range(s._cfg_n_fip):
+                    if fip_idx >= len(commit_fip_append[tid]):
+                        break
+                    s._next_fip_fifo[tid].append(commit_fip_append[tid][fip_idx])  # cl_check: allow=R24
+
+            # --------------------------------------------------------------
+            # 7. Set backward bus outputs (Spec Section 1.6)
+            # --------------------------------------------------------------
+
+            if rob_resp is not None:
+                for tid in range(s._cfg_max_threads):
+                    s._next_bc_free_rob_entries[tid] = (
+                        rob_resp.rob_free_entries_per_thread[tid]
+                    )
+                    s._next_bc_used_rob[tid] = (
+                        rob_resp.rob_entries_changed[tid]
+                    )
+                    s._next_bc_rename_rob_squashing[tid] = (
+                        s._next_commit_status[tid] ==
+                        CommitStatus.ROBSquashing
+                    )
+                    s._next_bc_iew_rob_squashing[tid] = (
+                        s._next_commit_status[tid] ==
+                        CommitStatus.ROBSquashing
+                    )
+                    # rename_commit_seqnum when not squashing
+                    if not s._next_bc_rename_squash[tid]:
+                        s._next_bc_rename_commit_seqnum[tid] = (
+                            s._next_last_committed_seqnum[tid]
+                        )
+
+            # emptyROB four-way conjunction (Spec Section 3.9)
+            for tid in range(s._cfg_max_threads):
+                rob_is_empty = True
+                if rob_resp is not None:
+                    rob_is_empty = rob_resp.rob_is_empty_per_thread[tid]
+                bc_rob_empty = (
+                    s._state_check_empty_rob[tid] and
+                    rob_is_empty and
+                    not iew_has_stores[tid] and
+                    not s._next_committed_stores[tid]
+                )
+                s._next_bc_rob_empty[tid] = bc_rob_empty
+                # Set check_empty_rob when entries changed and ROB is empty
+                if rob_resp is not None:
+                    if (rob_resp.rob_entries_changed[tid] and
+                            rob_is_empty):
+                        s._next_check_empty_rob[tid] = True
+
+            # Drive trap_pending on backward bus
+            for tid in range(s._cfg_max_threads):
+                s._next_bc_trap_pending[tid] = (
+                    s._next_trap_pending[tid]
+                )
+
+        s.up_commit = up_commit
+
+        # ==================================================================
+        # Layer 5: @update_ff — commit next → state / reset
+        # ==================================================================
 
         @update_ff
-        def up_commit():
+        def up_commit_ff():
+            """Reset or commit next_* → state_* (Spec Section 8)."""
             if s.reset:
-                pass
+                s._state_commit_status = [0] * s._cfg_max_threads
+                s._state_pc = [0] * s._cfg_max_threads
+                s._state_youngest_seqnum = [0] * s._cfg_max_threads
+                s._state_last_committed_seqnum = [0] * s._cfg_max_threads
+                s._state_trap_in_flight = [False] * s._cfg_max_threads
+                s._state_trap_pending = [False] * s._cfg_max_threads
+                s._state_trap_count = [0] * s._cfg_max_threads
+                s._state_committed_stores = [False] * s._cfg_max_threads
+                s._state_check_empty_rob = [False] * s._cfg_max_threads
+                s._state_changed_rob_num_entries = [False] * s._cfg_max_threads
+                s._state_squash_after_seqnum = [0] * s._cfg_max_threads
+                s._state_squash_after_pc = [0] * s._cfg_max_threads
+                s._state_no_squash_from_tc = [False] * s._cfg_max_threads
+                s._state_fip_fifo = _make_empty_list_list()
+                s._state_can_handle_interrupts = [True] * s._cfg_max_threads
+                s._state_avoid_quiesce_live_lock = [False] * s._cfg_max_threads
+                s._state_trap_squash = [False] * s._cfg_max_threads
+                s._state_tc_squash = [False] * s._cfg_max_threads
+                s._state_interrupt = _make_fault_info_list()
+                s._state_selected_thread = 0
+                s._state_rr_ptr = 0
+                s._state_drain_pending = False
+                s._state_drain_imminent = False
+                s._pending_iew = None
+                s._pending_rob_resp = None
+                s._pending_fip = None
+                s._pending_bc_in = None
+                # Reset next_* variables
+                s._next_commit_status = [0] * s._cfg_max_threads
+                s._next_pc = [0] * s._cfg_max_threads
+                s._next_youngest_seqnum = [0] * s._cfg_max_threads
+                s._next_last_committed_seqnum = [0] * s._cfg_max_threads
+                s._next_trap_in_flight = [False] * s._cfg_max_threads
+                s._next_trap_pending = [False] * s._cfg_max_threads
+                s._next_trap_count = [0] * s._cfg_max_threads
+                s._next_committed_stores = [False] * s._cfg_max_threads
+                s._next_check_empty_rob = [False] * s._cfg_max_threads
+                s._next_changed_rob_num_entries = [False] * s._cfg_max_threads
+                s._next_squash_after_seqnum = [0] * s._cfg_max_threads
+                s._next_squash_after_pc = [0] * s._cfg_max_threads
+                s._next_no_squash_from_tc = [False] * s._cfg_max_threads
+                s._next_fip_fifo = _make_empty_list_list()
+                s._next_can_handle_interrupts = [True] * s._cfg_max_threads
+                s._next_avoid_quiesce_live_lock = [False] * s._cfg_max_threads
+                s._next_trap_squash = [False] * s._cfg_max_threads
+                s._next_tc_squash = [False] * s._cfg_max_threads
+                s._next_interrupt = _make_fault_info_list()
+                s._next_selected_thread = 0
+                s._next_rr_ptr = 0
+                s._next_drain_pending = False
+                s._next_drain_imminent = False
+                s._next_bc_squash = [False] * s._cfg_max_threads
+                s._next_bc_commit_pc = [0] * s._cfg_max_threads
+                s._next_bc_done_seqnum = [0] * s._cfg_max_threads
+                s._next_bc_branch_taken = [False] * s._cfg_max_threads
+                s._next_bc_interrupt_pending = [False] * s._cfg_max_threads
+                s._next_bc_clear_interrupt = [False] * s._cfg_max_threads
+                s._next_bc_trap_pending = [False] * s._cfg_max_threads
+                s._next_bc_mispredict_inst = [None] * s._cfg_max_threads
+                s._next_bc_squash_inst = [None] * s._cfg_max_threads
+                s._next_bc_rename_squash = [False] * s._cfg_max_threads
+                s._next_bc_rename_commit_seqnum = [0] * s._cfg_max_threads
+                s._next_bc_rename_squash_seqnum = [0] * s._cfg_max_threads
+                s._next_bc_rename_rob_squashing = [False] * s._cfg_max_threads
+                s._next_bc_free_rob_entries = [0] * s._cfg_max_threads
+                s._next_bc_rob_empty = [False] * s._cfg_max_threads
+                s._next_bc_used_rob = [False] * s._cfg_max_threads
+                s._next_bc_iew_squash = [False] * s._cfg_max_threads
+                s._next_bc_iew_rob_squashing = [False] * s._cfg_max_threads
+                s._next_bc_non_spec_seqnum = [0] * s._cfg_max_threads
+                s._next_bc_strictly_ordered = [False] * s._cfg_max_threads
+                s._next_bc_serialize_after_active = [False] * s._cfg_max_threads
+                s._next_bc_decode_squash = [False] * s._cfg_max_threads
             else:
-                pass
+                for tid in range(s._cfg_max_threads):
+                    s._state_commit_status[tid] = s._next_commit_status[tid]
+                    s._state_pc[tid] = s._next_pc[tid]
+                    s._state_youngest_seqnum[tid] = s._next_youngest_seqnum[tid]
+                    s._state_last_committed_seqnum[tid] = s._next_last_committed_seqnum[tid]
+                    s._state_trap_in_flight[tid] = s._next_trap_in_flight[tid]
+                    s._state_trap_pending[tid] = s._next_trap_pending[tid]
+                    s._state_trap_count[tid] = s._next_trap_count[tid]
+                    s._state_committed_stores[tid] = s._next_committed_stores[tid]
+                    s._state_check_empty_rob[tid] = s._next_check_empty_rob[tid]
+                    s._state_changed_rob_num_entries[tid] = s._next_changed_rob_num_entries[tid]
+                    s._state_squash_after_seqnum[tid] = s._next_squash_after_seqnum[tid]
+                    s._state_squash_after_pc[tid] = s._next_squash_after_pc[tid]
+                    s._state_no_squash_from_tc[tid] = s._next_no_squash_from_tc[tid]
+                    s._state_fip_fifo[tid] = list(s._next_fip_fifo[tid])
+                    s._state_can_handle_interrupts[tid] = s._next_can_handle_interrupts[tid]
+                    s._state_avoid_quiesce_live_lock[tid] = s._next_avoid_quiesce_live_lock[tid]
+                    s._state_trap_squash[tid] = s._next_trap_squash[tid]
+                    s._state_tc_squash[tid] = s._next_tc_squash[tid]
+                    s._state_interrupt[tid] = s._next_interrupt[tid]
+                s._state_selected_thread = s._next_selected_thread
+                s._state_rr_ptr = s._next_rr_ptr
+                s._state_drain_pending = s._next_drain_pending
+                s._state_drain_imminent = s._next_drain_imminent
+
+        s.up_commit_ff = up_commit_ff
+
+        # ==================================================================
+        # Constraints
+        # ==================================================================
+
+        s.add_constraints(
+            M(s.iew_from) < U(up_commit),
+            M(s.rob_resp) < U(up_commit),
+            M(s.fip_write) < U(up_commit),
+            M(s.backward_ctrl_in) < U(up_commit),
+            U(up_commit) < U(up_commit_ff),
+        )
+
+        # ==================================================================
+        # Public accessors (for testing)
+        # ==================================================================
+
+        def get_commit_status(tid):
+            return s._next_commit_status[tid]
+        s.get_commit_status = get_commit_status
+
+        def get_pc(tid):
+            return s._next_pc[tid]
+        s.get_pc = get_pc
+
+        def get_youngest_seqnum(tid):
+            return s._next_youngest_seqnum[tid]
+        s.get_youngest_seqnum = get_youngest_seqnum
+
+        def get_last_committed_seqnum(tid):
+            return s._next_last_committed_seqnum[tid]
+        s.get_last_committed_seqnum = get_last_committed_seqnum
+
+        def get_trap_in_flight(tid):
+            return s._next_trap_in_flight[tid]
+        s.get_trap_in_flight = get_trap_in_flight
+
+        def get_trap_pending(tid):
+            return s._next_trap_pending[tid]
+        s.get_trap_pending = get_trap_pending
+
+        def get_committed_stores(tid):
+            return s._next_committed_stores[tid]
+        s.get_committed_stores = get_committed_stores
+
+        def get_check_empty_rob(tid):
+            return s._next_check_empty_rob[tid]
+        s.get_check_empty_rob = get_check_empty_rob
+
+        def get_fip_fifo_count(tid):
+            return len(s._next_fip_fifo[tid])
+        s.get_fip_fifo_count = get_fip_fifo_count
+
+        def get_can_handle_interrupts(tid):
+            return s._next_can_handle_interrupts[tid]
+        s.get_can_handle_interrupts = get_can_handle_interrupts
+
+        def get_drain_pending():
+            return s._next_drain_pending
+        s.get_drain_pending = get_drain_pending
+
+        def get_drain_imminent():
+            return s._next_drain_imminent
+        s.get_drain_imminent = get_drain_imminent
+
+        def get_selected_thread():
+            return s._next_selected_thread
+        s.get_selected_thread = get_selected_thread
+
+        def get_rr_ptr():
+            return s._next_rr_ptr
+        s.get_rr_ptr = get_rr_ptr
+
+        def get_no_squash_from_tc(tid):
+            return s._next_no_squash_from_tc[tid]
+        s.get_no_squash_from_tc = get_no_squash_from_tc
+
+        def get_squash_after_seqnum(tid):
+            return s._next_squash_after_seqnum[tid]
+        s.get_squash_after_seqnum = get_squash_after_seqnum
+
+        def get_squash_after_pc(tid):
+            return s._next_squash_after_pc[tid]
+        s.get_squash_after_pc = get_squash_after_pc
+
+        # Backward bus output accessors
+
+        def get_bc_squash(tid):
+            return s._next_bc_squash[tid]
+        s.get_bc_squash = get_bc_squash
+
+        def get_bc_commit_pc(tid):
+            return s._next_bc_commit_pc[tid]
+        s.get_bc_commit_pc = get_bc_commit_pc
+
+        def get_bc_done_seqnum(tid):
+            return s._next_bc_done_seqnum[tid]
+        s.get_bc_done_seqnum = get_bc_done_seqnum
+
+        def get_bc_branch_taken(tid):
+            return s._next_bc_branch_taken[tid]
+        s.get_bc_branch_taken = get_bc_branch_taken
+
+        def get_bc_interrupt_pending(tid):
+            return s._next_bc_interrupt_pending[tid]
+        s.get_bc_interrupt_pending = get_bc_interrupt_pending
+
+        def get_bc_clear_interrupt(tid):
+            return s._next_bc_clear_interrupt[tid]
+        s.get_bc_clear_interrupt = get_bc_clear_interrupt
+
+        def get_bc_trap_pending(tid):
+            return s._next_bc_trap_pending[tid]
+        s.get_bc_trap_pending = get_bc_trap_pending
+
+        def get_bc_mispredict_inst(tid):
+            return s._next_bc_mispredict_inst[tid]
+        s.get_bc_mispredict_inst = get_bc_mispredict_inst
+
+        def get_bc_squash_inst(tid):
+            return s._next_bc_squash_inst[tid]
+        s.get_bc_squash_inst = get_bc_squash_inst
+
+        def get_bc_rename_squash(tid):
+            return s._next_bc_rename_squash[tid]
+        s.get_bc_rename_squash = get_bc_rename_squash
+
+        def get_bc_rename_commit_seqnum(tid):
+            return s._next_bc_rename_commit_seqnum[tid]
+        s.get_bc_rename_commit_seqnum = get_bc_rename_commit_seqnum
+
+        def get_bc_rename_squash_seqnum(tid):
+            return s._next_bc_rename_squash_seqnum[tid]
+        s.get_bc_rename_squash_seqnum = get_bc_rename_squash_seqnum
+
+        def get_bc_rename_rob_squashing(tid):
+            return s._next_bc_rename_rob_squashing[tid]
+        s.get_bc_rename_rob_squashing = get_bc_rename_rob_squashing
+
+        def get_bc_free_rob_entries(tid):
+            return s._next_bc_free_rob_entries[tid]
+        s.get_bc_free_rob_entries = get_bc_free_rob_entries
+
+        def get_bc_rob_empty(tid):
+            return s._next_bc_rob_empty[tid]
+        s.get_bc_rob_empty = get_bc_rob_empty
+
+        def get_bc_used_rob(tid):
+            return s._next_bc_used_rob[tid]
+        s.get_bc_used_rob = get_bc_used_rob
+
+        def get_bc_iew_squash(tid):
+            return s._next_bc_iew_squash[tid]
+        s.get_bc_iew_squash = get_bc_iew_squash
+
+        def get_bc_iew_rob_squashing(tid):
+            return s._next_bc_iew_rob_squashing[tid]
+        s.get_bc_iew_rob_squashing = get_bc_iew_rob_squashing
+
+        def get_bc_non_spec_seqnum(tid):
+            return s._next_bc_non_spec_seqnum[tid]
+        s.get_bc_non_spec_seqnum = get_bc_non_spec_seqnum
+
+        def get_bc_strictly_ordered(tid):
+            return s._next_bc_strictly_ordered[tid]
+        s.get_bc_strictly_ordered = get_bc_strictly_ordered
+
+        def get_bc_serialize_after_active(tid):
+            return s._next_bc_serialize_after_active[tid]
+        s.get_bc_serialize_after_active = get_bc_serialize_after_active
+
+        def get_bc_decode_squash(tid):
+            return s._next_bc_decode_squash[tid]
+        s.get_bc_decode_squash = get_bc_decode_squash
+
+    def line_trace(s):
+        return "CommitCL"

@@ -1,0 +1,403 @@
+"""Shared test infrastructure for Commit CL component tests.
+
+Uses real PyMTL3 (v3.1+) for simulation with DefaultPassGroup(),
+sim_reset(), and sim_tick().
+
+Import strategy:
+  1. Import real pymtl3 FIRST (before any local path manipulation)
+  2. Add local pymtl3/ directory to sys.path for o3.* imports
+  3. Create dummy 'o3' package module to prevent o3/__init__.py
+     from importing the full pipeline (O3CoreCL)
+"""
+
+import os
+import sys
+import types
+
+# ---------------------------------------------------------------------------
+# Step 1: Import real pymtl3 FIRST
+# ---------------------------------------------------------------------------
+
+import pymtl3
+
+# ---------------------------------------------------------------------------
+# Step 2: Add local pymtl3/ directory to sys.path for o3.* imports
+# ---------------------------------------------------------------------------
+
+_o3_dir = os.path.join(os.path.dirname(__file__), "..", "..")
+_o3_dir = os.path.abspath(_o3_dir)
+if _o3_dir not in sys.path:
+    sys.path.insert(0, _o3_dir)
+
+# ---------------------------------------------------------------------------
+# Step 3: Create dummy 'o3' and 'o3.interfaces' package modules
+# ---------------------------------------------------------------------------
+
+_o3_path = os.path.join(_o3_dir, "o3")
+if "o3" in sys.modules:
+    _existing = sys.modules["o3"]
+    _existing_path = getattr(_existing, "__path__", None)
+    if _existing_path is None or _existing_path != [_o3_path]:
+        _existing.__path__ = [_o3_path]
+    if not hasattr(_existing, "__package__") or _existing.__package__ != "o3":
+        _existing.__package__ = "o3"
+else:
+    _o3_module = types.ModuleType("o3")
+    _o3_module.__path__ = [_o3_path]
+    _o3_module.__package__ = "o3"
+    sys.modules["o3"] = _o3_module
+
+_o3_interfaces_path = os.path.join(_o3_dir, "o3", "interfaces")
+if "o3.interfaces" in sys.modules:
+    _existing = sys.modules["o3.interfaces"]
+    _existing_path = getattr(_existing, "__path__", None)
+    if _existing_path is None or _existing_path != [_o3_interfaces_path]:
+        _existing.__path__ = [_o3_interfaces_path]
+    if not hasattr(_existing, "__package__") or _existing.__package__ != "o3.interfaces":
+        _existing.__package__ = "o3.interfaces"
+else:
+    _o3_interfaces = types.ModuleType("o3.interfaces")
+    _o3_interfaces.__path__ = [_o3_interfaces_path]
+    _o3_interfaces.__package__ = "o3.interfaces"
+    sys.modules["o3.interfaces"] = _o3_interfaces
+
+import pytest
+
+from pymtl3 import DefaultPassGroup, Component, CalleeIfcCL
+
+
+# ---------------------------------------------------------------------------
+# Prevent global state leakage between tests (Pitfall 5)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def reset_pymtl3_test_state():
+    from pymtl3.dsl.Component import Component
+    Component.reset_test_state()
+
+
+# ---------------------------------------------------------------------------
+# Mock callee components for Commit's CallerIfcCL ports
+# ---------------------------------------------------------------------------
+
+class MockROB(Component):
+    """Mock ROB callee that captures CommitToROBReq calls."""
+
+    def construct(s):
+        s.captured_reqs = []
+        s.next_resp = None
+
+        def _rob_commit_method(req):
+            s.captured_reqs.append(req)
+            if s.next_resp is not None:
+                return s.next_resp
+            from o3.interfaces.commit_rob_ifc import ROBToCommitResp
+            return ROBToCommitResp()
+
+        def _rob_commit_rdy():
+            return True
+
+        s.rob_commit = CalleeIfcCL(
+            method=_rob_commit_method,
+            rdy=_rob_commit_rdy,
+        )
+
+    def line_trace(s):
+        return "MockROB"
+
+
+class MockRenameMap(Component):
+    """Mock RenameMap callee that captures CommitRenameMapReq calls."""
+
+    def construct(s):
+        s.captured_reqs = []
+
+        def _commit_set_req_method(req):
+            s.captured_reqs.append(req)
+            from o3.interfaces.commit_renamemap_ifc import CommitRenameMapResp
+            resp = CommitRenameMapResp()
+            resp.cmt_map_set_ack = True
+            return resp
+
+        def _commit_set_req_rdy():
+            return True
+
+        s.commit_set_req = CalleeIfcCL(
+            method=_commit_set_req_method,
+            rdy=_commit_set_req_rdy,
+        )
+
+    def line_trace(s):
+        return "MockRenameMap"
+
+
+class MockFreeList(Component):
+    """Mock FreeList callee that captures CommitFreeListReq calls."""
+
+    def construct(s):
+        s.captured_reqs = []
+
+        def _free_req_method(req):
+            s.captured_reqs.append(req)
+
+        def _free_req_rdy():
+            return True
+
+        s.free_req = CalleeIfcCL(
+            method=_free_req_method,
+            rdy=_free_req_rdy,
+        )
+
+    def line_trace(s):
+        return "MockFreeList"
+
+
+class MockCpuTrap(Component):
+    """Mock CPU trap hook callee that captures trap calls."""
+
+    def construct(s):
+        s.captured_reqs = []
+
+        def _cpu_trap_method(req):
+            s.captured_reqs.append(req)
+
+        def _cpu_trap_rdy():
+            return True
+
+        s.cpu_trap = CalleeIfcCL(
+            method=_cpu_trap_method,
+            rdy=_cpu_trap_rdy,
+        )
+
+    def line_trace(s):
+        return "MockCpuTrap"
+
+
+# ---------------------------------------------------------------------------
+# Test Harness: parent component containing Commit + mocks
+# ---------------------------------------------------------------------------
+
+class CommitTestHarness(Component):
+    """Test harness that connects CommitCL to mock callees.
+
+    Provides access to the CommitCL's CalleeIfcCL ports for injection
+    and to the mocks' captured_reqs for verification.
+    """
+
+    def construct(s, **kwargs):
+        from o3.commit_cl import CommitCL
+
+        s.commit = CommitCL(**kwargs)
+        s.rob_mock = MockROB()
+        s.rmap_mock = MockRenameMap()
+        s.fl_mock = MockFreeList()
+        s.trap_mock = MockCpuTrap()
+
+        # Connect CallerIfcCL → CalleeIfcCL
+        s.commit.rob_req //= s.rob_mock.rob_commit
+        s.commit.cmt_rmap_req //= s.rmap_mock.commit_set_req
+        s.commit.cmt_fl_req //= s.fl_mock.free_req
+        s.commit.cpu_trap //= s.trap_mock.cpu_trap
+
+    def line_trace(s):
+        return "CommitTestHarness"
+
+
+# ---------------------------------------------------------------------------
+# Factory function
+# ---------------------------------------------------------------------------
+
+def make_commit(**kwargs):
+    """Create a CommitTestHarness with real pymtl3 simulation setup.
+
+    Returns (harness, commit, rob_mock, rmap_mock, fl_mock, trap_mock).
+    The commit component is accessible via harness.commit.
+    """
+    from o3.commit_cl import CommitCL
+
+    param_map = {
+        "commit_width": "cfg_commit_width",
+        "max_threads": "cfg_max_threads",
+        "commit_policy": "cfg_commit_policy",
+        "trap_latency": "cfg_trap_latency",
+        "max_width": "cfg_max_width",
+        "max_dest_regs": "cfg_max_dest_regs",
+        "squash_width": "cfg_squash_width",
+        "rob_size": "cfg_rob_size",
+    }
+    translated = {}
+    for k, v in kwargs.items():
+        translated[param_map.get(k, k)] = v
+
+    defaults = {
+        "cfg_commit_width": 8,
+        "cfg_max_threads": 1,
+        "cfg_commit_policy": "RoundRobin",
+        "cfg_trap_latency": 1,
+        "cfg_max_width": 8,
+        "cfg_max_dest_regs": 2,
+        "cfg_squash_width": 8,
+        "cfg_rob_size": 16,
+    }
+    defaults.update(translated)
+
+    harness = CommitTestHarness(**defaults)
+    harness.apply(DefaultPassGroup())
+    harness.sim_reset()
+    return (
+        harness,
+        harness.commit,
+        harness.rob_mock,
+        harness.rmap_mock,
+        harness.fl_mock,
+        harness.trap_mock,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Request builder helpers
+# ---------------------------------------------------------------------------
+
+def make_iew_req(squash=False, tid=0, seqnum=0, next_pc=0,
+                 include_squash_inst=False, branch_taken=False,
+                 mispredict_inst=None):
+    """Create an IEWToCommitReq for squash injection."""
+    from o3.interfaces.iew_commit_ifc import IEWToCommitReq
+
+    req = IEWToCommitReq()
+    req.ic_squash[tid] = squash
+    req.ic_squash_seqnum[tid] = seqnum
+    req.ic_next_pc[tid] = next_pc
+    req.ic_include_squash_inst[tid] = include_squash_inst
+    req.ic_branch_taken[tid] = branch_taken
+    if mispredict_inst is not None:
+        req.ic_mispredict_inst = [mispredict_inst]
+    return req
+
+
+def make_rob_resp(head_valid=False, head_ready=False, head_inst=None,
+                  squash_done=None, free_entries=None, is_empty=None,
+                  entries_changed=None, youngest_seqnum=None,
+                  tid=0, max_threads=1):
+    """Create a ROBToCommitResp for injection via rob_resp."""
+    from o3.interfaces.commit_rob_ifc import ROBToCommitResp
+
+    resp = ROBToCommitResp()
+    # Resize per-thread arrays for multi-thread tests
+    if max_threads > len(resp.rob_head_valid_per_thread):
+        resp.rob_head_valid_per_thread = [False] * max_threads
+        resp.rob_head_ready_per_thread = [False] * max_threads
+        resp.rob_squash_done = [False] * max_threads
+        resp.rob_free_entries_per_thread = [0] * max_threads
+        resp.rob_is_empty_per_thread = [False] * max_threads
+        resp.rob_entries_changed = [False] * max_threads
+        resp.rob_youngest_seqnum = [0] * max_threads
+    resp.rob_head_valid = head_valid
+    resp.rob_head_ready = head_ready
+    if head_inst is not None:
+        resp.rob_head_inst = head_inst
+    if squash_done is not None:
+        for t in range(max_threads):
+            resp.rob_squash_done[t] = squash_done[t] if t < len(squash_done) else False
+    if free_entries is not None:
+        for t in range(max_threads):
+            resp.rob_free_entries_per_thread[t] = free_entries[t] if t < len(free_entries) else 0
+    if is_empty is not None:
+        for t in range(max_threads):
+            resp.rob_is_empty_per_thread[t] = is_empty[t] if t < len(is_empty) else False
+    if entries_changed is not None:
+        for t in range(max_threads):
+            resp.rob_entries_changed[t] = entries_changed[t] if t < len(entries_changed) else False
+    if youngest_seqnum is not None:
+        for t in range(max_threads):
+            resp.rob_youngest_seqnum[t] = youngest_seqnum[t] if t < len(youngest_seqnum) else 0
+    return resp
+
+
+def make_head_inst(seqnum=0, tid=0, pc=0, can_commit=True, executed=True,
+                   squashed=False, num_dests=0, flat_dest_reg=None,
+                   phys_dest_reg=None, prev_phys_reg=None,
+                   is_store=False, fault=None, status=None,
+                   serialize_after=False):
+    """Create an ROBHeadInst for test setup.
+
+    serialize_after: when True, sets is_store=True as a proxy so the
+    commit logic's head.robhi_is_store check treats this instruction as
+    a serialize_after instruction (simplification documented in commit_cl.py).
+    """
+    from o3.interfaces.commit_rob_ifc import ROBHeadInst
+    from o3.interfaces.types import PhysRegId, RegId, FaultInfo
+
+    if status is None:
+        status = 2 if squashed else (1 if can_commit else 0)
+    if fault is None:
+        fault = FaultInfo()
+    # serialize_after proxy: set is_store=True so the commit logic's
+    # head.robhi_is_store check treats this as a serialize_after instruction
+    if serialize_after:
+        is_store = True
+    head = ROBHeadInst(
+        robhi_seqnum=seqnum,
+        robhi_tid=tid,
+        robhi_pc=pc,
+        robhi_can_commit=can_commit,
+        robhi_status=status,
+        robhi_executed=executed,
+        robhi_num_dests=num_dests,
+        robhi_is_store=is_store,
+        robhi_fault=fault,
+    )
+    if flat_dest_reg is not None:
+        for d in range(len(flat_dest_reg)):
+            head.robhi_flat_dest_reg[d] = flat_dest_reg[d]
+    if phys_dest_reg is not None:
+        for d in range(len(phys_dest_reg)):
+            head.robhi_phys_dest_reg[d] = phys_dest_reg[d]
+    if prev_phys_reg is not None:
+        for d in range(len(prev_phys_reg)):
+            head.robhi_prev_phys_reg[d] = prev_phys_reg[d]
+    return head
+
+
+def make_fip_write(valid_list, phys_reg_list, thread=0):
+    """Create a RenameCommitFIPWriteReq for FIP injection."""
+    from o3.interfaces.rename_commit_fip_ifc import RenameCommitFIPWriteReq
+    from o3.params import O3Params as P
+
+    NFIP = P.SquashWidth * P.MaxDestRegs
+    req = RenameCommitFIPWriteReq()
+    req.cmt_fip_write_thread = thread
+    for i in range(min(len(valid_list), NFIP)):
+        req.cmt_fip_write_valid[i] = valid_list[i]
+        if i < len(phys_reg_list):
+            req.cmt_fip_write_phys_reg[i] = phys_reg_list[i]
+    return req
+
+
+def make_bc_in(iew_has_stores_to_wb=None, max_threads=1):
+    """Create a BackwardCtrlBus for injection via backward_ctrl_in."""
+    from o3.interfaces.backward_ctrl_ifc import BackwardCtrlBus
+
+    bc = BackwardCtrlBus()
+    if iew_has_stores_to_wb is not None:
+        for t in range(max_threads):
+            bc.bc_iew_has_stores_to_wb[t] = iew_has_stores_to_wb[t] if t < len(iew_has_stores_to_wb) else False
+    return bc
+
+
+def make_phys_reg(reg_class=0, index=0, flat_index=0):
+    """Create a PhysRegId."""
+    from o3.interfaces.types import PhysRegId
+    return PhysRegId(reg_class=reg_class, index=index, flat_index=flat_index)
+
+
+def make_reg_id(reg_class=0, index=0):
+    """Create a RegId."""
+    from o3.interfaces.types import RegId
+    return RegId(reg_class=reg_class, index=index)
+
+
+def make_fault(fault_valid=False, fault_code=0, fault_addr=0):
+    """Create a FaultInfo."""
+    from o3.interfaces.types import FaultInfo
+    return FaultInfo(fault_valid=fault_valid, fault_code=fault_code, fault_addr=fault_addr)

@@ -2015,16 +2015,24 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
             entries_{i}_{j}_{field} = new_value
         For single-field arrays (lru): updates the single flat var
             lru_{i}_{j}_{field} = new_value
+
+        The base_name is canonicalized via state_name_map so RTL names
+        (e.g. 'entries') map to the shared CL names (e.g. '_state_entries')
+        used by the prover's coupling invariant.
         """
         outer_sub = target.value  # s.xxx[idx1]
         idx1 = self._resolve_subscript_index(outer_sub.slice)
         idx2 = self._resolve_subscript_index(target.slice)
 
+        # Look up spec by raw base_name (array_specs has both RTL and CL names)
         spec = self.array_specs.get(base_name)
         if spec is None:
             raise NotImplementedError(f"Unknown 2D array: {base_name}")
 
         dim1, dim2, fields = spec
+
+        # Canonicalize base_name so flat vars use shared CL names
+        canonical_base = self._canonical_state_name(base_name)
 
         # Resolve the value being assigned
         resolved_value = self._resolve_expr(value_node)
@@ -2032,7 +2040,7 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         if isinstance(idx1, int) and isinstance(idx2, int):
             # Concrete indices — direct update
             for field_name in fields:
-                flat_name = f"{base_name}_{idx1}_{idx2}_{field_name}"
+                flat_name = f"{canonical_base}_{idx1}_{idx2}_{field_name}"
                 if isinstance(resolved_value, dict):
                     new_val = resolved_value.get(
                         field_name, self.next_state.get(flat_name))
@@ -2045,7 +2053,7 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                 for j in range(dim2):
                     cond = self._build_index_match(idx1, i, idx2, j)
                     for field_name in fields:
-                        flat_name = f"{base_name}_{i}_{j}_{field_name}"
+                        flat_name = f"{canonical_base}_{i}_{j}_{field_name}"
                         old_val = self.next_state.get(flat_name)
                         if old_val is None:
                             continue

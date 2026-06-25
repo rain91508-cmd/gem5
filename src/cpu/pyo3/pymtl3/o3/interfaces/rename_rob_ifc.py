@@ -78,7 +78,12 @@ class RenameROBInsertReq:
 
 @dataclass
 class RenameROBInsertResp:
-    """Rename -> ROB insert response (spec Rename_Block_Spec.md Section 1.6)."""
+    """Rename -> ROB insert response (spec ROB_Block_Spec.md Section 1.2).
+
+    Combinational response, valid in the same cycle as the request.
+    Per-thread arrays provided for SMT; scalar fields select the
+    ``rob_insert_thread`` bit for convenience.
+    """
 
     rob_insert_ack: List[bool] = field(
         default_factory=lambda: [False] * P.MaxWidth
@@ -86,6 +91,13 @@ class RenameROBInsertResp:
     rob_free_entries: int = 0
     rob_is_full: bool = False
     rob_is_empty: bool = False
+    # Per-thread arrays (ROB_Block_Spec Section 1.2)
+    rob_is_full_per_thread: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxThreads
+    )
+    rob_is_empty_per_thread: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxThreads
+    )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -93,6 +105,8 @@ class RenameROBInsertResp:
             "rob_free_entries": self.rob_free_entries,
             "rob_is_full": bool(self.rob_is_full),
             "rob_is_empty": bool(self.rob_is_empty),
+            "rob_is_full_per_thread": list(self.rob_is_full_per_thread),
+            "rob_is_empty_per_thread": list(self.rob_is_empty_per_thread),
         }
 
     @classmethod
@@ -102,6 +116,12 @@ class RenameROBInsertResp:
             rob_free_entries=d.get("rob_free_entries", 0),
             rob_is_full=d.get("rob_is_full", False),
             rob_is_empty=d.get("rob_is_empty", False),
+            rob_is_full_per_thread=d.get(
+                "rob_is_full_per_thread", [False] * P.MaxThreads
+            ),
+            rob_is_empty_per_thread=d.get(
+                "rob_is_empty_per_thread", [False] * P.MaxThreads
+            ),
         )
 
 

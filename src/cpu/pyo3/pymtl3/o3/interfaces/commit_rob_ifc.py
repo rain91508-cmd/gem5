@@ -20,7 +20,11 @@ from .types import (
 
 @dataclass
 class CommitToROBReq:
-    """Commit → ROB request (Section 3.3.12)"""
+    """Commit → ROB request (ROB_Block_Spec Section 1.5).
+
+    Commit issues read/retire/clear as combinational operations; squash is a
+    one-cycle pulse that starts a multi-cycle walk.
+    """
 
     rob_read_head_req: bool = False
     rob_read_head_thread: int = 0
@@ -33,6 +37,10 @@ class CommitToROBReq:
     rob_find_req: bool = False
     rob_find_thread: int = 0
     rob_find_seqnum: int = 0
+    # Clear can_commit on head entry (non-speculative scheduling, Spec Section 1.5)
+    rob_clear_can_commit_req: bool = False
+    rob_clear_can_commit_thread: int = 0
+    rob_clear_can_commit_seqnum: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -48,6 +56,11 @@ class CommitToROBReq:
             "rob_find_req": bool(self.rob_find_req),
             "rob_find_thread": self.rob_find_thread,
             "rob_find_seqnum": _u48(self.rob_find_seqnum),
+            "rob_clear_can_commit_req": bool(self.rob_clear_can_commit_req),
+            "rob_clear_can_commit_thread": self.rob_clear_can_commit_thread,
+            "rob_clear_can_commit_seqnum": _u48(
+                self.rob_clear_can_commit_seqnum
+            ),
         }
 
     @classmethod
@@ -64,6 +77,15 @@ class CommitToROBReq:
             rob_find_req=d.get("rob_find_req", False),
             rob_find_thread=d.get("rob_find_thread", 0),
             rob_find_seqnum=d.get("rob_find_seqnum", 0),
+            rob_clear_can_commit_req=d.get(
+                "rob_clear_can_commit_req", False
+            ),
+            rob_clear_can_commit_thread=d.get(
+                "rob_clear_can_commit_thread", 0
+            ),
+            rob_clear_can_commit_seqnum=d.get(
+                "rob_clear_can_commit_seqnum", 0
+            ),
         )
 
 
@@ -170,7 +192,12 @@ class ROBHeadInst:
 
 @dataclass
 class ROBToCommitResp:
-    """ROB → Commit response (Section 3.3.12)"""
+    """ROB → Commit response (ROB_Block_Spec Section 1.6).
+
+    Head read and find responses are combinational. Retire and squash
+    acknowledgements are asserted in the request cycle (squash completion
+    is multi-cycle, Section 3.5). Per-thread signals drive the backward bus.
+    """
 
     rob_head_inst: ROBHeadInst = field(default_factory=ROBHeadInst)
     rob_head_ready: bool = False
@@ -181,6 +208,29 @@ class ROBToCommitResp:
     rob_find_inst: ROBHeadInst = field(default_factory=ROBHeadInst)
     rob_can_commit: bool = False
     rob_free_entries: int = 0
+    # Per-thread signals (ROB_Block_Spec Section 1.6, O3_Control_Spec Section 2.4)
+    rob_head_valid_per_thread: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxThreads
+    )
+    rob_head_ready_per_thread: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxThreads
+    )
+    rob_squash_done: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxThreads
+    )
+    rob_free_entries_per_thread: List[int] = field(
+        default_factory=lambda: [0] * P.MaxThreads
+    )
+    rob_is_empty_per_thread: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxThreads
+    )
+    rob_entries_changed: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxThreads
+    )
+    rob_youngest_seqnum: List[int] = field(
+        default_factory=lambda: [0] * P.MaxThreads
+    )
+    rob_clear_can_commit_ack: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -193,6 +243,26 @@ class ROBToCommitResp:
             "rob_find_inst": self.rob_find_inst.to_dict(),
             "rob_can_commit": bool(self.rob_can_commit),
             "rob_free_entries": self.rob_free_entries,
+            "rob_head_valid_per_thread": list(
+                self.rob_head_valid_per_thread
+            ),
+            "rob_head_ready_per_thread": list(
+                self.rob_head_ready_per_thread
+            ),
+            "rob_squash_done": list(self.rob_squash_done),
+            "rob_free_entries_per_thread": list(
+                self.rob_free_entries_per_thread
+            ),
+            "rob_is_empty_per_thread": list(
+                self.rob_is_empty_per_thread
+            ),
+            "rob_entries_changed": list(self.rob_entries_changed),
+            "rob_youngest_seqnum": [
+                _u48(v) for v in self.rob_youngest_seqnum
+            ],
+            "rob_clear_can_commit_ack": bool(
+                self.rob_clear_can_commit_ack
+            ),
         }
 
     @classmethod
@@ -211,4 +281,31 @@ class ROBToCommitResp:
             ),
             rob_can_commit=d.get("rob_can_commit", False),
             rob_free_entries=d.get("rob_free_entries", 0),
+            rob_head_valid_per_thread=d.get(
+                "rob_head_valid_per_thread",
+                [False] * P.MaxThreads,
+            ),
+            rob_head_ready_per_thread=d.get(
+                "rob_head_ready_per_thread",
+                [False] * P.MaxThreads,
+            ),
+            rob_squash_done=d.get(
+                "rob_squash_done", [False] * P.MaxThreads
+            ),
+            rob_free_entries_per_thread=d.get(
+                "rob_free_entries_per_thread", [0] * P.MaxThreads
+            ),
+            rob_is_empty_per_thread=d.get(
+                "rob_is_empty_per_thread",
+                [False] * P.MaxThreads,
+            ),
+            rob_entries_changed=d.get(
+                "rob_entries_changed", [False] * P.MaxThreads
+            ),
+            rob_youngest_seqnum=d.get(
+                "rob_youngest_seqnum", [0] * P.MaxThreads
+            ),
+            rob_clear_can_commit_ack=d.get(
+                "rob_clear_can_commit_ack", False
+            ),
         )

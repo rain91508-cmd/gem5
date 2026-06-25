@@ -27,29 +27,31 @@ CONFIG = {
 
     # State mappings: CL variable → RTL variable
     # For arrays, the is_array flag triggers flat variable generation
+    # CL uses _state_ prefix (cl_checker naming convention); RTL uses bare names
     "state_mappings": [
-        # 2D array: entries[set][way] — 9 fields per entry
+        # 2D array: _state_entries[set][way] → entries[set][way] — 9 fields per entry
         {
-            "cl_name": "entries",
+            "cl_name": "_state_entries",
             "rtl_name": "entries",
             "width": 0,  # Array — width per field specified in array_spec
             "is_array": True,
-            "array_spec": "entries",
+            "array_spec": "_state_entries",
         },
-        # 2D array: lru[set][position] — way index (1 bit for assoc=2)
+        # 2D array: _state_lru[set][position] → lru[set][position] — way index (1 bit for assoc=2)
         {
-            "cl_name": "lru",
+            "cl_name": "_state_lru",
             "rtl_name": "lru",
             "width": 1,  # WayBits = 1 for assoc=2
             "is_array": True,
-            "array_spec": "lru",
+            "array_spec": "_state_lru",
         },
     ],
 
     # Array specs: dimensions and field layouts for Z3 flattening
     "array_specs": [
+        # Committed state: _state_entries ↔ entries
         {
-            "cl_name": "entries",
+            "cl_name": "_state_entries",
             "rtl_name": "entries",
             "dim1": 2,   # num_sets = cfg_num_entries // cfg_assoc = 4 // 2
             "dim2": 2,   # assoc = cfg_assoc = 2
@@ -70,14 +72,43 @@ CONFIG = {
                 "inst_size": 0,    # Bool
             },
         },
+        # Committed state: _state_lru ↔ lru
         {
-            "cl_name": "lru",
+            "cl_name": "_state_lru",
             "rtl_name": "lru",
             "dim1": 2,   # num_sets
             "dim2": 2,   # assoc
             "fields": ["way"],  # Single field: way index
             "field_widths": {
                 "way": 1,  # WayBits = 1 for assoc=2
+            },
+        },
+        # Next-state shadow: _next_entries (computed by @update_once, committed by @update_ff)
+        {
+            "cl_name": "_next_entries",
+            "rtl_name": "entries",
+            "dim1": 2,
+            "dim2": 2,
+            "fields": [
+                "valid", "tag", "target", "branch_type",
+                "is_call", "is_return", "is_indirect", "is_uncond",
+                "inst_size",
+            ],
+            "field_widths": {
+                "valid": 0, "tag": 4, "target": 8, "branch_type": 3,
+                "is_call": 0, "is_return": 0, "is_indirect": 0,
+                "is_uncond": 0, "inst_size": 0,
+            },
+        },
+        # Next-state shadow: _next_lru
+        {
+            "cl_name": "_next_lru",
+            "rtl_name": "lru",
+            "dim1": 2,
+            "dim2": 2,
+            "fields": ["way"],
+            "field_widths": {
+                "way": 1,
             },
         },
     ],

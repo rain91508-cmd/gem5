@@ -1,0 +1,209 @@
+# O3 Control Subsystem — Domain Context
+
+## Glossary
+
+### Component Roles
+
+- **ROBCL**: Reorder Buffer. Per-thread circular SRAM ring buffer tracking all in-flight instructions in program order. Accepts inserts from Rename, WB updates from execution, and commit/squash commands from Commit. Drives squash recovery walks for Rename.
+- **CommitCL**: Commit stage. Retires instructions from the ROB head in program order. Handles normal retirement, squashed-head drain, non-speculative instruction scheduling, fault/trap processing, squash initiation (IEW-originated, trap-originated, TC-originated, squashAfter), interrupt handling, SMT thread arbitration, and FIP (freeingInProgress) register reclamation.
+- **RenameCL**: Rename stage. Receives decoded instructions from Decode, renames architectural registers to physical registers, and forwards renamed instructions to IEW. Handles squash recovery, serialization stalls, and block/unblock flow control with skid buffering.
+- **RenameMapCL**: Rename Map Table. Per-thread architectural-to-physical register mapping. Maintains a speculative map (updated on every rename and squash recovery) and an architectural (commit) map (updated only at retirement). Used by Rename (lookup + rename) and Commit (setEntry).
+- **FreeListCL**: Free List. Manages the pool of available physical registers for each renameable register class (Int, Float, Vec, VecElem, VecPred, Mat, CC). Supports allocation (from Rename), reclamation (from Commit), and checkpoint save/restore.
+- **O3ControlCL**: Orchestrator component that wires Rename, Commit, RenameMap, FreeList, and ROB together. Manages the backward control bus, squash walk bridge, and inter-component interface connections.
+
+### State Update Patterns
+
+- **Pure Pending-Process Pattern (used by ROBCL)**: `@update_ff` directly applies pending operations to `state_*`. `@update_once` only copies `state_*` → `next_*` (for compatibility with the 5-layer convention). The `next_*` variables are consumed by `@update_ff` but the real mutation logic lives in `@update_ff` itself, not `@update_once`. This gives 1-cycle latency for all operations (insert, retire, WB update, squash) at the cost of breaking the strict "Layer 4 processes, Layer 5 commits" pattern.
+
+- **Next-State Pattern (used by CommitCL, RenameCL)**: `@update_once` copies `state_*` → `next_*`, processes pending operations, writes results to `next_*`, and makes CallerIfcCL calls. `@update_ff` then commits `next_*` → `state_*`. All accessors read `next_*` (not `state_*`) to provide 1-cycle visibility. This is the canonical 5-layer pattern.
+
+- **Pure Passive Pattern (used by FreeListCL, RenameMapCL)**: Only CalleeIfcCL methods (Layer 1) + `@update_ff` (Layer 5). No `@update_once`, no `CallerIfcCL`. These are passive storage components that respond combinationally to requests and buffer operations in `pending_*` for `@update_ff` to apply.
+
+### Key Design Decisions
+
+- **WB → commit eligibility latency**: 1 cycle (not 0-cycle same-cycle as ROB spec Section 4.1 suggests). The ROB applies WB updates in `@update_ff`, so `can_commit` is visible to Commit reads in the next cycle. This matches Commit_Block_Spec 4.2 "1 cycle default" and is a conscious simplification from two-phase SRAM timing.
+
+- **Commit throughput**: 1 instruction per cycle (not `commitWidth`). The `commitInsts()` loop processes a single instruction per thread per cycle. This is a performance simplification; the spec describes up to `commitWidth=8` instructions retired per cycle.
+
+- **squashAfter SerializeAfter proxy**: The `head.robhi_is_store` flag is used as a proxy for `serialize_after` in squashAfter Phase 1 detection (Commit_Block_Spec Section 3.8). A full implementation would use a dedicated `serialize_after` field in the ROB entry.
+
+- **Rename sub-component hierarchy**: RenameCL instantiates RenameMapCL as an internal sub-component; RenameMapCL in turn instantiates FreeListCL. This encapsulation means RenameCL exposes RenameMap and FreeList operations through its own CalleeIfcCL/CallerIfcCL ports (e.g., `sb_query`, `sb_unset`, `rob_insert`), not through sub-component port exposure.
+
+- **Rename intra-bundle bypass**: RenameMapCL uses an explicit bypass write buffer (`_pending_bypass_*`) to provide same-cycle read-after-write visibility within a rename bundle. Instruction i+1's source lookup sees instruction i's dest rename in the same cycle, without going through the registered spec_map.
+
+- **Rename combined rename_bundle method**: Source and destination renaming for an entire bundle (MaxWidth instructions) is handled by a single `rename_bundle` CalleeIfcCL call that processes instructions in order (source-before-dest per instruction), allocating physical registers from FreeList and updating the bypass buffer.
+
+- **Rename squash walk**: Push model — ROB pushes walked entries to Rename via the `rob_squash_walk` CalleeIfcCL. Rename does not initiate or poll the walk; it processes entries as they arrive.
+
+### SMT Sharing Policies
+
+- **Dynamic** (default, `robPolicy = "Dynamic"`): All threads share the full ROB capacity. `maxEntries[tid] = ROBSize`. Free entries = `ROBSize - sum(count)`. Round-robin same-cycle arbitration with empty-thread priority (Spec Section 2.3).
+
+- **Partitioned**: Per-thread fixed slices. `maxEntries[tid] = ceil(ROBSize / numThreads)`. Physical SRAM index = `base[tid] + ptr`. Free entries = `maxEntries[tid] - count[tid]`.
+
+- **Threshold**: Per-thread soft cap. `maxEntries[tid] = smtROBThreshold`. Same SRAM addressing as Partitioned.
+
+### Rename FSM States
+
+| State | Encoding | Description |
+|-------|----------|-------------|
+| `Idle` | 0 | No instructions available |
+| `Running` | 1 | Normal rename |
+| `Blocked` | 2 | Structural hazard (FreeList empty, ROB/IQ/LSQ full) |
+| `Unblocking` | 3 | Draining skid buffer after block clears |
+| `SerializeStall` | 4 | Waiting for ROB drain (SerializeBefore) |
+| `Squashing` | 5 | ROB walk in progress |
+
+### Commit FSM States
+
+| State | Encoding | Description |
+|-------|----------|-------------|
+| `Running` | 0 | Normal commit operation |
+| `ROBSquashing` | 1 | ROB is walking and removing younger instructions; no commits |
+| `TrapPending` | 2 | Trap event scheduled; waiting for `trapLatency` to expire |
+| `SquashAfterPending` | 3 | Phase 1 of `squashAfter`; instruction committed, squash deferred |
+
+### Commit Arbitration Policies
+
+- **RoundRobin**: Rotating priority list; selected thread moved to back. Handles idle threads gracefully by skipping threads with no valid head.
+- **OldestReady**: Select thread with smallest head seqNum among ready heads. Falls back to RoundRobin behavior when no threads have valid heads.
+
+### Register Classes Managed
+
+| Index | Class | Managed by FreeList | Managed by RenameMap |
+|-------|-------|---------------------|----------------------|
+| 0 | `IntRegClass` | Yes | Yes |
+| 1 | `FloatRegClass` | Yes | Yes |
+| 2 | `VecRegClass` | Yes | Yes |
+| 3 | `VecElemClass` | Yes | Yes |
+| 4 | `VecPredRegClass` | Yes | Yes |
+| 5 | `MatRegClass` | Yes | Yes |
+| 6 | `CCRegClass` | Yes (may be 0 regs) | Yes |
+| 7 | `MiscRegClass` | No | No (identity mapping) |
+
+---
+
+## Completed Work
+
+### ROB Block (ROBCL)
+
+- **Interface ports**: 4 CalleeIfcCL (rob_insert, rob_commit, rob_wb_update, rob_squash_walk)
+- **Insert (Spec 3.1)**: Combinational ack, registered state update, entries_changed pulse, youngest_seqnum tracking, per-SMT-policy full check
+- **Head Read (Spec 3.2)**: Combinational head_inst/head_valid/head_ready, per-thread signals
+- **Retire (Spec 3.2)**: Single/multi retirement, squashed drain without effect, entries_changed pulse
+- **WB Update (Spec 3.3)**: set_completed/set_can_commit/fault storage, discard-on-squashed, misc_reg_val storage
+- **Clear CanCommit (Spec 3.4)**: Clear on head entry, WB can re-assert
+- **Squash (Spec 3.5)**: Empty-ROB fast path, multi-cycle invalidation walk, done_signal, restart-on-new-squash, pointer/count unchanged during squash
+- **Squash Recovery Walk (Spec 3.6)**: Youngest-to-oldest streaming, done with last beat, abort on superseding walk, arch_reg/prev_phys_reg/new_phys_reg fields
+- **Find by SeqNum (Spec 3.7)**: Linear scan from head
+- **Free-Entry Query (Spec 3.8)**: Per-policy computation, per-thread arrays
+- **SMT (Spec 2.3)**: Dynamic/Partitioned/Threshold policies, per-thread addressing
+
+### Commit Block (CommitCL)
+
+- **Interface ports**: 4 CalleeIfcCL (iew_from, rob_resp, fip_write, backward_ctrl_in), 4 CallerIfcCL (rob_req, cmt_rmap_req, cmt_fl_req, cpu_trap)
+- **Normal commit (Spec 3.4)**: RenameMap update, FreeList reclamation, ROB retire, done_seqnum broadcast, committed_stores flag
+- **Squashed head drain (Spec 3.2 step 6)**: Silently retire without architectural effect
+- **Non-speculative (Spec 3.5)**: bc_non_spec_seqnum, clear can_commit, strictly-ordered flag
+- **Fault/trap (Spec 3.6)**: Guard checks, cpu_trap call, trap countdown, trapSquash→ROBSquashing
+- **IEW squash (Spec 3.7)**: Age validation, rob_squash_req, bc_squash_inst, bc_mispredict_inst
+- **squashAfter (Spec 3.8)**: Two-phase: Phase 1 commit + SquashAfterPending, Phase 2 squash
+- **emptyROB (Spec 3.9)**: Four-way conjunction (checkEmptyROB + rob_is_empty + !has_stores + !committed_stores)
+- **FIP drain (Spec 3.10)**: Commit-time frees priority, FIP FIFO drain when not ROBSquashing
+- **SMT arbitration (Spec 2.4)**: RoundRobin and OldestReady policies
+- **Backward bus (Spec 1.6)**: All bc_* signals driven, per-thread arrays
+- **FSM (Spec 6.1/6.2)**: All 4 states, all 6 transitions
+
+### Rename Block (RenameCL + RenameMapCL + FreeListCL)
+
+- **RenameCL (Rename_Block_Spec.md)**: 6-state FSM, 3 CalleeIfcCL (decode_from, backward_ctrl, rob_squash_walk), 6 CallerIfcCL (rename_to_iew, sb_query, sb_unset, sb_set, rob_insert, cmt_fip_write), rename loop with resource checks, intra-bundle dependency, serialization (SerializeBefore/After), squash recovery walk processing, block/unblock with skid buffering, FreeList pre-check.
+- **RenameMapCL (RenameMap_Block_Spec.md)**: Per-thread speculative + architectural maps, combined `rename_bundle` with explicit bypass buffer for intra-bundle visibility, squash recovery `set_req` (batch setEntry), commit-driven `commit_set_req` (both maps when is_commit=True), checkpoint save/restore, misc register identity mapping, pin count tracking.
+- **FreeListCL (FreeList_Block_Spec.md)**: Per-class circular FIFO queues (7 classes), vectorized combinational allocation (getReg), fire-and-forget reclamation (addReg), fl_alloc_empty/fl_alloc_count signals, checkpoint save/restore with 1-cycle restore latency.
+
+### Interface Files Created for Rename
+
+| File | Contents |
+|------|----------|
+| `o3/interfaces/rename_types.py` | DynInstRename dataclass (29 fields) |
+| `o3/interfaces/rename_map_lookup_ifc.py` | RenameMapLookupReq/Resp (N_lookup=32 slots) |
+| `o3/interfaces/rename_map_rename_ifc.py` | RenameMapRenameReq/Resp (N_rename=16 slots) |
+| `o3/interfaces/rename_map_set_ifc.py` | RenameMapSetReq/Resp (N_squash=16 slots) |
+| `o3/interfaces/free_list_checkpoint_ifc.py` | FreeListCheckpointSaveReq/RestoreReq/RestoreResp |
+| `o3/interfaces/rename_scoreboard_vec_ifc.py` | Scoreboard query/unset/set (vectorized) |
+| `o3/interfaces/rename_rob_ifc.py` | ROB insert req/resp + squash walk req/resp |
+| `o3/interfaces/rename_commit_fip_ifc.py` | Commit FIP write req/resp |
+| `o3/interfaces/rename_iew_ifc.py` | RenameToIEWReq |
+
+### O3ControlCL Orchestrator
+
+- **Wiring**: 5 direct `//=` connections + 2 @update_once bridge blocks
+- **Backward bus merge**: IEW resource signals + commit squash signals → single back-pressure bus to Rename
+- **Squash walk bridge**: Initiate/continue ROB squash walk based on Commit's squash signals, forward responses to Rename
+- **Exported interfaces**: decode_from, iew_from, rob_wb_update, backward_ctrl_in/out, cpu_trap, rename_to_iew
+
+---
+
+## Known Gaps
+
+### ROB Block
+
+1. **Dynamic SMT same-cycle arbitration** (Spec 2.3/3.1): Multi-thread insert arbitration with empty-thread priority not implemented. Currently masked by MaxThreads=1.
+
+### Commit Block
+
+2. **Interrupt handling** (Spec 3.11): No propagateInterrupt/processInterrupt. bc_interrupt_pending/bc_clear_interrupt never driven. State variables exist but idle.
+3. **Drain handling** (Spec 3.12): drainPending/drainImminent state exists but undriven. No cpu_drain_req/cpu_drain_resume interface.
+4. **tcSquash trigger** (Spec 3.7): No TC-write interface exists; _state_tc_squash never set True. Branch is unreachable.
+5. **Multi-instruction commit** (Spec 3.2): commitInsts() loop processes 1 instruction/cycle, not commitWidth=8.
+6. **MiscReg/CSR update on commit** (Spec 3.4 step 2): Not implemented (requires CPU CSR interface). Flagged with comment.
+7. **canHandleInterrupts** (Spec 3.4 step 7): Hardcoded True; does not check isDelayedCommit().
+8. **PC advance** (Spec 3.4 step 8): Hardcoded +4 instead of real advancePC().
+9. **syscallRetryLatency** (Spec 3.6): Not used; single trapLatency only.
+10. **bc_serialize_after_active** (Spec 3.2 step 5): Never asserted (commented as simplified).
+11. **FIP min reservation** (Spec 3.10): No MaxDestRegs minimum reservation when budget is zero.
+12. **startupStage() broadcast** (Spec 8): Initial ROB state broadcast not performed.
+
+### Rename Block
+
+13. **WAW hazard detection for fixed-mapping registers** (Rename_Block_Spec 3.5): `handleMiscRegWaW` is not implemented. Misc register WAW hazards are not detected, and WAW-induced SerializeBefore is never triggered.
+14. **Pinned writes** (RenameMap_Block_Spec 4.2): Pin counter array exists but is never incremented or decremented. The pinned-register reuse path is dead code.
+15. **Architectural map background verification** (RenameMap_Block_Spec 2.2): The background speculative-vs-architectural map comparison scan (`rmap_arch_verify_fail`) is not implemented.
+16. **Commit setEntry not vectorized** (RenameMap_Block_Spec 2.2): `CommitRenameMapReq` is single-slot, limiting commit throughput to 1 destination per cycle.
+17. **Checkpoint initiate by RenameCL** (Rename_Block_Spec 3.9): Optional. Sub-component support (RenameMapCL + FreeListCL) exists but RenameCL never initiates checkpoint save/restore (no branch/interval boundary detection).
+18. **Checkpoint metadata incomplete** (RenameMap_Block_Spec 3.4): `ckpt_seqNum`, `ckpt_tid`, `ckpt_valid` not stored per checkpoint slot.
+19. **`fl_alloc_count` not on response message** (FreeList_Block_Spec 2.2): Per-class free count available only via accessor, not as a combinational output signal.
+20. **Reset tail pointer** (FreeList_Block_Spec 4.5): Spec says `tail[c] = NumPhysRegs[c] - 1`. Implementation uses `tail[c] = 0`.
+21. **Checkpoint timing** (FreeList_Block_Spec 5.3): Spec says registers available at N+2. Implementation makes them available at N+1.
+22. **`bc_rename_serialize_stall` not produced** (Rename_Block_Spec 1.9): No separate signal distinguishes serialize stall from structural block.
+23. **Queue sizes not enforced** (Rename_Block_Spec 2.3): Python lists grow without bound; configured max sizes not checked for backpressure.
+24. **Class match invariant not enforced** (RenameMap_Block_Spec 8.1): No assertion that phys_reg.classValue() == arch_reg.classValue().
+25. **Commit/squash mutual exclusion not enforced** (RenameMap_Block_Spec 8.2): Both set_req and commit_set_req can be called in same cycle without error.
+
+### O3ControlCL
+
+26. **bc_strictly_ordered_load** (Spec 5.3): Not populated on the backward bus.
+27. **bc_rename_block/bc_rename_unblock**: Not injected into the exported bus by the bridge.
+
+## Priority Ordering for Simultaneous Operations
+
+### Squash source priority (Commit, Spec 3.7):
+1. `trapSquash[tid]` — trap event fired after latency
+2. `tcSquash[tid]` — TC write (external modification)
+3. `commitStatus[tid] == SquashAfterPending` — Phase 2 of serialize-after
+4. `ic_squash[tid]` — IEW-originated (branch mispredict, memory violation)
+
+### ROB operation priority (per-cycle, Spec 4.2):
+1. Squash recovery walk (streaming)
+2. Squash invalidation walk (mark squashed)
+3. WB updates (mark complete)
+4. Clear canCommit (non-speculative scheduling)
+5. Insert (tail allocation)
+6. Retire (head advance)
+
+### Rename per-cycle phase ordering (Rename_Block_Spec 3.1):
+1. Read decode_to_rename pipeline register
+2. Distribute instructions into insts[tid] queues
+3. Read backward bus signals and occupancy counts
+4. Handle squashes and state transitions
+5. For each active thread: FreeList pre-check → source rename → dest rename → ROB insert → IEW output
+6. Evaluate blockThisCycle; assert block/unblock signals
