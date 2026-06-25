@@ -26,6 +26,7 @@ from z3 import (
     sat, unsat, unknown, simplify, LShR, Extract, Concat, ZeroExt, SignExt,
     ULT, UGT, ULE, UGE,
 )
+import z3
 
 from .schema import FieldSpec, StateSchema
 from .rtl_to_z3 import RTLIRToZ3Visitor  # Reuse the same visitor
@@ -54,6 +55,8 @@ class CLAnalysis:
         default_factory=dict)  # all inlinable helpers (class + construct-internal)
     entry_fields: List[str] = field(default_factory=list)  # dataclass field names for entries
     constraint_warnings: List[str] = field(default_factory=list)  # add_constraints validation issues
+    rdy_method_asts: Dict[str, ast.FunctionDef] = field(
+        default_factory=dict)  # method_name → rdy function AST
 
 
 def _extract_constraint_warnings(construct_tree: ast.AST) -> List[str]:
@@ -204,6 +207,8 @@ def analyze_cl_model(model_class) -> CLAnalysis:
                     callee_method_asts[node.name] = node
 
     # Also look for CalleeIfcCL(method=func_name, ...) to find method functions
+    # and extract rdy=rdy_func_name for handshake equivalence
+    rdy_method_asts = {}
     for node in ast.walk(construct_tree):
         if isinstance(node, ast.Assign):
             for target in node.targets:
@@ -212,6 +217,8 @@ def analyze_cl_model(model_class) -> CLAnalysis:
                     if isinstance(node.value, ast.Call) and \
                        isinstance(node.value.func, ast.Name) and \
                        node.value.func.id == "CalleeIfcCL":
+                        # Extract the port name (s.PORT = CalleeIfcCL(...))
+                        port_name = target.attr
                         for kw in node.value.keywords:
                             if kw.arg == "method" and isinstance(kw.value, ast.Name):
                                 method_name = kw.value.id
@@ -220,6 +227,38 @@ def analyze_cl_model(model_class) -> CLAnalysis:
                                        func_node.name == method_name:
                                         callee_method_asts[method_name] = func_node
                                         break
+                            if kw.arg == "rdy" and isinstance(kw.value, ast.Name):
+                                rdy_name = kw.value.id
+                                for func_node in ast.walk(construct_tree):
+                                    if isinstance(func_node, ast.FunctionDef) and \
+                                       func_node.name == rdy_name:
+                                        # Key by port name so the prover can
+                                        # match InputMapping.cl_method → rdy AST
+                                        rdy_method_asts[port_name] = func_node
+                                        break
+
+    # Also handle @non_blocking decorators which embed rdy as a lambda
+    for node in ast.walk(construct_tree):
+        if isinstance(node, ast.FunctionDef):
+            for decorator in node.decorator_list:
+                if isinstance(decorator, ast.Call) and \
+                   isinstance(decorator.func, ast.Name) and \
+                   decorator.func.id == "non_blocking":
+                    # @non_blocking(rdy_func) — the method name is the port name
+                    # and the first arg is the rdy lambda/function
+                    if decorator.args:
+                        rdy_arg = decorator.args[0]
+                        if isinstance(rdy_arg, ast.Lambda):
+                            # Inline lambda — wrap in a FunctionDef-like AST
+                            # by creating a synthetic function that returns the lambda body
+                            rdy_method_asts[node.name] = node  # use the method itself
+                        elif isinstance(rdy_arg, ast.Name):
+                            rdy_name = rdy_arg.id
+                            for func_node in ast.walk(construct_tree):
+                                if isinstance(func_node, ast.FunctionDef) and \
+                                   func_node.name == rdy_name:
+                                    rdy_method_asts[node.name] = func_node
+                                    break
 
     # Classify unclassified variables by WHERE they're written
     # Variables written in @update_ff (with = or <<=) are state
@@ -293,6 +332,7 @@ def analyze_cl_model(model_class) -> CLAnalysis:
         helper_asts=helper_asts,
         entry_fields=entry_fields,
         constraint_warnings=constraint_warnings,
+        rdy_method_asts=rdy_method_asts,
     )
 
 
@@ -678,16 +718,23 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         nxt_ptr = [self.state.get(f"_state_nxt_ptr_{i}_value", INVALID)
                    for i in range(depth)]
 
-        # Walk the free list for `needed` entries
+        # Walk the free list for `needed` entries.
+        # Use Z3 Array for O(1) symbolic reads of nxt_ptr[curr] instead of
+        # building O(depth) If-chains per step (which produces O(depth^needed)
+        # expressions).  The Array is built once from the flat state variables.
+        nxt_ptr_arr = z3.K(z3.BitVecSort(ptr_bits), INVALID)
+        for i in range(depth):
+            nxt_ptr_arr = z3.Store(nxt_ptr_arr, BitVecVal(i, ptr_bits), nxt_ptr[i])
+
         free_entries = []
         curr = free_head
+        # Coerce free_head to ptr_bits if needed (it may be a wider BitVec
+        # from the shared state variable).
+        curr = self._coerce_to_bv_width(curr, ptr_bits)
         for _ in range(needed):
             free_entries.append(curr)
-            # Symbolic-safe read of nxt_ptr[curr]
-            next_curr = INVALID
-            for i in range(depth):
-                next_curr = If(curr == BitVecVal(i, ptr_bits), nxt_ptr[i], next_curr)
-            curr = next_curr
+            # O(1) symbolic read via Z3 Array Select
+            curr = z3.Select(nxt_ptr_arr, curr)
 
         def select_entry(pos):
             """Return free_entries[pos] with bounds checking."""
@@ -806,6 +853,32 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         """Return True if base_name is a _next_* intermediate array."""
         return base_name.startswith("_next_")
 
+    def _z3_arrays_storage_is_next(self, lookup_base: str) -> bool:
+        """CL override: _next_* arrays live in next_state, _state_* in state.
+
+        The CL translator reads _next_* from next_state (updated by
+        @update_once) and _state_* from state (committed values).
+        Both are also mirrored in next_state by _build_flat_vars, so
+        defaulting to next_state is safe.
+        """
+        if lookup_base.startswith("_next_"):
+            return True
+        # _state_* arrays are in both state and next_state; next_state is
+        # a superset (initialized from state), so use next_state.
+        return True
+
+    def _z3_array_flat_name(self, lookup_base: str, i: int,
+                            field_name: str, dim2: int) -> str:
+        """CL override: always include the way index (j) in flat names.
+
+        The CL translator creates flat variables as ``base_{i}_{j}_{field}``
+        (see _build_flat_vars), even for 1D arrays where j=0.  This differs
+        from the RTL convention which omits j for 1D arrays.
+        """
+        if dim2 == 1:
+            return f"{lookup_base}_{i}_0_{field_name}"
+        return f"{lookup_base}_{i}_0_{field_name}"
+
     def _array_storage(self, base_name: str) -> Dict[str, Any]:
         """Return the storage dict (state or next_state) for the array.
 
@@ -851,7 +924,32 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
 
     def _read_entry_field(self, base_name: str, set_idx: Any, way: Any,
                           field_name: str):
-        """Read a single entry field, handling symbolic set/way indices."""
+        """Read a single entry field, handling symbolic set/way indices.
+
+        For 1D arrays (dim2==1) with a symbolic index, use Z3 Array Select
+        for O(1) read instead of building an O(dim1) If-chain.  This is
+        critical for free-list traversals that would otherwise produce
+        O(depth^depth) expressions.
+
+        For 1D arrays that have been promoted to authoritative mode (via
+        a symbolic-index Store), concrete-index reads also use Select
+        because flat variables are stale.
+        """
+        # If the array is authoritative (has been Store'd), read from the
+        # Z3 Array — flat variables are stale.
+        if self._z3_array_is_authoritative(base_name):
+            spec = self.array_specs.get(base_name)
+            if spec is not None:
+                dim1, dim2, fields = spec
+                if dim2 == 1 and len(fields) == 1 and fields[0] == field_name:
+                    arr = self._get_or_build_z3_array(base_name)
+                    if arr is not None:
+                        # For 1D arrays, set_idx is the index; way must be 0.
+                        idx = set_idx if not isinstance(set_idx, int) else set_idx
+                        idx_sort = arr.sort().domain()
+                        idx_bv = self._coerce_to_bv_width(idx, idx_sort.size())
+                        return z3.Select(arr, idx_bv)
+
         if isinstance(set_idx, int) and isinstance(way, int):
             flat_name = f"{base_name}_{set_idx}_{way}_{field_name}"
             storage = self._array_storage(base_name)
@@ -859,6 +957,18 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
             if val is not None:
                 return val
             return self._default_field_value(field_name)
+
+        # 1D array (way is concrete, set_idx is symbolic) — try Z3 Array.
+        if isinstance(way, int) and not isinstance(set_idx, int):
+            spec = self.array_specs.get(base_name)
+            if spec is not None:
+                dim1, dim2, fields = spec
+                if dim2 == 1 and len(fields) == 1 and fields[0] == field_name:
+                    arr = self._get_or_build_z3_array(base_name)
+                    if arr is not None:
+                        idx_sort = arr.sort().domain()
+                        idx_bv = self._coerce_to_bv_width(set_idx, idx_sort.size())
+                        return z3.Select(arr, idx_bv)
 
         # Symbolic set index: build a mux over concrete sets.
         cfg_num_sets = self.config.get("cfg_num_sets", 2)
@@ -948,6 +1058,9 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
         body = self._eliminate_returns(func_ast.body)
         for stmt in body:
             self.visit(stmt)
+        # Flush authoritative Z3 Arrays back to flat variables so the
+        # returned next_state dict reflects all symbolic-index Stores.
+        self._flush_z3_arrays_to_flats()
         return self.next_state
 
     def _eliminate_returns(self, stmts: List[ast.stmt]) -> List[ast.stmt]:
@@ -1582,27 +1695,36 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
             # BitStruct dict — extract the field
             val = val.get(field_name, val)
 
-        cfg_dim1 = self.config.get("cfg_num_sets",
-                                    self.config.get("_cfg_num_sets", 2))
-        # Use array spec dim1 if available
         spec = self.array_specs.get(base_name)
-        if spec:
-            cfg_dim1 = spec[0]
+        cfg_dim1 = spec[0] if spec else self.config.get(
+            "cfg_num_sets", self.config.get("_cfg_num_sets", 2))
 
+        # If this is a registered 1D single-field array, use Z3 Array Store
+        # for both concrete and symbolic indices to avoid flat-naming
+        # mismatches and If-chain blowup.
+        if spec and spec[1] == 1 and len(spec[2]) == 1:
+            if self._z3_array_store(base_name, idx, val):
+                return
+
+        # Flat-variable path (for arrays not supported by Z3 Array).
+        # CL flat variables use the format base_{i}_0_{field} (with way=0
+        # for 1D arrays, matching _build_flat_vars).
         if isinstance(idx, int):
-            flat_name = f"{base_name}_{idx}_{field_name}"
+            flat_name = f"{base_name}_{idx}_0_{field_name}"
             if flat_name in self.next_state:
                 val = self._coerce_to_state_var(val, self.next_state[flat_name])
                 self.next_state[flat_name] = val
+            self._invalidate_z3_array(base_name)
         else:
-            # Symbolic index — conditional update
+            # Symbolic index — If-chain fallback
             for i in range(cfg_dim1):
-                flat_name = f"{base_name}_{i}_{field_name}"
+                flat_name = f"{base_name}_{i}_0_{field_name}"
                 if flat_name in self.next_state:
                     coerced = self._coerce_to_state_var(val, self.next_state[flat_name])
                     cond = (idx == i)
                     old_val = self.next_state[flat_name]
                     self.next_state[flat_name] = If(cond, coerced, old_val)
+            self._invalidate_z3_array(base_name)
 
     def _handle_1d_row_assign(self, base_name, idx, value_node, dim2, fields):
         """Write a full row to s.base_name[idx] = [v0, v1, ...] or s.base_name[idx] = entry."""
@@ -1645,7 +1767,13 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                 self._write_row_field(base_name, idx, fields[0], val)
 
     def _write_row_field(self, base_name, idx, field_name, val):
-        """Write val to base_name[idx].field_name, handling symbolic idx."""
+        """Write val to base_name[idx].field_name, handling symbolic idx.
+
+        For symbolic indices, uses Z3 Array Store (O(1)) to avoid the
+        O(dim1) If-chain blowup on repeated symbolic-index writes.
+        For concrete indices, updates flat variables directly (and the
+        Z3 Array if the array has been promoted to authoritative mode).
+        """
         cfg_dim1 = self.config.get("cfg_num_sets",
                                     self.config.get("_cfg_num_sets", 2))
         spec = self.array_specs.get(base_name)
@@ -1653,11 +1781,23 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
             cfg_dim1 = spec[0]
 
         if isinstance(idx, int):
+            # Concrete-index write.
+            # If the array is authoritative (has been Store'd), keep
+            # writing through the Array so it stays consistent.
+            if self._z3_array_is_authoritative(base_name):
+                self._z3_array_store(base_name, idx, val)
+                return
             flat_name = f"{base_name}_{idx}_{field_name}"
             if flat_name in self.next_state:
                 val = self._coerce_to_state_var(val, self.next_state[flat_name])
                 self.next_state[flat_name] = val
+            self._invalidate_z3_array(base_name)
         else:
+            # Symbolic-index write — use Z3 Array Store to avoid
+            # O(dim1) If-chain blowup on repeated writes.
+            if self._z3_array_store(base_name, idx, val):
+                return
+            # Fallback: If-chain (for arrays not in array_specs)
             for i in range(cfg_dim1):
                 flat_name = f"{base_name}_{i}_{field_name}"
                 if flat_name in self.next_state:
@@ -1665,6 +1805,7 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                     cond = (idx == i)
                     old_val = self.next_state[flat_name]
                     self.next_state[flat_name] = If(cond, coerced, old_val)
+            self._invalidate_z3_array(base_name)
 
     def _coerce_to_state_var(self, val, target_var):
         """Coerce a Python int/bool or Z3 expr to match the target state variable's sort."""
@@ -2480,12 +2621,107 @@ class CLToZ3Visitor(RTLIRToZ3Visitor):
                     return 0  # Default to 0 for unresolved values
                 return val  # Z3 expression — int() is identity
 
+            # min(a, b, ...) → z3.If chain (ADR-0005)
+            if func_name == "min" and node.args:
+                args = [self._resolve_expr(a) for a in node.args]
+                if len(args) == 1:
+                    return args[0]
+                result = args[0]
+                for arg in args[1:]:
+                    result = If(ULT(arg, result), arg, result)
+                return result
+
+            # max(a, b, ...) → z3.If chain (ADR-0005)
+            if func_name == "max" and node.args:
+                args = [self._resolve_expr(a) for a in node.args]
+                if len(args) == 1:
+                    return args[0]
+                result = args[0]
+                for arg in args[1:]:
+                    result = If(UGT(arg, result), arg, result)
+                return result
+
+            # abs(x) → z3.If(x >= 0, x, -x) (ADR-0005)
+            if func_name == "abs" and node.args:
+                val = self._resolve_expr(node.args[0])
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    return abs(val)
+                # For Z3 BitVec: abs(x) = If(x >= 0, x, -x)
+                # Use unsigned comparison since most CL state is unsigned
+                return If(UGE(val, BitVecVal(0, val.size())), val, -val)
+
+            # sum(iterable) → add chain (ADR-0005)
+            if func_name == "sum" and node.args:
+                arg = node.args[0]
+                # Handle sum over a list literal
+                if isinstance(arg, ast.List):
+                    vals = [self._resolve_expr(e) for e in arg.elts]
+                    if not vals:
+                        return 0
+                    result = vals[0]
+                    for v in vals[1:]:
+                        result = result + v
+                    return result
+                # Handle sum over a generator expression (e.g., sum(s.valid[i] for i in range(N)))
+                if isinstance(arg, ast.GeneratorExp):
+                    return self._resolve_sum_generator(arg)
+                # Fallback: try to resolve as a single value
+                return self._resolve_expr(arg)
+
             # Try inlining from helper_asts (construct-internal functions)
             if func_name in self.helper_asts:
                 return self._inline_helper(func_name, node)
 
         # Fall back to parent
         return super()._resolve_call(node)
+
+    def _resolve_sum_generator(self, node: ast.GeneratorExp):
+        """Resolve sum(x for i in range(N)) → add chain (ADR-0005).
+
+        Handles the common pattern: sum(s.valid[i] for i in range(N))
+        by unrolling the generator and adding all elements.
+        """
+        gen = node.generators[0]
+        # The iterable must be range(N) with constant N
+        if not (isinstance(gen.iter, ast.Call) and
+                isinstance(gen.iter.func, ast.Name) and
+                gen.iter.func.id == "range"):
+            raise NotImplementedError(
+                "sum() over non-range generator is not supported")
+
+        # Evaluate range bounds
+        range_args = [self._resolve_expr(a) for a in gen.iter.args]
+        if len(range_args) == 1:
+            start, stop, step = 0, range_args[0], 1
+        elif len(range_args) == 2:
+            start, stop, step = range_args[0], range_args[1], 1
+        else:
+            start, stop, step = range_args
+
+        if not all(isinstance(v, int) for v in (start, stop, step)):
+            raise NotImplementedError(
+                "sum() over non-constant range is not supported")
+
+        # Unroll the generator and sum the elements
+        total = None
+        for i in range(start, stop, step):
+            # Bind the loop variable
+            old_vars = dict(self._local_vars) if hasattr(self, '_local_vars') else {}
+            if not hasattr(self, '_local_vars'):
+                self._local_vars = {}
+            self._local_vars[gen.target.id] = i
+
+            val = self._resolve_expr(node.elt)
+
+            # Restore local vars
+            self._local_vars = old_vars
+
+            if total is None:
+                total = val
+            else:
+                total = total + val
+
+        return total if total is not None else 0
 
     def _make_empty_entry_dict(self):
         """Return an all-zero entry dict, with fields derived from array_specs."""
@@ -2624,6 +2860,8 @@ def translate_cl_to_z3(analysis: CLAnalysis, state_vars: Dict[str, Any],
     if "lru" in spec_dict and "_next_lru" not in spec_dict:
         spec_dict["_next_lru"] = spec_dict["lru"]
 
+    import os
+    dbg = os.environ.get("DEBUG_RTL_FV")
     visitor = CLToZ3Visitor(
         state_vars, input_vars, config,
         helper_asts=analysis.helper_asts,
@@ -2632,41 +2870,106 @@ def translate_cl_to_z3(analysis: CLAnalysis, state_vars: Dict[str, Any],
         pending_mappings=pending_mappings or {},
         scalar_mappings=scalar_mappings or {},
     )
-    print("  [CL translate] visitor created")
+    if dbg:
+        print("  [CL translate] visitor created")
 
     # Storage-manager models: precompute pending alloc/push_back/insert indices
     # from the free list, replicating what the CL callee methods do.
     visitor._precompute_storage_manager_indices()
-    print("  [CL translate] precompute done")
+    if dbg:
+        print("  [CL translate] precompute done")
 
     # ============================================================
     # Phase 1: Translate @update_once → compute _next_* from state + pending
     # ============================================================
     if analysis.update_once_asts:
-        print(f"  [CL translate] Phase 1: {len(analysis.update_once_asts)} update_once block(s)")
+        if dbg:
+            print(f"  [CL translate] Phase 1: {len(analysis.update_once_asts)} update_once block(s)")
         for once_ast in analysis.update_once_asts:
-            print(f"    visiting {once_ast.name}...")
+            if dbg:
+                print(f"    visiting {once_ast.name}...")
             body = visitor._eliminate_returns(once_ast.body)
-            print(f"    eliminated returns, {len(body)} stmt(s)")
+            if dbg:
+                print(f"    eliminated returns, {len(body)} stmt(s)")
             for i, stmt in enumerate(body):
-                print(f"    stmt {i}: {type(stmt).__name__}")
+                if dbg:
+                    print(f"    stmt {i}: {type(stmt).__name__}")
                 visitor.visit(stmt)
-        print("  [CL translate] Phase 1 done")
+        if dbg:
+            print("  [CL translate] Phase 1 done")
 
     next_values = dict(visitor.next_state)
 
     # ============================================================
     # Phase 2: Translate @update_ff → commit _next_* → state'
     # ============================================================
-    print("  [CL translate] Phase 2: update_ff")
+    if dbg:
+        print("  [CL translate] Phase 2: update_ff")
     update_ff_body = visitor._eliminate_returns(analysis.update_ff_ast.body)
-    print(f"    eliminated returns, {len(update_ff_body)} stmt(s)")
+    # Strip the reset branch: equivalence verification only checks the
+    # non-reset state transition.  Reset behavior is verified separately
+    # by checking that both models reset to the same known values.
+    update_ff_body = _strip_reset_branch(update_ff_body)
+    if dbg:
+        print(f"    eliminated returns, {len(update_ff_body)} stmt(s)")
     for i, stmt in enumerate(update_ff_body):
-        print(f"    stmt {i}: {type(stmt).__name__}")
+        if dbg:
+            print(f"    stmt {i}: {type(stmt).__name__}")
         visitor.visit(stmt)
-    print("  [CL translate] Phase 2 done")
+    if dbg:
+        print("  [CL translate] Phase 2 done")
 
     return visitor.next_state
+
+
+def _strip_reset_branch(stmts: List[ast.stmt]) -> List[ast.stmt]:
+    """Remove the ``if s.reset:`` branch from an @update_ff body.
+
+    Formal equivalence verification checks the one-step state transition
+    under normal (non-reset) operation.  The reset branch initializes
+    state to known constants and is verified separately (both models must
+    reset to the same values).  Including the reset branch in the Z3
+    translation is both unnecessary and problematic — reset code often
+    uses patterns (local list construction, subscript assignment to
+    temporaries) that the translator does not support.
+
+    Recognises the common CL pattern::
+
+        @update_ff
+        def up():
+            if s.reset:
+                # ... reset logic ...
+                return
+            # ... commit logic ...
+
+    After ``_eliminate_returns`` this becomes ``if s.reset: ... else: ...``.
+    This function replaces such a top-level ``if`` with its ``else`` body.
+    If the ``if`` has no ``else``, it is dropped entirely (the reset
+    branch produces no next-state values that we care about).
+
+    Only top-level ``if s.reset`` statements are stripped; nested reset
+    checks (if any) are left untouched.
+    """
+    result = []
+    for stmt in stmts:
+        if isinstance(stmt, ast.If) and _is_reset_test(stmt.test):
+            # Replace the if with its else-branch (the commit logic)
+            if stmt.orelse:
+                result.extend(stmt.orelse)
+            # If no else, the entire if is dropped (reset-only)
+        else:
+            result.append(stmt)
+    return result
+
+
+def _is_reset_test(node: ast.expr) -> bool:
+    """Return True if *node* is ``s.reset`` (the common reset guard)."""
+    return (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "s"
+        and node.attr == "reset"
+    )
 
 
 # ============================================================
@@ -2712,3 +3015,82 @@ def analyze_and_translate_cl(model_class):
             reset_state[f.name] = BitVecVal(0, f.width)
 
     return schema, state_vars, input_vars, next_state, reset_state
+
+
+# ============================================================
+# CL rdy() → Z3 translation (for handshake equivalence)
+# ============================================================
+
+def translate_cl_rdy_to_z3(
+    analysis: CLAnalysis,
+    rdy_ast: ast.FunctionDef,
+    cl_state: Dict[str, Any],
+    cl_inputs: Dict[str, Any],
+    pending_mappings: Optional[Dict[str, Dict[str, Any]]] = None,
+    array_specs: Optional[Dict[str, Tuple[int, int, List[str]]]] = None,
+    field_widths: Optional[Dict[str, int]] = None,
+    scalar_mappings: Optional[Dict[str, Dict[int, str]]] = None,
+) -> Any:
+    """Translate a CL model's rdy() function to a Z3 boolean expression.
+
+    The rdy() function is a pure Python function that returns True/False
+    based on the current state (typically checking if a pending_* slot
+    is available). This function reuses the CLToZ3Visitor to translate
+    the rdy body to Z3.
+
+    Args:
+        analysis: CLAnalysis from analyze_cl_model
+        rdy_ast: AST of the rdy function
+        cl_state: Z3 state variables (pre-state)
+        cl_inputs: Z3 input variables
+        pending_mappings: pending variable → input mappings from FVConfig
+        array_specs: array specifications
+        field_widths: field width specifications
+        scalar_mappings: array → scalar mappings for degenerate cases
+
+    Returns:
+        Z3 boolean expression representing the rdy condition
+    """
+    visitor = CLToZ3Visitor(
+        cl_state, cl_inputs, analysis.config_params,
+        helper_asts=analysis.helper_asts,
+        array_specs=array_specs or {},
+        field_widths=field_widths or {},
+        pending_mappings=pending_mappings or {},
+        scalar_mappings=scalar_mappings or {},
+    )
+
+    # The rdy function is a simple function that returns a boolean.
+    # We visit its body and extract the return expression.
+    body = rdy_ast.body
+
+    # Handle simple: return <expr>
+    for stmt in body:
+        if isinstance(stmt, ast.Return):
+            return visitor._resolve_expr(stmt.value)
+
+    # Handle if/else return patterns:
+    #   def rdy():
+    #       if cond: return True
+    #       else: return False
+    # → z3.If(cond, True, False)
+    for stmt in body:
+        if isinstance(stmt, ast.If):
+            # Walk the if body to find returns
+            then_expr = None
+            else_expr = None
+            for inner in stmt.body:
+                if isinstance(inner, ast.Return):
+                    then_expr = visitor._resolve_expr(inner.value)
+            for inner in stmt.orelse:
+                if isinstance(inner, ast.Return):
+                    else_expr = visitor._resolve_expr(inner.value)
+            if then_expr is not None and else_expr is not None:
+                cond = visitor._resolve_expr(stmt.test)
+                return If(cond, then_expr, else_expr)
+            elif then_expr is not None:
+                cond = visitor._resolve_expr(stmt.test)
+                return If(cond, then_expr, BoolVal(False))
+
+    # If no return found, default to always ready
+    return BoolVal(True)

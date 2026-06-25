@@ -25,7 +25,7 @@ import z3
 from z3 import (
     BitVec, BitVecVal, BitVecSort, Bool, BoolVal, BoolRef, Solver, And, Or, Not, If, Implies,
     sat, unsat, unknown, simplify, LShR, Extract, Concat, ZeroExt, SignExt,
-    ULT, UGT, ULE, UGE, Xor,
+    ULT, UGT, ULE, UGE, Xor, Array, Store, Select, ArraySort,
 )
 
 
@@ -131,6 +131,34 @@ def _compare_op(left, right, bv_op, unsigned_op):
     return bv_op(left, right)
 
 
+def _is_reset_test(node: ast.expr) -> bool:
+    """Return True if *node* is ``s.reset`` (the common reset guard)."""
+    return (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "s"
+        and node.attr == "reset"
+    )
+
+
+def _strip_reset_branch(stmts: List[ast.stmt]) -> List[ast.stmt]:
+    """Remove the ``if s.reset:`` branch from an @update_ff body.
+
+    Formal equivalence verification checks the one-step state transition
+    under normal (non-reset) operation.  The reset branch initializes
+    state to known constants and is verified separately.  This function
+    replaces a top-level ``if s.reset: ... else: ...`` with its else body.
+    """
+    result = []
+    for stmt in stmts:
+        if isinstance(stmt, ast.If) and _is_reset_test(stmt.test):
+            if stmt.orelse:
+                result.extend(stmt.orelse)
+        else:
+            result.append(stmt)
+    return result
+
+
 # Schema types
 from .schema import FieldSpec, StateSchema
 
@@ -156,6 +184,12 @@ class RTLAnalysis:
     array_specs: Dict[str, Tuple[int, int, List[str]]] = field(default_factory=dict)
     field_widths: Dict[str, int] = field(default_factory=dict)
     type_aliases: Dict[str, Any] = field(default_factory=dict)
+    # Wire array element widths extracted from the elaborated model.
+    # Maps wire-array name (e.g. "free_entries") → element bit width.
+    wire_array_widths: Dict[str, int] = field(default_factory=dict)
+    # Wire array sizes (number of elements) extracted from the elaborated model.
+    # Maps wire-array name (e.g. "free_entries") → array length.
+    wire_array_sizes: Dict[str, int] = field(default_factory=dict)
 
 
 def _eval_const(node: ast.expr, config: Dict[str, Any]) -> Any:
@@ -592,6 +626,13 @@ def analyze_rtl_model(model_class, params: Dict[str, Any]) -> RTLAnalysis:
     # Extract state and input signals by inspecting the model's signals
     state_signals = {}
     input_signals = {}
+    # Wire array widths: maps wire-array name → element bit width.
+    # Used by the translator to create correctly-sized symbolic variables
+    # for local wire arrays (free_entries, alloc_idx, tmp_*, etc.) that
+    # are not in the FV config's array_specs.
+    wire_array_widths: Dict[str, int] = {}
+    # Wire array sizes: maps wire-array name → number of elements.
+    wire_array_sizes: Dict[str, int] = {}
 
     # Get all signals from the model's _dsl attributes
     # PyMTL3 stores signals as attributes on the component
@@ -614,6 +655,16 @@ def analyze_rtl_model(model_class, params: Dict[str, Any]) -> RTLAnalysis:
             width = _get_signal_width(attr)
             if width > 0:
                 input_signals[attr_name] = (width, False)
+        elif isinstance(attr, list) and attr:
+            # Wire array: s.xxx = [Wire(Type) for ... in range(N)]
+            # Extract the element width from the first element.
+            first = attr[0]
+            first_type = type(first).__name__
+            if first_type in ("Wire", "OutPort", "InPort"):
+                elem_width = _get_signal_width(first)
+                if elem_width > 0:
+                    wire_array_widths[attr_name] = elem_width
+                    wire_array_sizes[attr_name] = len(attr)
 
     # Extract reset values by running sim_reset
     reset_values = {}
@@ -667,6 +718,8 @@ def analyze_rtl_model(model_class, params: Dict[str, Any]) -> RTLAnalysis:
         array_specs=array_specs,
         field_widths=field_widths,
         type_aliases=type_aliases,
+        wire_array_widths=wire_array_widths,
+        wire_array_sizes=wire_array_sizes,
     )
 
 
@@ -791,7 +844,9 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                  field_widths: Optional[Dict[str, int]] = None,
                  type_aliases: Optional[Dict[str, Any]] = None,
                  state_name_map: Optional[Dict[str, str]] = None,
-                 scalar_mappings: Optional[Dict[str, Dict[int, str]]] = None):
+                 scalar_mappings: Optional[Dict[str, Dict[int, str]]] = None,
+                 wire_array_widths: Optional[Dict[str, int]] = None,
+                 wire_array_sizes: Optional[Dict[str, int]] = None):
         self.state = state_vars      # Current state (Z3 vars)
         self.inputs = input_vars     # Inputs (Z3 vars)
         self.config = dict(config_params)  # Config (concrete Python values)
@@ -803,12 +858,259 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         self.type_aliases = type_aliases or {}  # {name: {kind, ...}}
         self.state_name_map = state_name_map or {}  # RTL name → CL/canonical name
         self.scalar_mappings = scalar_mappings or {}  # CL array name → {idx: scalar name}
+        self.wire_array_widths = wire_array_widths or {}  # {name: elem_width}
+        self.wire_array_sizes = wire_array_sizes or {}    # {name: array_length}
         self._sym_cache: Dict[str, Any] = {}   # Cache for symbolic variables
+        # Z3 Array cache for 1D state arrays accessed with symbolic indices.
+        # Maps canonical base name → z3.Array value.  Invalidated on any write
+        # to the corresponding flat variables so the next read rebuilds it.
+        # This prevents the O(dim^n) expression blowup that occurs when a
+        # free-list traversal (for _ in range(depth): curr = arr[curr]) is
+        # translated to nested If-chains over flat variables.
+        self._z3_arrays: Dict[str, Any] = {}
+        # Tracks arrays that have been promoted to "Array-authoritative" mode
+        # via a symbolic-index Store.  Once promoted, all reads and writes go
+        # through the Z3 Array (Select/Store); flat variables are stale until
+        # _flush_z3_arrays_to_flats() is called at the end of translation.
+        # This prevents the O(N*dim) If-chain blowup from repeated symbolic-
+        # index writes (e.g. the StorageManager data-update loop).
+        self._z3_arrays_authoritative: set = set()
         self._populate_derived_config()
 
     def _canonical_state_name(self, rtl_name: str) -> str:
         """Map an RTL state name to the canonical (CL) shared-state key."""
         return self.state_name_map.get(rtl_name, rtl_name)
+
+    # --------------------------------------------------
+    # Z3 Array support for symbolic 1D array indexing
+    # --------------------------------------------------
+
+    def _z3_array_index_bits(self, dim1: int) -> int:
+        """Return the bit width needed to address dim1 elements."""
+        return max(1, (dim1 - 1).bit_length()) if dim1 > 1 else 1
+
+    def _z3_array_lookup_base(self, base_name: str) -> Optional[Tuple[str, Tuple]]:
+        """Find the canonical base name and array spec for a 1D array.
+
+        Returns (canonical_base, spec) or None if the array is not a 1D
+        single-field array registered in array_specs.
+        """
+        canonical = self._canonical_state_name(base_name)
+        spec = self.array_specs.get(canonical)
+        lookup_base = canonical
+        if spec is None:
+            spec = self.array_specs.get(base_name)
+            lookup_base = base_name
+        if spec is None:
+            return None
+        dim1, dim2, fields = spec
+        # Only 1D arrays (dim2 == 1) with a single field are supported.
+        if dim2 != 1 or len(fields) != 1:
+            return None
+        return lookup_base, spec
+
+    def _get_or_build_z3_array(self, base_name: str) -> Optional[Any]:
+        """Build (or return cached) Z3 Array for a 1D state array.
+
+        The Array is built from the current flat variables in next_state
+        (or state, for read-only committed arrays).  The cache is
+        invalidated by _invalidate_z3_array() whenever a write modifies
+        the flat variables.
+
+        Returns a z3.Array of sort Array(BitVecSort(idx_bits), BitVecSort(elem_width)),
+        or None if the array is not a supported 1D single-field array.
+        """
+        lookup = self._z3_array_lookup_base(base_name)
+        if lookup is None:
+            return None
+        lookup_base, spec = lookup
+        dim1, dim2, fields = spec
+        field_name = fields[0]
+
+        if lookup_base in self._z3_arrays:
+            return self._z3_arrays[lookup_base]
+
+        # Determine element width
+        prefixed = f"{lookup_base}_{field_name}"
+        elem_width = self.field_widths.get(
+            prefixed, self.field_widths.get(field_name, 8))
+        if elem_width == 0:
+            # Bool field — represent as BitVec(1)
+            elem_width = 1
+
+        idx_bits = self._z3_array_index_bits(dim1)
+
+        # Build the Array from flat variables.  Use next_state if the
+        # flat vars exist there (they always should after _build_flat_vars),
+        # otherwise fall back to state.
+        storage = self.next_state if self._z3_arrays_storage_is_next(lookup_base) else self.state
+
+        arr = z3.Array(f"z3arr_{lookup_base}",
+                       z3.BitVecSort(idx_bits),
+                       z3.BitVecSort(elem_width))
+        # Populate with Store operations.  We use K (constant array) as the
+        # base and Store each element.  Z3 simplifies this efficiently.
+        default_val = BitVecVal(0, elem_width)
+        arr = z3.K(z3.BitVecSort(idx_bits), default_val)
+        for i in range(dim1):
+            flat_name = self._z3_array_flat_name(lookup_base, i, field_name, dim2)
+            val = storage.get(flat_name)
+            if val is None:
+                val = default_val
+            else:
+                # Coerce val to elem_width if needed
+                val = self._coerce_to_bv_width(val, elem_width)
+            arr = z3.Store(arr, BitVecVal(i, idx_bits), val)
+
+        self._z3_arrays[lookup_base] = arr
+        return arr
+
+    def _z3_arrays_storage_is_next(self, lookup_base: str) -> bool:
+        """Return True if the array's flat vars live in next_state.
+
+        For the RTL translator, all flat vars are in next_state (which is
+        initialized from state).  The CL translator overrides this to
+        handle _next_* intermediate arrays.
+        """
+        return True
+
+    def _z3_array_flat_name(self, lookup_base: str, i: int,
+                            field_name: str, dim2: int) -> str:
+        """Return the flat variable name for array element i.
+
+        RTL convention: 1D arrays (dim2==1) use ``base_{i}_{field}``;
+        2D arrays use ``base_{i}_0_{field}``.
+        The CL translator overrides this to always include the way index.
+        """
+        if dim2 == 1:
+            return f"{lookup_base}_{i}_{field_name}"
+        return f"{lookup_base}_{i}_0_{field_name}"
+
+    def _coerce_to_bv_width(self, val: Any, width: int) -> Any:
+        """Coerce a Z3 value to a BitVec of the specified width."""
+        if not hasattr(val, 'sort'):
+            if isinstance(val, bool):
+                return BitVecVal(int(val), width)
+            if isinstance(val, int):
+                return BitVecVal(val, width)
+            return BitVecVal(0, width)
+        sort = val.sort()
+        if sort.name() == 'bv':
+            if sort.size() == width:
+                return val
+            if sort.size() > width:
+                return Extract(width - 1, 0, val)
+            return ZeroExt(width - sort.size(), val)
+        if sort.name() == 'Bool':
+            return If(val, BitVecVal(1, width), BitVecVal(0, width))
+        return BitVecVal(0, width)
+
+    def _invalidate_z3_array(self, base_name: str) -> None:
+        """Invalidate the cached Z3 Array for base_name (and its aliases).
+
+        Called after any write to the array's flat variables so that the
+        next symbolic read rebuilds the Array from the updated flats.
+        """
+        canonical = self._canonical_state_name(base_name)
+        self._z3_arrays.pop(canonical, None)
+        self._z3_arrays.pop(base_name, None)
+        # Also invalidate _next_* / _state_* counterparts
+        if canonical.startswith("_next_"):
+            self._z3_arrays.pop(canonical.replace("_next_", "_state_", 1), None)
+        elif canonical.startswith("_state_"):
+            self._z3_arrays.pop(canonical.replace("_state_", "_next_", 1), None)
+
+    def _invalidate_all_z3_arrays(self) -> None:
+        """Invalidate all cached Z3 Arrays (e.g. after visit_If merge).
+
+        Only clears non-authoritative arrays.  Authoritative arrays (those
+        promoted via a symbolic-index Store) are preserved because their
+        Array value is the primary storage — flat variables are stale.
+        """
+        for key in list(self._z3_arrays.keys()):
+            if key not in self._z3_arrays_authoritative:
+                del self._z3_arrays[key]
+
+    def _z3_array_is_authoritative(self, base_name: str) -> bool:
+        """Return True if the array's Z3 Array is the primary storage
+        (i.e. a symbolic-index Store has promoted it)."""
+        canonical = self._canonical_state_name(base_name)
+        return (canonical in self._z3_arrays_authoritative
+                or base_name in self._z3_arrays_authoritative)
+
+    def _z3_array_store(self, base_name: str, idx: Any, val: Any) -> bool:
+        """Store val at idx in the Z3 Array for base_name.
+
+        Promotes the array to authoritative mode if not already.  Once
+        promoted, the Z3 Array is the primary storage; flat variables are
+        stale until _flush_z3_arrays_to_flats() runs at the end.
+
+        Returns True if the store succeeded, False if the array is not a
+        supported 1D single-field array.
+        """
+        lookup = self._z3_array_lookup_base(base_name)
+        if lookup is None:
+            return False
+        lookup_base, spec = lookup
+        dim1, dim2, fields = spec
+        field_name = fields[0]
+
+        # Build or retrieve the current Array value.
+        if lookup_base in self._z3_arrays:
+            arr = self._z3_arrays[lookup_base]
+        else:
+            arr = self._get_or_build_z3_array(base_name)
+            if arr is None:
+                return False
+
+        # Promote to authoritative mode.
+        self._z3_arrays_authoritative.add(lookup_base)
+
+        # Determine element width.
+        prefixed = f"{lookup_base}_{field_name}"
+        elem_width = self.field_widths.get(
+            prefixed, self.field_widths.get(field_name, 8))
+        if elem_width == 0:
+            elem_width = 1
+
+        idx_bits = self._z3_array_index_bits(dim1)
+
+        # Coerce idx and val to the Array's sort.
+        idx_bv = self._coerce_to_bv_width(idx, idx_bits)
+        val_bv = self._coerce_to_bv_width(val, elem_width)
+
+        # Store and update cache.
+        arr = z3.Store(arr, idx_bv, val_bv)
+        self._z3_arrays[lookup_base] = arr
+        return True
+
+    def _flush_z3_arrays_to_flats(self) -> None:
+        """Write Select(arr, i) back to flat variables for all authoritative Arrays.
+
+        Called at the end of translation so the returned next_state dict
+        (which the equivalence check compares field-by-field) reflects all
+        symbolic-index Stores.
+        """
+        for lookup_base in list(self._z3_arrays_authoritative):
+            arr = self._z3_arrays.get(lookup_base)
+            if arr is None:
+                continue
+            lookup = self._z3_array_lookup_base(lookup_base)
+            if lookup is None:
+                continue
+            _, spec = lookup
+            dim1, dim2, fields = spec
+            field_name = fields[0]
+            idx_bits = self._z3_array_index_bits(dim1)
+            storage = (self.next_state
+                       if self._z3_arrays_storage_is_next(lookup_base)
+                       else self.state)
+            for i in range(dim1):
+                flat_name = self._z3_array_flat_name(
+                    lookup_base, i, field_name, dim2)
+                if flat_name in storage:
+                    storage[flat_name] = z3.Select(
+                        arr, BitVecVal(i, idx_bits))
 
     def _populate_derived_config(self):
         """Populate derived config values (tag_bits, num_sets, etc.) from cfg_*."""
@@ -834,10 +1136,105 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         cfg.setdefault("way_bits", max(1, (assoc - 1).bit_length()))
         cfg.setdefault("tid_bits", max(1, (num_threads - 1).bit_length()))
 
+    def _initialize_wire_arrays(self):
+        """Initialize wire arrays as local lists of Z3 symbolic variables.
+
+        RTL models declare scratch wire arrays (e.g. s.free_entries,
+        s.alloc_idx, s.tmp_nxt_ptr) outside @update and write/read them
+        inside @update with @= (combinational assign).  The translator
+        tracks these as local lists in self.config so that subscript
+        writes and reads are consistent.
+
+        Without this, writes to wire arrays are silently dropped and reads
+        return unconstrained symbolic variables, producing incorrect Z3
+        constraints.
+        """
+        for name, width in self.wire_array_widths.items():
+            size = self.wire_array_sizes.get(name, 0)
+            if size == 0:
+                continue
+            # Skip if already in array_specs (state arrays are tracked there)
+            if name in self.array_specs:
+                continue
+            # Create a list of Z3 symbolic variables for this wire array.
+            # Use width 1 for Bool (width == 0) to allow BitVec operations.
+            bv_width = width if width > 0 else 1
+            lst = []
+            for i in range(size):
+                var_name = f"wire_{name}_{i}"
+                if bv_width == 1 and width == 0:
+                    lst.append(Bool(var_name))
+                else:
+                    lst.append(BitVec(var_name, bv_width))
+            self.config[name] = lst
+
+    def _is_wire_array(self, base_name: str) -> bool:
+        """Return True if base_name is a tracked wire array."""
+        return base_name in self.wire_array_widths and base_name not in self.array_specs
+
+    def _wire_array_write(self, base_name: str, idx: Any, val: Any) -> bool:
+        """Write to a wire array tracked as a local list.
+
+        Returns True if the write was handled, False if base_name is not
+        a wire array.
+        """
+        if not self._is_wire_array(base_name):
+            return False
+        lst = self.config.get(base_name)
+        if not isinstance(lst, list):
+            return False
+        # Coerce val to the wire array's element width
+        width = self.wire_array_widths.get(base_name, 8)
+        bv_width = width if width > 0 else 1
+        val = self._coerce_to_bv_width(val, bv_width)
+
+        if isinstance(idx, int) and 0 <= idx < len(lst):
+            lst[idx] = val
+        else:
+            # Symbolic index — update each element conditionally
+            for i in range(len(lst)):
+                cond = (idx == i)
+                lst[i] = If(cond, val, lst[i])
+        return True
+
+    def _wire_array_read(self, base_name: str, idx: Any) -> Optional[Any]:
+        """Read from a wire array tracked as a local list.
+
+        Returns the Z3 value, or None if base_name is not a wire array.
+        """
+        if not self._is_wire_array(base_name):
+            return None
+        lst = self.config.get(base_name)
+        if not isinstance(lst, list):
+            return None
+        if isinstance(idx, int) and 0 <= idx < len(lst):
+            return lst[idx]
+        # Symbolic index — build If-chain mux over elements.
+        # For small arrays (depth <= 8) this is manageable.
+        result = None
+        for i, elem in enumerate(lst):
+            if result is None:
+                result = elem
+            else:
+                result = If(idx == i, elem, result)
+        return result
+
     def _infer_signal_width(self, name: str) -> int:
         """Infer the bit width of a signal from its name or field_widths."""
         if name in self.field_widths:
             return self.field_widths[name]
+        # Check wire array widths extracted from the elaborated model.
+        # The name may be a bare array name (e.g. "free_entries") or a
+        # flattened element name (e.g. "free_entries_3").
+        if name in self.wire_array_widths:
+            return self.wire_array_widths[name]
+        base = name.split("_")[0] if "_" in name else name
+        # Try progressively longer prefixes for names like "alloc_idx_0"
+        parts = name.split("_")
+        for i in range(len(parts), 0, -1):
+            prefix = "_".join(parts[:i])
+            if prefix in self.wire_array_widths:
+                return self.wire_array_widths[prefix]
         # Heuristic based on name suffixes
         if any(name.endswith(s) for s in (
                 "_val", "_rdy", "_hit", "_pending", "_is_set", "_match",
@@ -888,8 +1285,18 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
 
     def translate(self, func_ast: ast.FunctionDef) -> Dict[str, Any]:
         """Translate the function body and return next_state dict."""
-        for stmt in func_ast.body:
+        body = _strip_reset_branch(func_ast.body)
+        import os
+        dbg = os.environ.get("DEBUG_RTL_FV")
+        for i, stmt in enumerate(body):
+            if dbg:
+                print(f"[RTL translate] up_ff stmt {i}: {type(stmt).__name__}", flush=True)
             self.visit(stmt)
+            if dbg:
+                print(f"[RTL translate] up_ff stmt {i} done", flush=True)
+        # Flush authoritative Z3 Arrays back to flat variables so the
+        # returned next_state dict reflects all symbolic-index Stores.
+        self._flush_z3_arrays_to_flats()
         return self.next_state
 
     def _resolve_s_attr(self, node: ast.Attribute) -> Any:
@@ -1332,6 +1739,12 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         """Read a 1D array element (e.g., s.state_nxt_ptr[idx])."""
         canonical_base = self._canonical_state_name(base_name)
 
+        # Wire array check: scratch arrays (free_entries, alloc_idx, etc.)
+        # are tracked as local lists in self.config.
+        wire_val = self._wire_array_read(base_name, idx)
+        if wire_val is not None:
+            return wire_val
+
         # Scalar mapping: per-thread arrays mapped to scalar state vars.
         # The mapping is keyed by the CL/canonical array name.
         scalar_map = self.scalar_mappings.get(canonical_base)
@@ -1364,6 +1777,14 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                     return f"{lookup_base}_{i}_0_{field_name}"
 
             if isinstance(idx, int):
+                # If the array is authoritative (has been Store'd), read
+                # from the Z3 Array — flat variables are stale.
+                if self._z3_array_is_authoritative(base_name) or \
+                   self._z3_array_is_authoritative(canonical_base):
+                    arr = self._get_or_build_z3_array(base_name)
+                    if arr is not None:
+                        idx_bits = self._z3_array_index_bits(dim1)
+                        return z3.Select(arr, BitVecVal(idx, idx_bits))
                 flat_name = _flat(idx)
                 if flat_name in self.state:
                     return self.state[flat_name]
@@ -1374,14 +1795,34 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                     prefixed, self.field_widths.get(field_name, 8))
                 return self._get_or_create_symbolic(flat_name, width)
 
-            # Symbolic index — return the first concrete element that exists in
-            # current state or next_state (wires computed by @update).
+            # Symbolic index — use Z3 Array for O(1) Select instead of
+            # building an O(dim1) If-chain.  This is critical for free-list
+            # traversals (for _ in range(depth): curr = arr[curr]) which
+            # would otherwise produce O(depth^depth) expressions.
+            if dim2 == 1:
+                arr = self._get_or_build_z3_array(base_name)
+                if arr is not None:
+                    # Coerce idx to the Array's index sort
+                    idx_sort = arr.sort().domain()
+                    idx_bv = self._coerce_to_bv_width(idx, idx_sort.size())
+                    return z3.Select(arr, idx_bv)
+
+            # Fallback: build If-chain mux over concrete elements (small arrays)
+            result = None
+            storage = self.next_state
             for i in range(dim1):
                 flat_name = _flat(i)
-                if flat_name in self.state:
-                    return self.state[flat_name]
-                if flat_name in self.next_state:
-                    return self.next_state[flat_name]
+                val = storage.get(flat_name)
+                if val is None:
+                    val = self.state.get(flat_name)
+                if val is None:
+                    continue
+                if result is None:
+                    result = val
+                else:
+                    result = If(idx == i, val, result)
+            if result is not None:
+                return result
 
         # Legacy fallback for untracked 1D arrays
         if isinstance(idx, int):
@@ -1678,6 +2119,10 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         # Save current next_state and local config for the else branch
         saved_state = dict(self.next_state)
         saved_config = dict(self.config)
+        # Save Z3 Array cache — branches may modify flat vars, so each
+        # branch starts with the saved cache.  After merge, we invalidate
+        # everything so the next read rebuilds from merged flat vars.
+        saved_z3_arrays = dict(self._z3_arrays)
         import os
         if os.environ.get("DEBUG_CL_FEC") and 'way' in (set(self.config.keys())):
             print(f"[visit_If SAVED] saved_config[way]={saved_config.get('way')} self.config[way]={self.config.get('way')} id={id(self.config)}")
@@ -1690,14 +2135,42 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
             self.visit(stmt)
         if_values = dict(self.next_state)
         if_config = dict(self.config)
+        # Save if-branch's Z3 Array state for merging authoritative arrays.
+        if_z3_arrays = dict(self._z3_arrays)
+        if_authoritative = set(self._z3_arrays_authoritative)
 
         # Visit else-body with restored config
         self.next_state = dict(saved_state)
         self.config = dict(saved_config)
+        self._z3_arrays = dict(saved_z3_arrays)
+        self._z3_arrays_authoritative = set()  # Reset; will rebuild from saved
         for stmt in node.orelse:
             self.visit(stmt)
         else_values = dict(self.next_state)
         else_config = dict(self.config)
+        # Save else-branch's Z3 Array state.
+        else_z3_arrays = dict(self._z3_arrays)
+        else_authoritative = set(self._z3_arrays_authoritative)
+
+        # Merge Z3 Arrays:
+        # - Non-authoritative arrays: clear (they'll be rebuilt from merged
+        #   flat variables on next read).
+        # - Authoritative arrays (promoted via Store in either branch): merge
+        #   with If(cond, if_arr, else_arr).  Z3 supports If() on Array sorts.
+        self._z3_arrays.clear()
+        self._z3_arrays_authoritative.clear()
+        all_auth = if_authoritative | else_authoritative
+        for key in all_auth:
+            if_arr = if_z3_arrays.get(key, saved_z3_arrays.get(key))
+            else_arr = else_z3_arrays.get(key, saved_z3_arrays.get(key))
+            if if_arr is not None and else_arr is not None:
+                try:
+                    merged = If(cond, if_arr, else_arr)
+                    self._z3_arrays[key] = merged
+                    self._z3_arrays_authoritative.add(key)
+                except Exception:
+                    # If merge fails, fall back to invalidating (rebuild from flats)
+                    pass
 
         # Merge modified local config variables with If(cond, if_val, else_val)
         # so conditional assignments to locals (e.g. CL way = LRU) stay guarded.
@@ -1853,12 +2326,177 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                     return Extract(new_size - 1, 0, val)
         return val
 
+    def _resolve_len(self, seq_expr: ast.expr) -> Any:
+        """Resolve len(seq) for enumerate/zip desugaring (ADR-0005).
+
+        Handles:
+        - len(s.array) → array_specs dimensions
+        - len([x, y, z]) → list literal length
+        - len(range(N)) → N
+        """
+        # len(s.array) — look up in array_specs
+        if isinstance(seq_expr, ast.Attribute) and \
+           isinstance(seq_expr.value, ast.Name) and \
+           seq_expr.value.id == "s":
+            arr_name = seq_expr.attr
+            if arr_name in self.array_specs:
+                dim1, dim2, _ = self.array_specs[arr_name]
+                return dim1 * dim2 if dim2 > 1 else dim1
+
+        # len(list_literal)
+        if isinstance(seq_expr, ast.List):
+            return len(seq_expr.elts)
+
+        # len(range(N))
+        if isinstance(seq_expr, ast.Call) and \
+           isinstance(seq_expr.func, ast.Name) and \
+           seq_expr.func.id == "range":
+            args = [self._resolve_expr(a) for a in seq_expr.args]
+            if len(args) == 1:
+                return args[0]
+            elif len(args) == 2:
+                return args[1] - args[0]
+
+        # Try resolving as a config variable (might be a list)
+        if isinstance(seq_expr, ast.Name):
+            val = self.config.get(seq_expr.id)
+            if isinstance(val, list):
+                return len(val)
+            if isinstance(val, int):
+                return val
+
+        raise NotImplementedError(
+            f"Cannot resolve len() for expression: {ast.dump(seq_expr)}")
+
+    def _resolve_subscript(self, seq_expr: ast.expr, idx: int) -> Any:
+        """Resolve seq[idx] for enumerate/zip desugaring (ADR-0005).
+
+        Handles:
+        - s.array[i] → array element lookup
+        - list_literal[i] → element from literal
+        """
+        # s.array[i] — look up in array_specs
+        if isinstance(seq_expr, ast.Attribute) and \
+           isinstance(seq_expr.value, ast.Name) and \
+           seq_expr.value.id == "s":
+            arr_name = seq_expr.attr
+            if arr_name in self.array_specs:
+                dim1, dim2, fields = self.array_specs[arr_name]
+                if dim2 == 1:
+                    # 1D array — return dict of field→Z3 var
+                    result = {}
+                    for f in fields:
+                        flat = f"{arr_name}_{idx}_{f}"
+                        if flat in self.state_vars:
+                            result[f] = self.state_vars[flat]
+                        elif flat in self.input_vars:
+                            result[f] = self.input_vars[flat]
+                    return result if result else None
+                else:
+                    # 2D array — return dict of field→Z3 var (using j=idx)
+                    # This is a simplification; for 2D arrays, enumerate
+                    # typically iterates over one dimension
+                    result = {}
+                    for f in fields:
+                        flat = f"{arr_name}_{idx}_0_{f}"
+                        if flat in self.state_vars:
+                            result[f] = self.state_vars[flat]
+                    return result if result else None
+
+        # list_literal[i]
+        if isinstance(seq_expr, ast.List):
+            if idx < len(seq_expr.elts):
+                return self._resolve_expr(seq_expr.elts[idx])
+
+        # Config variable (might be a list)
+        if isinstance(seq_expr, ast.Name):
+            val = self.config.get(seq_expr.id)
+            if isinstance(val, list) and idx < len(val):
+                return val[idx]
+
+        raise NotImplementedError(
+            f"Cannot resolve subscript [{idx}] for expression: {ast.dump(seq_expr)}")
+
     def visit_For(self, node: ast.For):
-        """Handle for i in range(N) — unroll the loop."""
+        """Handle for i in range(N) — unroll the loop.
+
+        Also handles enumerate() and zip() by desugaring to range() (ADR-0005).
+        """
+        # Handle enumerate(seq) → desugar to range(len(seq))
+        if isinstance(node.iter, ast.Call) and \
+           isinstance(node.iter.func, ast.Name) and \
+           node.iter.func.id == "enumerate":
+            # for i, x in enumerate(seq) → for i in range(len(seq)): x = seq[i]
+            seq_expr = node.iter.args[0]
+            seq_len = self._resolve_len(seq_expr)
+            if not isinstance(seq_len, int):
+                raise NotImplementedError(
+                    "enumerate() over non-constant-length sequence")
+
+            loop_var = node.target
+            # node.target is a Tuple: (index_var, value_var)
+            if isinstance(loop_var, ast.Tuple) and len(loop_var.elts) == 2:
+                idx_var = loop_var.elts[0].id
+                val_var = loop_var.elts[1].id
+            else:
+                raise NotImplementedError(
+                    "enumerate() requires tuple unpacking: for i, x in enumerate(...)")
+
+            saved_idx = self.config.get(idx_var)
+            saved_val = self.config.get(val_var)
+            for i in range(seq_len):
+                self.config[idx_var] = i
+                # Resolve seq[i] and bind to val_var
+                self.config[val_var] = self._resolve_subscript(seq_expr, i)
+                for stmt in node.body:
+                    self.visit(stmt)
+            # Restore
+            if saved_idx is not None:
+                self.config[idx_var] = saved_idx
+            elif idx_var in self.config:
+                del self.config[idx_var]
+            if saved_val is not None:
+                self.config[val_var] = saved_val
+            elif val_var in self.config:
+                del self.config[val_var]
+            return
+
+        # Handle zip(a, b) → desugar to range(min(len(a), len(b)))
+        if isinstance(node.iter, ast.Call) and \
+           isinstance(node.iter.func, ast.Name) and \
+           node.iter.func.id == "zip":
+            seqs = node.iter.args
+            seq_lens = [self._resolve_len(s) for s in seqs]
+            if not all(isinstance(l, int) for l in seq_lens):
+                raise NotImplementedError(
+                    "zip() over non-constant-length sequences")
+            min_len = min(seq_lens)
+
+            loop_var = node.target
+            if isinstance(loop_var, ast.Tuple):
+                val_vars = [e.id for e in loop_var.elts]
+            else:
+                raise NotImplementedError(
+                    "zip() requires tuple unpacking: for x, y in zip(...)")
+
+            saved_vals = [self.config.get(v) for v in val_vars]
+            for i in range(min_len):
+                for j, (seq, var) in enumerate(zip(seqs, val_vars)):
+                    self.config[var] = self._resolve_subscript(seq, i)
+                for stmt in node.body:
+                    self.visit(stmt)
+            # Restore
+            for var, saved in zip(val_vars, saved_vals):
+                if saved is not None:
+                    self.config[var] = saved
+                elif var in self.config:
+                    del self.config[var]
+            return
+
         if not isinstance(node.iter, ast.Call) or \
            not isinstance(node.iter.func, ast.Name) or \
            node.iter.func.id != "range":
-            raise NotImplementedError("Only range() loops supported")
+            raise NotImplementedError("Only range()/enumerate()/zip() loops supported")
 
         # Get range arguments
         args = [self._resolve_expr(a) for a in node.iter.args]
@@ -1874,6 +2512,11 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
         # Unroll the loop
         loop_var = node.target.id
         saved_loop_var = self.config.get(loop_var)
+        import os
+        if os.environ.get("DEBUG_RTL_FV"):
+            print(f"[RTL For] unrolling range({start},{stop},{step}) "
+                  f"var={loop_var} iters={max(0,(stop-start)//step)} "
+                  f"stmts={len(node.body)}", flush=True)
         for i in range(start, stop, step):
             self.config[loop_var] = i  # Set loop variable as config
             for stmt in node.body:
@@ -1978,6 +2621,12 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
            isinstance(target.value.value, ast.Name) and \
            target.value.value.id == "s":
             base_name = target.value.attr
+            # Check if this is a wire array (scratch array) — handle as
+            # local list write instead of state array write.
+            idx = self._resolve_subscript_index(target.slice)
+            val = self._resolve_expr(node.value)
+            if self._wire_array_write(base_name, idx, val):
+                return
             self._handle_1d_subscript_write(base_name, target, node.value)
             return
 
@@ -2067,6 +2716,8 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                         else:
                             new_val = resolved_value
                         self.next_state[flat_name] = If(cond, new_val, old_val)
+        # Invalidate Z3 Array cache — flat vars changed.
+        self._invalidate_z3_array(base_name)
 
     def _handle_1d_subscript_write(self, base_name: str, target: ast.Subscript,
                                    value_node: ast.expr):
@@ -2101,9 +2752,22 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                     return f"{lookup_base}_{i}_0_{field_name}"
 
             if isinstance(idx, int):
+                # Concrete-index write.
+                # If the array is authoritative (has been Store'd), keep
+                # writing through the Array so the Array stays consistent.
+                if self._z3_array_is_authoritative(base_name) or \
+                   self._z3_array_is_authoritative(canonical_base):
+                    self._z3_array_store(base_name, idx, resolved_value)
+                    return
                 flat_name = _flat(idx)
                 self.next_state[flat_name] = resolved_value
+                self._invalidate_z3_array(base_name)
             else:
+                # Symbolic-index write — use Z3 Array Store to avoid
+                # O(dim1) If-chain blowup on repeated writes.
+                if self._z3_array_store(base_name, idx, resolved_value):
+                    return
+                # Fallback: If-chain (for arrays not in array_specs)
                 for i in range(dim1):
                     flat_name = _flat(i)
                     old_val = self.next_state.get(flat_name)
@@ -2111,6 +2775,7 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                         cond = self._build_index_match(idx, i)
                         self.next_state[flat_name] = If(
                             cond, resolved_value, old_val)
+                self._invalidate_z3_array(base_name)
             return
 
         # Legacy fallback for untracked 1D arrays
@@ -2125,6 +2790,7 @@ class RTLIRToZ3Visitor(ast.NodeVisitor):
                     cond = self._build_index_match(idx, i)
                     self.next_state[flat_name] = If(
                         cond, resolved_value, old_val)
+        self._invalidate_z3_array(base_name)
 
     def _build_index_match(self, idx1, i, idx2=None, j=None):
         """Build Z3 condition: idx1 == i (AND idx2 == j if provided)."""
@@ -2210,7 +2876,15 @@ def translate_rtl_to_z3(analysis: RTLAnalysis, state_vars: Dict[str, Any],
     visitor = RTLIRToZ3Visitor(
         state_vars, input_vars, config, helper_asts,
         array_specs=arr_specs, field_widths=f_widths, type_aliases=t_aliases,
-        state_name_map=state_name_map, scalar_mappings=scalar_mappings)
+        state_name_map=state_name_map, scalar_mappings=scalar_mappings,
+        wire_array_widths=analysis.wire_array_widths,
+        wire_array_sizes=analysis.wire_array_sizes)
+
+    # Initialize wire arrays (scratch arrays declared outside @update) as
+    # local lists of Z3 symbolic variables so that @= writes and reads are
+    # tracked consistently.  Without this, wire array writes are silently
+    # dropped and reads return unconstrained symbolics.
+    visitor._initialize_wire_arrays()
 
     # ============================================================
     # Phase 1: translate @update blocks (combinational wires)
@@ -2220,13 +2894,26 @@ def translate_rtl_to_z3(analysis: RTLAnalysis, state_vars: Dict[str, Any],
     # so we must evaluate them first and store their values so that
     # @update_ff reads see the correct expressions rather than unconstrained
     # symbolic variables.
+    import os
+    dbg = os.environ.get("DEBUG_RTL_FV")
     for update_ast in analysis.update_asts:
-        for stmt in update_ast.body:
+        if dbg:
+            print(f"[RTL translate] Phase 1: @update '{update_ast.name}' "
+                  f"with {len(update_ast.body)} stmt(s)", flush=True)
+        for i, stmt in enumerate(update_ast.body):
+            if dbg:
+                print(f"[RTL translate]   up '{update_ast.name}' stmt {i}: "
+                      f"{type(stmt).__name__}", flush=True)
             visitor.visit(stmt)
+            if dbg:
+                print(f"[RTL translate]   up '{update_ast.name}' stmt {i} done",
+                      flush=True)
 
     # ============================================================
     # Phase 2: translate @update_ff (sequential state update)
     # ============================================================
+    if dbg:
+        print("[RTL translate] Phase 2: @update_ff", flush=True)
     return visitor.translate(analysis.update_ff_ast)
 
 
