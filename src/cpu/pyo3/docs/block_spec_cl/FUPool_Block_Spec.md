@@ -44,7 +44,7 @@ The IQ calls `getUnit(opClass, seqNum)` at instruction select time. The method i
 | `fu_alloc_op_class` | `OpClassWidth` | IQ → FUPool | Operation class (ISA `OpClass` enum, indexes `capabilityList`/`fuPerCapList`) |
 | `fu_alloc_inst_seqnum` | `SeqNumWidth` | IQ → FUPool | SeqNum of the requesting instruction; stored in `completionSeqNum[fu]` at commit for completion signaling and squash matching |
 
-> **Multi-issue (`IssueWidth > 1`):** The interface is logically replicated per issue slot. Same-op-class allocations in the same cycle are serialized through `pending_alloc_*` in `@update_ff` (each slot sees the prior slot's committed `unitBusy` update), or a per-op-class free-list bitmap with priority encoder is used to allow parallel allocation in O(log `NumFUs`). See §4.1.
+> **Multi-issue (`IssueWidth > 1`):** The interface is logically replicated per issue slot (see §2.1–§2.5 tables). Same-op-class allocations in the same cycle are NOT serialized through `@update_ff` (writes within a single `@update_ff` edge are NOT visible to subsequent statements). Instead, `getUnit`'s `@update_once` busy-skip loop maintains a **combinational `claimed[NumFUs]` mask** (§3.3), reset to 0 at the start of each `@update_once` evaluation. Each `getUnit` call checks `unitBusy[fu] | claimed[fu]` and sets `claimed[fu] ← 1` on a successful allocation, so a later slot in the same cycle sees the earlier slot's claim and selects a distinct FU. This matches gem5 C++ behavior (`unitBusy[fu_idx] = true` is set imperatively inside `getUnit` at `fu_pool.cc:187`, visible to the next `getUnit` call in the same `scheduleReadyInsts()` loop). The IQ MUST call `getUnit` in issue-slot order so the mask accumulates correctly. For `NumFUs > 8` or `IssueWidth > 2`, the §4.1 free-list bitmap with a multi-select priority encoder is the higher-throughput alternative. See §4.1.
 
 ### 2.2 FUPool → IQ: Allocation Response (return value of `getUnit`)
 
@@ -123,9 +123,11 @@ Indexed by `(fu_idx, opClass)`. Combinational ROM read during `getUnit` to retur
 ```
 fuPerCapList[Num_OpClasses]:
     funcUnitsIdx[FUQueueDepth] : unsigned<FUIdxWidth>   // FU indices supporting this op class
-    idx    : unsigned<log2(FUQueueDepth)>               // Head pointer; advances on each getFU()
-    size   : unsigned<log2(NumFUs+1)>                   // Valid entries (≤ FUQueueDepth)
+    idx    : unsigned<ceil(log2(FUQueueDepth))>         // Head pointer; advances on each getFU()
+    size   : unsigned<ceil(log2(NumFUs+1))>             // Valid entries (≤ FUQueueDepth)
 ```
+
+> **Width note:** `ceil(log2(...))` is required for non-power-of-2 depths (e.g., `NumFUs=10` → `FUQueueDepth=10` needs `ceil(log2(10))=4` bits, not `log2(10)≈3.32`). All FU index/pointer width formulas in this spec use `ceil(log2(...))` (matches gem5 §5.2).
 
 - `FUQueueDepth = NumFUs` (uniform allocation; simpler than per-op-class sizing).
 - `getFU()` returns `funcUnitsIdx[idx]` and advances `idx ← (idx + 1) mod size`. It does NOT check `unitBusy` — the caller (`getUnit`) iterates until a free FU is found or the queue wraps.
@@ -136,8 +138,11 @@ fuPerCapList[Num_OpClasses]:
 
 | Variable | Type | Description |
 |----------|------|-------------|
-| `unitBusy[NumFUs]` | 1-bit register file | 1 = allocated. Set at allocation commit; cleared at end-of-cycle free or squash. Implemented as flat 1-bit-per-FU (not bit-packed) to allow independent write enables per FU for parallel allocation. |
+| `unitBusy[NumFUs]` | 1-bit **register** file | 1 = allocated. **Registered** (committed by `@update_ff`): set at allocation commit; cleared at end-of-cycle free, on completion (non-pipelined, by the FUPool itself — see §4.3), or on squash. The FUPool owns this bit exclusively — the IQ never writes it (no `freeUnitOnCompletion` call). Implemented as flat 1-bit-per-FU (not bit-packed) to allow independent write enables per FU for parallel allocation. |
+| `claimed[NumFUs]` | 1-bit **combinational** wire | Same-cycle allocation claim mask for multi-issue double-alloc prevention (§4.1). Reset to 0 at the start of each `@update_once` evaluation; set to 1 by `getUnit` on a successful allocation so a later `getUnit` call in the same cycle sees the claim and selects a distinct FU. NOT a register — does not persist across cycles. |
 | `unitsToBeFreed` | FIFO of `FUIdxWidth`, depth `NumFUs` | Pending end-of-cycle frees from `freeFU`. Drained by `@update_ff`. Filtered on squash (§4.4). Depth `NumFUs` suffices because each FU appears at most once (asserted `unitBusy`). |
+
+> **Multi-issue double-alloc hazard (§4.1 fix):** With `IssueWidth > 1`, two `getUnit` calls for the same op-class in one cycle could both read the OLD registered `unitBusy` (writes within a single `@update_ff` edge are NOT visible to subsequent statements) and double-allocate the same FU. The combinational `claimed[]` mask accumulates across `getUnit` calls within one `@update_once` evaluation so the second call sees the first's claim. **IQ-side contract:** the IQ MUST call `getUnit` in issue-slot order (0, 1, …, `IssueWidth-1`) so the mask accumulates correctly. gem5 C++ prevents this by mutating `unitBusy` imperatively in-place inside `getUnit` (`fu_pool.cc:187`); the CL `claimed[]` mask is the RTL-friendly equivalent of that same-tick side effect.
 
 ### 3.4 Per-FU Completion State (hardware addition over gem5's event model)
 
@@ -176,19 +181,21 @@ Combinational read of registered state; returns result same cycle. Persistent ef
 
 ```
 # @update_once body (combinational, same-cycle return)
+# claimed[] is a combinational wire, cleared at the start of each @update_once evaluation
 def getUnit(opClass, seqNum) -> resp:
     if !capabilityList[opClass]:
         return { no_capable: 1 }                          # NoCapableFU
 
     fu_idx  ← fuPerCapList[opClass].funcUnitsIdx[fuPerCapList[opClass].idx]
     start   ← fu_idx
-    while unitBusy[fu_idx]:                               # skip busy FUs
+    while (unitBusy[fu_idx] | claimed[fu_idx]):           # skip busy AND claimed-this-cycle
         fu_idx ← fuPerCapList[opClass].getFU_peek_next()  # advance pointer (combinational)
         if fu_idx == start:
             return { busy: 1 }                            # NoFreeFU (wrapped)
 
+    claimed[fu_idx] ← 1                                   # claim for this cycle (combinational)
     # Success — capture pending allocation (committed by @update_ff)
-    slot = pick_free_pending_slot()                       # one per issue slot
+    slot = pick_free_pending_slot()                       # one per issue slot (see §3.6)
     pending_alloc[slot] ← { valid:1, fu_idx, opClass, seqNum,
                             op_latency: capabilityMatrix[fu_idx][opClass].opLatency,
                             pipelined:    capabilityMatrix[fu_idx][opClass].pipelined }
@@ -273,7 +280,9 @@ fu_complete_free_fu        = !completionPipelined[fu]    # 1 = non-pipelined, FU
 
 > **Completion timing contract:** `fu_complete_valid` fires at cycle `N + opLatency`, where `N` is the issue cycle (the cycle `getUnit` is called). The counter is loaded with `opLatency - 1` at the allocation edge (edge `N→N+1`, visible at `N+1`) and decrements each subsequent cycle in `@update_ff`, reaching 0 at cycle `N + opLatency`. For `opLatency == 1`, no counter is used and no `fu_complete_valid` is asserted (IQ handles directly, FU freed via `freeFU`).
 >
-> **Relationship to gem5:** gem5 schedules `FUCompletion` at `clockEdge(opLatency - 1)`, firing at `N + opLatency - 1`. The CL model fires one cycle later (`N + opLatency`) because the allocation commits at the **next** clock edge (per the CL convention in §1.1), so the counter does not begin decrementing until cycle `N+1`. This 1-cycle shift is transparent to the IQ as long as the IQ treats `fu_complete_valid` as the authoritative completion signal (top-level spec §5.6; it must NOT count cycles using `fu_op_latency`). An implementation that requires bit-exact gem5 timing may load the counter with `opLatency - 2` (for `opLatency ≥ 2`) instead, which yields fire at `N + opLatency - 1` at the cost of a less intuitive load value.
+> **Relationship to gem5:** gem5 schedules `FUCompletion` at `clockEdge(opLatency - 1)` (`inst_queue.cc:962-963`), firing at `N + opLatency - 1`. The CL model fires one cycle later (`N + opLatency`) because the allocation commits at the **next** clock edge (per the CL convention in §1.1), so the counter does not begin decrementing until cycle `N+1`. This 1-cycle shift is a **deliberate CL adaptation** (see [ADR 0002](../changes/o3_execute/adr/0002-fupool-registered-completion.md)) — the registered down-counter is directly synthesizable, whereas gem5's event-fires-at-end-of-cycle semantics map awkwardly to RTL. The shift is transparent to the IQ as long as the IQ treats `fu_complete_valid` as the authoritative completion signal (top-level spec §5.6; it must NOT count cycles using `fu_op_latency`). An implementation that requires bit-exact gem5 timing may load the counter with `opLatency - 2` (for `opLatency ≥ 2`) instead, which yields fire at `N + opLatency - 1` at the cost of a less intuitive load value.
+>
+> **[C3] FUPool owns the busy bit (no `freeUnitOnCompletion`):** On completion of a non-pipelined FU, the FUPool clears `unitBusy[fu]` itself in `@update_ff` (the `unitBusy[fu] ← 0` line above). The IQ does **NOT** call any `freeUnitOnCompletion` method — that interface is dropped from the IQ→FUPool contract (gem5 C++ had an IQ-side `freeUnitNextCycle` call, but the CL model consolidates ownership into the FUPool). For pipelined FUs (already freed at issue via `freeFU`), `fu_complete_free_fu=0` and the IQ likewise does nothing at completion.
 
 ### 4.4 Squash — Eager Free (CalleeIfcCL `squash`, `@update_once` + `@update_ff`)
 
@@ -379,7 +388,7 @@ No FSM is needed — arbitration falls out of dataflow ordering in `@update_ff`.
 | Simultaneous events | Order in `@update_ff` | Result |
 |---------------------|----------------------|--------|
 | Allocate + `freeFU` same FU (pipelined issue) | alloc commit (unitBusy←1), then free-drain (unitBusy←0) | FU busy in N, free in N+1 (pipelined free wins) |
-| Allocate + squash matches the NEW FU | squash sees OLD seqnum (reads-old-values), so no same-edge match; new FU matched next edge if still younger | No same-edge conflict; squash applies next edge if applicable |
+| Allocate + squash matches the NEW FU | squash sees OLD seqnum (reads-old-values), so no same-edge match; `pending_squash.valid` is cleared this edge (§4.4) | No same-edge conflict: squash reads OLD `completionSeqNum` (writes not visible within `@update_ff`), so the new FU is not matched this edge; the squash does not re-apply (`pending_squash.valid` cleared). The new FU runs to completion; the IQ MUST discard the spurious `fu_complete_valid` via `isSquashedInIQ` (§5.4). **Design contract:** the IQ MUST NOT issue and squash in the same cycle (squash is initiated by the backward bus with `commitToIEWDelay` latency, so issue and squash cannot coincide in a well-formed pipeline). |
 | Completion (counter→0) + squash matches | squash commit before counter commit in `@update_ff` (idempotent clears); combinational `fu_complete_valid` NOT gated by `squash_match` | `fu_complete_valid` fires in N (IQ ignores via `isSquashedInIQ`); FU freed by squash commit at edge N→N+1; `completionActive=0` from N+1 |
 | `freeFU` enqueued + squash matches | squash eager-frees `unitBusy`; filter drops the pending entry | No double-free, no leak |
 
@@ -497,7 +506,7 @@ Each FU has an implicit 4-state lifecycle derived from `unitBusy` and `completio
 | `Num_OpClasses` | ISA-dependent (~80 for ARM) | Size of `OpClass` enum; indexes `capabilityList`/`fuPerCapList`/`maxOpLatencies`/`pipelined` |
 | `OpClassWidth` | `ceil(log2(Num_OpClasses))` | Width of `fu_alloc_op_class` |
 | `FUIdxWidth` | `ceil(log2(NumFUs))` | Width of FU index |
-| `LatencyWidth` | `ceil(log2(max(maxOpLatencies[c]) + 1))` | Width of `completionCounter`, `fu_op_latency`, `fu_actual_latency` (typically 4–6 bits) |
+| `LatencyWidth` | `ceil(log2(max(maxOpLatencies[c]) + 1))` | Width of `completionCounter`, `fu_op_latency`, `fu_actual_latency` (typically 4–6 bits). **Positive CL improvement over gem5** (§5.5/§6 uses `ceil(log2(maxLat))`, which undercounts when `maxLat` is a power of 2 — e.g., `maxLat=32` needs 6 bits, gem5's 5 bits represent only 0–31). The CL `+1` formula is the correct RTL width and a deliberate improvement. |
 | `FUQueueDepth` | `NumFUs` | Depth of each per-op-class circular queue (uniform) |
 | `IssueWidth` | 2–4 | Max instructions issued/cycle; drives parallel allocation ports and `CompletionWidth` |
 | `CompletionWidth` | `Min(IssueWidth, NumFUs)` | Completion output slots per cycle |

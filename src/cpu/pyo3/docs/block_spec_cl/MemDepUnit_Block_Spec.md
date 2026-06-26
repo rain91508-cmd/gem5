@@ -30,9 +30,9 @@ Called by the IQ's `@update_once` blocks. Each callee method **only buffers** th
 | `insertBarrier` | `seqnum`, `tid`, `is_read_barrier`, `is_write_barrier`, `is_htm_cmd` | — | `insertBarrier(inst)` | Insert a barrier (no StoreSet registration) |
 | `regsReady` | `seqnum` | SeqNumWidth | `regsReady(inst)` | Notify: all register operands of `seqnum` are ready |
 | `nonSpecInstReady` | `seqnum` | SeqNumWidth | `nonSpecInstReady(inst)` | Commit cleared a non-speculative inst to execute |
-| `issue` | `seqnum`, `pc`, `is_store` | — | `issue(inst)` | Notify: memory inst selected for issue (updates storeList/LFST) |
+| `issue` | `seqnum`, `is_store` | — | `issue(inst)` | Notify: memory inst selected for issue (updates storeList/LFST). SSID derived from `state_storeList[seqnum]` (cached at `insertStore`) rather than re-reading SSIT — avoids an SSIT read port on the issue path (HW-friendly deviation from C++ `store_set.cc:272`) |
 | `completeInst` | `seqnum`, `tid`, `is_store`, `is_atomic`, `is_read_barrier`, `is_write_barrier`, `is_htm_cmd` | — | `completeInst(inst)` | Notify: memory inst completed (LSQ/IEW writeback path → IQ → MDU). Wakes dependents |
-| `violation` | `store_pc`, `load_pc` | AddrWidth × 2 | `violation(store, load)` | Train StoreSet: link the two PCs into one store set. Single-cycle. Does **not** squash (separate path) |
+| `violation` | `store_seqnum`, `store_pc`, `load_seqnum`, `load_pc` | (SeqNumWidth + AddrWidth) × 2 | `violation(store, load)` | Train StoreSet: link the two PCs into one store set. Single-cycle. Does **not** squash (separate path). Per [D2], the cross-block violation payload (LSQ→IEW→IQ→MDU) carries both seqnum + PC for each side: violator seqnum (squash boundary) + violator PC (SSIT training), load seqnum (alternative squash target) + load PC (LFST training). gem5 C++ passes `DynInst` pointers end-to-end (`iew.cc:1334`) which implicitly carry both; CL/RTL must pass explicit fields. The MDU training path consumes only the PCs; the squash-boundary seqnum drives the separate `squash()` path |
 | `squash` | `squashed_num`, `tid` | SeqNumWidth + ThreadIdWidth | `squash(squashed_num, tid)` | Squash all entries younger than `squashed_num` for `tid` |
 | `reschedule` | `seqnum` | SeqNumWidth | `reschedule(inst)` | Enqueue inst for replay (cache/TLB miss). Does not wake |
 | `replay` | (none) | — | `replay()` | Flush replay queue; push wakeup for each queued seqnum |
@@ -99,7 +99,7 @@ Fixed-size SRAM pool of per-dispatched-memory-instruction entries, indexed by `E
 | `state_memDeps[idx]` | MemDepsWidth = `log2(MaxMemDependents+1)` | Count of unresolved store dependencies. Decrement-saturate-at-zero (never underflow) |
 | `state_regsReady[idx]` | 1 | Register operands ready |
 | `state_squashed[idx]` | 1 | Instruction squashed (prevents stale wakeups) |
-| `state_dependInsts[idx][MaxMemDependents]` | EntryIdxWidth × MaxMemDependents | Fixed-size array of dependent entry indices. Per-slot valid bit or count field. **Bounded**: on overflow, the dependent's `memDeps` is not incremented for that producer → speculates; LSQ catches violations |
+| `state_dependInsts[idx][MaxMemDependents]` | (SeqNumWidth + EntryIdxWidth) × MaxMemDependents | Fixed-size array of `{dependent_seqnum, dependent_slot_idx}` pairs (Major fix: bare seqnums become stale after SQ/LQ entry reuse — C++ avoids this via `shared_ptr` object identity at `mem_dep_unit.hh:201`, `cc:273`; the `{seqnum, slot_idx}` pair is the HW analog). Per-slot valid bit (1 = slot occupied) AND a count field (`log2(MaxMemDependents+1)` bits) tracking occupancy. The count gates overflow: on `append`, if count == MaxMemDependents, drop (speculate); the valid bits support O(1) iteration filtering. **Bounded**: on overflow, the dependent's `memDeps` is not incremented for that producer → speculates; LSQ catches violations |
 | `listIt` | log2(IQSize) | Position in per-thread `instList` (for O(1) squash removal) |
 | `seqnum` | SeqNumWidth | Stored for wakeup push and hash lookup |
 
@@ -112,6 +112,7 @@ CAM (or SRAM with hash buckets) keyed by seqnum, returning the entry index. Used
 - For `MDU_EntryPoolSize ≤ 128`: CAM feasible (single-cycle lookup, no collisions)
 - For larger pools: SRAM with `sn[log2(SRAMSize)−1:0]` direct bit extraction (power-of-2 size) — monotonically increasing seqnums distribute uniformly
 - An entry is "invalidated" by clearing its CAM valid bit (HW equivalent of C++ null-then-erase; the valid-bit check is the null guard in `wakeDependents`)
+- **Stale-reference guard (Major fix):** the CAM lookup returns `{valid, slot_idx}`. In `wakeDependents`, before acting on a dependent pair `{dep_sn, dep_idx}`, verify `state_memDepHash[dep_sn] == dep_idx` — if the entry was freed and reused by a new instruction, the seqnum is either absent from the CAM or resolves to a different slot, and the dependent is skipped. This is the HW equivalent of C++'s `!woken_inst->inst` null-check at `mem_dep_unit.cc:474`. (Storing just `seqnum` and relying on a failed CAM lookup would also fix the bug, but the `{seqnum, slot_idx}` pair avoids a CAM read on the wakeup critical path — a compare is cheaper than a hash lookup.)
 
 ### 2.5 Per-Thread Instruction List — `state_instList[tid][]`
 
@@ -119,7 +120,7 @@ Ordered circular buffer (seqnums) per thread, youngest at tail. Used by `squash(
 
 ### 2.6 Barrier SN Sets — `state_loadBarrierSNs[]`, `state_storeBarrierSNs[]`
 
-Small CAMs / register files of outstanding barrier seqnums.
+**Normative encoding:** small CAM (or register file with valid bits) of outstanding barrier seqnums, matching C++ `std::unordered_set` semantics (`mem_dep_unit.hh:247,250`). `hasLoadBarrier()`/`hasStoreBarrier()` are CAM any-match queries (`hh:253,256`).
 
 | Set | Populated by | Dependents created on |
 |-----|--------------|----------------------|
@@ -127,7 +128,7 @@ Small CAMs / register files of outstanding barrier seqnums.
 | `storeBarrierSNs` | `is_write_barrier` or `is_htm_cmd` | Next `insert` of a store or atomic |
 
 - Atomics check `loadBarrierSNs` first (else-if); if both barrier types outstanding, the atomic depends on load-barrier SNs only
-- **HW simplification (recommended):** OR-reduce each set to a single "oldest outstanding barrier SN" per type; new memory insts of the matching type depend on that one SN only. Conservative (over-serializes when multiple same-type barriers are outstanding) but eliminates the multi-match CAM. Multiple same-type barriers are rare except for ARM load-acquire/store-release
+- **Optional area optimization (behavioral deviation, default off):** OR-reduce each set to a single "oldest outstanding barrier SN" per type; new memory insts of the matching type depend on that one SN only. Conservative (over-serializes when multiple same-type barriers are outstanding) but eliminates the multi-match CAM. Selectable via a parameter for area-constrained RTL; default off (matches C++). Multiple same-type barriers are rare except for ARM load-acquire/store-release
 
 ### 2.7 Replay Queue & Pending Wakeup Buffer
 
@@ -181,7 +182,7 @@ insert(inst):
         if sn in state_memDepHash:                          # producer still in-flight
             p_idx ← state_memDepHash[sn]
             if state_dependInsts[p_idx].count < MaxMemDependents:
-                state_dependInsts[p_idx].append(entry_idx)  # buffered
+                state_dependInsts[p_idx].append({inst.seqnum, entry_idx})  # buffered; store {sn, slot} pair (Major fix)
                 tracked += 1
             # else: drop (overflow). Dependent speculates; LSQ catches violation.
     state_memDeps[entry_idx] ← tracked
@@ -210,8 +211,8 @@ checkInst(PC):
 `insertStore(store_PC, store_SN)` — buffered, committed at next edge:
 ```
 insertStore(store_PC, store_SN):
-    e ← state_SSIT.lookup(store_PC)    # combinational; capture valid_entry BEFORE clear
-    pending_checkClear()                # ticks counter; may schedule global clear
+    e ← state_SSIT.lookup(store_PC)    # combinational; `e` captured before pending_checkClear (no re-lookup)
+    pending_checkClear()                # ticks counter; global clear (if any) is buffered → applied at @update_ff, does NOT affect this cycle's `e`
     if not e.valid: return
     pending_lfst_write(e.ssid, store_SN)       # state_LFST[ssid] ← store_SN next edge
     pending_storeList_insert(store_SN, e.ssid)
@@ -270,12 +271,17 @@ wakeDependents(inst):
             or inst.is_read_barrier or inst.is_write_barrier or inst.is_htm_cmd):
         return                               # only producers wake dependents
     idx ← state_memDepHash[inst.seqnum]
-    for each dep_idx in state_dependInsts[idx]:
-        if state_squashed[dep_idx]: continue
+    for each (dep_sn, dep_idx) in state_dependInsts[idx]:
+        # Stale-reference guard (Major fix): verify the dependent is still alive at the same
+        # slot — the HW analog of C++ shared_ptr identity (mem_dep_unit.hh:201, cc:273).
+        # If dep_sn is gone from memDepHash, or resolves to a different slot, the entry was
+        # freed and reused → skip (avoids spurious decrement of a new occupant's memDeps).
+        if state_memDepHash[dep_sn] != dep_idx: continue
+        if state_squashed[dep_idx]: continue       # defense-in-depth (now redundant, kept for clarity)
         # invariant: state_memDeps[dep_idx] > 0 (decrement-saturate-at-zero as safety net)
         state_memDeps[dep_idx] ← max(state_memDeps[dep_idx] − 1, 0)   # buffered
         if state_memDeps[dep_idx] == 0 and state_regsReady[dep_idx]:
-            pushWakeup(seqnum_of(dep_idx))
+            pushWakeup(dep_sn)
     state_dependInsts[idx] ← empty
 
 completed(inst):
@@ -293,18 +299,20 @@ issue(inst):
     if not inst.is_store: return
     pending_storeList_remove(inst.seqnum)            # buffered
     ssid ← state_storeList[inst.seqnum]
-    if state_LFST[ssid] == inst.seqnum:              # this store was the LFST entry
+    if state_validLFST[ssid] and state_LFST[ssid] == inst.seqnum:   # C++ store_set.cc:294 — short-circuit on validLFST first
         pending_lfst_invalidate(ssid)                # state_validLFST[ssid] ← 0 next edge
 ```
 
+> SSID is derived from `state_storeList[seqnum]` (cached at `insertStore`) rather than re-reading SSIT, avoiding an SSIT read port on the issue path. This is a HW-friendly deviation from C++ `store_set.cc:272`.
+
 Safety: a lost/delayed `issue` notify leaves a stale LFST entry ⇒ at most one false-positive stall, never a correctness violation. Not on the critical issue path.
 
-### 3.6 `violation(store_pc, load_pc)` — StoreSet Training
+### 3.6 `violation(...)` — StoreSet Training
 
 **Trigger:** LSQ detects a younger load read stale data from an older store to the same address. Single-cycle, combinational SSIT read + buffered SSIT write. Does **not** squash (squash is the separate `bc_mem_violation` → `squash()` path).
 
 ```
-violation(store_pc, load_pc):
+violation(store_seqnum, store_pc, load_seqnum, load_pc):    # [D2] payload carries both seqnum + PC; training uses PCs (squash handled by separate squash() path)
     ld ← state_SSIT.lookup(load_pc)            # combinational
     st ← state_SSIT.lookup(store_pc)           # combinational
     if not ld.valid and not st.valid:
@@ -321,6 +329,15 @@ violation(store_pc, load_pc):
 ```
 
 > SSIT writes commit at next edge ⇒ trained dependency takes effect on the **next** dispatch of the violating load PC. The merge is partial (only the higher-SSID PC is updated); orphaned LFST entries persist until periodic clear.
+
+**SSID merge state-transition table** (matches C++ `store_set.cc:120-177`):
+
+| load SSIT valid | store SSIT valid | Action |
+|:---:|:---:|---|
+| 0 | 0 | Allocate new SSID via `calcSSID(load_pc)`; insert both PCs into SSIT with the new SSID. |
+| 1 | 0 | Copy load's SSID to store: `SSIT.insert(store_pc, load_ssid)`. |
+| 0 | 1 | Copy store's SSID to load: `SSIT.insert(load_pc, store_ssid)`. |
+| 1 | 1 | Lower SSID wins; the higher-SSID PC is updated to the lower SSID. (Merge is partial: only one PC's SSIT entry is rewritten; orphaned LFST entries persist until periodic clear.) |
 
 ### 3.7 `squash(squashed_num, tid)`
 
@@ -379,6 +396,8 @@ All wakeup sources enqueue into `state_pendingWakeups`. When multiple sources fi
 
 Within each level, ordered by seqnum (oldest first). Up to `MDU_WakeupWidth` wakeups pushed per cycle; excess held in `state_pendingWakeups`.
 
+> The `StallTimeout` force-wake path (§7) enqueues directly into `state_pendingWakeups` with the same priority as `replay` (level 3) — it bypasses the `memDeps==0` check as a forward-progress safety net.
+
 ```
 pushWakeup(seqnum):
     assert not state_squashed[memDepHash[seqnum]]
@@ -409,7 +428,7 @@ Constraints (typical): `M(insert) < U(up_process_insert)`, `M(completeInst) < U(
 | `insertStore` LFST write | Buffered in `pending_lfst_write`; committed by `@update_ff` ⇒ visible **next cycle** |
 | `violation` SSIT write | Buffered in `pending_ssit_*`; committed by `@update_ff` ⇒ trained dep applies to **next** dispatch of that PC |
 | `issue` LFST invalidate | Buffered; visible next cycle |
-| `checkClear` | Counter ticked in `@update_once`; the global clear of `state_SSIT`/`state_validLFST` is applied by `@update_ff`. SSIT lookup result is captured **before** the clear (the `valid_entry` snapshot) — the stale read is safe |
+| `checkClear` | Counter ticked in `@update_once`; the global clear of `state_SSIT`/`state_validLFST` is applied by `@update_ff`. SSIT lookup result `e` is captured before `pending_checkClear`; because the clear is buffered (`@update_ff`-committed), `state_SSIT` is unchanged during the current `@update_once`, so `e` remains valid throughout (no re-lookup — the CL buffered-clear model is correct). (C++ `store_set.cc:205-215` captures `valid_entry` separately because its `checkClear()` clears SSIT in-place.) |
 
 This split is HW-friendly: SSIT is a tagged SRAM with combinational read and single-cycle write-at-edge; LFST is a direct-indexed SRAM with combinational read and write-at-edge.
 
@@ -438,7 +457,7 @@ The 1-cycle register breaks the combinational critical path (wakeDependents → 
 
 ### 4.4 Insert Throughput
 
-Up to `MaxWidth` inserts per cycle (matches dispatch width). Each insert needs one SSIT read port (`checkInst` for loads, `insertStore` lookup for stores). Bank the SSIT into `MaxWidth` banks via `bank_index = PC[log2(MaxWidth)+1 : 2]` so each insert lane hits its own bank. LFST writes (stores/atomics only) need `~MaxWidth/2` write ports. Violation training (2 SSIT lookups + ≤2 writes) takes priority over insert lookups on bank conflict (training is on the re-training critical path; a stalled insert delays its wakeup by 1 cycle — no correctness impact).
+Up to `MaxWidth` inserts per cycle (matches dispatch width). Each insert needs one SSIT read port (`checkInst` for loads, `insertStore` lookup for stores). Bank the SSIT into `MaxWidth` banks via `bank_index = PC[log2(MaxWidth)+1 : 2]` so each insert lane hits its own bank. LFST writes (stores/atomics only) need `~MaxWidth/2` write ports. Violation training (2 SSIT lookups + ≤2 writes) takes priority over insert lookups on bank conflict (training is on the re-training critical path; a stalled insert delays its wakeup by 1 cycle — no correctness impact). Same-bank simultaneous inserts (two dispatch-lane PCs with identical `bank_index`) serialize: the lower-lane insert proceeds, the higher-lane insert stalls one cycle (its wakeup is delayed by 1 cycle — no correctness impact, since the LSQ catches any resulting ordering violation).
 
 ### 4.5 Squash Bandwidth
 
@@ -482,7 +501,7 @@ Path 1 — Pipeline squash (correctness):
 
 Path 2 — StoreSet training (performance, off-critical-path):
   LSQ detects violation (cycle N)
-    → IEW → IQ.violation(store, load) → MDU.violation(store_pc, load_pc) (N+1)
+    → IEW → IQ.violation(store, load) → MDU.violation(store_seqnum, store_pc, load_seqnum, load_pc) (N+1)   # [D2] both seqnum + PC; training uses PCs
     → SSIT lookup + buffered SSIT write (single cycle)
     → trained dep visible next dispatch of load PC (N+2)
     → on re-dispatch, checkInst returns the store's SSID → load waits for LFST store
@@ -558,10 +577,12 @@ A new squash for the same thread during the walk replaces the current point if *
 | `MaxMemDependents` | 8 | Max dependents per producer's `dependInsts`. Overflow → speculate (LSQ catches). Covers vast majority of fan-in; `4` lower bound for area-constrained |
 | `MDU_WakeupWidth` | 4 | Wakeup ports to IQ per cycle. Recommend `≥ MaxWidth`. `1` serializes (N dependents ⇒ N cycles) |
 | `MDU_SquashWidth` | 8 | Entries squashed per cycle. `IQSize` ⇒ single-cycle squash (area-expensive for large IQs) |
-| `StallTimeout` | 64 | Cycles an entry may stall (`memDeps>0` and `regsReady`) before force-wake. 0 = disable (rely on LSQ). Forward-progress safety net for `MaxMemDependents` overflow |
+| `StallTimeout` | 64 | Cycles an entry may stall (`memDeps>0` and `regsReady`) before force-wake. 0 = disable (rely on LSQ). Forward-progress safety net for `MaxMemDependents` overflow. Each MemDepEntry has a `log2(StallTimeout+1)`-bit down-counter, loaded with `StallTimeout` when `regsReady==1 && memDeps>0` is first observed, decremented each cycle the condition persists. On reaching 0: `pushWakeup(seqnum)` (force-wake, bypassing the `memDeps==0` check, priority level 3 — §3.10) and clear the counter. Disabled when `StallTimeout==0` (counter width 0; rely on LSQ violation detection) |
 | `SeqNumWidth` | 32 (HW) | `ceil(log2(IQSize + MaxROBSize + MaxSquashDistance))`. Halves LFST SRAM vs gem5's 64 bits |
 | `AddrWidth` | ISA-dependent | Affects SSIT tag width. Practical VAs ≤ 48 bits |
 
 **Derived widths:** `SSIDWidth = log2(LFSTSize)`, `SSITIndexWidth = log2(SSITSize/SSITAssoc)`, `SSITTagWidth = AddrWidth − SSITIndexWidth − 2`, `EntryIdxWidth = log2(MDU_EntryPoolSize)`, `MemDepsWidth = log2(MaxMemDependents+1)`.
 
 **Approximate SRAM (default, 32-bit SeqNum, 48-bit VA):** SSIT ≈ 1024 × (36+1+10) ≈ 6 KB; LFST ≈ 1024 × (1+32) ≈ 4.1 KB; MemDepEntry pool ≈ 64 × 66 ≈ 0.5 KB; storeList CAM ≈ 0.33 KB. Total ≈ 11 KB.
+
+> **Statistics:** gem5 C++ defines `insertedLoads`, `insertedStores`, `conflictingLoads`, `conflictingStores` (`mem_dep_unit.cc:110-117`). These performance counters are not modeled at CL — they are orthogonal to cycle-accurate behavior.

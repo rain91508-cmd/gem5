@@ -55,7 +55,7 @@ This spec describes the **O3 execution subsystem**: the pipeline stages and shar
 │  │  │  │Vec ││  CC   │ │    │                              │   │   │
 │  │  │  └────┘└───────┘ │    │  setReg()   ← Writeback      │   │   │
 │  │  └──────────────────┘    │  unsetReg() ← Rename (ctrl)  │   │   │
-│  │                           │  getReg()   ← IQ, Rename    │   │   │
+│  │                           │  getReg()   ← Rename        │   │   │
 │  │                           └──────────────────────────────┘   │   │
 │  └──────────────────────────────────────────────────────────────┘   │
 │                                                                      │
@@ -212,7 +212,7 @@ Rename's use of the Scoreboard (`unsetReg` at allocation, `getReg` for source re
 |-----------|--------|---------|
 | `unsetReg(phys_reg)` | Rename (Control) | Mark register busy when allocated as a destination |
 | `setReg(phys_reg)` | Writeback (IEW) | Mark register ready when result is produced |
-| `getReg(phys_reg)` | Rename, IQ | Query readiness (Rename for early source marking; IQ for dispatch-time dependency init) |
+| `getReg(phys_reg)` | Rename | Query readiness (Rename for early source marking). The IQ does NOT query the main Scoreboard — it uses its own internal `regScoreboard` shadow, populated by Rename via `readySrcIdx[]` at dispatch time. C++ evidence: `inst_queue.hh:533`, `inst_queue.cc:1475`, `rename.cc:1099`. |
 
 ---
 
@@ -251,7 +251,7 @@ The IQ schedules instructions through a **wakeup → select → issue** pipeline
 - `!bc_serialize_after_active[tid]` (no serialization stall)
 - No pending broadcast wakeup
 
-**Issue:** Selected instructions are sent to Execute with their allocated FU index. For pipelined FUs, the FU is freed immediately. For non-pipelined FUs, a completion counter is loaded with `opLatency`.
+**Issue:** Selected instructions are sent to Execute with their allocated FU index. For pipelined FUs, the FU is freed immediately. For non-pipelined FUs, a registered completion counter is loaded with `opLatency`; the FUPool fires `fu_complete` at cycle `N+opLatency` (where N is the issue cycle), per ADR 0002. This is a 1-cycle shift from gem5's `N+opLatency-1` (`inst_queue.cc:962-963`), adopted as a deliberate CL adaptation — a registered down-counter is directly synthesizable, whereas gem5's event-fires-at-end-of-cycle semantics map awkwardly to RTL.
 
 ### 3.3 Execute Flow
 
@@ -344,10 +344,12 @@ else:
 
 When an instruction completes (ALU result ready, FU completion counter expires, or load data returns):
 
-1. **Scoreboard update:** `scoreboard->setReg(destPhysReg)` — mark destination register as ready.
-2. **IQ wakeup:** Walk dependency graph for each destination register, wake all consumer instructions.
-3. **PhysRegFile write:** `regFile->setReg(destPhysReg, result)` — store the result value.
-4. **ROB update:** `rob->wbUpdate(seqNum)` — mark instruction as executed, record fault/mispredict info.
+The canonical Phase C sub-step ordering is `wakeDependents → setReg → rf_write → wb_rob_update` (ADR 0001). This ordering is non-semantic in CL — all sub-steps buffer to `pending_*` and commit at `@update_ff` — but matches gem5's `wakeDependents`-before-`setReg` ordering at `iew.cc:1407,1416` and keeps the spec aligned with the canonical RTL pipeline.
+
+1. **IQ wakeup (wakeDependents):** Walk dependency graph for each destination register, wake all consumer instructions.
+2. **Scoreboard update (setReg):** `scoreboard->setReg(destPhysReg)` — mark destination register as ready.
+3. **PhysRegFile write (rf_write):** `regFile->setReg(destPhysReg, result)` — store the result value (Phase C placement per ADR 0001).
+4. **ROB update (wb_rob_update):** `rob->wbUpdate(seqNum)` — mark instruction as executed, record fault/mispredict info.
 5. **Mispredict detection:** If `inst->mispredicted()`, signal squash to Commit via `iew_to_commit`.
 6. **Memory violation detection:** If `lsq.violation(tid)`, signal squash to Commit.
 

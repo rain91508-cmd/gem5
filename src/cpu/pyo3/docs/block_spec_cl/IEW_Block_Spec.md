@@ -52,7 +52,7 @@ See [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md) §3 for the per-opera
 | `rf_write_data[WritebackWidth]` | WritebackWidth × DataWidth | Result data per slot |
 | `rf_write_reg_class[WritebackWidth]` | WritebackWidth × RegClassWidth | Register class per slot (routes to sub-file write port) |
 
-> **Write-before-read bypass:** PhysRegFile must forward same-cycle writeback data to a same-cycle read of the same physical register (combinational forwarding mux per read port). Required when `RF_READ_LATENCY = 0` and back-to-back dependent issues occur.
+> **Same-cycle wakeup is via Scoreboard `setReg` (readiness-bypass), NOT via PhysRegFile value-bypass.** Same-cycle wakeup (when `IQ_WAKE_SELECT_CYCLES = 1`) is achieved by the Scoreboard's combinational `setReg` flipping a readiness bit within the same cycle (readiness-bypass — a small bit-array flip, physically realizable, owned by the Scoreboard). PhysRegFile **does NOT** provide a value-bypass (combinational write→read through the SRAM macro is not supported — see [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md) §5.3); PhysRegFile writes are registered, visible only next cycle. A dependent instruction selected in cycle N reads PhysRegFile in cycle N+1 (via the 1-cycle `iq_to_exec` register), by which time the registered write has committed — so no value-bypass is required for correctness. See [CONTEXT.md](../changes/o3_execute/CONTEXT.md) for the readiness-bypass vs value-bypass distinction.
 
 ### 1.4 IEW/Writeback → Scoreboard: `wb_sb_req` (Combinational, writeback cycle)
 
@@ -92,6 +92,7 @@ Produced by IEW (self-generated, point-to-point to Rename) or by Commit (consume
 | `bc_iew_rob_squashing[MaxThreads]` | MaxThreads | Registered (held during ROB walk) | Commit | ROB is in squash mode — forces Dispatch into `Squashing`. Does NOT gate Execute/Writeback |
 | `bc_non_spec_seqnum[MaxThreads]` | SeqNumWidth | Registered (1-cycle pulse) | Commit | Non-speculative scheduling trigger (one-shot) |
 | `bc_strictly_ordered_load[MaxThreads]` | StrictOrderedLoadWidth | Registered (1-cycle pulse) | Commit | Strictly-ordered load to replay |
+| `bc_strictly_ordered[MaxThreads]` | MaxThreads | Registered (1-cycle pulse) | Commit | Strictly-ordered flag — gates `replayMemInst` (the unified retry `reschedule` path, `iew.cc:1505`). Distinct from `bc_strictly_ordered_load` (which carries the load to replay); this flag enables the replay |
 | `bc_serialize_after_active[MaxThreads]` | MaxThreads | Combinational | Commit | A `SerializeAfter` is in-flight; IQ holds younger instructions not-ready |
 | `bc_iq_count[MaxThreads]` | log2(IQSize+1) | Combinational | IEW (IQ) | IQ occupancy (for Fetch SMT `IQCount` policy) |
 | `bc_ldstq_count[MaxThreads]` | log2(LSQSize+1) | Combinational | IEW (LSQ) | LSQ occupancy (for Fetch SMT `LSQCount` policy) |
@@ -101,6 +102,8 @@ Produced by IEW (self-generated, point-to-point to Rename) or by Commit (consume
 | `bc_free_iq_entries[MaxThreads]` | log2(IQSize+1) | Combinational | IEW (IQ) | Free IQ entries (Rename structural-hazard check) |
 | `bc_free_lq_entries[MaxThreads]` | log2(LQSize+1) | Combinational | IEW (LSQ) | Free LQ entries |
 | `bc_free_sq_entries[MaxThreads]` | log2(SQSize+1) | Combinational | IEW (LSQ) | Free SQ entries |
+| `bc_used_iq[MaxThreads]` | MaxThreads | Combinational | IEW (IQ) | IQ was used this cycle — Rename re-reads `bc_free_iq_entries` to avoid stale counts (`comm.hh:159`, `iew.cc:1521`) |
+| `bc_used_lsq[MaxThreads]` | MaxThreads | Combinational | IEW (LSQ) | LSQ was used this cycle — Rename re-reads `bc_free_lq/sq_entries` to avoid stale counts (`comm.hh:160`, `iew.cc:1524`) |
 
 ### 1.7 IEW → IQ (Dispatch / Wakeup / Commit triggers)
 
@@ -117,6 +120,7 @@ See [IQ_Block_Spec.md](IQ_Block_Spec.md) §3 for the IQ side. IEW drives insert/
 | `iq_commit_seqnum` | SeqNumWidth | Commit instructions up to this seqNum (delayed by `commitToIEWDelay`) |
 | `iq_commit_thread` | ThreadIdWidth | Thread to commit for |
 | `iq_non_spec_seqnum` | SeqNumWidth | Non-speculative scheduling trigger (from `bc_non_spec_seqnum`) |
+| `iq_non_spec_thread` | ThreadIdWidth | Per-thread target for the non-speculative release (alongside `iq_non_spec_seqnum`). Resolves the scalar/per-thread inconsistency: `bc_non_spec_seqnum[MaxThreads]` is per-thread in §1.6, so the IQ must know which thread the release targets (matches gem5 spec §3.5) |
 
 ### 1.8 IQ → IEW (Issue / Status)
 
@@ -130,6 +134,7 @@ See [IQ_Block_Spec.md](IQ_Block_Spec.md) §3 for the IQ side. IEW drives insert/
 | `iq_free_entries` | log2(IQSize+1) | Available IQ entries |
 | `iq_has_ready` | 1 | At least one ready instruction |
 | `iq_deferred_mem_valid` / `iq_blocked_mem_valid` | 1 | Deferred/blocked memory instruction ready |
+| `iq_wake_count` | log2(IQSize+1) | Total dependents woken this cycle (statistics/observability only — not a functional signal; does not appear in `comm.hh`/`iew.cc`, added for debug parity with the gem5 spec) |
 
 ### 1.9 IQ → FUPool (Cross-reference)
 
@@ -157,8 +162,9 @@ See [LSQ_Block_Spec.md](LSQ_Block_Spec.md) §3.
 | `lsq_writeback_req` | 1 | Request store writeback to D-cache (≥1 cycle after commit) |
 | `lsq_insert_full` | 1 | LSQ full |
 | `lsq_insert_ack` | 1 | Insertion acknowledged |
-| `lsq_execute_resp_valid` / `lsq_execute_result` / `lsq_execute_fault` | 1 / DataWidth / FaultWidth | Execute response (loads: `DCACHE_HIT_CYCLES` after req; stores/forwarding: same cycle) |
-| `lsq_store_violation` / `lsq_store_violator_seqnum` | 1 / SeqNumWidth | Memory ordering violation (one-shot) |
+| `lsq_execute_resp_valid` / `lsq_execute_result` / `lsq_execute_fault` | 1 / DataWidth / FaultWidth | Execute response. **Authoritative timing is LSQ §4.1** — forwarded load: `DTLB_HIT_CYCLES + FORWARDING_LATENCY`; D-Cache load: `DTLB_HIT_CYCLES + DCACHE_HIT_CYCLES` (hit) or variable (miss); store/AMO execute: same cycle (combinational); AMO old-value: async; SC failure → 1-cycle `WritebackEvent`. The IEW summary previously omitted the `DTLB_HIT_CYCLES` component. |
+| `lsq_store_violation` / `lsq_store_violator_seqnum` | 1 / SeqNumWidth | Memory ordering violation (**sticky until `violation_ack`**, see ADR 0003). gem5 C++ is one-shot (`getMemDepViolator` atomic read+clear, `lsq_unit.cc:415-423`); sticky+ack is the HW-friendly adaptation (explicit handshake, no lost-signal race). The gem5 spec §3.2 also recommends sticky+ack. |
+| `violation_ack` | 1 | IEW→LSQ output. Asserted in the same `@update_once` cycle IEW consumes `lsq_store_violation`/`lsq_store_violator_seqnum`; LSQ clears the sticky violation on receipt (see ADR 0003). |
 | `lsq_free_lq_entries` / `lsq_free_sq_entries` | log2(LQSize+1) / log2(SQSize+1) | Free LQ/SQ entries |
 
 ### 1.11 IEW/Writeback → ROB: `wb_rob_update` (Combinational, writeback cycle)
@@ -362,7 +368,7 @@ Cycle N+D+1    (Writeback): writebackInsts() processes pending WB queue head:
 **Pseudo-code (Execute orchestration, combinational @update_once):**
 ```
 executeInsts():
-    fetchRedirect[tid] = False                 # clear at start of Execute each cycle
+    fetchRedirect[tid] = False                 # clear at start of Execute each cycle (Phase 4)
     for inst in fromIssue[:issueWidth]:        # iq_to_exec pipeline register
         if inst.isSquashed:
             mark_issued_executed(inst);  continue
@@ -370,24 +376,56 @@ executeInsts():
         # Phase A: read source operands (already requested via rf_read_req)
         operands = package_operands(inst, rf_read_data[inst.slot])
 
+        # Pre-execution fault handling: if a non-memory inst already carries a fault
+        # (e.g., ITLB fault from decode), skip compute()/execute() to preserve the
+        # fault and proceed directly to instToCommit (iew.cc:1265-1273).
+        if inst.fault != NoFault and not inst.IsLoad and not inst.IsStore:
+            inst.setExecuted()
+            instToCommit(inst)
+            continue
+
         # Phase B / B2 / fallback
         if inst.category in PhasedCompatibleCategories:
             compute_result = inst.compute(operands)              # Phase B (pure, no xc)
             if inst.category in PhasedPhaseB2Categories:         # LSU_*
                 final_result = lsq_execute(inst, compute_result) # Phase B2 (D-Cache, async for loads)
+                # Software prefetch fault suppression: prefetches are hints and never
+                # trap — clear any fault after load execute (iew.cc:1225-1227).
+                if inst.isDataPrefetch() or inst.isInstPrefetch():
+                    inst.fault = NoFault
             else:
                 final_result = compute_result
         else:
             final_result = inst.execute(xc)                      # Monolithic fallback
+
+        # Predicated-instruction writeback: when !readPredicate(), forwardOldRegs()
+        # restores pre-rename dest values (instruction becomes a register-state
+        # no-op). Called at execute, NOT at writeback (iew.cc:1267-1268).
+        if not inst.readPredicate():
+            inst.forwardOldRegs()
+
+        # Store early completion on fault/false-predicate: non-conditional stores
+        # that fault or have a false predicate produce no useful D-cache write, so
+        # they are marked setExecuted() and sent to commit immediately at execute
+        # time, bypassing the store writeback path (iew.cc:1242-1251).
+        # Exception: store-conditionals defer setExecuted() to store writeback (§3.9).
+        if (inst.IsStore or inst.IsAtomic) and not inst.IsStoreConditional:
+            if inst.fault != NoFault or not inst.readPredicate():
+                inst.setExecuted()
+                instToCommit(inst)
+                continue
 
         # Mispredict / violation detection (synchronous path)
         if inst.mispredicted() and not load_not_yet_executed:
             squashDueToBranch(inst, tid)        # writes iew_to_commit
         if lsq_store_violation:
             squashDueToMemOrder(inst, tid)      # writes iew_to_commit (priority over branch)
+            violation_ack = 1                   # ack the sticky violation (ADR 0003, §1.10)
 
         instToCommit(inst)                      # allocates pending WB queue slot
 ```
+
+> **Store-conditional exception:** SC instructions are NOT marked `setExecuted()` at execute time even on success — they set `canWB=true` at execute but defer `setExecuted()` to store writeback, where the LL/SC reservation is checked via `handleLockedWrite()` (see §3.9).
 
 > **Fallback categories** (impure `compute()`, must use monolithic `inst.execute(xc)`): `CSR`, `SYSTEM_PRIV`, `SYSTEM_FENCE`, `SYSTEM_FENCE_I`, `LSU_ATOMIC`, `LSU_LR_SC`, `ZCMP_STACK`, `ZCMP_MV`, `PSEUDO_OP`, `SYSTEM_VSETVL`, `VEC_*`.
 
@@ -470,6 +508,48 @@ onSquash(tid):
 | **Release** | `stalls_drain[tid]` deasserted |
 | **Drained check** | All skid buffers empty, all threads Idle or Blocked-with-drain, no in-flight `instToCommit`, FUPool no busy FUs, LSQ no in-flight stores |
 
+### 3.8 Memory Replay/Retry Paths (Unified, ADR 0004)
+
+gem5 models 5 distinct memory replay/retry paths in IEW (`iew.hh:178-190`: `rescheduleMemInst`, `replayMemInst`, `retryMemInst`, `blockMemInst`, `deferMemInst`, `cacheUnblocked`). The CL model collapses these into **one unified retry mechanism** with a failure-type field that selects the re-entry point. The 5-path distinction is largely a gem5 C++ event-schedule artifact — in HW, all 5 result in re-issuing the instruction, differing only in trigger and re-entry point.
+
+**Unified retry state (per failed memory instruction):**
+
+| Field | Width | Description |
+|-------|-------|-------------|
+| `failure_type` | 3-bit enum | `reschedule` \| `replay` \| `retry` \| `block` \| `defer` |
+| `inst` | DynInstWidth | The failed instruction (re-execution payload) |
+| `tid` | ThreadIdWidth | Thread |
+
+**Re-entry point selection by `failure_type`:**
+
+| `failure_type` | Trigger | Re-entry point | Notes |
+|----------------|---------|----------------|-------|
+| `reschedule` | Strictly-ordered load (gated by `bc_strictly_ordered[tid]`, `iew.cc:1505`) | `instQueue.scheduleReadyInsts()` (Phase 4) → re-issue next cycle | Load replayed after commit releases ordering constraint |
+| `replay` | SC failure (`handleLockedWrite` returns false), store writeback failure, partial-forwarding stall wakeup | `instQueue.scheduleReadyInsts()` (Phase 4) → re-issue next cycle | See §3.9 for SC failure path |
+| `retry` | D-cache NAK (cache not blocked) | Re-send to D-cache when port available | LSQ `load_retry` CallerIfcCL (see LSQ §3.3) |
+| `block` | D-cache blocked (`cacheUnblocked` not yet received) | Re-send to D-cache on `cacheUnblocked` | Held until D-cache unblocks |
+| `defer` | TLB miss / translation deferred (called from within `executeInsts()`, `iew.cc:1207,1221,1237`) | `executeInsts()` direct re-entry (next Execute cycle) | Bypasses `scheduleReadyInsts` — re-enters the execute path directly |
+
+> The `iq_deferred_mem_valid` / `iq_blocked_mem_valid` status signals (§1.8) become inputs to this unified mechanism — they indicate the IQ has a deferred/blocked instruction ready for re-entry. See [IQ_Block_Spec.md](IQ_Block_Spec.md) §4.7 for the IQ-internal replay lists and [LSQ_Block_Spec.md](LSQ_Block_Spec.md) §3.3 for partial-forwarding stall and `load_retry`/`load_block`.
+
+### 3.9 Store Conditional (LL/SC) Flow
+
+Store-conditional (SC) instructions follow a deferred-completion flow distinct from regular stores. At execute, an SC sets `canWB=true` but is **NOT** marked `setExecuted()` — completion is deferred to store writeback, where the LL/SC reservation is checked.
+
+**5-step SC flow:**
+
+| Step | Stage | Action | C++ evidence |
+|------|-------|--------|--------------|
+| 1. Dispatch | Dispatch | Non-speculative IQ insert (qualifier `01`), LSQ store insert with `is_store_cond=1` | §3.1 |
+| 2. Schedule | Issue | Commit-triggered schedule (non-spec release via `bc_non_spec_seqnum`) | §4.2 Phase 5 |
+| 3. Execute | Execute | Compute effective address; LSQ sets `canWB=true`; do NOT call `setExecuted()` | `lsq_unit.cc:727-733` |
+| 4. Store writeback | Store WB | Check LL/SC reservation via `handleLockedWrite()`: | `lsq_unit.cc:886-912` |
+| 4a. — SC failure | | Schedule 1-cycle `WritebackEvent` (`curTick() + 1`) to complete the SC with failure result; instruction does NOT produce a D-cache write | `lsq_unit.cc:905` |
+| 4b. — SC success | | Normal store writeback path (D-cache write) | — |
+| 5. Completion | Writeback | `setExecuted()`, `instToCommit()` — happens via the `WritebackEvent` (failure) or normal store WB (success) | — |
+
+> **Exception noted in §3.4:** SC instructions bypass the "store early completion on fault/false-predicate" path — only non-conditional stores (regular stores, atomics) complete early on fault/false-predicate. A faulting or false-predicate SC still completes early (it cannot succeed without a reservation), but a successful SC defers `setExecuted()` to store writeback. See [LSQ_Block_Spec.md](LSQ_Block_Spec.md) §3.9 for SC/AMO LSQ-internal details.
+
 ---
 
 ## 4. Timing
@@ -490,8 +570,11 @@ onSquash(tid):
 ```
 Cycle N (tick):
   Phase 1: Preparation (@update_ff)
-    - Reset wbCycle/wbNumInst, updatedQueues, fetchRedirect
+    - Reset wbCycle/wbNumInst, updatedQueues
     - LSQ.tick() housekeeping
+    (NOTE: fetchRedirect is NOT reset here — it is cleared at the start of
+     executeInsts() in Phase 4, matching gem5 `iew.cc:1144`. See §2.4, §3.4,
+     §4.8, §7.2 — all aligned to "cleared at start of executeInsts() (Phase 4)".)
 
   Phase 2: FU Processing (@update_once, combinational)
     - sortInsts()                          [demux Rename inputs by thread]
@@ -502,7 +585,7 @@ Cycle N (tick):
     - dispatchInsts(tid)                   [route to IQ/LSQ, manage skid buffer]
 
   Phase 4: Execute + Writeback (@update_once)
-    - executeInsts()                       [Phase B/B2/fallback; mispredict/violation; instToCommit]
+    - executeInsts()                       [clears fetchRedirect at start; Phase B/B2/fallback; mispredict/violation; instToCommit]
     - writebackInsts()                     [Phase C: wakeDependents → setReg → rf_write → wb_rob_update]
     - instQueue.scheduleReadyInsts()       [schedule for NEXT cycle execution — must follow wakeDependents]
     - issueToExecQueue.advance()           [@update_ff: commit pipeline register]
@@ -587,10 +670,11 @@ Where: D = issueToExecuteDelay + RF_READ_LATENCY, L = DCACHE_HIT_CYCLES
 
 | Signal | Consequence of Missed Consumption |
 |--------|-----------------------------------|
-| `lsq_store_violation` / `lsq_store_violator_seqnum` | Violator identity lost; violation silently dropped |
 | `bc_non_spec_seqnum` | Non-spec instruction remains unscheduled; pipeline deadlock |
 | `bc_strictly_ordered_load` | Load not replayed; pipeline stalls |
 | `fetchRedirect[tid]` | Multiple same-thread squashes per cycle suppressed (cleared at start of `executeInsts()` each cycle) |
+
+> **Sticky+ack signals (NOT one-shot):** `lsq_store_violation` / `lsq_store_violator_seqnum` are held sticky by the LSQ until IEW asserts `violation_ack` (see ADR 0003, §1.10). There is no lost-signal race — if IEW's `@update_once` misses a cycle, the LSQ re-raises. This section used to list `lsq_store_violation` as one-shot; that was the gem5 C++ model (`getMemDepViolator` atomic read+clear) and has been replaced by the HW-friendly sticky+ack handshake.
 
 ---
 

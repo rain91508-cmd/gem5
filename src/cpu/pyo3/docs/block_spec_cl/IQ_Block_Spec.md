@@ -15,6 +15,8 @@ This is a **CL (cycle-level) PyMTL3 model** specification. The model is cycle-ac
 
 **Recommended timing model (stated up front for clarity):** a **registered-select** model. Wakeup events (writeback producer completion, MemDepUnit memory-deps-resolved) and dispatch inserts arrive via `CalleeIfcCL` methods, which buffer into `pending_*` (Layer 1). The `@update_ff` block (Layer 5) commits these to `state_*` at the clock edge: it walks the dependency graph consumer chains to set `src_ready[]` bits, updates the IQ-internal `regScoreboard`, and inserts now-ready instructions into the per-op-class ready queues. The `@update_once` block (Layers 2–4) runs **combinationally on the committed `state_*`** the next cycle: it scans the ready queues, arbitrates by global age, requests an FU from the FUPool via `CallerIfcCL`, and issues selected instructions to Execute via `CallerIfcCL`. **All interface calls to Execute/FUPool go from `@update_once`**; no interface calls inside `@update_ff`. Net latency: producer writeback in cycle N → consumer ready bit committed at end of N → consumer select-eligible in cycle N+1 → issue to Execute visible in N+2 (Execute consumes the issued bundle from a 1-cycle register).
 
+> **SVE pinned registers (out of scope):** This CL model targets RISC-V (see `O3_Execution_Spec.md` §4). ARM SVE pinned-register multi-write semantics (`decrNumPinnedWritesToComplete`, `setPinnedRegsWritten`, C++ `inst_queue.cc:1126-1135`) are **out of scope**. If SVE support is added later, a `pinned_writes_remaining: log2(MaxPinnedWrites+1)` field per dest reg and the decrement/skip-wake logic must be added to `wakeDependents` (§4.3) and `addToProducers` (§4.2).
+
 ---
 
 ## 2. Interfaces and Signals
@@ -30,9 +32,12 @@ Dispatch calls these methods to insert renamed instructions. Up to `MaxWidth` in
 | `insert` | `inst: DynInst, src_ready[]: bool[MaxSrcRegs]` | Normal insert (qualifier `00`). `src_ready[]` is the Rename-time readiness snapshot. |
 | `insertNonSpec` | `inst: DynInst` | Non-speculative insert (qualifier `01`). Skips dep registration; waits for Commit release. |
 | `insertBarrier` | `inst: DynInst` | Barrier insert (qualifier `10`). Non-spec + `memDepUnit[tid].insertBarrier(inst)`. |
+| `recordProducer` | `inst: DynInst` | Register dest-reg producer entries for an instruction that bypasses IQ scheduling (e.g. NOP-with-dest). Calls only `addToProducers`; skips `addToDependents`/`addIfReady`. Matches C++ `recordProducer` (`inst_queue.hh:306`); called by IEW at `iew.cc:1058`. |
 | `insert.rdy()` | — | Per-slot rdy guard: `count[tid] < maxEntries[tid]` AND `IQ has free entries`. |
 
 > The 2-bit qualifier is encoded in the *choice of method* (no separate qualifier arg). `11` (reserved) is a fatal error and never called by a correct Dispatch.
+
+> **Partial accept / per-slot ack (Issue 20):** Each dispatch slot is acknowledged independently: `insert_ack[slot] = insert.rdy()` per-slot. A cycle may accept a subset of `MaxWidth` slots (partial accept); unacknowledged slots are replayed by Dispatch next cycle. The IQ processes acknowledged slots in program order (slot 0 → MaxWidth-1) in `@update_ff`. `recordProducer` is not bound to the qualifier scheme — it is a separate method invoked by IEW on the NOP/bypass path (parent spec §3.1), not by Dispatch.
 
 ### 2.2 Writeback → IQ (CalleeIfcCL, writeback-cycle)
 
@@ -69,8 +74,11 @@ FU allocation is **combinational and same-cycle**: the IQ requests an FU during 
 |----------------------|----------------|-------------|
 | `getUnit` | `op_class: OpClassWidth` → `{fu_idx, busy, no_capable, op_latency, pipelined}` | Allocate an FU for `op_class`. |
 | `freeUnitNextCycle` | `fu_idx: FUIdxWidth` | Free a pipelined FU at end of cycle (deferred-free invariant). |
-| `freeUnitOnCompletion` | `fu_idx: FUIdxWidth` | Free a non-pipelined FU when its completion event fires. |
 | `fuSquash` | `seqnum: SeqNumWidth` | Full-pipeline-flush only: free all FUs whose `completionSeqNum > seqnum`. Per-thread SMT squash must NOT call this (let completions fire and ignore). |
+
+> **FU-free ownership (C3, ADR-adjacent):** The FUPool **self-clears** `unitBusy` for non-pipelined FUs on completion; the IQ does **not** call any FU-free method on the completion path. The `free_fu` bit in `fu_complete` (§2.6) is informational only. This deviates from gem5 C++ (`inst_queue.cc:833-836` where the IQ calls `freeUnitNextCycle`) — a deliberate CL/HW adaptation that keeps the busy-bit lifecycle inside the FUPool. `freeUnitNextCycle` is still called by the IQ for **pipelined** FUs at issue (§4.4).
+>
+> **`fuSquash` positive description (Issue 26):** `fuSquash` is called by IEW **only on a full-CPU flush** (all threads). Per-thread SMT squash does **not** call `fuSquash`; instead, in-flight FU completions fire normally and the IQ discards completions for squashed instructions via the `inst.squashed` check in `up_apply_completions` (§4.5) — matching gem5 C++ `isSquashedInIQ()` behavior.
 
 ### 2.6 FUPool → IQ (CalleeIfcCL, completion-cycle)
 
@@ -103,6 +111,7 @@ FU allocation is **combinational and same-cycle**: the IQ requests an FU during 
 | `bc_iq_count[MaxThreads]` | log2(IQSize+1) × MaxThreads | Per-thread used entry count (for Commit SMT policy). |
 | `iq_free_entries` | log2(IQSize+1) | Global free count, same-cycle wire to IEW Dispatch. |
 | `iq_has_ready` | 1 | `listOrder` non-empty (ready-queue occupancy; not gated by serialize/broadcast). |
+| `iq_fatal_error` | 1 | Asserted on double-produce / consumer-pool exhaustion / qualifier `11`. Latched; cleared only on reset. [Issue 19] |
 
 ### 2.10 IQ ↔ Scoreboard (dispatch-time only)
 
@@ -136,7 +145,7 @@ state_consumerPool[IQ_DEP_GRAPH_CONSUMER_POOL_SIZE]:
 state_consumerFreeList : LIFO stack of pool indices
 ```
 
-Operations (all applied in `@update_ff`): `setInst(idx, inst)` at `addToProducers`; `clearInst(idx)` at `wakeDependents` after chain drained (or at squash); `insert(idx, consumer)` at `addToDependents`; `pop(idx)` at `wakeDependents`; `remove(idx, inst)` at squash. **Double-produce invariant**: `addToProducers` asserts `producer_valid == 0`; violation → `iq_fatal_error`.
+Operations (all applied in `@update_ff`): `setInst(idx, inst)` at `addToProducers`; `clearInst(idx)` at `wakeDependents` after chain drained (or at squash); `insert(idx, consumer)` at `addToDependents`; `pop(idx)` at `wakeDependents`; `remove(idx, inst)` at squash. `remove` walks the consumer chain for `idx`, splices out node(s) matching `inst.seqNum`, sets `state_consumerPool[node].valid = 0`, and pushes `node` to `state_consumerFreeList` — `consumer_iq_idx` back-pointers are invalidated (C++ `dependGraph.remove` semantics). **Double-produce invariant**: `addToProducers` asserts `producer_valid == 0`; violation → `iq_fatal_error`.
 
 ### 3.2 IQ-Internal regScoreboard (shadow)
 
@@ -182,21 +191,41 @@ Each IQ entry (`state_iq_entry[IQSize]`) holds:
 | `mem_deps_ready` | 1 | Set by `mdu_wakeup`; checked by select for mem insts |
 | `can_issue` | 1 | Eligible for select (set at insert for normal; at `scheduleNonSpec` for non-spec) |
 | `issued` / `executed` / `can_commit` / `squashed` | 1 each | Lifecycle flags |
+| `inIQ` | 1 | Entry is in the IQ (cleared at issue for non-mem; at completion for mem). Drives squash Path A/B vs issued-path routing (C++ `clearInIQ`, `dyn_inst.hh:810`). [Issue 17] |
 | `fu_idx` | FUIdxWidth | Allocated FU (after issue) |
-| `wb_outstanding` | 1 | Multi-cycle FU op in flight |
 | `broadcast_wakeup_pending[MaxSrcRegs]` | MaxSrcRegs | Set when consumer pool overflowed for that src; gates issue (rare) |
+
+> **`wb_outstanding` is global only (Issue 25):** the per-entry `wb_outstanding` field has been removed — it was unused (C++ has only the global `wbOutstanding`, `inst_queue.hh:517`). The global `state_wbOutstanding` (§3.8) is the sole counter.
+>
+> **`broadcast_wakeup_pending` scan cost (Issue 22):** the overflow scan is a parallel compare over `IQSize × MaxSrcRegs` bits. Area cost ≈ `IQSize × MaxSrcRegs` comparators; feasible for `IQSize ≤ 128`. For larger IQs, set `IQ_BROADCAST_WAKEUP_SCAN_CYCLES > 1` (multi-cycle sequential scan) or increase `IQ_DEP_GRAPH_CONSUMER_POOL_SIZE` to make overflow rare.
 
 ### 3.6 Memory Replay Lists (per-thread)
 
 ```
-state_instList[tid]           : deque<DynInstPtr>     # all IQ insts, oldest front (commit walk)
+state_instList[tid]           : doubly-linked list per thread, stored as per-IQ-entry
+                                pointers (NOT a deque — deque cannot O(1)-erase arbitrarily
+                                nor walk tail→head in HW; C++ uses std::list, inst_queue.hh):
+  state_iq_entry[iq_idx].prev : log2(IQSize)   # INVALID if head
+  state_iq_entry[iq_idx].next : log2(IQSize)   # INVALID if tail
+  state_instListHead[tid]     : log2(IQSize)
+  state_instListTail[tid]     : log2(IQSize)
 state_deferredMemInsts        : deque<DynInstPtr>     # awaiting TLB translation
 state_blockedMemInsts         : deque<DynInstPtr>     # cache-blocked
 state_retryMemInsts           : deque<DynInstPtr>     # ready to retry
 state_instsToExecute          : deque<DynInstPtr>     # issued, pending Execute
 ```
 
-### 3.7 Global Counters / Status
+> **`state_instList` HW realization (Issue 11):** commit walks head→tail (`popleft` = advance `state_instListHead`); squash walks tail→head (`erase` = splice `prev`/`next`). O(1) arbitrary erase. A circular buffer with deferred-erase (squash marks entries invalid; commit reclaims) is a lower-area alternative. The replay lists (`deferred`/`blocked`/`retry`/`instsToExecute`) are FIFO and remain deques.
+
+### 3.7 Seqnum CAM (lookup structures)
+
+```
+state_seqnum_cam[SeqNumWidth → log2(IQSize)]   # CAM, valid bit per entry
+```
+
+> **Seqnum→iq_idx lookup (Issue 10):** allocated at `insert` (bind `seqNum → iq_idx`), cleared at `commit`/`squash`. This is the HW realization of `lookup_iq_idx_by_seqnum` (§4.3 MDU-wakeup path) and `lookup_inst_by_seqnum` (§4.5 FU-completion path). gem5 C++ avoids this CAM by carrying `DynInstPtr` directly in the MDU `memDepHash` and the `FUCompletion` event; the CL spec's seqnum-keyed interfaces (`mdu_wakeup(seqnum)`, `fu_complete(seqnum)`) introduced the lookup. **Lower-area alternative:** widen `fu_complete` to carry `iq_idx` (latched at FU allocation as `completionIqIdx`), eliminating the completion-path CAM; the MDU-wakeup path can use the consumer-pool `consumer_iq_idx` back-pointer where the dep edge exists. The chosen realization must be stated explicitly at model-construction time.
+
+### 3.8 Global Counters / Status
 
 | Variable | Width | Description |
 |----------|-------|-------------|
@@ -207,7 +236,7 @@ state_instsToExecute          : deque<DynInstPtr>     # issued, pending Execute
 | `state_squashInProg[tid]` | MaxThreads | Multi-cycle squash walk active |
 | `state_squashedSeqNum[tid]` | SeqNumWidth × MaxThreads | Current squash point |
 
-### 3.8 MemDepUnit Sub-Components
+### 3.9 MemDepUnit Sub-Components
 
 One `MemDepUnitCL` instance per thread, instantiated and connected internally by the IQ. The IQ routes memory-instruction dispatch, completion, and violation events to the correct `memDepUnit[tid]`. See [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md). The IQ exposes the MemDepUnit's `mdu_wakeup` output to its own `mdu_wakeup` CalleeIfcCL (Section 2.3).
 
@@ -267,11 +296,14 @@ def up_commit_inserts():
         pending_insert_valid[slot] = False    # Layer 5 clears (it's the consumer)
 ```
 
+> **`recordProducer` path (Issue 8):** IEW calls `recordProducer(inst)` for instructions that bypass IQ scheduling but still produce a destination register (e.g. NOP-with-dest, per parent spec §3.1 NOP path; C++ `iew.cc:1058`). The method calls only `addToProducers` — no IQ entry is allocated, no `addToDependents`/`addIfReady`. This prevents consumer deadlock for dest regs of bypassed instructions. For canonical RISC-V `nop`/`c.nop` (no dest regs) `recordProducer` is a no-op.
+
 ### 4.2 Dependency Registration
 
 ```
 addToDependents(iq_idx, inst, src_ready[]):
     for i in 0..inst.numSrcRegs-1:
+        if inst.phys_src_reg[i].isAlwaysReady: continue  # fixed-mapping reg, no producer lifecycle (C++ 1473)
         if src_ready[i]: continue                        # Rename said ready; skip
         if state_regScoreboard[inst.phys_src_reg[i]]:    # producer already wrote back
             state_iq_entry[iq_idx].src_ready[i] = 1
@@ -291,6 +323,7 @@ addToDependents(iq_idx, inst, src_ready[]):
 addToProducers(iq_idx, inst):
     for d in 0..inst.numDestRegs-1:
         preg = inst.phys_dest_reg[d]
+        if preg.isAlwaysReady: continue                  # fixed-mapping reg (C++ 1517)
         assert not state_dependGraph[preg].producer_valid      # double-produce → fatal
         state_dependGraph[preg].producer_valid = 1
         state_dependGraph[preg].producer_seqnum = inst.seqNum
@@ -306,13 +339,40 @@ Producer-completion wakeups are buffered via `wakeDependents` CalleeIfcCL (Layer
 ```
 # Layer 5: @update_ff applies pending wakeups to state_*
 def up_apply_wakeups():
+    # --- Resume deferred wakeups from prior cycles (CL-only; gem5 has no fanout cap) ---
+    # When a prior cycle's drain hit IQ_MAX_WAKEUP_FANOUT, wakeup_pending was left set
+    # and the consumer chain is still non-empty. Resume draining here BEFORE consuming
+    # pending_wake[], otherwise the unconsumed tail deadlocks. wakeup_pending is only
+    # set when producer_valid == 1 (producer genuinely complete, chain being drained).
+    # Squash (§4.9) clears producer_valid and wakeup_pending together, so a squashed
+    # producer is never resumed.
+    for preg in 0..NumPhysRegs-1:
+        if not state_dependGraph[preg].wakeup_pending: continue
+        drained = 0
+        while state_dependGraph[preg].consumer_head != INVALID and drained < IQ_MAX_WAKEUP_FANOUT:
+            node = state_dependGraph[preg].consumer_head
+            cq_idx = state_consumerPool[node].consumer_iq_idx
+            src_i  = state_consumerPool[node].src_idx
+            state_iq_entry[cq_idx].src_ready[src_i] = 1
+            state_dependGraph[preg].consumer_head = state_consumerPool[node].next
+            state_consumerPool[node].valid = 0
+            state_consumerFreeList.push(node)
+            addIfReady(cq_idx)
+            drained += 1
+        if state_dependGraph[preg].consumer_head == INVALID:
+            state_dependGraph[preg].producer_valid = 0
+            state_dependGraph[preg].wakeup_pending = 0
+            state_regScoreboard[preg] = 1       # mark ready
+        # else: still deferred; resume continues next cycle
     # --- Register-dependency wakeups (from Writeback) ---
     for w in 0..MaxWidth-1:
         if not pending_wake_valid[w]: continue
         inst = pending_wake[w]
-        if inst.isMemRef: memDepUnit[inst.tid].completeInst(inst)   # notify MDU
-        if inst.isReadBarrier or inst.isWriteBarrier and not inst.isMemRef:
-            memDepUnit[inst.tid].completeInst(inst)                 # barrier releases mem insts
+        if inst.isMemRef:
+            memDepUnit[inst.tid].completeInst(inst)    # notify MDU (C++ 1097-1099)
+            inst.inIQ = 0; inst.memOpDone = 1           # clearInIQ/memOpDone (C++ 1103-1104)
+        elif inst.isReadBarrier or inst.isWriteBarrier:
+            memDepUnit[inst.tid].completeInst(inst)     # barrier releases mem insts (C++ 1106-1108)
         for d in 0..inst.numDestRegs-1:
             preg = inst.phys_dest_reg[d]
             if inst.destIsAlwaysReady[d]: continue
@@ -336,12 +396,15 @@ def up_apply_wakeups():
             else:
                 state_dependGraph[preg].wakeup_pending = 1   # defer; resume next cycle
         # broadcast-wakeup scan for overflow entries (rare; gated by OR of pending flags)
-        if any broadcast_wakeup_pending set:
+        # [Issue 24] broadcast_wakeup_pending is the per-entry MaxSrcRegs bit-vector;
+        # `any(...)` is an OR-reduction over MaxSrcRegs bits, scoped to state_iq_entry[iq_idx].
+        if any state_iq_entry[*].broadcast_wakeup_pending set:
             for iq_idx in 0..IQSize-1:
                 if any state_iq_entry[iq_idx].broadcast_wakeup_pending:
                     for i in 0..MaxSrcRegs-1:
-                        if broadcast_wakeup_pending[i] and state_regScoreboard[phys_src_reg[i]]:
-                            broadcast_wakeup_pending[i] = 0
+                        if state_iq_entry[iq_idx].broadcast_wakeup_pending[i] \
+                           and state_regScoreboard[state_iq_entry[iq_idx].phys_src_reg[i]]:
+                            state_iq_entry[iq_idx].broadcast_wakeup_pending[i] = 0
                     addIfReady(iq_idx)
         pending_wake_valid[w] = False
 
@@ -360,8 +423,11 @@ def up_apply_wakeups():
 e = state_iq_entry[iq_idx]
 if not e.can_issue or e.squashed: return
 if e.is_mem_ref:
-    if not e.mem_deps_ready: return                # wait for MDU wakeup
-    # else: regs ready + mem deps ready → enqueue
+    # [Issue 16] Route mem-inst readiness through the MDU so it controls the final
+    # enqueue (matches C++ inst_queue.cc:1543-1552). The MDU pushes mdu_wakeup when
+    # memDeps==0 && regsReady, which routes through addReadyMemInst (below).
+    memDepUnit[e.tid].regsReady(e.inst)
+    return
 if all(e.src_ready[0..num_srcs-1]) and not any(e.broadcast_wakeup_pending):
     state_readyInsts[e.op_class].push_oldest(e)
     update_listOrder(e.op_class, e.seqNum)
@@ -438,9 +504,10 @@ def up_commit_issue():
         state_instsToExecute.push(inst)            # tracked for drain detection
         if d.op_latency > 1:
             state_wbOutstanding += 1
-            if not d.pipelined: inst.free_fu_on_completion = 1
+            # non-pipelined FU busy-bit is self-cleared by the FUPool on completion (C3);
+            # the IQ tracks nothing per-inst — `fu_complete.free_fu` (§2.6) is informational.
         # pipelined FU already freed via freeUnitNextCycle CallerIfcCL in @update_once
-        # non-pipelined FU freed on completion via fu_complete (Section 4.5)
+        # non-pipelined FU freed by FUPool on completion (Section 4.5, C3)
     pending_issue_count_valid = 0                  # Layer 5 clears (last consumer)
 ```
 
@@ -463,6 +530,8 @@ def up_apply_completions():
 ```
 
 Writeback then calls `wakeDependents(inst)` (Section 4.3) and asserts `wb_sb_set_req` / `wb_rob_update` to Scoreboard / ROB.
+
+> **Squash-check deviation (Issue 12):** the `if inst.squashed: drop` check above is a **deliberate CL deviation** from gem5 C++ — `processFUCompletion` (`inst_queue.cc:822-843`) does NOT check squash and unconditionally decrements `wbOutstanding` / pushes to `instsToExecute`. The CL form prevents forwarding squashed insts to Writeback but will produce `wbOutstanding` trace mismatches vs gem5; this is intentional. (Aligning with C++ exactly — dropping the check and letting Writeback discard squashed insts — is an alternative; the chosen form is safer for the CL model.)
 
 ### 4.6 Non-Speculative Release (`scheduleNonSpec`)
 
@@ -529,21 +598,36 @@ def up_do_squash():
             if inst.seqNum <= squashedSeqNum: break
             if inst.squashed: continue
             if not inst.issued or (inst.isMemRef and not inst.memOpDone):
-                # Path A (acq_rel barrier load/store) or B (normal): remove consumer edges
-                if inst.isNormalSpec or inst.isAcqRelBarrier:
-                    for src in non-ready srcs: state_dependGraph[src].remove(inst)
-                # Path C (non-spec/atomic/barrier non-acq-rel): remove from nonSpecInsts map
-                if inst.isNonSpec or inst.isAtomic or inst.isBarrier:
-                    state_nonSpecInsts.pop(inst.seqNum)   # if present
+                # Path A (acq_rel barrier load/store) or B (normal): remove consumer edges.
+                # Path B excludes store-conditionals (C++ 1356); SCs route through Path C.
+                if (inst.isNormalSpec and not inst.isStoreConditional) or inst.isAcqRelBarrier:
+                    for src in non-ready srcs:
+                        state_dependGraph[src].remove(inst)
+                        # remove() walks the consumer chain, splices out node(s) matching
+                        # inst.seqNum, sets state_consumerPool[node].valid = 0, and pushes
+                        # node to state_consumerFreeList — consumer_iq_idx back-pointer
+                        # invalidated. [Issue 23]
+                # Path C (non-spec/atomic/barrier non-acq-rel, OR store-conditional not yet
+                # completed): remove from nonSpecInsts map. C++ 1386-1387: a completed SC
+                # was already removed when it became ready, so pop is no-op-if-absent.
+                if inst.isNonSpec or inst.isAtomic or inst.isBarrier or \
+                   (inst.isStoreConditional and not inst.isCompleted):
+                    state_nonSpecInsts.pop(inst.seqNum, if_absent=no_op)   # C++ 1386-1387, 1394
                 # All paths: clear dep graph heads for dest regs (release DynInstPtr)
                 for d in inst.phys_dest_reg[]:
+                    if inst.phys_dest_reg[d].isAlwaysReady: continue    # C++ 1435 (Issue 9)
                     assert state_dependGraph[d].consumer_head == INVALID
                     state_dependGraph[d].producer_valid = 0
+                    state_dependGraph[d].wakeup_pending = 0    # clear with producer_valid (Issue 5 resume)
                 inst.squashed = 1; inst.issued = 1; inst.can_commit = 1; inst.inIQ = 0
             state_instList[tid].erase(inst)
         memDepUnit[tid].squash(squashedSeqNum, tid)
         if walk complete: state_squashInProg[tid] = 0; pending_squash_valid = False
 ```
+
+> **`isAcqRelBarrier` definition (Issue 14, C++ 1348-1351):** derived predicate, not a stored flag —
+> `inst.isAcqRelBarrier := inst.isFullMemBarrier and (inst.isLoad or (inst.isStore and not inst.isStoreConditional))`.
+> A store-conditional can therefore never be `isAcqRelBarrier`, which is why Path B excludes SC and Path C handles them.
 
 While `state_squashInProg[tid]` is set, select stalls for that thread and `iq_insert_ack[]` is deasserted for that thread (Section 5.2). Wakeup events arriving during the walk are buffered in `pending_wake[]` / `pending_mdu_wake[]` and applied after the walk completes (dependency graph is inconsistent mid-walk). `regScoreboard` needs **no** explicit rollback (Section 3.2).
 
@@ -609,6 +693,8 @@ U(up_select_issue)   < M(fu_pool.getUnit)
 U(up_select_issue)   < M(fu_pool.freeUnitNextCycle)
 ```
 
+> **Single-edge `@update_ff` workload ceiling (Issue 21):** for `IQSize ≤ 64` with `MaxWidth ≤ 4` and `IQ_MAX_WAKEUP_FANOUT ≤ IssueWidth`, the `@update_ff` edge (squash + wakeups + MDU wakeups + FU completions + issue commit + inserts + nonSpec + commit + replay drain) is assumed to fit one clock period. For larger configs, `up_apply_wakeups` and `up_commit_inserts` may be split across 2 edges (wakeups commit in edge N→N+1, inserts in N+1→N+2), adding 1 cycle to the insert→select-eligible latency (§5.3). The single-edge model is the default; the multi-edge split is selected via `IQ_UPDATE_FF_STAGES` (§8, default `1`). Multi-cycle squash (§5.3) is already separate from this split.
+
 ### 5.3 Latency Components
 
 | Operation | Latency | Notes |
@@ -618,7 +704,7 @@ U(up_select_issue)   < M(fu_pool.freeUnitNextCycle)
 | MDU wakeup → select-eligible | 1 cycle | `pending_mdu_wake` committed at N's edge; select in N+1 |
 | Select → Execute consumes | 1 cycle | `execute.issue_req` writes registered bundle in N; Execute consumes in N+1 |
 | FU allocation | 0 cycles (comb) | `fu_pool.getUnit` returns same-cycle within `@update_once` |
-| FU completion (multi-cycle) | `op_latency` cycles | FUPool schedules `fu_complete` at issue + `op_latency - 1` |
+| FU completion (multi-cycle) | `op_latency` cycles | FUPool fires `fu_complete` at `N + opLatency` (registered down-counter; ADR 0002). 1-cycle shift from gem5's `N + opLatency - 1` is a deliberate CL adaptation. |
 | Commit → IQ entry freed | `commitToIEWDelay` cycles | Backward bus latency |
 | Non-spec release → select-eligible (non-mem) | 1 cycle | `pending_nonSpec` committed at N's edge; `addIfReady` enqueues; select in N+1 |
 | Non-spec release → select-eligible (mem) | 2 cycles | N edge commits release + calls `MDU.nonSpecInstReady`; N+1 MDU pushes `mdu_wakeup`; N+2 select |
@@ -770,7 +856,10 @@ The IQ is **drained** when: `state_dependGraph` all-empty AND `state_instsToExec
 | `state_iq_entry[*].valid` | 0 |
 | `state_regScoreboard[*]` | 0 (all busy) |
 | `state_dependGraph[*].producer_valid` | 0 |
+| `state_dependGraph[*].wakeup_pending` | 0 (deferred-wakeup resume state, §4.3) |
 | `state_consumerPool[*].valid` | 0 (free list initialized to all indices) |
+| `state_seqnum_cam[*].valid` | 0 (§3.7) |
+| `state_instListHead[*]` / `state_instListTail[*]` | `INVALID` (§3.6 doubly-linked list) |
 | `state_readyInsts[*]`, `state_listOrder` | empty |
 | `state_nonSpecInsts` | empty |
 | `state_instList[*]`, replay lists, `state_instsToExecute` | empty |
@@ -801,6 +890,9 @@ The IQ is **drained** when: `state_dependGraph` all-empty AND `state_instsToExec
 | `IQ_SELECT_ARCHITECTURE` | `Iterative` | `Iterative` (mask + re-evaluate) for `IssueWidth ≤ 4`; `SortingNetwork` (single-pass top-K) for `IssueWidth > 4` |
 | `IQ_CAM_PARTITION` | `Monolithic` | `Monolithic` / `PartitionedByRegClass` / `PartitionedByIQBank` |
 | `IQ_BROADCAST_WAKEUP_SCAN_CYCLES` | `1` | 1 = combinational parallel compare (recommended for `IQSize ≤ 128`); >1 = multi-cycle sequential scan |
+| `IQ_MEMDEPS_ZERO_FAST_PATH` | `true` | Skip MDU insert when inst has no mem deps (saves 1 cycle on the mem-inst dispatch path). [Issue 18] |
+| `IQ_INSERT_ACK_PIPELINED` | `false` | If true, `insert_ack` is registered (1-cycle) rather than combinational. [Issue 18] |
+| `IQ_UPDATE_FF_STAGES` | `1` | 1 = single-edge `@update_ff` (default, `IQSize ≤ 64`); 2 = split wakeups/inserts across 2 edges (see §5.2). [Issue 21] |
 | `SquashWidth` | `IQSize` (single-cycle) for `IQSize ≤ 64`; else `16` | Entries processed per squash-walk cycle |
 | `MDU_WakeupWidth` | `IssueWidth` | MemDepUnit wakeup ports per cycle |
 | `smtIQPolicy` | `Dynamic` | `Dynamic` / `Partitioned` / `Threshold` |

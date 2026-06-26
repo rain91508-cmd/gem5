@@ -12,6 +12,10 @@
 
 The PhysRegFile is a **thread-agnostic, purely combinational-read / registered-write storage block** holding actual data values for all renameable physical registers. It is composed of **per-class SRAM arrays**: Integer, Floating-point, Vector, Vector-element, Predicate, Matrix, and Condition-code. It does **not** store Miscellaneous (control/CSR) registers — those live in a separate ThreadContext CSR file.
 
+**Thread-agnostic by construction (gem5 cross-reference):** The gem5 C++ `PhysRegFile` constructor (`regfile.cc:52-83`) takes no thread-count parameter and has no per-thread state; `getReg`/`setReg` (`regfile.hh:172-333`) carry no `tid` field. Thread isolation is provided entirely by disjoint per-thread RenameMaps ensuring non-overlapping physical register allocations. The CL model inherits this property directly.
+
+**SMT:** The default CL model assumes `MaxThreads = 1`. Because the PhysRegFile is thread-agnostic (above), a multi-threaded CL model would share this PhysRegFile unchanged, but must revisit write-port oversubscription prevention (the Writeback stage must arbitrate across threads) and post-reset init ordering. See gem5 spec §1, §5.5.
+
 The block is purely storage: it has no notion of speculation, sequence number, pipeline stage, or readiness (those concerns belong to the Scoreboard, FreeList, and IQ). It exposes read ports (consumed by Issue/Execute **Phase A**) and write ports (driven by Writeback **Phase C**), indexed by `PhysRegId`.
 
 CL modeling follows the standard PyMTL3 register-file pattern: reads are combinational `CalleeIfcCL` methods returning the current `state_*` SRAM contents; writes are `CalleeIfcCL` methods that buffer into `pending_*` (Layer 1), committed to `state_*` by `@update_ff` (Layer 5) at the next clock edge — i.e., write visibility is **next-cycle**, with **no same-cycle write→read bypass** (HW-friendly registered-write model).
@@ -54,6 +58,10 @@ Registered write. The method buffers the write into `pending_*` (Layer 1); `@upd
 
 **InvalidRegClass / MiscRegClass:** `writeReg` must never be invoked for these classes. The Writeback stage gates them at the source — Misc register data lives in the CSR file (written only at commit via a separate interface), and `InvalidRegClass` writes are no-ops in gem5 but must not reach the PhysRegFile in HW.
 
+**`byte_enable` rationale (gem5 cross-reference):** gem5's `getWritableReg()` (`regfile.hh:244-260`) returns a `void*` pointer into the Vec/VecPred/Mat array for partial wide-register updates (read-modify-write in software). The CL/HW model replaces this non-synthesizable pointer with a per-byte write strobe (`byte_enable`): full-width writeback with `byte_enable = ALL_ONES` is the default; partial writes set only the relevant bytes. Scalar classes (Int, Float, VecElem, CC) use the scalar `setReg(phys_reg, RegVal)` overload (`regfile.hh:263-294`) and always write full-width — `byte_enable` is ignored for them. See gem5 spec §2.3.4.
+
+**Wire width convention:** `byte_enable` is sized uniformly as `MaxDataWidth/8` across all classes (matching gem5 spec §4.3's uniform write-bus width). Scalar classes (Int, Float, VecElem, CC) ignore the upper bits; only the lower `DataWidth[class]/8` bits are meaningful. This avoids a per-class variable-width bus in the writeback routing.
+
 ### 2.3 Optional CSR File Interface (Out of Scope — Cross-Reference)
 
 Misc register data is stored in a **separate CSR file**, not in the PhysRegFile. The CSR file is written only at Commit time and read by Execute for CSR-reading instructions. Its interface is defined in the gem5 block spec §6.3 and is **out of scope** for the PhysRegFile CL model. The CL PhysRegFile model does not instantiate or interface with the CSR file.
@@ -79,6 +87,8 @@ Each renameable register class has a dedicated SRAM array modeled as a PyMTL3 `W
 
 **Classes with `NumPhysRegs = 0`** (e.g., `NumPhysCCRegs = 0` for RISC-V): the corresponding `state_*` array, `pending_*` buffer, and read/write interfaces are **not instantiated**. The flat-index range for that class is still reserved (length 0) so the Scoreboard bit-vector layout remains consistent.
 
+**CC register class handling (gem5 cross-reference):** The condition-code class is a separate scalar array (`ccRegFile` at `regfile.hh:99`), accessed through the same `classValue()`/`index()` dispatch as the other classes. CC writes go through the scalar `setReg(phys_reg, RegVal)` overload (`regfile.hh:286-287` `ccRegFile.reg(idx) = val`) and always write full-width — `getWritableReg` (`regfile.hh:244-260`) is **not** used for CC. The CL model treats CC identically to Int/Float/VecElem: a scalar `state_cc[]` array, full-width `writeReg`, no `byte_enable`. When `NumPhysCCRegs = 0` (RISC-V), the entire CC array, pending buffer, and ports are omitted as noted above.
+
 ### 3.2 PhysRegId Dual-Index Scheme
 
 Each physical register is identified by a `PhysRegId` carrying three derived fields:
@@ -89,7 +99,7 @@ Each physical register is identified by a `PhysRegId` carrying three derived fie
 | `index()` | log2(NumPhysRegs[class]) | Per-class SRAM row index — used by PhysRegFile read/write path |
 | `flatIndex()` | log2(totalNumRegs) | Globally unique across all classes — used by Scoreboard and FreeList, **NOT** by the PhysRegFile read/write path |
 
-**Critical CL rule:** The PhysRegFile read/write methods consume only `classValue()` and `index()`. The `flatIndex()` is a construction-time-only value consumed by the Scoreboard and FreeList — it need not be carried on the PhysRegId signal bundle as a separate wire (it is derivable from `(classValue, index)` via the offset table in §3.3).
+**Critical HW-implementation note:** The PhysRegFile read/write methods consume only `classValue()` and `index()`. The `flatIndex()` is a construction-time-only value consumed by the Scoreboard and FreeList — it need not be carried on the PhysRegId signal bundle as a separate wire (it is derivable from `(classValue, index)` via the offset table in §3.3).
 
 **No thread-ID field.** The PhysRegFile is thread-agnostic. Thread isolation is provided entirely by per-thread RenameMaps ensuring disjoint physical register allocations.
 
@@ -178,13 +188,16 @@ def readReg(phys_reg_id):
 def writeReg(phys_reg_id, value, byte_enable=ALL_ONES):
     cls = phys_reg_id.classValue()
     idx = phys_reg_id.index()
-    # Locate a free pending slot (round-robin or fixed port mapping)
-    slot = allocate_pending_slot(cls)
+    # Fixed port mapping: writeback slot w → pending slot w (no runtime arbitration;
+    # the Writeback stage structurally guarantees ≤ WritePorts[class] writes/cycle)
+    slot = w
     pending_*[cls][slot].valid      = 1
     pending_*[cls][slot].index      = idx
     pending_*[cls][slot].data       = value
     pending_*[cls][slot].byte_enable= byte_enable    # wide classes only
 ```
+
+**Pending-slot allocation policy:** Fixed port mapping (writeback slot `w` ↔ pending slot `w`). The CL model assumes no port oversubscription (§2.2); runtime arbitration is unnecessary. This maps directly to a fixed wiring of writeback slots to SRAM write ports and is consistent with the structural-prevention approach in §5.4.
 
 **Properties:**
 - Side effect is confined to Layer 1 (`pending_*`); the `state_*` SRAM is **not** modified by this method.
@@ -222,6 +235,8 @@ def updl():
 
 **Description:** On reset, all `state_*` SRAM contents are **undefined** (matching real SRAM behavior). The PhysRegFile does **not** provide a content-clear mechanism.
 
+**Reset definition (HW enrichment not in C++):** `rst_n` is active-low, asserted asynchronously, deasserted synchronously to the clock (matching gem5 spec §2.6). The CL `@update_ff` reset block below models the synchronous deassertion phase. gem5 C++ has no reset at all (the `PhysRegFile` class has no `reset()` method, no `rst_n` parameter — `regfile.hh`/`regfile.cc` contain zero reset logic); reset is purely a HW construct the CL spec adds deliberately.
+
 **Reset actions:**
 ```
 on rst_n asserted:
@@ -254,6 +269,8 @@ A HW implementation may insert 1 or 2 register stages (`RF_READ_LATENCY = 1` or 
 
 This matches the standard HW register-file model: write commits at the clock edge; reads see the new value next cycle.
 
+**`RF_WRITE_LATENCY > 0` note (HW enrichment not in C++):** The CL model assumes `RF_WRITE_LATENCY = 0` (write buffered in cycle N, committed at the N→N+1 edge, visible at N+1). gem5 C++ has no `RF_WRITE_LATENCY` parameter (writes are instantaneous). If a future RTL conversion uses `RF_WRITE_LATENCY = 1` (input register before the SRAM write), the value commits at N+2. The Scoreboard `setReg` timing must be delayed to match (N+2), otherwise the IQ would wake a dependent that reads stale data. This is a cross-block timing dependency requiring coordinated changes in the Scoreboard spec (see gem5 spec §5.2).
+
 ### 5.3 Write→Read Bypass Policy
 
 **No same-cycle bypass (default, HW-friendly).** A `writeReg(phys_reg_id, V)` in cycle N and a `readReg(phys_reg_id)` in the same cycle N returns the **old** value (the value in `state_*` at the start of cycle N). The new value `V` is visible only starting cycle N+1.
@@ -263,13 +280,19 @@ This matches the standard HW register-file model: write commits at the clock edg
 - The Scoreboard's `setReg` (driven by Writeback in cycle N) marks the destination ready in cycle N+1 — so the IQ will not issue a dependent instruction until cycle N+1 at the earliest, by which time the write is visible. Same-cycle bypass is therefore unnecessary for correctness in the normal issue path.
 - Avoiding the bypass MUX network (`(MaxWidth × MaxSrcRegs) × WritebackWidth` comparators + priority MUXes) significantly reduces CL model complexity and HW area.
 
-**Optional bypass (not modeled by default):** If a future RTL conversion requires same-cycle write→read bypass (e.g., to support back-to-back dependent issue without a 1-cycle bubble), the CL model can be extended with a combinational forwarding path comparing `pending_*` entries against `readReg` arguments. This is **not** in the default CL model — the spec recommends the no-bypass model unless the source gem5 spec or a specific workload mandates otherwise.
+**Value-bypass vs readiness-bypass decomposition (C4 resolution).** gem5 C++ confirms the PhysRegFile has **no value bypass**: `getReg` (`regfile.hh:172-203`) and `setReg` (`regfile.hh:263-294`) are plain `vector::operator[]` accesses — no forwarding MUX, no comparators, no `pending_*`. The same-cycle wakeup→select behavior seen in gem5 comes entirely from a **readiness-bypass** owned by the Scoreboard: `scoreboard.hh:127` flips the readiness bit combinationally, and `inst_queue.cc:1168` flips the IQ shadow scoreboard combinationally inside `wakeDependents`. This is a small bit-array + dependency-graph walk, physically realizable as a combinational CAM+bitflip, and is the Scoreboard's concern — **not** a value path through the PhysRegFile SRAM. See `CONTEXT.md` (Bypass Decomposition) for the canonical statement of this distinction. The PhysRegFile no-bypass position is correct and matches gem5's effective behavior (the producer's write is staged before the consumer's read by the IQ wakeup→select pipeline).
+
+**Optional bypass (not modeled):** A same-cycle write→read value bypass is **not** in the default CL model. The no-bypass position is correct and HW-friendly (see the value-bypass vs readiness-bypass decomposition above). A future RTL conversion requiring back-to-back dependent issue without a 1-cycle bubble could add a combinational forwarding path comparing `pending_*` entries against `readReg` arguments, but this is not recommended unless a specific workload mandates it.
 
 ### 5.4 Port Arbitration
 
 **Structural prevention (default).** The IQ select logic must limit per-cycle source-operand reads to `ReadPorts[class]` per class. The Writeback stage must limit per-cycle writes to `WritePorts[class]` per class. The PhysRegFile itself does not perform runtime arbitration.
 
 If a CL testbench deliberately oversubscribes ports, the optional `rf_read_ready` signal deasserts and excess reads are rejected (must be re-issued next cycle). This is a safety net only.
+
+**Port limits are HW enrichment not in C++:** gem5 C++ has no `ReadPorts[class]`/`WritePorts[class]` limits — writes are instantaneous and unbounded in C++ (`setReg` is a direct `vector::operator[]` write). The per-class port budgets, the `pending_*` buffer sizing, and the `rf_read_ready` backpressure signal are HW constructs the CL spec adds deliberately to model a real multi-ported SRAM macro.
+
+**Port overflow invariant:** Exceeding `WritePorts[class]` writes to a given class in a single cycle is a **fatal invariant violation**. The `pending_*` buffer is sized to exactly `WritePorts[class]` entries; overflow would silently drop a writeback and corrupt the architectural state. The Writeback stage structurally prevents this (see §2.2). gem5 spec §4.1/§7.3.2 defines the same overflow as fatal.
 
 ### 5.5 Phase Ordering Per Cycle
 
@@ -306,14 +329,18 @@ Pass Operands to Phase B (compute)
 Phase B/B2 completes → Result dataclass ready
     ↓
 Writeback Phase C: for each destination register of each completing instruction:
-    physRegFile.writeReg(dest_phys_reg_id, result.value)   # buffers to pending_*
-    scoreboard.setReg(dest_phys_reg_id)                    # marks ready, visible N+1
     iq.wakeDependents(dest_phys_reg_id)                    # wakeup, effective N+1
+    scoreboard.setReg(dest_phys_reg_id)                    # marks ready, visible N+1
+    physRegFile.writeReg(dest_phys_reg_id, result.value)   # buffers to pending_*
     ↓
 @update_ff at N→N+1 edge: pending_* commits to state_*
     ↓
 Cycle N+1: dependent instructions can issue and readReg returns the new value
 ```
+
+**Canonical ordering (C5 resolution).** The in-cycle sub-step order is `wakeDependents → setReg → rf_write → wb_rob_update` (the `wb_rob_update` step is outside PhysRegFile scope and is shown for completeness; only the first three are observable from this block). This ordering matches gem5's `wakeDependents`-before-`setReg` sequence at `iew.cc:1407,1416`. The ordering is **non-semantic in CL**: all three operations target independent structures (IQ dependency graph + IQ shadow scoreboard, main Scoreboard bit-array, PhysRegFile SRAM), all buffer to `pending_*` and commit at the `@update_ff` edge, and there is no same-cycle data dependency among them. The canonical order is adopted across PhysRegFile, IEW, and `O3_Execution_Spec` for RTL-converter clarity only.
+
+**Phase C write is a HW adaptation (D1 / ADR 0001).** gem5 C++ writes the PhysRegFile at **EXECUTE** time: `iew.cc:1266` `inst->execute()` writes the regfile via the ExecContext inside `executeInsts()`, and `writebackInsts()` (`iew.cc:1380-1427`) only calls `wakeDependents` + `scoreboard->setReg`. The CL model moves `rf_write` into Phase C (writeback). This is **functionally equivalent** — the value is available next cycle either way (the registered write commits at the clock edge; the dependent instruction reads next cycle once the Scoreboard `setReg` and IQ wakeup have completed at N+1) — and **more HW-friendly**: it consolidates regfile write-port usage to one phase instead of two and groups all writeback mutations together. See [ADR 0001](../changes/o3_execute/adr/0001-phase-c-regfile-write.md) for the full rationale.
 
 **Key:** The Scoreboard `setReg` and the PhysRegFile `writeReg` are invoked in the same cycle (N) by Writeback. Both take effect at the N→N+1 boundary — the Scoreboard bit flips to ready and the SRAM commits the value simultaneously, so a dependent instruction woken in cycle N+1 sees the new value when it reads. This is the no-bypass invariant.
 
@@ -365,7 +392,7 @@ CSR-reading instructions (e.g., `CSRRS`) do **not** read from the PhysRegFile. T
 | `RF_READ_LATENCY` | 0 (CL default) | CL models combinational read. HW may use 1 or 2; see §5.1 |
 | `RF_WRITE_LATENCY` | 0 (commit at next edge) | CL `@update_ff` model is single-cycle commit. HW may register input (1); see §5.2 |
 | `WIDE_REGISTER_MODE` | `WIDE_BUS` (CL) | CL abstracts wide read/write as single-cycle. HW may use `MULTI_BEAT` or `DEDICATED_PORT`; see gem5 spec §2.3 |
-| `MaxThreads` | 1 | HW threads sharing the PhysRegFile (no per-thread tagging) |
+| `MaxThreads` | 1 | Not used by PhysRegFile logic (thread-agnostic — see §1, §3.2); listed for parameter-table completeness. A multi-threaded CL model would share this PhysRegFile unchanged but must revisit write-port oversubscription prevention. |
 | `RF_BACKPRESSURE_MODE` | `SINGLE_BIT` | Single `rf_read_ready` signal (default); see §2.1 |
 | `RF_DEDUP_READS` | `TRUE` | Two source operands reading the same `(cls, idx)` share one SRAM read port |
 
@@ -376,7 +403,7 @@ CSR-reading instructions (e.g., `CSRRS`) do **not** read from the PhysRegFile. T
 This CL block spec is consistent with [O3_Execution_Spec.md](O3_Execution_Spec.md):
 
 - **§2.6 (PhysRegFile Storage Organization):** per-class SRAM arrays, dual-index `PhysRegId` (`index()` / `flatIndex()` / `classValue()`), thread-agnostic shared pool — all reflected in §3.
-- **§3.4 (Writeback Flow):** Writeback Phase C writes via `writeReg` and concurrently calls `scoreboard.setReg` — reflected in §6.2.
+- **§3.4 (Writeback Flow):** Writeback Phase C uses the canonical sub-step order `wakeDependents → setReg → rf_write` (Phase C placement of `rf_write` is a HW adaptation per ADR 0001) — reflected in §6.2.
 - **§3.6 (PhysRegFile Read/Write Flow):** read uses `classValue()` to select array + `index()` to address; purely storage with no speculation/sequence/stage notion — reflected in §1, §4.
 - **§5.4 (Instruction Completion / Writeback):** Phase C writes result to PhysRegFile and updates Scoreboard — reflected in §6.2.
 

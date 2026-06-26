@@ -4,7 +4,7 @@
 > **Sibling specs:** [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md), [IQ_Block_Spec.md](IQ_Block_Spec.md), [IEW_Block_Spec.md](IEW_Block_Spec.md)
 > **gem5 reference:** `src/cpu/o3/scoreboard.hh`, `src/cpu/o3/scoreboard.cc`; gem5 block spec `block_spec_gem5/Scoreboard_Block_Spec.md`
 
-The Scoreboard is a centralized readiness tracker for all physical registers. It is a **callee-only** CL block: callers (Rename, Writeback/IEW, IQ, CPU control) invoke its `CalleeIfcCL` methods. It holds one ready-bit per physical register and exposes three operations — `setReg`, `unsetReg`, `getReg` — plus a reset. The IQ maintains its own internal shadow copy (out of scope here; see IQ block spec); the Scoreboard is the authoritative source queried at dispatch time to initialize that shadow.
+The Scoreboard is a centralized readiness tracker for all physical registers. It is a **callee-only** CL block: callers (Rename, Writeback/IEW, CPU control) invoke its `CalleeIfcCL` methods. It holds one ready-bit per physical register and exposes three operations — `setReg`, `unsetReg`, `getReg` — plus a reset. The IQ maintains its own internal shadow copy (out of scope here; see IQ block spec); the Scoreboard is the authoritative source **queried by Rename** to initialize the IQ's per-source readiness bits (`iqii_src_ready[]`), which the IQ carries into its dispatch-time dependency initialization. The IQ does not query the Scoreboard directly (see IQ spec §2.10).
 
 ---
 
@@ -26,7 +26,9 @@ All interfaces are **`CalleeIfcCL` methods** (method-based, not valid/ready wire
 
 | Method | Caller | Argument / Return | Bandwidth (slots/cycle) | Description |
 |--------|--------|-------------------|-------------------------|-------------|
-| `getReg(phys_reg)` | Rename (source readiness + WAW hazard), IQ (dispatch-time init) | `phys_reg: PhysRegIdWidth` → `ready: 1` | `MaxRenameWidth × MaxSrcRegs` (Rename) `+ MaxDispatchWidth × MaxSrcRegs` (IQ) | Returns `1` if the register is ready, `0` if busy. Pure combinational read of the state register, ORed with the same-cycle squash bypass (Section 4.4). Used by Rename to populate `_readySrcIdx` and detect WAW hazards on non-serializing misc regs; used once per instruction at IQ dispatch to initialize the dependency graph. |
+| `getReg(phys_reg)` | Rename (source readiness + WAW hazard) | `phys_reg: PhysRegIdWidth` → `ready: 1` | `MaxRenameWidth × MaxSrcRegs` | Returns `1` if the register is ready, `0` if busy. Pure combinational read of the state register, ORed with the same-cycle squash bypass (Section 4.4). Used by Rename to populate `readySrcIdx[]` (propagated to the IQ as `iqii_src_ready[]` at dispatch) and to detect WAW hazards on non-serializing misc regs (see note below). |
+
+> **WAW hazard (Rename-only caller):** For non-serializing misc dest regs, Rename calls `getReg(prev_dest)` and, if busy, marks the instruction `serializeBefore` (`rename.cc:1195-1201`). This is the source of the `+ WAW: × MaxDestRegs` term in `NumRenameReadPorts` (§7). The Scoreboard itself performs no WAW logic.
 
 ### 1.3 Reset Interface
 
@@ -74,6 +76,8 @@ Fixed-size per-slot buffers, populated by the write `CalleeIfcCL` methods and co
 
 The last consumer clears each slot: `@update_ff` clears all three after committing; `getReg` only reads `pending_sq_set` (does not clear it).
 
+> **Slot allocation is positional, not dynamic.** The gem5 C++ `setReg`/`unsetReg` take a single `PhysRegIdPtr` and write the vector directly — there is no slot concept. The `pending_*` buffers are a CL/RTL construct for registered commit; their slot indexing must be deterministic. Each `pending_*` slot is statically indexed by the method-call argument position: for an `unsetReg` call from Rename instruction `i` (`0..MaxRenameWidth-1`) destination `d` (`0..MaxDestRegs-1`), the slot index is `i * MaxDestRegs + d`. Same for `pending_wb_set` (`wb_slot * MaxDestRegs + d`), `pending_sq_set` (`sq_slot * MaxDestRegs + d`). There is no runtime free-list; the caller-to-slot mapping is a fixed wiring.
+
 ### 2.3 `isAlwaysReady` LUT (internal, static)
 
 | Variable | Type | Description |
@@ -91,7 +95,7 @@ The last consumer clears each slot: `@update_ff` clears all three after committi
 def unsetReg(phys_reg):
     if is_always_ready[phys_reg.flatIndex()]:
         return                          # short-circuit: serializing register
-    slot = <allocate next free pending_unset slot for this cycle>
+    slot = call_arg_index * MaxDestRegs + dest_idx   # positional (§2.2)
     pending_unset[slot] = {valid: 1, phys_reg}
 ```
 
@@ -102,7 +106,7 @@ def unsetReg(phys_reg):
 def setReg(phys_reg):
     if is_always_ready[phys_reg.flatIndex()]:
         return
-    slot = <allocate next free pending_wb_set slot>
+    slot = call_arg_index * MaxDestRegs + dest_idx   # positional (§2.2)
     pending_wb_set[slot] = {valid: 1, phys_reg}
 ```
 
@@ -113,7 +117,7 @@ def setReg(phys_reg):
 def setRegSquash(phys_reg):
     if is_always_ready[phys_reg.flatIndex()]:
         return
-    slot = <allocate next free pending_sq_set slot>
+    slot = call_arg_index * MaxDestRegs + dest_idx   # positional (§2.2)
     pending_sq_set[slot] = {valid: 1, phys_reg}
 ```
 
@@ -187,7 +191,7 @@ A write asserted in cycle N is latched into `state_*` at the clock edge and beco
 
 ### 4.4 Same-Cycle Squash-Recovery Bypass
 
-`getReg` issued by Rename in cycle N **must** see `setRegSquash` writes asserted in the same cycle N (Rename's `doSquash` precedes `renameSrcRegs` in the same tick). This is implemented by ORing `pending_sq_set` hits into `getReg` (Section 3.4). The bypass is **only** for squash recovery — `pending_unset` and `pending_wb_set` are not bypassed, so Rename/IQ reads in cycle N observe the pre-cycle `state_*` value for those sources (correct read-before-write behavior).
+`getReg` issued by Rename in cycle N **must** see `setRegSquash` writes asserted in the same cycle N (Rename's `doSquash` precedes `renameSrcRegs` in the same tick). This is implemented by ORing `pending_sq_set` hits into `getReg` (Section 3.4). The bypass is **only** for squash recovery — `pending_unset` and `pending_wb_set` are not bypassed, so Rename reads in cycle N observe the pre-cycle `state_*` value for those sources (correct read-before-write behavior).
 
 **Constraint:** `s.add_constraints( M(setRegSquash) < M(getReg) )` — the squash-recovery method stores into `pending_sq_set` before `getReg` reads it for the bypass.
 
@@ -198,24 +202,27 @@ Per entry, per cycle: **squash-set (1) > unset (2) > wb-set (3)**. The winning v
 ### 4.6 End-to-End Lifecycle Example
 
 ```
-Cycle:   N-1      N         N+1       N+2        N+4
-         │        │         │         │          │
-Rename   │        │alloc    │         │          │
-         │        │dest→p12 │         │          │
-         │        │unsetReg │         │          │
-         │        │(pending)│         │          │
-SB state │p12=1   │p12=1    │p12=0    │p12=0     │p12=1
-         │(ready) │(old,    │(commit  │(busy)    │(wb setReg
-         │        │ RBW)    │ visible)│          │ committed)
-getReg   │        │Rename   │IQ query │          │IQ wakeup
-(p12)    │        │src→1    │p12→0    │          │p12→1
-         │        │(dep)    │(init    │          │
-         │        │         │ deps)   │          │
+Cycle:   N-1      N         N+1       N+2        N+4         N+5
+         │        │         │         │          │           │
+Rename   │        │alloc    │         │          │           │
+         │        │dest→p12 │         │          │           │
+         │        │unsetReg │         │          │           │
+         │        │(pending)│         │          │           │
+SB state │p12=1   │p12=1    │p12=0    │p12=0     │p12=0       │p12=1
+         │(ready) │(old,    │(commit  │(busy)    │(busy, wb   │(wb setReg
+         │        │ RBW)    │ visible)│          │ buffered)  │ committed)
+getReg   │        │Rename   │IQ reads │          │            │IQ wakeup
+(p12)    │        │src→1    │iqii_src│          │            │p12→1
+         │        │(dep)    │_ready  │          │            │(IQ shadow)
+         │        │         │p12→0   │          │            │
+         │        │         │(init   │          │            │
+         │        │         │ deps)  │          │            │
 ```
 
-- Cycle N: Rename calls `unsetReg(p12)` → buffered in `pending_unset`. Same-cycle Rename `getReg` for p12 still returns old `state_*` = 1 (read-before-write).
-- Cycle N+1: `@update_ff` commits `pending_unset` → `state_regScoreBoard[p12] = 0`. IQ dispatch-time `getReg(p12)` now returns 0 → dependency registered.
-- Cycle N+4: Writeback calls `setReg(p12)` → `pending_wb_set`; committed at edge → `state_*` = 1 in N+5; IQ wakeup (driven by IEW, not the Scoreboard) fires in N+4.
+- Cycle N: Rename calls `unsetReg(p12)` → buffered in `pending_unset`. Same-cycle Rename `getReg` for p12 still returns old `state_*` = 1 (read-before-write); the result is propagated into the inst's `iqii_src_ready[]` for IQ dispatch.
+- Cycle N+1: `@update_ff` commits `pending_unset` → `state_regScoreBoard[p12] = 0`. At IQ dispatch, the IQ reads `iqii_src_ready[]` (carried from Rename's cycle-N `getReg`, which returned 1) — but the IQ's own `regScoreboard` shadow is updated by `addToProducers` to mark p12 as a producer, registering the dependency. (The IQ does **not** call `getReg` on the main Scoreboard.)
+- Cycle N+4: Writeback calls `setReg(p12)` → `pending_wb_set`; `state_*` is still `0` during N+4.
+- Cycle N+5: `@update_ff` commits → `state_*` = 1. IQ wakeup (driven by IEW `wakeDependents` on the IQ shadow, not the Scoreboard) fires in N+4.
 
 ---
 
@@ -242,7 +249,7 @@ Free (ready=1)   ← old mapping freed at commit; returns to FreeList
 
 ```
 Rename.unsetReg(dest)  ──pending_unset──► @update_ff ──state=0 (N+1)──►
-IQ dispatch getReg(src) → 0 (busy) → dependency registered ─────────────►
+IQ dispatch (reads iqii_src_ready[] + regScoreboard shadow, not main SB) → src busy → dependency registered ─────────────►
 Producer executes ─────────────────────────────────────────────────────►
 Writeback.setReg(dest) ──pending_wb_set──► @update_ff ──state=1 (N+5)──►
 (IEW simultaneously calls IQ wakeDependents — separate interface, not via Scoreboard)
@@ -273,16 +280,22 @@ Per-entry state machine:
               unsetReg(p)
                  │
                  ▼
-   ┌─────────────────────────────┐
-   │  ready (1) ◄──setReg(p)─── busy (0) │
-   │      ▲                     │        │
-   │      │                     │        │
-   │      └──setRegSquash(p)────┘        │
-   │          (squash recovery)          │
-   │                                     │
-   │  getReg→1         getReg→0          │
-   └─────────────────────────────────────┘
+   ┌──────────────────────────────────┐
+   │  ready (1)                  busy (0) │
+   │      ▲                         │      │
+   │      │                         │      │
+   │   setReg(p)                    │      │
+   │      ▲                         │      │
+   │      │                         │      │
+   │      └◄──setRegSquash(p)───────┘      │
+   │         (squash recovery:             │
+   │          busy → ready reversal)       │
+   │                                        │
+   │  getReg→1         getReg→0            │
+   └──────────────────────────────────┘
 ```
+
+`setReg(p)` and `setRegSquash(p)` both originate at `busy(0)` and terminate at `ready(1)` (both are busy→ready transitions); `unsetReg(p)` is the only ready→busy transition. `setRegSquash` differs from `setReg` only in that it carries the same-cycle squash-recovery bypass (Section 4.4).
 
 ---
 
@@ -294,13 +307,13 @@ Per-entry state machine:
 | `NumRegClasses` | 8 | Int, Float, Vec, VecElem, VecPred, Mat, CC, Misc. |
 | `PhysRegIdWidth` | `ceil(log2(NumPhysRegs))` (8–10) | Bit width of the flat physical register index. |
 | `MaxRenameWidth` | 4–8 | Instructions renamed per cycle. |
-| `MaxDispatchWidth` | 4–8 | Instructions dispatched per cycle (IQ query bandwidth). |
+| `MaxDispatchWidth` | 4–8 | Instructions dispatched per cycle (no longer an SB read-port driver; `NumIQReadPorts = 0`). |
 | `wbWidth` | 4–8 | Writeback slots per cycle. |
 | `SquashWidth` | 1–8 | Instructions squashed per cycle. |
 | `MaxSrcRegs` | 3–4 (ISA-dependent) | Max source registers per instruction. |
 | `MaxDestRegs` | 2–4 (ISA-dependent; includes pinned dests) | Max destination registers per instruction. |
 | `NumRenameReadPorts` | `MaxRenameWidth × MaxSrcRegs` (+ WAW: `× MaxDestRegs` for ISAs with non-serializing misc) | Combinational read ports for Rename. |
-| `NumIQReadPorts` | `MaxDispatchWidth × MaxSrcRegs` (0 if Rename-initiated propagation is used) | Combinational read ports for IQ dispatch. |
+| `NumIQReadPorts` | `0` (IQ uses Rename-propagated `iqii_src_ready[]`; see IQ spec §2.10). The `MaxDispatchWidth × MaxSrcRegs` term is **not** instantiated. | Combinational read ports for IQ dispatch. |
 | `NumWritePorts` | 1 (after priority mux) | Single committed write port per entry; 3 input sources arbitrated. |
 
 **Storage size:** `NumPhysRegs` bits (≈ 32–84 bytes for typical configs). The Scoreboard is one of the smallest structures in the O3 pipeline. For `NumPhysRegs > 256`, a multi-ported register-file implementation is preferred over a flat flip-flop array; for ≤ 256, a flip-flop array with per-entry write-enable is adequate.

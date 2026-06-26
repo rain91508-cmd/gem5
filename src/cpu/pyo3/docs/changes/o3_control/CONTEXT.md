@@ -35,6 +35,42 @@
 
 - **Rename squash walk**: Push model — ROB pushes walked entries to Rename via the `rob_squash_walk` CalleeIfcCL. Rename does not initiate or poll the walk; it processes entries as they arrive.
 
+### O3C Review Resolutions (2026-06-25)
+
+Resolved during the O3 Control CL spec review (5 block specs: Commit, FreeList, ROB, RenameMap, Rename). See `adr/0001`–`adr/0004` for hard-to-reverse decisions and `2026-06-25-o3c-review-resolutions.md` for the full spec-change inventory.
+
+#### Ownership & Signal Sources
+- **`youngestSeqNum` ownership**: ROB owns `rob_youngest_seqnum[MaxThreads]` (single source of truth). Commit consumes it as an input (§1.2). The gem5 C++ has Commit owning it (because gem5's `getInsts()` is in Commit), but the CL model moves `getInsts()` out of Commit (direct Rename→ROB insert), so the ROB is the natural owner. Commit §2.1 `youngestSeqNum[tid]` row removed. See ADR 0001.
+- **`bc_used_rob` source**: Sourced from `rob_entries_changed[MaxThreads]` (ROB input). Commit's internal `changedROBNumEntries[tid]` is removed (gem5 artifact that becomes incomplete when `getInsts()` moves out of Commit).
+- **`bc_done_seqnum` consumers**: Broadcast to Fetch/BAC (redirect), IEW (store-commit trigger: advancement past a store's seqNum permits LSQ store writeback to memory), and Rename (history reclamation / checkpoint trimming).
+- **FIP clear-on-abort**: Commit autonomously clears `fip_fifo[tid]` when it initiates a superseding squash (Commit-owned buffer; Rename cannot clear it). Rename §3.8 updated to remove the "clear `freeingInProgress`" instruction; cross-references Commit §3.10.
+
+#### FIP Buffer & Walk Back-pressure
+- **FIP drain policy**: Strict priority — commit-time frees consume all `N_free` FreeList write slots; FIP drain fills leftover. FIP cannot starve (commit bounded by `commitWidth × MaxDestRegs`/cycle). Commit §3.10's imperative `MaxDestRegs` reservation is removed (downgraded to advisory). See ADR 0002.
+- **FIP buffer sizing**: `2 × SquashWidth × MaxDestRegs` (streaming-drain with back-pressure). Smaller than the previous `ROBSize × MaxDestRegs`. Commit §2.3 updated. See ADR 0002.
+- **Walk back-pressure**: `cmt_fip_full` (Commit → Rename) asserted when FIP FIFO cannot accept new entries. ROB §1.4 "must accept every beat" qualified with "unless `cmt_fip_full` is asserted." See ADR 0002.
+
+#### Checkpoint Conventions
+- **Checkpoint signal naming**: `_ckpt_` infix + `_done` verb across FreeList, RenameMap, Rename (matches gem5 ref + FreeList). RenameMap/Rename `rmap_checkpoint_*` → `rmap_ckpt_*`; `_save_ack` → `_save_done`; `_restore_ack` → `_restore_done`. FreeList unchanged.
+- **Checkpoint slot ID width**: `ceil(log2(NumCheckpoints))` (3 bits for N=8). Parameter name `NumCheckpoints` (rename `MaxCheckpoints` → `NumCheckpoints` in RenameMap/Rename). Drops the undefined `+1` sentinel.
+- **Checkpoint storage ownership**: Each block owns its own checkpoint state — FreeList stores `ckpt_head/tail/count`; RenameMap stores `ckpt_map` + `ckpt_seqNum` + `ckpt_tid` + `ckpt_valid`. Addressed by a common slot ID asserted atomically by Rename. RenameMap §3.4 `ckpt_freeList_head/tail/count` rows removed (duplicate).
+- **Checkpoint save atomicity**: Registered 1-cycle FreeList save (matches RenameMap registered save). Rename is stalled during the save cycle so both observe identical state. See ADR 0003.
+- **Checkpoint restore timing**: N+1 (1-cycle registered restore). Spec aligned to impl (Known Gap #21 resolved). Symmetric with the registered save decision.
+- **Checkpoint save trigger conditions**: Under-specified in CL specs (branch type, interval counter reset, slot-exhaustion policy). Deferred to RTL — CL model does not initiate checkpoints (Known Gap #17). Spec to note checkpoint as a deferred RTL feature with cross-reference to gem5 ref §2.9.
+
+#### Spec-vs-Impl Alignments
+- **ROB WB→commit latency**: 1-cycle (Pure Pending-Process Pattern). ROB spec §4.1 aligned to impl (already recorded in "Key Design Decisions" above). See ADR 0004.
+- **FreeList reset `tail[c]`**: `NumPhysRegs[c]` (matches write-then-advance push convention). Spec §4.5 fixed; impl also needs fix from `tail=0` to `NumPhysRegs[c]` (Known Gap #20 resolved).
+- **`fl_alloc_empty/count` width**: 8 bits / `NumRegClasses` (Misc slot 7 always-zero/always-false). Matches gem5 + Rename spec. FreeList spec §2.2 updated; Known Gap #19 (impl accessor-only) tracked separately.
+
+#### Cross-Block Signal Additions
+- **Missing ROB→Commit signals**: Added to Commit §1.2 — `rob_head_valid_per_thread[MaxThreads]`, `rob_head_ready_per_thread[MaxThreads]`, `rob_can_commit`, `rob_retire_count_actual`, `rob_entries_changed[MaxThreads]`, `rob_youngest_seqnum[MaxThreads]`, `rob_clear_can_commit_seqnum`. Aligns with ROB §1.6 and O3_Control §2.4.
+- **`cmt_fip_full`**: Added to Commit §1.5 (Commit → Rename output). Matches Rename §1.8.
+- **`rmap_set_thread`**: Added to RenameMap §2.1 request table. Matches Rename §1.3.
+- **`rmap_bypass_stall` + `rmap_free_entries`**: Added to Rename §1.3 consumed signals. Matches RenameMap §2.1.
+- **`N_squash` definition**: Fixed in Rename §1.3 to `RmapSquashWidth × MaxDestRegs` (was `SquashWidth × MaxDestRegs`). The `rob_squash_walk_*` signals use a separate `N_walk = SquashWidth × MaxDestRegs`.
+- **`rob_is_full`/`rob_is_empty` width**: Per-thread vector `[MaxThreads]` in ROB (matches O3_Control §2.4 + Commit §1.2); scalar projection `rob_is_full[rob_insert_thread]` documented in Rename §1.6.
+
 ### SMT Sharing Policies
 
 - **Dynamic** (default, `robPolicy = "Dynamic"`): All threads share the full ROB capacity. `maxEntries[tid] = ROBSize`. Free entries = `ROBSize - sum(count)`. Round-robin same-cycle arbitration with empty-thread priority (Spec Section 2.3).
@@ -160,7 +196,7 @@
 8. **PC advance** (Spec 3.4 step 8): Hardcoded +4 instead of real advancePC().
 9. **syscallRetryLatency** (Spec 3.6): Not used; single trapLatency only.
 10. **bc_serialize_after_active** (Spec 3.2 step 5): Never asserted (commented as simplified).
-11. **FIP min reservation** (Spec 3.10): No MaxDestRegs minimum reservation when budget is zero.
+11. **FIP min reservation** (Spec 3.10): No MaxDestRegs minimum reservation when budget is zero. **[RESOLVED 2026-06-25]**: Strict priority adopted (no reservation needed). Commit §3.10 to be updated to remove the imperative reservation (downgrade to advisory). See ADR 0002.
 12. **startupStage() broadcast** (Spec 8): Initial ROB state broadcast not performed.
 
 ### Rename Block
@@ -172,8 +208,8 @@
 17. **Checkpoint initiate by RenameCL** (Rename_Block_Spec 3.9): Optional. Sub-component support (RenameMapCL + FreeListCL) exists but RenameCL never initiates checkpoint save/restore (no branch/interval boundary detection).
 18. **Checkpoint metadata incomplete** (RenameMap_Block_Spec 3.4): `ckpt_seqNum`, `ckpt_tid`, `ckpt_valid` not stored per checkpoint slot.
 19. **`fl_alloc_count` not on response message** (FreeList_Block_Spec 2.2): Per-class free count available only via accessor, not as a combinational output signal.
-20. **Reset tail pointer** (FreeList_Block_Spec 4.5): Spec says `tail[c] = NumPhysRegs[c] - 1`. Implementation uses `tail[c] = 0`.
-21. **Checkpoint timing** (FreeList_Block_Spec 5.3): Spec says registers available at N+2. Implementation makes them available at N+1.
+20. **Reset tail pointer** (FreeList_Block_Spec 4.5): Spec says `tail[c] = NumPhysRegs[c] - 1`. Implementation uses `tail[c] = 0`. **[RESOLVED 2026-06-25]**: Spec to be fixed to `tail[c] = NumPhysRegs[c]` (matches write-then-advance push convention; verified against `free_list.hh:83 push()` + `regfile.cc:154 addRegs`). Impl also needs fix from `tail=0` to `NumPhysRegs[c]`.
+21. **Checkpoint timing** (FreeList_Block_Spec 5.3): Spec says registers available at N+2. Implementation makes them available at N+1. **[RESOLVED 2026-06-25]**: Spec aligned to N+1 (1-cycle registered restore, matches impl + registered-save atomicity decision in ADR 0003).
 22. **`bc_rename_serialize_stall` not produced** (Rename_Block_Spec 1.9): No separate signal distinguishes serialize stall from structural block.
 23. **Queue sizes not enforced** (Rename_Block_Spec 2.3): Python lists grow without bound; configured max sizes not checked for backpressure.
 24. **Class match invariant not enforced** (RenameMap_Block_Spec 8.1): No assertion that phys_reg.classValue() == arch_reg.classValue().
