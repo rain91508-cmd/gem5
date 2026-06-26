@@ -43,7 +43,7 @@ class TestConstructionAndReset:
 
     def test_reset_seqnums_zero(self):
         h, c, _, _, _, _ = make_commit()
-        assert c.get_youngest_seqnum(0) == 0
+        # youngest_seqnum is now ROB-owned (ADR 0001); only check committed
         assert c.get_last_committed_seqnum(0) == 0
 
     def test_reset_trap_flags(self):
@@ -632,3 +632,103 @@ class TestSMTArbitration:
         c.rob_resp(resp)
         h.sim_tick()
         assert c.get_selected_thread() == 1
+
+
+class TestADRCompliance:
+    """ADR 0001 (ROB owns youngest seqnum) and ADR 0002 (FIP FIFO sizing
+    and cmt_fip_full back-pressure). Also covers Spec Section 3.10
+    (FIP clear on superseding squash) and Section 3.9 (falling-edge
+    detection of iew_has_stores_to_wb).
+    """
+
+    def test_cmt_fip_full_when_fifo_full(self):
+        """ADR 0002: cmt_fip_full asserts when accepting a request would
+        fill the FIP FIFO. Config squash_width=1, max_dest_regs=1 →
+        depth = 2*SquashWidth*MaxDestRegs = 2.
+        """
+        h, c, _, _, _, _ = make_commit(squash_width=1, max_dest_regs=1)
+        # depth = 2 * 1 * 1 = 2
+        # Push 1 FIP entry (incoming_count=1). state_count=0, so
+        # cmt_fip_full = (0+1 >= 2) = False.
+        phys_reg = make_phys_reg(0, 5, 5)
+        fip_req = make_fip_write([True], [phys_reg], thread=0)
+        c.fip_write(fip_req)
+        h.sim_tick()
+        # FIP entry now in _next_; needs a 2nd tick for @update_ff to
+        # commit it to _state_ so that cmt_fip_full reads state_count=1.
+        h.sim_tick()
+        # Now state_count=1. Push 2nd FIP: cmt_fip_full = (1+1 >= 2) = True.
+        phys_reg2 = make_phys_reg(0, 6, 6)
+        fip_req2 = make_fip_write([True], [phys_reg2], thread=0)
+        resp = c.fip_write(fip_req2)
+        assert resp.cmt_fip_full == True
+
+    def test_cmt_fip_full_false_when_empty(self):
+        """ADR 0002: cmt_fip_full deasserts when FIFO has room. Push 1
+        entry to an empty FIFO (default depth=32); cmt_fip_full = False.
+        """
+        h, c, _, _, _, _ = make_commit()
+        # Default: squash_width=8, max_dest_regs=2 → depth = 32
+        phys_reg = make_phys_reg(0, 5, 5)
+        fip_req = make_fip_write([True], [phys_reg], thread=0)
+        resp = c.fip_write(fip_req)
+        # state_count=0, incoming_count=1, depth=32 → 0+1 < 32
+        assert resp.cmt_fip_full == False
+
+    def test_fip_fifo_depth_matches_spec(self):
+        """ADR 0002: FIP FIFO depth = 2 * SquashWidth * MaxDestRegs.
+        Config squash_width=4, max_dest_regs=2 → depth = 2*4*2 = 16.
+        """
+        h, c, _, _, _, _ = make_commit(squash_width=4, max_dest_regs=2)
+        assert c._cfg_fip_fifo_depth == 16
+
+    def test_fip_clear_on_superseding_squash(self):
+        """Spec Section 3.10: FIP FIFO is cleared when a squash is
+        initiated. Verifies the superseding-squash path: a FIP entry
+        pushed during ROBSquashing (drain skipped) is cleared by a
+        second squash.
+        """
+        h, c, _, _, _, _ = make_commit()
+        # Step 1: Push FIP entry (count=1 after tick).
+        phys_reg = make_phys_reg(0, 5, 5)
+        fip_req = make_fip_write([True], [phys_reg], thread=0)
+        c.fip_write(fip_req)
+        h.sim_tick()
+        assert c.get_fip_fifo_count(0) == 1
+        # Step 2: Trigger first IEW squash — clears FIP, enters ROBSquashing.
+        c.rob_resp(make_rob_resp(youngest_seqnum=[100]))
+        iew1 = make_iew_req(squash=True, tid=0, seqnum=50, next_pc=0x200)
+        c.iew_from(iew1)
+        h.sim_tick()
+        assert c.get_fip_fifo_count(0) == 0
+        # Step 3: Push FIP during ROBSquashing — drain is skipped, so the
+        # entry accumulates (count=1 after tick).
+        phys_reg2 = make_phys_reg(0, 6, 6)
+        fip_req2 = make_fip_write([True], [phys_reg2], thread=0)
+        c.fip_write(fip_req2)
+        h.sim_tick()
+        assert c.get_fip_fifo_count(0) == 1
+        # Step 4: Trigger second (superseding) squash — clears FIP again.
+        c.rob_resp(make_rob_resp(youngest_seqnum=[100]))
+        iew2 = make_iew_req(squash=True, tid=0, seqnum=40, next_pc=0x300)
+        c.iew_from(iew2)
+        h.sim_tick()
+        assert c.get_fip_fifo_count(0) == 0
+
+    def test_has_stores_to_wb_prev_falling_edge(self):
+        """Spec Section 3.9: iew_has_stores_to_wb is latched into
+        has_stores_to_wb_prev for falling-edge detection. After pushing
+        bc_in with stores=True, the prev latch is True for one cycle,
+        then False on the next cycle (falling edge).
+        """
+        h, c, _, _, _, _ = make_commit()
+        # Push bc_in with iew_has_stores_to_wb=True.
+        bc = make_bc_in(iew_has_stores_to_wb=[True])
+        c.backward_ctrl_in(bc)
+        h.sim_tick()
+        # After 1 tick: _next_has_stores_to_wb_prev[0] = True (latched
+        # from the pending bc_in during @update_once).
+        assert c.get_has_stores_to_wb_prev(0) == True
+        # Tick again with no new bc_in — prev latch falls to False.
+        h.sim_tick()
+        assert c.get_has_stores_to_wb_prev(0) == False

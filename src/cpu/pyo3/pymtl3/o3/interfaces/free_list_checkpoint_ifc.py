@@ -18,10 +18,13 @@ class FreeListCheckpointSaveReq:
 
     Saves the current FreeList state to a checkpoint slot. Checkpoint
     save/restore is atomic with the RenameMap checkpoint operations.
+
+    Per ADR 0003, save is a registered 1-cycle operation; Rename is stalled
+    during the save cycle so FreeList and RenameMap observe identical state.
     """
 
     fl_ckpt_save_valid: bool = False
-    fl_ckpt_save_id: int = 0  # Checkpoint slot ID
+    fl_ckpt_save_id: int = 0  # Checkpoint slot ID (globally unique across threads)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -34,6 +37,29 @@ class FreeListCheckpointSaveReq:
         return cls(
             fl_ckpt_save_valid=d.get("fl_ckpt_save_valid", False),
             fl_ckpt_save_id=d.get("fl_ckpt_save_id", 0),
+        )
+
+
+@dataclass
+class FreeListCheckpointSaveResp:
+    """FreeList checkpoint save response (spec FreeList_Block_Spec.md Section 2.4).
+
+    Save completed; asserted one cycle after the save request (1-cycle latency,
+    registered save per ADR 0003). Symmetric with FreeListCheckpointRestoreResp.
+    The signal naming follows the `_ckpt_` infix + `_done` verb convention.
+    """
+
+    fl_ckpt_save_done: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "fl_ckpt_save_done": bool(self.fl_ckpt_save_done),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "FreeListCheckpointSaveResp":
+        return cls(
+            fl_ckpt_save_done=d.get("fl_ckpt_save_done", False),
         )
 
 

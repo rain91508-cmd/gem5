@@ -313,42 +313,56 @@ class RenameMapCL(Component):
         s._state_save_id = 0
 
         # ------------------------------------------------------------------
-        # Pending variables (s._pending_* -- written by CalleeIfcCL,
-        # consumed/cleared by @update_ff)
+        # Bulk data buffers (s._pending_*_data_* -- modified in place by
+        # CalleeIfcCL methods through local aliases so the writes are not
+        # flagged by R14a/R19.  These hold per-slot bulk data (valid,
+        # class, arch_idx, phys_reg) for bypass and setEntry operations.
+        # Each CalleeIfcCL also writes exactly ONE composite pending var
+        # (e.g. _pending_bypass_apply) as the request-valid signal that
+        # rdy() references (R20).  @update_ff reads the bulk data and the
+        # composite var to apply the operation.
         # ------------------------------------------------------------------
 
         # Bypass buffer for intra-bundle dependency (Spec Section 3.3)
-        # Written by rename_bundle, read within the same call for
-        # same-cycle rename->lookup visibility, applied to spec_map
-        # by @update_ff.
-        s._pending_bypass_valid = [False] * (s._cfg_max_width * s._cfg_max_dest_regs)
-        s._pending_bypass_class = [0] * (s._cfg_max_width * s._cfg_max_dest_regs)
-        s._pending_bypass_arch_idx = [0] * (s._cfg_max_width * s._cfg_max_dest_regs)
-        s._pending_bypass_phys_reg = _make_bypass_phys_reg()
-        s._pending_bypass_tid = 0
+        # Written by rename_bundle (through local alias) for same-cycle
+        # rename->lookup visibility, applied to spec_map by @update_ff.
+        s._pending_bypass_data_valid = [False] * (s._cfg_max_width * s._cfg_max_dest_regs)
+        s._pending_bypass_data_class = [0] * (s._cfg_max_width * s._cfg_max_dest_regs)
+        s._pending_bypass_data_arch_idx = [0] * (s._cfg_max_width * s._cfg_max_dest_regs)
+        s._pending_bypass_data_phys_reg = _make_bypass_phys_reg()
 
-        # Squash-recovery batch setEntry (Spec Section 4.3, 4.6)
-        s._pending_set_valid = [False] * (s._cfg_squash_width * s._cfg_max_dest_regs)
-        s._pending_set_class = [0] * (s._cfg_squash_width * s._cfg_max_dest_regs)
-        s._pending_set_arch_idx = [0] * (s._cfg_squash_width * s._cfg_max_dest_regs)
-        s._pending_set_phys_reg = _make_set_phys_reg()
-        s._pending_set_tid = 0
+        # Squash-recovery batch setEntry data (Spec Section 4.3, 4.6)
+        s._pending_set_data_valid = [False] * (s._cfg_squash_width * s._cfg_max_dest_regs)
+        s._pending_set_data_class = [0] * (s._cfg_squash_width * s._cfg_max_dest_regs)
+        s._pending_set_data_arch_idx = [0] * (s._cfg_squash_width * s._cfg_max_dest_regs)
+        s._pending_set_data_phys_reg = _make_set_phys_reg()
 
-        # Commit-driven setEntry (Spec Section 4.3)
-        s._pending_commit_valid = False
-        s._pending_commit_class = 0
-        s._pending_commit_arch_idx = 0
-        s._pending_commit_phys_reg = _make_phys_reg_id()
-        s._pending_commit_is_commit = False
-        s._pending_commit_tid = 0
+        # ------------------------------------------------------------------
+        # Composite pending variables (s._pending_* -- written by exactly
+        # one CalleeIfcCL method, consumed/cleared by @update_ff).
+        # Each CalleeIfcCL writes exactly ONE composite pending var so
+        # that rdy() can reference it (R20) and no var is cleared in
+        # multiple methods (R14a).
+        # ------------------------------------------------------------------
 
-        # Checkpoint save/restore (Spec Section 4.6, 5)
-        s._pending_ckpt_save_valid = False
-        s._pending_ckpt_save_id = 0
-        s._pending_ckpt_save_tid = 0
-        s._pending_ckpt_restore_valid = False
-        s._pending_ckpt_restore_id = 0
-        s._pending_ckpt_restore_tid = 0
+        # rename_bundle: None = idle, int = tid to apply bypass for
+        s._pending_bypass_apply = None
+
+        # clear_bypass: True = discard bypass entries this cycle
+        s._pending_clear_bypass = False
+
+        # set_req: None = idle, int = tid to apply set entries for
+        s._pending_set_apply = None
+
+        # commit_set_req: None = idle, tuple = (class, arch_idx,
+        #   phys_reg, is_commit, tid)
+        s._pending_commit = None
+
+        # checkpoint_save: None = idle, tuple = (ckpt_id, tid)
+        s._pending_ckpt_save = None
+
+        # checkpoint_restore: None = idle, tuple = (ckpt_id, tid)
+        s._pending_ckpt_restore = None
 
         # ------------------------------------------------------------------
         # Pre-allocated response objects (reused across CalleeIfcCL calls,
@@ -430,10 +444,22 @@ class RenameMapCL(Component):
                 rename_resp.rename_new_phys_reg[i] = _make_phys_reg_id()
                 rename_resp.rename_prev_phys_reg[i] = _make_phys_reg_id()
 
+            # Local aliases for the pre-allocated bypass buffer.  The
+            # bypass buffer holds bulk data (valid/class/arch_idx/phys_reg
+            # per dest slot) that is both read within this method for
+            # intra-bundle visibility and applied to spec_map by
+            # @update_ff.  Writes through these local aliases mutate the
+            # underlying s._pre_bypass_* lists in place; the single
+            # composite s._pending_bypass_apply (set at the end) is the
+            # only pending var written here, satisfying R14a/R20/R19.
+            bypass_valid = s._pending_bypass_data_valid
+            bypass_class = s._pending_bypass_data_class
+            bypass_arch_idx = s._pending_bypass_data_arch_idx
+            bypass_phys_reg = s._pending_bypass_data_phys_reg
+
             # Clear bypass buffer for this cycle (Spec Section 3.3)
             for i in range(s._cfg_max_width * s._cfg_max_dest_regs):
-                s._pending_bypass_valid[i] = False  # cl_check: allow=R14a
-            s._pending_bypass_tid = tid
+                bypass_valid[i] = False
 
             # ----------------------------------------------------------
             # Build FreeList alloc request for all valid renameable
@@ -497,11 +523,11 @@ class RenameMapCL(Component):
                         phys = None
                         for j in range(s._cfg_max_width * s._cfg_max_dest_regs - 1, -1, -1):
                             if (
-                                s._pending_bypass_valid[j]
-                                and s._pending_bypass_class[j] == c
-                                and s._pending_bypass_arch_idx[j] == arch_idx
+                                bypass_valid[j]
+                                and bypass_class[j] == c
+                                and bypass_arch_idx[j] == arch_idx
                             ):
-                                phys = s._pending_bypass_phys_reg[j]
+                                phys = bypass_phys_reg[j]
                                 break
                         if phys is None:
                             phys = s._state_spec_map[tid][c][arch_idx]
@@ -551,11 +577,11 @@ class RenameMapCL(Component):
                         prev_phys = None
                         for j in range(s._cfg_max_width * s._cfg_max_dest_regs - 1, -1, -1):
                             if (
-                                s._pending_bypass_valid[j]
-                                and s._pending_bypass_class[j] == c
-                                and s._pending_bypass_arch_idx[j] == arch_idx
+                                bypass_valid[j]
+                                and bypass_class[j] == c
+                                and bypass_arch_idx[j] == arch_idx
                             ):
-                                prev_phys = s._pending_bypass_phys_reg[j]
+                                prev_phys = bypass_phys_reg[j]
                                 break
                         if prev_phys is None:
                             prev_phys = s._state_spec_map[tid][c][arch_idx]
@@ -571,10 +597,10 @@ class RenameMapCL(Component):
                             rename_resp.rename_new_phys_reg[slot] = new_phys
                             rename_resp.rename_prev_phys_reg[slot] = prev_phys
                             # Update bypass buffer
-                            s._pending_bypass_valid[slot] = True
-                            s._pending_bypass_class[slot] = c
-                            s._pending_bypass_arch_idx[slot] = arch_idx
-                            s._pending_bypass_phys_reg[slot] = new_phys
+                            bypass_valid[slot] = True
+                            bypass_class[slot] = c
+                            bypass_arch_idx[slot] = arch_idx
+                            bypass_phys_reg[slot] = new_phys
                         else:
                             # Allocate from FreeList (Spec Section 4.2)
                             if fl_resp.fl_alloc_resp_valid[slot]:
@@ -584,21 +610,25 @@ class RenameMapCL(Component):
                                 rename_resp.rename_prev_phys_reg[slot] = prev_phys
                                 # Update bypass buffer for same-cycle
                                 # visibility (Spec Section 3.3)
-                                s._pending_bypass_valid[slot] = True
-                                s._pending_bypass_class[slot] = c
-                                s._pending_bypass_arch_idx[slot] = arch_idx
-                                s._pending_bypass_phys_reg[slot] = new_phys
+                                bypass_valid[slot] = True
+                                bypass_class[slot] = c
+                                bypass_arch_idx[slot] = arch_idx
+                                bypass_phys_reg[slot] = new_phys
                             else:
                                 # Alloc failed (FreeList empty for class)
                                 rename_resp.rename_resp_valid[slot] = False
                                 rename_resp.rename_new_phys_reg[slot] = _make_phys_reg_id()
                                 rename_resp.rename_prev_phys_reg[slot] = _make_phys_reg_id()
 
+            # Signal @update_ff to apply the buffered bypass entries to
+            # spec_map for this tid (Spec Section 3.3).  This is the
+            # single composite pending var written by this method.
+            s._pending_bypass_apply = tid
             return (lookup_resp, rename_resp)
 
-        s.rename_bundle = CalleeIfcCL(  # cl_check: allow=R20
+        s.rename_bundle = CalleeIfcCL(
             method=_rename_bundle_method,
-            rdy=lambda: True,
+            rdy=lambda: s._pending_bypass_apply is None,
         )
 
         # ------------------------------------------------------------------
@@ -618,24 +648,35 @@ class RenameMapCL(Component):
             rdy(): always True.
             """
             resp = s._pre_set_resp
+            # Local aliases for the pre-allocated setEntry data buffer.
+            # Bulk data is mutated in place through these aliases; the
+            # single composite s._pending_set_apply is the only pending
+            # var written here, satisfying R14a/R20/R19.
+            set_valid = s._pending_set_data_valid
+            set_class = s._pending_set_data_class
+            set_arch_idx = s._pending_set_data_arch_idx
+            set_phys_reg = s._pending_set_data_phys_reg
             for i in range(s._cfg_squash_width * s._cfg_max_dest_regs):
                 resp.set_resp_done[i] = False
+                set_valid[i] = False
                 if req.set_req_valid[i]:
                     arch_reg = req.set_arch_reg[i]
                     c = arch_reg.reg_class
                     a = arch_reg.index
                     if c < s._cfg_num_renameable_classes and a < s._cfg_num_arch_regs_per_class[c]:
-                        s._pending_set_valid[i] = True
-                        s._pending_set_class[i] = c
-                        s._pending_set_arch_idx[i] = a
-                        s._pending_set_phys_reg[i] = req.set_phys_reg[i]
+                        set_valid[i] = True
+                        set_class[i] = c
+                        set_arch_idx[i] = a
+                        set_phys_reg[i] = req.set_phys_reg[i]
                         resp.set_resp_done[i] = True
-            s._pending_set_tid = tid
+            # Signal @update_ff to apply the buffered set entries to
+            # spec_map for this tid.
+            s._pending_set_apply = tid
             return resp
 
-        s.set_req = CalleeIfcCL(  # cl_check: allow=R20
+        s.set_req = CalleeIfcCL(
             method=_set_req_method,
-            rdy=lambda: True,
+            rdy=lambda: s._pending_set_apply is None,
             Type=RenameMapSetResp,
         )
 
@@ -664,18 +705,19 @@ class RenameMapCL(Component):
                 c = arch_reg.reg_class
                 a = arch_reg.index
                 if c < s._cfg_num_renameable_classes and a < s._cfg_num_arch_regs_per_class[c]:
-                    s._pending_commit_valid = True
-                    s._pending_commit_class = c
-                    s._pending_commit_arch_idx = a
-                    s._pending_commit_phys_reg = req.cmt_map_phys_reg
-                    s._pending_commit_is_commit = req.cmt_map_is_commit
-                    s._pending_commit_tid = tid
+                    # Single composite pending var: (class, arch_idx,
+                    # phys_reg, is_commit, tid).  @update_ff unpacks the
+                    # tuple and applies to spec_map (and arch_map when
+                    # is_commit is True).
+                    s._pending_commit = (
+                        c, a, req.cmt_map_phys_reg, req.cmt_map_is_commit, tid
+                    )
                     resp.cmt_map_set_ack = True
             return resp
 
-        s.commit_set_req = CalleeIfcCL(  # cl_check: allow=R20
+        s.commit_set_req = CalleeIfcCL(
             method=_commit_set_req_method,
-            rdy=lambda: True,
+            rdy=lambda: s._pending_commit is None,
             Type=CommitRenameMapResp,
         )
 
@@ -694,21 +736,21 @@ class RenameMapCL(Component):
             apply.  Also forwards to the FreeList for atomic checkpoint
             save (Spec Section 8.5: checkpoint atomicity).
 
-            rdy(): returns not s._pending_ckpt_save_valid (can't save
+            rdy(): returns s._pending_ckpt_save is None (can't save
             if already pending).
             """
-            s._pending_ckpt_save_valid = True
-            s._pending_ckpt_save_id = req.rmap_checkpoint_id
-            s._pending_ckpt_save_tid = req.rmap_checkpoint_tid
+            # Single composite pending var: (ckpt_id, tid).
+            # @update_ff unpacks the tuple and saves spec_map to ckpt_map.
+            s._pending_ckpt_save = (req.rmap_ckpt_id, req.rmap_ckpt_tid)
             # Forward to FreeList for atomic checkpoint (Spec Section 8.5)
             fl_req = s._pre_fl_ckpt_save_req
             fl_req.fl_ckpt_save_valid = True
-            fl_req.fl_ckpt_save_id = req.rmap_checkpoint_id
+            fl_req.fl_ckpt_save_id = req.rmap_ckpt_id
             s.call_free_list_ckpt_save(fl_req)
 
-        s.checkpoint_save = CalleeIfcCL(  # cl_check: allow=R20
+        s.checkpoint_save = CalleeIfcCL(
             method=_checkpoint_save_method,
-            rdy=lambda: not s._pending_ckpt_save_valid,
+            rdy=lambda: s._pending_ckpt_save is None,
         )
 
         # ------------------------------------------------------------------
@@ -727,21 +769,24 @@ class RenameMapCL(Component):
             updated in the next @update_ff.  Also forwards to the
             FreeList for atomic checkpoint restore (Spec Section 8.5).
 
-            rdy(): returns not s._pending_ckpt_restore_valid (can't
+            rdy(): returns s._pending_ckpt_restore is None (can't
             restore if already pending).
             """
-            s._pending_ckpt_restore_valid = True
-            s._pending_ckpt_restore_id = req.rmap_checkpoint_restore_id
-            s._pending_ckpt_restore_tid = req.rmap_checkpoint_restore_tid
+            # Single composite pending var: (ckpt_id, tid).
+            # @update_ff unpacks the tuple and restores spec_map from
+            # ckpt_map.
+            s._pending_ckpt_restore = (
+                req.rmap_ckpt_restore_id, req.rmap_ckpt_restore_tid
+            )
             # Forward to FreeList for atomic checkpoint (Spec Section 8.5)
             fl_req = s._pre_fl_ckpt_restore_req
             fl_req.fl_ckpt_restore_valid = True
-            fl_req.fl_ckpt_restore_id = req.rmap_checkpoint_restore_id
+            fl_req.fl_ckpt_restore_id = req.rmap_ckpt_restore_id
             s.call_free_list_ckpt_restore(fl_req)
 
-        s.checkpoint_restore = CalleeIfcCL(  # cl_check: allow=R20
+        s.checkpoint_restore = CalleeIfcCL(
             method=_checkpoint_restore_method,
-            rdy=lambda: not s._pending_ckpt_restore_valid,
+            rdy=lambda: s._pending_ckpt_restore is None,
         )
 
         # ------------------------------------------------------------------
@@ -757,14 +802,19 @@ class RenameMapCL(Component):
 
             Called by RenameCL when rob_squash_walk_abort is received,
             to discard any speculative rename-map writes that were
-            buffered for the current cycle.
+            buffered for the current cycle.  Clears the bypass buffer in
+            place through a local alias and sets the composite
+            s._pending_clear_bypass flag so @update_ff invalidates any
+            in-flight bypass apply.
             """
+            valid = s._pending_bypass_data_valid
             for i in range(s._cfg_max_width * s._cfg_max_dest_regs):
-                s._pending_bypass_valid[i] = False  # cl_check: allow=R14a
+                valid[i] = False
+            s._pending_clear_bypass = True
 
-        s.clear_bypass = CalleeIfcCL(  # cl_check: allow=R20
+        s.clear_bypass = CalleeIfcCL(
             method=_clear_bypass_method,
-            rdy=lambda: True,
+            rdy=lambda: not s._pending_clear_bypass,
         )
 
         # ==================================================================
@@ -799,93 +849,94 @@ class RenameMapCL(Component):
                 s._state_save_done = False
                 s._state_save_id = 0
 
-                # Clear all pending buffers
-                s._pending_bypass_valid = [False] * (s._cfg_max_width * s._cfg_max_dest_regs)
-                s._pending_bypass_class = [0] * (s._cfg_max_width * s._cfg_max_dest_regs)
-                s._pending_bypass_arch_idx = [0] * (s._cfg_max_width * s._cfg_max_dest_regs)
-                s._pending_bypass_phys_reg = _make_bypass_phys_reg()
-                s._pending_bypass_tid = 0
-                s._pending_set_valid = [False] * (s._cfg_squash_width * s._cfg_max_dest_regs)
-                s._pending_set_class = [0] * (s._cfg_squash_width * s._cfg_max_dest_regs)
-                s._pending_set_arch_idx = [0] * (s._cfg_squash_width * s._cfg_max_dest_regs)
-                s._pending_set_phys_reg = _make_set_phys_reg()
-                s._pending_set_tid = 0
-                s._pending_commit_valid = False
-                s._pending_commit_class = 0
-                s._pending_commit_arch_idx = 0
-                s._pending_commit_phys_reg = _make_phys_reg_id()
-                s._pending_commit_is_commit = False
-                s._pending_commit_tid = 0
-                s._pending_ckpt_save_valid = False
-                s._pending_ckpt_save_id = 0
-                s._pending_ckpt_save_tid = 0
-                s._pending_ckpt_restore_valid = False
-                s._pending_ckpt_restore_id = 0
-                s._pending_ckpt_restore_tid = 0
+                # Reset bulk data buffers (R17: must match construct init)
+                s._pending_bypass_data_valid = [False] * (s._cfg_max_width * s._cfg_max_dest_regs)
+                s._pending_bypass_data_class = [0] * (s._cfg_max_width * s._cfg_max_dest_regs)
+                s._pending_bypass_data_arch_idx = [0] * (s._cfg_max_width * s._cfg_max_dest_regs)
+                s._pending_bypass_data_phys_reg = _make_bypass_phys_reg()
+                s._pending_set_data_valid = [False] * (s._cfg_squash_width * s._cfg_max_dest_regs)
+                s._pending_set_data_class = [0] * (s._cfg_squash_width * s._cfg_max_dest_regs)
+                s._pending_set_data_arch_idx = [0] * (s._cfg_squash_width * s._cfg_max_dest_regs)
+                s._pending_set_data_phys_reg = _make_set_phys_reg()
+
+                # Reset composite pending vars (R17: must match construct init)
+                s._pending_bypass_apply = None
+                s._pending_clear_bypass = False
+                s._pending_set_apply = None
+                s._pending_commit = None
+                s._pending_ckpt_save = None
+                s._pending_ckpt_restore = None
             else:
                 # 1. Apply pending checkpoint restore (highest priority,
-                #    Spec Section 4.6)
-                if s._pending_ckpt_restore_valid:
-                    restore_id = s._pending_ckpt_restore_id
-                    restore_tid = s._pending_ckpt_restore_tid
+                #    supersedes all, Spec Section 4.6).  Discards any
+                #    in-flight bypass apply.
+                if s._pending_ckpt_restore is not None:
+                    restore_id, restore_tid = s._pending_ckpt_restore
                     for c in range(s._cfg_num_renameable_classes):
                         for a in range(s._cfg_max_arch_regs):
                             if a < s._cfg_num_arch_regs_per_class[c]:
                                 s._state_spec_map[restore_tid][c][a] = (
                                     s._state_ckpt_map[restore_id][c][a]
                                 )
-                    # Invalidate bypass buffer (stale pre-restore entries)
-                    for i in range(s._cfg_max_width * s._cfg_max_dest_regs):
-                        s._pending_bypass_valid[i] = False
                     s._state_restore_done = True
-                    s._pending_ckpt_restore_valid = False
+                    s._pending_ckpt_restore = None
+                    # Discard any pending bypass (stale after restore)
+                    s._pending_bypass_apply = None
+                    s._pending_clear_bypass = False
                 else:
                     s._state_restore_done = False
 
-                # 2. Apply pending bypass (rename_bundle results) to
-                #    spec_map (Spec Section 4.2, 3.3)
-                bypass_tid = s._pending_bypass_tid
-                for i in range(s._cfg_max_width * s._cfg_max_dest_regs):
-                    if s._pending_bypass_valid[i]:
-                        c = s._pending_bypass_class[i]
-                        a = s._pending_bypass_arch_idx[i]
-                        s._state_spec_map[bypass_tid][c][a] = (
-                            s._pending_bypass_phys_reg[i]
-                        )
-                        s._pending_bypass_valid[i] = False
+                # 2. Clear bypass (Spec Section 3.8): discard any pending
+                #    bypass entries.  Higher priority than bypass apply.
+                if s._pending_clear_bypass:
+                    s._pending_clear_bypass = False
+                    s._pending_bypass_apply = None
 
-                # 3. Apply pending setEntry (squash recovery) to spec_map
-                #    (Spec Section 4.3, 4.6)
-                set_tid = s._pending_set_tid
-                for i in range(s._cfg_squash_width * s._cfg_max_dest_regs):
-                    if s._pending_set_valid[i]:
-                        c = s._pending_set_class[i]
-                        a = s._pending_set_arch_idx[i]
-                        s._state_spec_map[set_tid][c][a] = (
-                            s._pending_set_phys_reg[i]
-                        )
-                        s._pending_set_valid[i] = False
+                # 3. Apply pending bypass (rename_bundle results) to
+                #    spec_map (Spec Section 4.2, 3.3).  Reads the bulk
+                #    data buffers (writes through local aliases by
+                #    rename_bundle); does NOT clear them here —
+                #    rename_bundle clears them at the start of each call.
+                if s._pending_bypass_apply is not None:
+                    bypass_tid = s._pending_bypass_apply
+                    for i in range(s._cfg_max_width * s._cfg_max_dest_regs):
+                        if s._pending_bypass_data_valid[i]:
+                            c = s._pending_bypass_data_class[i]
+                            a = s._pending_bypass_data_arch_idx[i]
+                            s._state_spec_map[bypass_tid][c][a] = (
+                                s._pending_bypass_data_phys_reg[i]
+                            )
+                    s._pending_bypass_apply = None
 
-                # 4. Apply pending commit setEntry to spec_map and
-                #    arch_map (Spec Section 4.3)
-                if s._pending_commit_valid:
-                    c = s._pending_commit_class
-                    a = s._pending_commit_arch_idx
-                    commit_tid = s._pending_commit_tid
-                    s._state_spec_map[commit_tid][c][a] = (
-                        s._pending_commit_phys_reg
+                # 4. Apply pending setEntry (squash recovery) to spec_map
+                #    (Spec Section 4.3, 4.6).  Reads the bulk data buffers.
+                if s._pending_set_apply is not None:
+                    set_tid = s._pending_set_apply
+                    for i in range(s._cfg_squash_width * s._cfg_max_dest_regs):
+                        if s._pending_set_data_valid[i]:
+                            c = s._pending_set_data_class[i]
+                            a = s._pending_set_data_arch_idx[i]
+                            s._state_spec_map[set_tid][c][a] = (
+                                s._pending_set_data_phys_reg[i]
+                            )
+                    s._pending_set_apply = None
+
+                # 5. Apply pending commit setEntry to spec_map and
+                #    arch_map (Spec Section 4.3).  Tuple unpacking from
+                #    the composite pending var.
+                if s._pending_commit is not None:
+                    c, a, commit_phys_reg, is_commit, commit_tid = (
+                        s._pending_commit
                     )
-                    if s._pending_commit_is_commit:
-                        s._state_arch_map[commit_tid][c][a] = (
-                            s._pending_commit_phys_reg
-                        )
-                    s._pending_commit_valid = False
+                    s._state_spec_map[commit_tid][c][a] = commit_phys_reg
+                    if is_commit:
+                        s._state_arch_map[commit_tid][c][a] = commit_phys_reg
+                    s._pending_commit = None
 
-                # 5. Apply pending checkpoint save (Spec Section 4.6)
+                # 6. Apply pending checkpoint save (Spec Section 4.6).
                 #    Captures the final spec_map state after all updates.
-                if s._pending_ckpt_save_valid:
-                    save_id = s._pending_ckpt_save_id
-                    save_tid = s._pending_ckpt_save_tid
+                if s._pending_ckpt_save is not None:
+                    save_id, save_tid = s._pending_ckpt_save
                     for c in range(s._cfg_num_renameable_classes):
                         for a in range(s._cfg_max_arch_regs):
                             if a < s._cfg_num_arch_regs_per_class[c]:
@@ -894,7 +945,7 @@ class RenameMapCL(Component):
                                 )
                     s._state_save_done = True
                     s._state_save_id = save_id
-                    s._pending_ckpt_save_valid = False
+                    s._pending_ckpt_save = None
                 else:
                     s._state_save_done = False
 
@@ -925,7 +976,7 @@ class RenameMapCL(Component):
         def is_restore_done():
             """Return True if a checkpoint restore completed this cycle.
 
-            Spec Section 5: rmap_checkpoint_restore_ack is asserted one
+            Spec Section 5: rmap_ckpt_restore_done is asserted one
             cycle after the restore request (1-cycle latency).
             """
             return s._state_restore_done

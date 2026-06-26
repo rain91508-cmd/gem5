@@ -41,6 +41,10 @@ class CommitToROBReq:
     rob_clear_can_commit_req: bool = False
     rob_clear_can_commit_thread: int = 0
     rob_clear_can_commit_seqnum: int = 0
+    # Commit-driven per-thread "thread is exiting" flag (Spec Section 1.5/3.5)
+    bc_thread_exiting: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxThreads
+    )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -61,6 +65,7 @@ class CommitToROBReq:
             "rob_clear_can_commit_seqnum": _u48(
                 self.rob_clear_can_commit_seqnum
             ),
+            "bc_thread_exiting": [bool(v) for v in self.bc_thread_exiting],
         }
 
     @classmethod
@@ -85,6 +90,9 @@ class CommitToROBReq:
             ),
             rob_clear_can_commit_seqnum=d.get(
                 "rob_clear_can_commit_seqnum", 0
+            ),
+            bc_thread_exiting=d.get(
+                "bc_thread_exiting", [False] * P.MaxThreads
             ),
         )
 

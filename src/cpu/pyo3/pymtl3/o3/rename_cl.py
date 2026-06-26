@@ -159,6 +159,7 @@ class RenameCL(Component):
         cfg_insts_buf_size=16,
         cfg_decode_to_rename_delay=1,
         cfg_decode_width=P.MaxWidth,
+        cfg_comb_occupancy_readback=True,
     ):
         # ------------------------------------------------------------------
         # Config parameters (s._cfg_*)
@@ -174,6 +175,11 @@ class RenameCL(Component):
         s._cfg_sq_size = cfg_sq_size
         s._cfg_squash_width = cfg_squash_width
         s._cfg_max_width = P.MaxWidth
+        # Spec Section 7: CombinationalOccupancyReadback parameter.
+        # When true (default), backward bus provides same-cycle occupancy
+        # readback with write-bypass; shadow counters unused.
+        # When false, Rename maintains shadow counters and cached state.
+        s._cfg_comb_occupancy_readback = cfg_comb_occupancy_readback
 
         if cfg_num_phys_regs_per_class is None:
             cfg_num_phys_regs_per_class = [
@@ -259,6 +265,23 @@ class RenameCL(Component):
         s._state_insts = _make_empty_lists()
         s._state_skid_buffer = _make_empty_lists()
 
+        # Shadow counters and cached state (Spec Section 2.1).
+        # Used only when CombinationalOccupancyReadback == false.
+        # When true (default), bc_free_*_entries are used directly.
+        s._state_insts_in_progress = [0] * s._cfg_max_threads
+        s._state_loads_in_progress = [0] * s._cfg_max_threads
+        s._state_stores_in_progress = [0] * s._cfg_max_threads
+        s._state_free_entries_rob = [0] * s._cfg_max_threads
+        s._state_free_entries_iq = [0] * s._cfg_max_threads
+        s._state_free_entries_lq = [0] * s._cfg_max_threads
+        s._state_free_entries_sq = [0] * s._cfg_max_threads
+        s._state_empty_rob = [False] * s._cfg_max_threads
+
+        # FIP back-pressure flag (Spec Section 1.8, ADR 0002).
+        # Cached cmt_fip_full from the FIP write response; when true,
+        # the squash walk is stalled.
+        s._state_fip_full = [False] * s._cfg_max_threads
+
         # Global state (Spec Section 2.2)
         s._state_rr_ptr = 0
         s._state_wrote_to_time_buffer = False
@@ -304,6 +327,10 @@ class RenameCL(Component):
         s._next_wrote_to_time_buffer = False
         s._next_bc_rename_block = [False] * s._cfg_max_threads
         s._next_bc_rename_unblock = [False] * s._cfg_max_threads
+
+        # Next-state wire for FIP back-pressure flag (Spec Section 1.8).
+        # Written by @update_once (up_rename), committed by @update_ff.
+        s._next_fip_full = [False] * s._cfg_max_threads
 
         # CallerIfcCL request buffer for rename_to_iew
         s._next_caller_rename_to_iew_req = None
@@ -658,9 +685,15 @@ class RenameCL(Component):
             # Call rename_map.set_req (via CallerIfcCL //= rename_map.set_req)
             s.call_rename_map_set(set_req, tid)
 
-            # Call cmt_fip_write (external CallerIfcCL)
+            # Call cmt_fip_write (external CallerIfcCL).
+            # Capture cmt_fip_full response for walk back-pressure
+            # (Spec Section 1.8, ADR 0002).
+            fip_full = False
             if s.cmt_fip_write.rdy.method is not None and s.cmt_fip_write.rdy():
-                s.cmt_fip_write(cmt_fip_req)
+                fip_resp = s.cmt_fip_write(cmt_fip_req)
+                if fip_resp is not None:
+                    fip_full = fip_resp.cmt_fip_full
+            s._next_fip_full[tid] = fip_full
 
             # Call sb_set (external CallerIfcCL)
             if s.sb_set.rdy.method is not None and s.sb_set.rdy():
@@ -697,6 +730,9 @@ class RenameCL(Component):
                 s._next_resume_unblocking[tid] = s._state_resume_unblocking[tid]
                 s._next_bc_rename_block[tid] = False
                 s._next_bc_rename_unblock[tid] = False
+                # Default: carry forward the FIP full flag; will be
+                # overwritten by _process_squash_walk if a walk is processed.
+                s._next_fip_full[tid] = s._state_fip_full[tid]
 
                 # Reset pending queue operations
                 s._pending_insts_push[tid] = []
@@ -748,6 +784,10 @@ class RenameCL(Component):
                         # Clear queues (Spec Section 3.8 step 4)
                         _insts_flush(tid)
                         _skid_flush(tid)
+
+                        # Clear FIP back-pressure flag for the new squash
+                        # (Spec Section 3.8, 1.8)
+                        s._next_fip_full[tid] = False
 
                         s._next_wrote_to_time_buffer = True
 
@@ -811,6 +851,16 @@ class RenameCL(Component):
                 # --- Squashing (Spec Section 3.8) ---
                 if status == RenameStatus.Squashing:
                     walk = s._pending_walk if s._pending_walk_valid else None
+
+                    # FIP back-pressure (Spec Section 1.8, ADR 0002):
+                    # If the FIP buffer is full, stall the walk — do not
+                    # process the pending beat this cycle (keep it for the
+                    # next cycle when FIP has drained). The rob_squash_walk
+                    # callee rdy stays False while pending_walk_valid is
+                    # True, naturally back-pressuring the ROB.
+                    if walk is not None and s._state_fip_full[tid]:
+                        continue
+
                     s._pending_walk = None
                     s._pending_walk_valid = False
                     if walk is not None:
@@ -821,7 +871,9 @@ class RenameCL(Component):
                             # write buffer (Spec Section 3.8)
                             s.call_rename_map_clear_bypass()
                             # NOTE: freeingInProgress entries accumulated for
-                            # this thread are cleared externally by Commit.
+                            # this thread are cleared externally by Commit
+                            # (Commit spec Section 3.10); Rename does not
+                            # clear them.
                         if walk.rob_squash_walk_done:
                             # Transition based on resume flags
                             # (Spec Section 3.8, 6.3)
@@ -1258,6 +1310,20 @@ class RenameCL(Component):
                 s._state_insts = _make_empty_lists()
                 s._state_skid_buffer = _make_empty_lists()
 
+                # Reset shadow counters and cached state (Spec Section 6.4).
+                # Used only when CombinationalOccupancyReadback == false.
+                s._state_insts_in_progress = [0] * s._cfg_max_threads
+                s._state_loads_in_progress = [0] * s._cfg_max_threads
+                s._state_stores_in_progress = [0] * s._cfg_max_threads
+                s._state_free_entries_rob = [0] * s._cfg_max_threads
+                s._state_free_entries_iq = [0] * s._cfg_max_threads
+                s._state_free_entries_lq = [0] * s._cfg_max_threads
+                s._state_free_entries_sq = [0] * s._cfg_max_threads
+                s._state_empty_rob = [False] * s._cfg_max_threads
+
+                # Reset FIP back-pressure flag (Spec Section 6.4)
+                s._state_fip_full = [False] * s._cfg_max_threads
+
                 # Reset pending queue operations
                 s._pending_insts_push = _make_empty_lists()
                 s._pending_insts_pop_count = [0] * s._cfg_max_threads
@@ -1274,6 +1340,7 @@ class RenameCL(Component):
                 s._next_resume_unblocking = [False] * s._cfg_max_threads
                 s._next_bc_rename_block = [False] * s._cfg_max_threads
                 s._next_bc_rename_unblock = [False] * s._cfg_max_threads
+                s._next_fip_full = [False] * s._cfg_max_threads
 
                 # Reset global state
                 s._state_rr_ptr = 0
@@ -1303,6 +1370,8 @@ class RenameCL(Component):
                     s._state_resume_unblocking[tid] = (
                         s._next_resume_unblocking[tid]
                     )
+                    # Commit FIP back-pressure flag (Spec Section 1.8)
+                    s._state_fip_full[tid] = s._next_fip_full[tid]
                 s._state_rr_ptr = s._next_rr_ptr
                 s._state_wrote_to_time_buffer = s._next_wrote_to_time_buffer
 
@@ -1427,6 +1496,22 @@ class RenameCL(Component):
             return s._state_squash_seqnum[tid]
 
         s.get_squash_seqnum = get_squash_seqnum
+
+        def get_fip_full(tid):
+            """Get the cached FIP back-pressure flag for thread
+            (Spec Section 1.8, ADR 0002). Returns True if the FIP buffer
+            was full after the last squash-walk beat write."""
+            return s._state_fip_full[tid]
+
+        s.get_fip_full = get_fip_full
+
+        def get_comb_occupancy_readback():
+            """Get the CombinationalOccupancyReadback config parameter
+            (Spec Section 7). When True, backward bus provides same-cycle
+            occupancy readback; shadow counters are unused."""
+            return s._cfg_comb_occupancy_readback
+
+        s.get_comb_occupancy_readback = get_comb_occupancy_readback
 
         def get_rename_map():
             """Get the internal RenameMapCL sub-component."""

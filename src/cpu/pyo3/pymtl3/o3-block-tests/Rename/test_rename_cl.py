@@ -9,6 +9,9 @@ Test classes:
   - TestBlockUnblock: FreeList empty → block, refill → unblock
   - TestSquashRecovery: squash signal → clear queues → walk → resume
   - TestSkidBuffer: instructions captured while blocked
+  - TestCombinationalOccupancyReadback: CombinationalOccupancyReadback param (Spec 7)
+  - TestFIPBackPressure: FIP buffer back-pressure via cmt_fip_full (Spec 1.8, ADR 0002)
+  - TestShadowCounters: shadow counter / cached state reset (Spec 2.1, 7)
 """
 
 from .conftest import make_rename
@@ -76,6 +79,51 @@ def make_backward_ctrl(tid=0, free_rob=192, free_iq=64, free_lq=32, free_sq=32,
         bc.bc_rename_squash[tid] = True
         bc.bc_rename_squash_seqnum[tid] = squash_seqnum
     return bc
+
+
+def make_walk_resp(done=False, abort=False, num_dests=1,
+                   arch_reg_class=0, arch_reg_index=0,
+                   prev_flat_index=0, new_flat_index=1):
+    """Create a RenameROBSquashWalkResp with one valid slot.
+
+    The slot has one destination register where new_phys != prev_phys,
+    which triggers both rmap_set_req and cmt_fip_write (Spec 3.8, 1.8).
+    """
+    from o3.interfaces.rename_rob_ifc import RenameROBSquashWalkResp
+    from o3.interfaces.types import RegId, PhysRegId
+
+    walk = RenameROBSquashWalkResp()
+    walk.rob_squash_walk_valid[0] = True
+    walk.rob_squash_walk_num_dests[0] = num_dests
+    walk.rob_squash_walk_arch_reg[0][0] = RegId(
+        reg_class=arch_reg_class, index=arch_reg_index
+    )
+    walk.rob_squash_walk_prev_phys_reg[0][0] = PhysRegId(
+        reg_class=arch_reg_class, index=0, flat_index=prev_flat_index
+    )
+    walk.rob_squash_walk_new_phys_reg[0][0] = PhysRegId(
+        reg_class=arch_reg_class, index=1, flat_index=new_flat_index
+    )
+    walk.rob_squash_walk_done = done
+    walk.rob_squash_walk_abort = abort
+    return walk
+
+
+def mock_fip_write(rename, cmt_fip_full):
+    """Mock the cmt_fip_write CallerIfcCL to return a fixed cmt_fip_full.
+
+    Sets both ``method`` (the call) and ``rdy.method`` (the rdy guard)
+    so the rename_cl back-pressure capture path is exercised (Spec 1.8,
+    ADR 0002). The mock returns a RenameCommitFIPWriteResp with the
+    requested ``cmt_fip_full`` value for every request.
+    """
+    from o3.interfaces.rename_commit_fip_ifc import RenameCommitFIPWriteResp
+
+    def mock_method(req):
+        return RenameCommitFIPWriteResp(cmt_fip_full=cmt_fip_full)
+
+    rename.cmt_fip_write.method = mock_method
+    rename.cmt_fip_write.rdy.method = lambda: True
 
 
 class TestConstructionAndReset:
@@ -345,3 +393,187 @@ class TestSkidBuffer:
         rename.sim_tick()
         # Instruction should be in skidBuffer or insts (captured while blocked)
         assert rename.get_skid_count(0) >= 1 or rename.get_insts_count(0) >= 1
+
+
+class TestCombinationalOccupancyReadback:
+    """Spec Section 7: CombinationalOccupancyReadback parameter.
+
+    When true (default), the backward bus provides same-cycle occupancy
+    readback with write-bypass and shadow counters are unused. When false,
+    Rename maintains shadow counters (instsInProgress, loadsInProgress,
+    storesInProgress) and cached state (freeEntries, emptyROB).
+    """
+
+    def test_comb_occupancy_readback_default_true(self):
+        """Default config has CombinationalOccupancyReadback=True (Spec 7)."""
+        rename = make_rename()
+        assert rename.get_comb_occupancy_readback() is True
+
+    def test_comb_occupancy_readback_false(self):
+        """Construct with cfg_comb_occupancy_readback=False (Spec 7)."""
+        rename = make_rename(cfg_comb_occupancy_readback=False)
+        assert rename.get_comb_occupancy_readback() is False
+
+
+class TestFIPBackPressure:
+    """Spec Section 1.8 / ADR 0002: FIP buffer back-pressure via cmt_fip_full.
+
+    During squash recovery, Rename writes squashed physical registers into
+    Commit's freeingInProgress (FIP) buffer. When the FIP buffer is full,
+    Commit asserts cmt_fip_full in the write response; Rename stalls the
+    squash walk until the flag clears.
+
+    Timing note (CL 5-layer pattern): @update_ff commits _state_fip_full
+    from the previous cycle's _next_fip_full BEFORE @update_once computes
+    the new _next_fip_full. So a walk processed in cycle N sets
+    _next_fip_full=True, which becomes visible as _state_fip_full=True in
+    cycle N+1. Tests must account for this one-cycle register delay.
+    """
+
+    def test_fip_full_reset_false(self):
+        """FIP full flag resets to False after reset (Spec 6.4, 1.8)."""
+        rename = make_rename()
+        assert rename.get_fip_full(0) is False
+
+    def test_fip_full_set_on_walk(self):
+        """cmt_fip_write response with cmt_fip_full=True sets the flag
+        for the next cycle (Spec 1.8, ADR 0002).
+
+        Sequence:
+          Cycle 1: enter Squashing state.
+          Cycle 2: process walk beat — mock returns cmt_fip_full=True,
+                  so _next_fip_full=True (committed in cycle 3).
+          Cycle 3: _state_fip_full=True visible via get_fip_full.
+        """
+        from o3.rename_cl import RenameStatus
+
+        rename = make_rename()
+        mock_fip_write(rename, cmt_fip_full=True)
+
+        # Cycle 1: enter Squashing state
+        rename.backward_ctrl(make_backward_ctrl(squash=True, squash_seqnum=5))
+        rename.sim_tick()
+        assert rename.get_status(0) == RenameStatus.Squashing
+
+        # Cycle 2: send walk — _process_squash_walk captures cmt_fip_full=True
+        rename.rob_squash_walk(make_walk_resp())
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+
+        # Cycle 3: _state_fip_full committed from cycle 2's _next_fip_full
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        assert rename.get_fip_full(0) is True
+
+    def test_fip_back_pressure_stalls_walk(self):
+        """When _state_fip_full is True, the next walk beat is stalled:
+        the pending walk is not consumed and rob_squash_walk.rdy() stays
+        False (Spec 1.8, ADR 0002).
+
+        Sequence:
+          Cycle 1: enter Squashing.
+          Cycle 2: process walk1 → _next_fip_full=True.
+          Cycle 3: _state_fip_full=True; send walk2 → stalled
+                  (pending_walk_valid stays True, rdy() returns False).
+        """
+        from o3.rename_cl import RenameStatus
+
+        rename = make_rename()
+        mock_fip_write(rename, cmt_fip_full=True)
+
+        # Cycle 1: enter Squashing
+        rename.backward_ctrl(make_backward_ctrl(squash=True, squash_seqnum=5))
+        rename.sim_tick()
+        assert rename.get_status(0) == RenameStatus.Squashing
+
+        # Cycle 2: process walk1 → _next_fip_full=True
+        rename.rob_squash_walk(make_walk_resp())
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+
+        # Cycle 3: _state_fip_full=True committed; send walk2 → stalled
+        rename.rob_squash_walk(make_walk_resp())
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+
+        # Walk2 should still be pending — rdy() is False because
+        # _pending_walk_valid was never cleared (the stall path `continue`s
+        # before the pending-clear lines).
+        assert rename.get_fip_full(0) is True
+        assert not rename.rob_squash_walk.rdy()
+
+    def test_fip_clear_on_new_squash(self):
+        """A new squash clears the FIP full flag (Spec 3.8, 1.8).
+
+        The new-squash handler sets _next_fip_full=False (Spec 3.8 step
+        "Clear FIP back-pressure flag for the new squash"). Due to the
+        one-cycle register delay, the clear is observable two cycles
+        after the squash request.
+
+        Sequence:
+          Cycle 1: enter Squashing.
+          Cycle 2: process walk1 → _next_fip_full=True.
+          Cycle 3: commit _state_fip_full=True.
+          Cycle 4: new squash → _next_fip_full=False.
+          Cycle 5: commit _state_fip_full=False.
+        """
+        from o3.rename_cl import RenameStatus
+
+        rename = make_rename()
+        mock_fip_write(rename, cmt_fip_full=True)
+
+        # Cycle 1: enter Squashing
+        rename.backward_ctrl(make_backward_ctrl(squash=True, squash_seqnum=5))
+        rename.sim_tick()
+
+        # Cycle 2: process walk1 → _next_fip_full=True
+        rename.rob_squash_walk(make_walk_resp())
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+
+        # Cycle 3: commit _state_fip_full=True
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        assert rename.get_fip_full(0) is True
+
+        # Cycle 4: new squash → _next_fip_full=False (Spec 3.8)
+        rename.backward_ctrl(make_backward_ctrl(squash=True, squash_seqnum=10))
+        rename.sim_tick()
+
+        # Cycle 5: commit _state_fip_full=False
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        assert rename.get_fip_full(0) is False
+
+
+class TestShadowCounters:
+    """Spec Section 2.1 / 7: Shadow counters and cached state.
+
+    Shadow counters (instsInProgress, loadsInProgress, storesInProgress)
+    and cached state (freeEntries, emptyROB) are allocated unconditionally
+    but used only when CombinationalOccupancyReadback == false. After
+    reset they must all be zero / False (Spec 6.4).
+    """
+
+    def test_shadow_counters_reset_zero(self):
+        """Shadow counters reset to 0 after reset (Spec 6.4, 2.1)."""
+        rename = make_rename(cfg_comb_occupancy_readback=False)
+        assert rename._state_insts_in_progress[0] == 0
+        assert rename._state_loads_in_progress[0] == 0
+        assert rename._state_stores_in_progress[0] == 0
+
+    def test_cached_state_reset(self):
+        """Cached freeEntries/emptyROB reset after reset (Spec 6.4, 2.1).
+
+        freeEntries reset to 0 (not max) because they are only updated
+        from the backward bus when CombinationalOccupancyReadback == false
+        and the corresponding ``bc_used_*`` signal is asserted. emptyROB
+        resets to False (conservative — ROB assumed non-empty until
+        backward bus says otherwise).
+        """
+        rename = make_rename(cfg_comb_occupancy_readback=False)
+        assert rename._state_free_entries_rob[0] == 0
+        assert rename._state_free_entries_iq[0] == 0
+        assert rename._state_free_entries_lq[0] == 0
+        assert rename._state_free_entries_sq[0] == 0
+        assert rename._state_empty_rob[0] is False

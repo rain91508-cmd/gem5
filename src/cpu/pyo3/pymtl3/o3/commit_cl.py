@@ -114,6 +114,7 @@ class CommitCL(Component):
         s._cfg_rob_size = cfg_rob_size
         s._cfg_n_free = cfg_max_width * cfg_max_dest_regs
         s._cfg_n_fip = cfg_squash_width * cfg_max_dest_regs
+        s._cfg_fip_fifo_depth = 2 * cfg_squash_width * cfg_max_dest_regs
         s._cfg_max_misc_regs = P.MaxMiscRegs
 
         NT = cfg_max_threads
@@ -129,17 +130,18 @@ class CommitCL(Component):
             return FaultInfo()
 
         # cl_check: const_func
-        def _make_empty_list_list():
-            result = [None] * s._cfg_max_threads
-            for i in range(s._cfg_max_threads):
-                result[i] = []
-            return result
-
-        # cl_check: const_func
         def _make_fault_info_list():
             result = [None] * s._cfg_max_threads
             for i in range(s._cfg_max_threads):
                 result[i] = _make_fault_info()
+            return result
+
+        # cl_check: const_func
+        def _make_fip_data():
+            """Pre-allocate 2D FIP ring-buffer data array [tid][slot]."""
+            result = [None] * s._cfg_max_threads
+            for i in range(s._cfg_max_threads):
+                result[i] = [None] * s._cfg_fip_fifo_depth
             return result
 
         # ------------------------------------------------------------------
@@ -149,18 +151,21 @@ class CommitCL(Component):
 
         s._state_commit_status = [0] * s._cfg_max_threads
         s._state_pc = [0] * s._cfg_max_threads
-        s._state_youngest_seqnum = [0] * s._cfg_max_threads
         s._state_last_committed_seqnum = [0] * s._cfg_max_threads
         s._state_trap_in_flight = [False] * s._cfg_max_threads
         s._state_trap_pending = [False] * s._cfg_max_threads
         s._state_trap_count = [0] * s._cfg_max_threads
         s._state_committed_stores = [False] * s._cfg_max_threads
         s._state_check_empty_rob = [False] * s._cfg_max_threads
-        s._state_changed_rob_num_entries = [False] * s._cfg_max_threads
+        s._state_has_stores_to_wb_prev = [False] * s._cfg_max_threads
         s._state_squash_after_seqnum = [0] * s._cfg_max_threads
         s._state_squash_after_pc = [0] * s._cfg_max_threads
         s._state_no_squash_from_tc = [False] * s._cfg_max_threads
-        s._state_fip_fifo = _make_empty_list_list()
+        # FIP ring buffer (ADR 0002): data + head + tail + count per thread
+        s._state_fip_data = _make_fip_data()
+        s._state_fip_head = [0] * s._cfg_max_threads
+        s._state_fip_tail = [0] * s._cfg_max_threads
+        s._state_fip_count = [0] * s._cfg_max_threads
         s._state_can_handle_interrupts = [True] * s._cfg_max_threads
         s._state_avoid_quiesce_live_lock = [False] * s._cfg_max_threads
         s._state_trap_squash = [False] * s._cfg_max_threads
@@ -179,18 +184,21 @@ class CommitCL(Component):
 
         s._next_commit_status = [0] * s._cfg_max_threads
         s._next_pc = [0] * s._cfg_max_threads
-        s._next_youngest_seqnum = [0] * s._cfg_max_threads
         s._next_last_committed_seqnum = [0] * s._cfg_max_threads
         s._next_trap_in_flight = [False] * s._cfg_max_threads
         s._next_trap_pending = [False] * s._cfg_max_threads
         s._next_trap_count = [0] * s._cfg_max_threads
         s._next_committed_stores = [False] * s._cfg_max_threads
         s._next_check_empty_rob = [False] * s._cfg_max_threads
-        s._next_changed_rob_num_entries = [False] * s._cfg_max_threads
+        s._next_has_stores_to_wb_prev = [False] * s._cfg_max_threads
         s._next_squash_after_seqnum = [0] * s._cfg_max_threads
         s._next_squash_after_pc = [0] * s._cfg_max_threads
         s._next_no_squash_from_tc = [False] * s._cfg_max_threads
-        s._next_fip_fifo = _make_empty_list_list()
+        # FIP ring buffer (ADR 0002): data + head + tail + count per thread
+        s._next_fip_data = _make_fip_data()
+        s._next_fip_head = [0] * s._cfg_max_threads
+        s._next_fip_tail = [0] * s._cfg_max_threads
+        s._next_fip_count = [0] * s._cfg_max_threads
         s._next_can_handle_interrupts = [True] * s._cfg_max_threads
         s._next_avoid_quiesce_live_lock = [False] * s._cfg_max_threads
         s._next_trap_squash = [False] * s._cfg_max_threads
@@ -247,8 +255,6 @@ class CommitCL(Component):
         s._pre_rmap_req = CommitRenameMapReq()
         s._pre_fl_req = CommitFreeListReq()
         s._pre_fault_info = FaultInfo()
-        s._pre_bc_squash_inst = BcSquashInst()
-        s._pre_bc_mispredict_inst = BcMispredictInst()
 
         # ==================================================================
         # Layer 1: CalleeIfcCL methods
@@ -286,8 +292,26 @@ class CommitCL(Component):
         # ------------------------------------------------------------------
 
         def _fip_write_method(req):
-            """Buffer RenameCommitFIPWriteReq (FIP pushes from Rename)."""
+            """Buffer RenameCommitFIPWriteReq (FIP pushes from Rename).
+
+            Returns RenameCommitFIPWriteResp with cmt_fip_full computed
+            from the current FIP FIFO occupancy (Spec Section 1.5, ADR 0002).
+            """
             s._pending_fip = req
+            fip_tid = req.cmt_fip_write_thread
+            incoming_count = sum(
+                1 for v in req.cmt_fip_write_valid if v
+            )
+            current_count = (
+                s._state_fip_count[fip_tid]
+                if fip_tid < s._cfg_max_threads else 0
+            )
+            is_full = (
+                current_count + incoming_count >= s._cfg_fip_fifo_depth
+            )
+            resp = RenameCommitFIPWriteResp()
+            resp.cmt_fip_full = is_full
+            return resp
 
         s.fip_write = CalleeIfcCL(
             method=_fip_write_method,
@@ -340,7 +364,6 @@ class CommitCL(Component):
             for tid in range(s._cfg_max_threads):
                 s._next_commit_status[tid] = s._state_commit_status[tid]
                 s._next_pc[tid] = s._state_pc[tid]
-                s._next_youngest_seqnum[tid] = s._state_youngest_seqnum[tid]
                 s._next_last_committed_seqnum[tid] = (
                     s._state_last_committed_seqnum[tid]
                 )
@@ -349,14 +372,22 @@ class CommitCL(Component):
                 s._next_trap_count[tid] = s._state_trap_count[tid]
                 s._next_committed_stores[tid] = False
                 s._next_check_empty_rob[tid] = False
-                s._next_changed_rob_num_entries[tid] = False
+                # hasStoresToWB_prev: copy state default; overridden after
+                # iew_has_stores is computed (Spec Section 3.9)
+                s._next_has_stores_to_wb_prev[tid] = (
+                    s._state_has_stores_to_wb_prev[tid]
+                )
                 s._next_squash_after_seqnum[tid] = (
                     s._state_squash_after_seqnum[tid]
                 )
                 s._next_squash_after_pc[tid] = s._state_squash_after_pc[tid]
                 # Per-cycle flag: cleared each cycle, set in trap handling
                 s._next_no_squash_from_tc[tid] = False
-                s._next_fip_fifo[tid] = list(s._state_fip_fifo[tid])
+                # FIP ring buffer: copy data array + pointers (ADR 0002)
+                s._next_fip_data[tid] = list(s._state_fip_data[tid])
+                s._next_fip_head[tid] = s._state_fip_head[tid]
+                s._next_fip_tail[tid] = s._state_fip_tail[tid]
+                s._next_fip_count[tid] = s._state_fip_count[tid]
                 s._next_can_handle_interrupts[tid] = (
                     s._state_can_handle_interrupts[tid]
                 )
@@ -409,6 +440,11 @@ class CommitCL(Component):
                     iew_has_stores[tid] = bc_in.bc_iew_has_stores_to_wb[tid]
                 s._pending_bc_in = None
 
+            # Latch iew_has_stores into has_stores_to_wb_prev for next cycle
+            # (Spec Section 3.9: falling-edge detection)
+            for tid in range(s._cfg_max_threads):
+                s._next_has_stores_to_wb_prev[tid] = iew_has_stores[tid]
+
             # Get buffered ROB response.
             # If no async response (standalone test pushes via commit.rob_resp),
             # fall back to synchronous rob_req call (the //= wired path).
@@ -427,23 +463,21 @@ class CommitCL(Component):
                 poll_req.rob_retire_thread = 0
                 rob_resp = s.rob_req(poll_req)
 
-            # Update youngest_seqnum from ROB response (Spec Section 2.1)
-            if rob_resp is not None:
-                for tid in range(s._cfg_max_threads):
-                    if rob_resp.rob_youngest_seqnum[tid] > s._next_youngest_seqnum[tid]:
-                        s._next_youngest_seqnum[tid] = rob_resp.rob_youngest_seqnum[tid]
+            # rob_youngest_seqnum is owned by the ROB (ADR 0001); Commit
+            # consumes it directly from the ROB response — no local copy.
 
             # --------------------------------------------------------------
-            # 3. Process squash sources (Spec Section 3.7)
-            # Priority: trapSquash > tcSquash > squashAfter > IEW
+            # 3. Continue ROB squash (Spec Section 3.1)
+            #    Advance EXISTING ROBSquashing walks before initiating
+            #    new squashes. Threads whose walk just completed transition
+            #    to Running before new squashes are initiated.
             # --------------------------------------------------------------
-
             # Local result variables (written in nested blocks, applied to
             # _next_* at top level for PyMTL3 AST detection)
             commit_new_pc = [None] * s._cfg_max_threads
             commit_new_status = [-1] * s._cfg_max_threads
             commit_squash_triggered = [False] * s._cfg_max_threads
-            commit_new_youngest = [None] * s._cfg_max_threads
+            commit_squash_seqnum = [None] * s._cfg_max_threads
             commit_committed_stores_flag = [False] * s._cfg_max_threads
             commit_last_committed_sn = [0] * s._cfg_max_threads
             commit_trap_flag = [False] * s._cfg_max_threads
@@ -451,7 +485,20 @@ class CommitCL(Component):
             commit_trap_count_val = [0] * s._cfg_max_threads
             commit_trap_squash_flag = [False] * s._cfg_max_threads
             commit_selected = 0
-            commit_fip_append = _make_empty_list_list()
+
+            # Advance existing ROBSquashing walks (Spec Section 3.1)
+            if rob_resp is not None:
+                for tid in range(s._cfg_max_threads):
+                    if (s._next_commit_status[tid] ==
+                            CommitStatus.ROBSquashing):
+                        if rob_resp.rob_squash_done[tid]:
+                            commit_new_status[tid] = CommitStatus.Running
+
+            # --------------------------------------------------------------
+            # 4. Process squash sources (Spec Section 3.7)
+            #    Priority: trapSquash > squashAfter > IEW
+            #    (TC squash removed from chain — out of scope, Spec 2.1)
+            # --------------------------------------------------------------
 
             # Process trap in-flight countdown (Spec Section 3.6)
             for tid in range(s._cfg_max_threads):
@@ -484,32 +531,13 @@ class CommitCL(Component):
                                     rob_resp.rob_head_inst.robhi_seqnum
                                 )
                                 sq_seqnum = head_sn - 1
-                    commit_new_youngest[tid] = sq_seqnum
+                    commit_squash_seqnum[tid] = sq_seqnum
                     commit_new_status[tid] = CommitStatus.ROBSquashing
-                    s._next_bc_squash[tid] = True
-                    s._next_bc_rename_squash[tid] = True
-                    s._next_bc_iew_squash[tid] = True
-                    s._next_bc_decode_squash[tid] = True
-                    s._next_bc_rename_rob_squashing[tid] = True
-                    s._next_bc_iew_rob_squashing[tid] = True
-                    s._next_bc_rename_squash_seqnum[tid] = sq_seqnum
-                    s._next_bc_done_seqnum[tid] = sq_seqnum
-                    squash_active[tid] = True
-                    continue
-
-                # tcSquash (Spec Section 3.7)
-                if s._state_tc_squash[tid]:
-                    s._next_tc_squash[tid] = False
-                    sq_seqnum = s._state_last_committed_seqnum[tid]
-                    if rob_resp is not None:
-                        if not rob_resp.rob_is_empty_per_thread[tid]:
-                            if rob_resp.rob_head_valid:
-                                head_sn = (
-                                    rob_resp.rob_head_inst.robhi_seqnum
-                                )
-                                sq_seqnum = head_sn - 1
-                    commit_new_youngest[tid] = sq_seqnum
-                    commit_new_status[tid] = CommitStatus.ROBSquashing
+                    # FIP clear on superseding squash (Spec Section 3.10)
+                    # FIP ring buffer clear: reset pointers (data stays)
+                    s._next_fip_head[tid] = 0
+                    s._next_fip_tail[tid] = 0
+                    s._next_fip_count[tid] = 0
                     s._next_bc_squash[tid] = True
                     s._next_bc_rename_squash[tid] = True
                     s._next_bc_iew_squash[tid] = True
@@ -525,8 +553,13 @@ class CommitCL(Component):
                 if (s._state_commit_status[tid] ==
                         CommitStatus.SquashAfterPending):
                     sq_seqnum = s._state_squash_after_seqnum[tid]
-                    commit_new_youngest[tid] = sq_seqnum
+                    commit_squash_seqnum[tid] = sq_seqnum
                     commit_new_status[tid] = CommitStatus.ROBSquashing
+                    # FIP clear on superseding squash (Spec Section 3.10)
+                    # FIP ring buffer clear: reset pointers (data stays)
+                    s._next_fip_head[tid] = 0
+                    s._next_fip_tail[tid] = 0
+                    s._next_fip_count[tid] = 0
                     s._next_bc_squash[tid] = True
                     s._next_bc_rename_squash[tid] = True
                     s._next_bc_iew_squash[tid] = True
@@ -536,10 +569,10 @@ class CommitCL(Component):
                     s._next_bc_rename_squash_seqnum[tid] = sq_seqnum
                     s._next_bc_done_seqnum[tid] = sq_seqnum
                     # Drive bc_squash_inst from buffered instruction
-                    s._next_bc_squash_inst[tid] = BcSquashInst(  # cl_check: allow=R32
-                        bc_sq_inst_seqnum=sq_seqnum,
-                        bc_sq_inst_tid=tid,
-                    )
+                    sq_inst = BcSquashInst()
+                    sq_inst.bc_sq_inst_seqnum = sq_seqnum
+                    sq_inst.bc_sq_inst_tid = tid
+                    s._next_bc_squash_inst[tid] = sq_inst
                     s._next_bc_commit_pc[tid] = (
                         s._state_squash_after_pc[tid]
                     )
@@ -555,16 +588,27 @@ class CommitCL(Component):
                     if (iew.ic_squash[tid] and
                             s._state_commit_status[tid] !=
                             CommitStatus.TrapPending):
+                        # Validate age against ROB-owned youngest seqnum
+                        # (ADR 0001)
+                        rob_youngest = (
+                            rob_resp.rob_youngest_seqnum[tid]
+                            if rob_resp is not None else 0
+                        )
                         if (iew.ic_squash_seqnum[tid] <=
-                                s._next_youngest_seqnum[tid]):
+                                rob_youngest):
                             squashed_inst = iew.ic_squash_seqnum[tid]
                             if iew.ic_include_squash_inst[tid]:
                                 squashed_inst -= 1
-                            commit_new_youngest[tid] = squashed_inst
+                            commit_squash_seqnum[tid] = squashed_inst
                             commit_squash_triggered[tid] = True
                             commit_new_status[tid] = (
                                 CommitStatus.ROBSquashing
                             )
+                            # FIP clear on superseding squash (Spec 3.10)
+                            # FIP ring buffer clear: reset pointers (data stays)
+                            s._next_fip_head[tid] = 0
+                            s._next_fip_tail[tid] = 0
+                            s._next_fip_count[tid] = 0
                             s._next_bc_squash[tid] = True
                             s._next_bc_rename_squash[tid] = True
                             s._next_bc_iew_squash[tid] = True
@@ -579,17 +623,10 @@ class CommitCL(Component):
                                 iew.ic_next_pc[tid]
                             )
                             # Set bc_squash_inst for IEW squash.
-                            # Simplification: synthesize a minimal BcSquashInst
-                            # with just seqnum and tid. A full implementation
-                            # would set rob_req.rob_find_req=True with the
-                            # squashed_inst seqnum and thread, and the ROB would
-                            # return the found instruction in rob_resp.rob_find_inst
-                            # the following cycle. That instruction would then
-                            # populate the full bc_squash_inst fields.
-                            s._next_bc_squash_inst[tid] = BcSquashInst(  # cl_check: allow=R32
-                                bc_sq_inst_seqnum=squashed_inst,
-                                bc_sq_inst_tid=tid,
-                            )
+                            sq_inst = BcSquashInst()
+                            sq_inst.bc_sq_inst_seqnum = squashed_inst
+                            sq_inst.bc_sq_inst_tid = tid
+                            s._next_bc_squash_inst[tid] = sq_inst
                             # Set mispredict info if available
                             if iew.ic_mispredict_inst:
                                 for mi in range(s._cfg_commit_width):
@@ -597,16 +634,16 @@ class CommitCL(Component):
                                         break
                                     mp = iew.ic_mispredict_inst[mi]
                                     if mp.ic_misp_inst_tid == tid:
+                                        mp_inst = BcMispredictInst()
+                                        mp_inst.bc_misp_inst_seqnum = (
+                                            mp.ic_misp_inst_seqnum
+                                        )
+                                        mp_inst.bc_misp_inst_tid = tid
+                                        mp_inst.bc_misp_inst_pc = (
+                                            mp.ic_misp_inst_pc
+                                        )
                                         s._next_bc_mispredict_inst[tid] = (
-                                            BcMispredictInst(  # cl_check: allow=R32
-                                                bc_misp_inst_seqnum=(
-                                                    mp.ic_misp_inst_seqnum
-                                                ),
-                                                bc_misp_inst_tid=tid,
-                                                bc_misp_inst_pc=(
-                                                    mp.ic_misp_inst_pc
-                                                ),
-                                            )
+                                            mp_inst
                                         )
                                         s._next_bc_branch_taken[tid] = (
                                             iew.ic_branch_taken[tid]
@@ -614,17 +651,6 @@ class CommitCL(Component):
                                         break
                             squash_active[tid] = True
                 s._pending_iew = None
-
-            # --------------------------------------------------------------
-            # 4. Continue ROB squash (Spec Section 3.1)
-            # --------------------------------------------------------------
-
-            if rob_resp is not None:
-                for tid in range(s._cfg_max_threads):
-                    if (s._next_commit_status[tid] ==
-                            CommitStatus.ROBSquashing):
-                        if rob_resp.rob_squash_done[tid]:
-                            commit_new_status[tid] = CommitStatus.Running
 
             # --------------------------------------------------------------
             # 5. commitInsts() (Spec Section 3.2)
@@ -653,7 +679,9 @@ class CommitCL(Component):
             rob_req.rob_read_head_thread = 0
 
             # Accumulate commit-time FreeList frees (Spec Section 3.4.3)
-            commit_free_list = []
+            # Fixed-size array + count (avoids .append() — R24)
+            commit_free_list = [None] * s._cfg_n_free
+            commit_free_count = 0
 
             squash_rob_req = False
             squash_rob_tid = 0
@@ -663,7 +691,7 @@ class CommitCL(Component):
                 if squash_active[tid]:
                     squash_rob_req = True
                     squash_rob_tid = tid
-                    squash_rob_seqnum = commit_new_youngest[tid] if commit_new_youngest[tid] is not None else s._next_youngest_seqnum[tid]
+                    squash_rob_seqnum = commit_squash_seqnum[tid]
                     break
 
             if not all_squashing and rob_resp is not None:
@@ -811,7 +839,10 @@ class CommitCL(Component):
                                 new_reg = head.robhi_phys_dest_reg[d]
                                 if (prev_reg.flat_index !=
                                         new_reg.flat_index):
-                                    commit_free_list.append(prev_reg)  # cl_check: allow=R24
+                                    commit_free_list[commit_free_count] = (
+                                        prev_reg
+                                    )
+                                    commit_free_count += 1
 
                             # ROB retire
                             rob_req.rob_retire_req = True
@@ -891,7 +922,7 @@ class CommitCL(Component):
 
             # Commit-time frees have priority (Spec Section 3.10)
             for d in range(s._cfg_max_dest_regs):
-                if d >= len(commit_free_list):
+                if d >= commit_free_count:
                     break
                 if fl_free_idx >= s._cfg_n_free:
                     break
@@ -901,26 +932,30 @@ class CommitCL(Component):
                 )
                 fl_free_idx += 1
 
-            # Drain FIP FIFO if not squashing
+            # Drain FIP ring buffer if not squashing (Spec Section 3.10)
             for tid in range(s._cfg_max_threads):
                 if (s._next_commit_status[tid] !=
                         CommitStatus.ROBSquashing):
-                    fip_fifo = s._next_fip_fifo[tid]
-                    fip_pop_count = 0
                     for i in range(s._cfg_n_free):
-                        if len(fip_fifo) <= fip_pop_count:
+                        if s._next_fip_count[tid] <= 0:
                             break
                         if fl_free_idx >= s._cfg_n_free:
                             break
-                        phys_reg = fip_fifo[fip_pop_count]
-                        fip_pop_count += 1
+                        # Pop from FIP ring buffer (head advances)
+                        phys_reg = (
+                            s._next_fip_data[tid][s._next_fip_head[tid]]
+                        )
+                        s._next_fip_head[tid] = (
+                            s._next_fip_head[tid] + 1
+                        )
+                        if s._next_fip_head[tid] >= s._cfg_fip_fifo_depth:
+                            s._next_fip_head[tid] = 0
+                        s._next_fip_count[tid] -= 1
                         fl_req.cmt_fl_free_req_valid[fl_free_idx] = True
                         fl_req.cmt_fl_free_phys_reg[fl_free_idx] = (
                             phys_reg
                         )
                         fl_free_idx += 1
-                    if fip_pop_count > 0:
-                        s._next_fip_fifo[tid] = fip_fifo[fip_pop_count:]
 
             # Send fl_req if any frees
             fl_req_needed = False
@@ -934,16 +969,26 @@ class CommitCL(Component):
                     s.cmt_fl_req(fl_req)
 
             # Process FIP writes from Rename AFTER drain (Spec Section 1.5)
-            # New entries are not drained in the same cycle they arrive
+            # New entries are not drained in the same cycle they arrive.
+            # Push directly into the ring buffer (no intermediate list — R24).
             if s._pending_fip is not None:
                 fip = s._pending_fip
                 fip_tid = fip.cmt_fip_write_thread
                 if fip_tid < s._cfg_max_threads:
                     for i in range(s._cfg_n_fip):
                         if fip.cmt_fip_write_valid[i]:
-                            commit_fip_append[fip_tid].append(  # cl_check: allow=R24
-                                fip.cmt_fip_write_phys_reg[i]
-                            )
+                            if (s._next_fip_count[fip_tid] <
+                                    s._cfg_fip_fifo_depth):
+                                s._next_fip_data[fip_tid][
+                                    s._next_fip_tail[fip_tid]
+                                ] = fip.cmt_fip_write_phys_reg[i]
+                                s._next_fip_tail[fip_tid] = (
+                                    s._next_fip_tail[fip_tid] + 1
+                                )
+                                if (s._next_fip_tail[fip_tid] >=
+                                        s._cfg_fip_fifo_depth):
+                                    s._next_fip_tail[fip_tid] = 0
+                                s._next_fip_count[fip_tid] += 1
                 s._pending_fip = None
 
             # --------------------------------------------------------------
@@ -954,8 +999,6 @@ class CommitCL(Component):
                     s._next_pc[tid] = commit_new_pc[tid]
                 if commit_new_status[tid] >= 0:
                     s._next_commit_status[tid] = commit_new_status[tid]
-                if commit_new_youngest[tid] is not None:
-                    s._next_youngest_seqnum[tid] = commit_new_youngest[tid]
                 if commit_committed_stores_flag[tid]:
                     s._next_committed_stores[tid] = True
                 if commit_last_committed_sn[tid] > 0:
@@ -969,11 +1012,6 @@ class CommitCL(Component):
                 if commit_trap_squash_flag[tid]:
                     s._next_trap_squash[tid] = True
             s._next_selected_thread = commit_selected
-            for tid in range(s._cfg_max_threads):
-                for fip_idx in range(s._cfg_n_fip):
-                    if fip_idx >= len(commit_fip_append[tid]):
-                        break
-                    s._next_fip_fifo[tid].append(commit_fip_append[tid][fip_idx])  # cl_check: allow=R24
 
             # --------------------------------------------------------------
             # 7. Set backward bus outputs (Spec Section 1.6)
@@ -1037,18 +1075,20 @@ class CommitCL(Component):
             if s.reset:
                 s._state_commit_status = [0] * s._cfg_max_threads
                 s._state_pc = [0] * s._cfg_max_threads
-                s._state_youngest_seqnum = [0] * s._cfg_max_threads
                 s._state_last_committed_seqnum = [0] * s._cfg_max_threads
                 s._state_trap_in_flight = [False] * s._cfg_max_threads
                 s._state_trap_pending = [False] * s._cfg_max_threads
                 s._state_trap_count = [0] * s._cfg_max_threads
                 s._state_committed_stores = [False] * s._cfg_max_threads
                 s._state_check_empty_rob = [False] * s._cfg_max_threads
-                s._state_changed_rob_num_entries = [False] * s._cfg_max_threads
+                s._state_has_stores_to_wb_prev = [False] * s._cfg_max_threads
                 s._state_squash_after_seqnum = [0] * s._cfg_max_threads
                 s._state_squash_after_pc = [0] * s._cfg_max_threads
                 s._state_no_squash_from_tc = [False] * s._cfg_max_threads
-                s._state_fip_fifo = _make_empty_list_list()
+                s._state_fip_data = _make_fip_data()
+                s._state_fip_head = [0] * s._cfg_max_threads
+                s._state_fip_tail = [0] * s._cfg_max_threads
+                s._state_fip_count = [0] * s._cfg_max_threads
                 s._state_can_handle_interrupts = [True] * s._cfg_max_threads
                 s._state_avoid_quiesce_live_lock = [False] * s._cfg_max_threads
                 s._state_trap_squash = [False] * s._cfg_max_threads
@@ -1065,18 +1105,20 @@ class CommitCL(Component):
                 # Reset next_* variables
                 s._next_commit_status = [0] * s._cfg_max_threads
                 s._next_pc = [0] * s._cfg_max_threads
-                s._next_youngest_seqnum = [0] * s._cfg_max_threads
                 s._next_last_committed_seqnum = [0] * s._cfg_max_threads
                 s._next_trap_in_flight = [False] * s._cfg_max_threads
                 s._next_trap_pending = [False] * s._cfg_max_threads
                 s._next_trap_count = [0] * s._cfg_max_threads
                 s._next_committed_stores = [False] * s._cfg_max_threads
                 s._next_check_empty_rob = [False] * s._cfg_max_threads
-                s._next_changed_rob_num_entries = [False] * s._cfg_max_threads
+                s._next_has_stores_to_wb_prev = [False] * s._cfg_max_threads
                 s._next_squash_after_seqnum = [0] * s._cfg_max_threads
                 s._next_squash_after_pc = [0] * s._cfg_max_threads
                 s._next_no_squash_from_tc = [False] * s._cfg_max_threads
-                s._next_fip_fifo = _make_empty_list_list()
+                s._next_fip_data = _make_fip_data()
+                s._next_fip_head = [0] * s._cfg_max_threads
+                s._next_fip_tail = [0] * s._cfg_max_threads
+                s._next_fip_count = [0] * s._cfg_max_threads
                 s._next_can_handle_interrupts = [True] * s._cfg_max_threads
                 s._next_avoid_quiesce_live_lock = [False] * s._cfg_max_threads
                 s._next_trap_squash = [False] * s._cfg_max_threads
@@ -1112,18 +1154,20 @@ class CommitCL(Component):
                 for tid in range(s._cfg_max_threads):
                     s._state_commit_status[tid] = s._next_commit_status[tid]
                     s._state_pc[tid] = s._next_pc[tid]
-                    s._state_youngest_seqnum[tid] = s._next_youngest_seqnum[tid]
                     s._state_last_committed_seqnum[tid] = s._next_last_committed_seqnum[tid]
                     s._state_trap_in_flight[tid] = s._next_trap_in_flight[tid]
                     s._state_trap_pending[tid] = s._next_trap_pending[tid]
                     s._state_trap_count[tid] = s._next_trap_count[tid]
                     s._state_committed_stores[tid] = s._next_committed_stores[tid]
                     s._state_check_empty_rob[tid] = s._next_check_empty_rob[tid]
-                    s._state_changed_rob_num_entries[tid] = s._next_changed_rob_num_entries[tid]
+                    s._state_has_stores_to_wb_prev[tid] = s._next_has_stores_to_wb_prev[tid]
                     s._state_squash_after_seqnum[tid] = s._next_squash_after_seqnum[tid]
                     s._state_squash_after_pc[tid] = s._next_squash_after_pc[tid]
                     s._state_no_squash_from_tc[tid] = s._next_no_squash_from_tc[tid]
-                    s._state_fip_fifo[tid] = list(s._next_fip_fifo[tid])
+                    s._state_fip_data[tid] = list(s._next_fip_data[tid])
+                    s._state_fip_head[tid] = s._next_fip_head[tid]
+                    s._state_fip_tail[tid] = s._next_fip_tail[tid]
+                    s._state_fip_count[tid] = s._next_fip_count[tid]
                     s._state_can_handle_interrupts[tid] = s._next_can_handle_interrupts[tid]
                     s._state_avoid_quiesce_live_lock[tid] = s._next_avoid_quiesce_live_lock[tid]
                     s._state_trap_squash[tid] = s._next_trap_squash[tid]
@@ -1160,10 +1204,6 @@ class CommitCL(Component):
             return s._next_pc[tid]
         s.get_pc = get_pc
 
-        def get_youngest_seqnum(tid):
-            return s._next_youngest_seqnum[tid]
-        s.get_youngest_seqnum = get_youngest_seqnum
-
         def get_last_committed_seqnum(tid):
             return s._next_last_committed_seqnum[tid]
         s.get_last_committed_seqnum = get_last_committed_seqnum
@@ -1185,8 +1225,12 @@ class CommitCL(Component):
         s.get_check_empty_rob = get_check_empty_rob
 
         def get_fip_fifo_count(tid):
-            return len(s._next_fip_fifo[tid])
+            return s._next_fip_count[tid]
         s.get_fip_fifo_count = get_fip_fifo_count
+
+        def get_has_stores_to_wb_prev(tid):
+            return s._next_has_stores_to_wb_prev[tid]
+        s.get_has_stores_to_wb_prev = get_has_stores_to_wb_prev
 
         def get_can_handle_interrupts(tid):
             return s._next_can_handle_interrupts[tid]

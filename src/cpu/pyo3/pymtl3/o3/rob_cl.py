@@ -164,6 +164,10 @@ class ROBCL(Component):
                     result[tid] = s._cfg_rob_size
             return result
 
+        # cl_check: const_func
+        def _make_empty_head():
+            return ROBHeadInst()
+
         # ------------------------------------------------------------------
         # State variables (s._state_* — written only by @update_ff)
         # Spec Section 2.1: per-thread circular ring buffer
@@ -209,11 +213,8 @@ class ROBCL(Component):
         s._pending_insert_req = None     # RenameROBInsertReq
         s._pending_commit_req = None     # CommitToROBReq
         s._pending_wb_update = None       # WBToROBUpdate
-        s._pending_walk_req = None       # RenameROBSquashWalkReq
-        s._pending_walk_ptr = 0          # new walk_ptr after producing beats
-        s._pending_walk_active = False   # whether walk should continue
-        s._pending_walk_done = False     # whether walk is done
-        s._pending_walk_abort = False    # whether walk was aborted
+        # Combined walk pending state: None or [req, walk_ptr, active, done, abort]
+        s._pending_walk = None
 
         # ------------------------------------------------------------------
         # Pre-allocated response objects (reused across calls)
@@ -417,7 +418,7 @@ class ROBCL(Component):
                             found = True
                             break
                 if not found:
-                    resp.rob_find_inst = ROBHeadInst()  # cl_check: allow=R32
+                    resp.rob_find_inst = _make_empty_head()
 
             # Clear can_commit ack (spec Section 3.4)
             if req.rob_clear_can_commit_req:
@@ -461,6 +462,16 @@ class ROBCL(Component):
             resp = s._pre_walk_resp
             tid = req.rob_squash_walk_thread
 
+            # cmt_fip_full stall (ADR 0002, Spec Section 1.4/3.6):
+            # Hold walk_ptr and walk_valid[] stable — do not advance.
+            if (req.cmt_fip_full and not req.rob_squash_walk_req
+                    and tid < s._cfg_max_threads
+                    and s._state_walk_active[tid]):
+                # Return previous beat unchanged (resp retains last values)
+                s._pending_walk = [req, s._state_walk_ptr[tid],
+                                   True, False, False]
+                return resp
+
             # Reset response fields
             for i in range(s._cfg_squash_width):
                 resp.rob_squash_walk_valid[i] = False
@@ -470,10 +481,7 @@ class ROBCL(Component):
             resp.rob_squash_walk_abort = False
 
             if tid >= s._cfg_max_threads:
-                s._pending_walk_req = req
-                s._pending_walk_ptr = 0
-                s._pending_walk_active = False
-                s._pending_walk_done = True
+                s._pending_walk = [req, 0, False, True, False]
                 resp.rob_squash_walk_done = True
                 return resp
 
@@ -490,11 +498,7 @@ class ROBCL(Component):
                 if s._state_count[tid] == 0:
                     # Empty ROB fast path
                     resp.rob_squash_walk_done = True
-                    s._pending_walk_req = req
-                    s._pending_walk_ptr = 0
-                    s._pending_walk_active = False
-                    s._pending_walk_done = True
-                    s._pending_walk_abort = abort
+                    s._pending_walk = [req, 0, False, True, abort]
                     return resp
 
                 # Initialize walk_ptr at youngest entry (tail - 1)
@@ -509,10 +513,7 @@ class ROBCL(Component):
                 walk_ptr = s._state_walk_ptr[tid]
             else:
                 # No active walk and no new request
-                s._pending_walk_req = req
-                s._pending_walk_ptr = 0
-                s._pending_walk_active = False
-                s._pending_walk_done = True
+                s._pending_walk = [req, 0, False, True, False]
                 return resp
 
             # Produce beats (spec Section 3.6)
@@ -549,17 +550,13 @@ class ROBCL(Component):
 
             resp.rob_squash_walk_done = done
 
-            # Buffer walk state for @update_once
-            s._pending_walk_req = req
-            s._pending_walk_ptr = walk_ptr
-            s._pending_walk_active = not done
-            s._pending_walk_done = done
-            s._pending_walk_abort = abort
+            # Buffer walk state for @update_ff
+            s._pending_walk = [req, walk_ptr, not done, done, abort]
             return resp
 
-        s.rob_squash_walk = CalleeIfcCL(  # cl_check: allow=R20
+        s.rob_squash_walk = CalleeIfcCL(
             method=_rob_squash_walk_method,
-            rdy=lambda: s._pending_walk_req is None,
+            rdy=lambda: s._pending_walk is None,
             Type=RenameROBSquashWalkResp,
         )
 
@@ -646,11 +643,7 @@ class ROBCL(Component):
                 s._pending_insert_req = None
                 s._pending_commit_req = None
                 s._pending_wb_update = None
-                s._pending_walk_req = None
-                s._pending_walk_ptr = 0
-                s._pending_walk_active = False
-                s._pending_walk_done = False
-                s._pending_walk_abort = False
+                s._pending_walk = None
                 return
 
             # Clear entries_changed pulse (spec Section 1.6)
@@ -658,22 +651,24 @@ class ROBCL(Component):
                 s._state_entries_changed[tid] = False
 
             # 1. Process squash recovery walk (spec Section 3.6)
-            if s._pending_walk_req is not None:
-                wtid = s._pending_walk_req.rob_squash_walk_thread
+            if s._pending_walk is not None:
+                wreq = s._pending_walk[0]
+                wtid = wreq.rob_squash_walk_thread
                 if wtid < s._cfg_max_threads:
-                    s._state_walk_ptr[wtid] = s._pending_walk_ptr
-                    s._state_walk_active[wtid] = s._pending_walk_active
-                s._pending_walk_req = None
-                s._pending_walk_ptr = 0
-                s._pending_walk_active = False
-                s._pending_walk_done = False
-                s._pending_walk_abort = False
+                    s._state_walk_ptr[wtid] = s._pending_walk[1]
+                    s._state_walk_active[wtid] = s._pending_walk[2]
+                s._pending_walk = None
 
             # 2. Initiate squash (spec Section 3.5)
             commit_req = s._pending_commit_req
             if commit_req is not None and commit_req.rob_squash_req:
                 stid = commit_req.rob_squash_thread
                 if stid < s._cfg_max_threads:
+                    # ADR 0001, Spec Section 3.5.1: Commit-driven
+                    # youngest_seqnum update takes priority over insert.
+                    s._state_youngest_seqnum[stid] = (
+                        commit_req.rob_squash_seqnum
+                    )
                     if s._state_count[stid] == 0:
                         # Empty ROB fast path (spec Section 3.5)
                         s._state_done_squashing[stid] = True
@@ -696,7 +691,17 @@ class ROBCL(Component):
             for tid in range(s._cfg_max_threads):
                 if (s._state_rob_status[tid] == 2 and
                         not s._state_done_squashing[tid]):
-                    for i in range(s._cfg_squash_width):
+                    # Thread-exiting override (spec Section 3.5):
+                    # squash all remaining in one cycle.
+                    if (commit_req is not None and
+                            tid < s._cfg_max_threads and
+                            commit_req.bc_thread_exiting[tid]):
+                        walk_count = s._state_count[tid]
+                    else:
+                        walk_count = s._cfg_squash_width
+                    for i in range(s._cfg_rob_size):
+                        if i >= walk_count:
+                            break
                         sq_it = s._state_squash_it[tid]
                         max_e = s._state_max_entries[tid]
                         logical_ptr = sq_it
@@ -788,9 +793,15 @@ class ROBCL(Component):
                             vcounts[itid] += 1
                             if max_e > 0:
                                 vtail = (vtail + 1) % max_e
-                            s._state_youngest_seqnum[itid] = inst.get(
-                                "seqnum", 0
-                            )
+                            # Insert-time update (Scenario 1, §3.5.1).
+                            # Squash-time update (step 2) takes priority
+                            # when both fire in the same cycle.
+                            if not (commit_req is not None
+                                    and commit_req.rob_squash_req
+                                    and commit_req.rob_squash_thread == itid):
+                                s._state_youngest_seqnum[itid] = inst.get(
+                                    "seqnum", 0
+                                )
                             inserted_any = True
                     s._state_count[itid] = vcounts[itid]
                     s._state_tail_ptr[itid] = vtail

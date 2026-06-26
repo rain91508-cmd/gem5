@@ -138,6 +138,9 @@ class RenameROBSquashWalkReq:
     rob_squash_walk_req: bool = False
     rob_squash_walk_thread: int = 0
     rob_squash_walk_start_seqnum: int = 0
+    # Commit FIP FIFO full back-pressure (ADR 0002, Spec Section 1.4/3.6).
+    # When asserted, the ROB walk FSM holds walk_ptr and walk_valid[] stable.
+    cmt_fip_full: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -146,6 +149,7 @@ class RenameROBSquashWalkReq:
             "rob_squash_walk_start_seqnum": _u48(
                 self.rob_squash_walk_start_seqnum
             ),
+            "cmt_fip_full": bool(self.cmt_fip_full),
         }
 
     @classmethod
@@ -156,6 +160,7 @@ class RenameROBSquashWalkReq:
             rob_squash_walk_start_seqnum=d.get(
                 "rob_squash_walk_start_seqnum", 0
             ),
+            cmt_fip_full=d.get("cmt_fip_full", False),
         )
 
 

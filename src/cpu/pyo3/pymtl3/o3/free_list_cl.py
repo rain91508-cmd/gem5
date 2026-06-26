@@ -36,6 +36,7 @@ from .interfaces.rename_freelist_ifc import RenameFreeListReq, RenameFreeListRes
 from .interfaces.commit_freelist_ifc import CommitFreeListReq
 from .interfaces.free_list_checkpoint_ifc import (
     FreeListCheckpointSaveReq,
+    FreeListCheckpointSaveResp,
     FreeListCheckpointRestoreReq,
     FreeListCheckpointRestoreResp,
 )
@@ -82,6 +83,7 @@ class FreeListCL(Component):
         cfg_alloc_width=None,
         cfg_num_checkpoints=P.MaxCheckpoints,
         cfg_init_consumed_per_class=None,
+        cfg_max_pushes_between_checkpoints=None,
     ):
         # ------------------------------------------------------------------
         # Config parameters (s._cfg_*)
@@ -109,6 +111,13 @@ class FreeListCL(Component):
             cfg_init_consumed_per_class = [0] * 7
         s._cfg_init_consumed_per_class = list(cfg_init_consumed_per_class)
         s._cfg_max_phys_regs = max(s._cfg_num_phys_regs_per_class)
+        # Max frees between checkpoints (Spec Section 7: SquashCheckpointInterval x MaxDestRegs)
+        # Used to oversize per-class FIFO depth for checkpoint wrap-around safety (Spec 3.1)
+        if cfg_max_pushes_between_checkpoints is None:
+            cfg_max_pushes_between_checkpoints = (
+                P.SquashCheckpointInterval * P.MaxDestRegs
+            )
+        s._cfg_max_pushes_between_checkpoints = cfg_max_pushes_between_checkpoints
 
         N = s._cfg_alloc_width
         NUM_CKPT = s._cfg_num_checkpoints
@@ -128,12 +137,34 @@ class FreeListCL(Component):
             free_list[c][i] = PhysRegId(reg_class=c, index=i,
                                         flat_index=offset + i)
             for i in 0..NumPhysRegs[c]-1.
+
+            Spec Section 3.1: the per-class FIFO storage is oversized to
+            depth = NumPhysRegs[c] + MaxPushesBetweenCheckpoints so that
+            pushes (frees) after a checkpoint cannot wrap around and
+            overwrite SRAM positions that were valid at checkpoint time
+            (checkpoint wrap-around safety). The first NumPhysRegs[c]
+            slots are populated with the initial physical registers;
+            the remaining MaxPushesBetweenCheckpoints slots are left as
+            None placeholders (safe because the FIFO invariant guarantees
+            pushes always write a slot before any read touches it).
             """
             result = [None] * s._cfg_num_renameable_classes
             flat_offset = 0
             for c in range(s._cfg_num_renameable_classes):
                 n = s._cfg_num_phys_regs_per_class[c]
-                class_list = [None] * n
+                depth = max(1, n + s._cfg_max_pushes_between_checkpoints)
+                # Oversized storage: the first n slots hold the real
+                # initial physical registers; the remaining
+                # (depth - n) slots are left as None placeholders.
+                # This is safe because the FIFO invariant guarantees
+                # pushes always write a slot before any read touches it
+                # (reads are bounded by [head, head+count) which starts
+                # within [0, n)). List multiplication ([None]*depth) is
+                # permitted by R_FV08; comprehensions / range(local) are
+                # not, so we fill the first n slots using the
+                # max-phys-regs range bound with an `if i < n` filter
+                # (same pattern as the original implementation).
+                class_list = [None] * depth
                 for i in range(s._cfg_max_phys_regs):
                     if i < n:
                         class_list[i] = _make_phys_reg_id(
@@ -158,12 +189,26 @@ class FreeListCL(Component):
 
         # cl_check: const_func
         def _make_tail():
-            """Create initial tail pointers: all 0 (Spec Section 4.5).
+            """Create initial tail pointers: NumPhysRegs[c] per class.
 
-            tail wraps to 0 after filling all N positions; count
-            disambiguates full vs empty.
+            Spec Section 4.5 item 2: tail[c] = NumPhysRegs[c]. The
+            per-class FIFO is loaded with registers 0..NumPhysRegs[c]-1
+            using the write-then-advance convention (same as Section 4.2
+            addReg), so after loading the tail points at the next free
+            slot, which is index NumPhysRegs[c]. This is a valid index
+            because the FIFO is oversized to depth =
+            NumPhysRegs[c] + MaxPushesBetweenCheckpoints (Spec Section
+            3.1).
+
+            (Known Gap #20 resolution: the previous value of 0 was an
+            off-by-one bug that only worked because depth was equal to
+            NumPhysRegs[c], making 0 ≡ NumPhysRegs[c] (mod depth). With
+            the oversized depth, tail must explicitly be NumPhysRegs[c].)
             """
-            return [0] * s._cfg_num_renameable_classes
+            result = [0] * s._cfg_num_renameable_classes
+            for c in range(s._cfg_num_renameable_classes):
+                result[c] = s._cfg_num_phys_regs_per_class[c]
+            return result
 
         # cl_check: const_func
         def _make_count():
@@ -192,6 +237,16 @@ class FreeListCL(Component):
             return result
 
         # cl_check: const_func
+        def _make_ckpt_valid():
+            """Create checkpoint valid flags: all False (Spec Section 3.2).
+
+            Spec Section 3.2 + 4.5 item 3: ckpt_valid[slot] is a 1-bit
+            per-checkpoint slot occupancy flag, cleared to 0 (False) on
+            reset (all checkpoint storage invalidated).
+            """
+            return [False] * s._cfg_num_checkpoints
+
+        # cl_check: const_func
         def _make_pending_free_reg():
             """Create pending free-reg array: all default PhysRegId."""
             result = [None] * s._cfg_alloc_width
@@ -209,13 +264,14 @@ class FreeListCL(Component):
         s._make_tail = _make_tail
         s._make_count = _make_count
         s._make_ckpt_storage = _make_ckpt_storage
+        s._make_ckpt_valid = _make_ckpt_valid
         s._make_pending_free_reg = _make_pending_free_reg
         s._make_phys_reg_id = _make_phys_reg_id
 
         # ------------------------------------------------------------------
         # State variables (s._state_* -- written only by @update_ff)
         # Spec Section 3.1: per-class FIFO queues
-        # Spec Section 3.2: checkpoint storage
+        # Spec Section 3.2: checkpoint storage (incl. ckpt_valid)
         # ------------------------------------------------------------------
 
         s._state_free_list = _make_free_list()
@@ -225,6 +281,12 @@ class FreeListCL(Component):
         s._state_ckpt_head = _make_ckpt_storage()
         s._state_ckpt_tail = _make_ckpt_storage()
         s._state_ckpt_count = _make_ckpt_storage()
+        s._state_ckpt_valid = _make_ckpt_valid()
+        # fl_ckpt_save_done / fl_ckpt_restore_done are 1-cycle pulses
+        # (Spec Section 2.4 + 5.3a/5.3b). Asserted one cycle after the
+        # request. Tracked as registered state so callers can poll via
+        # is_save_done() / is_restore_done() after a sim_tick().
+        s._state_save_done = False
         s._state_restore_done = False
 
         # ------------------------------------------------------------------
@@ -298,7 +360,13 @@ class FreeListCL(Component):
                 if req.fl_alloc_req_valid[i]:
                     c = req.fl_alloc_req_reg_class[i]
                     if c < s._cfg_num_renameable_classes and available[c] > 0:
-                        depth = max(1, s._cfg_num_phys_regs_per_class[c])
+                        # Spec Section 3.1: oversized depth for
+                        # checkpoint wrap-around safety.
+                        depth = max(
+                            1,
+                            s._cfg_num_phys_regs_per_class[c]
+                            + s._cfg_max_pushes_between_checkpoints,
+                        )
                         resp.fl_alloc_resp_valid[i] = True
                         resp.fl_alloc_resp_phys_reg[i] = (
                             s._state_free_list[c][virtual_head[c]]
@@ -433,6 +501,12 @@ class FreeListCL(Component):
                 s._state_ckpt_head = _make_ckpt_storage()
                 s._state_ckpt_tail = _make_ckpt_storage()
                 s._state_ckpt_count = _make_ckpt_storage()
+                # Spec Section 4.5 item 3: all checkpoint storage
+                # invalidated on reset.
+                s._state_ckpt_valid = _make_ckpt_valid()
+                # Spec Section 2.4 + 5.3: done pulses are 1-cycle and
+                # deasserted on reset.
+                s._state_save_done = False
                 s._state_restore_done = False
                 # Clear pending buffers
                 s._pending_alloc_valid = [False] * s._cfg_alloc_width
@@ -445,26 +519,42 @@ class FreeListCL(Component):
                 s._pending_ckpt_restore_id = 0
             else:
                 # 1. Apply pending checkpoint restore (highest priority,
-                #    supersedes alloc/free) (Spec Section 4.4)
+                #    supersedes alloc/free) (Spec Section 4.4).
+                #    Registered 1-cycle operation; restored registers
+                #    available for allocation in the cycle after restore
+                #    completes (N+1, Spec Section 5.3b).
                 if s._pending_ckpt_restore_valid:
                     restore_id = s._pending_ckpt_restore_id
                     for c in range(s._cfg_num_renameable_classes):
                         s._state_head[c] = s._state_ckpt_head[c][restore_id]
                         s._state_tail[c] = s._state_ckpt_tail[c][restore_id]
                         s._state_count[c] = s._state_ckpt_count[c][restore_id]
+                    # fl_ckpt_restore_done pulse (1-cycle)
                     s._state_restore_done = True
                     s._pending_ckpt_restore_valid = False
                 else:
+                    # Deassert the 1-cycle restore-done pulse
                     s._state_restore_done = False
 
-                # 2. Apply pending checkpoint save (Spec Section 4.3)
+                # 2. Apply pending checkpoint save (Spec Section 4.3).
+                #    Registered 1-cycle operation per ADR 0003; Rename is
+                #    stalled during the save cycle so FreeList and
+                #    RenameMap observe identical state. fl_ckpt_save_done
+                #    is asserted one cycle after the save request.
                 if s._pending_ckpt_save_valid:
                     save_id = s._pending_ckpt_save_id
                     for c in range(s._cfg_num_renameable_classes):
                         s._state_ckpt_head[c][save_id] = s._state_head[c]
                         s._state_ckpt_tail[c][save_id] = s._state_tail[c]
                         s._state_ckpt_count[c][save_id] = s._state_count[c]
+                    # Spec Section 3.2 + 4.3: mark slot occupied
+                    s._state_ckpt_valid[save_id] = True
+                    # fl_ckpt_save_done pulse (1-cycle)
+                    s._state_save_done = True
                     s._pending_ckpt_save_valid = False
+                else:
+                    # Deassert the 1-cycle save-done pulse
+                    s._state_save_done = False
 
                 # 3. Apply pending frees (push to FIFO) (Spec Section 4.2)
                 for i in range(s._cfg_alloc_width):
@@ -474,8 +564,12 @@ class FreeListCL(Component):
                             c < s._cfg_num_renameable_classes
                             and s._cfg_num_phys_regs_per_class[c] > 0
                         ):
+                            # Spec Section 3.1: oversized depth for
+                            # checkpoint wrap-around safety.
                             depth = max(
-                                1, s._cfg_num_phys_regs_per_class[c]
+                                1,
+                                s._cfg_num_phys_regs_per_class[c]
+                                + s._cfg_max_pushes_between_checkpoints,
                             )
                             s._state_free_list[c][s._state_tail[c]] = (
                                 s._pending_free_reg[i]
@@ -495,8 +589,12 @@ class FreeListCL(Component):
                             c < s._cfg_num_renameable_classes
                             and s._state_count[c] > 0
                         ):
+                            # Spec Section 3.1: oversized depth for
+                            # checkpoint wrap-around safety.
                             depth = max(
-                                1, s._cfg_num_phys_regs_per_class[c]
+                                1,
+                                s._cfg_num_phys_regs_per_class[c]
+                                + s._cfg_max_pushes_between_checkpoints,
                             )
                             s._state_head[c] = (
                                 s._state_head[c] + 1
@@ -543,6 +641,28 @@ class FreeListCL(Component):
             return s._state_restore_done
 
         s.is_restore_done = is_restore_done
+
+        def is_save_done():
+            """Return True if a checkpoint save completed this cycle.
+
+            Spec Section 2.4 + 5.3a (ADR 0003): fl_ckpt_save_done is
+            asserted one cycle after the save request (registered 1-cycle
+            save). Symmetric with is_restore_done().
+            """
+            return s._state_save_done
+
+        s.is_save_done = is_save_done
+
+        def is_ckpt_valid(slot):
+            """Return True if checkpoint slot is occupied.
+
+            Spec Section 3.2 + 4.3: ckpt_valid[slot] is set when a save
+            captures state into the slot, cleared on reset. Used to verify
+            a restore targets a valid (previously-saved) checkpoint.
+            """
+            return s._state_ckpt_valid[slot]
+
+        s.is_ckpt_valid = is_ckpt_valid
 
         def get_free_list_entry(c, i):
             """Return the PhysRegId at position i in class c's free list."""

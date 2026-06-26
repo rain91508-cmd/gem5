@@ -11,7 +11,7 @@ Test classes:
   - TestMiscReg: identity mapping, no FreeList alloc
   - TestCheckpointSave: save spec_map to checkpoint slot
   - TestCheckpointRestore: restore spec_map from checkpoint slot
-  - TestPinnedWrites: pinned register reuse, pin counter decrement
+  - TestPinnedWrites: pinned register reuse, pin counter behavior
   - TestCanRename: capacity check from FreeList
 """
 
@@ -85,9 +85,9 @@ def make_ckpt_save_req(slot_id, tid=0):
     from o3.interfaces.renamemap_checkpoint_ifc import RenameMapCheckpointSaveReq
 
     return RenameMapCheckpointSaveReq(
-        rmap_checkpoint_save_valid=True,
-        rmap_checkpoint_id=slot_id,
-        rmap_checkpoint_tid=tid,
+        rmap_ckpt_save_valid=True,
+        rmap_ckpt_id=slot_id,
+        rmap_ckpt_tid=tid,
     )
 
 
@@ -96,9 +96,9 @@ def make_ckpt_restore_req(slot_id, tid=0):
     from o3.interfaces.renamemap_checkpoint_ifc import RenameMapCheckpointRestoreReq
 
     return RenameMapCheckpointRestoreReq(
-        rmap_checkpoint_restore_valid=True,
-        rmap_checkpoint_restore_id=slot_id,
-        rmap_checkpoint_restore_tid=tid,
+        rmap_ckpt_restore_valid=True,
+        rmap_ckpt_restore_id=slot_id,
+        rmap_ckpt_restore_tid=tid,
     )
 
 
@@ -394,6 +394,112 @@ class TestCheckpointRestore:
         assert rmap.is_restore_done()
         rmap.sim_tick()
         assert not rmap.is_restore_done()
+
+
+class TestPinnedWrites:
+    """Spec Section 4.2: Pinned register reuse.
+
+    When pin_count > 0 for an arch reg, rename reuses the previous
+    mapping instead of allocating a new phys reg (Spec 4.2).  The
+    pin counter is stored in RenameMap (separate from PhysRegId
+    metadata) and initialized to 0 on reset.
+
+    Implementation note (CONTEXT.md item 14): in the current CL
+    model the pin counter is never incremented/decremented; the
+    reuse path exists but is only reachable when a test directly
+    sets the counter (simulating what PhysRegFile does in RTL).
+    The spec describes the intended RTL behavior where PhysRegFile
+    increments the counter and rename decrements it.
+    """
+
+    def test_pin_count_zero_allocates_normally(self):
+        """When pin_count == 0, rename allocates from FreeList (Spec 4.2)."""
+        rmap = make_rename_map()
+        from o3.interfaces.types import RegId
+
+        # pin_count is 0 by default (reset initializes to 0)
+        assert rmap.get_pin_count(0, 0, 0) == 0
+
+        lookup_req = make_lookup_req([False] * 32, [RegId()] * 32)
+        rename_req = make_rename_req(
+            [True] + [False] * 15,
+            [RegId(reg_class=0, index=0)] + [RegId()] * 15,
+        )
+        _, rename_resp = rmap.rename_bundle(lookup_req, rename_req, 0)
+
+        # Normal alloc: new != prev (new is freshly allocated)
+        assert rename_resp.rename_resp_valid[0]
+        assert (
+            rename_resp.rename_new_phys_reg[0].index
+            != rename_resp.rename_prev_phys_reg[0].index
+        )
+        # prev should be the initial mapping (index 0)
+        assert rename_resp.rename_prev_phys_reg[0].index == 0
+        # new should be the first free phys reg (index 8)
+        assert rename_resp.rename_new_phys_reg[0].index == 8
+
+    def test_pinned_register_reuses_mapping(self):
+        """When pin_count > 0, rename reuses prev mapping (Spec 4.2)."""
+        rmap = make_rename_map()
+        from o3.interfaces.types import RegId
+
+        # Rename arch reg (class=0, index=0) once to establish a non-initial
+        # mapping.  Initial mapping: phys reg index 0.  First alloc: index 8.
+        lookup_req = make_lookup_req([False] * 32, [RegId()] * 32)
+        rename_req = make_rename_req(
+            [True] + [False] * 15,
+            [RegId(reg_class=0, index=0)] + [RegId()] * 15,
+        )
+        _, rename_resp = rmap.rename_bundle(lookup_req, rename_req, 0)
+        assert rename_resp.rename_new_phys_reg[0].index == 8
+        rmap.sim_tick()  # Apply bypass to spec_map
+
+        # Set pin_count > 0 to force the reuse path (simulating
+        # PhysRegFile's numPinnedWrites in RTL -- Spec 4.2).
+        rmap._state_pin_count[0][0][0] = 1
+
+        # Rename the same arch reg again -- should reuse the current mapping
+        # (index 8) instead of allocating a new phys reg (index 9).
+        lookup_req2 = make_lookup_req([False] * 32, [RegId()] * 32)
+        rename_req2 = make_rename_req(
+            [True] + [False] * 15,
+            [RegId(reg_class=0, index=0)] + [RegId()] * 15,
+        )
+        _, rename_resp2 = rmap.rename_bundle(lookup_req2, rename_req2, 0)
+
+        # Pinned: new == prev (reuse path taken, no new allocation)
+        assert rename_resp2.rename_resp_valid[0]
+        assert (
+            rename_resp2.rename_new_phys_reg[0].index
+            == rename_resp2.rename_prev_phys_reg[0].index
+        )
+        # new should equal the current mapping (index 8 from first rename)
+        assert rename_resp2.rename_new_phys_reg[0].index == 8
+
+    def test_pin_counter_not_decremented_in_cl(self):
+        """CL model does not decrement pin counter (CONTEXT.md item 14).
+
+        The spec (Section 4.2) describes decrement as intended RTL
+        behavior.  The CL keeps the counter unchanged (dead code path).
+        This test documents the implementation gap.
+        """
+        rmap = make_rename_map()
+        from o3.interfaces.types import RegId
+
+        # Set pin_count > 0 (simulating PhysRegFile's increment in RTL)
+        rmap._state_pin_count[0][0][0] = 2
+
+        lookup_req = make_lookup_req([False] * 32, [RegId()] * 32)
+        rename_req = make_rename_req(
+            [True] + [False] * 15,
+            [RegId(reg_class=0, index=0)] + [RegId()] * 15,
+        )
+        rmap.rename_bundle(lookup_req, rename_req, 0)
+        rmap.sim_tick()
+
+        # Pin counter should NOT be decremented (CL implementation gap).
+        # The spec describes decrement as RTL behavior; CL does not implement it.
+        assert rmap.get_pin_count(0, 0, 0) == 2
 
 
 class TestCanRename:

@@ -462,6 +462,85 @@ class TestSquash:
         # Remaining 4 entries done
         assert rob.get_rob_status(0) == 1  # Running
 
+    def test_squash_updates_youngest_seqnum(self):
+        """ADR 0001: squash sets youngest_seqnum to the squash point.
+
+        Spec Section 3.5.1 Scenario 2: Commit-driven squash update is the
+        single source of truth for youngest_seqnum.
+        """
+        rob = make_rob()
+        # Insert seqnums 1, 2, 3 — youngest becomes 3
+        rob.rob_insert(make_insert_req(
+            [True, True, True], thread=0,
+            inst_list=[make_inst(1), make_inst(2), make_inst(3)],
+        ))
+        rob.sim_tick()
+        assert rob.get_youngest_seqnum(0) == 3
+        # Squash at seqnum 1 — youngest should become 1
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=1))
+        rob.sim_tick()
+        assert rob.get_youngest_seqnum(0) == 1
+
+    def test_youngest_seqnum_squash_overrides_insert(self):
+        """ADR 0001: when squash and insert fire same cycle, squash wins.
+
+        Spec Section 3.5.1: Commit-driven squash update takes priority over
+        the insert-time update. The insert still allocates the entry, but
+        youngest_seqnum reflects the squash point.
+        """
+        rob = make_rob()
+        # Insert seqnums 1, 2 — youngest becomes 2
+        rob.rob_insert(make_insert_req(
+            [True, True], thread=0,
+            inst_list=[make_inst(1), make_inst(2)],
+        ))
+        rob.sim_tick()
+        assert rob.get_youngest_seqnum(0) == 2
+        # Same cycle: insert seqnum 3 AND squash at seqnum 1
+        rob.rob_insert(make_insert_req(
+            [True], thread=0, inst_list=[make_inst(3)],
+        ))
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=1))
+        rob.sim_tick()
+        # Squash wins: youngest_seqnum == squash_seqnum, not inserted seqnum
+        assert rob.get_youngest_seqnum(0) == 1
+        # Insert still happened: count increased
+        assert rob.get_count(0) == 3
+
+    def test_thread_exiting_override(self):
+        """Spec Section 3.5: bc_thread_exiting squashes all entries in one cycle.
+
+        When Commit asserts bc_thread_exiting[tid], the squash invalidation
+        walk processes all remaining entries (walk_count = count) instead of
+        the default SquashWidth, completing in a single cycle.
+        """
+        rob = make_rob()
+        # Insert 8 entries (seqnums 1-8) in 2 batches
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 1) for i in range(4)],
+        ))
+        rob.sim_tick()
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 5) for i in range(4)],
+        ))
+        rob.sim_tick()
+        assert rob.get_count(0) == 8
+        # Squash all entries with thread-exiting override
+        rob.rob_commit(make_commit_req(
+            squash=True, thread=0, squash_seqnum=0,
+            bc_thread_exiting=0,
+        ))
+        rob.sim_tick()
+        # All 8 entries squashed in one cycle
+        assert rob.is_done_squashing(0)
+        assert rob.get_rob_status(0) == 1  # Running (done)
+        for i in range(8):
+            assert rob.get_entry(i).is_squashed, f"entry {i} not squashed"
+        # youngest_seqnum updated to squash point (ADR 0001)
+        assert rob.get_youngest_seqnum(0) == 0
+
 
 class TestSquashRecoveryWalk:
     """Spec Section 3.6: Squash Recovery Walk (Rename)."""
@@ -565,6 +644,57 @@ class TestSquashRecoveryWalk:
         assert resp.rob_squash_walk_arch_reg[0][0].index == 5
         assert resp.rob_squash_walk_prev_phys_reg[0][0].flat_index == 3
         assert resp.rob_squash_walk_new_phys_reg[0][0].flat_index == 10
+
+    def test_cmt_fip_full_stall(self):
+        """ADR 0002: walk holds stable when cmt_fip_full asserted.
+
+        When Commit's FIP FIFO is full (cmt_fip_full=True on a continuation
+        request), the ROB walk FSM holds walk_ptr and walk_valid[] stable —
+        no advance. The previous beat is returned unchanged. When
+        cmt_fip_full deasserts, the walk resumes from the held position.
+        """
+        rob = make_rob()
+        # Insert 8 entries (seqnums 1-8) in 2 batches
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 1) for i in range(4)],
+        ))
+        rob.sim_tick()
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 5) for i in range(4)],
+        ))
+        rob.sim_tick()
+        assert rob.get_count(0) == 8
+        # Squash seqnum 2 (entries 3-8 squashed, 6 entries to walk)
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=2))
+        rob.sim_tick()
+        # Walk 1: 4 beats (seqnums 8,7,6,5), not done (2 remaining)
+        walk_req1 = make_walk_req(req=True, thread=0, start_seqnum=2)
+        resp1 = rob.rob_squash_walk(walk_req1)
+        assert sum(resp1.rob_squash_walk_valid) == 4
+        assert not resp1.rob_squash_walk_done
+        # Capture beat values for stall comparison
+        seqnums_1 = list(resp1.rob_squash_walk_seqnum)
+        valid_1 = list(resp1.rob_squash_walk_valid)
+        rob.sim_tick()
+        assert rob.get_walk_active(0)
+        # Walk 2: cmt_fip_full=True → stall, retains previous beat
+        walk_req2 = make_walk_req(req=False, thread=0, start_seqnum=2,
+                                  cmt_fip_full=True)
+        resp2 = rob.rob_squash_walk(walk_req2)
+        assert list(resp2.rob_squash_walk_seqnum) == seqnums_1
+        assert list(resp2.rob_squash_walk_valid) == valid_1
+        assert not resp2.rob_squash_walk_done
+        rob.sim_tick()
+        # walk_ptr should NOT have advanced — still active
+        assert rob.get_walk_active(0)
+        # Walk 3: cmt_fip_full=False → resume, completes with 2 beats
+        walk_req3 = make_walk_req(req=False, thread=0, start_seqnum=2,
+                                  cmt_fip_full=False)
+        resp3 = rob.rob_squash_walk(walk_req3)
+        assert sum(resp3.rob_squash_walk_valid) == 2
+        assert resp3.rob_squash_walk_done
 
 
 class TestFindBySeqNum:

@@ -187,7 +187,8 @@ def make_inst(seqnum, tid=0, pc=0, num_dests=0,
 
 def make_commit_req(read_head=False, retire=False, squash=False, find=False,
                     thread=0, retire_count=0, squash_seqnum=0, find_seqnum=0,
-                    clear_can_commit=False, clear_seqnum=0):
+                    clear_can_commit=False, clear_seqnum=0,
+                    bc_thread_exiting=None):
     """Create a CommitToROBReq.
 
     Args:
@@ -201,10 +202,13 @@ def make_commit_req(read_head=False, retire=False, squash=False, find=False,
         find_seqnum: seqnum to find
         clear_can_commit: clear can_commit on head
         clear_seqnum: seqnum of head entry being cleared
+        bc_thread_exiting: per-thread thread-exiting override (Spec 3.5).
+            Accepts an int (sets that thread to True) or a list of bools.
     """
     from o3.interfaces.commit_rob_ifc import CommitToROBReq
+    from o3.params import O3Params as P
 
-    return CommitToROBReq(
+    req = CommitToROBReq(
         rob_read_head_req=read_head,
         rob_read_head_thread=thread,
         rob_retire_req=retire,
@@ -220,6 +224,16 @@ def make_commit_req(read_head=False, retire=False, squash=False, find=False,
         rob_clear_can_commit_thread=thread,
         rob_clear_can_commit_seqnum=clear_seqnum,
     )
+    if bc_thread_exiting is not None:
+        if isinstance(bc_thread_exiting, int):
+            te = [False] * P.MaxThreads
+            te[bc_thread_exiting] = True
+        else:
+            te = list(bc_thread_exiting)
+            while len(te) < P.MaxThreads:
+                te.append(False)
+        req.bc_thread_exiting = te
+    return req
 
 
 # ---------------------------------------------------------------------------
@@ -270,14 +284,23 @@ def make_wb_update(valid_list, seqnum_list, set_completed=None,
 # Helper: create squash walk request
 # ---------------------------------------------------------------------------
 
-def make_walk_req(req=False, thread=0, start_seqnum=0):
-    """Create a RenameROBSquashWalkReq."""
+def make_walk_req(req=False, thread=0, start_seqnum=0, cmt_fip_full=False):
+    """Create a RenameROBSquashWalkReq.
+
+    Args:
+        req: True to start a new walk, False to continue
+        thread: thread ID
+        start_seqnum: squash point seqnum (walk stops at <= this)
+        cmt_fip_full: Commit FIP FIFO full back-pressure (ADR 0002).
+            When True on a continuation, the walk holds stable.
+    """
     from o3.interfaces.rename_rob_ifc import RenameROBSquashWalkReq
 
     return RenameROBSquashWalkReq(
         rob_squash_walk_req=req,
         rob_squash_walk_thread=thread,
         rob_squash_walk_start_seqnum=start_seqnum,
+        cmt_fip_full=cmt_fip_full,
     )
 
 
