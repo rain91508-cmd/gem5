@@ -44,4 +44,32 @@ The LSQ models gem5's `SplitDataRequest` mechanism: unaligned accesses spanning 
 ### Scoreboard Shadow
 
 **IQ regScoreboard shadow**:
-The IQ maintains its own internal `regScoreboard` (a secondary bit-vector mirroring the main Scoreboard). Rename populates `readySrcIdx[]` on the instruction at dispatch time by querying the main Scoreboard; the IQ never directly queries the main Scoreboard. Matches gem5 C++ (`inst_queue.hh:533`, `inst_queue.cc:1475`).
+The IQ maintains its own internal `regScoreboard` (a secondary bit-vector). It is NOT a mirror of the main Scoreboard — it is the IQ's own cache, initialized to 0 (all busy) at reset. The IQ relies on Rename's per-instruction `readySrcIdx[]` for initial readiness; its own shadow scoreboard only catches the Rename→IQ-insert race window (when a producer completes between Rename and IQ insertion). Matches gem5 C++ (`inst_queue.hh:527-533`, `inst_queue.cc:503-510, 1475`).
+_Avoid_: "mirror of main Scoreboard", "broadcast from main Scoreboard"
+
+### Round-2 Architectural Terms
+
+**FUPool as compute core**:
+FUPool owns Phase B compute (not just allocation + timing). Accepts operand data + opClass from ReadOperand, executes via pyisa dispatch table (opClass → execute function), produces arrayed result data at N+opLatency. FUPool owns Phase B only — Phase A (operand read) in ReadOperand, Phase C (writeback) in WriteBack. See ADR 0006.
+_Avoid_: "FUPool is pure allocation", "IEW calls inst->execute()"
+
+**IEW control/datapath split**:
+IEW is the control plane (instruction lifecycle + pipeline control): Dispatch + IQ (+MemDepUnit) + IEW Control. Datapath blocks are siblings: ReadOperand, FUPool, LSQ, WriteBack. Shared resources are siblings: Scoreboard, PhysRegFile. All inside O3 Execution block. See ADR 0007.
+_Avoid_: "IEW owns IQ/FUPool/LSQ as children" (gem5 C++ ownership model — rejected for CL)
+
+**Separated IQ + FU clusters**:
+5 per-type clusters (Int, Float, Branch, Vector, Mem), each with own IQ + dedicated FUs. Cross-queue age arbiter selects globally-oldest across all clusters for multi-issue. No `claimed[]` mask (clusters are independent). Major deviation from gem5's unified IQ + unified FUPool. See ADR 0008.
+_Avoid_: "unified IQ", "capability matrix" (gem5 model — rejected for CL)
+
+**Cross-queue age arbiter**:
+Selects globally-oldest across all 5 cluster IQs up to IssueWidth per cycle. 5-way age compare (peek each cluster's oldest, select youngest seqNum). Replaces gem5's global `listOrder`.
+
+**FUPool completion routing via WriteBack**:
+FUPool→WriteBack (seqnum + result_data[MaxDestRegs]), WriteBack→IQ (seqnum for wakeDependents). Single output port from FUPool. WriteBack CAMs its in-flight table (small); IQ reuses existing dependency-graph CAM. See ADR 0009.
+_Avoid_: "fu_complete goes to IQ directly" (gem5 model — rejected for CL)
+
+**Arrayed result interface**:
+FUPool's result output is arrayed: `fu_complete_result_data[MaxDestRegs]`, each with valid+data. Single-cycle writeback for all dests. Resolves multi-dest instructions (AMO, branch-with-link). pyisa execute returns a tuple/list of results.
+
+**In-flight tracking**:
+Per-instruction state (issued / executed / completed) owned by WriteBack (the sink/completion point). Producers (ReadOperand, FUPool, LSQ) signal issued/executed to WriteBack. IEW Control queries WriteBack for drain/squash status.

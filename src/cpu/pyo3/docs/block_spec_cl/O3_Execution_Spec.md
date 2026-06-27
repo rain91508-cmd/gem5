@@ -571,17 +571,17 @@ else:
 
 ### 7.3 Issue Stage Changes
 
-For phased execution, the Issue stage performs **Phase A** (operand read):
+For phased execution, **Phase A** (operand read) is now owned by the **ReadOperand** block (a datapath sibling of IEW per ADR 0007) — no longer "the Issue stage" directly. See [ReadOperand_Block_Spec.md](ReadOperand_Block_Spec.md):
 - Reads source registers from PhysRegFile using renamed physical register IDs
 - Packages operands into the appropriate dataclass
-- Passes operands to Execute stage alongside the instruction
+- Passes operands to FUPool (Phase B) alongside the instruction, via `fu_operand_data[MaxSrcRegs]`
 
 ### 7.4 Writeback Stage Changes
 
-The Writeback stage performs **Phase C** (result write):
-- Receives result dataclass from Execute stage
+**Phase C** (result write) is now owned by the **WriteBack** block (a datapath sibling of IEW per ADR 0007) — no longer "the Writeback stage" directly. See [WriteBack_Block_Spec.md](WriteBack_Block_Spec.md):
+- Receives arrayed result data `{fu_complete_seqnum, fu_complete_result_data[MaxDestRegs]}` from FUPool (per ADR 0009)
 - Writes to destination physical registers in PhysRegFile
-- Updates Scoreboard and wakes dependents
+- Updates Scoreboard and signals IQ via `wb_wake_seqnum` to wake dependents (per ADR 0009)
 
 ---
 
