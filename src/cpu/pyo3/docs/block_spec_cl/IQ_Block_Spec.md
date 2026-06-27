@@ -49,12 +49,12 @@ The IQ parent block coordinates 5 cluster IQs. Dispatch routes each instruction 
 
 The cross-queue age arbiter is a sub-block of the IQ parent. It **replaces gem5's global `listOrder`**. Each cycle it:
 
-1. Peeks each cluster's oldest ready instruction (the head of that cluster's age-ordered ready queue).
-2. Performs a **5-way age compare**: select the instruction with the youngest `seqNum` (globally-oldest).
-3. Allocates an FU from that cluster's FUPool (combinational `getUnit`). If the cluster has no free capable FU, the instruction is skipped this cycle (remains at the cluster's head) and the arbiter moves to the next-youngest cluster.
+1. Peeks each (cluster, op_class) pair's oldest ready instruction (the head of that pair's age-ordered ready queue). [round-3 C1 fix: per-(cluster, op_class) candidates, not per-cluster — preserves issue bandwidth when one op-class's FUs are busy but another's are free.]
+2. Performs a **global age compare** across all non-skipped (cluster, op_class) candidates: select the instruction with the youngest `seqNum` (globally-oldest).
+3. Allocates an FU from that cluster's FUPool (combinational `getUnit`). If that (cluster, op_class) pair has no free capable FU, only that pair is skipped this cycle (the instruction remains at its head); other op-classes in the same cluster remain eligible.
 4. Repeats up to `IssueWidth` selections per cycle.
 
-> The arbiter is a 5-way compare (depth `log2(5)`), far shallower than gem5's global `log2(Num_OpClasses)` (~`log2(80)`) comparator tree. Each cluster's internal age compare (across its own op-classes) is itself small.
+> The arbiter is a `sum_c(Num_OpClasses_In_Cluster[c])`-way compare (~18-20 candidates, depth `log2(~20)` ≈ 5), far shallower than gem5's global `log2(Num_OpClasses)` (~`log2(80)`) comparator tree. Each cluster's internal age compare (across its own op-classes) is itself small.
 
 ### 2.3 FUPool Completion Routing via WriteBack (ADR 0009)
 
@@ -95,7 +95,7 @@ Dispatch calls these methods to insert renamed instructions. Up to `MaxWidth` in
 |----------------------|------|-------------|
 | `insert` | `inst: DynInst, src_ready[]: bool[MaxSrcRegs]` | Normal insert (qualifier `00`). `src_ready[]` is the Rename-time readiness snapshot. Routed to cluster by `inst.opClass`. |
 | `insertNonSpec` | `inst: DynInst` | Non-speculative insert (qualifier `01`). Skips dep registration; waits for Commit release. |
-| `insertBarrier` | `inst: DynInst` | Barrier insert (qualifier `10`). Non-spec + `memDepUnit[tid].insertBarrier(inst)`. |
+| `insertBarrier` | `inst: DynInst` | Barrier insert (qualifier `10`). Non-spec + `memDepUnit[tid].insertBarrier(seqNum, tid, isReadBarrier, isWriteBarrier, isHtmCmd)` (H1: field bundle). |
 | `recordProducer` | `inst: DynInst` | Register dest-reg producer entries for an instruction that bypasses IQ scheduling (e.g. NOP-with-dest). Calls only `addToProducers` (routed to the cluster owning `inst.opClass`); skips `addToDependents`/`addIfReady`. Matches C++ `recordProducer` (`inst_queue.hh:306`); called by IEW at `iew.cc:1058`. |
 | `insert.rdy()` | — | Per-slot rdy guard: `count[tid] < maxEntries[tid]` AND `IQ has free entries` (sum of per-cluster free entries). |
 
@@ -109,14 +109,16 @@ Replaces the round-1 `fu_complete_*` interface from the FUPool. Per ADR 0009, FU
 
 | Method (CalleeIfcCL) | Args | Description |
 |----------------------|------|-------------|
-| `wakeDependents` | `completed_seqnum: SeqNumWidth` | Producer completed (signalled by WriteBack). CAM seqnum → (cluster, iq_idx); read producer's dest regs; for each dest reg walk the cluster's dep graph consumer chain, mark consumers' `src_ready[]`, enqueue newly-ready into the cluster's ready queues. Also handle mem/barrier completion side-effects (§5.4). |
+| `wakeDependents` | `completed_seqnum: SeqNumWidth, decr_wb_outstanding: 1` | Producer completed (signalled by WriteBack). The `decr_wb_outstanding` bit (1 = multi-cycle op, `op_latency > 1`) drives the unconditional `state_wbOutstanding -= 1` (C3 fix, §5.4). CAM seqnum → (cluster, iq_idx); read producer's dest regs; for each dest reg walk the cluster's dep graph consumer chain, mark consumers' `src_ready[]`, enqueue newly-ready into the cluster's ready queues. Also handle mem/barrier completion side-effects (§5.4). |
 | `wakeDependents.rdy()` | — | Always `True` (the IQ always accepts wakeups). |
 
-> Up to `WritebackWidth` producers may complete per cycle → up to `WritebackWidth` `wakeDependents` calls per cycle, buffered into `pending_wake[]`. `WritebackWidth` is typically `≥ IssueWidth` to avoid a writeback bottleneck.
+> Up to `WritebackWidth` producers may complete per cycle → up to `WritebackWidth` `wakeDependents` calls per cycle, buffered into `pending_wake[]` (with the `decr_wb_outstanding` bit buffered into `pending_wake_decr_wb_outstanding[w]` alongside `pending_wake_seqnum[w]`). `WritebackWidth` is typically `≥ IssueWidth` to avoid a writeback bottleneck.
+
+> **`decr_wb_outstanding` bit (round-3 C3 fix):** the IQ's seqnum CAM (§4.8) stores only `{cluster_id, cluster_iq_idx}` — not `op_latency`. Once squash clears the CAM entry, the IQ cannot tell whether a completing op was multi-cycle. WriteBack knows `op_latency` from its in-flight table (populated at `ro_inst_issued`); it sets `decr_wb_outstanding = (op_latency > 1)` and sends it alongside the seqnum. The IQ decrements `state_wbOutstanding` whenever this bit is set, **regardless of CAM validity or squash state** — matching gem5's unconditional `--wbOutstanding` at `inst_queue.cc:830`. Without this bit, `wbOutstanding` would leak for squashed multi-cycle ops whose CAM entry was cleared, permanently breaking drain detection (§8.3).
 
 > **Identifier (R2-C3):** seqnum is the identifier. WriteBack does **not** pass `iq_idx`. The IQ reuses its existing seqnum→entry CAM (§4.8). The FUPool stores only `seqnum` (no `iq_idx`); the IQ does not require the FUPool to know its internal indexing.
 
-> **DynInstPtr not carried:** unlike gem5 C++ (`FUCompletion` event carries `DynInstPtr`), the CL `wb_wake_seqnum` carries only a seqnum. The IQ looks up the producer's `DynInstPtr` and dest regs via the seqnum CAM → per-cluster entry. This is the CL/HW-faithful realization of `wakeDependents` (C++ `inst_queue.cc:1168` uses the `DynInstPtr` to read `numDestRegs`/`renamedDestIdx`; the CL model reads them from the IQ entry instead).
+> **DynInstPtr not carried:** unlike gem5 C++ (`FUCompletion` event carries `DynInstPtr`), the CL `wb_wake_seqnum` carries only a seqnum (plus the 1-bit `decr_wb_outstanding`). The IQ looks up the producer's `DynInstPtr` and dest regs via the seqnum CAM → per-cluster entry. This is the CL/HW-faithful realization of `wakeDependents` (C++ `inst_queue.cc:1168` uses the `DynInstPtr` to read `numDestRegs`/`renamedDestIdx`; the CL model reads them from the IQ entry instead).
 
 ### 3.3 MemDepUnit → IQ: `mdu_wakeup` (CalleeIfcCL, next-cycle after MDU event)
 
@@ -156,9 +158,9 @@ FU allocation is **combinational and same-cycle**, and **per-cluster** (ADR 0008
 
 | Method (CalleeIfcCL) | Args | Description |
 |----------------------|------|-------------|
-| `commit` | `seqnum: SeqNumWidth, tid: ThreadIdWidth` | Free `instList[tid]` entries (per-cluster) with `seqNum ≤ seqnum`. Broadcast to all 5 clusters; each cluster frees its own `instList[tid]` entries. Also pops matching `state_instsToExecute` entries (§5.9). |
+| `commit` | `seqnum: SeqNumWidth, tid: ThreadIdWidth` | Free `instList[tid]` entries (per-cluster) with `seqNum ≤ seqnum`. Broadcast to all 5 clusters; each cluster frees its own `instList[tid]` entries, recycles IQ entry slots (C4 fix, §5.9), and clears seqnum CAM entries. Also pops matching `state_instsToExecute` entries. |
 | `scheduleNonSpec` | `seqnum: SeqNumWidth, tid: ThreadIdWidth` | Release the non-speculative instruction at `seqnum`: set `can_issue`, evaluate readiness, enqueue or notify MemDepUnit. CAM seqnum → route to cluster. |
-| `violation` | `store: DynInst, load: DynInst` | Forward to `memDepUnit[tid].violation()` to train StoreSet predictor. |
+| `violation` | `store: DynInst, load: DynInst` | Extract `(store.seqNum, store.pc, load.seqNum, load.pc)` and forward to `memDepUnit[tid].violation(store.seqNum, store.pc, load.seqNum, load.pc)` to train StoreSet predictor. (H1/L9: explicit field bundle per MDU spec §1.1 — no `DynInst` pass-through to MDU.) |
 
 ### 3.7 Execute/LSQ → IQ: Replay (CalleeIfcCL) — round-2 C5 fix
 
@@ -166,7 +168,7 @@ These CalleeIfcCL methods (described behaviorally in §5.8) are invoked by Execu
 
 | Method (CalleeIfcCL) | Args | Description |
 |----------------------|------|-------------|
-| `rescheduleMemInst` | `inst: DynInst` | TLB miss/fault: reset translation state, `can_issue=0`, `memDepUnit[tid].reschedule(inst)`. |
+| `rescheduleMemInst` | `inst: DynInst` | TLB miss/fault: reset translation state, `can_issue=0`, `memDepUnit[tid].reschedule(inst.seqNum)` (H1: field bundle). |
 | `replayMemInst` | `inst: DynInst` | `memDepUnit[tid].replay()`: bulk re-evaluation of all pending mem insts. |
 | `retryMemInst` | `inst: DynInst` | Push to `state_retryMemInsts[cluster]`. Next `@update_ff` drains via `addReadyMemInst`. |
 | `blockMemInst` | `inst: DynInst` | Cache blocked: `issued=0; can_issue=0`, push to `state_blockedMemInsts[cluster]`. |
@@ -271,36 +273,54 @@ state_arbiter_selection : list<{cluster, op_class, inst}>   # this cycle's selec
 ```
 def cross_queue_arbitrate():
     selected = []
-    # mask of clusters skipped this cycle (no free FU, or no ready inst, or squash-stalled)
-    cluster_skip = [False] * 5
+    # Per-(cluster, op_class) skip mask: True = no free FU this cycle, do not revisit.
+    # [round-3 C1 fix] Replaces the per-cluster cluster_skip[c] mask, which over-skipped
+    # entire clusters (e.g., if IntAlu FUs were busy, IntDiv was missed). Now each
+    # (cluster, op_class) pair is skipped independently, matching gem5's per-op-class
+    # listOrder iteration (inst_queue.cc:875, 1010-1013).
+    oc_skip = [[False]*Num_OpClasses_In_Cluster[c] for c in 0..4]
+    # Per-(cluster, op_class) local peek pointer (combinational; advances within the loop).
+    # [round-3 C2 fix] Replaces cluster_fupool[c].pop_oldest() — FUPool has no pop_oldest
+    # method (fu_pool.hh:178 only declares getUnit). The ready-queue pop is deferred to
+    # up_commit_issue() (§5.5) via pending_issue[]. This local advance just moves the
+    # combinational peek so the next-oldest inst in the same op_class is visible to the
+    # next iteration (fixes H4: same-cluster multi-issue).
+    peek_idx = [[0]*Num_OpClasses_In_Cluster[c] for c in 0..4]
     while len(selected) < IssueWidth:
-        # Peek each non-skipped cluster's oldest ready inst
         candidates = []
         for c in 0..4:
-            if cluster_skip[c]: continue
-            if state_squashInProg[c]: continue                  # per-thread squash stall (C14)
-            head = peek_cluster_oldest(c)                        # {op_class, seqnum, inst} or None
-            if head is None: cluster_skip[c] = True; continue
-            candidates.append((c, head))
+            for oc in op_classes_of(c):
+                if oc_skip[c][oc]: continue
+                head = peek_cluster_oc_oldest(c, oc, peek_idx[c][oc])  # {seqnum, inst} or None
+                if head is None: oc_skip[c][oc] = True; continue
+                # per-thread squash stall (C14); index by [c][tid] not [c] (round-3 M4 fix)
+                if state_squashInProg[c][head.inst.tid]: continue
+                candidates.append((c, oc, head))
         if not candidates: break
-        # 5-way age compare: select youngest seqNum (globally-oldest)
-        c_win, head_win = min(candidates, key=lambda x: x[1].seqnum)
+        # Global age compare across ALL non-skipped (cluster, op_class) candidates.
+        # select youngest seqNum (globally-oldest). The compare width is
+        # sum_c(Num_OpClasses_In_Cluster[c]) (~18-20), depth log2(~20) ~= 5.
+        c_win, oc_win, head_win = min(candidates, key=lambda x: x[2].seqnum)
         # Try FU allocation in the winning cluster (combinational CallerIfcCL)
         resp = cluster_fupool[c_win].getUnit(head_win.inst.op_class)
         if resp.no_capable:
             # spec issue; record no_capable_fu flag, proceed (fatal if commits)
-            selected.append((c_win, head_win, fu_idx=-1, op_latency=1, pipelined=False, no_capable=True))
-            cluster_fupool[c_win].pop_oldest(head_win.op_class)   # consumed by select
+            selected.append((c_win, oc_win, head_win, fu_idx=-1, op_latency=1,
+                             pipelined=False, no_capable=True))
+            peek_idx[c_win][oc_win] += 1     # advance local peek; state pop deferred to @update_ff
         elif resp.busy:
-            cluster_skip[c_win] = True                            # no free FU this cycle; try other clusters
+            oc_skip[c_win][oc_win] = True    # skip ONLY this (cluster, op_class); other oc's still eligible
             continue
         else:
-            selected.append((c_win, head_win, resp.fu_idx, resp.op_latency, resp.pipelined, no_capable=False))
-            cluster_fupool[c_win].pop_oldest(head_win.op_class)
+            selected.append((c_win, oc_win, head_win, resp.fu_idx, resp.op_latency,
+                             resp.pipelined, no_capable=False))
+            peek_idx[c_win][oc_win] += 1
     return selected
 ```
 
-> The arbiter is a 5-way age compare (depth `log2(5)`), replacing gem5's global `listOrder` comparator tree across `Num_OpClasses` (~80) entries. The cluster-level `listOrder[cluster]` is internal to each cluster (depth `log2(Num_OpClasses_In_Cluster)`).
+> `peek_cluster_oc_oldest(c, oc, idx)` reads `state_readyInsts[c][oc]` at index `idx` without mutating state (combinational peek). `op_classes_of(c)` returns the set of op-classes belonging to cluster `c` per §2.1. `head.inst.tid` is used for the per-thread squash-stall check (M4 fix: `state_squashInProg` is indexed `[c][tid]`, not `[c]`).
+
+> The arbiter is a `sum_c(Num_OpClasses_In_Cluster[c])`-way age compare (~18-20 candidates, depth `log2(~20)` ≈ 5), replacing gem5's global `listOrder` comparator tree across `Num_OpClasses` (~80) entries. The per-(cluster, op_class) candidate set (round-3 C1 fix) preserves issue bandwidth that the prior per-cluster skip mask lost. The cluster-level `listOrder[cluster]` is internal to each cluster (depth `log2(Num_OpClasses_In_Cluster)`).
 
 > **No `claimed[]` mask at the IQ parent (ADR 0008):** each cluster's FUPool handles same-cycle same-op-class allocations within that cluster. The IQ parent does not maintain a global mask.
 
@@ -373,6 +393,8 @@ state_seqnum_cam[SeqNumWidth → {cluster_id, cluster_iq_idx}]   # CAM, valid bi
 
 > **CAM sizing:** the CAM has `IQSize` entries (sum across clusters). For `IQSize ≤ 128`, a single associative CAM is feasible. For larger IQs, partition by seqnum-hash into `NumBanks` banks (each bank CAMs its slice in parallel).
 
+> **CAM does NOT store `op_latency` (round-3 C3 context):** the CAM entry is `{valid, cluster_id, cluster_iq_idx}` only. Once squash clears `valid = 0` (§5.10), the IQ cannot recover `op_latency` from a late-arriving `wb_wake_seqnum` for a squashed multi-cycle op. This is why the `decr_wb_outstanding` bit is carried on the `wb_wake_seqnum` interface (§3.2) rather than looked up from the CAM — WriteBack knows `op_latency` from its in-flight table and sends the bit alongside the seqnum.
+
 ### 4.9 Global Counters / Status (IQ parent + per-cluster)
 
 | Variable | Scope | Width | Description |
@@ -380,6 +402,7 @@ state_seqnum_cam[SeqNumWidth → {cluster_id, cluster_iq_idx}]   # CAM, valid bi
 | `state_freeEntries` | parent | log2(IQSize+1) | Global free entry count (sum across clusters) |
 | `state_count[cluster][tid]` | per-cluster | log2(ClusterIQSize+1) × MaxThreads | Per-cluster per-thread used count |
 | `state_clusterFreeEntries[cluster]` | per-cluster | log2(ClusterIQSize+1) | Per-cluster free count |
+| `state_cluster_free_list[cluster]` | per-cluster | LIFO stack of log2(ClusterIQSize) | Per-cluster IQ entry free list (round-3 C4 fix). `alloc_cluster_iq_entry(c)` pops from this stack at insert (§5.2); commit (§5.9) and squash (§5.10) push recycled `iq_idx` back. Drives `state_clusterFreeEntries[c]` / `state_freeEntries` bookkeeping. |
 | `state_maxEntries[cluster][tid]` | per-cluster | log2(ClusterIQSize+1) × MaxThreads | Per-cluster per-thread cap (SMT policy) |
 | `state_wbOutstanding` | parent | log2(IQSize+1) | Multi-cycle FU ops in flight across all clusters (drain detection) |
 | `state_squashInProg[cluster][tid]` | per-cluster | MaxThreads | Multi-cycle squash walk active in this cluster for this thread |
@@ -447,7 +470,9 @@ def up_commit_inserts():
             addToDependents(c, iq_idx, e.inst, e.src_ready[])
             addToProducers(c, iq_idx, e.inst)
             if e.inst.isMemRef:
-                memDepUnit[e.inst.tid].insert(e.inst)        # CallerIfcCL to MDU sub-comp
+                memDepUnit[e.inst.tid].insert(e.inst.seqNum, e.inst.tid, e.inst.isLoad,
+                    e.inst.pc, e.inst.isReadBarrier, e.inst.isWriteBarrier,
+                    e.inst.isHtmCmd, all(e.src_ready[]))    # H1: field bundle, not DynInst
                 # MDU will push mdu_wakeup when mem deps resolve
             else:
                 addIfReady(c, iq_idx)   # if all src_ready[] set, push to readyInsts[c][op_class]
@@ -456,9 +481,13 @@ def up_commit_inserts():
             addToProducers(c, iq_idx, e.inst)                   # still register dest regs
             # skip addToDependents, skip addIfReady — wait for scheduleNonSpec
             if e.inst.isMemRef:
-                memDepUnit[e.inst.tid].insertNonSpec(e.inst)
+                memDepUnit[e.inst.tid].insertNonSpec(e.inst.seqNum, e.inst.tid, e.inst.isLoad,
+                    e.inst.pc, e.inst.isReadBarrier, e.inst.isWriteBarrier,
+                    e.inst.isHtmCmd, all(e.src_ready[]))    # H1: field bundle
         elif e.qualifier == 10:      # Barrier
-            memDepUnit[e.inst.tid].insertBarrier(e.inst)     # MUST be first
+            memDepUnit[e.inst.tid].insertBarrier(e.inst.seqNum, e.inst.tid,
+                e.inst.isReadBarrier, e.inst.isWriteBarrier,
+                e.inst.isHtmCmd)     # H1: field bundle; MUST be first
             state_nonSpecInsts[c][e.inst.seqNum] = e.inst
             addToProducers(c, iq_idx, e.inst)
             # skip addToDependents, skip addIfReady
@@ -539,17 +568,30 @@ def up_apply_wakeups():
     for w in 0..WritebackWidth-1:
         if not pending_wake_valid[w]: continue
         sn = pending_wake_seqnum[w]                     # seqnum only (no DynInstPtr, no iq_idx)
+        decr = pending_wake_decr_wb_outstanding[w]      # C3 fix: 1 = multi-cycle op (op_latency > 1)
         entry = state_seqnum_cam[sn]                    # shared CAM → {cluster, cluster_iq_idx}
         if not entry.valid:                              # stale wakeup (squashed/committed)
+            # C3 fix: STILL decrement wbOutstanding if multi-cycle — matches gem5's
+            # unconditional --wbOutstanding at inst_queue.cc:830. The CAM entry was cleared
+            # by squash (§5.10) or commit (§5.9), but the FU was real and completed.
+            if decr: state_wbOutstanding -= 1
             pending_wake_valid[w] = False; continue
         c = entry.cluster; iq_idx = entry.cluster_iq_idx
         inst = state_iq_entry[c][iq_idx].inst           # recover DynInstPtr from entry
+        if inst.squashed:                                # H3 defense-in-depth (C++ inst_queue.cc:1091 asserts !squashed)
+            # CAM entry still valid but inst marked squashed (race between squash walk and
+            # wakeup buffering). Skip consumer-chain walk (dest regs cleared at squash §5.10);
+            # still handle wbOutstanding per C3 fix.
+            if decr: state_wbOutstanding -= 1
+            pending_wake_valid[w] = False; continue
         # mem/barrier completion side-effects (round-1 if/elif fix, C++ 1097-1109):
         if inst.isMemRef:
-            memDepUnit[inst.tid].completeInst(inst)    # notify MDU (C++ 1097-1099)
+            memDepUnit[inst.tid].completeInst(inst.seqNum, inst.tid, inst.isStore,    # H1: field bundle
+                inst.isAtomic, inst.isReadBarrier, inst.isWriteBarrier, inst.isHtmCmd)  # C++ 1097-1099
             inst.inIQ = 0; inst.memOpDone = 1           # clearInIQ/memOpDone (C++ 1103-1104)
         elif inst.isReadBarrier or inst.isWriteBarrier:
-            memDepUnit[inst.tid].completeInst(inst)     # barrier releases mem insts (C++ 1106-1108)
+            memDepUnit[inst.tid].completeInst(inst.seqNum, inst.tid, inst.isStore,    # H1: field bundle
+                inst.isAtomic, inst.isReadBarrier, inst.isWriteBarrier, inst.isHtmCmd)  # C++ 1106-1108
         for d in 0..inst.numDestRegs-1:
             preg = inst.phys_dest_reg[d]
             if inst.destIsAlwaysReady[d]: continue
@@ -584,11 +626,13 @@ def up_apply_wakeups():
                            and state_regScoreboard[c][state_iq_entry[c][ciq].phys_src_reg[i]]:
                             state_iq_entry[c][ciq].broadcast_wakeup_pending[i] = 0
                     addIfReady(c, ciq)
-        # Forward completion to instsToExecute (multi-cycle path; single-cycle handled at issue §5.5)
-        # Critical C3 fix: this push is for the multi-cycle completion path ONLY.
-        # Single-cycle ops are pushed at issue commit (§5.5) gated on op_latency == 1.
-        state_instsToExecute.push(inst)                 # multi-cycle: completed, drain-track
-        state_wbOutstanding -= 1                        # multi-cycle op drained
+        # Forward completion to instsToExecute (multi-cycle path only; gated on decr_wb_outstanding)
+        # C3 fix: this push and the wbOutstanding decrement are for multi-cycle ops ONLY
+        # (decr == 1, i.e. op_latency > 1). Single-cycle ops (decr == 0) are pushed at issue
+        # commit (§5.5) gated on op_latency == 1; they do NOT reach this path.
+        if decr:
+            state_instsToExecute.push(inst)             # multi-cycle: completed, drain-track
+            state_wbOutstanding -= 1                    # multi-cycle op drained
         pending_wake_valid[w] = False
 
     # --- Memory-dependency wakeups (from MemDepUnit, arrived this cycle) ---
@@ -611,7 +655,7 @@ if e.is_mem_ref:
     # [Issue 16] Route mem-inst readiness through the MDU so it controls the final
     # enqueue (matches C++ inst_queue.cc:1543-1552). The MDU pushes mdu_wakeup when
     # memDeps==0 && regsReady, which routes through addReadyMemInst (below).
-    memDepUnit[e.tid].regsReady(e.inst)
+    memDepUnit[e.tid].regsReady(e.inst.seqNum)    # H1: field bundle (seqnum only)
     return
 if all(e.src_ready[0..num_srcs-1]) and not any(e.broadcast_wakeup_pending):
     state_readyInsts[c][e.op_class].push_oldest(e)
@@ -630,10 +674,10 @@ def up_select_issue():
     issued_insts = []                              # bundle to send to ReadOperand (CallerIfcCL)
     pending_issue_count = 0
     selected = cross_queue_arbitrate()             # §4.4 — returns up to IssueWidth selections
-    for (c, head, fu_idx, op_latency, pipelined, no_capable) in selected:
+    for (c, oc, head, fu_idx, op_latency, pipelined, no_capable) in selected:
         inst = head.inst
         if inst.squashed:                          # lazy cleanup — buffer pop, no issue
-            pending_issue[pending_issue_count] = {kind: POP_SQUASHED, c, op_class: head.op_class}
+            pending_issue[pending_issue_count] = {kind: POP_SQUASHED, c, op_class: oc}
             pending_issue_count += 1
             continue
         if bc_serialize_after_active[inst.tid]: continue   # serialization gate
@@ -646,7 +690,7 @@ def up_select_issue():
             inst.no_capable_fu = 1                           # C++ setNoCapableFU() at inst_queue.cc:952-953
         # Buffer issue decision (state mutation deferred to @update_ff)
         pending_issue[pending_issue_count] = {
-            kind: ISSUE, c, inst, op_class: head.op_class, fu_idx, op_latency, pipelined}
+            kind: ISSUE, c, inst, op_class: oc, fu_idx, op_latency, pipelined}
         pending_issue_count += 1
         issued_insts.append(inst)                  # bundle for ReadOperand (same payload)
         # CallerIfcCL calls (same-cycle, cluster FUPool / ReadOperand consume immediately):
@@ -655,7 +699,7 @@ def up_select_issue():
         if fu_idx >= 0 and (op_latency == 1 or pipelined):
             cluster_fupool[c].freeUnitNextCycle(fu_idx)
         if inst.is_mem_ref:
-            memDepUnit[inst.tid].issue(inst)       # notify MDU (CallerIfcCL to sub-comp)
+            memDepUnit[inst.tid].issue(inst.seqNum, inst.isStore)       # H1: field bundle; notify MDU
     # push issue bundle to ReadOperand (1-cycle registered at ReadOperand side) — ADR 0007
     if issued_insts:
         s.readoperand.issue_req(valid=1, insts=issued_insts, size=len(issued_insts))
@@ -678,6 +722,10 @@ def up_commit_issue():
         state_iq_entry[c][iq_idx].issued = 1
         state_iq_entry[c][iq_idx].fu_idx = d.fu_idx
         if not inst.is_mem_ref: state_iq_entry[c][iq_idx].inIQ = 0   # clearInIQ
+        # [round-3 C4 fix] inIQ=0 marks the entry as "left the scheduler" but does NOT free
+        # the IQ entry slot. The entry is retained until commit (§5.9 recycles when inIQ==0)
+        # or squash (§5.10 recycles all squashed entries). The seqnum CAM entry is also kept
+        # until commit/squash — it's needed for wb_wake_seqnum routing (§5.4).
         state_readyInsts[c][d.op_class].pop_oldest()
         update_listOrder(c, d.op_class)
         # CRITICAL C3 FIX: gate the instsToExecute push on op_latency == 1 ONLY.
@@ -704,7 +752,7 @@ Per ADR 0009, the IQ **no longer receives `fu_complete_*` from the FUPool**. FU 
 
 The `wakeDependents` CalleeIfcCL method buffers into `pending_wake[]`. `@update_ff` processes it inside `up_apply_wakeups` (§5.4) — the per-dest-reg consumer-chain walk, the mem/barrier side-effects (if/elif), the regScoreboard update, the broadcast-wakeup scan, and the multi-cycle `instsToExecute.push()` + `wbOutstanding -= 1` all happen there.
 
-> **Squash-check deviation (Issue 12, updated for ADR 0009):** the `if inst.squashed: drop` check is a **deliberate CL deviation** from gem5 C++ — `processFUCompletion` (`inst_queue.cc:822-843`) does NOT check squash and unconditionally decrements `wbOutstanding` / pushes to `instsToExecute`. In the ADR 0009 model, the IQ's `wakeDependents` checks `inst.squashed` (read from the per-cluster entry via the seqnum CAM): if squashed, skip the consumer-chain walk (the producer's dest regs were already cleared at squash time §5.10) and skip the `instsToExecute.push()`, but still decrement `wbOutstanding` (the FU was real and completed). This prevents forwarding squashed insts to drain tracking but will produce `wbOutstanding` trace mismatches vs gem5; this is intentional. (Aligning with C++ exactly — dropping the check and letting drain tracking discard squashed insts — is an alternative; the chosen form is safer for the CL model.)
+> **Squash-check deviation (Issue 12, updated for ADR 0009):** the `if inst.squashed: drop` check is a **deliberate CL deviation** from gem5 C++ — `processFUCompletion` (`inst_queue.cc:822-843`) does NOT check squash and unconditionally decrements `wbOutstanding` / pushes to `instsToExecute`. In the ADR 0009 model, the IQ's `wakeDependents` checks `inst.squashed` (read from the per-cluster entry via the seqnum CAM): if squashed, skip the consumer-chain walk (the producer's dest regs were already cleared at squash time §5.10) and skip the `instsToExecute.push()`, but still decrement `wbOutstanding` if `decr_wb_outstanding` is set (the FU was real and completed; C3 fix §5.4). This prevents forwarding squashed insts to drain tracking but will produce `wbOutstanding` trace mismatches vs gem5; this is intentional. (Aligning with C++ exactly — dropping the check and letting drain tracking discard squashed insts — is an alternative; the chosen form is safer for the CL model.)
 
 > WriteBack then asserts `wb_sb_set_req` / `wb_rob_update` to Scoreboard / ROB directly (not via the IQ). The IQ is NOT on the writeback datapath; it only consumes `wb_wake_seqnum` for wakeDependents.
 
@@ -724,7 +772,7 @@ def up_apply_nonSpec():
         inst = state_iq_entry[c][iq_idx].inst
         inst.at_commit = 1; inst.can_issue = 1
         if inst.is_mem_ref:
-            memDepUnit[inst.tid].nonSpecInstReady(inst)   # MDU will push mdu_wakeup
+            memDepUnit[inst.tid].nonSpecInstReady(inst.seqNum)   # H1: field bundle; MDU will push mdu_wakeup
         else:
             addIfReady(c, iq_idx)                      # enqueue (srcs guaranteed ready)
         pending_nonSpec_valid = False
@@ -736,7 +784,7 @@ Five replay paths, each invoked by Execute/LSQ via CalleeIfcCL (§3.7) into the 
 
 | Path | Entry method | Behavior |
 |------|--------------|----------|
-| **Reschedule** | `rescheduleMemInst(inst)` | TLB miss/fault: reset translation state, `can_issue=0`, `memDepUnit[tid].reschedule(inst)`. MDU re-evaluates → `mdu_wakeup` re-enqueues. |
+| **Reschedule** | `rescheduleMemInst(inst)` | TLB miss/fault: reset translation state, `can_issue=0`, `memDepUnit[tid].reschedule(inst.seqNum)` (H1: field bundle). MDU re-evaluates → `mdu_wakeup` re-enqueues. |
 | **Replay** | `replayMemInst(inst)` | `memDepUnit[tid].replay()`: bulk re-evaluation of all pending mem insts (e.g., after a store completes). |
 | **Retry** | `retryMemInst(inst)` | Push to `state_retryMemInsts[MemIQ]`. Next `@update_ff` drains via `addReadyMemInst`. |
 | **Block** | `blockMemInst(inst)` | Cache blocked: `issued=0; can_issue=0`, push to `state_blockedMemInsts[MemIQ]`. On `cacheUnblocked()`, splice all to `state_retryMemInsts[MemIQ]`. |
@@ -755,9 +803,18 @@ def up_apply_commit():
     if pending_commit_valid:
         for c in 0..4:
             while state_instList[c][pending_commit.tid] and front.seqNum <= pending_commit.seqnum:
-                state_instList[c][pending_commit.tid].popleft()
-                # also pop matching instsToExecute entries (drain tracking)
-                # (entry already completed; freeing the instList slot is the only bookkeeping)
+                inst = state_instList[c][pending_commit.tid].popleft()
+                # [round-3 C4 fix] Recycle IQ entry slot if it's no longer needed by the scheduler.
+                # Non-mem: inIQ cleared at issue (§5.5). Mem: inIQ cleared at wb_wake_seqnum (§5.4).
+                # By commit time, inIQ == 0 for all correct-path insts → safe to recycle.
+                if not inst.inIQ:
+                    iq_idx = state_seqnum_cam[inst.seqNum].cluster_iq_idx   # recover before clear
+                    state_iq_entry[c][iq_idx].valid = 0
+                    state_cluster_free_list[c].push(iq_idx)
+                    state_clusterFreeEntries[c] += 1
+                    state_freeEntries += 1
+                    state_count[c][pending_commit.tid] -= 1
+                state_seqnum_cam[inst.seqNum].valid = 0
         # Pop state_instsToExecute entries with seqNum <= commit_seqnum (drain tracking)
         state_instsToExecute = [i for i in state_instsToExecute if i.seqNum > pending_commit.seqnum]
         pending_commit_valid = False
@@ -811,6 +868,16 @@ def up_do_squash():
                         state_dependGraph[c][d].producer_valid = 0
                         state_dependGraph[c][d].wakeup_pending = 0    # clear with producer_valid (Issue 5 resume)
                         state_deferredWakePregs[c].remove(d)          # remove from deferred queue [round-2 C7]
+                    # [round-3 C4 fix] Recycle IQ entry slot for ALL squashed instructions
+                    # (issued or not — the squash walk removes them from the IQ entirely,
+                    # unlike commit which only recycles inIQ==0 entries). Recover iq_idx
+                    # from the CAM before clearing it.
+                    iq_idx = state_seqnum_cam[inst.seqNum].cluster_iq_idx
+                    state_iq_entry[c][iq_idx].valid = 0
+                    state_cluster_free_list[c].push(iq_idx)
+                    state_clusterFreeEntries[c] += 1
+                    state_freeEntries += 1
+                    state_count[c][pending_squash.tid] -= 1
                     # Clear seqnum CAM entry
                     state_seqnum_cam[inst.seqNum].valid = 0
                     inst.squashed = 1; inst.issued = 1; inst.can_commit = 1; inst.inIQ = 0
@@ -852,18 +919,20 @@ The IQ uses a **registered-select model** (HW-friendly, recommended). The C++ ge
 Cycle N sim_tick():
   ├─ @update_ff (Layer 5) — runs FIRST
   │   ├─ reset handling
-  │   ├─ apply pending_squash (priority over wakeups; invalidates entries first; broadcast to clusters)
+  │   ├─ apply pending_squash (priority over wakeups; invalidates entries first; broadcast to clusters;
+  │   │   recycle IQ entry slots to per-cluster free list — C4 fix, §5.10)
   │   ├─ apply pending_wake[] (wb_wake_seqnum from WriteBack): shared seqnum CAM → route to cluster;
   │   │   walk per-cluster dep graph, set src_ready, update per-cluster regScoreboard,
   │   │   enqueue to readyInsts[c][op_class] via addIfReady; push multi-cycle to instsToExecute;
-  │   │   decrement wbOutstanding
+  │   │   decrement wbOutstanding gated on decr_wb_outstanding (C3 fix — even for stale CAM entries)
   │   ├─ apply pending_mdu_wake[]: set mem_deps_ready, addReadyMemInst (route to MemIQ cluster)
   │   ├─ commit pending_issue[] (from prev cycle's up_select_issue): mark issued/inIQ/fu_idx,
   │   │   pop readyInsts, push instsToExecute gated on op_latency==1 (Critical C3),
   │   │   increment wbOutstanding for multi-cycle
   │   ├─ apply pending_insert[]: route to cluster; addToDependents + addToProducers + addIfReady/nonSpec/barrier
   │   ├─ apply pending_nonSpec: scheduleNonSpec release (route to cluster)
-  │   ├─ apply pending_commit: free per-cluster instList entries; pop instsToExecute
+  │   ├─ apply pending_commit: free per-cluster instList entries; recycle IQ entry slots
+  │   │   (C4 fix, §5.9); clear seqnum CAM; pop instsToExecute
   │   ├─ drain deferredMemInsts / retryMemInsts (MemIQ cluster) → addReadyMemInst
   │   └─ clear consumed pending_* (Layer 5 is the last consumer for these)
   │
@@ -987,7 +1056,8 @@ IQ.squash (CalleeIfcCL) → buffers to pending_squash[]
 For each squashed inst (tail→head per cluster, seqNum > squashedSeqNum):
   - Path A/B (normal/acq_rel): remove consumer edges from per-cluster dep graph
   - Path C (non-spec/atomic/barrier): remove from state_nonSpecInsts[c]
-  - All paths: clear per-cluster dep graph producer heads for dest regs; clear seqnum CAM entry
+  - All paths: clear per-cluster dep graph producer heads for dest regs; clear seqnum CAM entry;
+    recycle IQ entry slot to per-cluster free list (round-3 C4 fix)
   - Mark squashed, can_commit=1; erase from state_instList[c][tid]
 MemDepUnit.squash(squashedSeqNum, tid)
    ↓
@@ -1040,7 +1110,8 @@ Each cluster's IQ entry transitions through these conceptual states. They are en
                 │  executed=1, can_commit=1    │
                 │  awaiting commit notification│
                 └──────┬──────────────────────┘
-                       │ commit(seqnum) frees instList entry; pops instsToExecute
+                       │ commit(seqnum) frees instList entry; recycles IQ entry slot
+                       │ (C4 fix, §5.9); pops instsToExecute
                        ▼
                 ┌─────────────────────────────┐
                 │  FREED (entry recycled)      │
@@ -1081,6 +1152,7 @@ The IQ is **drained** when: **all clusters'** `state_dependGraph[c]` all-empty A
 | `state_instList[c][*]`, replay lists, `state_instsToExecute` | empty |
 | `state_freeEntries` | `IQSize` (parent, sum across clusters) |
 | `state_clusterFreeEntries[c]` | `ClusterIQSize` (per cluster) |
+| `state_cluster_free_list[c]` | initialized to all indices `0..ClusterIQSize-1` (LIFO, per cluster; round-3 C4 fix) |
 | `state_count[c][tid]` | 0 (per cluster) |
 | `state_maxEntries[c][tid]` | per SMT policy (Dynamic = ClusterIQSize; Partitioned = ClusterIQSize/numThreads; Threshold = `ClusterIQSize × smtIQThreshold / 100`) |
 | `state_wbOutstanding` | 0 (parent) |

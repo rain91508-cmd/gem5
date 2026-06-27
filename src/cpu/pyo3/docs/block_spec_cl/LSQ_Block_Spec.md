@@ -2,12 +2,12 @@
 
 > **Parent spec:** [O3_Execution_Spec.md](O3_Execution_Spec.md) — LSQ is a datapath sibling of IEW (ADR 0007)
 > **Top spec:** [O3_Execution_Spec.md](O3_Execution_Spec.md)
-> **Sibling specs:** [ReadOperand_Block_Spec.md](ReadOperand_Block_Spec.md), [FUPool_Block_Spec.md](FUPool_Block_Spec.md), [WriteBack_Block_Spec.md](WriteBack_Block_Spec.md), [IEWControl_Block_Spec.md](IEWControl_Block_Spec.md), [IQ_Block_Spec.md](IQ_Block_Spec.md), [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md), [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md), [Scoreboard_Block_Spec.md](Scoreboard_Block_Spec.md)
+> **Sibling specs (ADR 0007):** datapath — [ReadOperand_Block_Spec.md](ReadOperand_Block_Spec.md), [FUPool_Block_Spec.md](FUPool_Block_Spec.md), [WriteBack_Block_Spec.md](WriteBack_Block_Spec.md); shared — [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md), [Scoreboard_Block_Spec.md](Scoreboard_Block_Spec.md); control-plane — [IEWControl_Block_Spec.md](IEWControl_Block_Spec.md) (`IQ_Block_Spec.md` and `MemDepUnit_Block_Spec.md` are sub-blocks inside IEW, not LSQ siblings)
 > **gem5 reference:** `src/cpu/o3/lsq.hh`, `src/cpu/o3/lsq.cc`, `src/cpu/o3/lsq_unit.hh`, `src/cpu/o3/lsq_unit.cc`
 > **External collaborators:** D-Cache, DTLB (memory subsystem), Commit (Control), IEW Control (squash/drain/retry), IQ/MemDepUnit (StoreSet training), WriteBack (Phase C result routing + in-flight tracking)
-> **ADRs:** [0007-iew-control-datapath-split.md](../changes/o3_execute/adr/0007-iew-control-datapath-split.md) — LSQ relocated as IEW datapath sibling (not a child)
+> **ADRs:** [0007-iew-control-datapath-split.md](../changes/o3_execute/adr/0007-iew-control-datapath-split.md) — LSQ relocated as IEW datapath sibling (not a child); [0013-full-tlbi-controller.md](../changes/o3_execute/adr/0013-full-tlbi-controller.md) — full TLBI controller integration (`tlbi_inv` / `tlbi_sync_comp`)
 
-The LSQ is the memory-access back-end of the IEW stage. It is instantiated **per thread** as a pair of circular SRAM buffers — the Load Queue (LQ) and the Store Queue (SQ) — and arbitrates the D-Cache/DTLB request/response ports. Loads execute speculatively and out-of-order; stores accumulate data at execute and write the D-Cache only at commit (in program order, serialized by `storeInFlight` under TSO).
+The LSQ is the Phase B2 memory-access datapath block, a sibling of IEW, FUPool, ReadOperand, and WriteBack within the O3 Execution subsystem (ADR 0007). IEW is the control plane (Dispatch + IQ + MemDepUnit + IEW Control); the LSQ is a datapath sibling, not a child of IEW. It is instantiated **per thread** as a pair of circular SRAM buffers — the Load Queue (LQ) and the Store Queue (SQ) — and arbitrates the D-Cache/DTLB request/response ports. Loads execute speculatively and out-of-order; stores accumulate data at execute and write the D-Cache only at commit (in program order, serialized by `storeInFlight` under TSO).
 
 ---
 
@@ -42,7 +42,7 @@ Called by the IQ when a memory instruction is issued (all register + MemDepUnit 
 
 `lq_idx`/`sq_idx` are the dispatch-allocated entry indices (echoed back from the DynInst). `eff_vaddr` is the Phase-B effective (virtual) address. The LSQ does **not** compute the EA.
 
-> **Multi-issue buffering (Issue 14):** `pending_exec_load`/`pending_exec_store` are **per-port arrays** indexed `[0..LoadPorts-1]` / `[0..StorePorts-1]` (not single-entry scalars), so the IQ may issue up to `LoadPorts`/`StorePorts` memory ops per cycle. The IQ routes each issue to the first free port slot; `rdy()` deasserts for the cycle after the first accept on each slot (the slot is occupied until consumed by `@update_once` then `@update_ff`). `up_once_load`/`up_once_store` iterate over all non-None slots and process them in parallel, subject to DTLB port count (a separate parameter). This matches the `LoadPorts=2`/`StorePorts=2` defaults (§7); for `Ports==1` the arrays degenerate to scalars.
+> **Multi-issue buffering (Issue 14):** `pending_exec_load`/`pending_exec_store` are **per-port arrays** indexed `[0..LoadPorts-1]` / `[0..StorePorts-1]` (not single-entry scalars), so the IQ may issue up to `LoadPorts`/`StorePorts` memory ops per cycle. The IQ routes each issue to the first free port slot; `rdy()` deasserts for the cycle after the first accept on each slot (the slot is occupied until consumed by `@update_once` then `@update_ff`). `up_once_load`/`up_once_store` iterate over all non-None slots and process them in parallel, subject to `DTLBPorts` (§7). When more execute requests arrive in the same cycle than `DTLBPorts`, the excess remain in `pending_exec_load[p]`/`pending_exec_store[p]` for the next cycle (per-port "consumed" bit gates re-issue). DTLB port arbitration is round-robin by port index within `@update_once` (issue 4.2). This matches the `LoadPorts=2`/`StorePorts=2` defaults (§7); for `Ports==1` the arrays degenerate to scalars.
 
 ### 1.3 IEW Control / Commit → LSQ: `commit_loads` / `commit_stores` / `ic_squash` / `ic_drain` (CalleeIfcCL)
 
@@ -89,7 +89,7 @@ Request is issued from `@update_once` (Layer 4); the asynchronous response arriv
 | Direction | Signal/Arg | Width | Description |
 |-----------|-----------|-------|-------------|
 | LSQ→DCache (req) | `dcache_req(addr, is_load, data, size, byte_enable, tid, flags)` | — | Load read or store write. `is_load=0` for store writeback (commit path). |
-| DCache→LSQ (resp) | `dcache_resp(seqnum, tid, data, fault, retry)` | — | Load data or store completion. `retry=1` → NAK (handled via `load_retry`/`load_block`). |
+| DCache→LSQ (resp) | `dcache_resp(seqnum, tid, data, fault, failure_type)` | — | Load data or store completion. `failure_type ∈ {None, Retry, Block}` (2 bits, decision F): `Retry` = port contention / transient NAK → `load_retry`; `Block` = cache globally blocked → `load_block`; `None` = normal response. The D-Cache populates `failure_type` per response (replaces the prior `state_cacheBlocked`-based classification, which lagged the cache state by one cycle). |
 | DCache→LSQ | `dcache_req_retry` | 1 | Per-port retry grant (store port un-blocked) |
 | DCache→LSQ | `cache_blocked` | 1 | D-Cache globally blocked (no new requests) |
 | DCache→LSQ | `load_ports_free` / `store_ports_free` | log2(Ports+1) | Available ports this cycle |
@@ -106,11 +106,15 @@ Request is issued from `@update_once` (Layer 4); the asynchronous response arriv
 
 `ReqTagWidth = log2(LQSize + SQSize)`. The response is buffered into `pending_dtlb_resp[tag]` and committed to `state_lq_phys_addr`/`state_sq_phys_addr` at the next edge.
 
+> **DTLB port arbitration (issue 4.2):** `dtlb_req.rdy()` is `dtlb_ports_free > 0`; the LSQ tracks `dtlb_ports_free` as a registered input from the DTLB (mirroring `load_ports_free`/`store_ports_free` in §1.5), bounded by `DTLBPorts` (§7). When more execute requests need DTLB translation in the same cycle than `DTLBPorts`, the round-robin-by-port-index arbiter in `@update_once` grants the first `DTLBPorts` requests and leaves the rest in `pending_exec_load[p]`/`pending_exec_store[p]` for the next cycle.
+
 ### 1.7 D-Cache Snoop → LSQ: `snoop_inv` (CalleeIfcCL)
 
 | Method (CalleeIfcCL) | Args | Action |
 |----------------------|------|--------|
 | `snoop_inv` | `(addr, is_resp)` | Buffer to `pending_snoop`; `@update_once` scans all LQ entries (combinational) against the cache-block-aligned address. Matching loads are marked `ReExec`; under TSO all younger loads are force-squashed. Clears LL/SC reservation on match. `snoop_resp` asserted same cycle. |
+
+> **Snoop recovery path (issue 1.5):** a snoop hit on a load with `possible_load_violation=1` sets a `ReExec` fault on that load (matching `lsq_unit.cc:496-502`); the fault propagates to Commit via the standard writeback path, and Commit triggers a squash of the faulting load and (under TSO) all younger loads. This is **not** the same path as a store-on-load `violation` — `checkSnoop` does **not** set `memDepViolator`, and the `violation` CallerIfcCL (§1.4) is not raised by the snoop path itself. The load-on-load violation CAM (§3.7) may independently raise `violation` if a younger load executes and finds an older snoop-marked load overlapping (gated by `LSQCheckLoads`, `lsq_unit.cc:549-568`).
 
 ### 1.8 Out of Scope for the CL Baseline Model
 
@@ -121,9 +125,20 @@ The following gem5 features are explicitly **out of scope** for the RISC-V basel
 | Hardware Transactional Memory (HTM) | `htmStarts`/`htmStops`/`lastRetiredHtmUid` (`lsq_unit.cc:1062-1066, 1500-1510, 1604-1609`); transactional packet marking; HTM abort; `UnsquashableDirectRequest` | **Out of scope** (Issue 17) — RISC-V baseline has no HTM | ISA with HTM (x86 RTM, ARM TME) |
 | Local access / memory-mapped IPR | `isLocalAccess()` D-Cache bypass (`lsq_unit.cc:915-927`); `localAccessor` callback | **Out of scope** (Issue 18) — gem5-specific (`M5Ops`/MMIO side-effect loads) | ISA with `M5Ops` or MMIO-side-effect loads |
 | Split / unaligned accesses | `SplitDataRequest`, `PartialFault` (`lsq_unit.cc:1379`); ADR 0005 | **In scope** (Issue 5) — full two-fragment split modeled (§2.1/§2.2 `split` field, §3.3/§3.4) | — |
-| TLBI / stale translation | `hasStaleTranslation` (gem5 §2.13); ADR 0005 | **In scope** (Issue 6) — `hasStale_translation` field + `TLBI_EXT_SYNC_COMP` (§3.3) | — |
+| TLBI / stale translation | `hasStaleTranslation` (gem5 §2.13); ADR 0005 | **In scope** (Issue 6) — `has_stale_translation` field + full `tlbi_inv` / `tlbi_sync_comp` interface (§1.9, §3.3) | — |
 
 > Note: the `local-access` writeback skip is one of the five sites that advance `state_storeWBIt` in gem5 (`:925`); since local access is out of scope here, that particular advancement site is also out of scope. The remaining four sites (`storePostSend`, SC failure, zero-size, data-prefetch) are modeled (§3.5).
+
+### 1.9 TLBI / Stale-Translation Interface (ADR 0013)
+
+Full TLBI controller integration in the baseline CL model (ADR 0013). The LSQ marks entries stale on TLBI invalidation and re-translates before re-issue; a sync barrier completes when all stale entries for `tid` have been re-translated or invalidated by squash.
+
+| Method | Direction | Args | `rdy()` | Buffered to | Committed by |
+|--------|-----------|------|---------|-------------|--------------|
+| `tlbi_inv` | CalleeIfcCL (TLBI controller → LSQ) | `(tid, addr_or_range)` | always | `pending_tlbi_inv[tid]` | `@update_ff`: sets `has_stale_translation=1` on all LQ/SQ entries for `tid` whose `phys_addr` falls in the invalidated range (or all entries for `tid` on a full flush). |
+| `tlbi_sync_comp` | CallerIfcCL (LSQ → TLBI controller) | `(tid)` | asserted in `@update_once` when all stale entries for `tid` have `has_stale_translation=0` (re-translated or invalidated by squash) | — | — |
+
+> A separate TLBI controller block spec (peer) must define the matching `tlbi_inv`/`tlbi_sync_comp` peer interface, receive TLBI instructions from Commit (SFENCE.VMA, etc.), broadcast `tlbi_inv` to all per-thread LSQs, and wait for `tlbi_sync_comp` from all LSQs before signaling completion to Commit (ADR 0013). The TLBI controller is a small control block; its complexity is in the sync barrier logic, not in data paths. `tlbi_inv` is `CalleeIfcCL` (buffered, committed at `@update_ff`); `tlbi_sync_comp` is `CallerIfcCL` (asserted from `@update_once`).
 
 ---
 
@@ -177,6 +192,7 @@ Downstream consumers (forwarding CAM §2.4, violation CAM §2.5, snoop scan §1.
 | `phys_addr` | AddrWidth | Translated physical address (forwarding CAM key) |
 | `eff_addr_valid` | 1 | `phys_addr` valid (forwarding/violation scans skip entries with `eff_addr_valid=0`) |
 | `size` | SizeWidth | Access size in bytes |
+| `flags` | FlagsWidth | LLSC/strictly-ordered/release/masked/... (mirrors LQ §2.1; required so store execute can save `flags` across DTLB translation — issues 1.2/2.1) |
 | `data` | MaxDataBytes×8 | Store data payload (written at execute edge) |
 | `canWB` | 1 | Eligible for D-Cache writeback (set at commit for regular stores; at execute for AMO/SC). Once set, entry is **squash-immune**. |
 | `committed` | 1 | Packet has been sent to D-Cache |
@@ -186,7 +202,7 @@ Downstream consumers (forwarding CAM §2.4, violation CAM §2.5, snoop scan §1.
 | `has_stale_translation` | 1 | TLBI invalidated this entry's translation (Issue 6). |
 | `lqIt` | LQIdxW | Iterator into sibling LQ — youngest load at store dispatch (`= state_lq_tail[tid]` at insert). Stored on the DynInst in gem5. |
 | `split` | SplitState | Two-fragment split/unaligned tracking (ADR 0005); each fragment translated separately, partial-fault reported with the faulting fragment's info. |
-| `fsm` | 2 | Per-entry FSM state (Section 6) |
+| `fsm` | 3 | Per-entry FSM state (Section 6; 3 bits to accommodate the `Translated` resume state — issue 1.1/2.4) |
 
 > **CAM flag decode:** `is_masked`, `strictly_ordered`, `cache_maintenance`, `is_release`, `is_data_prefetch`, `is_llsc` are combinational decodes of the entry's `flags` field (per-entry 1-bit signals read by the forwarding CAM §2.4 and the writeback path §3.5). `cache_maintenance` writeback consumes a store port and sets `storeInFlight` under TSO (§3.5; gem5 §2.11).
 
@@ -239,10 +255,11 @@ Fixed-size arrays indexed by `tid` or by entry tag; written by CalleeIfcCL metho
 | `pending_violation_ack[tid]` | `violation_ack` CalleeIfcCL (§1.1) | `@update_ff` | Clears sticky violation state (ADR 0003) |
 | `pending_dtlb_resp[tag]` | `dtlb_resp` CalleeIfcCL | `@update_ff` | Translation result → `state_*_phys_addr` |
 | `pending_dcache_resp` (FIFO depth `ResponseBufferDepth`) | `dcache_resp` CalleeIfcCL | `@update_ff` (→ `pending_resp_lookup`) | D-Cache response buffer — **multi-entry Result Queue / zombie-discard buffer** (Issue 8); `dcache_resp_stall` asserts when full |
-| `pending_dcache_retry` / `pending_load_retry` / `pending_load_block` | `dcache_resp` → `@update_ff` → `@update_once` | `@update_once` | Retry-vs-block classification pipeline (Issue 2) |
+| `pending_dcache_retry` / `pending_dcache_block` / `pending_load_retry` / `pending_load_block` | `dcache_resp` → `@update_ff` → `@update_once` | `@update_once` | `failure_type` classification pipeline (decision F; Issue 2): Retry → `pending_dcache_retry` → `pending_load_retry`; Block → `pending_dcache_block` → `pending_load_block` |
 | `pending_resp_lookup` | `@update_ff` (from `pending_dcache_resp`) | `@update_once` | Staged response arrivals awaiting LQ CAM lookup + `execute_resp` issue (Issue 2) |
 | `pending_store_complete` | `@update_ff` (from store-completion resp) | `@update_ff` (`up_ff_store_complete`) | Store completion → SQ head batch-pop |
 | `pending_snoop` | `snoop_inv` CalleeIfcCL | `@update_once` | Snoop scan |
+| `pending_tlbi_inv[tid]` | `tlbi_inv` CalleeIfcCL (§1.9) | `@update_ff` | TLBI invalidation — sets `has_stale_translation=1` on matching LQ/SQ entries (ADR 0013) |
 
 ---
 
@@ -267,9 +284,15 @@ def up_ff_lq_insert():
     for tid in range(num_threads):
         if pending_ins_load[tid] is not None:
             idx = state_lq_tail[tid]
+            inst = pending_ins_load[tid]
             state_lq[idx].valid       = 1
-            state_lq[idx].seqnum      = pending_ins_load[tid].seqnum
+            state_lq[idx].seqnum      = inst.seqnum
+            state_lq[idx].inst        = inst                  # needed by the Translated continuation (issue 1.1)
+            state_lq[idx].eff_vaddr   = 0                     # set at execute (Stage A saves args here)
+            state_lq[idx].phys_addr   = 0                     # set by DTLB resp
             state_lq[idx].eff_addr_valid = 0
+            state_lq[idx].size        = 0                     # set at execute
+            state_lq[idx].flags       = 0                     # set at execute
             state_lq[idx].fsm         = Idle
             state_lq[idx].stalled     = 0
             state_lq_tail[tid]        = (idx + 1) & (LQSize-1)
@@ -279,7 +302,7 @@ def up_ff_lq_insert():
 
 ### 3.2 Store Insert (Dispatch)
 
-Identical pattern to Section 3.1 but writes `state_sq[tail]`, capturing `is_atomic`/`is_sc`/`is_all_zeros` from the insert flags. `canWB` initializes to 0 (regular stores) — AMO/SC set it at execute (Section 3.3). `rdy()` checks `state_sq_count[tid] < SQSize`.
+Identical pattern to Section 3.1 but writes `state_sq[tail]`, capturing `is_atomic`/`is_sc`/`is_all_zeros` from the insert flags. `canWB` initializes to 0 (regular stores) — AMO/SC set it at execute (Section 3.3). `rdy()` checks `state_sq_count[tid] < SQSize`. As in §3.1, the insert initializes the execute-time fields to 0 — `inst`, `eff_vaddr`, `phys_addr`, `size`, `flags`, `data` — so the `Translated` continuation (§3.4) reads a known state; `data` in particular must be a known value before Stage A writes it across DTLB translation (issue 1.1/2.5).
 
 ### 3.3 Load Execute (Issue → Forward → D-Cache)
 
@@ -306,9 +329,18 @@ def up_once_load():
         pending_exec_load = None
         return
 
-    # Stage A: translation not yet done → issue DTLB req and stop (response is async)
+    # Stage A: translation not yet done → issue DTLB req and stop (response is async).
+    # CRITICAL (issues 1.1/2.1/2.4/2.6a): save the execute args (vaddr/size/flags)
+    # to entry state BEFORE clearing pending_exec_load. The @update_ff that commits
+    # the DTLB response sets fsm=Translated; the up_once_load_translated continuation
+    # then resumes Stage B/C reading these saved fields. Previously the args were
+    # lost when pending was cleared, so a translated load sat in Idle with no
+    # D-Cache request and no forward attempt.
     if not state_lq[lq_idx].eff_addr_valid:
         tag = lq_idx                         # unique tag for loads
+        next_lq_eff_vaddr[lq_idx] = vaddr
+        next_lq_size[lq_idx]      = size
+        next_lq_flags[lq_idx]     = flags
         dtlb_req(vaddr, tid, is_load=1, tag=tag)   # CallerIfcCL
         next_lq_fsm[lq_idx] = Translating
         pending_exec_load = None
@@ -368,16 +400,107 @@ def up_once_load():
         # retry next cycle (port unavailable) — keep pending_exec_load
         pass
 
+# DTLB response commit (Layer 5). CRITICAL (issues 1.1/2.1/2.4/2.6a): on a
+# translation hit the entry moves to the new `Translated` state (NOT back to
+# `Idle`). `Translated` is the trigger for the @update_once continuation below,
+# which resumes Stage B/C from the execute args saved in entry state during
+# Stage A. On a TLB miss the entry stays `Translating` (page walk; re-issues
+# `dtlb_req`); on a fault the entry returns to `Idle` and the fault is reported.
+def up_ff_dtlb_resp():
+    for tag in pending_dtlb_resp:
+        (paddr, fault, miss) = pending_dtlb_resp[tag]
+        if tag < LQSize:                              # load (tag == lq_idx)
+            lq_idx = tag
+            if fault == NoFault and not miss:
+                state_lq[lq_idx].phys_addr      = paddr
+                state_lq[lq_idx].eff_addr_valid = 1
+                state_lq[lq_idx].fsm            = Translated     # was: Idle
+            # else: stay Translating (miss) / return to Idle (fault path)
+        else:                                          # store (tag == LQSize + sq_idx)
+            sq_idx = tag - LQSize
+            if fault == NoFault and not miss:
+                state_sq[sq_idx].phys_addr      = paddr
+                state_sq[sq_idx].eff_addr_valid = 1
+                state_sq[sq_idx].fsm            = Translated     # was: Executed
+        pending_dtlb_resp[tag] = None
+
+# @update_once continuation: resume loads whose DTLB translation just completed
+# (fsm == Translated, set by up_ff_dtlb_resp). Re-runs Stage B (forward CAM)
+# and Stage C (D-Cache req) from the execute args saved in entry state during
+# Stage A. `Translated` is a transient state — the entry leaves it within one
+# @update_once cycle (to WaitingResp/Complete/Stalled, or stays Translated only
+# if a D-Cache port is unavailable, retrying next cycle). tid is recovered from
+# the entry's DynInstPtr (`inst.tid`).
+def up_once_load_translated():
+    for lq_idx in range(LQSize):
+        if state_lq[lq_idx].fsm != Translated: continue
+        inst  = state_lq[lq_idx].inst
+        tid   = inst.tid                      # recovered from DynInstPtr
+        size  = state_lq[lq_idx].size
+        flags = state_lq[lq_idx].flags
+        paddr = state_lq[lq_idx].phys_addr
+        # --- Stage B: SQ CAM forward search (combinational; same logic as
+        #     up_once_load, reading entry state instead of pending_exec_load) ---
+        req_s, req_e = paddr, paddr + size
+        match = None
+        sqi = state_lq[lq_idx].sqIt
+        for _ in range(SQSize):
+            if sqi == state_storeWBIt: break
+            se = state_sq[sqi]
+            if se.valid and se.eff_addr_valid:
+                if not (se.size == 0 or se.strictly_ordered or se.cache_maintenance):
+                    st_s, st_e = se.phys_addr, se.phys_addr + se.size
+                    full = (req_s >= st_s) and (req_e <= st_e)
+                    overlap = (req_s < st_e) and (req_e > st_s)
+                    if overlap and (se.is_atomic or inst.is_llsc or se.is_masked or not full):
+                        next_lq_stalled[lq_idx]            = 1
+                        next_lq_stalling_store_seq[lq_idx] = se.seqnum
+                        next_lq_eff_addr_valid[lq_idx]     = 0     # match gem5 :1576
+                        reschedule_to_iq(inst)
+                        next_lq_fsm[lq_idx] = Stalled
+                        break
+                    if full and not se.is_atomic and not inst.is_llsc and not se.is_masked:
+                        if se.is_all_zeros:
+                            match = -1                              # sentinel: zero-fill
+                            break
+                        match = sqi
+                        break
+            sqi = (sqi - 1) & (SQSize-1)
+        if match is not None:
+            if match == -1:
+                fwd_data = 0
+            else:
+                fwd_data = byte_select(state_sq[match].data, req_s - state_sq[match].phys_addr, size)
+            if FORWARDING_LATENCY == 0:
+                execute_resp(inst.seqnum, tid, is_load=1, fault=NoFault,
+                             result=fwd_data, forwarding_valid=1)
+                next_lq_fsm[lq_idx] = Complete
+            else:
+                stage_forward_result(lq_idx, fwd_data)
+                next_lq_fsm[lq_idx] = WaitingResp
+            continue
+        # --- Stage C: no forward → D-Cache load request ---
+        if load_ports_free > 0 and not cacheBlocked:
+            dcache_req(paddr, is_load=1, data=0, size, byte_enable, tid, flags)
+            next_lq_fsm[lq_idx] = WaitingResp
+        else:
+            next_lq_fsm[lq_idx] = Translated      # port unavailable: retry next cycle
+
 # D-Cache response path — CL 5-layer split (Issue 2 fix).
 # Layer 1 (CalleeIfcCL): buffer ONLY. No CallerIfcCL calls (no load_block/
 #   load_retry). The full response — including retry classification input —
 #   is buffered. `pending_dcache_resp` is a multi-entry FIFO of depth
 #   `ResponseBufferDepth` (Result Queue / zombie-discard buffer, Issue 8);
 #   `dcache_resp_stall` (§1.5) asserts when full.
-def dcache_resp(seqnum, tid, data, fault, retry):
-    if retry:
-        pending_dcache_retry.push((seqnum, tid))         # retry-vs-block decided in Layer 5
-    else:
+def dcache_resp(seqnum, tid, data, fault, failure_type):
+    # Classify by failure_type (decision F): Retry → retry queue, Block → block
+    # queue, None → normal response. Replaces the state_cacheBlocked-based
+    # classification (which lagged the cache state by one cycle).
+    if failure_type == Retry:
+        pending_dcache_retry.push((seqnum, tid))
+    elif failure_type == Block:
+        pending_dcache_block.push((seqnum, tid))         # NEW: separate block queue
+    else:                                                  # None
         pending_dcache_resp.push((seqnum, tid, data, fault))
 
 # Layer 5 (@update_ff): commit pending_* to state_* ONLY. No CallerIfcCL calls.
@@ -385,15 +508,15 @@ def dcache_resp(seqnum, tid, data, fault, retry):
 #   is deferred to Layer 2-4 (option (b) of Issue 2: simpler, matches gem5
 #   recvTimingResp → completeDataAccess structure).
 def up_ff_dcache_resp():
-    # Classify retry vs block using committed state_cacheBlocked (set by an
-    # earlier @update_ff from the cache_blocked input). Hand the decision to
-    # @update_once as a pending CallerIfcCL request.
+    # failure_type was classified in Layer 1 (dcache_resp). Forward each
+    # classified stream to its @update_once consumer. No state_cacheBlocked
+    # read here — the D-Cache embeds the failure mode per response (decision F).
     while pending_dcache_retry not empty:
         (seqnum, tid) = pending_dcache_retry.pop()
-        if state_cacheBlocked:
-            pending_load_block.push((seqnum, tid))
-        else:
-            pending_load_retry.push((seqnum, tid))
+        pending_load_retry.push((seqnum, tid))
+    while pending_dcache_block not empty:
+        (seqnum, tid) = pending_dcache_block.pop()
+        pending_load_block.push((seqnum, tid))
     # For normal responses, only mark "a response arrived for seqnum"; the
     # LQ CAM lookup + execute_resp issue happens in @update_once. This keeps
     # @update_ff free of combinational searches over state_lq[*].
@@ -422,11 +545,11 @@ def up_once_dcache_resp():
         load_block(seqnum, tid)
 ```
 
-> **Layer assignment (corrected, Issue 2):**
+> **Layer assignment (corrected, Issue 2; failure_type classification per decision F):**
 > | Layer | Site | Permitted actions |
 > |-------|------|-------------------|
-> | 1 (CalleeIfcCL) | `dcache_resp` | Buffer to `pending_dcache_resp` / `pending_dcache_retry` only — NO CallerIfcCL calls |
-> | 5 (`@update_ff`) | `up_ff_dcache_resp` | Classify retry vs block → `pending_load_retry`/`pending_load_block`; stage response arrivals → `pending_resp_lookup`. NO CallerIfcCL calls; NO CAM over `state_*` |
+> | 1 (CalleeIfcCL) | `dcache_resp` | Classify by `failure_type` → buffer to `pending_dcache_resp` (None) / `pending_dcache_retry` (Retry) / `pending_dcache_block` (Block). NO CallerIfcCL calls |
+> | 5 (`@update_ff`) | `up_ff_dcache_resp` | Forward `pending_dcache_retry` → `pending_load_retry` and `pending_dcache_block` → `pending_load_block`; stage response arrivals → `pending_resp_lookup`. NO CallerIfcCL calls; NO CAM over `state_*`; NO `state_cacheBlocked` read |
 > | 2-4 (`@update_once`) | `up_once_dcache_resp` | LQ CAM lookup, zombie discard, issue `execute_resp`/`load_retry`/`load_block` |
 >
 > **Store completions** follow the same Layer 1→5 path: `dcache_resp` buffers a store-completion response into `pending_dcache_resp` (marked `is_store`); `up_ff_dcache_resp` stages `next_storeInFlight=0` and `next_sq_completed=1`; the SQ-head batch-pop runs in the dedicated `up_ff_store_complete` (§3.5).
@@ -449,7 +572,9 @@ def up_once_dcache_resp():
 >
 > **V-16 — Partial-overlap latency (optional clarification):** When the two fragments of a split access have different D-Cache hit latencies (e.g. one hits and one misses), the load completes at the **max** of the two fragment latencies — the LQ FSM stays `WaitingResp` until both `split.frag0_valid && split.frag1_valid` (as noted above). Partial overlaps (one fragment fully forwarded, the other not) **never forward** — they always stall + replay, matching the forwarding decision matrix (§3.3) where partial coverage → stall + replay.
 >
-> **TLBI / stale-translation handling (ADR 0005, Issue 6):** on a TLBI shootdown the LSQ sets `has_stale_translation=1` on every LQ/SQ entry whose translation may be invalidated (via `startStaleTranslationFlush`). Entries with `has_stale_translation=1` must re-translate before re-issue: the execute path clears `eff_addr_valid` and re-issues `dtlb_req`. The sync barrier completes when the LSQ emits `TLBI_EXT_SYNC_COMP` after all stale entries have been re-translated (or invalidated by squash). Until then, commit may not free any store whose translation is stale.
+> **TLBI / stale-translation handling (ADR 0005, ADR 0013, Issue 6):** on a TLBI shootdown the TLBI controller calls `tlbi_inv(tid, addr_or_range)` (§1.9); `@update_ff` consumes `pending_tlbi_inv[tid]` and sets `has_stale_translation=1` on every LQ/SQ entry for `tid` whose `phys_addr` falls in the invalidated range (or all entries for `tid` on a full flush). This replaces the gem5 `startStaleTranslationFlush` internal call with an explicit external interface.
+>
+> **Stale-translation re-translation:** when `has_stale_translation=1` is set on an entry, the next `execute_load`/`execute_store` (or the next attempt to re-issue a stalled load) clears `eff_addr_valid` and re-issues `dtlb_req`; the entry remains in `Idle`/`Stalled` until re-translation completes (then follows the normal `Translating → Translated → …` resume path, §6.1/§6.2). Commit is gated: a store whose `has_stale_translation=1` may not be freed by `commit_stores` until re-translation completes (§3.5 commit gate). When all entries for `tid` have `has_stale_translation=0` (re-translated or invalidated by squash), the LSQ asserts `tlbi_sync_comp(tid)` (CallerIfcCL → TLBI controller), completing the sync barrier (ADR 0013). Until then, the TLBI controller holds the TLBI operation pending.
 
 ### 3.4 Store Execute (Issue → EA + Data Capture → Violation Scan)
 
@@ -463,8 +588,17 @@ def up_once_store():
     if pending_exec_store is None: return
     (inst, tid, sq_idx, vaddr, size, data, flags) = pending_exec_store
 
-    # Stage A: translation
+    # Stage A: translation. CRITICAL (issues 1.1/2.1/2.4): save the execute args
+    # (vaddr/size/flags AND data) to entry state BEFORE clearing pending_exec_store.
+    # `data` lives only in the pending tuple, so it must be saved here or it is
+    # lost. The @update_ff that commits the DTLB response sets fsm=Translated; the
+    # up_once_store_translated continuation then resumes Stage B/C reading these
+    # saved fields.
     if not state_sq[sq_idx].eff_addr_valid:
+        next_sq_eff_vaddr[sq_idx] = vaddr
+        next_sq_size[sq_idx]      = size
+        next_sq_flags[sq_idx]     = flags
+        next_sq_data[sq_idx]      = data              # critical: data must be saved
         dtlb_req(vaddr, tid, is_load=0, tag=LQSize + sq_idx)
         next_sq_fsm[sq_idx] = Translating              # staged via next_*, committed @update_ff
         pending_exec_store = None
@@ -485,11 +619,14 @@ def up_once_store():
     # Stage C: violation scan — younger loads overlapping this store.
     # Iterate lqi from store.lqIt forward (& (LQSize-1) wrap) to state_lq_tail[tid]
     # (exclusive) — concrete form of `lq_range_youngest(store.lqIt)` (Issue 15).
+    # Violation-scan guard (issue 2.2, HIGH): skip strictly-ordered loads, NOT
+    # possible_load_violation loads — a snoop-marked load is still a valid
+    # store-on-load violation victim (matches gem5 checkViolations lsq_unit.cc:539).
     violator = None
     lqi = state_sq[sq_idx].lqIt
     while lqi != state_lq_tail[tid]:
         le = state_lq[lqi]
-        if le.valid and le.eff_addr_valid and not le.possible_load_violation:
+        if le.valid and le.eff_addr_valid and not le.strictly_ordered:
             ls = le.phys_addr >> LSQDepCheckShift
             le2 = (le.phys_addr + le.size - 1) >> LSQDepCheckShift
             ss = paddr >> LSQDepCheckShift
@@ -509,6 +646,50 @@ def up_once_store():
         violation(tid, inst.seqnum, inst.pc,
                   violator.seqnum, violator.pc)                 # CallerIfcCL → IEW Control → IQ → MemDepUnit
     pending_exec_store = None
+
+# @update_once continuation: resume stores whose DTLB translation just completed
+# (fsm == Translated, set by up_ff_dtlb_resp in §3.3). Re-runs Stage B (EA +
+# canWB; `data` was saved to state_sq.data during Stage A and committed at the
+# edge) and Stage C (violation scan) from saved entry state (issues 1.1/2.1/2.4).
+# `Translated` is a transient state — the entry leaves it within one @update_once
+# cycle (to Executed). tid is recovered from the entry's DynInstPtr (`inst.tid`).
+def up_once_store_translated():
+    for sq_idx in range(SQSize):
+        if state_sq[sq_idx].fsm != Translated: continue
+        inst  = state_sq[sq_idx].inst
+        tid   = inst.tid                      # recovered from DynInstPtr
+        size  = state_sq[sq_idx].size
+        paddr = state_sq[sq_idx].phys_addr
+        # data already in state_sq[sq_idx].data (saved at Stage A, committed @update_ff)
+        # --- Stage B: capture EA + canWB ---
+        next_sq_eff_addr_valid[sq_idx] = 1
+        if state_sq[sq_idx].is_atomic or state_sq[sq_idx].is_sc:
+            next_sq_canWB[sq_idx] = 1                      # AMO/SC: eligible immediately
+            next_storesToWB[tid]  = state_storesToWB[tid] + 1
+        next_sq_fsm[sq_idx] = Executed
+        execute_resp(inst.seqnum, tid, is_load=0, fault=NoFault, result=0, forwarding_valid=0)
+        # --- Stage C: violation scan (younger loads; issue 2.2 guard: strictly_ordered) ---
+        violator = None
+        lqi = state_sq[sq_idx].lqIt
+        while lqi != state_lq_tail[tid]:
+            le = state_lq[lqi]
+            if le.valid and le.eff_addr_valid and not le.strictly_ordered:
+                ls = le.phys_addr >> LSQDepCheckShift
+                le2 = (le.phys_addr + le.size - 1) >> LSQDepCheckShift
+                ss = paddr >> LSQDepCheckShift
+                se2 = (paddr + size - 1) >> LSQDepCheckShift
+                if (ls <= se2) and (ss <= le2):
+                    if violator is None or le.seqnum < violator.seqnum:
+                        violator = le.inst
+            lqi = (lqi + 1) & (LQSize-1)
+        if violator is not None and not state_violation_valid[tid]:
+            next_violation_valid[tid]      = 1
+            next_violator_store_seq[tid]   = inst.seqnum
+            next_violator_store_pc[tid]    = inst.pc
+            next_violator_load_seq[tid]    = violator.seqnum
+            next_violator_load_pc[tid]     = violator.pc
+            violation(tid, inst.seqnum, inst.pc,
+                      violator.seqnum, violator.pc)
 ```
 
 > **`depCheckShift`:** addresses are right-shifted by `LSQDepCheckShift` before comparison (default 0) to reduce false violations at cache-line granularity.
@@ -642,6 +823,8 @@ See Section 3.3 Stage B and the SQ CAM (Section 2.4). Summary of invariants:
 - **Load-on-load violation** (gated by `LSQCheckLoads`): when a load executes, younger loads overlapping a snoop-marked older load are flagged `possible_load_violation` so a later snoop triggers re-execution.
 - **Snoop-driven re-execution** (Section 1.7): always active regardless of `LSQCheckLoads`; under TSO all loads younger than a matching load are force-squashed.
 - **StoreSet training:** `{store_pc, load_pc, store_seq, load_seq}` forwarded LSQ→IEW Control→IQ→MemDepUnit via `violation`.
+
+> **Snoop recovery path vs. `violation` (issue 1.5, cross-ref §1.7):** the snoop-driven re-execution above does **not** raise the `violation` CallerIfcCL (§1.4). `checkSnoop` sets a `ReExec` fault on the matching load (`lsq_unit.cc:496-502`) and does **not** set `memDepViolator`; the fault propagates to Commit via the standard writeback path, and Commit originates the squash of the faulting load (and, under TSO, younger loads). The sticky `violation` signal is reserved for the **store-on-load** and **load-on-load** CAMs above; the two recovery mechanisms are distinct. StoreSet training (the bullet above) is fed only by the `violation` path, not by snoop re-execution.
 
 **Sticky+ack handshake (ADR 0003, Issue 3 [C6]):** `violation` and its full payload (violator seqnum+PC, load seqnum+PC — [D2]) are held asserted by the LSQ from detection until `violation_ack(tid)` is received. The clear runs in `@update_ff`:
 ```
@@ -804,23 +987,25 @@ D-Cache ──snoop_inv(addr)──> [pending_snoop]
 | State | Description |
 |-------|-------------|
 | `Idle` | Allocated, awaiting issue. `execute_load` accepted. |
-| `Translating` | DTLB request in flight; `eff_addr_valid=0`. Waiting on `dtlb_resp`. |
+| `Translating` | DTLB request in flight; `eff_addr_valid=0`. Execute args (vaddr/size/flags) saved to entry state in Stage A. Waiting on `dtlb_resp`. |
+| `Translated` | DTLB hit committed at edge (`eff_addr_valid=1`, `phys_addr` set). Transient resume state — `up_once_load_translated` re-runs Stage B (forward CAM) / Stage C (D-Cache req) from saved entry state. |
 | `WaitingResp` | D-Cache load in flight (no forward); waiting on `dcache_resp`. |
 | `Complete` | Result delivered via `execute_resp`; awaiting commit to free the entry. |
 | `Stalled` | Partial-forwarding stall; `stalled=1`, waiting on stalling store completion → replay to IQ. |
 
-**Transitions:** `Idle`→`Translating` (execute_load, needs translation) or `Idle`→`WaitingResp`/`Complete` (execute_load, paddr already valid + forward/DCache). `Translating`→`Idle` (DTLB hit applied at edge → re-evaluate forward/DCache next `@update_once`). `Translating`→`Stalled` if partial overlap detected after translation. `WaitingResp`→`Complete` on `dcache_resp`. `Stalled`→`Idle` on stalling-store completion (replay). `*`→`Idle` cleared on commit/squash.
+**Transitions:** `Idle`→`Translating` (execute_load, needs translation) or `Idle`→`WaitingResp`/`Complete` (execute_load, paddr already valid + forward/DCache). `Translating`→`Translated` (DTLB hit applied at edge — issue 1.1/2.1/2.4/2.6a fix; was `Translating`→`Idle` which dropped the resume). `Translated`→`WaitingResp`/`Complete` (forward hit or D-Cache req issued from saved entry state) or `Translated`→`Stalled` (partial overlap) or `Translated`→`Translated` (D-Cache port unavailable, retry next cycle). `WaitingResp`→`Complete` on `dcache_resp`. `Stalled`→`Idle` on stalling-store completion (replay). `*`→`Idle` cleared on commit/squash.
 
-### 6.2 Per-SQ-Entry FSM (2 bits)
+### 6.2 Per-SQ-Entry FSM (3 bits)
 
 | State | Description |
 |-------|-------------|
 | `Idle` | Allocated, awaiting issue. `execute_store` accepted. |
-| `Translating` | DTLB in flight. |
+| `Translating` | DTLB in flight. Execute args (vaddr/size/flags AND `data`) saved to entry state in Stage A. |
+| `Translated` | DTLB hit committed at edge (`eff_addr_valid=1`, `phys_addr` set, `data` already saved). Transient resume state — `up_once_store_translated` re-runs Stage B (EA + `canWB` capture) / Stage C (violation scan) from saved entry state. |
 | `Executed` | EA + data captured; `canWB` set if AMO/SC. Awaiting commit (regular store) or writeback (AMO/SC). |
 | `Committed` | `canWB=1`, packet may be/has been sent to D-Cache. Awaiting completion → head pop. |
 
-**Transitions:** `Idle`→`Translating` (execute_store). `Translating`→`Executed` (DTLB resp applied, data captured at edge). `Executed`→`Committed` (`commit_stores` sets `canWB`). `Committed`→freed (D-Cache completion → batch head pop). `Idle`/`Translating`/`Executed` (with `canWB==0`) → freed on squash; `Committed` (`canWB==1`) survives squash.
+**Transitions:** `Idle`→`Translating` (execute_store). `Translating`→`Translated` (DTLB resp applied at edge — issue 1.1/2.1/2.4 fix; was `Translating`→`Executed` whose "data captured at edge" claim was false because Stage B never ran after translation). `Translated`→`Executed` (Stage B runs from saved entry state: captures `data` via `next_sq_data`, runs violation scan, sets `canWB` for AMO/SC). `Executed`→`Committed` (`commit_stores` sets `canWB`). `Committed`→freed (D-Cache completion → batch head pop). `Idle`/`Translating`/`Executed` (with `canWB==0`) → freed on squash; `Committed` (`canWB==1`) survives squash.
 
 ### 6.3 Reset and Initialization
 
@@ -841,7 +1026,7 @@ D-Cache ──snoop_inv(addr)──> [pending_snoop]
 | `state_lq[*].has_stale_translation` / `state_sq[*].has_stale_translation` | 0 |
 | `state_violation_valid[tid]` / `state_violator_*_seq[tid]` / `state_violator_*_pc[tid]` | 0 (sticky flag cleared at reset) |
 | `state_ignored_responses[tid]` | 0 |
-| All `pending_*` buffers (incl. `pending_dcache_resp` FIFO, `pending_resp_lookup`, `pending_dcache_retry`/`pending_load_retry`/`pending_load_block`, `pending_violation_ack`, `pending_store_complete`) | empty/None |
+| All `pending_*` buffers (incl. `pending_dcache_resp` FIFO, `pending_resp_lookup`, `pending_dcache_retry`/`pending_dcache_block`/`pending_load_retry`/`pending_load_block`, `pending_violation_ack`, `pending_store_complete`, `pending_tlbi_inv[tid]`) | empty/None |
 | `reservation_valid[tid]` | 0 |
 
 ---
@@ -858,6 +1043,7 @@ D-Cache ──snoop_inv(addr)──> [pending_snoop]
 | `FORWARDING_LATENCY` | 1 | 0=combinational forward, 1=registered (recommended for `SQSize≥16`) |
 | `LoadPorts` | 2 | D-Cache load ports per cycle |
 | `StorePorts` | 2 | D-Cache store ports per cycle |
+| `DTLBPorts` | 1 | DTLB translation ports per cycle (issue 4.2; typically 1, may equal `LoadPorts + StorePorts` for a fully-parallel DTLB). Bounds `dtlb_ports_free`; excess execute requests in a cycle stay in `pending_exec_*[p]` for the next cycle (round-robin arbitration, §1.2/§1.6). |
 | `needsTSO` | true | Enforce single-store-in-flight via `storeInFlight` |
 | `SMTQueuePolicy` | Dynamic | LQ/SQ sharing: `Dynamic`/`Partitioned`/`Threshold` |
 | `SMTThreshold` | — | Threshold for `Threshold` policy |

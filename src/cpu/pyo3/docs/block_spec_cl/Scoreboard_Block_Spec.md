@@ -68,9 +68,11 @@ Free (unallocated) registers are always `1`: the vector initializes to all-`1` a
 
 **SMT:** The Scoreboard is a thread-agnostic shared structure. It carries no per-thread state and accepts no `tid` parameter — verified by `scoreboard.hh:75` (single flat `std::vector<bool>`) and the absence of `ThreadID` on any `Scoreboard` method. All `tid` muxing happens at the producer side: Rename and IEW issue per-thread `unsetReg`/`setReg`/`setRegSquash` calls, and the resulting `PhysRegIdPtr` is thread-agnostic. Thread isolation is provided by disjoint physical-register assignments across per-thread RenameMaps/FreeLists, not by scoreboard partitioning. Cross-thread conflicts (two threads writing the same phys_reg) are prevented by the FreeList's exclusive-allocation invariant, not by the Scoreboard.
 
-### 2.2 Pending Write Buffers (Layer 1 → Layer 5)
+### 2.2 Pending Write Inputs (Layer 1 → Layer 5)
 
 Fixed-size per-slot buffers, populated by the write `CalleeIfcCL` methods and consumed by `@update_ff`. One slot per write method call per cycle.
+
+> The term "pending" reflects the CL method-call buffering (Layer 1 write → Layer 5 commit handoff), not a hardware storage buffer or FIFO. In RTL, these are simply the combinational write-port input wires from the caller.
 
 | Variable | Type | Written by | Read by | Description |
 |----------|------|-----------|---------|-------------|
@@ -87,6 +89,8 @@ The last consumer clears each slot: `@update_ff` clears all three after committi
 | Variable | Type | Description |
 |----------|------|-------------|
 | `is_always_ready[NumPhysRegs]` | `Bits1` ROM | `1` for serializing registers (default: all misc regs; ISA overrides may clear specific misc regs). Short-circuits `setReg`/`unsetReg`/`setRegSquash` (no-op) and forces `getReg` to return `1`. |
+
+> **ISA-specific note:** For RISC-V (the primary target), all misc regs are serializing (`isAlwaysReady = true`), so the LUT is uniform per-class and synthesis optimizes it to a per-class check. Only ARM (with non-serializable misc regs) exercises the per-register granularity. The per-register ROM approach is retained for ISA-generality.
 
 ---
 
@@ -214,27 +218,32 @@ Per entry, per cycle: **squash-set (1) > unset (2) > wb-set (3)**. The winning v
 ### 4.6 End-to-End Lifecycle Example
 
 ```
-Cycle:   N-1      N         N+1       N+2        N+4         N+5
-         │        │         │         │          │           │
-Rename   │        │alloc    │         │          │           │
-         │        │dest→p12 │         │          │           │
-         │        │unsetReg │         │          │           │
-         │        │(pending)│         │          │           │
-SB state │p12=1   │p12=1    │p12=0    │p12=0     │p12=0       │p12=1
-         │(ready) │(old,    │(commit  │(busy)    │(busy, wb   │(wb setReg
-         │        │ RBW)    │ visible)│          │ buffered)  │ committed)
-getReg   │        │Rename   │IQ reads │          │            │IQ wakeup
-(p12)    │        │src→1    │iqii_src│          │            │p12→1
-         │        │(dep)    │_ready  │          │            │(IQ shadow)
-         │        │         │p12→0   │          │            │
-         │        │         │(init   │          │            │
-         │        │         │ deps)  │          │            │
+Cycle:   N        N         N+1       N+2       N+4       N+5
+         │        │         │         │         │         │
+Rename   │producer│consumer │         │         │         │
+         │alloc   │getReg   │         │         │         │
+         │dest→p12│(p12)=0  │         │         │         │
+         │unsetReg│(busy,   │         │         │         │
+         │(pending│ pending │         │         │         │
+         │ unset) │ _unset  │         │         │         │
+         │        │ bypass) │         │         │         │
+SB state │p12=1   │p12=1    │p12=0    │p12=0    │p12=0    │p12=1
+         │(ready) │(old,    │(commit  │(busy)   │(busy,wb │(wb setReg
+         │        │ RBW for │ visible)│         │ buffered)│ committed)
+         │        │ state;  │         │         │         │
+         │        │ 0 via   │         │         │         │
+         │        │ bypass) │         │         │         │
+getReg   │        │consumer │IQ reads │         │         │IQ wakeup
+(p12)    │        │src→0    │iqii_src │         │         │p12→1
+         │        │(busy,   │_ready[] │         │         │(IQ shadow,
+         │        │ dep)    │=0 → dep │         │         │ via
+         │        │         │ reg'd   │         │         │ wb_wake_seqnum)
 ```
 
-- Cycle N: Rename calls `unsetReg(p12)` → buffered in `pending_unset`. Same-cycle Rename `getReg` for p12 still returns old `state_*` = 1 (read-before-write); the result is propagated into the inst's `iqii_src_ready[]` for IQ dispatch.
-- Cycle N+1: `@update_ff` commits `pending_unset` → `state_regScoreBoard[p12] = 0`. At IQ dispatch, the IQ reads `iqii_src_ready[]` (carried from Rename's cycle-N `getReg`, which returned 1) — but the IQ's own `regScoreboard` shadow is updated by `addToProducers` to mark p12 as a producer, registering the dependency. (The IQ does **not** call `getReg` on the main Scoreboard.)
-- Cycle N+4: Writeback calls `setReg(p12)` → `pending_wb_set`; `state_*` is still `0` during N+4.
-- Cycle N+5: `@update_ff` commits → `state_*` = 1. IQ wakeup (driven by IEW `wakeDependents` on the IQ shadow, not the Scoreboard) fires in N+4.
+- Cycle N: Producer's `unsetReg(p12)` → `pending_unset`. Consumer (later in same rename group) calls `getReg(p12)` → returns 0 (busy) via `pending_unset` bypass (§3.4, §4.4). `readySrcIdx`=0 → dependency will be registered. Rename's `getReg` for the consumer's OTHER sources (not p12) proceeds normally.
+- Cycle N+1: `@update_ff` commits `pending_unset` → `state_regScoreBoard[p12] = 0`. IQ dispatches the consumer; reads `iqii_src_ready[]=0` for p12 → IQ registers the dependency in its dependency graph (`inst_queue.cc:1466,1481`). The IQ's own `regScoreboard` shadow is also marked busy for p12 via `addToProducers` (`inst_queue.cc:1501,1531`). (The IQ does NOT call `getReg` on the main Scoreboard.)
+- Cycle N+4: Writeback calls `setReg(p12)` → `pending_wb_set`; `state_*` is still `0` during N+4. WriteBack simultaneously signals IQ via `wb_wake_seqnum` (ADR 0009) — IQ's `wakeDependents` fires same cycle, walking the dependency graph and marking the consumer's source ready.
+- Cycle N+5: `@update_ff` commits → main Scoreboard `state_*[p12] = 1` (for future Rename `getReg` queries). The consumer was already woken in N+4 via the IQ-internal path.
 
 ---
 
@@ -321,13 +330,12 @@ Per-entry state machine:
 | `NumRegClasses` | 8 | Int, Float, Vec, VecElem, VecPred, Mat, CC, Misc. |
 | `PhysRegIdWidth` | `ceil(log2(NumPhysRegs))` (8–10) | Bit width of the flat physical register index. |
 | `MaxRenameWidth` | 4–8 | Instructions renamed per cycle. |
-| `MaxDispatchWidth` | 4–8 | Instructions dispatched per cycle (no longer an SB read-port driver; `NumIQReadPorts = 0`). |
 | `wbWidth` | 4–8 | Writeback slots per cycle. |
 | `SquashWidth` | 1–8 | Instructions squashed per cycle. |
 | `MaxSrcRegs` | 3–4 (ISA-dependent) | Max source registers per instruction. |
 | `MaxDestRegs` | 2–4 (ISA-dependent; includes pinned dests) | Max destination registers per instruction. |
 | `NumRenameReadPorts` | `MaxRenameWidth × MaxSrcRegs + (MaxRenameWidth × MaxDestRegs if ISA has non-serializing misc regs else 0)` | Combinational read ports for Rename. Source-readiness reads (`MaxRenameWidth × MaxSrcRegs`) plus WAW-hazard reads (`MaxRenameWidth × MaxDestRegs`, **added** — not multiplied — only for ISAs with non-serializing misc regs; see §1.2). |
 | `NumIQReadPorts` | `0` (IQ uses Rename-propagated `iqii_src_ready[]`; see IQ spec §2.10). The `MaxDispatchWidth × MaxSrcRegs` term is **not** instantiated. | Combinational read ports for IQ dispatch. |
-| `NumWritePorts` | 1 (after priority mux) | Single committed write port per entry; 3 input sources arbitrated. |
+| `NumWritePorts` | 3 input ports (per-entry priority mux → 1 committed write) | Per-entry priority mux across 3 write sources (squash/unset/wb). Physically implemented as 3 write ports with a per-entry priority encoder; only the highest-priority write updates the bit. Total write-port budget: up to `SquashWidth×MaxDestRegs + MaxRenameWidth×MaxDestRegs + wbWidth×MaxDestRegs` concurrent writes to different entries, with same-entry conflicts resolved by priority (§3.5, §4.5). |
 
 **Storage size:** `NumPhysRegs` bits (≈ 32–84 bytes for typical configs). The Scoreboard is one of the smallest structures in the O3 pipeline. For `NumPhysRegs > 256`, a multi-ported register-file implementation is preferred over a flat flip-flop array; for ≤ 256, a flip-flop array with per-entry write-enable is adequate. For wide configurations, **banking** by register class (or by flat-index ranges) is the preferred strategy to reduce per-bank write-port fanout — see gem5 spec §2.6.1 for the banking tradeoff analysis.

@@ -5,10 +5,10 @@
 > **Sibling specs (control plane):** [IEW_Block_Spec.md](IEW_Block_Spec.md), [IQ_Block_Spec.md](IQ_Block_Spec.md), [IEWControl_Block_Spec.md](IEWControl_Block_Spec.md)
 > **Sibling specs (shared resources):** [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md), [Scoreboard_Block_Spec.md](Scoreboard_Block_Spec.md)
 > **Child specs:** none (leaf datapath block)
-> **Architectural ADRs:** [ADR 0002 — N+opLatency registered completion](../changes/o3_execute/adr/0002-fupool-registered-completion.md), [ADR 0006 — FUPool owns Phase B compute](../changes/o3_execute/adr/0006-fupool-owns-phase-b-compute.md), [ADR 0008 — Separated IQ + FU clusters](../changes/o3_execute/adr/0008-separated-iq-fu-clusters.md), [ADR 0009 — FUPool completion routing via WriteBack](../changes/o3_execute/adr/0009-fupool-completion-via-writeback.md)
+> **Architectural ADRs:** [ADR 0002 — N+opLatency registered completion](../changes/o3_execute/adr/0002-fupool-registered-completion.md), [ADR 0006 — FUPool owns Phase B compute](../changes/o3_execute/adr/0006-fupool-owns-phase-b-compute.md), [ADR 0008 — Separated IQ + FU clusters](../changes/o3_execute/adr/0008-separated-iq-fu-clusters.md), [ADR 0009 — FUPool completion routing via WriteBack](../changes/o3_execute/adr/0009-fupool-completion-via-writeback.md), [ADR 0010 — Per-class WritePorts](../changes/o3_execute/adr/0010-per-class-writeports.md), [ADR 0012 — Pure compute() for all FU ops, trap at Commit](../changes/o3_execute/adr/0012-pure-compute-trap-at-commit.md)
 > **gem5 reference:** `src/cpu/o3/fu_pool.hh`, `src/cpu/o3/fu_pool.cc`, `src/cpu/o3/inst_queue.hh`, `src/cpu/o3/inst_queue.cc`
 
-The FUPool (Functional Unit Pool) is the **Phase B compute owner** of the O3 execution datapath. It is a datapath sibling of ReadOperand (Phase A), LSQ (Phase B2), and WriteBack (Phase C), and a child of the O3 Execution block — **not** a child of IEW (per [ADR 0007](../changes/o3_execute/adr/0007-iew-control-datapath-split.md)). Per [ADR 0006](../changes/o3_execute/adr/0006-fupool-owns-phase-b-compute.md), FUPool accepts operand data + opClass from ReadOperand, executes via a static **pyisa dispatch table** (`opClass → execute_func`), and produces **arrayed result data** `result_data[MaxDestRegs]` at `N+opLatency`. FUPool owns Phase B **only** — Phase A (operand read) is in ReadOperand, Phase C (writeback) is in WriteBack. FUPool has **no interface to the PhysRegFile**.
+The FUPool (Functional Unit Pool) is the **Phase B compute owner** of the O3 execution datapath. It is a datapath sibling of ReadOperand (Phase A), LSQ (Phase B2), and WriteBack (Phase C), and a child of the O3 Execution block — **not** a child of IEW (per [ADR 0007](../changes/o3_execute/adr/0007-iew-control-datapath-split.md)). Per [ADR 0006](../changes/o3_execute/adr/0006-fupool-owns-phase-b-compute.md), FUPool accepts operand data + opClass from ReadOperand, executes via a static **pyisa dispatch table** (`opClass → compute_func`, pure `compute()` per [ADR 0012](../changes/o3_execute/adr/0012-pure-compute-trap-at-commit.md) — no `DynInst`/`ExecContext`/`monolithic` flag on the interface), and produces **arrayed result data** `result_data[MaxDestRegs]` at `N+opLatency`. FUPool owns Phase B **only** — Phase A (operand read) is in ReadOperand, Phase C (writeback) is in WriteBack. FUPool has **no interface to the PhysRegFile**.
 
 Per [ADR 0008](../changes/o3_execute/adr/0008-separated-iq-fu-clusters.md), the FUPool is restructured into **5 separated cluster FUPools** (Int, Float, Branch, Vector, Mem), each with its own dedicated FUs and its own pyisa dispatch table scoped to its op classes. The clusters are independent — there is no capability matrix and no `claimed[]` mask (cross-cluster same-cycle same-op-class contention cannot occur). Per [ADR 0009](../changes/o3_execute/adr/0009-fupool-completion-via-writeback.md), FUPool has a **single completion output port** that routes to WriteBack (not directly to the IQ): `fu_complete_valid + fu_complete_seqnum + fu_complete_result_data[MaxDestRegs]`. WriteBack CAMs its in-flight table, writes to PhysRegFile, and signals the IQ via `wb_wake_seqnum`. FUPool stores **only `seqnum`** (already needed for squash matching) — no `iq_idx`.
 
@@ -16,7 +16,7 @@ The FUPool provides these operations:
 
 - **`getUnit(cluster, opClass, seqNum)`** — Allocate a free FU within the requested cluster that supports `opClass`. Returns the FU index plus per-FU latency/pipelined metadata, or `NoCapableFU`/`NoFreeFU`. Called by the IQ at issue time.
 - **`freeFU(cluster, fu_idx)`** — Schedule an FU for release at end-of-cycle (used for pipelined FUs and 1-cycle ops at issue time; non-pipelined FU frees are self-managed by FUPool on completion, round-1 C3).
-- **Phase B compute** — On `fu_operand` handoff from ReadOperand, FUPool latches the request into the allocated FU's datapath, looks up `execute_func = dispatch_table[opClass]`, calls `execute_func(operand_data, inst_metadata) → result_data[MaxDestRegs]`, and tracks the op to completion.
+- **Phase B compute** — On `fu_operand` handoff from ReadOperand, FUPool latches the request into the allocated FU's datapath, looks up `compute_func = dispatch_table[opClass]`, calls `compute_func(operand_data) → Result` (pure `compute()`, per [ADR 0012](../changes/o3_execute/adr/0012-pure-compute-trap-at-commit.md) — no `DynInst`/`ExecContext`/`monolithic` flag on the interface), and tracks the op to completion. The `Result` dataclass carries `result_data[MaxDestRegs]` plus the `trap_detect`/branch-metadata bits emitted on `fu_complete` (§1.2).
 - **Completion signaling** — Assert `fu_complete_valid` with the owning instruction's `seqnum` + arrayed `result_data[MaxDestRegs]` when the per-FU down-counter (non-pipelined) or shift-register pipeline (pipelined) reaches completion.
 - **`squash_match(seqNum)`** — Combinational predicate (round-2 C2): returns True for an FU whose in-flight `completionSeqNum` is younger than `seqNum`. Used for eager-free on full-pipeline-flush.
 - **`squash(seqNum)`** — Eager-free all in-flight FUs whose owning instruction is younger than `seqNum` (full-pipeline-flush only; see §3.6 and §5.2).
@@ -29,7 +29,7 @@ The FUPool is **thread-agnostic** — thread arbitration is implicit in the per-
 |-----------|----------------------|
 | `CalleeIfcCL` (method-based, called by IQ/ReadOperand/IEW Control) | `getUnit`, `freeFU`, `squash` (from IQ/IEW Control); `fu_operand` handoff from ReadOperand |
 | `CallerIfcCL` (method-based, FUPool calls consumers) | `fu_complete` + `ro_inst_executed` to WriteBack — FUPool is the caller |
-| `@update_once` (combinational interface body) | `getUnit` reads `unitBusy`/`dispatch_table`/round-robin state and returns fu_idx + metadata; `fu_operand` latches the compute request + dispatches pyisa execute combinationally; `freeFU`/`squash` capture requests into `pending_*` buffers; `squash_match` is a pure combinational read of registered `completionSeqNum`/`completionActive` |
+| `@update_once` (combinational interface body) | `getUnit` reads `unitBusy`/`dispatch_table`/round-robin state and returns fu_idx + metadata; `fu_operand` latches the compute request + dispatches pyisa `compute()` combinationally (ADR 0012); `freeFU`/`squash` capture requests into `pending_*` buffers; `squash_match` is a pure combinational read of registered `completionSeqNum`/`completionActive` |
 | `@update_ff` (clock-edge state commit; runs BEFORE `@update_once`; no interface calls) | Commits pending allocations/frees/squashes; loads down-counter (non-pipelined) / shifts pipeline (pipelined); decrements completion counters; self-clears `unitBusy` on completion; clears `completionActive` |
 | Same-cycle vs next-cycle | `getUnit` returns a result **same cycle** (combinational read of registered state); the allocation **commits at the next clock edge** (`unitBusy` set, counter/seqnum loaded, round-robin pointer advanced), visible to subsequent `getUnit` calls in the **next** cycle. `fu_operand` latches the compute request same cycle; the down-counter load / shift-register shift commits at the next edge |
 | Combinational outputs | `fu_complete_*` and `ro_inst_executed_*` are derived combinationally from the registered `completionCounter`/`completionActive`/`completionSeqNum` (non-pipelined zero-detect) or the shift-register tail valid (pipelined) |
@@ -59,7 +59,7 @@ ReadOperand is the **producer** of operand data + metadata for Phase B compute; 
 | `fu_dest_count[MaxWidth]` | log2(MaxDestRegs+1) | RO → FUPool | Number of valid destination registers — sizes the arrayed result interface (`fu_complete_result_data[MaxDestRegs]`, ADR 0006 D6) |
 | `fu_fu_idx[MaxWidth]` | FUIdxWidth | RO → FUPool | FU index (carried through from `iq_issue_fu_idx`) — identifies the allocated FU for the compute dispatch; correlates the issue-time `getUnit` allocation with the Execute-time compute request |
 
-> The handoff is combinational in the Execute cycle. FUPool latches the request into the FU's datapath, dispatches `execute_func = dispatch_table[opClass]`, and produces `fu_complete_result_data[MaxDestRegs]` at `N+opLatency` where N is the **compute-latch cycle** (ADR 0002, see §4.3). ReadOperand does **not** wait for FUPool completion — completion routes FUPool→WriteBack (ADR 0009), bypassing ReadOperand.
+> The handoff is combinational in the Execute cycle. FUPool latches the request into the FU's datapath, dispatches `compute_func = dispatch_table[opClass]` (pure `compute()`, ADR 0012), and produces `fu_complete_result_data[MaxDestRegs]` at `N+opLatency` where N is the **compute-latch cycle** (ADR 0002, see §4.3). ReadOperand does **not** wait for FUPool completion — completion routes FUPool→WriteBack (ADR 0009), bypassing ReadOperand. The `fu_operand` interface carries only `{fu_operand_valid, fu_operand_data[MaxSrcRegs], fu_op_class, fu_inst_seqnum, fu_dest_count, fu_fu_idx}` — no `DynInst`, no `ExecContext`, no `monolithic` flag (ADR 0012).
 
 ### 1.2 FUPool → WriteBack: `fu_complete` (Single completion output port, CallerIfcCL)
 
@@ -69,14 +69,20 @@ ReadOperand is the **producer** of operand data + metadata for Phase B compute; 
 |--------|-------|-----------|-------------|
 | `fu_complete_valid` | 1 | FUPool → WriteBack | FU operation completed (down-counter reached 0 this cycle for non-pipelined; shift-register tail valid for pipelined; compute-latch cycle for 1-cycle) |
 | `fu_complete_seqnum` | SeqNumWidth | FUPool → WriteBack | SeqNum of completing instruction (sourced from `completionSeqNum[fu]`) — CAM key into WriteBack's in-flight table |
-| `fu_complete_result_data[MaxDestRegs]` | MaxDestRegs × RegDataWidth | FUPool → WriteBack | **Arrayed result data** (ADR 0006 D6), one entry per destination register. Each entry carries `{valid, data}` — for single-dest instructions only `result_data[0]` is valid; for multi-dest (AMO, branch-with-link) multiple entries are valid. Resolves the multi-dest `rf_write` issue. pyisa execute returns a tuple/list; FUPool produces the arrayed form with per-dest valid bits |
+| `fu_complete_result_data[MaxDestRegs]` | MaxDestRegs × RegDataWidth | FUPool → WriteBack | **Arrayed result data** (ADR 0006 D6), one entry per destination register. Each entry carries `{valid, data}` — for single-dest instructions only `result_data[0]` is valid; for multi-dest (AMO, branch-with-link) multiple entries are valid. Resolves the multi-dest `rf_write` issue. pyisa `compute()` returns a `Result` dataclass whose `result_data` is a tuple/list; FUPool produces the arrayed form with per-dest valid bits |
 | `fu_complete_dest_count` | log2(MaxDestRegs+1) | FUPool → WriteBack | Number of valid result entries (derivable from `popcount(result_data[].valid)`); sourced from the latched `fu_dest_count` |
+| `fu_complete_trap_detect[WritebackWidth]` | WritebackWidth | FUPool → WriteBack | **Trap-detect bit** (ADR 0012). Set when `compute()` detects a trap condition (SYSTEM_PRIV instruction — ECALL/MRET/SRET/WFI — or an exception). Produced by all clusters but asserted only by SYSTEM_PRIV/exception ops. WriteBack forwards it to IEWControl → Commit, where the trap is executed via `ExecContext` (the only place `ExecContext` is used in the out-of-order path). `ExecContext` is never passed into FUPool — the trap is deferred to Commit |
+| `fu_complete_branch_taken[WritebackWidth]` | WritebackWidth | FUPool → WriteBack | **Actual branch direction** (ADR 0012 + WriteBack H2). Produced by the Branch cluster's `compute()` by comparing the actual outcome against the prediction. Valid only when the completing op is a branch/jump (zero for non-branch clusters). WriteBack forwards it to IEWControl for squash origination |
+| `fu_complete_branch_mispredict[WritebackWidth]` | WritebackWidth | FUPool → WriteBack | **Mispredict detection bit** (ADR 0012 + WriteBack H2). Asserted by the Branch cluster when the actual branch direction or target differs from the prediction. WriteBack forwards it to IEWControl, which originates the squash |
+| `fu_complete_actual_target[WritebackWidth]` | WritebackWidth × PCWidth | FUPool → WriteBack | **Actual branch target** (ADR 0012 + WriteBack H2). The resolved target PC of the branch/jump, produced by the Branch cluster's `compute()`. Valid only for branch/jump ops. WriteBack forwards it to IEWControl for redirect |
 
 > **1-cycle ops (`opLatency == 1`):** With Phase B compute ownership (ADR 0006), 1-cycle ops now DO assert `fu_complete_valid` at the compute-latch (Execute) cycle, because the result data is produced by FUPool and must route to WriteBack. This supersedes the round-1 note that 1-cycle ops do not fire `fu_complete` (that was valid only when the IQ handled 1-cycle ops directly). The FU is freed via `freeFU`/self-clear at end-of-cycle.
 
 > **Multi-completion:** When multiple FUs complete in the same cycle, the completion bus is `CompletionWidth = Min(IssueWidth, NumFUs_in_cluster)` slots wide per cluster; overflow completions are buffered internally and serialized across subsequent cycles. A single-completion-serialization fallback (1 slot, drain over `NumFUs` cycles worst-case) is acceptable for `IssueWidth == 1`.
 
 > **No `fu_complete_fu_idx` / `fu_complete_free_fu` to IQ:** The round-1 `fu_complete_fu_idx` and `fu_complete_free_fu` outputs to the IQ are **removed** — completion no longer routes to the IQ, and FU-free is FUPool-internal (`unitBusy` self-clear, round-1 C3). WriteBack does not need `fu_idx`.
+
+> **ADR 0012 completion metadata (trap + branch):** The `fu_complete_trap_detect`, `fu_complete_branch_taken`, `fu_complete_branch_mispredict`, and `fu_complete_actual_target` fields are arrayed `[WritebackWidth]` (one entry per completion-slot on the FUPool→WriteBack bus, consistent with the multi-completion bus width — §1.2 multi-completion note). The trap-detect bit is produced by every cluster's `compute()` (asserted only for SYSTEM_PRIV/exception ops); the branch metadata is produced only by the Branch cluster (zero for other clusters). These are latched into per-FU completion state at compute-latch commit (§2.5) and emitted on `fu_complete` alongside `result_data` (§3.4). WriteBack forwards trap-detect to IEWControl → Commit (trap executed via `ExecContext` at Commit, the only `ExecContext` use in the out-of-order path) and branch metadata to IEWControl for squash origination (WriteBack H2). `ExecContext`/`DynInst` are **never** passed into FUPool (ADR 0012).
 
 ### 1.3 FUPool → WriteBack: `ro_inst_executed` (CallerIfcCL, combinational completion cycle)
 
@@ -149,6 +155,16 @@ Per [ADR 0007](../changes/o3_execute/adr/0007-iew-control-datapath-split.md), IE
 
 > **SMT limitation (top-level spec §5.8):** Because sequence numbers are globally unique across threads, `ic_squash_valid` is safe ONLY for full pipeline flushes. For per-thread squashes in SMT, IEW Control must NOT assert `ic_squash_valid` to FUPool; instead it lets completion counters fire and WriteBack filters completions for squashed instructions. An optional `fu_squash_tid` + per-FU `completionTid[fu]` extension enables per-thread eager-free (cost: `ThreadIdWidth` bits per FU).
 
+### 1.8 FUPool → IEW Control: `fu_drained` (Drain status output, CallerIfcCL/combinational, OPTIONAL)
+
+Drain status output to IEW Control's drain coordinator. This is the **output-side counterpart** of the `ic_drain` input (§1.7) and matches gem5's `FUPool::isDrained()` (`fu_pool.hh:202-203`). gem5's `takeOverFrom()` (`fu_pool.hh:206`) is an empty no-op and is intentionally omitted (no state to transfer between switchout partners — all FU state resets to the §8.1 values). This output is **optional/minor** per the round-3 review response (IEW Control may alternatively compute "FUPool drained" itself by reading `unitBusy`/`completionActive`/`pipelinedPipeline.any_valid` over a status bus).
+
+| Signal | Width | Direction | Description |
+|--------|-------|-----------|-------------|
+| `fu_drained` | 1 | FUPool → IC | Asserted when **all** clusters are idle: all `unitBusy[c][fu]==0`, all `completionActive[c][fu]==0`, and all `pipelinedPipeline[c][fu]` stages invalid, across every cluster `c`. Consumed by IEW Control's drain coordinator to confirm the FUPool has quiesced before completing a drain/switchout. Combinational (pure OR-reduce of registered idle bits). Matches gem5 `FUPool::isDrained()` (`fu_pool.hh:202-203`). |
+
+> **`fu_drained` is optional:** IEW Control (ADR 0007) owns the control plane and may instead read the per-FU `unitBusy`/`completionActive`/`pipelinedPipeline` state directly over a status bus to compute drain status, avoiding this output port. Either approach is acceptable; the `fu_drained` bit is the lower-fanout option.
+
 ---
 
 ## 2. Internal Data Structures
@@ -210,24 +226,27 @@ fuPerCapList[NumClusterOpClasses_c]:
 
 ### 2.4 pyisa Dispatch Table (per-cluster, NEW — ADR 0006 D5)
 
-**Static dispatch table indexed by `opClass → pyisa execute function`.** Populated at construction (elaboration) from pyisa's opclass→execute mapping. At Phase B (compute-latch cycle), FUPool looks up `execute_func = dispatch_table[opClass]` and calls `execute_func(operand_data, inst_metadata) → result_data`.
+**Static dispatch table indexed by `opClass → pyisa `compute` function`.** Populated at construction (elaboration) from pyisa's opclass→`compute` mapping. At Phase B (compute-latch cycle), FUPool looks up `compute_func = dispatch_table[opClass]` and calls `compute_func(operand_data) → Result` (pure `compute()`, per [ADR 0012](../changes/o3_execute/adr/0012-pure-compute-trap-at-commit.md)).
 
 ```
-dispatch_table[NumClusterOpClasses_c] : function_pointer   // opClass → execute_func
+dispatch_table[NumClusterOpClasses_c] : function_pointer   // opClass → compute_func (ADR 0012: pure compute())
 ```
 
 | Property | Value |
 |----------|-------|
 | **Type** | Static ROM (read-only after construction), per-cluster |
 | **Index** | `opClass` (scoped to the cluster's op classes; opClasses outside the cluster never index this table) |
-| **Entry** | `execute_func`: a pyisa execute function pointer taking `(operand_data[MaxSrcRegs], inst_metadata) → result_data[MaxDestRegs]` |
-| **Population** | At construction, from pyisa's opclass→execute mapping (top-level spec §2.1, §3.2) |
+| **Entry** | `compute_func`: a pyisa `compute` function pointer taking `(source_operands[MaxSrcRegs]) → Result` (pure compute, per ADR 0012 — no `DynInst`/`ExecContext`/`monolithic` flag on the interface). The `Result` dataclass carries `result_data[MaxDestRegs]`, `trap_detect` (set for SYSTEM_PRIV/exception ops), and (Branch cluster only) `branch_taken`/`branch_mispredict`/`actual_target` |
+| **Population** | At construction, from pyisa's opclass→`compute` mapping (top-level spec §2.1, §3.2) |
 
 **Dispatch semantics (§3.2):**
 
 ```
-execute_func = dispatch_table[opClass]
-result_data  = execute_func(operand_data, inst_metadata)   # returns tuple/list
+compute_func = dispatch_table[opClass]
+result       = compute_func(operand_data)            # pyisa compute() → Result dataclass (ADR 0012)
+result_data  = result.result_data                     # tuple/list of dest results
+# Result also carries trap_detect (all clusters) and branch metadata (Branch cluster only);
+# these are latched into per-FU completion state at compute-latch commit (§2.5) and emitted on fu_complete (§3.4)
 # FUPool produces arrayed result_data[MaxDestRegs] with per-dest valid bits:
 for d in 0..fu_dest_count-1:
     fu_complete_result_data[d] = { valid: 1, data: result_data[d] }
@@ -235,9 +254,9 @@ for d in fu_dest_count..MaxDestRegs-1:
     fu_complete_result_data[d] = { valid: 0, data: 0 }     # don't-care
 ```
 
-> **Multi-dest handling (ADR 0006 D6):** pyisa execute returns a tuple/list of results. FUPool produces the arrayed `result_data[MaxDestRegs]` with per-dest valid bits. For single-dest instructions (the majority), only `result_data[0]` is valid. For multi-dest (AMO, branch-with-link), multiple entries are valid. This resolves the C1 multi-dest `rf_write` issue (WriteBack writes all valid dests in a single Phase C cycle).
+> **Multi-dest handling (ADR 0006 D6):** pyisa `compute()` returns a `Result` dataclass whose `result_data` field is a tuple/list of dest results. FUPool produces the arrayed `result_data[MaxDestRegs]` with per-dest valid bits. For single-dest instructions (the majority), only `result_data[0]` is valid. For multi-dest (AMO, branch-with-link), multiple entries are valid. This resolves the C1 multi-dest `rf_write` issue (WriteBack writes all valid dests in a single Phase C cycle).
 
-> **Monolithic fallback:** Incompatible categories (CSR, SYSTEM_*, LSU_ATOMIC, LSU_LR_SC, ZCMP_*, PSEUDO_OP, SYSTEM_VSETVL, VEC_* — see [ReadOperand_Block_Spec.md](ReadOperand_Block_Spec.md) §3.1) hand off with a `monolithic` flag; FUPool calls `inst.execute(xc)` rather than the dispatch table. The dispatch table entry for these is a `monolithic_execute` wrapper.
+> **Pure `compute()` for all categories (ADR 0012):** All FU ops — including CSR, FENCE, AMO, LR/SC, ZCMP_*, PSEUDO_OP, VSETVL, VEC_* — dispatch to pyisa's `compute(operands) → Result`. There is **no monolithic fallback**, no `DynInst`, no `ExecContext`, and no `monolithic` flag on the `fu_operand` interface (§1.1). CSR writes are returned in the `Result` dataclass (WriteBack writes them to the CSR file at Phase C); memory side effects (AMO, LR/SC, ZCMP_STACK) are handled by the LSQ at Phase B2; multi-register writeback is handled by WriteBack's arrayed result write. Only **SYSTEM_PRIV** (ECALL/MRET/SRET/WFI/trap) cannot be pure — FUPool's `compute()` returns a `trap_detect` bit (set when the op is SYSTEM_PRIV or causes an exception), and the actual trap is executed via `ExecContext` at **Commit** (the only `ExecContext` use in the out-of-order path). See §1.2 and the ADR 0012 completion-metadata note for the `fu_complete_trap_detect`/branch fields.
 
 ### 2.5 Per-FU Completion State (non-pipelined down-counter + pipelined shift-register, R2-C1 / ADR 0006)
 
@@ -250,23 +269,32 @@ Per [ADR 0006](../changes/o3_execute/adr/0006-fupool-owns-phase-b-compute.md) (R
 | `completionCounter[NumFUs_c]` | `unsigned<LatencyWidth>` | Remaining cycles until completion. Loaded with `opLatency - 1` at compute-latch commit (for `opLatency ≥ 2`, non-pipelined). Decremented each cycle in `@update_ff` while active. Retains stale values after completion until next allocation (gated by `completionActive`); `completionActive=0` gates all reads, so stale counter values are never observed. |
 | `completionActive[NumFUs_c]` | 1-bit register file | 1 = counter is counting down (FU executing a multi-cycle non-pipelined op). Cleared on completion (counter reaches 0) or squash. |
 | `completionSeqNum[NumFUs_c]` | `unsigned<SeqNumWidth>` | SeqNum of the owning instruction. Loaded at compute-latch commit. Output on `fu_complete_seqnum`. Used for squash matching. Retains value after completion until next compute-latch (stale values are harmless — `completionActive` gates all reads). |
-| `completionResult[NumFUs_c][MaxDestRegs]` | arrayed `{valid, data}` | Latched pyisa execute result (arrayed per ADR 0006 D6). Loaded at compute-latch commit (pyisa execute runs at latch time; result latched for the opLatency duration). Output on `fu_complete_result_data` at completion. |
+| `completionResult[NumFUs_c][MaxDestRegs]` | arrayed `{valid, data}` | Latched pyisa `compute()` result (arrayed per ADR 0006 D6). Loaded at compute-latch commit (pyisa `compute()` runs at latch time; result latched for the opLatency duration). Output on `fu_complete_result_data` at completion. |
+| `completionTrapDetect[NumFUs_c]` | 1-bit register file | **Trap-detect bit** (ADR 0012). Loaded from `Result.trap_detect` at compute-latch commit. Output on `fu_complete_trap_detect` at completion. Asserted only for SYSTEM_PRIV (ECALL/MRET/SRET/WFI) or exception ops; zero for all other ops. Retains value after completion until next compute-latch (gated by `completionActive`). |
+| `completionBranchTaken[NumFUs_c]` | 1-bit register file | **Actual branch direction** (ADR 0012 + WriteBack H2). Loaded from `Result.branch_taken` at compute-latch commit. Output on `fu_complete_branch_taken`. Valid only for Branch-cluster ops; zero for other clusters. |
+| `completionBranchMispredict[NumFUs_c]` | 1-bit register file | **Mispredict flag** (ADR 0012 + WriteBack H2). Loaded from `Result.branch_mispredict` at compute-latch commit (FUPool's Branch cluster sets this by comparing `Result.actual_target` against the predicted target from the instruction metadata). Output on `fu_complete_branch_mispredict`. Valid only for Branch-cluster ops; zero for other clusters. |
+| `completionActualTarget[NumFUs_c]` | `unsigned<PCWidth>` | **Actual branch target** (ADR 0012 + WriteBack H2). Loaded from `Result.actual_target` at compute-latch commit. Output on `fu_complete_actual_target`. Valid only for Branch-cluster ops; zero for other clusters. |
 
-> **Area note:** Per-FU non-pipelined completion state is `NumFUs_c × (LatencyWidth + 1 + SeqNumWidth + MaxDestRegs×(1+RegDataWidth))` bits. `SeqNumWidth` and `RegDataWidth` dominate; for squash comparison a truncated 16–20 bit `completionSeqNumTrunc[fu]` (with wrap-around) may be used, with a full-width register only for the completion output.
+> **Area note:** Per-FU non-pipelined completion state is `NumFUs_c × (LatencyWidth + 1 + SeqNumWidth + MaxDestRegs×(1+RegDataWidth) + 3 + PCWidth)` bits (the `+3 + PCWidth` covers `completionTrapDetect`/`completionBranchTaken`/`completionBranchMispredict` + `completionActualTarget`, ADR 0012). `SeqNumWidth` and `RegDataWidth` dominate; the branch-metadata fields are populated only by the Branch cluster (a minimal implementation may gate these registers to Branch-cluster FUs only, saving `PCWidth+3` bits per non-Branch FU). For squash comparison a truncated 16–20 bit `completionSeqNumTrunc[fu]` (with wrap-around) may be used, with a full-width register only for the completion output.
 
 #### 2.5.2 Pipelined FU Completion (shift-register pipeline, no separate counter)
 
-Pipelined FUs use an internal shift-register pipeline of depth `opLatency`. At compute-latch commit, the pyisa execute result + seqnum + dest_count are shifted into the pipeline head; the pipeline shifts one stage per cycle in `@update_ff`. When the tail stage becomes valid, `fu_complete_valid` fires with the tail's latched seqnum + result_data. **The pipeline itself is the counter — no separate `completionCounter`/`completionActive` state for pipelined FUs.** This supports back-to-back pipelined allocation (multiple in-flight ops at different pipeline stages) without the per-FU single-counter overwrite hazard (round-2 C1).
+Pipelined FUs use an internal shift-register pipeline of depth `opLatency`. At compute-latch commit, the pyisa `compute()` `Result` (result_data + seqnum + dest_count + ADR 0012 trap_detect/branch metadata) is shifted into the pipeline head; the pipeline shifts one stage per cycle in `@update_ff`. When the tail stage becomes valid, `fu_complete_valid` fires with the tail's latched seqnum + result_data + metadata. **The pipeline itself is the counter — no separate `completionCounter`/`completionActive` state for pipelined FUs.** This supports back-to-back pipelined allocation (multiple in-flight ops at different pipeline stages) without the per-FU single-counter overwrite hazard (round-2 C1).
 
 ```
 pipelinedPipeline[fu][opLatency] : array of { valid: 1, seqnum: SeqNumWidth,
                                               result_data[MaxDestRegs]: {valid,data},
-                                              dest_count: log2(MaxDestRegs+1) }
+                                              dest_count: log2(MaxDestRegs+1),
+                                              trap_detect: 1,                    # ADR 0012
+                                              branch_taken: 1,                   # ADR 0012 + WriteBack H2
+                                              branch_mispredict: 1,              # ADR 0012 + WriteBack H2
+                                              actual_target: PCWidth }           # ADR 0012 + WriteBack H2
 # shift-register: head = compute-latch stage, tail = completion stage
 # @update_ff: shift each stage forward; load head with new compute-latch entry; tail emits fu_complete
+# (tail's trap_detect/branch_* fields drive fu_complete_trap_detect/fu_complete_branch_* — §3.4)
 ```
 
-> **1-cycle ops (`opLatency == 1`):** No counter and no shift-register pipeline. The pyisa execute runs combinationally at compute-latch (Execute cycle); `fu_complete_valid` fires the **same cycle** (compute-latch = completion for opLatency=1). The FU is freed via `freeFU`/self-clear at end-of-cycle.
+> **1-cycle ops (`opLatency == 1`):** No counter and no shift-register pipeline. The pyisa `compute()` runs combinationally at compute-latch (Execute cycle); `fu_complete_valid` fires the **same cycle** (compute-latch = completion for opLatency=1). The FU is freed via `freeFU`/self-clear at end-of-cycle.
 
 > **Pipelined `completionPipelined` flag:** The round-1 `completionPipelined[NumFUs]` register is **removed** for pipelined FUs (the shift-register pipeline's valid bits encode the same information). For non-pipelined FUs, `completionActive` suffices. The `fu_alloc_fu_pipelined` output to the IQ is sourced directly from `fuDesc[fu][opClass].pipelined` (per-FU, per-op-class) — no separate register needed.
 
@@ -292,7 +320,7 @@ pipelinedPipeline[fu][opLatency] : array of { valid: 1, seqnum: SeqNumWidth,
 |----------|------|-------------|
 | `pending_alloc[IssueWidth_c]` | `{valid, fu_idx, op_class, seqnum, op_latency, pipelined}` | Captured by `getUnit` (`@update_once`); committed by `@update_ff` |
 | `pending_free[IssueWidth_c]` | `{valid, fu_idx}` | Captured by `freeFU`; drained by `@update_ff` |
-| `pending_compute[MaxWidth]` | `{valid, fu_idx, op_class, seqnum, dest_count, operand_data[MaxSrcRegs]}` | Captured by `fu_operand` handoff (`@update_once`); committed by `@update_ff` (loads down-counter / shifts pipeline, stores seqnum + result) |
+| `pending_compute[MaxWidth]` | `{valid, fu_idx, op_class, seqnum, dest_count, operand_data[MaxSrcRegs], result[MaxDestRegs], trap_detect, branch_taken, branch_mispredict, actual_target}` | Captured by `fu_operand` handoff (`@update_once`); committed by `@update_ff` (loads down-counter / shifts pipeline, stores seqnum + result + ADR 0012 metadata). The `trap_detect`/`branch_*` fields are sourced from the pyisa `compute()` `Result` dataclass (§3.2) |
 | `pending_squash` | `{valid, seqnum}` | Captured by `squash`/`ic_squash`; applied by `@update_ff` |
 
 > **Pending-slot mapping (round-1 M2):** `pending_alloc[i]` and `pending_free[i]` are dedicated to issue port `i` (`i ∈ [0, IssueWidth_c)`). The IQ passes `issue_slot_idx = i` when calling `getUnit`/`freeFU` from issue port `i`. Each slot's `valid` bit is cleared by `@update_ff` after commit, guaranteeing a slot is free at the start of each `@update_once`. The IQ MUST call `getUnit`/`freeFU` in issue-slot order so the per-slot priority-encoder masking (§3.1) accumulates correctly for same-op-class multi-issue.
@@ -353,7 +381,7 @@ for slot in 0..IssueWidth_c-1 in order:
 
 ### 3.2 Phase B Compute — pyisa Dispatch (NEW, ADR 0006, `@update_once` + `@update_ff`)
 
-On `fu_operand` handoff from ReadOperand (Execute cycle), FUPool latches the compute request, dispatches the pyisa execute function, and tracks the op to completion. This is the **new core functionality** that makes FUPool a compute core (ADR 0006).
+On `fu_operand` handoff from ReadOperand (Execute cycle), FUPool latches the compute request, dispatches the pyisa `compute()` function (pure compute per ADR 0012), and tracks the op to completion. This is the **new core functionality** that makes FUPool a compute core (ADR 0006).
 
 ```
 # @update_once body (combinational, Execute cycle)
@@ -366,9 +394,12 @@ def fu_operand_handoff(slot):
     dest_cnt  = fu_dest_count[slot]
     operands  = fu_operand_data[slot]                     # arrayed [MaxSrcRegs]
 
-    # 1. pyisa dispatch (ADR 0006 D5)
-    execute_func = dispatch_table[op_class]
-    result_data  = execute_func(operands, inst_metadata)  # returns tuple/list
+    # 1. pyisa dispatch (ADR 0006 D5, pure compute() per ADR 0012)
+    compute_func = dispatch_table[op_class]
+    result       = compute_func(operands)               # pyisa compute() → Result dataclass
+    result_data  = result.result_data                    # tuple/list of dest results
+    # result.trap_detect (all clusters) + result.branch_taken/mispredict/actual_target (Branch cluster)
+    # are latched into per-FU completion state at @update_ff commit (§2.5) and emitted on fu_complete (§3.4)
 
     # 2. Arrayed result packaging (ADR 0006 D6)
     arrayed_result[MaxDestRegs] = { 0 }
@@ -376,9 +407,18 @@ def fu_operand_handoff(slot):
         arrayed_result[d] = { valid: 1, data: result_data[d] }
 
     # 3. Capture pending compute (committed by @update_ff)
+    #    The trap_detect/branch_* fields come from the pyisa compute() Result dataclass (ADR 0012).
+    #    For non-Branch clusters, branch_* are zero (compute() leaves them clear).
+    #    For Branch cluster, compute() returns actual_target; FUPool compares against the
+    #    predicted target carried in the instruction metadata (read-only side input) to set
+    #    branch_mispredict.
     pending_compute[slot] ← { valid:1, fu_idx, op_class, seqnum,
                               dest_count: dest_cnt, operand_data: operands,
-                              result: arrayed_result }
+                              result: arrayed_result,
+                              trap_detect:        result.trap_detect,
+                              branch_taken:       result.branch_taken,
+                              branch_mispredict:  result.branch_mispredict,
+                              actual_target:      result.actual_target }
 ```
 
 ```
@@ -394,23 +434,33 @@ for slot in 0..MaxWidth-1:
 
         if op_lat == 1:
             # 1-cycle op: combinational compute already done; fu_complete fires THIS cycle
-            # (handled by combinational output, §3.4 — no counter/pipeline load)
+            # (handled by combinational output, §3.4 — no counter/pipeline load).
+            # The trap_detect/branch_* fields propagate combinationally from pending_compute
+            # to fu_complete_* in the same cycle (§3.4 1-cycle path).
             pass
         elif !pipelined:
-            # Non-pipelined multi-cycle: load down-counter + latch result
-            completionActive[fu]    ← 1
-            completionCounter[fu]   ← op_lat - 1
-            completionResult[fu]    ← pending_compute[slot].result
+            # Non-pipelined multi-cycle: load down-counter + latch result + ADR 0012 metadata
+            completionActive[fu]           ← 1
+            completionCounter[fu]          ← op_lat - 1
+            completionResult[fu]           ← pending_compute[slot].result
+            completionTrapDetect[fu]       ← pending_compute[slot].trap_detect
+            completionBranchTaken[fu]      ← pending_compute[slot].branch_taken
+            completionBranchMispredict[fu] ← pending_compute[slot].branch_mispredict
+            completionActualTarget[fu]     ← pending_compute[slot].actual_target
         else:
-            # Pipelined multi-cycle: shift result into shift-register pipeline head
+            # Pipelined multi-cycle: shift result + ADR 0012 metadata into shift-register pipeline head
             pipelinedPipeline[fu].shift_in({ valid:1,
                                              seqnum: pending_compute[slot].seqnum,
                                              result_data: pending_compute[slot].result,
-                                             dest_count: pending_compute[slot].dest_count })
+                                             dest_count: pending_compute[slot].dest_count,
+                                             trap_detect:       pending_compute[slot].trap_detect,
+                                             branch_taken:      pending_compute[slot].branch_taken,
+                                             branch_mispredict: pending_compute[slot].branch_mispredict,
+                                             actual_target:     pending_compute[slot].actual_target })
         pending_compute[slot].valid ← 0
 ```
 
-> **pyisa execute runs at compute-latch time (Execute cycle):** The result is computed combinationally at latch and latched into the down-counter's `completionResult` (non-pipelined) or the shift-register pipeline head (pipelined). This models a real FU where the datapath computes in the pipeline stages; the CL model simplifies by computing at latch and tracking timing via the counter/pipeline. For monolithic-fallback ops, `execute_func` is a `monolithic_execute` wrapper calling `inst.execute(xc)`.
+> **pyisa `compute()` runs at compute-latch time (Execute cycle):** The result is computed combinationally at latch and latched into the down-counter's `completionResult` + `completionTrapDetect`/`completionBranchTaken`/`completionBranchMispredict`/`completionActualTarget` (non-pipelined) or the shift-register pipeline head (pipelined, all metadata fields per stage). This models a real FU where the datapath computes in the pipeline stages; the CL model simplifies by computing at latch and tracking timing via the counter/pipeline. Per [ADR 0012](../changes/o3_execute/adr/0012-pure-compute-trap-at-commit.md), **all** ops dispatch to `compute_func(operands) → Result` — no monolithic fallback, no `DynInst`/`ExecContext` on the interface. The `Result` dataclass carries `result_data[MaxDestRegs]` plus `trap_detect` (all clusters; set for SYSTEM_PRIV/exception ops) and branch metadata (Branch cluster only). The trap is executed via `ExecContext` at Commit (the only `ExecContext` use in the out-of-order path), deferred through WriteBack → IEWControl → Commit.
 
 > **FUPool owns Phase B ONLY (ADR 0006):** No PhysRegFile interface. Operand read (Phase A) is in ReadOperand; result writeback (Phase C) is in WriteBack. FUPool produces the result data and routes it to WriteBack via `fu_complete` (ADR 0009).
 
@@ -468,19 +518,33 @@ for fu in 0..NumFUs_c-1:
 ```
 # Combinational output (zero-detect on registered counter / shift-register tail valid)
 # Non-pipelined:
-fu_complete_valid[fu]      = completionActive[fu] && (completionCounter[fu] == 0) && !squash_match[fu]
-fu_complete_seqnum         = completionSeqNum[fu]
-fu_complete_result_data    = completionResult[fu]       # arrayed [MaxDestRegs]
-fu_complete_dest_count     = popcount(completionResult[fu].valid)
+fu_complete_valid[fu]            = completionActive[fu] && (completionCounter[fu] == 0) && !squash_match[fu]
+fu_complete_seqnum               = completionSeqNum[fu]
+fu_complete_result_data          = completionResult[fu]       # arrayed [MaxDestRegs]
+fu_complete_dest_count           = popcount(completionResult[fu].valid)
+fu_complete_trap_detect          = completionTrapDetect[fu]          # ADR 0012
+fu_complete_branch_taken         = completionBranchTaken[fu]         # ADR 0012 + WriteBack H2
+fu_complete_branch_mispredict    = completionBranchMispredict[fu]    # ADR 0012 + WriteBack H2
+fu_complete_actual_target        = completionActualTarget[fu]        # ADR 0012 + WriteBack H2
 
 # Pipelined:
-fu_complete_valid[fu]      = pipelinedPipeline[fu].tail.valid && !squash_match_tail[fu]
-fu_complete_seqnum         = pipelinedPipeline[fu].tail.seqnum
-fu_complete_result_data    = pipelinedPipeline[fu].tail.result_data
-fu_complete_dest_count     = pipelinedPipeline[fu].tail.dest_count
+fu_complete_valid[fu]            = pipelinedPipeline[fu].tail.valid && !squash_match_tail[fu]
+fu_complete_seqnum               = pipelinedPipeline[fu].tail.seqnum
+fu_complete_result_data          = pipelinedPipeline[fu].tail.result_data
+fu_complete_dest_count           = pipelinedPipeline[fu].tail.dest_count
+fu_complete_trap_detect          = pipelinedPipeline[fu].tail.trap_detect          # ADR 0012
+fu_complete_branch_taken         = pipelinedPipeline[fu].tail.branch_taken         # ADR 0012 + WriteBack H2
+fu_complete_branch_mispredict    = pipelinedPipeline[fu].tail.branch_mispredict    # ADR 0012 + WriteBack H2
+fu_complete_actual_target        = pipelinedPipeline[fu].tail.actual_target        # ADR 0012 + WriteBack H2
 
 # 1-cycle (opLatency == 1): fu_complete_valid asserted at compute-latch cycle
-# (combinational from pending_compute result — fires same cycle as fu_operand handoff)
+# (combinational from pending_compute result — fires same cycle as fu_operand handoff).
+# The trap_detect/branch_* fields are sourced combinationally from pending_compute[slot]
+# (which captured Result.trap_detect / Result.branch_* at @update_once — §3.2).
+fu_complete_trap_detect[slot]       = pending_compute[slot].trap_detect
+fu_complete_branch_taken[slot]      = pending_compute[slot].branch_taken
+fu_complete_branch_mispredict[slot] = pending_compute[slot].branch_mispredict
+fu_complete_actual_target[slot]     = pending_compute[slot].actual_target
 ```
 
 > **Completion timing contract (ADR 0002, N+opLatency):** `fu_complete_valid` fires at cycle `N + opLatency`, where **N is the compute-latch cycle** (the Execute cycle when `fu_operand` arrives from ReadOperand). The down-counter is loaded with `opLatency - 1` at the compute-latch edge (edge `N→N+1`, visible at `N+1`) and decrements each subsequent cycle in `@update_ff`, reaching 0 at cycle `N + opLatency`. For `opLatency == 1`, no counter is used and `fu_complete_valid` is asserted at N (the compute-latch cycle). The issue→execute pipeline gap (`issueToExecuteDelay`) is upstream of the FUPool's compute pipeline and does not affect the counter load.
@@ -519,11 +583,15 @@ if pending_squash.valid:
     for fu in 0..NumFUs_c-1:
         match = (completionSeqNum[fu] > pending_squash.seqnum)
         if match && completionActive[fu]:
-            # Non-pipelined in-flight: clear counter state, eager-free
-            completionActive[fu]     ← 0
-            completionCounter[fu]    ← 0
-            completionResult[fu]     ← 0
-            unitBusy[fu]             ← 0          # eager free
+            # Non-pipelined in-flight: clear counter state + ADR 0012 metadata, eager-free
+            completionActive[fu]           ← 0
+            completionCounter[fu]          ← 0
+            completionResult[fu]           ← 0
+            completionTrapDetect[fu]       ← 0          # ADR 0012
+            completionBranchTaken[fu]      ← 0          # ADR 0012 + WriteBack H2
+            completionBranchMispredict[fu] ← 0          # ADR 0012 + WriteBack H2
+            completionActualTarget[fu]     ← 0          # ADR 0012 + WriteBack H2
+            unitBusy[fu]                   ← 0          # eager free
         if match && fu is pipelined:
             # Pipelined: flush shift-register pipeline entries younger than squash seqnum
             pipelinedPipeline[fu].flush_younger(pending_squash.seqnum)
@@ -666,15 +734,16 @@ ReadOperand FUPool handoff (cycle N+D (Execute)):
     |
     v
 FUPool Phase B compute (cycle N+D, @update_once):
-    execute_func = dispatch_table[opClass]
-    result_data  = execute_func(operand_data, inst_metadata)   [pyisa dispatch, ADR 0006]
-    -> arrayed result_data[MaxDestRegs] packaged
-    -> pending_compute captured
+    compute_func = dispatch_table[opClass]
+    result       = compute_func(operand_data)              [pyisa compute(), ADR 0006 / ADR 0012]
+    -> arrayed result_data[MaxDestRegs] packaged from result.result_data
+    -> pending_compute captured (includes result.trap_detect / result.branch_*)
     |
     v
 @update_ff at edge (N+D)->(N+D+1):
-    (non-pipelined: completionActive=1, completionCounter=opLatency-1, completionResult=result)
-    (pipelined: pipelinedPipeline[fu].shift_in(result))
+    (non-pipelined: completionActive=1, completionCounter=opLatency-1,
+                    completionResult=result, completionTrapDetect/branch_*/actualTarget latched)
+    (pipelined: pipelinedPipeline[fu].shift_in(result + trap_detect + branch_*))
     |
     v
 cycles N+D+2 .. N+D+opLatency-1:  counter-- / pipeline shift  [@update_ff each cycle]
@@ -682,9 +751,12 @@ cycles N+D+2 .. N+D+opLatency-1:  counter-- / pipeline shift  [@update_ff each c
     v
 cycle N+D+opLatency:  completionCounter[fu]==0 (registered) / pipeline tail valid
     -> fu_complete_valid=1, fu_complete_seqnum=completionSeqNum[fu],
-       fu_complete_result_data[MaxDestRegs]=completionResult[fu] / pipeline tail
+       fu_complete_result_data[MaxDestRegs]=completionResult[fu] / pipeline tail,
+       fu_complete_trap_detect / fu_complete_branch_taken / fu_complete_branch_mispredict /
+       fu_complete_actual_target (ADR 0012 + WriteBack H2)
     -> ro_inst_executed to WriteBack
-    -> WriteBack CAMs in-flight table, writes PhysRegFile, signals IQ (wb_wake_seqnum)
+    -> WriteBack CAMs in-flight table, writes PhysRegFile, signals IQ (wb_wake_seqnum);
+       forwards trap_detect + branch metadata to IEWControl (trap at Commit, mispredict squash)
     |
     v
 @update_ff at edge (N+D+opLatency)->(N+D+opLatency+1):
@@ -704,8 +776,10 @@ IEW Control broadcasts ic_squash_valid[tid]              [cycle N, registered]
 @update_ff at edge N->N+1:
     for each fu with completionSeqNum[fu] > ic_squash_seqnum:
         completionActive[fu]=0, completionCounter[fu]=0, completionResult[fu]=0
+        completionTrapDetect[fu]=0, completionBranchTaken[fu]=0,
+        completionBranchMispredict[fu]=0, completionActualTarget[fu]=0   (ADR 0012 metadata)
         unitBusy[fu]=0                                    (eager free, non-pipelined)
-        pipelinedPipeline[fu].flush_younger(ic_squash_seqnum)  (pipelined)
+        pipelinedPipeline[fu].flush_younger(ic_squash_seqnum)  (pipelined — flushes trap/branch_* per stage)
     unitsToBeFreed <- filter(unitBusy)                    (drop eagerly-freed)
     |
     v
@@ -734,6 +808,20 @@ The 5 separated cluster FUPools. Each cluster has dedicated FUs, its own pyisa d
 > **Cross-queue age arbiter (ADR 0008):** A 5-way cross-queue age arbiter (in the IQ, see [IQ_Block_Spec.md](IQ_Block_Spec.md)) selects globally-oldest across all 5 cluster IQs up to `IssueWidth` per cycle. Each cluster independently allocates its own FUs — no `claimed[]` mask is needed (clusters are independent, no same-cycle same-op-class contention across clusters). Within-cluster same-cycle multi-alloc uses the per-cluster free-list bitmap + priority encoder (§3.1).
 
 > **No FU sharing across clusters (area cost):** A quiet period for IntALU cannot use idle FPMult. This is an area cost for simpler arbitration (ADR 0008 trade-off). gem5 C++ deviation: this is a major departure from gem5's unified model.
+
+> **Cluster → register-class write mapping (ADR 0010 — Per-class WritePorts):** Each cluster writes a fixed set of register classes; this mapping drives the PhysRegFile per-class `WritePorts` derivation in [ADR 0010](../changes/o3_execute/adr/0010-per-class-writeports.md). FUPool itself does not constrain `WritePorts` — it produces arrayed `fu_complete_result_data[MaxDestRegs]` per completion slot; WriteBack applies the per-class write routing.
+>
+> | Class | Writing Clusters | `WritePorts` (ADR 0010) |
+> |-------|------------------|-------------------------|
+> | IntReg | Int, Branch, Mem | `min(WritebackWidth, IssueWidth_Int + IssueWidth_Branch + IssueWidth_Mem)` |
+> | FloatReg | Float, Mem | `min(WritebackWidth, IssueWidth_Float + IssueWidth_Mem)` |
+> | VecReg | Vector, Mem | `min(WritebackWidth, IssueWidth_Vector + IssueWidth_Mem)` |
+> | CCReg | Int, Float | `min(WritebackWidth, IssueWidth_Int + IssueWidth_Float)` (0 for RISC-V) |
+> | VecElem | Vector | `min(WritebackWidth, IssueWidth_Vector)` |
+> | VecPred | Vector | `min(WritebackWidth, IssueWidth_Vector)` |
+> | Mat | Vector | `min(WritebackWidth, IssueWidth_Vector)` |
+>
+> See [ADR 0010](../changes/o3_execute/adr/0010-per-class-writeports.md) for the full derivation and the WriteBack→PhysRegFile per-class crossbar. The Mem cluster writes IntReg/FloatReg/VecReg because the AddressCalcFU produces the effective address into the architectural register file (the LSQ independently writes memory, not register classes).
 
 ---
 
@@ -823,7 +911,11 @@ Each FU has an implicit lifecycle derived from `unitBusy` and `completionActive`
 | `completionActive[c][0..NumFUs_c-1]` | all 0 |
 | `completionSeqNum[c][0..NumFUs_c-1]` | all 0 |
 | `completionResult[c][0..NumFUs_c-1]` | all 0 |
-| `pipelinedPipeline[c][fu]` (all stages) | all invalid |
+| `completionTrapDetect[c][0..NumFUs_c-1]` | all 0 (ADR 0012) |
+| `completionBranchTaken[c][0..NumFUs_c-1]` | all 0 (ADR 0012 + WriteBack H2) |
+| `completionBranchMispredict[c][0..NumFUs_c-1]` | all 0 (ADR 0012 + WriteBack H2) |
+| `completionActualTarget[c][0..NumFUs_c-1]` | all 0 (ADR 0012 + WriteBack H2) |
+| `pipelinedPipeline[c][fu]` (all stages, incl. per-stage `trap_detect`/`branch_*`/`actual_target`) | all invalid (metadata fields don't-care when `valid=0`) |
 | `fuPerCapList[c][opClass].idx` | all 0 (head pointers) |
 | `pending_alloc/pending_free/pending_compute/pending_squash` | all invalid |
 | `dispatch_table`, `capabilityList`, `maxOpLatencies`, `pipelined`, `fuPerCapList[c][opClass].funcUnitsIdx/size`, `fuDesc` | construction-time constants (not reset) |
@@ -846,14 +938,14 @@ for cluster c in {Int, Float, Branch, Vector, Mem}:
                 fuDesc_c[numFU_c + k][j.opClass] = { supported:1, opLatency: j.opLat, pipelined: j.pipelined }
             if j.opLat > maxOpLatencies_c[j.opClass]: maxOpLatencies_c[j.opClass] = j.opLat
             if !j.pipelined: pipelined_c[j.opClass] = 0
-            # Populate pyisa dispatch table (ADR 0006 D5)
-            dispatch_table_c[j.opClass] = pyisa_opclass_to_execute(j.opClass)
+            # Populate pyisa dispatch table (ADR 0006 D5, pure compute() per ADR 0012)
+            dispatch_table_c[j.opClass] = pyisa_opclass_to_compute(j.opClass)   # → compute_func
         numFU_c += i.number
     NumFUs_c = numFU_c
-# All other state (unitBusy, completionCounter, etc.) per §8.1 reset values.
+# All other state (unitBusy, completionCounter, completionTrapDetect/branch_*, etc.) per §8.1 reset values.
 ```
 
-> `pipelined_c[]` initialized to all-1 per `fu_pool.cc:93` (`pipelined.fill(true)`). `dispatch_table_c[opClass]` populated from pyisa's opclass→execute mapping; for monolithic-fallback opClasses, set to `monolithic_execute` wrapper (§2.4).
+> `pipelined_c[]` initialized to all-1 per `fu_pool.cc:93` (`pipelined.fill(true)`). `dispatch_table_c[opClass]` populated from pyisa's opclass→`compute` mapping (ADR 0012 — pure `compute()` for all categories, including CSR/FENCE/AMO/LR-SC/ZCMP_*/PSEUDO_OP/VSETVL/VEC_*; no monolithic-fallback wrapper).
 
 ---
 
@@ -862,19 +954,19 @@ for cluster c in {Int, Float, Branch, Vector, Mem}:
 | Concern | Convention |
 |---------|-----------|
 | **FU allocation read** (`getUnit`) | `@update_once` — combinational read of `unitBusy` + free-list bitmap + priority encoder; returns fu_idx + metadata same cycle; captures `pending_alloc` |
-| **Phase B compute dispatch** (`fu_operand` handoff, pyisa execute) | `@update_once` — combinational pyisa dispatch + result packaging into `pending_compute` |
+| **Phase B compute dispatch** (`fu_operand` handoff, pyisa `compute()`) | `@update_once` — combinational pyisa `compute_func` dispatch + result + ADR 0012 metadata packaging into `pending_compute` |
 | **FU free capture** (`freeFU`) | `@update_once` — captures `pending_free` |
 | **Squash capture** (`squash`/`ic_squash`) | `@update_once` — captures `pending_squash` |
 | **`squash_match`** | `@update_once` (pure combinational read of `completionSeqNum`/`completionActive`/`pending_squash`) |
 | **Allocation commit** (`pending_alloc` → `unitBusy`/`completionSeqNum`/RR pointer) | `@update_ff` (Layer 5 state commit) |
-| **Compute-latch commit** (`pending_compute` → down-counter load / shift-register shift / result latch) | `@update_ff` (Layer 5 state commit) |
+| **Compute-latch commit** (`pending_compute` → down-counter load / shift-register shift / result + trap_detect + branch metadata latch) | `@update_ff` (Layer 5 state commit) — latches `completionTrapDetect`/`completionBranchTaken`/`completionBranchMispredict`/`completionActualTarget` (non-pipelined) or shifts them into the pipeline head (pipelined), per ADR 0012 + WriteBack H2 |
 | **Completion counter decrement / pipeline shift** | `@update_ff` (Layer 5 state commit) |
 | **`unitBusy` self-clear on completion** (non-pipelined, round-1 C3) | `@update_ff` — FUPool owns the busy bit; clears `unitBusy[fu]` itself at completion (no `freeUnitOnCompletion` call from IQ) |
 | **End-of-cycle free drain** (`unitsToBeFreed`) | `@update_ff` (Layer 5 state commit) |
-| **Squash eager-free commit** | `@update_ff` (Layer 5 state commit) — clears `completionActive`/`completionCounter`/`unitBusy` + flushes pipeline for matching FUs |
-| **Combinational outputs** (`fu_complete_*`, `ro_inst_executed_*`) | `@update_once` (Layer 4) — combinational zero-detect (non-pipelined) / tail valid (pipelined) / same-cycle (1-cycle), gated by `!squash_match` |
-| **Caller interface calls to WriteBack** (`fu_complete`, `ro_inst_executed`) | `@update_once` (Layer 4) — combinational dispatch to WriteBack (single completion output port, ADR 0009) |
+| **Squash eager-free commit** | `@update_ff` (Layer 5 state commit) — clears `completionActive`/`completionCounter`/`completionResult`/`completionTrapDetect`/`completionBranchTaken`/`completionBranchMispredict`/`completionActualTarget`/`unitBusy` + flushes pipeline (incl. per-stage metadata) for matching FUs |
+| **Combinational outputs** (`fu_complete_*` incl. `trap_detect`/`branch_*`, `ro_inst_executed_*`) | `@update_once` (Layer 4) — combinational zero-detect (non-pipelined) / tail valid (pipelined) / same-cycle (1-cycle), gated by `!squash_match`. Emits ADR 0012 trap_detect + branch metadata alongside `result_data` |
+| **Caller interface calls to WriteBack** (`fu_complete`, `ro_inst_executed`) | `@update_once` (Layer 4) — combinational dispatch to WriteBack (single completion output port, ADR 0009). WriteBack forwards `trap_detect` → IEWControl → Commit (trap via `ExecContext` at Commit, ADR 0012) and branch metadata → IEWControl (mispredict squash, WriteBack H2) |
 | **`@update_ff` runs BEFORE `@update_once`** | No interface calls inside `@update_ff` (PyMTL3 rule) |
-| **Reset** | `s.reset` (implicit PyMTL3 power-on reset) clears `unitBusy`, `completionActive`, `completionCounter`, pipeline valids, `pending_*` per §8.1. Head pointers reset to 0. No explicit reset signal is exposed — FUPool has no FSM state to reset beyond the per-FU registers and pipelines |
+| **Reset** | `s.reset` (implicit PyMTL3 power-on reset) clears `unitBusy`, `completionActive`, `completionCounter`, `completionResult`, `completionTrapDetect`/`completionBranchTaken`/`completionBranchMispredict`/`completionActualTarget`, pipeline valids, `pending_*` per §8.1. Head pointers reset to 0. No explicit reset signal is exposed — FUPool has no FSM state to reset beyond the per-FU registers and pipelines |
 
-> FUPool is a **datapath block** (sibling of ReadOperand, LSQ, WriteBack; child of O3 Execution block, NOT a child of IEW). It makes no control decisions — squash/drain control is IEW Control's responsibility (consumed via `ic_squash`/`ic_drain`). FUPool only consumes control directives from IEW Control and produces completion datapath to WriteBack. Per ADR 0006, FUPool owns Phase B compute (pyisa dispatch); per ADR 0008, it is partitioned into 5 separated cluster FUPools; per ADR 0009, its single completion output port routes to WriteBack (not directly to IQ).
+> FUPool is a **datapath block** (sibling of ReadOperand, LSQ, WriteBack; child of O3 Execution block, NOT a child of IEW). It makes no control decisions — squash/drain control is IEW Control's responsibility (consumed via `ic_squash`/`ic_drain`). FUPool only consumes control directives from IEW Control and produces completion datapath to WriteBack. Per ADR 0006, FUPool owns Phase B compute (pyisa `compute()` dispatch per ADR 0012 — pure compute for all categories, no `DynInst`/`ExecContext`/`monolithic` flag); per ADR 0008, it is partitioned into 5 separated cluster FUPools; per ADR 0009, its single completion output port routes to WriteBack (not directly to IQ); per ADR 0012, the `fu_complete` payload carries `trap_detect` + branch metadata, deferred to Commit/IEWControl via WriteBack.

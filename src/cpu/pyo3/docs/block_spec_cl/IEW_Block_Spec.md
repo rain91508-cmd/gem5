@@ -138,18 +138,21 @@ IEWControl originates (mispredict from WriteBack, violation from LSQ) and consum
 
 ```
 Originating:
-    Branch mispredict (WriteBack detects) → IEWControl.squashDueToBranch
+    Branch mispredict (FUPool computes → WriteBack aggregates via ADR 0009) → IEWControl.squashDueToBranch
     Memory violation (LSQ, sticky+ack per ADR 0003) → IEWControl.squashDueToMemOrder
     → iew_to_commit: ic_squash=1, ic_squash_is_mispredict, ic_squash_seqnum, ic_next_pc
     → Commit (1 cycle) → backward bus → Fetch/BAC redirect
 
 Consuming + broadcast:
-    bc_iew_squash → IEWControl → ic_squash broadcast → IQ.squash + LSQ.squash + FUPool.squash + Dispatch.skidClear
+    bc_iew_squash → IEWControl → ic_squash broadcast → IQ.squash + LSQ.squash + FUPool.squash + ReadOperand.squash + WriteBack.squash
+    bc_iew_squash → Dispatch.skidClear + FSM Squashing (direct, preserves gem5 dispatch timing — see Dispatch §1.5)
 ```
 
 Priority for simultaneous same-cycle squashes: memory violation > branch mispredict > older-seqNum-wins. One squash direction per thread per cycle (`fetchRedirect[tid]` guard).
 
 **References:** [IEWControl_Block_Spec.md §3.1–3.3](IEWControl_Block_Spec.md) (origination, priority, broadcast), ADR 0003 (sticky+ack violation).
+
+> **`ic_squash` name collision (deferred to IEWControl child spec):** The token `ic_squash` appears above in two physically distinct roles — (a) the **registered** `iew_to_commit` output to Commit (line "iew_to_commit: ic_squash=1", 1-cycle delayed per `iewToCommitDelay`) and (b) the **combinational** sub-block broadcast fan-out (line "ic_squash broadcast", same cycle). gem5 avoids this collision by using different TimeBuffer wire names (`toCommit->squash` vs `fromCommit->commitInfo.squash`). The IEW overview reflects IEWControl's naming as-is; the rename for clarity (`ic_squash_to_commit` / `ic_squash_broadcast`) is handled in the [IEWControl child spec](IEWControl_Block_Spec.md) §1.1/§1.3 — no IEW-level fix is required beyond this cross-reference.
 
 ### 2.6 Memory Retry Flow
 
@@ -161,7 +164,7 @@ IEWControl owns the unified retry mechanism (ADR 0004): gem5's 5 distinct replay
 | `replay` | SC failure, partial-forwarding stall | `scheduleReadyInsts()` → re-issue |
 | `retry` | D-cache NAK | Re-send to D-cache |
 | `block` | D-cache blocked | Re-send on `cacheUnblocked` |
-| `defer` | TLB miss / translation deferred | `executeInsts()` direct re-entry |
+| `defer` | TLB miss / translation deferred | FUPool/LSQ datapath direct re-entry (bypasses IQ `scheduleReadyInsts`); see IEWControl §3.5 |
 
 **References:** [IEWControl_Block_Spec.md §3.5](IEWControl_Block_Spec.md), ADR 0004, [IQ_Block_Spec.md §4.7](IQ_Block_Spec.md) (replay lists), [LSQ_Block_Spec.md §3.3](LSQ_Block_Spec.md) (load_retry/load_block).
 
@@ -173,7 +176,7 @@ All control logic is delegated to the IEWControl child. This section gives the h
 
 ### 3.1 Squash Propagation
 
-IEWControl originates squashes from WriteBack (branch mispredict) and LSQ (memory ordering violation), and consumes squashes from Commit via the backward bus (`bc_iew_squash`, `bc_iew_rob_squashing`). On consumption, it broadcasts `ic_squash` to all sub-blocks (IQ, LSQ, FUPool, Dispatch, ReadOperand, WriteBack) so each can invalidate younger entries / eager-free resources.
+IEWControl originates squashes from WriteBack (branch mispredict) and LSQ (memory ordering violation), and consumes squashes from Commit via the backward bus (`bc_iew_squash`, `bc_iew_rob_squashing`). On consumption, it broadcasts `ic_squash` to the datapath sub-blocks (IQ, LSQ, FUPool, ReadOperand, WriteBack) so each can invalidate younger entries / eager-free resources. Dispatch consumes `bc_iew_squash` **directly** for skid clear + FSM Squashing (preserves gem5 dispatch timing — see §2.5, Dispatch §1.5); it is NOT on the `ic_squash` broadcast fan-out.
 
 - **Priority**: memory violation > branch mispredict > older-seqNum-wins (same cycle, same thread).
 - **`fetchRedirect[tid]` guard**: only one squash direction per thread per cycle (cleared at start of Execute each cycle).
@@ -255,7 +258,7 @@ With `RF_READ_LATENCY = 1` (registered read): add 1 cycle between Issue and Exec
 
 ### 4.4 Monolithic Fallback Categories
 
-Instructions whose `compute()` is impure fall back to the monolithic `inst.execute(xc)` path: `CSR`, `SYSTEM_PRIV`, `SYSTEM_FENCE`, `SYSTEM_FENCE_I`, `LSU_ATOMIC`, `LSU_LR_SC`, `ZCMP_STACK`, `ZCMP_MV`, `PSEUDO_OP`, `SYSTEM_VSETVL`, `VEC_*`. Atomics route via async LSQ writeback like loads (not synchronous `setExecuted`). SC instructions defer `setExecuted()` to store writeback (LL/SC reservation check).
+Instructions whose `compute()` is impure fall back to the monolithic `inst.execute(xc)` path **inside FUPool** (ReadOperand hands off with a `monolithic` flag; FUPool calls `inst.execute(xc)` instead of the pyisa `inst.compute()` dispatch — see ReadOperand §3.1, FUPool §3.2, ADR 0006): `CSR`, `SYSTEM_PRIV`, `SYSTEM_FENCE`, `SYSTEM_FENCE_I`, `LSU_ATOMIC`, `LSU_LR_SC`, `ZCMP_STACK`, `ZCMP_MV`, `PSEUDO_OP`, `SYSTEM_VSETVL`, `VEC_*`. Atomics route via async LSQ writeback like loads (not synchronous `setExecuted`). SC instructions defer `setExecuted()` to store writeback (LL/SC reservation check).
 
 **Reference:** [O3_Execution_Spec.md §3.3.2](O3_Execution_Spec.md) (fallback model), §4.1 (compatible categories), [LSQ_Block_Spec.md §3.9](LSQ_Block_Spec.md) (SC/AMO), [WriteBack_Block_Spec.md §3.5](WriteBack_Block_Spec.md) (SC result datapath).
 
@@ -271,12 +274,16 @@ High-level pipeline timing. Per-block cycle-by-cycle detail is in the child/sibl
 |-------|--------|----------|-------|
 | **Dispatch** | 1 | Demux `rename_to_iew`, route to IQ/LSQ, push to skid on stall | Dispatch |
 | **Issue** | 1 | IQ wakeup→select→FU-alloc; drive `iq_to_exec`; Phase A: `rf_read_req` | IQ + ReadOperand |
-| **Execute** | `issueToExecuteDelay + RF_READ_LATENCY` | Phase B (FUPool compute) / Phase B2 (LSQ D-Cache) | FUPool + LSQ |
+| **Execute** | variable: `opLatency` (FUPool Phase B) or D-Cache latency (LSQ Phase B2) | Phase B (FUPool compute) / Phase B2 (LSQ D-Cache) | FUPool + LSQ |
 | **Writeback** | 1 (after Execute completes) | Phase C: wake dependents → setReg → rf_write → wb_rob_update | WriteBack |
+
+> **Entry delay vs. stage duration:** `issueToExecuteDelay` is the latency from Issue to Execute **entry** (the `iq_to_exec` pipeline register depth, see ReadOperand §4.1). `RF_READ_LATENCY` overlaps with this entry delay (Phase A read happens inside the pipeline register traversal). The Execute **stage duration** is variable: `opLatency` cycles for FUPool compute (ADR 0002), `DCACHE_HIT_CYCLES` (hit) or variable (miss) for LSQ loads, combinational for stores/AMO. See ReadOperand §4.1–4.3 for the authoritative Phase A→B timing decomposition.
 
 ### 5.2 Per-Cycle Phase Ordering
 
 The O3 `tick()` runs `@update_ff` before `@update_once`. The IEW-side per-cycle ordering (carried over from the monolithic spec; details in child specs):
+
+> **Traceability note:** The phase names below (`processFreeUnits`, `checkSignalsAndUpdate`, `dispatchInsts`, `writebackStores`, `scheduleNonSpec`) are gem5 C++ method names retained for traceability with `iew.cc`. In the CL split (ADR 0007), each phase represents **coordinated action across the relevant child/sibling blocks** (Dispatch, IQ, IEWControl, FUPool, LSQ, WriteBack), not a function call from IEW. IEW itself owns no `@update_once`/`@update_ff` logic — it is a parent overview.
 
 ```
 Cycle N (tick):
@@ -339,7 +346,7 @@ Only IEW-level (cross-block) parameters are listed here. Each child and sibling 
 | `renameToIEWDelay` | — | Pipeline register delay Rename→IEW (Dispatch) |
 | `commitToIEWDelay` | — | Pipeline register delay Commit→IEW backward bus (IEWControl) |
 | `iewToCommitDelay` | 1 (fixed) | Pipeline register delay IEW→Commit (IEWControl) |
-| `UsePhasedExecution` | `true` | Enable phased execution; incompatible categories fall back to monolithic `inst.execute(xc)` |
+| `UsePhasedExecution` | `true` | Enable phased execution; incompatible categories use monolithic `inst.execute(xc)` **inside FUPool** (ReadOperand sets the `monolithic` handoff flag) |
 | `PhasedCompatibleCategories` | see [O3_Execution_Spec.md §4.1](O3_Execution_Spec.md) | Categories using the phased path (INT_ALU_*, LUI_AUIPC, BRANCH, JUMP_*, FPU_*, LSU_INT/FLOAT_LOAD/STORE) |
 | `PhasedPhaseB2Categories` | LSU_* categories | Categories requiring Phase B2 (memory access via LSQ) in addition to Phase B |
 

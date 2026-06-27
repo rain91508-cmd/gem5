@@ -26,6 +26,8 @@ CL modeling follows the standard PyMTL3 register-file pattern: reads are combina
 
 All interfaces are method-based (`CalleeIfcCL`). The PhysRegFile is a **callee**: callers (Issue/Execute for reads; Writeback for writes) invoke its methods. Per-class arrays are accessed via a single parameterized interface; the `classValue()` field of the `PhysRegId` selects the SRAM array.
 
+**Interface decomposition note:** At the block boundary, the method arguments decompose into signal bundles as defined in ReadOperand_Block_Spec.md §1.2 (read) and WriteBack_Block_Spec.md §1.5 (write). A `PhysRegId` is a `BitStruct` containing `classValue()` and `index()` fields; `rf_read_reg_class[]` and `rf_write_reg_class[]` carry `classValue()` while `rf_read_phys_reg[]` and `rf_write_phys_reg[]` carry `index()`. The `flatIndex()` field is construction-time-only (§3.2) and is not carried on the signal bundle. The `byte_enable` argument (§2.2) defaults to all-1s (full write) and is omitted from the WriteBack signal bundle; wide-partial-write instructions (if any) drive it explicitly via a separate side-band signal.
+
 ### 2.1 Read Interface (Issue / Execute → PhysRegFile)
 
 Combinational read. Returns the current `state_*[index]` value in the same cycle the method is invoked. One method invocation per source operand; up to `NumReadPorts` simultaneous invocations per class are supported (multi-ported SRAM model).
@@ -36,9 +38,11 @@ Combinational read. Returns the current `state_*[index]` value in the same cycle
 | `phys_reg_id.classValue()` | RegClassWidth (3) | in | Register class selector (see §3.2) — selects SRAM array |
 | `phys_reg_id.index()` | log2(NumPhysRegsPerClass) | in | Per-class SRAM row index |
 | return value | DataWidth[class] | out | Stored data; for scalar classes (Int, Float, VecElem, CC) = `RegVal` width; for wide classes (Vec, VecPred, Mat) = `MaxDataWidth` |
-| `rf_read_ready` (optional) | 1 | PhysRegFile → Caller | Combinational backpressure: asserted when all valid read requests can be serviced by per-class read ports this cycle. **Default configuration: omitted (tied to 1).** The IQ structurally prevents port overflow (§5.4), so backpressure is never exercised in normal operation. |
+| `rf_read_ready` (optional) | 1 | PhysRegFile → Caller | Combinational backpressure: asserted when all valid read requests can be serviced by per-class read ports this cycle. **Default configuration: permanently asserted (tied to 1); the IQ structurally prevents port overflow (§5.4) so backpressure is never exercised.** The signal always exists in the `CalleeIfcCL` return channel; "permanently asserted" means the CL model ties it to 1 rather than computing it from per-class port pressure. |
 
 **Read port budget per class:** `ReadPorts[class]` simultaneous combinational reads. **When the optional `rf_read_ready` safety-net signal is implemented**, requests exceeding the per-class port budget cause `rf_read_ready` to deassert and excess reads are rejected (re-issued next cycle). In the default CL model (no safety net), exceeding the budget is a fatal invariant violation prevented structurally by the IQ.
+
+**InvalidRegClass / MiscRegClass read behavior:** `readReg` must never be invoked for these classes in correct operation — the ReadOperand stage gates them at the source (§5.4 structural prevention). A defensive CL/RTL implementation may return zero for invalid-class reads to avoid propagating X values; this matches the gem5 block spec §9.5 defensive recommendation. (gem5 C++ behavior: `getReg()` panics via the `default` arm at `regfile.hh:200-201` (scalar) and `regfile.hh:240` (wide) — `InvalidRegClass` and `MiscRegClass` both reach this arm.) The CL model's structural-prevention invariant is the primary correctness mechanism; the defensive zero-return is secondary.
 
 **Wide register reads (Vec, VecPred, Mat):** For CL modeling, the read method returns the full wide value in one call (`MaxDataWidth`-wide return). A HW implementation may decompose this into a multi-beat protocol (see gem5 spec §2.3); the CL model abstracts this as a single-cycle wide read. The CL-wide-read assumption is valid because the IQ must anyway stall dependent instructions until the full operand is assembled.
 
@@ -55,6 +59,14 @@ Registered write. The method buffers the write into `pending_*` (Layer 1); `@upd
 | `byte_enable` (optional, wide classes only) | MaxDataWidth/8 | in | Per-byte write strobe for partial wide-register updates. Default: all-1s (full write). Scalar classes ignore this argument. |
 
 **Write port budget per class:** `WritePorts[class]` simultaneous buffered writes per cycle. The Writeback stage must not assert more than `WritePorts[class]` writes to a given class in one cycle. Multiple writeback slots targeting the **same** `phys_reg_id` in the same cycle is a fatal invariant violation — the Writeback stage enforces prevention at the source.
+
+**`WritePorts[class]` derivation (ADR 0010):** `WritePorts[class]` is derived per-class — not uniformly set to `WritebackWidth` — based on which FU clusters can produce writes to each class. The derivation formula is:
+
+> `WritePorts[class] = min(WritebackWidth, Σ IssueWidth_c for clusters writing to class)`
+
+The `min(WritebackWidth, ...)` cap ensures no class is provisioned beyond the Writeback stage's overall per-cycle completion bandwidth (the Writeback stage processes at most `WritebackWidth` completions per cycle, so no class can receive more than that regardless of cluster issue bandwidth). The per-class derivation superseded the round-2 uniform `WritePorts[*] = WritebackWidth` approach (which over-provisioned single-cluster classes such as VecElem/VecPred/Mat and could under-provision multi-cluster classes such as IntReg written by Int+Branch+Mem). See [ADR 0010](../changes/o3_execute/adr/0010-per-class-writeports.md) for the cluster→class mapping table and full rationale, and §7 for the resulting per-class parameter values. The WriteBack → PhysRegFile interface is per-class with a crossbar router that maps completing instructions' destination register classes to the appropriate per-class write ports.
+
+**CB-1 subsumption (round-3 cross-block resolution).** The round-3 M-2 cross-block flag concerned a WriteBack-internal ambiguity: WriteBack §1.5 defines `rf_write_req_valid[WritebackWidth]` (per-dest interpretation, total writes capped at `WritebackWidth`), while WriteBack §3.2 pseudocode iterates `WritebackWidth` instructions × up to `MaxDestRegs` dests (per-instruction interpretation, up to `WritebackWidth × MaxDestRegs` writes/cycle). This ambiguity is **subsumed by the per-class WritePorts decision**: `WritePorts[class]` is capped at `WritebackWidth` per class (the §1.5 per-dest interpretation), so the Writeback stage must not assert more than `WritePorts[class]` writes to a given class per cycle regardless of how WriteBack §3.2 is reconciled. The PhysRegFile assumes the per-dest interpretation (matching WriteBack §1.5); if WriteBack §3.2 is later reconciled to per-instruction semantics, the WriteBack crossbar must still rate-limit per-class writes to `WritePorts[class]`. No PhysRegFile change is required for either interpretation — the per-class cap is the binding constraint.
 
 **InvalidRegClass / MiscRegClass:** `writeReg` must never be invoked for these classes. The Writeback stage gates them at the source — Misc register data lives in the CSR file (written only at commit via a separate interface), and `InvalidRegClass` writes are no-ops in gem5 but must not reach the PhysRegFile in HW.
 
@@ -84,6 +96,8 @@ Each renameable register class has a dedicated SRAM array modeled as a **Python 
 | Matrix | 5 | `state_mat[N_mat]` | `pending_mat[WritePorts_Mat]` | `MatDataWidth` | `NumPhysMatRegs` |
 | Condition-code | 6 | `state_cc[N_cc]` | `pending_cc[WritePorts_CC]` | `CCDataWidth` | `NumPhysCCRegs` (may be 0 for RISC-V) |
 | Miscellaneous | 7 | **none** | **none** | N/A | No data SRAM — CSR file lives elsewhere |
+
+**`pending_*` buffer sizing (ADR 0010):** each `pending_*` buffer is sized to `WritePorts[class]` entries — the per-class write-port count derived per ADR 0010 (e.g., `pending_int[WritePorts_Int]` where `WritePorts_Int = min(WritebackWidth, IssueWidth_Int + IssueWidth_Branch + IssueWidth_Mem)`). The full per-class derivation table and cluster→class mapping are in §7 and [ADR 0010](../changes/o3_execute/adr/0010-per-class-writeports.md). This supersedes the round-2 uniform `pending_*[WritebackWidth]` sizing; the slot count per class now matches the per-class `WritePorts[class]` (see §3.5 for the slot layout).
 
 **Classes with `NumPhysRegs = 0`** (e.g., `NumPhysCCRegs = 0` for RISC-V): the corresponding `state_*` array, `pending_*` buffer, and read/write interfaces are **not instantiated**. When `NumPhysCCRegs = 0` (e.g., RISC-V), the CC class contributes **no entries** to the flat-index space and no SRAM is instantiated. The class ordering is preserved; no bits are allocated.
 
@@ -142,7 +156,7 @@ Each `pending_*` buffer is a small array of `WritePorts[class]` entries, one per
 | `valid` | 1 | Write pending for this cycle |
 | `index` | log2(NumPhysRegs[class]) | Target SRAM row |
 | `data` | DataWidth[class] | Data to commit |
-| `byte_enable` (wide classes only; stored uniformly) | MaxDataWidth/8 | Per-byte strobe. Matches the §2.2 write-bus width; scalar classes store `ALL_ONES` and the upper bits are ignored at commit (the commit loop iterates only `DataWidth[cls]/8` bytes — §4.3 line 221). |
+| `byte_enable` (wide classes only; stored uniformly) | MaxDataWidth/8 | Per-byte strobe. Matches the §2.2 write-bus width; scalar classes store `ALL_ONES` and the upper bits are ignored at commit (the commit loop iterates only `DataWidth[cls]/8` bytes — §4.3). |
 
 The `@update_ff` block iterates over all valid `pending_*` entries and writes them to `state_*[index]`. Same-index conflicts within a single cycle are prevented by the Writeback stage invariant (§2.2); the CL model assumes at most one write per SRAM row per cycle.
 
@@ -235,6 +249,15 @@ def updl():
 - No interface calls inside `@update_ff` (PyMTL3 rule).
 - Single-cycle commit: writes buffered in cycle N are visible to `readReg` in cycle N+1.
 - All `pending_*` valid bits are cleared after commit (one-shot buffering).
+- **CL model invariant assertion (round-3 N-2):** the CL model should assert that no two valid `pending_*[cls]` entries share the same `(cls, index)` in a single cycle. This catches WriteBack-stage invariant violations (§2.2) before the silent drop corrupts architectural state (§5.4 port-overflow invariant). Suggested assertion form:
+  ```python
+  for cls in renameable_classes:
+      for w0 in range(WritePorts[cls]):
+          if pending_*[cls][w0].valid:
+              for w1 in range(w0+1, WritePorts[cls]):
+                  if pending_*[cls][w1].valid:
+                      assert pending_*[cls][w0].index != pending_*[cls][w1].index
+  ```
 
 ### 4.4 Reset
 
@@ -384,13 +407,13 @@ CSR-reading instructions (e.g., `CSRRS`) do **not** read from the PhysRegFile. T
 | `ReadPorts_VecPred` | `IssueWidth × 1` | Predicate read ports |
 | `ReadPorts_Mat` | `IssueWidth × 1` | Matrix read ports |
 | `ReadPorts_CC` | `IssueWidth × 1` | CC read ports |
-| `WritePorts_Int` | `WritebackWidth` | Integer write ports (typical: 2–4) |
-| `WritePorts_Float` | `WritebackWidth` | Float write ports |
-| `WritePorts_Vec` | `WritebackWidth` | Vector write ports |
-| `WritePorts_VecElem` | shares Vec or `WritebackWidth` | VecElem write ports |
-| `WritePorts_VecPred` | `WritebackWidth` | Predicate write ports |
-| `WritePorts_Mat` | `WritebackWidth` | Matrix write ports |
-| `WritePorts_CC` | `WritebackWidth` | CC write ports |
+| `WritePorts_Int` | `min(WritebackWidth, IssueWidth_Int + IssueWidth_Branch + IssueWidth_Mem)` | Integer write ports (ADR 0010; written by Int/Branch/Mem clusters) |
+| `WritePorts_Float` | `min(WritebackWidth, IssueWidth_Float + IssueWidth_Mem)` | Float write ports (ADR 0010; written by Float/Mem clusters) |
+| `WritePorts_Vec` | `min(WritebackWidth, IssueWidth_Vector + IssueWidth_Mem)` | Vector write ports (ADR 0010; written by Vector/Mem clusters) |
+| `WritePorts_VecElem` | `min(WritebackWidth, IssueWidth_Vector)` | VecElem write ports (ADR 0010; written by Vector cluster only) |
+| `WritePorts_VecPred` | `min(WritebackWidth, IssueWidth_Vector)` | Predicate write ports (ADR 0010; written by Vector cluster only) |
+| `WritePorts_Mat` | `min(WritebackWidth, IssueWidth_Vector)` | Matrix write ports (ADR 0010; written by Vector cluster only) |
+| `WritePorts_CC` | `min(WritebackWidth, IssueWidth_Int + IssueWidth_Float)` | CC write ports (ADR 0010; written by Int/Float clusters; 0 for RISC-V) |
 | `IssueWidth` (`MaxWidth`) | 4 | Max instructions issued per cycle (read port budget driver) |
 | `MaxSrcRegs` | 3 | Max source operands per instruction |
 | `WritebackWidth` | 2 | Max simultaneous writes per cycle (write port budget driver) |
@@ -400,6 +423,22 @@ CSR-reading instructions (e.g., `CSRRS`) do **not** read from the PhysRegFile. T
 | `MaxThreads` | 1 | Not used by PhysRegFile logic (thread-agnostic — see §1, §3.2); listed for parameter-table completeness. A multi-threaded CL model would share this PhysRegFile unchanged but must revisit write-port oversubscription prevention. |
 | `RF_BACKPRESSURE_MODE` | `SINGLE_BIT` | Single `rf_read_ready` signal (default); see §2.1 |
 | `RF_DEDUP_READS` | `TRUE` | Two source operands reading the same `(cls, idx)` share one SRAM read port. **(Dedup is performed by the IQ select logic, not by the PhysRegFile; listed here for parameter-table completeness because it affects effective read-port pressure.)** |
+
+**Per-class WritePorts derivation (ADR 0010, decision B).** Round 2 set all classes to a uniform `WritePorts[*] = WritebackWidth`. Round 3 replaces this with a per-class derivation based on which FU clusters can produce writes to each class:
+
+> `WritePorts[class] = min(WritebackWidth, Σ IssueWidth_c for clusters writing to class)`
+
+| Class | Writing Clusters | `WritePorts[class]` |
+|-------|------------------|----------------------|
+| IntReg | Int, Branch, Mem | `min(WritebackWidth, IssueWidth_Int + IssueWidth_Branch + IssueWidth_Mem)` |
+| FloatReg | Float, Mem | `min(WritebackWidth, IssueWidth_Float + IssueWidth_Mem)` |
+| VecReg | Vector, Mem | `min(WritebackWidth, IssueWidth_Vector + IssueWidth_Mem)` |
+| CCReg | Int, Float | `min(WritebackWidth, IssueWidth_Int + IssueWidth_Float)` (0 for RISC-V) |
+| VecElem | Vector | `min(WritebackWidth, IssueWidth_Vector)` |
+| VecPred | Vector | `min(WritebackWidth, IssueWidth_Vector)` |
+| Mat | Vector | `min(WritebackWidth, IssueWidth_Vector)` |
+
+The `min(WritebackWidth, ...)` cap ensures no class is provisioned beyond the Writeback stage's overall per-cycle completion bandwidth (the Writeback stage processes at most `WritebackWidth` completions per cycle, so no class can receive more than that regardless of cluster issue bandwidth). This supersedes the round-2 uniform derivation (which over-provisioned single-cluster classes such as VecElem/VecPred/Mat and could under-provision multi-cluster classes such as IntReg written by Int+Branch+Mem). The WriteBack → PhysRegFile interface is per-class with a crossbar router that maps completing instructions' destination register classes to the appropriate per-class write ports. Classes with `NumPhysRegs = 0` (e.g., CCReg for RISC-V) get `WritePorts = 0` — no ports instantiated. See [ADR 0010](../changes/o3_execute/adr/0010-per-class-writeports.md) for the full rationale and alternatives considered.
 
 ---
 

@@ -33,11 +33,14 @@ Dispatch is the **producer**; the IQ is the consumer (see [IQ_Block_Spec.md](IQ_
 |--------|-------|-----------|-------------|
 | `iq_insert_valid[MaxWidth]` | MaxWidth | Dispatch → IQ | Per-slot insert valid |
 | `iq_insert_inst[MaxWidth]` | DynInstWidth each | Dispatch → IQ | Instruction to insert |
+| `iq_insert_src_ready[MaxWidth][MaxSrcRegs]` | MaxWidth × MaxSrcRegs | Dispatch → IQ | Per-slot per-source initial readiness (from `DynInst.readySrcIdx[]`). Drives IQ shadow scoreboard init at insert (IQ §3.1 `iqii_src_ready`). |
 | `iq_insert_qualifier[MaxWidth]` | 2 each | Dispatch → IQ | `00` = normal, `01` = non-speculative, `10` = barrier |
 | `iq_insert_size` | log2(MaxWidth+1) | Dispatch → IQ | Number of valid insert slots |
 | `iq_insert_full` | 1 | IQ → Dispatch | IQ full (insert rejected — gates atomicity check) |
 | `iq_insert_ack[MaxWidth]` | MaxWidth | IQ → Dispatch | Per-slot insert acknowledged |
 | `iq_free_entries` | log2(IQSize+1) | IQ → Dispatch | Available IQ entries (consumed for the atomicity check; the backward-bus broadcast `bc_free_iq_entries` is aggregated by IEW Control — see §1.5) |
+
+> **Signal-level view of `CalleeIfcCL` methods (H4 alignment):** The signal table above is a signal-level view of the `CalleeIfcCL` methods defined in IQ §3.1 (`insert`, `insertNonSpec`, `insertBarrier`, `recordProducer`). `iq_insert_full` is an aggregate full flag derived from the per-slot `rdy()` guards, used for the atomicity check-before-insert (§3.1). Per-slot acceptance is reflected on `iq_insert_ack[MaxWidth]` (= `insert.rdy()` per slot, IQ §3.1). The check-before-insert guarantees all inserts pass `rdy()` before any call is made, so per-slot NACKs do not occur in normal operation (matching gem5 `iew.cc:942-974` check-before-insert).
 
 ### 1.3 Dispatch → LSQ: `lsq_insert_*` (Combinational, dispatch cycle)
 
@@ -56,13 +59,17 @@ Dispatch is the **producer**; the LSQ is the consumer (see [LSQ_Block_Spec.md](L
 | `lsq_free_lq_entries` | log2(LQSize+1) | LSQ → Dispatch | Free LQ entries (consumed for atomicity check; aggregated onto backward bus by IEW Control) |
 | `lsq_free_sq_entries` | log2(SQSize+1) | LSQ → Dispatch | Free SQ entries (consumed for atomicity check; aggregated onto backward bus by IEW Control) |
 
+> **Signal-level view of `CalleeIfcCL` methods (H4 alignment):** The signal table above is a signal-level view of the `CalleeIfcCL` methods defined in LSQ §1.1 (`insert_load` / `insert_store`). `lsq_insert_full` is an aggregate full flag derived from the `rdy()` guards (`state_lq_count[tid] < LQSize` / `state_sq_count[tid] < SQSize`, LSQ §1.1). The check-before-insert guarantees all inserts pass `rdy()` before any call is made, so per-slot NACKs do not occur in normal operation (matching gem5 `iew.cc:942-974` check-before-insert).
+
+> **CL-baseline bandwidth limitation (M1):** The LSQ accepts one load and one store per cycle per thread (single `pending_ins_load` / `pending_ins_store` slot, LSQ §1.1). gem5 allows up to `dispatchWidth` loads/stores per cycle (`iew.cc:1015, 995, 1026`). For workloads with multiple same-type memory ops in one rename group, Dispatch will serialize them across cycles via skid buffering. To recover full gem5 bandwidth, the LSQ pending-insert slots should be widened to `MaxWidth` (recommended future change to the LSQ spec); Dispatch's interface and FSM already support this via the check-before-insert + skid mechanism.
+
 ### 1.4 Dispatch ↔ IEW Control: `ic_*` (Control-plane broadcast, consumed by Dispatch)
 
 Per ADR 0007, IEW Control owns squash/drain/retry coordination and broadcasts `ic_*` control signals to all sub-blocks. Dispatch consumes `ic_squash` and `ic_drain`. See [IEWControl_Block_Spec.md](IEWControl_Block_Spec.md).
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
-| `ic_squash[MaxThreads]` | MaxThreads | IEW Control → Dispatch | Combinational (control-plane) | Coordinated squash broadcast from IEW Control to all sub-blocks. Dispatch uses this for sub-block synchronization; the time-critical skid-buffer clear and FSM `Squashing` transition are driven by `bc_iew_squash` (§1.5) to preserve original IEW dispatch timing. |
+| `ic_squash[MaxThreads]` | MaxThreads | IEW Control → Dispatch | Combinational (control-plane) | Coordinated squash broadcast from IEW Control to the **non-time-critical** sub-blocks (IQ, LSQ, FUPool, ReadOperand, WriteBack) — NOT Dispatch's skid clear. Dispatch consumes `ic_squash` only for sub-block synchronization awareness; the time-critical skid-buffer clear and FSM `Squashing` transition are driven directly by `bc_iew_squash` (§1.5) to preserve original IEW dispatch timing (per IEW round-3 §3.2 resolution — gem5-faithful, `iew.cc:727-738`). |
 | `ic_drain[MaxThreads]` | MaxThreads | IEW Control → Dispatch | Combinational (control-plane) | Drain command. Forces `dispatchStatus[tid] = Blocked` and suppresses new dispatch (see §3.4, §6.1). |
 
 ### 1.5 Backward Bus Signals — Dispatch section
@@ -73,20 +80,22 @@ Dispatch **produces** the dispatch-occupancy backward-bus signals (point-to-poin
 
 | Signal | Width | Timing | Source | Description |
 |--------|-------|--------|--------|-------------|
-| `iew_block[MaxThreads]` | MaxThreads | Combinational (self) | Dispatch | Block dispatch (IQ/LSQ full, BW exceeded, or drain). Dedicated Dispatch→Rename wire. Asserted when `dispatchStatus[tid] == Blocked` or a stall is detected mid-dispatch. |
+| `iew_block[MaxThreads]` | MaxThreads | Combinational (self) | Dispatch | Block dispatch (IQ/LSQ full, BW exceeded, or drain). Dedicated Dispatch→Rename wire. Asserted **only when transitioning into `Blocked` from `Running` or `Idle`** (i.e., `dispatchStatus[tid]` was neither `Blocked` nor `Unblocking` this cycle), matching gem5 `iew.cc:527-531`. Not re-asserted when already `Blocked` or `Unblocking`, to prevent redundant TimeBuffer writes. |
 | `iew_unblock[MaxThreads]` | MaxThreads | Combinational (self) | Dispatch | Unblock dispatch (skid buffer drained). Dedicated Dispatch→Rename wire. Asserted as a pulse when `dispatchStatus[tid]` transitions Unblocking → Running (skid empty). |
 | `bc_dispatched[MaxThreads]` | log2(MaxWidth+1) | Combinational (self) | Dispatch | Instructions dispatched this cycle (Rename `instsInProgress` accounting). Includes squashed-on-arrival instructions (Rename bandwidth accounting). |
 | `bc_dispatched_to_lq[MaxThreads]` | log2(MaxWidth+1) | Combinational (self) | Dispatch | Loads dispatched to LQ this cycle (Rename `loadsInProgress`). |
-| `bc_dispatched_to_sq[MaxThreads]` | log2(MaxWidth+1) | Combinational (self) | Dispatch | Stores dispatched to SQ this cycle (Rename `storesInProgress`). |
+| `bc_dispatched_to_sq[MaxThreads]` | log2(MaxWidth+1) | Combinational (self) | Dispatch | Stores/atomics dispatched to SQ this cycle (Rename `storesInProgress`). Atomics occupy SQ slots and are counted via `IsStore || IsAtomic` (C2, matching gem5 `iew.cc:459-461`). |
 
 **Consumed by Dispatch (from backward bus, registered `commitToIEWDelay`):**
 
 | Signal | Width | Timing | Source | Description |
 |--------|-------|--------|--------|-------------|
-| `bc_iew_squash[MaxThreads]` | MaxThreads | Registered (`commitToIEWDelay`) | Commit | Squash request for IEW. Dispatch processes this directly: clears the skid buffer (one-cycle invalidate) and transitions `dispatchStatus[tid] → Squashing` (§3.3, §6.1). |
+| `bc_iew_squash[MaxThreads]` | MaxThreads | Registered (`commitToIEWDelay`) | Commit | Squash request for IEW. Dispatch processes this directly: transitions `dispatchStatus[tid] → Squashing` and starts the multi-cycle skid walk (M2, §3.3 — `SquashWidth` entries/cycle with per-entry `bc_dispatched*` counting, matching gem5 `iew.cc:455-467`). This is the **time-critical** skid-clear path; `ic_squash` (§1.4) does NOT drive it. |
 | `bc_iew_rob_squashing[MaxThreads]` | MaxThreads | Registered (held during ROB walk) | Commit | ROB is in squash mode. Keeps Dispatch in `Squashing` while held. Does NOT gate Execute/Writeback (squashed instructions are filtered individually via `isSquashed()` in the datapath blocks). |
 
 > **Free-entry backward-bus aggregation (cross-reference):** `bc_free_iq_entries`, `bc_free_lq_entries`, `bc_free_sq_entries` are queried by Dispatch **indirectly** — Dispatch reads `iq_free_entries` / `lsq_free_lq_entries` / `lsq_free_sq_entries` (§1.2, §1.3) for its atomicity check-before-insert (§3.1), but the actual backward-bus broadcast of these free-entry counts to Rename is aggregated by IEW Control as `ic_backward_bus` (per ADR 0007 / round-2 §"Cross-Block Interface Changes"). Dispatch does not itself drive these backward-bus wires.
+
+> **ic_squash vs bc_iew_squash — gem5-faithful skid-clear path (round-3 IEW §3.2 resolution):** Dispatch's time-critical skid-buffer clear and `Squashing` FSM entry are driven **directly** by `bc_iew_squash` (the Commit backward-bus signal, registered through `commitToIEWDelay`), NOT by `ic_squash` from IEWControl. This matches gem5 `iew.cc:727-738` exactly: `IEW::squash(tid)` reads `fromCommit->commitInfo[tid].squash` directly (no intermediate control-block hop). `ic_squash` coordinates the *non-time-critical* squash responses of IQ/LSQ/FUPool/ReadOperand/WriteBack (multi-cycle invalidate walks / filter checks), where centralizing fanout in IEW Control is a sensible HW pattern. Forcing Dispatch's single-cycle, time-critical skid clear through IEW Control would add critical-path depth (combinational) or a cycle of latency (registered) with no HW benefit. The sibling [IEWControl_Block_Spec.md](IEWControl_Block_Spec.md) §1.3 must be updated to remove Dispatch from `ic_squash`'s skid-clear consumer description; this Dispatch spec is the gem5-faithful reference. (Cross-reference: round-3 changes doc `0003-o3-execute-round3-resolutions.md` §3 "IEW 3.2".)
 
 ---
 
@@ -109,11 +118,11 @@ Per-thread circular FIFO that bridges the Rename→IEW pipeline register latency
 |----------|-------|
 | **Type** | Per-thread circular FIFO |
 | **Depth** | `skidBufferMax = (renameToIEWDelay + 1) × renameWidth` |
-| **Ports** | 1 write (from Rename input via `skidInsert`), 1 read (to dispatch) — time-multiplexed since dispatch reads either skid or Rename, never both in the same slot |
+| **Ports** | 1 write port (push tail) + 1 read port (pop head). During `Unblocking`, both are exercised in the same cycle (pop head for dispatch, push tail for new Rename inputs). Since pop and push address different locations (head vs tail), a 1R1W (simple-dual-port) SRAM implements this directly; a single-port SRAM must time-multiplex (head read first, then tail write) within the cycle. (L2 — corrects the prior "time-multiplexed since dispatch reads either skid or Rename" wording, which missed the Unblocking same-cycle pop+push.) |
 | **Push trigger** | Dispatch blocked (`dispatchStatus[tid] == Blocked`) or stall detected mid-dispatch (IQ/LSQ full, BW exceeded). New Rename inputs arriving during `Unblocking` are also pushed (skid has strict priority). |
-| **Pop priority** | During `Unblocking`, the skid buffer has **strict priority** over new Rename inputs — new inputs are pushed into the skid (no round-robin arbitration). |
-| **Drain completion** | When skid empty → `dispatchStatus[tid] = Running`, assert `iew_unblock[tid]` (combinational pulse). |
-| **Squash** | Invalidate all entries in one cycle (clear valid bits). Popped entries still counted in `bc_dispatched[_to_lq/_to_sq]` for Rename counter consistency. |
+| **Pop priority** | During `Unblocking`, the skid buffer has **strict priority** over new Rename inputs — new inputs are pushed into the skid (no round-robin arbitration). Pop uses peek-then-pop-on-success discipline (C1, §3.2): `front()` is peeked, dispatched, and popped only on `OK`/`SQUASHED`; on `STALLED` the inst stays at `front()`. |
+| **Drain completion** | When skid empty AND no mid-drain stall this cycle → `dispatchStatus[tid] = Running`, assert `iew_unblock[tid]` (combinational pulse). On mid-drain stall, transition Unblocking → Blocked with `iew_unblock` explicitly deasserted (H2, §3.2). |
+| **Squash** | Multi-cycle walk paced at `SquashWidth` entries per cycle (M2, matching gem5 `iew.cc:455-467` and LSQ §1.3 squash pacing). Each invalidated entry is counted into `bc_dispatched[_to_lq/_to_sq]` based on `IsLoad`/(`IsStore`\|\|`IsAtomic`) (C2) — NOT a single-cycle bulk valid-bit clear. The `Squashing` FSM state is held until the walk completes. See §3.3. |
 | **HW mapping** | For typical params (`renameToIEWDelay=1`, `renameWidth=8`), depth = 16 entries. |
 
 > **Depth rationale:** The skid buffer must hold all instructions that can be in flight in the Rename→IEW pipeline register plus one cycle of Rename output, so that a stall detected at Dispatch never loses an instruction. `(renameToIEWDelay + 1) × renameWidth` bounds the worst case.
@@ -144,29 +153,37 @@ Routes each renamed instruction to IQ and/or LSQ based on its type. The first ma
 | **Atomic / Store-conditional** (`IsAtomic` / `IsStoreConditional`) | `iq_insert` (non-spec) | `lsq_insert_store` (`is_atomic`/`is_store_cond`) | `01` | Yes (via Rename→ROB `rob_insert_set_can_commit`) |
 | **Barrier** (`IsBarrier`) | `iq_insert` (barrier) | — | `10` | Yes |
 | **Non-speculative non-mem** (`IsNonSpeculative`) | `iq_insert` (non-spec) | — | `01` | Yes |
-| **NOP** (`IsNop`) | bypass | bypass | — | Yes (mark issued+executed+can_commit at Rename; `recordProducer` is a no-op since `numDestRegs == 0`) |
+| **NOP** (`IsNop`) | bypass | bypass | — | Yes (mark issued+executed+can_commit at Rename; `recordProducer` is called by Dispatch — L1, matching gem5 `iew.cc:1058` — but is a no-op inside the IQ for canonical RISC-V NOPs with `numDestRegs == 0`) |
 
 **Pseudo-code (per-instruction dispatch routing, combinational `@update_once`):**
 ```
-dispatchOne(inst, tid):
+# Status enum returned by dispatchOne so the caller (§3.2) controls pop + FSM transitions (C1).
+# Values: OK (inserted / squashed-on-arrival skip / NOP bypass), STALLED (IQ/LSQ full),
+#         SQUASHED (squashed-on-arrival, counted but not inserted).
+dispatchOne(inst, tid) -> Status:
     if inst.isSquashed:
         bc_dispatched[tid]++              # Rename bandwidth accounting
         if inst.IsLoad:  bc_dispatched_to_lq[tid]++
-        if inst.IsStore: bc_dispatched_to_sq[tid]++
-        return
+        if inst.IsStore or inst.IsAtomic: bc_dispatched_to_sq[tid]++   # C2: atomics occupy SQ (iew.cc:459-461, 803-805, 932-933, 1008, 1044)
+        return SQUASHED
 
     if inst.IsNop:
         # NOP bypasses IQ/LSQ; marked issued+executed+can_commit at Rename.
+        # Dispatch calls iq.recordProducer(inst) (L1, matching gem5 iew.cc:1058);
+        # for canonical RISC-V NOPs (numDestRegs == 0) this is a no-op inside the IQ.
+        iq.recordProducer(inst)               # CallerIfcCL to IQ
         bc_dispatched[tid]++
-        return
+        return OK
 
-    # Atomicity pre-check (check-before-insert)
+    # Atomicity pre-check (check-before-insert). On failure, return STALLED;
+    # the caller (§3.2) is responsible for block(tid): skid push + FSM transition
+    # + iew_block assertion + iew_unblock deassertion (matching gem5 iew.cc:522-538).
     need_iq  = True
     need_lsq = inst.IsLoad or inst.IsStore or inst.IsAtomic or inst.IsStoreConditional
-    if need_iq  and iq_insert_full:  return block(tid)
+    if need_iq  and iq_insert_full:  return STALLED
     if need_lsq and (inst.IsLoad  and lsq_lq_full or
                      (inst.IsStore or inst.IsAtomic or inst.IsStoreConditional) and lsq_sq_full):
-        return block(tid)
+        return STALLED
 
     # Route to LSQ (if memory)
     if inst.IsLoad:
@@ -184,14 +201,18 @@ dispatchOne(inst, tid):
     else:
         iq_insert_qualifier = 0b00        # normal
     iq_insert_valid = 1;  iq_insert_inst = inst
+    iq_insert_src_ready[slot] = inst.readySrcIdx[]   # H1: explicit per-source readiness for IQ shadow scoreboard init (IQ §3.1, §3.10)
 
     # Backward-bus accounting
     bc_dispatched[tid]++
     if inst.IsLoad:  bc_dispatched_to_lq[tid]++
-    if inst.IsStore: bc_dispatched_to_sq[tid]++
+    if inst.IsStore or inst.IsAtomic: bc_dispatched_to_sq[tid]++   # C2: atomics occupy SQ (iew.cc:459-461, 803-805, 932-933, 1008, 1044)
+    return OK
 ```
 
-> **Dispatch does NOT own datapath:** no FU allocation, no `setExecuted()`, no `instToCommit()`, no writeback. The NOP's "mark issued+executed+can_commit" is driven at Rename (via `rob_insert_set_executed` / `rob_insert_set_can_commit`), not by Dispatch — Dispatch only bypasses the IQ/LSQ insert and accounts for bandwidth.
+> **`dispatchOne` returns a status enum (C1):** the caller (§3.2) uses the returned `Status` to control skid-buffer pop (pop only on `OK`/`SQUASHED`, leave at `front()` on `STALLED`) and FSM transitions. This matches gem5 `iew.cc:901` (peek `front()`) and `iew.cc:1089`/`926` (pop only after success/skip). `dispatchOne` does NOT call `block(tid)` itself — the caller orchestrates `block(tid)` (skid push + FSM + `iew_block`/`iew_unblock`) per §3.2, matching gem5 `iew.cc:522-538`.
+
+> **Dispatch does NOT own datapath:** no FU allocation, no `setExecuted()`, no `instToCommit()`, no writeback. The NOP's "mark issued+executed+can_commit" is driven at Rename (via `rob_insert_set_executed` / `rob_insert_set_can_commit`), not by Dispatch. On the NOP/bypass path Dispatch DOES call `iq.recordProducer(inst)` (L1, matching gem5 `iew.cc:1058`) — for canonical RISC-V NOPs with `numDestRegs == 0` this is a no-op inside the IQ. *(Cross-reference: IQ §3.1 should be updated to say "invoked by Dispatch on the NOP/bypass path" — flagged as a consistency note for the IQ spec.)* Otherwise Dispatch only bypasses the IQ/LSQ insert and accounts for bandwidth.
 
 ### 3.2 Skid Buffer Push / Pop
 
@@ -201,43 +222,106 @@ Extracted from IEW §3.2. Push/pop are state updates committed in `@update_ff`; 
 skidInsert(tid, inst):                       # @update_ff state update
     skidBuffer[tid].push(inst)
 
-# In dispatch (combinational @update_once):
-if dispatchStatus[tid] == Blocked or stall_detected:
-    for inst in insts[tid]:
+# block(tid, insts_to_skid): mirrors gem5 iew.cc:522-538 (block) + 1100-1104 (BW-exceeded).
+# - Sets dispatchStatus[tid] = Blocked (@update_ff)
+# - Pushes insts_to_skid into skidBuffer[tid] (buffered for @update_ff via pending_skid_push)
+# - Asserts iew_block[tid] ONLY when transitioning from Running/Idle (M4 guard, iew.cc:527-531:
+#   not re-asserted if already Blocked or Unblocking, to prevent redundant TimeBuffer writes)
+# - Deasserts iew_unblock[tid] = 0 (H2: explicit, iew.cc:951,970 — belt-and-suspenders against
+#   combinational glitches where iew_unblock was speculatively asserted earlier in the cycle)
+block(tid, insts_to_skid):
+    if dispatchStatus[tid] in (Running, Idle):
+        iew_block[tid] = 1                   # combinational, point-to-point to Rename
+    iew_unblock[tid] = 0                     # H2: explicit deassert
+    for inst in insts_to_skid:
         skidInsert(tid, inst)                # buffered for @update_ff
-    iew_block[tid] = 1                       # combinational, point-to-point to Rename
-elif dispatchStatus[tid] == Unblocking:
-    # Strict priority to skid buffer
-    while dis_num_inst < dispatchWidth and !skidBuffer[tid].empty:
-        inst = skidBuffer[tid].pop()         # buffered for @update_ff
-        dispatchOne(inst, tid)
-    # New Rename inputs are pushed into skid (drained later in FIFO order)
+    dispatchStatus[tid] = Blocked            # @update_ff
+    stalled_this_cycle[tid] = True
+
+# In dispatch (combinational @update_once, per thread):
+stalled_this_cycle[tid] = False
+if dispatchStatus[tid] == Blocked:
+    # Already blocked: keep pushing new Rename inputs to skid (iew_block NOT re-asserted — M4)
     for inst in insts[tid]:
         skidInsert(tid, inst)
-    if skidBuffer[tid].empty:
+elif dispatchStatus[tid] == Unblocking:
+    # Strict priority to skid buffer; C1 peek-first, pop only on success
+    while dis_num_inst < dispatchWidth and !skidBuffer[tid].empty:
+        inst = skidBuffer[tid].front()       # peek, do NOT pop yet (C1, iew.cc:901)
+        status = dispatchOne(inst, tid)       # returns OK | STALLED | SQUASHED
+        if status == STALLED:
+            # H2: stall recurred mid-drain. Stalled inst stays at skid front (peek discipline);
+            # remaining skid entries preserved (not re-pushed — already in skid). Transition
+            # Unblocking → Blocked; iew_unblock explicitly deasserted; iew_block NOT re-asserted
+            # (M4 guard: current state is Unblocking, not Running/Idle).
+            block(tid, insts_to_skid=[])     # no skid push — inst already at skid front
+            break
+        skidBuffer[tid].pop()                # pop only after success/squash (C1, iew.cc:1089/926)
+        dis_num_inst += 1
+    # New Rename inputs are pushed into skid (drained later in FIFO order) — unconditional,
+    # matching gem5's insts[tid] drain even after a mid-drain stall.
+    for inst in insts[tid]:
+        skidInsert(tid, inst)
+    # Drain completion check (only if no mid-drain stall)
+    if not stalled_this_cycle[tid] and skidBuffer[tid].empty:
         dispatchStatus[tid] = Running        # @update_ff
         iew_unblock[tid] = 1                 # combinational pulse
 else:  # Running
+    consumed = 0
     for inst in insts[tid][:dispatchWidth]:
-        dispatchOne(inst, tid)
+        status = dispatchOne(inst, tid)
+        if status == STALLED:
+            break                            # C1: stalled inst NOT consumed (peek discipline)
+        consumed += 1                        # advance only on OK/SQUASHED
+    # H3: any remaining insts (bandwidth-exceeded tail OR stall mid-loop including stalled front)
+    # → skid + block. On stall, `consumed` was not advanced, so remaining includes the stalled inst
+    # (matching gem5 iew.cc:535: block(tid) pushes insts[tid] including the stalled front).
+    remaining = insts[tid][consumed:]
+    if remaining:
+        block(tid, insts_to_skid=remaining)
 ```
 
 ### 3.3 Squash Handling (Dispatch-local)
 
 Extracted from IEW §3.6 (dispatch-relevant portion). Dispatch processes `bc_iew_squash` / `bc_iew_rob_squashing` for its own state.
 
-```
-onSquash(tid):
-    skidBuffer[tid].clear()                  # invalidate all entries in one cycle
-    dispatchStatus[tid] = Squashing          # @update_ff
-    # drain Rename inputs via emptyRenameInsts() while robSquashing held
+**M2 — multi-cycle squash walk:** The skid buffer is NOT bulk-cleared in one cycle. Per gem5 `iew.cc:455-467`, the squash pops entries one by one and counts each toward `bc_dispatched[_to_lq/_to_sq]` for Rename counter consistency. The walk is paced at `SquashWidth` entries per cycle (matching LSQ §1.3 squash pacing). The `Squashing` FSM state is held until the walk completes (combined with the `bc_iew_rob_squashing` hold).
 
-onSquashRelease(tid):   # both bc_iew_squash and bc_iew_rob_squashing deasserted
+```
+onSquash(tid):                                  # bc_iew_squash[tid] pulse (registered)
+    dispatchStatus[tid] = Squashing             # @update_ff; held until walk completes + robSquashing deasserts
+    # M2: multi-cycle skid walk — invalidate SquashWidth entries per cycle, count each
+    # (matching gem5 iew.cc:455-467 pop-and-count loop). The walk continues across cycles
+    # while skidBuffer[tid] is non-empty; dispatchStatus stays Squashing throughout.
+    walked = 0
+    while walked < SquashWidth and not skidBuffer[tid].empty:
+        inst = skidBuffer[tid].front()
+        bc_dispatched[tid]++
+        if inst.IsLoad:  bc_dispatched_to_lq[tid]++
+        if inst.IsStore or inst.IsAtomic: bc_dispatched_to_sq[tid]++   # C2: iew.cc:459-461
+        skidBuffer[tid].pop()                   # invalidate (buffered for @update_ff)
+        walked += 1
+    # If skid not yet empty, the walk resumes next cycle (Squashing state held).
+    # If skid now empty AND robSquashing deasserted → onSquashRelease().
+
+# M3: emptyRenameInsts() — drain incoming Rename insts while robSquashing held (Squashing state).
+# Called every cycle dispatchStatus[tid] == Squashing and bc_iew_rob_squashing[tid] asserted
+# (matching gem5 iew.cc:745, 793-812). Counts each inst for Rename bandwidth accounting,
+# discards (no IQ/LSQ insert, no skid push) — squashed-on-arrival insts still count toward
+# the rename→commit bandwidth.
+emptyRenameInsts(tid):
+    for inst in insts[tid]:
+        bc_dispatched[tid]++
+        if inst.IsLoad:  bc_dispatched_to_lq[tid]++
+        if inst.IsStore or inst.IsAtomic: bc_dispatched_to_sq[tid]++   # C2: iew.cc:803-805
+    clear insts[tid]                            # discarded, matching iew.cc:798-811
+
+onSquashRelease(tid):   # skid walk done AND both bc_iew_squash and bc_iew_rob_squashing deasserted
     if stall:  dispatchStatus[tid] = Blocked
     else:      dispatchStatus[tid] = Running
 ```
 
-> **Dispatch does NOT clear IQ/LSQ entries** — that is IEW Control's responsibility (IEW Control broadcasts `ic_squash` to IQ, LSQ, FUPool; see [IEWControl_Block_Spec.md](IEWControl_Block_Spec.md)). Dispatch only clears its own skid buffer and transitions its own FSM. Dispatch does NOT clear destination registers in PhysRegFile or unset Scoreboard bits — that is Rename's responsibility via squash recovery.
+> **Dispatch does NOT clear IQ/LSQ entries** — that is IEW Control's responsibility (IEW Control broadcasts `ic_squash` to IQ, LSQ, FUPool; see [IEWControl_Block_Spec.md](IEWControl_Block_Spec.md)). Dispatch only clears its own skid buffer (multi-cycle walk, M2) and transitions its own FSM. Dispatch does NOT clear destination registers in PhysRegFile or unset Scoreboard bits — that is Rename's responsibility via squash recovery.
 
 ### 3.4 Drain
 
@@ -274,7 +358,8 @@ Dispatch is a single-cycle combinational stage; its state (skid buffer, FSM) is 
 Cycle N (tick):
   Phase 1: Preparation (@update_ff)
     - Reset updatedQueues (dispatch contribution)
-    - Commit pending skid push/pop/clear from previous cycle's @update_once decisions
+    - Commit pending skid push/pop from previous cycle's @update_once decisions
+      (M2: squash uses pop-and-count walk, NOT a bulk clear — see §3.3)
     - Commit pending dispatchStatus[tid] transitions
 
   Phase 2: sortInsts (@update_once, combinational)
@@ -309,9 +394,9 @@ Cycle N (tick):
 
 | Signal | Type | Consequence |
 |--------|------|-------------|
-| `bc_iew_squash` | One-shot (1-cycle pulse, registered) | Must be consumed the cycle it arrives; drives skid clear + FSM `Squashing` entry. |
-| `bc_iew_rob_squashing` | Held (during ROB walk) | Keeps Dispatch in `Squashing`; both this and `bc_iew_squash` must deassert before returning to `Running`/`Blocked`. |
-| `iew_unblock` | Combinational pulse | Asserted for one cycle when the skid drains (Unblocking → Running). |
+| `bc_iew_squash` | One-shot (1-cycle pulse, registered) | Must be consumed the cycle it arrives; drives FSM `Squashing` entry + starts the multi-cycle skid walk (M2, §3.3). |
+| `bc_iew_rob_squashing` | Held (during ROB walk) | Keeps Dispatch in `Squashing`; both this and `bc_iew_squash` must deassert (and skid walk complete) before returning to `Running`/`Blocked`. |
+| `iew_unblock` | Combinational pulse | Asserted for one cycle when the skid drains (Unblocking → Running, §3.2). Explicitly deasserted (`= 0`) on mid-drain stall (H2: Unblocking → Blocked, matching `iew.cc:951,970`). |
 
 ---
 
@@ -333,24 +418,30 @@ Rename (rename_to_iew) → Dispatch
 ### 5.2 Skid Buffer Drain Flow
 
 ```
-dispatchStatus[tid] == Blocked (stall detected)
-    ↓ Rename inputs pushed into skidBuffer[tid]; iew_block[tid] asserted
+dispatchStatus[tid] == Blocked (stall detected — Running→Blocked via block(tid))
+    ↓ Rename inputs pushed into skidBuffer[tid]; iew_block[tid] asserted (M4 guard: first entry only)
     ↓ stall clears → dispatchStatus[tid] = Unblocking
-    ↓ skid has STRICT priority over new Rename inputs:
+    ↓ skid has STRICT priority over new Rename inputs; C1 peek-then-pop:
        while (dis_num_inst < dispatchWidth and !skid.empty):
-           inst = skid.pop(); dispatchOne(inst, tid)
+           inst = skid.front()                      # peek (iew.cc:901)
+           status = dispatchOne(inst, tid)           # OK | STALLED | SQUASHED
+           if status == STALLED:                    # H2: stall recurs mid-drain
+               block(tid, [])                        # → Blocked; iew_unblock deasserted; inst stays at front
+               break
+           skid.pop()                               # pop only on success/squash (iew.cc:1089/926)
        new Rename inputs → skid.push() (drained later, FIFO order)
-    ↓ skid empty → dispatchStatus[tid] = Running; iew_unblock[tid] pulse
+    ↓ skid empty + no mid-drain stall → dispatchStatus[tid] = Running; iew_unblock[tid] pulse
 ```
 
 ### 5.3 Squash → Skid Clear Flow
 
 ```
 bc_iew_squash[tid] (Commit, registered) → Dispatch
-    ↓ skidBuffer[tid].clear() (one-cycle invalidate)
     ↓ dispatchStatus[tid] = Squashing (@update_ff)
-    ↓ while bc_iew_rob_squashing held: drain Rename inputs via emptyRenameInsts()
-    ↓ both deasserted + no stall → Running; both deasserted + stall → Blocked
+    ↓ M2: multi-cycle skid walk at SquashWidth entries/cycle (iew.cc:455-467):
+          for each popped entry: bc_dispatched[_to_lq/_to_sq]++ (C2: IsStore||IsAtomic)
+    ↓ while bc_iew_rob_squashing held: drain Rename inputs via emptyRenameInsts() (M3)
+    ↓ skid walk done + both deasserted + no stall → Running; + stall → Blocked
 ```
 
 > IQ/LSQ/FUPool squash propagation is handled by IEW Control (`ic_squash` broadcast). Dispatch only clears its own skid + FSM.
@@ -375,7 +466,12 @@ Extracted from IEW §6.1. Owned by Dispatch.
         │             ▼                         │
         │        ┌────────────┐  skid empty     │
         │        │ Unblocking │────────────────►│
-        │        └────────────┘                 │
+        │        └────┬───────┘                 │
+        │             │ stall recurs mid-drain (H2)
+        │             ▼                         │
+        │        ┌──────────┐                   │
+        │        │ Blocked  │◄──────────────────┘
+        │        └──────────┘                   │
         │                                        │
  squash │          ┌────────────┐  squash        │
  (bc_iew_squash)   │ Squashing  │──deasserted──►│
@@ -387,18 +483,18 @@ Extracted from IEW §6.1. Owned by Dispatch.
                    │ Blocked  │─────────────────►│
                    └──────────┘                  │
                                                    │
-        ┌──────────┐   insts arrive               │
-        │  Idle    │─────────────────────────────►│
-        └──────────┘                              │
+        ┌──────────┐   thread activated +         │
+        │  Idle    │   insts arrive               │
+        └──────────┘─────────────────────────────►│
 ```
 
 | State | Entry Condition | Actions | Exit Condition |
 |-------|----------------|---------|----------------|
-| **Running** | Default; stall cleared | Dispatch from `insts[tid]` (Rename inputs) | Stall or squash |
-| **Blocked** | IQ full, LSQ full, BW exceeded, or `ic_drain` | Move Rename inputs to skid; assert `iew_block[tid]` | Stall clears → `Unblocking` |
-| **Unblocking** | `Blocked` + stall cleared | Dispatch from `skidBuffer[tid]` (strict priority); push new Rename inputs to skid | Skid empty → `Running` (assert `iew_unblock[tid]`) |
-| **Squashing** | `bc_iew_squash` (initial) or `bc_iew_rob_squashing` (held) | Clear skid buffer (one cycle); drain Rename inputs via `emptyRenameInsts()` | Both `bc_iew_squash` and `bc_iew_rob_squashing` deasserted + no stall → `Running`; both deasserted + stall → `Blocked` |
-| **Idle** | No instructions to dispatch and no internal activity | No dispatch; wait for incoming instructions | Instructions arrive → `Running` |
+| **Running** | Default; stall cleared | Dispatch from `insts[tid]` (Rename inputs) via `dispatchOne`; on stall mid-loop or BW-exceeded, push remaining to skid + `block(tid)` (H3, §3.2) | Stall or squash |
+| **Blocked** | IQ full, LSQ full, BW exceeded, `ic_drain`, stall recurred mid-drain (H2), or squash release with stall | Move Rename inputs to skid; assert `iew_block[tid]` only on first entry from Running/Idle (M4 guard) | Stall clears → `Unblocking` |
+| **Unblocking** | `Blocked` + stall cleared | Dispatch from `skidBuffer[tid]` (strict priority, peek-then-pop — C1); push new Rename inputs to skid | Skid empty + no mid-drain stall → `Running` (assert `iew_unblock[tid]`); stall recurs mid-drain → `Blocked` (H2, deassert `iew_unblock`) |
+| **Squashing** | `bc_iew_squash` (initial) or `bc_iew_rob_squashing` (held) | Multi-cycle skid walk at `SquashWidth` entries/cycle with per-entry `bc_dispatched*` counting (M2); drain Rename inputs via `emptyRenameInsts()` while held (M3) | Skid walk done AND both `bc_iew_squash` and `bc_iew_rob_squashing` deasserted + no stall → `Running`; both deasserted + stall → `Blocked` |
+| **Idle** | Initial state for inactive SMT threads (set at thread deactivate/drain-to-empty; gem5 initializes to `Running` at reset `iew.cc:120` but retains `Idle` for SMT thread management — L3). NOT entered during normal operation from `Running`/`Blocked`/`Unblocking`/`Squashing`. | No dispatch; wait for thread activation | Thread activated AND insts arrive → `Running` (`iew.cc:1106`) |
 
 > **Two squash signals:** `bc_iew_squash` (one-shot, registered) triggers the initial squash; `bc_iew_rob_squashing` (held during ROB walk) keeps Dispatch in `Squashing`. Both must be deasserted before returning to `Running`/`Blocked`. Execute/Writeback (Phase 4) is **not** gated by `robSquashing` — squashed instructions are filtered individually via `isSquashed()` checks in the datapath blocks (ReadOperand, FUPool, LSQ, WriteBack).
 
@@ -419,6 +515,7 @@ Extracted from IEW §6.1. Owned by Dispatch.
 | `IQSize` | — | Instruction Queue capacity (consumed for atomicity check) |
 | `LQSize` | — | Load Queue capacity (consumed for atomicity check) |
 | `SQSize` | — | Store Queue capacity (consumed for atomicity check) |
+| `SquashWidth` | — | Skid-buffer squash walk pace (entries invalidated/counted per cycle during `Squashing` — M2, §3.3; matches LSQ §1.3 squash pacing). gem5 pops one-by-one in a loop (`iew.cc:455-467`); `SquashWidth` ≥ 1 paces the walk for HW SRAM bandwidth. |
 | `MaxDestRegs` | compile-time | Max destination registers per instruction (referenced) |
 | `MaxSrcRegs` | compile-time | Max source registers per instruction (referenced) |
 | `renameToIEWDelay` | — | Pipeline register delay Rename→IEW (drives `skidBufferMax`) |
@@ -440,17 +537,17 @@ assert(numThreads     <= MaxThreads)
 
 | Concern | Convention |
 |---------|-----------|
-| Dispatch routing (`sortInsts`, `dispatchOne`, atomicity check) | Combinational (`@update_once`) — pure routing of `rename_to_iew` to IQ/LSQ based on type |
-| Skid buffer (push / pop / clear) | State (`@update_ff`) — committed at clock edge; the `@update_once` block buffers the push/pop/clear decisions into per-thread `pending_*` wires consumed by `@update_ff` |
-| `dispatchStatus[tid]` | State (`@update_ff`) — FSM transitions committed at clock edge |
-| `iew_block` / `iew_unblock` / `bc_dispatched*` | Combinational (`@update_once`) — self-generated control, point-to-point to Rename |
-| `iq_insert_*` / `lsq_insert_*` | Combinational (`@update_once`) — `CallerIfcCL` calls to IQ/LSQ in the dispatch cycle |
+| Dispatch routing (`sortInsts`, `dispatchOne`, atomicity check) | Combinational (`@update_once`) — pure routing of `rename_to_iew` to IQ/LSQ based on type. `dispatchOne` returns a `Status` enum (`OK`/`STALLED`/`SQUASHED`) so the caller controls pop + FSM transitions (C1, §3.2). |
+| Skid buffer (push / pop / squash walk) | State (`@update_ff`) — committed at clock edge; the `@update_once` block buffers push/pop decisions into per-thread `pending_*` wires consumed by `@update_ff`. Squash is a multi-cycle pop-and-count walk at `SquashWidth` entries/cycle (M2, §3.3) — NOT a single-cycle bulk clear. |
+| `dispatchStatus[tid]` | State (`@update_ff`) — FSM transitions committed at clock edge. The `block(tid, insts_to_skid)` helper (§3.2) centralizes the Blocked transition + M4 `iew_block` guard + H2 `iew_unblock` deassert + skid push. |
+| `iew_block` / `iew_unblock` / `bc_dispatched*` | Combinational (`@update_once`) — self-generated control, point-to-point to Rename. `iew_block` guarded by M4 (only on Running/Idle → Blocked); `iew_unblock` explicitly deasserted by `block(tid)` (H2). |
+| `iq_insert_*` / `lsq_insert_*` | Combinational (`@update_once`) — `CallerIfcCL` calls to IQ/LSQ in the dispatch cycle. `iq_insert_src_ready[slot]` wired from `inst.readySrcIdx[]` (H1). |
 | `iq_free_entries` / `lsq_free_lq_entries` / `lsq_free_sq_entries` (consumed) | Combinational read from IQ/LSQ — used for the atomicity check-before-insert |
-| `bc_iew_squash` / `bc_iew_rob_squashing` (consumed) | Registered backward-bus inputs — read in `checkSignalsAndUpdate()` (`@update_once`) |
-| `ic_squash` / `ic_drain` (consumed from IEW Control) | Combinational control-plane inputs — read in `checkSignalsAndUpdate()` (`@update_once`) |
+| `bc_iew_squash` / `bc_iew_rob_squashing` (consumed) | Registered backward-bus inputs — read in `checkSignalsAndUpdate()` (`@update_once`). `bc_iew_squash` directly drives the skid walk + `Squashing` entry (NOT `ic_squash` — see §1.5 note). |
+| `ic_squash` / `ic_drain` (consumed from IEW Control) | Combinational control-plane inputs — read in `checkSignalsAndUpdate()` (`@update_once`). `ic_squash` is for sub-block synchronization awareness only; it does NOT drive Dispatch's skid clear. |
 | Callee interface (`rename_to_iew` from Rename) | `CalleeIfcCL` — buffers request into `pending_*` (Layer 1); `@update_ff` (Layer 5) commits to `state_*` (the registered pipeline-register input) |
 | `@update_ff` runs BEFORE `@update_once` | No interface calls inside `@update_ff` |
-| `pending_*` pattern for skid operations | `@update_once` writes per-thread `pending_skid_push[tid][]`, `pending_skid_pop[tid]`, `pending_skid_clear[tid]` combinational wires; `@update_ff` applies them to `skidBuffer[tid]` and clears the wires |
+| `pending_*` pattern for skid operations | `@update_once` writes per-thread `pending_skid_push[tid][]`, `pending_skid_pop[tid]` combinational wires; `@update_ff` applies them to `skidBuffer[tid]` and clears the wires. The M2 squash walk issues up to `SquashWidth` pops per cycle via `pending_skid_pop[tid]` (counted into `bc_dispatched*`); a separate `pending_skid_clear[tid]` bulk-clear is NOT used. |
 | `pending_*` pattern for FSM | `@update_once` writes `pending_dispatch_status[tid]` (next-state); `@update_ff` commits `dispatchStatus[tid] <<= pending_dispatch_status[tid]` |
 
-> **No datapath in Dispatch:** Dispatch makes no `CallerIfcCL` calls to FUPool, ReadOperand, WriteBack, PhysRegFile, Scoreboard, or ROB. Its only `CallerIfcCL` outputs are `iq_insert_*` (to IQ) and `lsq_insert_*` (to LSQ). All other coordination flows through IEW Control (`ic_*` broadcasts) or the backward bus.
+> **No datapath in Dispatch:** Dispatch makes no `CallerIfcCL` calls to FUPool, ReadOperand, WriteBack, PhysRegFile, Scoreboard, or ROB. Its `CallerIfcCL` outputs are `iq_insert_*` (to IQ), `lsq_insert_*` (to LSQ), and `iq.recordProducer(inst)` on the NOP/bypass path (L1, matching gem5 `iew.cc:1058` — no-op for zero-dest NOPs). All other coordination flows through IEW Control (`ic_*` broadcasts) or the backward bus.

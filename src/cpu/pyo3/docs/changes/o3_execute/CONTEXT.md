@@ -73,3 +73,27 @@ FUPool's result output is arrayed: `fu_complete_result_data[MaxDestRegs]`, each 
 
 **In-flight tracking**:
 Per-instruction state (issued / executed / completed) owned by WriteBack (the sink/completion point). Producers (ReadOperand, FUPool, LSQ) signal issued/executed to WriteBack. IEW Control queries WriteBack for drain/squash status.
+
+### Round-3 Terms
+
+**wbOutstanding**:
+IQ drain-detection counter tracking in-flight multi-cycle FU completions. Incremented at issue only for multi-cycle ops (`op_latency > 1`); decremented unconditionally at every multi-cycle completion (matching gem5 `inst_queue.cc:830`). Used in the drain check: `drained = dependGraph.empty() && instsToExecute.empty() && wbOutstanding == 0`. The WriteBack→IQ `wb_wake_seqnum` interface carries a `decr_wb_outstanding` bit so the IQ can decrement even for squashed entries whose CAM was cleared. See round-3 changes document.
+_Avoid_: "wbOutstanding is a wakeup counter" (it is a drain counter, not a wakeup mechanism)
+
+**Per-class WritePorts**:
+PhysRegFile write ports are derived per-class: `WritePorts[class] = min(WritebackWidth, Σ IssueWidth_c for clusters writing to class)`. Cluster→class mapping: IntReg ← {Int, Branch, Mem}; FloatReg ← {Float, Mem}; VecReg ← {Vector, Mem}; CCReg ← {Int, Float} (0 for RISC-V); VecElem/VecPred ← {Vector}; Mat ← {Vector}. Replaces the round-2 uniform `WritePorts[*] = WritebackWidth`. WriteBack→PhysRegFile interface is per-class with a crossbar router. See ADR 0010.
+_Avoid_: "uniform WritebackWidth for all classes", "single write-port count"
+
+**iq_to_exec pipeline register**:
+The registered bundle carrying issued instructions from the IQ to ReadOperand (gem5's `issueToExecQueue`, `iew.hh:322`, depth `issueToExecuteDelay`). IQ owns and writes the register at cycle N via `@update_once`; ReadOperand consumes `fromIQ[]` at cycle N+1 (Execute cycle). ReadOperand no longer owns this register. The `CallerIfcCL` issue interface on IQ pushes the bundle; ReadOperand's `fromIQ[]` is the registered output. See ADR 0011.
+_Avoid_: "ReadOperand owns iq_to_exec", "wire-based issue interface"
+
+**Pure compute model**:
+All FU operations use pyisa's pure `compute(operands)` method — no `ExecContext`, no `DynInst` passed on the `fu_operand` interface. 9 of 10 monolithic-fallback categories (CSR, FENCE, ZCMP_MV, PSEUDO_OP, VSETVL, AMO, LR/SC, ZCMP_STACK, VEC_*) are pure-able with side effects handled in existing blocks (LSQ for memory, WriteBack for multi-reg WB). SYSTEM_PRIV (ECALL/MRET/SRET/WFI/trap) traps at Commit via a trap-detect bit carried on the completion interface. See ADR 0012.
+_Avoid_: "execute(xc) for CSR/AMO/...", "DynInst on fu_operand"
+
+**failure_type in dcache_resp**:
+The LSQ's `dcache_resp` CalleeIfcCL carries a 2-bit `failure_type ∈ {None, Retry, Block}` field. `Retry` = port contention / transient NAK; `Block` = cache globally blocked. The D-Cache model populates the field; the LSQ classifies on it directly instead of reading the global `state_cacheBlocked` register. Refines ADR 0004's "failure-type field" concept to a per-response field.
+
+**TLBI controller**:
+A peer block (to be specified) that drives `tlbi_inv` (CalleeIfcCL → LSQ) to invalidate stale translations and consumes `tlbi_sync_comp` (CallerIfcCL from LSQ) as a sync barrier. The LSQ sets `has_stale_translation=1` on entries in the invalidated range and re-translates them. Full integration in the baseline CL model — not deferred. See ADR 0013.

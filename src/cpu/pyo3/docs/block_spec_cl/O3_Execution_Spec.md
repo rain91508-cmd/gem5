@@ -11,7 +11,7 @@
 
 ### 1.1 Scope
 
-This spec describes the **O3 execution subsystem**: the pipeline stages and shared resources responsible for instruction dispatch, issue, execution, writeback, operand readiness tracking, and physical register storage. It covers the IEW stage and its sub-blocks (IQ, LSQ, FUPool, MemDepUnit), plus the PhysRegFile and Scoreboard. These blocks collectively form the execution engine — they carry instruction data, perform computation, access memory, store register values, and track operand readiness to enable out-of-order scheduling.
+This spec describes the **O3 execution subsystem**: the pipeline stages and shared resources responsible for instruction dispatch, issue, execution, writeback, operand readiness tracking, and physical register storage. Per [ADR 0007](../changes/o3_execute/adr/0007-iew-control-datapath-split.md), the subsystem is partitioned into a **control plane** (IEW: Dispatch, IQ + MemDepUnit, IEWControl) and **datapath siblings** (ReadOperand, FUPool, LSQ, WriteBack), plus the **shared resources** PhysRegFile and Scoreboard. These blocks collectively form the execution engine — they carry instruction data, perform computation, access memory, store register values, and track operand readiness to enable out-of-order scheduling.
 
 ### 1.2 Block Hierarchy
 
@@ -20,33 +20,28 @@ This spec describes the **O3 execution subsystem**: the pipeline stages and shar
 │                        O3 EXECUTION                                  │
 │                                                                      │
 │  ┌──────────────────────────────────────────────────────────────┐   │
-│  │                         IEW                                   │   │
-│  │                                                               │   │
+│  │                    IEW (control plane)                       │   │
 │  │  ┌──────────┐    ┌──────────────────┐    ┌──────────────┐    │   │
-│  │  │ Dispatch │───→│       IQ         │───→│   Execute    │    │   │
-│  │  │ (routing)│    │ ┌──────────────┐ │    │ (FU / LSQ)   │    │   │
-│  │  │          │    │ │  MemDepUnit  │ │    └──────┬───────┘    │   │
-│  │  │          │    │ │  (per-thread)│ │           │            │   │
-│  │  │          │    │ └──────────────┘ │           ▼            │   │
-│  │  │          │    │ ┌──────────────┐ │    ┌──────────────┐    │   │
-│  │  │          │    │ │   FUPool     │ │    │  Writeback   │    │   │
-│  │  │          │    │ │  (shared)    │ │    └──────┬───────┘    │   │
-│  │  │          │    │ └──────────────┘ │           │            │   │
-│  │  └──────────┘    └──────────────────┘           │            │   │
-│  │       │                  │                      │            │   │
-│  │       ▼                  ▼                      │            │   │
-│  │  ┌──────────────────────────────────────┐       │            │   │
-│  │  │               LSQ                    │       │            │   │
-│  │  │  ┌────────────┐  ┌────────────────┐  │       │            │   │
-│  │  │  │ Load Queue │  │  Store Queue   │  │       │            │   │
-│  │  │  │ (per-thrd) │  │  (per-thread)  │  │       │            │   │
-│  │  │  └────────────┘  └────────────────┘  │       │            │   │
-│  │  └──────────────────────────────────────┘       │            │   │
-│  └─────────────────────────────────────────────────┼────────────┘   │
-│                                                    │                │
-│  ┌─────────────────────────────────────────────────┼────────────┐   │
-│  │                   Shared Resources              │            │   │
-│  │                                                 ▼            │   │
+│  │  │ Dispatch │───→│       IQ         │    │  IEWControl  │    │   │
+│  │  │ (routing)│    │ ┌──────────────┐ │    │ (squash,drain│    │   │
+│  │  │          │    │ │  MemDepUnit  │ │    │  retry,SC,bw │    │   │
+│  │  │          │    │ │ (per-thread) │ │    │  bus)        │    │   │
+│  │  │          │    │ └──────────────┘ │    │              │    │   │
+│  │  └──────────┘    └──────────────────┘    └──────────────┘    │   │
+│  └──────────────────────────────────────────────────────────────┘   │
+│                                                                      │
+│  Datapath siblings (per ADR 0007 — NOT children of IEW):            │
+│  ┌──────────────┐  ┌─────────┐  ┌────────────────┐  ┌───────────┐   │
+│  │ ReadOperand  │  │ FUPool  │  │      LSQ       │  │ WriteBack │   │
+│  │ (Phase A)    │  │(Phase B)│  │   (Phase B2)   │  │ (Phase C) │   │
+│  │ operand read │  │ compute │  │  Load Queue    │  │ writeback │   │
+│  │              │  │         │  │  Store Queue   │  │           │   │
+│  │              │  │         │  │  (per-thread)  │  │           │   │
+│  └──────────────┘  └─────────┘  └────────────────┘  └───────────┘   │
+│                                                                      │
+│  ┌──────────────────────────────────────────────────────────────┐   │
+│  │                       Shared Resources                       │   │
+│  │                                                              │   │
 │  │  ┌──────────────────┐    ┌──────────────────────────────┐   │   │
 │  │  │   PhysRegFile    │    │         Scoreboard           │   │   │
 │  │  │  ┌────┐┌───────┐ │    │  flat bit-vector:            │   │   │
@@ -89,7 +84,7 @@ The IEW stage receives renamed instructions from Rename, dispatches them to the 
 
 | Block | Role | Key Data Structures |
 |-------|------|---------------------|
-| **IEW** | Top-level container: dispatch routing, execute orchestration, writeback coordination | Skid buffer, dispatch-to-IQ/LSQ routing logic |
+| **IEW** | Control plane (ADR 0007): dispatch routing, issue/wakeup, squash/drain/retry orchestration; datapath siblings (ReadOperand, FUPool, LSQ, WriteBack) are NOT children | Skid buffer, dispatch-to-IQ/LSQ routing logic |
 | **IQ** | Scheduling engine: dependency tracking, wakeup, select, FU allocation | Dependency graph, ready queues per op-class, IQ-internal regScoreboard |
 | **MemDepUnit** | Memory dependence prediction (StoreSet): determines when loads are safe to issue | SSIT (Store Set ID Table), LFST (Last Fetched Store Table), per-instruction MemDepEntry |
 | **FUPool** | FU resource management: allocation, busy tracking, completion signaling | Capability matrix, per-op-class round-robin queues, per-FU busy vector, completion counters |
@@ -130,7 +125,7 @@ The IQ is the scheduling engine. Its key internal structures are:
 | Structure | Description |
 |-----------|-------------|
 | **Dependency graph** | Per-physical-register linked list of consumer instructions. When a producer writes back, the IQ walks this list to wake all dependents. |
-| **IQ-internal regScoreboard** | A local shadow copy of the main Scoreboard, maintained for critical-path scheduling without external reads. Initialized from the main Scoreboard at dispatch time; updated by writeback events. |
+| **IQ-internal regScoreboard** | A local shadow used for critical-path scheduling without external reads. Initialized to `0` (all busy) at reset, per gem5 `inst_queue.hh:527-533`. It is **NOT a mirror of the main Scoreboard** — the IQ relies on Rename's per-instruction `readySrcIdx[]` for initial readiness, and the shadow scoreboard only catches the Rename→IQ-insert race window (a producer that completes between Rename's readiness query and IQ insertion). Updated by writeback events (`setReg`-equivalent on the IQ's per-physical-register bit when its consumer chain drains). |
 | **Ready queues** | Per-op-class priority queues of instructions with all operands ready. Ordered by age (seqNum). |
 | **nonSpecInsts map** | Map from seqNum to instruction for non-speculative ops awaiting Commit release. |
 | **Per-entry state** | `mem_deps_ready` bit (set by MemDepUnit wakeup), `can_issue` flag, op-class, source ready bits. |
@@ -212,7 +207,7 @@ Rename's use of the Scoreboard (`unsetReg` at allocation, `getReg` for source re
 |-----------|--------|---------|
 | `unsetReg(phys_reg)` | Rename (Control) | Mark register busy when allocated as a destination |
 | `setReg(phys_reg)` | Writeback (IEW) | Mark register ready when result is produced |
-| `getReg(phys_reg)` | Rename | Query readiness (Rename for early source marking). The IQ does NOT query the main Scoreboard — it uses its own internal `regScoreboard` shadow, populated by Rename via `readySrcIdx[]` at dispatch time. C++ evidence: `inst_queue.hh:533`, `inst_queue.cc:1475`, `rename.cc:1099`. |
+| `getReg(phys_reg)` | Rename | Query readiness (Rename for early source marking). The IQ does NOT query the main Scoreboard — it uses its own internal `regScoreboard` shadow, initialized to `0` (all busy) at reset per `inst_queue.hh:527-533`, and updated only by writeback events. Initial per-instruction source readiness comes from Rename via `readySrcIdx[]` at dispatch time (which catches the producer-already-complete case); the shadow scoreboard's role is to track readiness changes that occur after dispatch (the Rename→IQ-insert race window). C++ evidence: `inst_queue.hh:527-533`, `inst_queue.cc:1475`, `rename.cc:1099`. |
 
 ---
 
@@ -230,7 +225,7 @@ for each instruction from Rename:
     if decoded.IsStoreConditional → IQ.insertNonSpec(inst) + LSQ.insertStore(inst)
     if decoded.IsBarrier        → IQ.insertBarrier(inst)
     if decoded.IsNonSpeculative → IQ.insertNonSpec(inst)
-    if decoded.IsNop            → bypass IQ/LSQ, mark complete immediately
+    if decoded.IsNop            → IQ.insert(inst); NoNeedFU path (op_class == No_OpClass per `inst_queue.cc:912-939`): IQ issues with fu_idx=-1, ReadOperand short-circuits (no FU allocation, immediate Phase C writeback)
     else                        → IQ.insert(inst)
 ```
 
