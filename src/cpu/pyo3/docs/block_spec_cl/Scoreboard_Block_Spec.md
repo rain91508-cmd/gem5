@@ -16,9 +16,9 @@ All interfaces are **`CalleeIfcCL` methods** (method-based, not valid/ready wire
 
 | Method | Caller | Argument | Bandwidth (slots/cycle) | Same-cycle bypass to `getReg` | Description |
 |--------|--------|----------|-------------------------|-------------------------------|-------------|
-| `unsetReg(phys_reg)` | Rename (allocation) | `phys_reg: PhysRegIdWidth` | `MaxRenameWidth × MaxDestRegs` | No | Mark a freshly allocated destination physical register busy. Asserted only for writing instructions (zero-dest insts never call). |
+| `unsetReg(phys_reg)` | Rename (allocation) | `phys_reg: PhysRegIdWidth` | `MaxRenameWidth × MaxDestRegs` | Yes (intra-group RAW) | Mark a freshly allocated destination physical register busy. Asserted only for writing instructions (zero-dest insts never call). |
 | `setReg(phys_reg)` | Writeback / IEW | `phys_reg: PhysRegIdWidth` | `wbWidth × MaxDestRegs` | No | Mark a destination register ready when its producer's result is written back. Gated by pinned-writes + writeback preconditions at the caller (non-squashed, executed, no-fault); the Scoreboard only sees the gated valid. |
-| `setRegSquash(phys_reg)` | Rename (squash recovery) | `phys_reg: PhysRegIdWidth` | `SquashWidth × MaxDestRegs` | **Yes** | Restore readiness for a rolled-back speculative mapping. `phys_reg` is the squashed instruction's `newPhysReg` (the mapping being undone). Caller filters out renameable registers (redundant) and asserts only for non-serializing fixed-mapping registers. |
+| `setRegSquash(phys_reg)` | Rename (squash recovery) | `phys_reg: PhysRegIdWidth` | `SquashWidth × MaxDestRegs` | **Yes** | Restore readiness for a rolled-back speculative mapping. `phys_reg` is the squashed instruction's `newPhysReg` (the mapping being undone). Caller **MUST** filter out renameable registers (the `setRegSquash` is redundant for them — Rename's `unsetReg` already marked the new dest busy, and the rolled-back `prev_dest` will be freed by the FreeList at commit). The caller **MUST** assert `setRegSquash` only for non-serializing fixed-mapping registers (where `unsetReg` was a no-op due to `isAlwaysReady`). Scoreboard behavior is **undefined** if this requirement is violated. |
 
 > All three write methods short-circuit (no-op) when `isAlwaysReady(phys_reg)` is true (Section 2.3) — no `pending_*` entry is created.
 
@@ -26,15 +26,17 @@ All interfaces are **`CalleeIfcCL` methods** (method-based, not valid/ready wire
 
 | Method | Caller | Argument / Return | Bandwidth (slots/cycle) | Description |
 |--------|--------|-------------------|-------------------------|-------------|
-| `getReg(phys_reg)` | Rename (source readiness + WAW hazard) | `phys_reg: PhysRegIdWidth` → `ready: 1` | `MaxRenameWidth × MaxSrcRegs` | Returns `1` if the register is ready, `0` if busy. Pure combinational read of the state register, ORed with the same-cycle squash bypass (Section 4.4). Used by Rename to populate `readySrcIdx[]` (propagated to the IQ as `iqii_src_ready[]` at dispatch) and to detect WAW hazards on non-serializing misc regs (see note below). |
+| `getReg(phys_reg)` | Rename (source readiness + WAW hazard) | `phys_reg: PhysRegIdWidth` → `ready: 1` | `MaxRenameWidth × MaxSrcRegs` | Returns `1` if the register is ready, `0` if busy. Pure combinational read of the state register, ORed with the same-cycle squash bypass and AND-NOTed with the intra-group RAW bypass (Section 4.4). Used by Rename to populate `readySrcIdx[]` (propagated to the IQ as `iqii_src_ready[]` at dispatch) and to detect WAW hazards on non-serializing misc regs (see note below). |
 
-> **WAW hazard (Rename-only caller):** For non-serializing misc dest regs, Rename calls `getReg(prev_dest)` and, if busy, marks the instruction `serializeBefore` (`rename.cc:1195-1201`). This is the source of the `+ WAW: × MaxDestRegs` term in `NumRenameReadPorts` (§7). The Scoreboard itself performs no WAW logic.
+> **WAW hazard (Rename-only caller):** For non-serializing misc dest regs, Rename calls `getReg(prev_dest)` and, if busy, marks the instruction `serializeBefore` (`rename.cc:1195-1201`). **+ WAW hazard reads:** `MaxRenameWidth × MaxDestRegs` **additional** read ports, only for ISAs with non-serializing misc regs (see §7, `NumRenameReadPorts` — these ports are **added**, not multiplied, into the total). The WAW reads are separate from source-readiness reads — they query `prev_dest`, not sources. The Scoreboard itself performs no WAW logic.
 
 ### 1.3 Reset Interface
 
 | Method / Signal | Caller | Width | Description |
 |------------------|--------|-------|-------------|
 | `reset()` / `sb_reset_valid` | CPU control | 1 | Pulse. On assertion, all state entries are set to `1` (ready) at the next clock edge. The pipeline must be fully drained first; queries/writes are ignored during the reset cycle. |
+
+> `s.reset` in `@update_ff` (§3.5) is the implicit PyMTL3 power-on reset signal — a framework built-in, not declared in the interface table. The `sb_reset_valid` pulse is the explicit Scoreboard-level reset from CPU control. Both trigger the same all-`1` reset behavior.
 
 ### 1.4 Internal `isAlwaysReady` Bypass (not an interface)
 
@@ -64,17 +66,19 @@ PhysRegIdWidth = ceil(log2(NumPhysRegs))
 
 Free (unallocated) registers are always `1`: the vector initializes to all-`1` and only `unsetReg` (at Rename allocation) can clear a bit. A hardware implementation **must** initialize to all-`1` (not all-`0`) to preserve this invariant.
 
+**SMT:** The Scoreboard is a thread-agnostic shared structure. It carries no per-thread state and accepts no `tid` parameter — verified by `scoreboard.hh:75` (single flat `std::vector<bool>`) and the absence of `ThreadID` on any `Scoreboard` method. All `tid` muxing happens at the producer side: Rename and IEW issue per-thread `unsetReg`/`setReg`/`setRegSquash` calls, and the resulting `PhysRegIdPtr` is thread-agnostic. Thread isolation is provided by disjoint physical-register assignments across per-thread RenameMaps/FreeLists, not by scoreboard partitioning. Cross-thread conflicts (two threads writing the same phys_reg) are prevented by the FreeList's exclusive-allocation invariant, not by the Scoreboard.
+
 ### 2.2 Pending Write Buffers (Layer 1 → Layer 5)
 
 Fixed-size per-slot buffers, populated by the write `CalleeIfcCL` methods and consumed by `@update_ff`. One slot per write method call per cycle.
 
 | Variable | Type | Written by | Read by | Description |
 |----------|------|-----------|---------|-------------|
-| `pending_unset[MaxRenameWidth × MaxDestRegs]` | `{valid: 1, phys_reg: PhysRegIdWidth}` | `unsetReg` (Layer 1) | `@update_ff` (Layer 5) + arbitration | Rename allocation writes |
-| `pending_wb_set[wbWidth × MaxDestRegs]` | `{valid: 1, phys_reg: PhysRegIdWidth}` | `setReg` (Layer 1) | `@update_ff` (Layer 5) + arbitration | Writeback writes |
-| `pending_sq_set[SquashWidth × MaxDestRegs]` | `{valid: 1, phys_reg: PhysRegIdWidth}` | `setRegSquash` (Layer 1) | `@update_ff` (Layer 5) + arbitration **and** `getReg` bypass (Layer 1) | Squash-recovery writes; also sampled combinationally by `getReg` for same-cycle forwarding |
+| `pending_unset[MaxRenameWidth × MaxDestRegs]` | combinational wire — `{valid: 1, idx: PhysRegIdWidth}` | `unsetReg` (Layer 1) | `@update_ff` (Layer 5) + arbitration **and** `getReg` bypass (Layer 1) | Rename allocation writes; `idx` is the flat index of the unset destination. Also sampled combinationally by `getReg` for same-cycle intra-group RAW forwarding (§4.4). |
+| `pending_wb_set[wbWidth × MaxDestRegs]` | combinational wire — `{valid: 1, idx: PhysRegIdWidth}` | `setReg` (Layer 1) | `@update_ff` (Layer 5) + arbitration | Writeback writes; `idx` is the flat index. |
+| `pending_sq_set[SquashWidth × MaxDestRegs]` | combinational wire — `{valid: 1, idx: PhysRegIdWidth}` | `setRegSquash` (Layer 1) | `@update_ff` (Layer 5) + arbitration **and** `getReg` bypass (Layer 1) | Squash-recovery writes; `idx` is the flat index. Also sampled combinationally by `getReg` for same-cycle forwarding. |
 
-The last consumer clears each slot: `@update_ff` clears all three after committing; `getReg` only reads `pending_sq_set` (does not clear it).
+The last consumer clears each slot: `@update_ff` clears all three after committing; `getReg` only reads `pending_sq_set` and `pending_unset` (does not clear them).
 
 > **Slot allocation is positional, not dynamic.** The gem5 C++ `setReg`/`unsetReg` take a single `PhysRegIdPtr` and write the vector directly — there is no slot concept. The `pending_*` buffers are a CL/RTL construct for registered commit; their slot indexing must be deterministic. Each `pending_*` slot is statically indexed by the method-call argument position: for an `unsetReg` call from Rename instruction `i` (`0..MaxRenameWidth-1`) destination `d` (`0..MaxDestRegs-1`), the slot index is `i * MaxDestRegs + d`. Same for `pending_wb_set` (`wb_slot * MaxDestRegs + d`), `pending_sq_set` (`sq_slot * MaxDestRegs + d`). There is no runtime free-list; the caller-to-slot mapping is a fixed wiring.
 
@@ -95,8 +99,8 @@ The last consumer clears each slot: `@update_ff` clears all three after committi
 def unsetReg(phys_reg):
     if is_always_ready[phys_reg.flatIndex()]:
         return                          # short-circuit: serializing register
-    slot = call_arg_index * MaxDestRegs + dest_idx   # positional (§2.2)
-    pending_unset[slot] = {valid: 1, phys_reg}
+    slot = i * MaxDestRegs + d   # positional (§2.2): i = Rename inst index, d = dest index
+    pending_unset[slot] = {valid: 1, idx: phys_reg.flatIndex()}
 ```
 
 ### 3.2 `setReg(phys_reg)` — Mark Ready (Writeback)
@@ -106,8 +110,8 @@ def unsetReg(phys_reg):
 def setReg(phys_reg):
     if is_always_ready[phys_reg.flatIndex()]:
         return
-    slot = call_arg_index * MaxDestRegs + dest_idx   # positional (§2.2)
-    pending_wb_set[slot] = {valid: 1, phys_reg}
+    slot = wb_slot * MaxDestRegs + d   # positional (§2.2): wb_slot = Writeback slot, d = dest index
+    pending_wb_set[slot] = {valid: 1, idx: phys_reg.flatIndex()}
 ```
 
 ### 3.3 `setRegSquash(phys_reg)` — Mark Ready (Squash Recovery)
@@ -117,25 +121,29 @@ def setReg(phys_reg):
 def setRegSquash(phys_reg):
     if is_always_ready[phys_reg.flatIndex()]:
         return
-    slot = call_arg_index * MaxDestRegs + dest_idx   # positional (§2.2)
-    pending_sq_set[slot] = {valid: 1, phys_reg}
+    slot = sq_slot * MaxDestRegs + d   # positional (§2.2): sq_slot = Squash slot, d = dest index
+    pending_sq_set[slot] = {valid: 1, idx: phys_reg.flatIndex()}
 ```
 
 ### 3.4 `getReg(phys_reg)` → `ready` — Query (combinational)
 
 ```
-# Layer 1 — pure combinational CalleeIfcCL method (reads state_* + squash bypass)
+# Layer 1 — pure combinational CalleeIfcCL method (reads state_* + squash + unset bypass)
 def getReg(phys_reg):
     if is_always_ready[phys_reg.flatIndex()]:
         return 1                        # short-circuit
     idx = phys_reg.flatIndex()
     # Same-cycle squash-recovery forwarding (Section 4.4)
     sq_bypass = OR_j( pending_sq_set[j].valid
-                      && (pending_sq_set[j].phys_reg == phys_reg) )
-    return state_regScoreBoard[idx] | sq_bypass
+                      && (pending_sq_set[j].idx == idx) )
+    # Same-cycle intra-group RAW forwarding: if any earlier instruction
+    # in this rename group unset phys_reg, it is busy THIS cycle
+    unset_bypass = OR_j( pending_unset[j].valid
+                         && (pending_unset[j].idx == idx) )
+    return (state_regScoreBoard[idx] | sq_bypass) & ~unset_bypass
 ```
 
-`getReg` does **not** consult `pending_unset` or `pending_wb_set` — those take effect next cycle (read-before-write for cross-stage accesses).
+`getReg` does **not** consult `pending_wb_set` — writeback takes effect next cycle (read-before-write for cross-stage accesses). `getReg` **does** consult `pending_unset` and `pending_sq_set` via same-cycle bypass (Section 4.4) for intra-group RAW and squash-recovery forwarding, respectively.
 
 ### 3.5 Write-Port Arbitration and Commit (`@update_ff`, Layer 5)
 
@@ -164,7 +172,7 @@ def up_commit():
 
 ### 3.6 Reset
 
-On `s.reset` or `sb_reset_valid` pulse, `@update_ff` sets every `state_regScoreBoard[e]` to `1` at the next clock edge and clears all `pending_*` slots. Queries and writes arriving during the reset cycle are ignored. The all-`1` reset state is consistent with PhysRegFile: architectural registers mapped at reset have valid data (written by the thread-init sequence before any issue), and free registers are not referenced until Rename allocates them.
+On `s.reset` or `sb_reset_valid` pulse, `@update_ff` sets every `state_regScoreBoard[e]` to `1` at the next clock edge and **clears all `pending_*` slots to their initial (invalid) values** — this ensures any stray method calls arriving during the reset cycle (which should not happen per the drain precondition, but are defensively handled) do not persist into the post-reset cycle. The all-`1` reset state is consistent with PhysRegFile: architectural registers mapped at reset have valid data (written by the thread-init sequence before any issue), and free registers are not referenced until Rename allocates them.
 
 ---
 
@@ -174,10 +182,10 @@ On `s.reset` or `sb_reset_valid` pulse, `@update_ff` sets every `state_regScoreB
 
 | Layer | Responsibility | Variable access |
 |-------|----------------|-----------------|
-| Layer 1 (`CalleeIfcCL` methods) | `unsetReg`/`setReg`/`setRegSquash` buffer into `pending_*`; `getReg` reads `state_*` + `pending_sq_set` bypass | Write `pending_*`; read `state_*`, `pending_sq_set`, `is_always_ready` |
+| Layer 1 (`CalleeIfcCL` methods) | `unsetReg`/`setReg`/`setRegSquash` buffer into `pending_*`; `getReg` reads `state_*` + `pending_sq_set`/`pending_unset` bypass | Write `pending_*`; read `state_*`, `pending_sq_set`, `pending_unset`, `is_always_ready` |
 | Layer 5 (`@update_ff`) | Commit `pending_*` → `state_*` via priority arbitration; handle reset | Write `state_*` (`<<=`); clear `pending_*` |
 
-No `@update_once` block is required — the Scoreboard makes no external calls and has no inter-block caller logic; it is purely a callee/storage block.
+No `@update_once` block is required. Per the PyMTL3 CL checker conventions (`cl_checker/CONTEXT.md`), `pending_*` variables are **combinational wires** written by `CalleeIfcCL` methods (Layer 1) with `=` and **cleared by `@update_ff`** (Layer 5) to their construct-time initial values after the commit pass — not state registers and not defaulted by `@update_once`. The clearing happens in the same `@update_ff` block that commits to `state_*` (see §3.5, "clear all consumed pending_* slots"). `@update_once` is only required for `next_*` wires (Layer 4 → Layer 3 commit), which the Scoreboard does not use. The Scoreboard is purely a callee/storage block — it makes no external `CallerIfcCL` calls.
 
 **Per `sim_tick()` order (CL mode):** `@update_ff` runs first (commits previous cycle's `pending_*` into `state_*`), then flip, then Layer 1 methods are callable. Thus a write buffered in cycle N is visible to `getReg` in cycle N+1 via `state_*`.
 
@@ -189,11 +197,15 @@ No `@update_once` block is required — the Scoreboard makes no external calls a
 
 A write asserted in cycle N is latched into `state_*` at the clock edge and becomes visible to **cross-stage** reads in cycle N+1 (read-before-write semantics for same-cycle cross-stage access).
 
-### 4.4 Same-Cycle Squash-Recovery Bypass
+### 4.4 Same-Cycle Squash-Recovery and Intra-Group RAW Bypass
 
-`getReg` issued by Rename in cycle N **must** see `setRegSquash` writes asserted in the same cycle N (Rename's `doSquash` precedes `renameSrcRegs` in the same tick). This is implemented by ORing `pending_sq_set` hits into `getReg` (Section 3.4). The bypass is **only** for squash recovery — `pending_unset` and `pending_wb_set` are not bypassed, so Rename reads in cycle N observe the pre-cycle `state_*` value for those sources (correct read-before-write behavior).
+`getReg` issued by Rename in cycle N **must** see `setRegSquash` writes asserted in the same cycle N (Rename's `doSquash` precedes `renameSrcRegs` in the same tick). This is implemented by ORing `pending_sq_set` hits into `getReg` (Section 3.4). `getReg` **must also** see same-cycle `unsetReg` writes for intra-group RAW dependencies (a later instruction's source reading an earlier instruction's freshly-allocated destination in the same rename group) — implemented by AND-NOTing `pending_unset` hits into `getReg`. `pending_wb_set` is **not** bypassed, so Rename reads in cycle N observe the pre-cycle `state_*` value for writeback sources (correct read-before-write behavior).
 
 **Constraint:** `s.add_constraints( M(setRegSquash) < M(getReg) )` — the squash-recovery method stores into `pending_sq_set` before `getReg` reads it for the bypass.
+
+**Constraint:** `s.add_constraints( M(unsetReg) < M(getReg) )` — within a rename group, all `unsetReg` calls (Layer 1) must be evaluated before any `getReg` call so that intra-group RAW dependencies (a later instruction's source reading an earlier instruction's freshly-allocated destination) are visible to `getReg`. This mirrors gem5's sequential `renameSrcRegs → renameDestRegs` per-instruction loop (`rename.cc:744–746`), where C++ `unsetReg` writes the vector immediately (`scoreboard.hh:147`).
+
+**Intra-group RAW visibility:** When Rename processes a rename group sequentially (matching gem5's per-instruction `renameSrcRegs → renameDestRegs` loop), a later instruction's source lookup resolves to an earlier instruction's freshly-allocated destination via the RenameMap. The `pending_unset` bypass ensures `getReg` for that source returns `0` (busy), so `readySrcIdx` is cleared and the IQ registers the dependency. Without this bypass, the IQ would skip dependency registration (`inst_queue.cc:1466`) and the consumer could issue before the producer writes back — a correctness violation.
 
 ### 4.5 Write-Port Arbitration Priority
 
@@ -243,6 +255,8 @@ Ready (ready=1)  ← consumers woken and eligible to issue
 Free (ready=1)   ← old mapping freed at commit; returns to FreeList
 ```
 
+**Note:** "Ready" and "Free" are indistinguishable from the Scoreboard's perspective (both have `state_*=1`). The distinction is a FreeList/ROB concept — "Free" means the register is on the FreeList and available for reallocation; "Ready" means the register is allocated and holds valid data for its current mapping. The per-entry FSM (§6) has only two states (`ready`/`busy`); the lifecycle above is the pipeline-level view.
+
 **Squash-recovery reversal:** a `Busy` entry rolled back by squash returns directly to `Ready` via `setRegSquash` (the allocation is undone; the register's prior data is still valid). This is the only `Busy → Ready` transition not caused by a writeback.
 
 ### 5.2 Normal Rename → Writeback Flow
@@ -280,19 +294,19 @@ Per-entry state machine:
               unsetReg(p)
                  │
                  ▼
-   ┌──────────────────────────────────┐
-   │  ready (1)                  busy (0) │
-   │      ▲                         │      │
-   │      │                         │      │
-   │   setReg(p)                    │      │
-   │      ▲                         │      │
-   │      │                         │      │
-   │      └◄──setRegSquash(p)───────┘      │
-   │         (squash recovery:             │
-   │          busy → ready reversal)       │
-   │                                        │
-   │  getReg→1         getReg→0            │
-   └──────────────────────────────────┘
+   ┌────────────────────────────────────────┐
+   │  ready (1)                       busy (0) │
+   │      ▲                              │     │
+   │      │                              │     │
+   │   setReg(p) ◄───────────────────────┘     │
+   │      ▲                              │     │
+   │      │                              │     │
+   │   setRegSquash(p) ◄─────────────────┘     │
+   │      (squash recovery:                   │
+   │       busy → ready reversal)              │
+   │                                            │
+   │  getReg→1                  getReg→0       │
+   └────────────────────────────────────────┘
 ```
 
 `setReg(p)` and `setRegSquash(p)` both originate at `busy(0)` and terminate at `ready(1)` (both are busy→ready transitions); `unsetReg(p)` is the only ready→busy transition. `setRegSquash` differs from `setReg` only in that it carries the same-cycle squash-recovery bypass (Section 4.4).
@@ -312,8 +326,8 @@ Per-entry state machine:
 | `SquashWidth` | 1–8 | Instructions squashed per cycle. |
 | `MaxSrcRegs` | 3–4 (ISA-dependent) | Max source registers per instruction. |
 | `MaxDestRegs` | 2–4 (ISA-dependent; includes pinned dests) | Max destination registers per instruction. |
-| `NumRenameReadPorts` | `MaxRenameWidth × MaxSrcRegs` (+ WAW: `× MaxDestRegs` for ISAs with non-serializing misc) | Combinational read ports for Rename. |
+| `NumRenameReadPorts` | `MaxRenameWidth × MaxSrcRegs + (MaxRenameWidth × MaxDestRegs if ISA has non-serializing misc regs else 0)` | Combinational read ports for Rename. Source-readiness reads (`MaxRenameWidth × MaxSrcRegs`) plus WAW-hazard reads (`MaxRenameWidth × MaxDestRegs`, **added** — not multiplied — only for ISAs with non-serializing misc regs; see §1.2). |
 | `NumIQReadPorts` | `0` (IQ uses Rename-propagated `iqii_src_ready[]`; see IQ spec §2.10). The `MaxDispatchWidth × MaxSrcRegs` term is **not** instantiated. | Combinational read ports for IQ dispatch. |
 | `NumWritePorts` | 1 (after priority mux) | Single committed write port per entry; 3 input sources arbitrated. |
 
-**Storage size:** `NumPhysRegs` bits (≈ 32–84 bytes for typical configs). The Scoreboard is one of the smallest structures in the O3 pipeline. For `NumPhysRegs > 256`, a multi-ported register-file implementation is preferred over a flat flip-flop array; for ≤ 256, a flip-flop array with per-entry write-enable is adequate.
+**Storage size:** `NumPhysRegs` bits (≈ 32–84 bytes for typical configs). The Scoreboard is one of the smallest structures in the O3 pipeline. For `NumPhysRegs > 256`, a multi-ported register-file implementation is preferred over a flat flip-flop array; for ≤ 256, a flip-flop array with per-entry write-enable is adequate. For wide configurations, **banking** by register class (or by flat-index ranges) is the preferred strategy to reduce per-bank write-port fanout — see gem5 spec §2.6.1 for the banking tradeoff analysis.

@@ -1,10 +1,11 @@
 # LSQ — Load/Store Queue Block Specification (CL Model)
 
-> **Parent spec:** [O3_Execution_Spec.md](O3_Execution_Spec.md)
+> **Parent spec:** [O3_Execution_Spec.md](O3_Execution_Spec.md) — LSQ is a datapath sibling of IEW (ADR 0007)
 > **Top spec:** [O3_Execution_Spec.md](O3_Execution_Spec.md)
-> **Sibling specs:** [IQ_Block_Spec.md](IQ_Block_Spec.md), [FUPool_Block_Spec.md](FUPool_Block_Spec.md), [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md), [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md), [Scoreboard_Block_Spec.md](Scoreboard_Block_Spec.md)
+> **Sibling specs:** [ReadOperand_Block_Spec.md](ReadOperand_Block_Spec.md), [FUPool_Block_Spec.md](FUPool_Block_Spec.md), [WriteBack_Block_Spec.md](WriteBack_Block_Spec.md), [IEWControl_Block_Spec.md](IEWControl_Block_Spec.md), [IQ_Block_Spec.md](IQ_Block_Spec.md), [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md), [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md), [Scoreboard_Block_Spec.md](Scoreboard_Block_Spec.md)
 > **gem5 reference:** `src/cpu/o3/lsq.hh`, `src/cpu/o3/lsq.cc`, `src/cpu/o3/lsq_unit.hh`, `src/cpu/o3/lsq_unit.cc`
-> **External collaborators:** D-Cache, DTLB (memory subsystem), Commit (Control), IQ/MemDepUnit (StoreSet training)
+> **External collaborators:** D-Cache, DTLB (memory subsystem), Commit (Control), IEW Control (squash/drain/retry), IQ/MemDepUnit (StoreSet training), WriteBack (Phase C result routing + in-flight tracking)
+> **ADRs:** [0007-iew-control-datapath-split.md](../changes/o3_execute/adr/0007-iew-control-datapath-split.md) — LSQ relocated as IEW datapath sibling (not a child)
 
 The LSQ is the memory-access back-end of the IEW stage. It is instantiated **per thread** as a pair of circular SRAM buffers — the Load Queue (LQ) and the Store Queue (SQ) — and arbitrates the D-Cache/DTLB request/response ports. Loads execute speculatively and out-of-order; stores accumulate data at execute and write the D-Cache only at commit (in program order, serialized by `storeInFlight` under TSO).
 
@@ -26,7 +27,7 @@ Called by IEW dispatch when an instruction is routed to the LSQ (IsLoad→LQ; Is
 | `insert_store` | `(inst: DynInst, tid, is_atomic, is_sc)` | `state_sq_count[tid] < SQSize` | `pending_ins_store[tid]` | `@update_ff` writes `state_sq[tail]`, `state_sq_tail++`, `state_sq_count++` |
 | `violation_ack` | `(tid)` | always | `pending_violation_ack[tid]` | `@update_ff` clears `state_violation_valid[tid]`, `state_violator_store_seq[tid]`, `state_violator_load_seq[tid]` (and the PC fields in §2.3). Sticky+ack handshake — see ADR 0003. |
 
-> **`violation_ack`** is an IEW→LSQ **control** input (not a dispatch insert); it is listed here per the resolution in ADR 0003 / `0001-o3-execute-review-resolutions.md` §7 [C6]. It acknowledges receipt of the sticky `violation` output (§1.4) and clears the held violator payload.
+> **`violation_ack`** is an IEW Control→LSQ **control** input (not a dispatch insert); it is listed here per the resolution in ADR 0003 / `0001-o3-execute-review-resolutions.md` §7 [C6]. It acknowledges receipt of the sticky `violation` output (§1.4) and clears the held violator payload.
 
 Dispatch-allocated fields captured per entry (Section 2.1). `is_atomic`/`is_sc` are stored on the SQ entry and cause `canWB` to be set at execute time rather than commit time (Section 3.3).
 
@@ -43,24 +44,30 @@ Called by the IQ when a memory instruction is issued (all register + MemDepUnit 
 
 > **Multi-issue buffering (Issue 14):** `pending_exec_load`/`pending_exec_store` are **per-port arrays** indexed `[0..LoadPorts-1]` / `[0..StorePorts-1]` (not single-entry scalars), so the IQ may issue up to `LoadPorts`/`StorePorts` memory ops per cycle. The IQ routes each issue to the first free port slot; `rdy()` deasserts for the cycle after the first accept on each slot (the slot is occupied until consumed by `@update_once` then `@update_ff`). `up_once_load`/`up_once_store` iterate over all non-None slots and process them in parallel, subject to DTLB port count (a separate parameter). This matches the `LoadPorts=2`/`StorePorts=2` defaults (§7); for `Ports==1` the arrays degenerate to scalars.
 
-### 1.3 Commit → LSQ: `commit_loads` / `commit_stores` / `squash` (CalleeIfcCL)
+### 1.3 IEW Control / Commit → LSQ: `commit_loads` / `commit_stores` / `ic_squash` / `ic_drain` (CalleeIfcCL)
+
+> **Source split (ADR 0007):** `commit_loads`/`commit_stores` are called by Commit; `ic_squash`/`ic_drain` are broadcast by IEW Control (the control-plane sibling). All are `CalleeIfcCL` methods that buffer into `pending_*` and commit at `@update_ff`.
 
 | Method | Args | `rdy()` | Buffered to | Committed by |
 |--------|------|---------|-------------|--------------|
 | `commit_loads` | `(tid, youngest_seqnum)` | always | `pending_commit_load[tid]` | `@update_ff`: pop LQ head entries with `seqNum ≤ youngest_seqnum` (frees LQ entries) |
 | `commit_stores` | `(tid, youngest_seqnum)` | always | `pending_commit_store[tid]` | `@update_ff`: walk SQ forward, set `state_sq_canWB = 1` for entries with `seqNum ≤ youngest_seqnum`; increment `state_storesToWB` |
-| `squash` | `(tid, squashed_seqnum)` | always | `pending_squash[tid]` | `@update_ff`: walk LQ tail→head invalidating entries with `seqNum > squashed_seqnum`; walk SQ tail→head invalidating uncommitted (`canWB==0`) entries, **stop** at first `canWB==1` (committed stores survive). Walks `SquashWidth` entries/cycle. |
+| `ic_squash` | `(tid, squashed_seqnum)` | always | `pending_squash[tid]` | `@update_ff`: walk LQ tail→head invalidating entries with `seqNum > squashed_seqnum`; walk SQ tail→head invalidating uncommitted (`canWB==0`) entries, **stop** at first `canWB==1` (committed stores survive). Walks `SquashWidth` entries/cycle. (Renamed from `squash` per ADR 0007; source is IEW Control.) |
+| `ic_drain` | `(tid)` | always | `pending_drain[tid]` | `@update_ff`: sets `state_draining[tid]=1`; `@update_once` stops issuing new D-Cache/DTLB requests for `tid`; `drain_done[tid]` (§1.4) asserts when LQ+SQ empty and no in-flight requests. (From IEW Control per ADR 0007.) |
 
-### 1.4 LSQ → IEW/Commit: `execute_resp` / `violation` / `retry` (CallerIfcCL)
+### 1.4 LSQ → WriteBack / IEW Control: `execute_resp` / `violation` / `retry` (CallerIfcCL)
 
-| Method (CallerIfcCL) | Args | When asserted (Layer 4 `@update_once`) |
-|----------------------|------|------------------------------------------|
-| `execute_resp` | `(seqnum, tid, is_load, fault, result, forwarding_valid)` | Load: on forward hit (combinational, `FORWARDING_LATENCY` cycles after `execute_load`) **or** on D-Cache response (async). Store: combinational same-cycle as `execute_store` (address+data captured). AMO: combinational at execute **and** a second async response carrying the old value. |
-| `violation` | `(tid, violator_seqnum, violator_pc, load_seqnum, load_pc)` | Same-cycle as store execute when the violation CAM finds a younger overlapping load. **Sticky+ack** (ADR 0003): the signal and its full payload are held asserted from cycle N (detection) until `violation_ack(tid)` is received (§1.1). IEW may assert `violation_ack` any cycle after consuming the payload. Payload carries **both seqnum + PC**: `violator_seqnum` (squash boundary), `violator_pc` (SSIT training), `load_seqnum` (alternative squash target), `load_pc` (LFST training) — resolution [D2]. Oldest-store-wins arbitration when multiple stores detect violations the same cycle; a second violation on the same thread before `violation_ack` is dropped (not queued). Also drives StoreSet training via IQ→MemDepUnit. |
-| `load_retry` | `(seqnum, tid)` | D-Cache NAK, cache not blocked — instructs IQ to re-issue next cycle. |
-| `load_block` | `(seqnum, tid)` | D-Cache NAK, cache blocked — IQ holds on blocked list until `cache_unblocked`. |
-| `cache_unblocked` | `()` | One-cycle pulse when D-Cache transitions blocked→unblocked. |
-| `squash_complete` | `(tid)` | One-cycle pulse when the multi-cycle squash walk finishes (IQ may resume issue). |
+> **Routing split (ADR 0007):** `execute_resp` and `ro_inst_executed` are routed to **WriteBack** (the Phase-C completion sink); `violation`, `load_retry`/`load_block`, `cache_unblocked`, and `squash_complete` are routed to **IEW Control** (the control-plane sibling). `violation_ack` (§1.1) and `ic_squash`/`ic_drain` (§1.3) flow in the reverse direction from IEW Control.
+
+| Method (CallerIfcCL) | Args | Consumer | When asserted (Layer 4 `@update_once`) |
+|----------------------|------|----------|------------------------------------------|
+| `execute_resp` | `(seqnum, tid, is_load, fault, result, forwarding_valid)` | WriteBack | Load: on forward hit (combinational, `FORWARDING_LATENCY` cycles after `execute_load`) **or** on D-Cache response (async). Store: combinational same-cycle as `execute_store` (address+data captured). AMO: combinational at execute **and** a second async response carrying the old value. Signal-level interface: `lsq_execute_resp_valid`, `lsq_execute_resp_result`, `lsq_execute_resp_fault`, `lsq_execute_resp_seqnum` (SeqNumWidth — needed by WriteBack to CAM its in-flight table per ADR 0007/0009). |
+| `ro_inst_executed` | `(seqnum, tid)` | WriteBack | Load/store execute completes — signals WriteBack's in-flight tracking state machine (issued/executed/completed per ADR 0007). |
+| `violation` | `(tid, violator_seqnum, violator_pc, load_seqnum, load_pc)` | IEW Control | Same-cycle as store execute when the violation CAM finds a younger overlapping load. **Sticky+ack** (ADR 0003): the signal and its full payload are held asserted from cycle N (detection) until `violation_ack(tid)` is received (§1.1). IEW Control may assert `violation_ack` any cycle after consuming the payload. Payload carries **both seqnum + PC**: `violator_seqnum` (squash boundary), `violator_pc` (SSIT training), `load_seqnum` (alternative squash target), `load_pc` (LFST training) — resolution [D2]. Oldest-store-wins arbitration when multiple stores detect violations the same cycle; a second violation on the same thread before `violation_ack` is dropped (not queued). Also drives StoreSet training via IQ→MemDepUnit. |
+| `load_retry` | `(seqnum, tid)` | IEW Control | D-Cache NAK, cache not blocked — instructs IQ to re-issue next cycle. |
+| `load_block` | `(seqnum, tid)` | IEW Control | D-Cache NAK, cache blocked — IQ holds on blocked list until `cache_unblocked`. |
+| `cache_unblocked` | `()` | IEW Control | One-cycle pulse when D-Cache transitions blocked→unblocked. |
+| `squash_complete` | `(tid)` | IEW Control | One-cycle pulse when the multi-cycle squash walk finishes (IQ may resume issue). |
 
 Status outputs (combinational reads of `state_*`, exposed as OutPorts/queries):
 
@@ -212,6 +219,8 @@ The forwarding search is a **content-addressable** read of the SQ between the lo
 | Comparators per entry | 4 × AddrWidth-bit (`req_s≥st_s`, `req_e≤st_e`, `req_s<st_e`, `req_e>st_s`) + 2 AddrWidth adders for `req_e`, `st_e` |
 | Priority | Youngest matching store with **full** coverage wins; scan terminates on first full match |
 | Result mux | `state_sq[match].data` with byte-select by `req_s − st_s` |
+
+> **V-12 — CAM associativity (optional clarification):** The forwarding CAM is fully-associative for the default `LQSize`/`SQSize` ≤ 64 entries. For large queue sizes (>64 entries), a **set-associative** CAM (e.g. 2-way or 4-way indexed by cache-block-aligned address bits) may be used to bound comparator count; this trades a small miss-rate increase (set-conflict forwarding miss → falls through to D-Cache) for area. The violation CAM (§2.5) remains fully-associative regardless of queue size (correctness-critical).
 
 ### 2.5 Violation CAM (combinational read of `state_lq` / `state_sq`)
 
@@ -438,6 +447,8 @@ def up_once_dcache_resp():
 
 > **Split / unaligned accesses (ADR 0005, Issue 5):** an access spanning two cache lines or two pages is split into **two fragments**, tracked by the entry's `split` field (§2.1/§2.2). Each fragment is translated separately (`dtlb_req` carries a fragment-id in the tag; `dtlb_resp` returns per-fragment `paddr`/`fault`). The D-Cache request is issued per fragment. **Partial-fault handling:** if one fragment faults and the other succeeds, the fault reported with `execute_resp` carries the faulting fragment's address/info (gem5 `PartialFault`). A load completes only when **both** fragments' responses return (the LQ FSM stays `WaitingResp` until `split.frag0_valid && split.frag1_valid`); the two data halves are merged before `execute_resp`. Stores follow the same dual-translation at execute; writeback sends each fragment as a separate `dcache_req` (still TSO-serialized via `storeInFlight`). `eff_addr_valid` is set only when both fragments are translated.
 >
+> **V-16 — Partial-overlap latency (optional clarification):** When the two fragments of a split access have different D-Cache hit latencies (e.g. one hits and one misses), the load completes at the **max** of the two fragment latencies — the LQ FSM stays `WaitingResp` until both `split.frag0_valid && split.frag1_valid` (as noted above). Partial overlaps (one fragment fully forwarded, the other not) **never forward** — they always stall + replay, matching the forwarding decision matrix (§3.3) where partial coverage → stall + replay.
+>
 > **TLBI / stale-translation handling (ADR 0005, Issue 6):** on a TLBI shootdown the LSQ sets `has_stale_translation=1` on every LQ/SQ entry whose translation may be invalidated (via `startStaleTranslationFlush`). Entries with `has_stale_translation=1` must re-translate before re-issue: the execute path clears `eff_addr_valid` and re-issues `dtlb_req`. The sync barrier completes when the LSQ emits `TLBI_EXT_SYNC_COMP` after all stale entries have been re-translated (or invalidated by squash). Until then, commit may not free any store whose translation is stale.
 
 ### 3.4 Store Execute (Issue → EA + Data Capture → Violation Scan)
@@ -468,7 +479,7 @@ def up_once_store():
         next_storesToWB[tid]  = state_storesToWB[tid] + 1
     next_sq_fsm[sq_idx] = Executed
 
-    # Store-execute combinational ack to IEW (address+data captured)
+    # Store-execute combinational ack to WriteBack (address+data captured)
     execute_resp(inst.seqnum, tid, is_load=0, fault=NoFault, result=0, forwarding_valid=0)
 
     # Stage C: violation scan — younger loads overlapping this store.
@@ -496,7 +507,7 @@ def up_once_store():
         next_violator_load_seq[tid]    = violator.seqnum
         next_violator_load_pc[tid]     = violator.pc            # LFST training
         violation(tid, inst.seqnum, inst.pc,
-                  violator.seqnum, violator.pc)                 # CallerIfcCL → IEW → IQ → MemDepUnit
+                  violator.seqnum, violator.pc)                 # CallerIfcCL → IEW Control → IQ → MemDepUnit
     pending_exec_store = None
 ```
 
@@ -630,7 +641,7 @@ See Section 3.3 Stage B and the SQ CAM (Section 2.4). Summary of invariants:
 - **Store-on-load violation** (Section 3.4 Stage C): when a store executes, scan younger loads; if any overlaps, raise `violation` (sticky) → full pipeline squash. **Oldest-store-wins** arbitration when multiple stores detect violations the same cycle.
 - **Load-on-load violation** (gated by `LSQCheckLoads`): when a load executes, younger loads overlapping a snoop-marked older load are flagged `possible_load_violation` so a later snoop triggers re-execution.
 - **Snoop-driven re-execution** (Section 1.7): always active regardless of `LSQCheckLoads`; under TSO all loads younger than a matching load are force-squashed.
-- **StoreSet training:** `{store_pc, load_pc, store_seq, load_seq}` forwarded LSQ→IEW→IQ→MemDepUnit via `violation`.
+- **StoreSet training:** `{store_pc, load_pc, store_seq, load_seq}` forwarded LSQ→IEW Control→IQ→MemDepUnit via `violation`.
 
 **Sticky+ack handshake (ADR 0003, Issue 3 [C6]):** `violation` and its full payload (violator seqnum+PC, load seqnum+PC — [D2]) are held asserted by the LSQ from detection until `violation_ack(tid)` is received. The clear runs in `@update_ff`:
 ```
@@ -645,7 +656,7 @@ def up_ff_violation_ack():
 ```
 A second violation detected on the same thread before `violation_ack` is **dropped** (oldest-store-wins, not queued) — see the `not state_violation_valid[tid]` guard in §3.4 Stage C.
 
-**Recovery timing:** detection in cycle N → `violation` same cycle → IEW→Commit→LSQ backward bus (1 cycle) → `squash(violator_seqnum)` processed cycle N+1. **Total ≈ 2 cycles** (`1 + backward_bus_depth`). The sticky signal does not gate recovery (the squash is driven independently); it only guarantees the StoreSet-training payload is captured by IEW.
+**Recovery timing:** detection in cycle N → `violation` same cycle → IEW Control→Commit→LSQ backward bus (1 cycle) → `squash(violator_seqnum)` processed cycle N+1. **Total ≈ 2 cycles** (`1 + backward_bus_depth`). The sticky signal does not gate recovery (the squash is driven independently); it only guarantees the StoreSet-training payload is captured by IEW Control.
 
 ### 3.8 Squash
 
@@ -736,11 +747,11 @@ IQ issue ──execute_load(vaddr)──> [pending_exec_load]
    @update_once:
      if !eff_addr_valid: dtlb_req(vaddr) ──> dtlb_resp(paddr) ─@update_ff─> state_lq.phys_addr
      SQ CAM (combinational, physical addr):
-        full hit  ──execute_resp(forwarding_valid=1, data)──> IEW (Phase C writeback)
+        full hit  ──execute_resp(forwarding_valid=1, data)──> WriteBack (Phase C writeback)
         partial   ──stall + reschedule_to_iq──> replay on store completion
         no hit    ──dcache_req(paddr,is_load=1)──> D-Cache
 D-Cache ──dcache_resp(data)──> [pending_dcache_resp] ─@update_ff─> state_lq=Complete
-                                  └──execute_resp(forwarding_valid=0, data)──> IEW
+                                  └──execute_resp(forwarding_valid=0, data)──> WriteBack
 Commit ──commit_loads(seqnum)──> [pending_commit_load] ─@update_ff─> pop LQ head (free entry)
 ```
 
@@ -752,8 +763,8 @@ IQ issue ──execute_store(vaddr,data)──> [pending_exec_store]
    @update_once:
      if !eff_addr_valid: dtlb_req(vaddr) ──> dtlb_resp(paddr) ─@update_ff─> state_sq.phys_addr
      capture data+EA at edge (next_sq_data); AMO/SC set canWB
-     violation scan (younger loads) ──violation──> IEW (if overlap)
-     execute_resp(is_load=0) ──> IEW (store captured)
+     violation scan (younger loads) ──violation──> IEW Control (if overlap)
+     execute_resp(is_load=0) ──> WriteBack (store captured)
 Commit ──commit_stores(seqnum)──> [pending_commit_store] ─@update_ff─> state_sq.canWB=1, storesToWB++
    @update_once (writeback_stores):
      if !storeInFlight (TSO) && store port free:
@@ -766,9 +777,9 @@ D-Cache ──dcache_resp(store complete)──> [pending_store_complete]
 
 ```
 Store execute @update_once detects younger overlapping load
-  ──violation(store_seq, load_seq)──> IEW (sticky until violation_ack)
-  └──> IEW→IQ→MemDepUnit (StoreSet training)
-  └──> IEW→Commit squash on backward bus (1 cycle)
+  ──violation(store_seq, load_seq)──> IEW Control (sticky until violation_ack)
+  └──> IEW Control→IQ→MemDepUnit (StoreSet training)
+  └──> IEW Control→Commit squash on backward bus (1 cycle)
 Cycle N+1: squash(violator_seqnum) ─@update_ff─> LQ/SQ walk (SquashWidth/cycle)
   └──> squash_complete ──> IQ resumes issue
 ```

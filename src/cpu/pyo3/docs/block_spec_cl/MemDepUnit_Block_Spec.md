@@ -19,10 +19,9 @@ Called by the IQ's `@update_once` blocks. Each callee method **only buffers** th
 
 | Method | Argument Fields | Width | gem5 Source | Description |
 |--------|-----------------|-------|-------------|-------------|
-| `insert` | `seqnum` | SeqNumWidth | `insert(inst)` | Insert a load or store. Triggers StoreSet lookup (load) / LFST update (store) |
+| `insert` | `seqnum` | SeqNumWidth | `insert(inst)` | Insert a load or store. Triggers StoreSet lookup (load) / LFST update (store). Atomics are routed through `insertNonSpec` per `O3_Execution_Spec.md` §3.1 (matches C++ `iew.cc:991–1003`); `insert()` handles loads and stores only |
 | | `tid` | ThreadIdWidth | | (per-instance; matches owner thread) |
 | | `is_load` | 1 | | 1 = load, 0 = store |
-| | `is_atomic` | 1 | | Acts as both load and store |
 | | `pc` | AddrWidth | | For SSIT lookup / LFST update |
 | | `is_read_barrier` / `is_write_barrier` / `is_htm_cmd` | 1+1+1 | | Barrier flags (also set for load-acquire/store-release) |
 | | `ready_to_issue` | 1 | | All register operands ready at dispatch |
@@ -32,7 +31,7 @@ Called by the IQ's `@update_once` blocks. Each callee method **only buffers** th
 | `nonSpecInstReady` | `seqnum` | SeqNumWidth | `nonSpecInstReady(inst)` | Commit cleared a non-speculative inst to execute |
 | `issue` | `seqnum`, `is_store` | — | `issue(inst)` | Notify: memory inst selected for issue (updates storeList/LFST). SSID derived from `state_storeList[seqnum]` (cached at `insertStore`) rather than re-reading SSIT — avoids an SSIT read port on the issue path (HW-friendly deviation from C++ `store_set.cc:272`) |
 | `completeInst` | `seqnum`, `tid`, `is_store`, `is_atomic`, `is_read_barrier`, `is_write_barrier`, `is_htm_cmd` | — | `completeInst(inst)` | Notify: memory inst completed (LSQ/IEW writeback path → IQ → MDU). Wakes dependents |
-| `violation` | `store_seqnum`, `store_pc`, `load_seqnum`, `load_pc` | (SeqNumWidth + AddrWidth) × 2 | `violation(store, load)` | Train StoreSet: link the two PCs into one store set. Single-cycle. Does **not** squash (separate path). Per [D2], the cross-block violation payload (LSQ→IEW→IQ→MDU) carries both seqnum + PC for each side: violator seqnum (squash boundary) + violator PC (SSIT training), load seqnum (alternative squash target) + load PC (LFST training). gem5 C++ passes `DynInst` pointers end-to-end (`iew.cc:1334`) which implicitly carry both; CL/RTL must pass explicit fields. The MDU training path consumes only the PCs; the squash-boundary seqnum drives the separate `squash()` path |
+| `violation` | `store_seqnum`, `store_pc`, `load_seqnum`, `load_pc` | (SeqNumWidth + AddrWidth) × 2 | `violation(store, load)` | Train StoreSet: link the two PCs into one store set. Single-cycle. Does **not** squash (separate path). Per [D2], the cross-block violation payload (LSQ→IEW→IQ→MDU) carries both seqnum + PC for each side: violator seqnum (squash boundary) + violator PC (SSIT training), load seqnum (alternative squash target) + load PC (SSIT training). gem5 C++ passes `DynInst` pointers end-to-end (`iew.cc:1334`) which implicitly carry both; CL/RTL must pass explicit fields. The MDU training path consumes only the PCs (SSIT lookup + allocate/update — `violation()` never writes LFST); the squash-boundary seqnum drives the separate `squash()` path |
 | `squash` | `squashed_num`, `tid` | SeqNumWidth + ThreadIdWidth | `squash(squashed_num, tid)` | Squash all entries younger than `squashed_num` for `tid` |
 | `reschedule` | `seqnum` | SeqNumWidth | `reschedule(inst)` | Enqueue inst for replay (cache/TLB miss). Does not wake |
 | `replay` | (none) | — | `replay()` | Flush replay queue; push wakeup for each queued seqnum |
@@ -52,8 +51,8 @@ The wakeup output is a **registered** push: events detected in cycle *N* appear 
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `mdu_squash_done` | 1 | Asserted for one cycle when the squash walk for `tid` completes and `depPred.squash()` has run. IQ must wait before resuming dispatch for `tid` (prevents new inserts from chaining onto entries about to be removed) |
-| `mdu_drain_done` | 1 | Asserted for one cycle when all tracking structures are empty (`instsToReplay`, `memDepHash`, all `instList[tid]`). Replaces C++ `isDrained()` polling |
-| `mdu_insert_full` | 1 | MemDepEntry pool (or per-thread insert buffer during squash) full. IQ stalls dispatch of memory instructions while asserted |
+| `mdu_drain_done` | 1 | Asserted for one cycle when all tracking structures are empty (`instsToReplay`, `memDepHash`, all `instList[tid]`, `pendingWakeups`). Replaces C++ `isDrained()` polling (`mem_dep_unit.cc:121–131`). **Generation logic:** `mdu_drain_done` is asserted for one cycle when all tracking structures are empty: `state_instsToReplay[tid]` empty for all `tid` AND `state_memDepHash` empty AND `state_instList[tid]` empty for all `tid` AND `state_pendingWakeups` empty. Computed combinationally and registered as a 1-cycle pulse when the condition transitions from false to true |
+| `mdu_insert_full` | 1 | MemDepEntry pool (or per-thread insert buffer during squash) full. IQ stalls dispatch of memory instructions while asserted. **Assertion condition:** `mdu_insert_full` is asserted when (a) the MemDepEntry free-list is empty (no slots available for allocation), OR (b) the per-thread squash insert FIFO (§2.10) is full (during an ongoing squash walk for `tid`). IQ stalls dispatch of memory instructions for the affected `tid` while asserted |
 
 ---
 
@@ -99,7 +98,10 @@ Fixed-size SRAM pool of per-dispatched-memory-instruction entries, indexed by `E
 | `state_memDeps[idx]` | MemDepsWidth = `log2(MaxMemDependents+1)` | Count of unresolved store dependencies. Decrement-saturate-at-zero (never underflow) |
 | `state_regsReady[idx]` | 1 | Register operands ready |
 | `state_squashed[idx]` | 1 | Instruction squashed (prevents stale wakeups) |
-| `state_dependInsts[idx][MaxMemDependents]` | (SeqNumWidth + EntryIdxWidth) × MaxMemDependents | Fixed-size array of `{dependent_seqnum, dependent_slot_idx}` pairs (Major fix: bare seqnums become stale after SQ/LQ entry reuse — C++ avoids this via `shared_ptr` object identity at `mem_dep_unit.hh:201`, `cc:273`; the `{seqnum, slot_idx}` pair is the HW analog). Per-slot valid bit (1 = slot occupied) AND a count field (`log2(MaxMemDependents+1)` bits) tracking occupancy. The count gates overflow: on `append`, if count == MaxMemDependents, drop (speculate); the valid bits support O(1) iteration filtering. **Bounded**: on overflow, the dependent's `memDeps` is not incremented for that producer → speculates; LSQ catches violations |
+| `state_dependInsts[idx][MaxMemDependents]` | (SeqNumWidth + EntryIdxWidth) × MaxMemDependents | Fixed-size array of `{dependent_seqnum, dependent_slot_idx}` pairs (Major fix: bare seqnums become stale after SQ/LQ entry reuse — C++ avoids this via `shared_ptr` object identity at `mem_dep_unit.hh:201`, `cc:273`; the `{seqnum, slot_idx}` pair is the HW analog). **Bounded**: on overflow, the dependent's `memDeps` is not incremented for that producer → speculates; LSQ catches violations |
+| `state_dependInsts_valid[idx][MaxMemDependents]` | MaxMemDependents | Per-slot valid bit (1 = slot occupied). Supports O(1) iteration filtering |
+| `state_dependInsts_count[idx]` | ⌈log2(MaxMemDependents+1)⌉ | Occupancy count. Gates overflow: on `append`, if count == MaxMemDependents, drop (speculate) |
+| `state_stallCounter[idx]` | ⌈log2(StallTimeout+1)⌉ | Down-counter for force-wake (§3.10, §7). Loaded with `StallTimeout` when `regsReady==1 && memDeps>0` first observed; decremented each cycle the condition persists. On reaching 0: `pushWakeup(seqnum)` (force-wake). Width 0 (field absent) when `StallTimeout==0` |
 | `listIt` | log2(IQSize) | Position in per-thread `instList` (for O(1) squash removal) |
 | `seqnum` | SeqNumWidth | Stored for wakeup push and hash lookup |
 
@@ -112,7 +114,7 @@ CAM (or SRAM with hash buckets) keyed by seqnum, returning the entry index. Used
 - For `MDU_EntryPoolSize ≤ 128`: CAM feasible (single-cycle lookup, no collisions)
 - For larger pools: SRAM with `sn[log2(SRAMSize)−1:0]` direct bit extraction (power-of-2 size) — monotonically increasing seqnums distribute uniformly
 - An entry is "invalidated" by clearing its CAM valid bit (HW equivalent of C++ null-then-erase; the valid-bit check is the null guard in `wakeDependents`)
-- **Stale-reference guard (Major fix):** the CAM lookup returns `{valid, slot_idx}`. In `wakeDependents`, before acting on a dependent pair `{dep_sn, dep_idx}`, verify `state_memDepHash[dep_sn] == dep_idx` — if the entry was freed and reused by a new instruction, the seqnum is either absent from the CAM or resolves to a different slot, and the dependent is skipped. This is the HW equivalent of C++'s `!woken_inst->inst` null-check at `mem_dep_unit.cc:474`. (Storing just `seqnum` and relying on a failed CAM lookup would also fix the bug, but the `{seqnum, slot_idx}` pair avoids a CAM read on the wakeup critical path — a compare is cheaper than a hash lookup.)
+- **Stale-reference guard (Major fix):** In `wakeDependents`, before acting on a dependent pair `{dep_sn, dep_idx}`, verify the entry at `dep_idx` still holds `dep_sn`: read `state_seqnum[dep_idx]` (index-based SRAM read of the seqnum field stored in the entry pool, single-ported — **not a CAM reverse-lookup by `dep_sn`**) and compare to `dep_sn`. If they differ, the entry was freed and reused by a new instruction → skip (the HW equivalent of C++'s `!woken_inst->inst` null-check at `mem_dep_unit.cc:474`). This is an O(1) SRAM read + comparator, cheaper than a CAM lookup by `dep_sn`. (Storing just `seqnum` and relying on a failed CAM lookup would also fix the bug, but the `{seqnum, slot_idx}` pair avoids a CAM read on the wakeup critical path.)
 
 ### 2.5 Per-Thread Instruction List — `state_instList[tid][]`
 
@@ -134,7 +136,7 @@ Ordered circular buffer (seqnums) per thread, youngest at tail. Used by `squash(
 
 | Structure | Description |
 |-----------|-------------|
-| `state_instsToReplay` | FIFO of seqnums pending replay. Bounded by `IQSize`. `reschedule` enqueues; `replay` dequeues all and pushes wakeups |
+| `state_instsToReplay[tid]` | Per-thread FIFO of seqnums pending replay (matching the per-thread MDU instantiation, §1). Bounded by `IQSize`. `reschedule` enqueues; `replay` dequeues all and pushes wakeups. Per-thread scoping makes the tid check in `squash()` (§3.7) implicit — only the seqnum comparison is needed |
 | `state_pendingWakeups` | FIFO of seqnums awaiting push to IQ. Drained at `MDU_WakeupWidth` per cycle. Depth: `max(MaxMemDependents + 2×MaxWidth, 2×MDU_WakeupWidth)` minimum; `IQSize` safe upper bound. Must never overflow (lost wakeup = fatal) |
 
 ### 2.8 StoreSet storeList — `state_storeList[]` (seqnum → ssid CAM)
@@ -147,6 +149,13 @@ Small CAM keyed by seqnum, value = SSID. Used by `issue()` (single-key delete) a
 ### 2.9 Predictor Clear Counter — `state_memOpsPred`
 
 `ceil(log2(store_set_clear_period+1))`-bit saturating counter. Incremented on every `insertStore` (store/atomic dispatch). When it exceeds `store_set_clear_period`, `@update_ff` asserts a global clear: all `state_SSIT[].valid ← 0`, all `state_validLFST[] ← 0`, `state_storeList` cleared. Prevents predictor saturation. May be spread over multiple cycles for large tables to reduce peak current.
+
+### 2.10 Per-Thread Squash Insert FIFO — `state_squashInsertFIFO[tid][]`
+
+FIFO of buffered `insert` / `insertNonSpec` / `insertBarrier` requests for `tid` arriving during an ongoing squash walk (referenced in §3.7 and §6.1 `SQUASH_WALKING` state). Drained (processed as normal inserts) when `mdu_squash_done` is asserted.
+
+- Depth: minimum `MaxWidth` per thread (gem5 spec); recommended `MaxWidth × ceil(IQSize / MDU_SquashWidth)` (worst-case squash duration × dispatch width) for safe operation.
+- Overflow behavior: if the FIFO is full, assert `mdu_insert_full` (§1.3) to stall IQ dispatch.
 
 ---
 
@@ -169,9 +178,9 @@ insert(inst):
     state_dependInsts[entry_idx] ← empty
 
     producing_stores ← []
-    if (inst.is_load or inst.is_atomic) and hasLoadBarrier():
-        producing_stores ← all SNs in loadBarrierSNs        # atomic: load barrier first
-    else if (inst.is_store or inst.is_atomic) and hasStoreBarrier():
+    if inst.is_load and hasLoadBarrier():
+        producing_stores ← all SNs in loadBarrierSNs
+    else if inst.is_store and hasStoreBarrier():
         producing_stores ← all SNs in storeBarrierSNs
     else:
         dep ← checkInst(inst.pc)                            # combinational SSIT+LFST read
@@ -187,11 +196,11 @@ insert(inst):
             # else: drop (overflow). Dependent speculates; LSQ catches violation.
     state_memDeps[entry_idx] ← tracked
     if tracked > 0:
-        inst.clearCanIssue()                                # HW deviation: guard on tracked>0
+        # (no CL action — memDeps > 0 prevents wakeup; IQ select gated by mem_deps_ready)
 
     insertBarrierSN(inst)                                   # adds to barrier sets if barrier
 
-    if inst.is_store or inst.is_atomic:
+    if inst.is_store:
         insertStore(inst.pc, inst.seqnum)                   # buffered LFST + storeList update
 
     # Wakeup at insert (no dep + regs ready)
@@ -225,6 +234,7 @@ insertStore(store_PC, store_SN):
 ```
 insertBarrier(inst):
     entry_idx ← allocate; link to memDepHash + instList
+    state_regsReady[entry_idx] ← 0                  # default at allocation (constructor default; C++ mem_dep_unit.hh:204)
     insertBarrierSN(inst)                  # no-op for non-barriers
     # NO depPred.insertStore — barriers are not StoreSet producers
 
@@ -234,6 +244,8 @@ insertNonSpec(inst):
         insertStore(inst.pc, inst.seqnum)
     # Not woken until nonSpecInstReady()
 ```
+
+> **`regsReady` initialization:** Barriers and non-spec entries default `state_regsReady[idx] ← 0` at allocation (constructor default). They are force-woken via `nonSpecInstReady()` (§3.9), which bypasses the `regsReady` check. The field is never read for these entries, but explicit initialization avoids RTL ambiguity (free-list allocation must reset all fields to defaults).
 
 `insertBarrierSN(inst)` classifies:
 | Instruction | `loadBarrierSNs` | `storeBarrierSNs` |
@@ -274,10 +286,11 @@ wakeDependents(inst):
     for each (dep_sn, dep_idx) in state_dependInsts[idx]:
         # Stale-reference guard (Major fix): verify the dependent is still alive at the same
         # slot — the HW analog of C++ shared_ptr identity (mem_dep_unit.hh:201, cc:273).
-        # If dep_sn is gone from memDepHash, or resolves to a different slot, the entry was
-        # freed and reused → skip (avoids spurious decrement of a new occupant's memDeps).
-        if state_memDepHash[dep_sn] != dep_idx: continue
-        if state_squashed[dep_idx]: continue       # defense-in-depth (now redundant, kept for clarity)
+        # Forward SRAM read of state_seqnum[dep_idx] compared to dep_sn (not a CAM reverse-
+        # lookup — see §2.4). If they differ, the entry was freed and reused → skip (avoids
+        # spurious decrement of a new occupant's memDeps).
+        if state_seqnum[dep_idx] != dep_sn: continue
+        if state_squashed[dep_idx]: continue       # additional safety check (functionally redundant given the atomic squash-commit + stale-reference guard, but kept as defense-in-depth)
         # invariant: state_memDeps[dep_idx] > 0 (decrement-saturate-at-zero as safety net)
         state_memDeps[dep_idx] ← max(state_memDeps[dep_idx] − 1, 0)   # buffered
         if state_memDeps[dep_idx] == 0 and state_regsReady[dep_idx]:
@@ -297,8 +310,8 @@ completed(inst):
 ```
 issue(inst):
     if not inst.is_store: return
-    pending_storeList_remove(inst.seqnum)            # buffered
-    ssid ← state_storeList[inst.seqnum]
+    ssid ← state_storeList[inst.seqnum]              # capture SSID BEFORE invalidating storeList
+    pending_storeList_remove(inst.seqnum)            # buffered; applied at @update_ff
     if state_validLFST[ssid] and state_LFST[ssid] == inst.seqnum:   # C++ store_set.cc:294 — short-circuit on validLFST first
         pending_lfst_invalidate(ssid)                # state_validLFST[ssid] ← 0 next edge
 ```
@@ -345,6 +358,15 @@ Walks `state_instList[tid]` from the tail, removing entries with seqnum > `squas
 
 ```
 squash(squashed_num, tid):
+    # Step 1: Filter replay queue (C++ mem_dep_unit.cc:525-535)
+    # instsToReplay is per-thread (§2.7), so the tid check is implicit; only the
+    # seqnum comparison is needed. A rescheduled-then-squashed entry must be
+    # removed before replay() can dequeue it, otherwise pushWakeup(sn) would
+    # assert against a seqnum already erased from memDepHash.
+    for each sn in state_instsToReplay[tid]:
+        if sn > squashed_num:
+            state_instsToReplay[tid].drop(sn)       # buffered
+    # Step 2: Walk instList (existing pseudo-code)
     for each entry walked (seqnum > squashed_num):
         state_loadBarrierSNs.erase(seqnum)
         state_storeBarrierSNs.erase(seqnum)
@@ -357,20 +379,36 @@ squash(squashed_num, tid):
     assert mdu_squash_done for one cycle
 ```
 
+`depPred.squash(squashed_num, tid)` — StoreSet squash algorithm (cleaner than C++ `store_set.cc:300–328`; the C++ cross-thread model has a latent infinite-loop bug when `LFST[idx] <= squashed_num` but `store_list_it->first > squashed_num` — unreachable in this per-thread CL model, and the algorithm below always erases entries with `sn > squashed_num`, eliminating the bug):
+```
+depPred.squash(squashed_num, tid):
+    # Walk storeList in descending seqnum order (youngest first).
+    # storeList is a CAM keyed by seqnum, sorted youngest-first.
+    for each (sn, ssid) in state_storeList where sn > squashed_num:
+        state_storeList.erase(sn)                    # buffered
+        if state_validLFST[ssid] and state_LFST[ssid] > squashed_num:
+            pending_lfst_invalidate(ssid)            # state_validLFST[ssid] ← 0 next edge
+    # Stop at first entry with sn <= squashed_num (entries are sorted).
+```
+The LFST invalidation condition `state_LFST[ssid] > squashed_num` matches C++ `store_set.cc:317`.
+
 Key invariants:
 - Squashed entries are **not** removed from producers' `dependInsts`; `wakeDependents` skips them via the `!squashed` guard.
 - New `insert_*` for `tid` received during an ongoing walk are **buffered** in a per-thread insert FIFO until `mdu_squash_done` (prevents chaining onto entries about to be removed).
 - `completeInst` / `regsReady` / `violation` for `tid` during the walk are processed normally; the `!squashed` guard and `memDepHash` valid-bit check handle entries already walked.
+- `issue` for non-squashed stores (sn ≤ squashed_num): processed normally (storeList/LFST updates are per-entry, no interaction with the squash walk, which only touches entries with sn > squashed_num).
+- `reschedule(sn)` for `tid`: if sn > squashed_num, drop (dead seqnum — would be filtered by Critical #1 fix at next squash, but dropping early avoids polluting `instsToReplay`). Otherwise enqueue normally.
+- `replay()`: processed normally. With Critical #1 fix applied at squash entry, `instsToReplay[tid]` contains no stale entries for the squashed thread.
 
 ### 3.8 `reschedule(seqnum)` / `replay()`
 
 ```
 reschedule(seqnum):                # cache/TLB miss re-execution
-    state_instsToReplay.enqueue(seqnum)       # buffered; NOT woken
+    state_instsToReplay[tid].enqueue(seqnum)       # buffered; NOT woken (per-thread, §2.7)
 
 replay():
-    while state_instsToReplay not empty:
-        sn ← state_instsToReplay.dequeue()
+    while state_instsToReplay[tid] not empty:
+        sn ← state_instsToReplay[tid].dequeue()
         pushWakeup(sn)                        # bypasses regsReady + memDeps==0 check
 ```
 
@@ -461,7 +499,7 @@ Up to `MaxWidth` inserts per cycle (matches dispatch width). Each insert needs o
 
 ### 4.5 Squash Bandwidth
 
-Up to `MDU_SquashWidth` entries removed per cycle. If squashed entries exceed this, the walk spans multiple cycles (Section 6). `mdu_squash_done` is asserted in the cycle after the last batch is processed (same cycle as `mdu_squash_valid` for single-cycle squash). Other threads' processing continues normally during a multi-cycle walk (per-thread isolation).
+Up to `MDU_SquashWidth` entries removed per cycle. If squashed entries exceed this, the walk spans multiple cycles (Section 6). `mdu_squash_done` is asserted in the same cycle as the last batch of entries is walked and `depPred.squash()` completes (combinational assertion, registered as a 1-cycle pulse at `@update_ff`). For a single-cycle squash, this is the same cycle as `mdu_squash_valid`. Other threads' processing continues normally during a multi-cycle walk (per-thread isolation).
 
 ---
 
@@ -561,6 +599,8 @@ A new squash for the same thread during the walk replaces the current point if *
 | Free-list | full (all entries available) |
 
 `takeOverFrom()` (context switch / SMT mode change): clear barrier SNs + `depPred.clear()` (SSIT, LFST, storeList). `memDepHash` / `instList` should already be empty from a preceding squash.
+
+> **Sideband signal:** `takeOverFrom()` is a **sideband reset signal** (not a per-cycle `CalleeIfcCL` method), invoked on SMT context switch / takeover (C++ `mem_dep_unit.hh:118`, `cc:144–151`). It clears `state_loadBarrierSNs`, `state_storeBarrierSNs`, and triggers `depPred.clear()` (invalidates all SSIT, LFST, storeList). Modeling it as a `CalleeIfcCL` method would imply a per-cycle `rdy()` check that is unnecessary for a rare sideband event. `memDepHash` / `instList` should already be empty from a preceding squash, so no entry-pool walk is required.
 
 ---
 

@@ -36,9 +36,9 @@ Combinational read. Returns the current `state_*[index]` value in the same cycle
 | `phys_reg_id.classValue()` | RegClassWidth (3) | in | Register class selector (see §3.2) — selects SRAM array |
 | `phys_reg_id.index()` | log2(NumPhysRegsPerClass) | in | Per-class SRAM row index |
 | return value | DataWidth[class] | out | Stored data; for scalar classes (Int, Float, VecElem, CC) = `RegVal` width; for wide classes (Vec, VecPred, Mat) = `MaxDataWidth` |
-| `rf_read_ready` (optional) | 1 | PhysRegFile → Caller | Combinational backpressure: asserted when all valid read requests can be serviced by per-class read ports this cycle. Default: tied to 1 (the IQ structurally prevents port overflow). |
+| `rf_read_ready` (optional) | 1 | PhysRegFile → Caller | Combinational backpressure: asserted when all valid read requests can be serviced by per-class read ports this cycle. **Default configuration: omitted (tied to 1).** The IQ structurally prevents port overflow (§5.4), so backpressure is never exercised in normal operation. |
 
-**Read port budget per class:** `ReadPorts[class]` simultaneous combinational reads. Requests exceeding the per-class port budget are rejected (`rf_read_ready` deasserted) — but the IQ must structurally prevent this; backpressure is a safety net, not a normal flow-control mechanism.
+**Read port budget per class:** `ReadPorts[class]` simultaneous combinational reads. **When the optional `rf_read_ready` safety-net signal is implemented**, requests exceeding the per-class port budget cause `rf_read_ready` to deassert and excess reads are rejected (re-issued next cycle). In the default CL model (no safety net), exceeding the budget is a fatal invariant violation prevented structurally by the IQ.
 
 **Wide register reads (Vec, VecPred, Mat):** For CL modeling, the read method returns the full wide value in one call (`MaxDataWidth`-wide return). A HW implementation may decompose this into a multi-beat protocol (see gem5 spec §2.3); the CL model abstracts this as a single-cycle wide read. The CL-wide-read assumption is valid because the IQ must anyway stall dependent instructions until the full operand is assembled.
 
@@ -48,7 +48,7 @@ Registered write. The method buffers the write into `pending_*` (Layer 1); `@upd
 
 | Signal / Method Arg | Width | Direction | Description |
 |---------------------|-------|-----------|-------------|
-| `writeReg(phys_reg_id, value)` | — | Caller → PhysRegFile | `CalleeIfcCL` method. Buffers a write to `pending_*` for commit by `@update_ff` at the next clock edge. |
+| `writeReg_<w>(phys_reg_id, value)` for `w = 0 .. WritePorts[class]-1` | — | Caller → PhysRegFile | Per-port `CalleeIfcCL` methods. Each `writeReg_<w>` is hardwired to pending slot `w` (fixed port mapping); no runtime slot parameter. Buffers a write to `pending_*[cls][w]` for commit by `@update_ff` at the next clock edge. |
 | `phys_reg_id.classValue()` | RegClassWidth (3) | in | Register class selector — selects SRAM array |
 | `phys_reg_id.index()` | log2(NumPhysRegsPerClass) | in | Per-class SRAM row index |
 | `value` | DataWidth[class] | in | Data to write |
@@ -72,7 +72,7 @@ Misc register data is stored in a **separate CSR file**, not in the PhysRegFile.
 
 ### 3.1 Per-Class SRAM Arrays
 
-Each renameable register class has a dedicated SRAM array modeled as a PyMTL3 `Wire`/list of `Bits`. Reads see `state_*` directly; writes are latched into `pending_*` and committed by `@update_ff`.
+Each renameable register class has a dedicated SRAM array modeled as a **Python list of `Bits`** (stateful storage; written by `@update_ff` from `pending_*`, read combinationally by `readReg`). Reads see `state_*` directly; writes are latched into `pending_*` and committed by `@update_ff`.
 
 | Class | `classValue()` | SRAM Array (`state_*`) | Pending Buffer (`pending_*`) | Data Width | Capacity |
 |-------|:---:|--------------------------|------------------------------|------------|----------|
@@ -85,7 +85,7 @@ Each renameable register class has a dedicated SRAM array modeled as a PyMTL3 `W
 | Condition-code | 6 | `state_cc[N_cc]` | `pending_cc[WritePorts_CC]` | `CCDataWidth` | `NumPhysCCRegs` (may be 0 for RISC-V) |
 | Miscellaneous | 7 | **none** | **none** | N/A | No data SRAM — CSR file lives elsewhere |
 
-**Classes with `NumPhysRegs = 0`** (e.g., `NumPhysCCRegs = 0` for RISC-V): the corresponding `state_*` array, `pending_*` buffer, and read/write interfaces are **not instantiated**. The flat-index range for that class is still reserved (length 0) so the Scoreboard bit-vector layout remains consistent.
+**Classes with `NumPhysRegs = 0`** (e.g., `NumPhysCCRegs = 0` for RISC-V): the corresponding `state_*` array, `pending_*` buffer, and read/write interfaces are **not instantiated**. When `NumPhysCCRegs = 0` (e.g., RISC-V), the CC class contributes **no entries** to the flat-index space and no SRAM is instantiated. The class ordering is preserved; no bits are allocated.
 
 **CC register class handling (gem5 cross-reference):** The condition-code class is a separate scalar array (`ccRegFile` at `regfile.hh:99`), accessed through the same `classValue()`/`index()` dispatch as the other classes. CC writes go through the scalar `setReg(phys_reg, RegVal)` overload (`regfile.hh:286-287` `ccRegFile.reg(idx) = val`) and always write full-width — `getWritableReg` (`regfile.hh:244-260`) is **not** used for CC. The CL model treats CC identically to Int/Float/VecElem: a scalar `state_cc[]` array, full-width `writeReg`, no `byte_enable`. When `NumPhysCCRegs = 0` (RISC-V), the entire CC array, pending buffer, and ports are omitted as noted above.
 
@@ -142,7 +142,7 @@ Each `pending_*` buffer is a small array of `WritePorts[class]` entries, one per
 | `valid` | 1 | Write pending for this cycle |
 | `index` | log2(NumPhysRegs[class]) | Target SRAM row |
 | `data` | DataWidth[class] | Data to commit |
-| `byte_enable` (wide only) | DataWidth[class]/8 | Per-byte strobe |
+| `byte_enable` (wide classes only; stored uniformly) | MaxDataWidth/8 | Per-byte strobe. Matches the §2.2 write-bus width; scalar classes store `ALL_ONES` and the upper bits are ignored at commit (the commit loop iterates only `DataWidth[cls]/8` bytes — §4.3 line 221). |
 
 The `@update_ff` block iterates over all valid `pending_*` entries and writes them to `state_*[index]`. Same-index conflicts within a single cycle are prevented by the Writeback stage invariant (§2.2); the CL model assumes at most one write per SRAM row per cycle.
 
@@ -155,6 +155,8 @@ The `@update_ff` block iterates over all valid `pending_*` entries and writes th
 **Description:** Combinational read of a physical register value. Invoked by Issue/Execute Phase A for each source operand.
 
 **Trigger:** Caller (IQ/Execute) invokes the `readReg` CalleeIfcCL method.
+
+**Conditional omission:** The `CCReg` case is present only when `NumPhysCCRegs > 0`. When `NumPhysCCRegs = 0` (e.g., RISC-V), the `state_cc`/`pending_cc` arrays and the CC case in the dispatch switch are not instantiated (see §3.1). The same applies to any class with `NumPhysRegs[class] = 0`.
 
 **Pseudo-code:**
 ```
@@ -181,20 +183,21 @@ def readReg(phys_reg_id):
 
 **Description:** Buffers a write for commit at the next clock edge. Invoked by Writeback Phase C for each destination register.
 
-**Trigger:** Caller (Writeback) invokes the `writeReg` CalleeIfcCL method.
+**Trigger:** Caller (Writeback) invokes the `writeReg_<w>` CalleeIfcCL method for the destination register's writeback slot `w` (one method per port; no runtime slot parameter).
 
 **Pseudo-code:**
 ```
-def writeReg(phys_reg_id, value, byte_enable=ALL_ONES):
+# Per-class, per-port method: writeReg_<w>(phys_reg_id, value, byte_enable=ALL_ONES)
+# w is the port index, fixed at construction; no runtime slot parameter.
+# Fixed port mapping: writeback slot w ↔ pending slot w (no runtime arbitration;
+# the Writeback stage structurally guarantees ≤ WritePorts[class] writes/cycle)
+def writeReg_w(phys_reg_id, value, byte_enable=ALL_ONES):   # w ∈ [0, WritePorts[class])
     cls = phys_reg_id.classValue()
     idx = phys_reg_id.index()
-    # Fixed port mapping: writeback slot w → pending slot w (no runtime arbitration;
-    # the Writeback stage structurally guarantees ≤ WritePorts[class] writes/cycle)
-    slot = w
-    pending_*[cls][slot].valid      = 1
-    pending_*[cls][slot].index      = idx
-    pending_*[cls][slot].data       = value
-    pending_*[cls][slot].byte_enable= byte_enable    # wide classes only
+    pending_*[cls][w].valid       = 1
+    pending_*[cls][w].index       = idx
+    pending_*[cls][w].data        = value
+    pending_*[cls][w].byte_enable = byte_enable   # stored for all classes; meaningful only for wide classes (scalars write ALL_ONES, ignored at commit — §4.3)
 ```
 
 **Pending-slot allocation policy:** Fixed port mapping (writeback slot `w` ↔ pending slot `w`). The CL model assumes no port oversubscription (§2.2); runtime arbitration is unnecessary. This maps directly to a fixed wiring of writeback slots to SRAM write ports and is consistent with the structural-prevention approach in §5.4.
@@ -207,6 +210,8 @@ def writeReg(phys_reg_id, value, byte_enable=ALL_ONES):
 ### 4.3 Commit (`@update_ff`, Layer 5)
 
 **Description:** Commit all valid `pending_*` writes to the `state_*` SRAM at the clock edge. Runs **before** `@update_once` per PyMTL3 CL semantics.
+
+**Conditional omission:** The `CCReg` case is present only when `NumPhysCCRegs > 0`. When `NumPhysCCRegs = 0` (e.g., RISC-V), the `state_cc`/`pending_cc` arrays and the CC case in the dispatch switch are not instantiated (see §3.1). The same applies to any class with `NumPhysRegs[class] = 0`.
 
 **Pseudo-code:**
 ```
@@ -394,7 +399,7 @@ CSR-reading instructions (e.g., `CSRRS`) do **not** read from the PhysRegFile. T
 | `WIDE_REGISTER_MODE` | `WIDE_BUS` (CL) | CL abstracts wide read/write as single-cycle. HW may use `MULTI_BEAT` or `DEDICATED_PORT`; see gem5 spec §2.3 |
 | `MaxThreads` | 1 | Not used by PhysRegFile logic (thread-agnostic — see §1, §3.2); listed for parameter-table completeness. A multi-threaded CL model would share this PhysRegFile unchanged but must revisit write-port oversubscription prevention. |
 | `RF_BACKPRESSURE_MODE` | `SINGLE_BIT` | Single `rf_read_ready` signal (default); see §2.1 |
-| `RF_DEDUP_READS` | `TRUE` | Two source operands reading the same `(cls, idx)` share one SRAM read port |
+| `RF_DEDUP_READS` | `TRUE` | Two source operands reading the same `(cls, idx)` share one SRAM read port. **(Dedup is performed by the IQ select logic, not by the PhysRegFile; listed here for parameter-table completeness because it affects effective read-port pressure.)** |
 
 ---
 
