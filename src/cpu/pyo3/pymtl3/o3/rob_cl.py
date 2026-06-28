@@ -1,20 +1,20 @@
-"""ROBCL — Reorder Buffer (CL implementation).
+"""ROBCL -- Reorder Buffer (CL implementation).
 
 Spec reference: ROB_Block_Spec.md Sections 1-7.
 
 Tracks in-flight instructions in program order. Accepts inserts from
 Rename, completion updates from Writeback, and commit/squash commands
 from Commit. Supports SMT sharing policies (Dynamic, Partitioned,
-Threshold) and squash recovery walk.
+Threshold) and squash recovery walk (ADR 0005: 3-phase forward replay).
 
 5-Layer CL Pattern:
   Layer 1: CalleeIfcCL methods (rob_insert, rob_commit, rob_wb_update,
-           rob_squash_walk) — read state_*, write pending_*, return
+           rob_squash_walk) -- read state_*, write pending_*, return
            combinational responses.
-  Layer 4: @update_once (up_rob) — copy state_* → next_*, process
+  Layer 4: @update_once (up_rob) -- copy state_* -> next_*, process
            pending_* in priority order, clear pending_*.
-  Layer 5: @update_ff (up_rob_ff) — reset initializes state; else
-           commit next_* → state_*.
+  Layer 5: @update_ff (up_rob_ff) -- reset initializes state; else
+           commit next_* -> state_*.
 
 Constraint U(up_rob) < U(up_rob_ff) ensures 1-cycle latency: pending
 operations are processed in up_rob and committed to state in the same
@@ -47,20 +47,21 @@ from .params import O3Params as P
 
 
 # ---------------------------------------------------------------------------
-# ROBEntry — internal entry format (spec Section 2.2)
+# ROBEntry -- internal entry format (spec Section 2.2)
 # ---------------------------------------------------------------------------
 
 class ROBEntry:
     """A single ROB entry (spec Section 2.2).
 
     Fields written by Rename are stable from allocation; fields written
-    by WB update when execution completes.
+    by WB update when execution completes. ADR 0005: ``prev_phys_reg``
+    removed; ``allocated_new`` flag added per destination.
     """
 
     __slots__ = (
         "seqnum", "tid", "pc", "is_squashed", "is_executed",
         "can_commit", "fault", "num_dests", "flat_dest_reg",
-        "phys_dest_reg", "prev_phys_reg", "is_store",
+        "phys_dest_reg", "allocated_new", "is_store",
         "serialize_after", "num_misc_dests", "dest_misc_reg_idx",
         "dest_misc_reg_val",
     )
@@ -76,7 +77,7 @@ class ROBEntry:
         self.num_dests = 0
         self.flat_dest_reg = [RegId() for _ in range(P.MaxDestRegs)]
         self.phys_dest_reg = [PhysRegId() for _ in range(P.MaxDestRegs)]
-        self.prev_phys_reg = [PhysRegId() for _ in range(P.MaxDestRegs)]
+        self.allocated_new = [False] * P.MaxDestRegs
         self.is_store = False
         self.serialize_after = False
         self.num_misc_dests = 0
@@ -94,7 +95,7 @@ def _make_entry():
 # ---------------------------------------------------------------------------
 
 class ROBCL(Component):
-    """Reorder Buffer — Cycle-Level component.
+    """Reorder Buffer -- Cycle-Level component.
 
     Spec reference: ROB_Block_Spec.md Sections 1-7.
 
@@ -102,13 +103,13 @@ class ROBCL(Component):
       - _state_* is only written by @update_ff (up_rob_ff)
       - _pending_* is written by CalleeIfcCL methods, consumed/cleared
         by @update_once (up_rob)
-      - _next_* is written by @update_once, committed by @update_ff
     """
 
     def construct(s, cfg_rob_size=P.ROBSize, cfg_max_threads=P.MaxThreads,
                   cfg_insert_width=P.InsertWidth, cfg_commit_width=P.commitWidth,
                   cfg_squash_width=P.SquashWidth, cfg_rob_policy=P.robPolicy,
-                  cfg_smt_rob_threshold=P.smtROBThreshold):
+                  cfg_smt_rob_threshold=P.smtROBThreshold,
+                  cfg_num_checkpoints=P.MaxCheckpoints):
 
         # ------------------------------------------------------------------
         # Config parameters (s._cfg_*)
@@ -121,6 +122,7 @@ class ROBCL(Component):
         s._cfg_squash_width = cfg_squash_width
         s._cfg_rob_policy = cfg_rob_policy
         s._cfg_smt_rob_threshold = cfg_smt_rob_threshold
+        s._cfg_num_checkpoints = cfg_num_checkpoints
         # cfg_ aliases for P.* constants (fv-strict range bound recognition)
         s._cfg_max_dest_regs = P.MaxDestRegs
         s._cfg_max_misc_regs = P.MaxMiscRegs
@@ -134,18 +136,9 @@ class ROBCL(Component):
         else:
             s._cfg_partition_size = cfg_rob_size
 
-        RSIZE = cfg_rob_size
-        NT = cfg_max_threads
-        IW = cfg_insert_width
-        CW = cfg_commit_width
-        SW = cfg_squash_width
-
-        # cl_check: const_func
-        def _make_entry_list():
-            result = [None] * s._cfg_rob_size
-            for i in range(s._cfg_rob_size):
-                result[i] = _make_entry()
-            return result
+        # ------------------------------------------------------------------
+        # const_func helpers (used for construct init and @update_ff reset)
+        # ------------------------------------------------------------------
 
         # cl_check: const_func
         def _make_max_entries():
@@ -165,12 +158,20 @@ class ROBCL(Component):
             return result
 
         # cl_check: const_func
-        def _make_empty_head():
+        def _make_entry_list():
+            result = [None] * s._cfg_rob_size
+            for i in range(s._cfg_rob_size):
+                result[i] = ROBEntry()
+            return result
+
+        # cl_check: const_func
+        def _make_empty_head_inst():
             return ROBHeadInst()
 
         # ------------------------------------------------------------------
-        # State variables (s._state_* — written only by @update_ff)
+        # State variables (s._state_* -- written only by @update_ff)
         # Spec Section 2.1: per-thread circular ring buffer
+        # ADR 0005: walk state split into replay (Phase 2) + free (Phase 3)
         # ------------------------------------------------------------------
 
         s._state_head_ptr = [0] * s._cfg_max_threads
@@ -178,17 +179,23 @@ class ROBCL(Component):
         s._state_count = [0] * s._cfg_max_threads
         s._state_max_entries = _make_max_entries()
         s._state_youngest_seqnum = [0] * s._cfg_max_threads
-        s._state_rob_status = [0] * s._cfg_max_threads      # 0=Idle, 1=Running, 2=ROBSquashing
+        s._state_rob_status = [0] * s._cfg_max_threads
         s._state_done_squashing = [True] * s._cfg_max_threads
         s._state_squashed_seqnum = [0] * s._cfg_max_threads
         s._state_squash_it = [0] * s._cfg_max_threads
-        s._state_walk_ptr = [0] * s._cfg_max_threads
-        s._state_walk_active = [False] * s._cfg_max_threads
+        s._state_replay_walk_in_progress = [False] * s._cfg_max_threads
+        s._state_free_walk_in_progress = [False] * s._cfg_max_threads
+        s._state_replay_walk_ptr = [0] * s._cfg_max_threads
+        s._state_free_walk_ptr = [0] * s._cfg_max_threads
+        s._state_ckpt_seqnum = [0] * s._cfg_max_threads
+        s._state_ckpt_slot_index = [0] * s._cfg_max_threads
+        s._state_ckpt_save_seqnum = [0] * s._cfg_max_threads
+        s._state_ckpt_restore_seqnum = [0] * s._cfg_max_threads
         s._state_rob_entries = _make_entry_list()
         s._state_entries_changed = [False] * s._cfg_max_threads
 
         # ------------------------------------------------------------------
-        # Next variables (s._next_* — written by @update_once)
+        # Next variables (s._next_* -- written by @update_once)
         # ------------------------------------------------------------------
 
         s._next_head_ptr = [0] * s._cfg_max_threads
@@ -200,21 +207,30 @@ class ROBCL(Component):
         s._next_done_squashing = [True] * s._cfg_max_threads
         s._next_squashed_seqnum = [0] * s._cfg_max_threads
         s._next_squash_it = [0] * s._cfg_max_threads
-        s._next_walk_ptr = [0] * s._cfg_max_threads
-        s._next_walk_active = [False] * s._cfg_max_threads
+        s._next_replay_walk_in_progress = [False] * s._cfg_max_threads
+        s._next_free_walk_in_progress = [False] * s._cfg_max_threads
+        s._next_replay_walk_ptr = [0] * s._cfg_max_threads
+        s._next_free_walk_ptr = [0] * s._cfg_max_threads
+        s._next_ckpt_seqnum = [0] * s._cfg_max_threads
+        s._next_ckpt_slot_index = [0] * s._cfg_max_threads
+        s._next_ckpt_save_seqnum = [0] * s._cfg_max_threads
+        s._next_ckpt_restore_seqnum = [0] * s._cfg_max_threads
         s._next_rob_entries = _make_entry_list()
         s._next_entries_changed = [False] * s._cfg_max_threads
 
         # ------------------------------------------------------------------
-        # Pending variables (s._pending_* — written by CalleeIfcCL,
+        # Pending variables (s._pending_* -- written by CalleeIfcCL,
         # consumed/cleared by @update_once)
+        # ADR 0005: two independent pending vars for Phase 2 (replay) and
+        # Phase 3 (free) walks. Each has exactly one writer (rob_squash_walk).
         # ------------------------------------------------------------------
 
-        s._pending_insert_req = None     # RenameROBInsertReq
-        s._pending_commit_req = None     # CommitToROBReq
-        s._pending_wb_update = None       # WBToROBUpdate
-        # Combined walk pending state: None or [req, walk_ptr, active, done, abort]
-        s._pending_walk = None
+        s._pending_insert_req = None
+        s._pending_commit_req = None
+        s._pending_wb_update = None
+        # Each entry: [req, walk_ptr, in_progress, done, abort]
+        s._pending_replay_walk = None
+        s._pending_free_walk = None
 
         # ------------------------------------------------------------------
         # Pre-allocated response objects (reused across calls)
@@ -230,7 +246,7 @@ class ROBCL(Component):
         # ==================================================================
 
         # ------------------------------------------------------------------
-        # rob_insert — Spec Section 3.1: Insert (Rename)
+        # rob_insert -- Spec Section 3.1: Insert (Rename)
         # ------------------------------------------------------------------
 
         def _rob_insert_method(req):
@@ -242,7 +258,6 @@ class ROBCL(Component):
             resp = s._pre_insert_resp
             tid = req.rob_insert_thread
 
-            # Reset response fields (resize per-thread arrays to NT)
             for i in range(s._cfg_insert_width):
                 resp.rob_insert_ack[i] = False
             resp.rob_is_full_per_thread = [False] * s._cfg_max_threads
@@ -255,17 +270,14 @@ class ROBCL(Component):
                 resp.rob_is_full = True
                 return resp
 
-            # Track virtual counts for ack computation (spec Section 3.1)
             virtual_counts = list(s._state_count)
 
-            # Process each valid slot (spec Section 3.1)
             for i in range(s._cfg_insert_width):
                 if req.rob_insert_req_valid[i]:
                     inst = req.rob_insert_inst[i]
                     if inst is None:
                         resp.rob_insert_ack[i] = False
                         continue
-                    # Check full condition (spec Section 2.1)
                     full = s._is_full(virtual_counts, tid)
                     if full:
                         resp.rob_insert_ack[i] = False
@@ -273,18 +285,15 @@ class ROBCL(Component):
                         resp.rob_insert_ack[i] = True
                         virtual_counts[tid] += 1
 
-            # Compute free entries and full/empty for insert thread
             free = s._free_entries(virtual_counts, tid)
             resp.rob_free_entries = free
             resp.rob_is_full = s._is_full(virtual_counts, tid)
             resp.rob_is_empty = (virtual_counts[tid] == 0)
 
-            # Per-thread full/empty
             for t in range(s._cfg_max_threads):
                 resp.rob_is_full_per_thread[t] = s._is_full(virtual_counts, t)
                 resp.rob_is_empty_per_thread[t] = (virtual_counts[t] == 0)
 
-            # Buffer request for @update_once
             s._pending_insert_req = req
             return resp
 
@@ -295,7 +304,7 @@ class ROBCL(Component):
         )
 
         # ------------------------------------------------------------------
-        # rob_commit — Spec Section 3.2/3.4/3.5/3.7/3.8: Commit operations
+        # rob_commit -- Spec Section 3.2/3.4/3.5/3.7/3.8: Commit operations
         # ------------------------------------------------------------------
 
         def _rob_commit_method(req):
@@ -306,7 +315,6 @@ class ROBCL(Component):
             """
             resp = s._pre_commit_resp
 
-            # Reset response fields (resize per-thread arrays to NT)
             resp.rob_head_ready = False
             resp.rob_head_valid = False
             resp.rob_retire_ack = False
@@ -322,7 +330,6 @@ class ROBCL(Component):
             resp.rob_entries_changed = [False] * s._cfg_max_threads
             resp.rob_youngest_seqnum = [0] * s._cfg_max_threads
 
-            # Per-thread signals (spec Section 1.6)
             for t in range(s._cfg_max_threads):
                 cnt = s._state_count[t]
                 resp.rob_head_valid_per_thread[t] = (cnt > 0)
@@ -342,14 +349,12 @@ class ROBCL(Component):
                 resp.rob_entries_changed[t] = s._state_entries_changed[t]
                 resp.rob_youngest_seqnum[t] = s._state_youngest_seqnum[t]
 
-            # OR-reduction of head_ready (spec Section 1.6)
             can_commit_any = False
             for t in range(s._cfg_max_threads):
                 if resp.rob_head_ready_per_thread[t]:
                     can_commit_any = True
             resp.rob_can_commit = can_commit_any
 
-            # Head read (spec Section 3.2)
             if req.rob_read_head_req:
                 tid = req.rob_read_head_thread
                 if tid < s._cfg_max_threads and s._state_count[tid] > 0:
@@ -363,7 +368,6 @@ class ROBCL(Component):
                     resp.rob_head_valid = True
                     resp.rob_head_ready = entry.can_commit
 
-            # Retire (spec Section 3.2) — combinational count
             if req.rob_retire_req:
                 tid = req.rob_retire_thread
                 limit = min(req.rob_retire_count, s._cfg_commit_width)
@@ -390,14 +394,12 @@ class ROBCL(Component):
                 resp.rob_retire_ack = True
                 resp.rob_retire_count_actual = retired
 
-            # Squash (spec Section 3.5)
             if req.rob_squash_req:
                 tid = req.rob_squash_thread
                 resp.rob_squash_ack = True
                 if tid < s._cfg_max_threads and s._state_count[tid] == 0:
                     resp.rob_squash_done[tid] = True
 
-            # Find by seqnum (spec Section 3.7)
             if req.rob_find_req:
                 tid = req.rob_find_thread
                 target = req.rob_find_seqnum
@@ -418,13 +420,11 @@ class ROBCL(Component):
                             found = True
                             break
                 if not found:
-                    resp.rob_find_inst = _make_empty_head()
+                    resp.rob_find_inst = _make_empty_head_inst()
 
-            # Clear can_commit ack (spec Section 3.4)
             if req.rob_clear_can_commit_req:
                 resp.rob_clear_can_commit_ack = True
 
-            # Buffer request for @update_once
             s._pending_commit_req = req
             return resp
 
@@ -435,7 +435,7 @@ class ROBCL(Component):
         )
 
         # ------------------------------------------------------------------
-        # rob_wb_update — Spec Section 3.3: WB Update
+        # rob_wb_update -- Spec Section 3.3: WB Update
         # ------------------------------------------------------------------
 
         def _rob_wb_update_method(req):
@@ -449,129 +449,255 @@ class ROBCL(Component):
         )
 
         # ------------------------------------------------------------------
-        # rob_squash_walk — Spec Section 3.6: Squash Recovery Walk
+        # rob_squash_walk -- Spec Section 3.6: 3-Phase Forward Replay (ADR 0005)
+        #
+        # Phase 2 (forward replay): ckpt_seqnum < seqnum <= SQ, oldest->youngest
+        # Phase 3 (free collection): seqnum > SQ, youngest->oldest (default)
+        # Both proceed simultaneously at CL (Pure Pending-Process Pattern).
+        # cmt_fip_full stalls Phase 3 only; Phase 2 is NOT FIP-limited.
         # ------------------------------------------------------------------
 
         def _rob_squash_walk_method(req):
-            """Process squash recovery walk (spec Section 3.6).
+            """Process squash recovery walk (spec Section 3.6, ADR 0005).
 
-            Streaming response from youngest to oldest. Produces up to
-            SquashWidth beats per cycle. done asserted with last beat.
-            abort pulses when new walk supersedes active walk.
+            Two simultaneous walks over disjoint entry regions:
+              Phase 2 (replay): ckpt_seqnum < seqnum <= SQ, oldest->youngest
+              Phase 3 (free):   seqnum > SQ, youngest->oldest
+            Beats [0..N2-1] from Phase 2, [N2..N2+N3-1] from Phase 3.
             """
             resp = s._pre_walk_resp
             tid = req.rob_squash_walk_thread
-
-            # cmt_fip_full stall (ADR 0002, Spec Section 1.4/3.6):
-            # Hold walk_ptr and walk_valid[] stable — do not advance.
-            if (req.cmt_fip_full and not req.rob_squash_walk_req
-                    and tid < s._cfg_max_threads
-                    and s._state_walk_active[tid]):
-                # Return previous beat unchanged (resp retains last values)
-                s._pending_walk = [req, s._state_walk_ptr[tid],
-                                   True, False, False]
-                return resp
 
             # Reset response fields
             for i in range(s._cfg_squash_width):
                 resp.rob_squash_walk_valid[i] = False
                 resp.rob_squash_walk_seqnum[i] = 0
                 resp.rob_squash_walk_num_dests[i] = 0
-            resp.rob_squash_walk_done = False
+            resp.rob_replay_walk_done = False
+            resp.rob_free_walk_done = False
             resp.rob_squash_walk_abort = False
 
             if tid >= s._cfg_max_threads:
-                s._pending_walk = [req, 0, False, True, False]
-                resp.rob_squash_walk_done = True
+                s._pending_replay_walk = [req, 0, False, True, False]
+                s._pending_free_walk = [req, 0, False, True, False]
+                resp.rob_replay_walk_done = True
+                resp.rob_free_walk_done = True
                 return resp
 
-            start_seqnum = req.rob_squash_walk_start_seqnum
+            SQ = req.rob_squash_walk_start_seqnum
+            ckpt_seqnum = req.rob_squash_walk_ckpt_seqnum
             abort = False
 
-            # Determine walk start position
             if req.rob_squash_walk_req:
                 # New walk request
-                if s._state_walk_active[tid]:
+                if (s._state_replay_walk_in_progress[tid]
+                        or s._state_free_walk_in_progress[tid]):
                     abort = True
                     resp.rob_squash_walk_abort = True
 
+                # Empty-ROB fast path (spec Section 3.6, M3)
                 if s._state_count[tid] == 0:
-                    # Empty ROB fast path
-                    resp.rob_squash_walk_done = True
-                    s._pending_walk = [req, 0, False, True, abort]
+                    resp.rob_replay_walk_done = True
+                    resp.rob_free_walk_done = True
+                    s._pending_replay_walk = [req, 0, False, True, abort]
+                    s._pending_free_walk = [req, 0, False, True, abort]
                     return resp
 
-                # Initialize walk_ptr at youngest entry (tail - 1)
                 max_e = s._state_max_entries[tid]
+
+                # Phase 2 start: scan from head for first entry with
+                # seqnum > ckpt_seqnum (oldest surviving entry)
+                replay_ptr = s._state_head_ptr[tid]
+                replay_start_found = False
+                for i in range(s._cfg_rob_size):
+                    if i >= s._state_count[tid]:
+                        break
+                    lp = s._state_head_ptr[tid] + i
+                    if max_e > 0:
+                        lp = lp % max_e
+                    phys_idx = s._phys_index(tid, lp)
+                    entry = s._state_rob_entries[phys_idx]
+                    if entry.seqnum > ckpt_seqnum:
+                        replay_ptr = lp
+                        replay_start_found = True
+                        break
+
+                # Phase 3 start: youngest entry (tail - 1)
                 tail = s._state_tail_ptr[tid]
                 if max_e > 0:
-                    walk_ptr = (tail - 1) % max_e
+                    free_ptr = (tail - 1) % max_e
                 else:
-                    walk_ptr = 0
-            elif s._state_walk_active[tid]:
-                # Continue active walk
-                walk_ptr = s._state_walk_ptr[tid]
-            else:
-                # No active walk and no new request
-                s._pending_walk = [req, 0, False, True, False]
+                    free_ptr = 0
+
+                if abort:
+                    # Abort cycle: re-initialize pointers, no beats
+                    s._pending_replay_walk = [req, replay_ptr, True, False, abort]
+                    s._pending_free_walk = [req, free_ptr, True, False, abort]
+                    return resp
+
+                # Produce beats for both phases
+                replay_done = not replay_start_found
+                free_done = False
+
+                # Check if Phase 3 is already done (youngest <= SQ)
+                if s._state_count[tid] > 0:
+                    phys_idx = s._phys_index(tid, free_ptr)
+                    entry = s._state_rob_entries[phys_idx]
+                    if entry.seqnum <= SQ:
+                        free_done = True
+                else:
+                    free_done = True
+
+                beat_idx = 0
+
+                # Phase 2 beats (oldest->youngest, NOT FIP-limited)
+                for i in range(s._cfg_squash_width):
+                    if replay_done:
+                        break
+                    phys_idx = s._phys_index(tid, replay_ptr)
+                    entry = s._state_rob_entries[phys_idx]
+                    if entry.seqnum > SQ:
+                        replay_done = True
+                        break
+                    resp.rob_squash_walk_valid[beat_idx] = True
+                    resp.rob_squash_walk_seqnum[beat_idx] = entry.seqnum
+                    resp.rob_squash_walk_num_dests[beat_idx] = entry.num_dests
+                    for d in range(s._cfg_max_dest_regs):
+                        resp.rob_squash_walk_arch_reg[beat_idx][d] = entry.flat_dest_reg[d]
+                        resp.rob_squash_walk_allocated_new[beat_idx][d] = entry.allocated_new[d]
+                        resp.rob_squash_walk_new_phys_reg[beat_idx][d] = entry.phys_dest_reg[d]
+                    beat_idx += 1
+                    if max_e > 0:
+                        replay_ptr = (replay_ptr + 1) % max_e
+                    else:
+                        replay_ptr = 0
+
+                # Phase 3 beats (youngest->oldest, FIP-limited)
+                for i in range(s._cfg_squash_width):
+                    if free_done:
+                        break
+                    if beat_idx >= s._cfg_squash_width:
+                        break
+                    phys_idx = s._phys_index(tid, free_ptr)
+                    entry = s._state_rob_entries[phys_idx]
+                    if entry.seqnum <= SQ:
+                        free_done = True
+                        break
+                    resp.rob_squash_walk_valid[beat_idx] = True
+                    resp.rob_squash_walk_seqnum[beat_idx] = entry.seqnum
+                    resp.rob_squash_walk_num_dests[beat_idx] = entry.num_dests
+                    for d in range(s._cfg_max_dest_regs):
+                        resp.rob_squash_walk_arch_reg[beat_idx][d] = entry.flat_dest_reg[d]
+                        resp.rob_squash_walk_allocated_new[beat_idx][d] = entry.allocated_new[d]
+                        resp.rob_squash_walk_new_phys_reg[beat_idx][d] = entry.phys_dest_reg[d]
+                    beat_idx += 1
+                    if max_e > 0:
+                        free_ptr = (free_ptr - 1) % max_e
+                    else:
+                        free_ptr = 0
+
+                resp.rob_replay_walk_done = replay_done
+                resp.rob_free_walk_done = free_done
+
+                s._pending_replay_walk = [req, replay_ptr, not replay_done, replay_done, abort]
+                s._pending_free_walk = [req, free_ptr, not free_done, free_done, abort]
                 return resp
 
-            # Produce beats (spec Section 3.6)
-            beat_count = 0
-            done = False
-            for i in range(s._cfg_squash_width):
-                phys_idx = s._phys_index(tid, walk_ptr)
-                entry = s._state_rob_entries[phys_idx]
-                if entry.seqnum <= start_seqnum:
-                    done = True
-                    break
-                resp.rob_squash_walk_valid[i] = True
-                resp.rob_squash_walk_seqnum[i] = entry.seqnum
-                resp.rob_squash_walk_num_dests[i] = entry.num_dests
-                for d in range(s._cfg_max_dest_regs):
-                    resp.rob_squash_walk_arch_reg[i][d] = entry.flat_dest_reg[d]
-                    resp.rob_squash_walk_prev_phys_reg[i][d] = entry.prev_phys_reg[d]
-                    resp.rob_squash_walk_new_phys_reg[i][d] = entry.phys_dest_reg[d]
-                beat_count += 1
+            elif (s._state_replay_walk_in_progress[tid]
+                    or s._state_free_walk_in_progress[tid]):
+                # Continue active walk(s)
                 max_e = s._state_max_entries[tid]
-                if max_e > 0:
-                    walk_ptr = (walk_ptr - 1) % max_e
-                else:
-                    walk_ptr = 0
+                replay_ptr = s._state_replay_walk_ptr[tid]
+                free_ptr = s._state_free_walk_ptr[tid]
+                replay_done = not s._state_replay_walk_in_progress[tid]
+                free_done = not s._state_free_walk_in_progress[tid]
 
-            # Check if we've walked past the head
-            if not done:
-                head = s._state_head_ptr[tid]
-                max_e = s._state_max_entries[tid]
-                # Check if walk_ptr has gone past head
-                cnt = s._state_count[tid]
-                if beat_count >= cnt:
-                    done = True
+                # cmt_fip_full stalls Phase 3 only (ADR 0002)
+                fip_stall = req.cmt_fip_full
 
-            resp.rob_squash_walk_done = done
+                beat_idx = 0
 
-            # Buffer walk state for @update_ff
-            s._pending_walk = [req, walk_ptr, not done, done, abort]
-            return resp
+                # Phase 2 beats (NOT FIP-limited)
+                for i in range(s._cfg_squash_width):
+                    if replay_done:
+                        break
+                    phys_idx = s._phys_index(tid, replay_ptr)
+                    entry = s._state_rob_entries[phys_idx]
+                    if entry.seqnum > SQ:
+                        replay_done = True
+                        break
+                    resp.rob_squash_walk_valid[beat_idx] = True
+                    resp.rob_squash_walk_seqnum[beat_idx] = entry.seqnum
+                    resp.rob_squash_walk_num_dests[beat_idx] = entry.num_dests
+                    for d in range(s._cfg_max_dest_regs):
+                        resp.rob_squash_walk_arch_reg[beat_idx][d] = entry.flat_dest_reg[d]
+                        resp.rob_squash_walk_allocated_new[beat_idx][d] = entry.allocated_new[d]
+                        resp.rob_squash_walk_new_phys_reg[beat_idx][d] = entry.phys_dest_reg[d]
+                    beat_idx += 1
+                    if max_e > 0:
+                        replay_ptr = (replay_ptr + 1) % max_e
+                    else:
+                        replay_ptr = 0
+
+                # Phase 3 beats (FIP-limited)
+                if not fip_stall:
+                    for i in range(s._cfg_squash_width):
+                        if free_done:
+                            break
+                        if beat_idx >= s._cfg_squash_width:
+                            break
+                        phys_idx = s._phys_index(tid, free_ptr)
+                        entry = s._state_rob_entries[phys_idx]
+                        if entry.seqnum <= SQ:
+                            free_done = True
+                            break
+                        resp.rob_squash_walk_valid[beat_idx] = True
+                        resp.rob_squash_walk_seqnum[beat_idx] = entry.seqnum
+                        resp.rob_squash_walk_num_dests[beat_idx] = entry.num_dests
+                        for d in range(s._cfg_max_dest_regs):
+                            resp.rob_squash_walk_arch_reg[beat_idx][d] = entry.flat_dest_reg[d]
+                            resp.rob_squash_walk_allocated_new[beat_idx][d] = entry.allocated_new[d]
+                            resp.rob_squash_walk_new_phys_reg[beat_idx][d] = entry.phys_dest_reg[d]
+                        beat_idx += 1
+                        if max_e > 0:
+                            free_ptr = (free_ptr - 1) % max_e
+                        else:
+                            free_ptr = 0
+
+                resp.rob_replay_walk_done = replay_done
+                resp.rob_free_walk_done = free_done
+
+                s._pending_replay_walk = [req, replay_ptr, not replay_done, replay_done, False]
+                s._pending_free_walk = [req, free_ptr, not free_done, free_done, False]
+                return resp
+
+            else:
+                # No active walk and no new request
+                resp.rob_replay_walk_done = True
+                resp.rob_free_walk_done = True
+                s._pending_replay_walk = [req, 0, False, True, False]
+                s._pending_free_walk = [req, 0, False, True, False]
+                return resp
 
         s.rob_squash_walk = CalleeIfcCL(
             method=_rob_squash_walk_method,
-            rdy=lambda: s._pending_walk is None,
+            rdy=lambda: (s._pending_replay_walk is None
+                         and s._pending_free_walk is None),
             Type=RenameROBSquashWalkResp,
         )
 
         # ==================================================================
-        # Layer 4: @update_once — dispatch pending operations
+        # Layer 4: @update_once -- dispatch pending operations
         # ==================================================================
 
         @update_once
         def up_rob():
-            """Copy state_* → next_* (Layer 4, spec Section 4.2).
+            """Copy state_* -> next_* (Layer 4, spec Section 4.2).
 
             In this CL model, pending operations are processed directly
             in @update_ff (up_rob_ff) for 1-cycle latency, matching the
             FreeListCL pattern. The @update_once block mirrors
-            state → next for the 5-layer pattern structure.
+            state -> next for the 5-layer pattern structure.
             """
             for tid in range(s._cfg_max_threads):
                 s._next_head_ptr[tid] = s._state_head_ptr[tid]
@@ -583,33 +709,39 @@ class ROBCL(Component):
                 s._next_done_squashing[tid] = s._state_done_squashing[tid]
                 s._next_squashed_seqnum[tid] = s._state_squashed_seqnum[tid]
                 s._next_squash_it[tid] = s._state_squash_it[tid]
-                s._next_walk_ptr[tid] = s._state_walk_ptr[tid]
-                s._next_walk_active[tid] = s._state_walk_active[tid]
+                s._next_replay_walk_in_progress[tid] = s._state_replay_walk_in_progress[tid]
+                s._next_free_walk_in_progress[tid] = s._state_free_walk_in_progress[tid]
+                s._next_replay_walk_ptr[tid] = s._state_replay_walk_ptr[tid]
+                s._next_free_walk_ptr[tid] = s._state_free_walk_ptr[tid]
+                s._next_ckpt_seqnum[tid] = s._state_ckpt_seqnum[tid]
+                s._next_ckpt_slot_index[tid] = s._state_ckpt_slot_index[tid]
+                s._next_ckpt_save_seqnum[tid] = s._state_ckpt_save_seqnum[tid]
+                s._next_ckpt_restore_seqnum[tid] = s._state_ckpt_restore_seqnum[tid]
                 s._next_entries_changed[tid] = False
-            s._next_rob_entries = list(s._state_rob_entries)
+            s._next_rob_entries = s._state_rob_entries
 
         s.up_rob = up_rob
 
         # ==================================================================
-        # Layer 5: @update_ff — process pending → state / reset
+        # Layer 5: @update_ff -- process pending -> state / reset
         # ==================================================================
 
         @update_ff
         def up_rob_ff():
-            """Process pending operations → state or reset (spec 4.2/6.3).
+            """Process pending operations -> state or reset (spec 4.2/6.3).
 
             Processes pending in priority order:
-              1. Squash recovery walk (advance walk_ptr)
-              2. Initiate squash (from pending_commit_req)
-              3. Squash invalidation walk (mark entries)
-              4. WB updates (discard if squashed)
-              5. Insert (allocate at tail)
-              6. Retire (advance head)
-              7. Clear can_commit (clear head)
+              1. Squash recovery walks (commit replay + free walk state)
+              2. Checkpoint metadata (save/restore updates ckpt_seqnum)
+              3. Initiate squash (from pending_commit_req)
+              4. Squash invalidation walk (mark entries)
+              5. WB updates (discard if squashed)
+              6. Insert (allocate at tail, store allocated_new)
+              7. Retire (advance head)
+              8. Clear can_commit (clear head)
             All writes go to state_*. Pending cleared after processing.
             """
             if s.reset:
-                # Initialize all state (spec Section 6.3)
                 s._state_head_ptr = [0] * s._cfg_max_threads
                 s._state_tail_ptr = [0] * s._cfg_max_threads
                 s._state_count = [0] * s._cfg_max_threads
@@ -619,12 +751,17 @@ class ROBCL(Component):
                 s._state_done_squashing = [True] * s._cfg_max_threads
                 s._state_squashed_seqnum = [0] * s._cfg_max_threads
                 s._state_squash_it = [0] * s._cfg_max_threads
-                s._state_walk_ptr = [0] * s._cfg_max_threads
-                s._state_walk_active = [False] * s._cfg_max_threads
+                s._state_replay_walk_in_progress = [False] * s._cfg_max_threads
+                s._state_free_walk_in_progress = [False] * s._cfg_max_threads
+                s._state_replay_walk_ptr = [0] * s._cfg_max_threads
+                s._state_free_walk_ptr = [0] * s._cfg_max_threads
+                s._state_ckpt_seqnum = [0] * s._cfg_max_threads
+                s._state_ckpt_slot_index = [0] * s._cfg_max_threads
+                s._state_ckpt_save_seqnum = [0] * s._cfg_max_threads
+                s._state_ckpt_restore_seqnum = [0] * s._cfg_max_threads
                 s._state_rob_entries = _make_entry_list()
                 s._state_entries_changed = [False] * s._cfg_max_threads
-
-                # Initialize next_* (safe for first cycle)
+                # Reset next_* variables (R17: every variable must be reset)
                 s._next_head_ptr = [0] * s._cfg_max_threads
                 s._next_tail_ptr = [0] * s._cfg_max_threads
                 s._next_count = [0] * s._cfg_max_threads
@@ -634,48 +771,103 @@ class ROBCL(Component):
                 s._next_done_squashing = [True] * s._cfg_max_threads
                 s._next_squashed_seqnum = [0] * s._cfg_max_threads
                 s._next_squash_it = [0] * s._cfg_max_threads
-                s._next_walk_ptr = [0] * s._cfg_max_threads
-                s._next_walk_active = [False] * s._cfg_max_threads
+                s._next_replay_walk_in_progress = [False] * s._cfg_max_threads
+                s._next_free_walk_in_progress = [False] * s._cfg_max_threads
+                s._next_replay_walk_ptr = [0] * s._cfg_max_threads
+                s._next_free_walk_ptr = [0] * s._cfg_max_threads
+                s._next_ckpt_seqnum = [0] * s._cfg_max_threads
+                s._next_ckpt_slot_index = [0] * s._cfg_max_threads
+                s._next_ckpt_save_seqnum = [0] * s._cfg_max_threads
+                s._next_ckpt_restore_seqnum = [0] * s._cfg_max_threads
                 s._next_rob_entries = _make_entry_list()
                 s._next_entries_changed = [False] * s._cfg_max_threads
-
                 # Clear pending buffers
                 s._pending_insert_req = None
                 s._pending_commit_req = None
                 s._pending_wb_update = None
-                s._pending_walk = None
+                s._pending_replay_walk = None
+                s._pending_free_walk = None
                 return
 
             # Clear entries_changed pulse (spec Section 1.6)
             for tid in range(s._cfg_max_threads):
                 s._state_entries_changed[tid] = False
 
-            # 1. Process squash recovery walk (spec Section 3.6)
-            if s._pending_walk is not None:
-                wreq = s._pending_walk[0]
-                wtid = wreq.rob_squash_walk_thread
-                if wtid < s._cfg_max_threads:
-                    s._state_walk_ptr[wtid] = s._pending_walk[1]
-                    s._state_walk_active[wtid] = s._pending_walk[2]
-                s._pending_walk = None
+            # 1. Process squash recovery walks (spec Section 3.6, ADR 0005)
+            if s._pending_replay_walk is not None:
+                rreq = s._pending_replay_walk[0]
+                rtid = rreq.rob_squash_walk_thread
+                if rtid < s._cfg_max_threads:
+                    s._state_replay_walk_ptr[rtid] = s._pending_replay_walk[1]
+                    s._state_replay_walk_in_progress[rtid] = s._pending_replay_walk[2]
+                s._pending_replay_walk = None
 
-            # 2. Initiate squash (spec Section 3.5)
+            if s._pending_free_walk is not None:
+                freq = s._pending_free_walk[0]
+                ftid = freq.rob_squash_walk_thread
+                if ftid < s._cfg_max_threads:
+                    s._state_free_walk_ptr[ftid] = s._pending_free_walk[1]
+                    s._state_free_walk_in_progress[ftid] = s._pending_free_walk[2]
+                s._pending_free_walk = None
+
             commit_req = s._pending_commit_req
+
+            # 2. Process checkpoint metadata (ADR 0005, Spec Section 1.5)
+            if commit_req is not None:
+                if commit_req.rob_ckpt_save_valid:
+                    ckpt_tid = commit_req.rob_squash_thread
+                    if ckpt_tid < s._cfg_max_threads:
+                        s._state_ckpt_seqnum[ckpt_tid] = (
+                            commit_req.rob_ckpt_save_seqnum
+                        )
+                        s._state_ckpt_slot_index[ckpt_tid] = (
+                            s._state_tail_ptr[ckpt_tid]
+                        )
+                        s._state_ckpt_save_seqnum[ckpt_tid] = (
+                            commit_req.rob_ckpt_save_seqnum
+                        )
+                if commit_req.rob_ckpt_restore_valid:
+                    ckpt_tid = commit_req.rob_squash_thread
+                    if ckpt_tid < s._cfg_max_threads:
+                        s._state_ckpt_seqnum[ckpt_tid] = (
+                            commit_req.rob_ckpt_restore_seqnum
+                        )
+                        s._state_ckpt_restore_seqnum[ckpt_tid] = (
+                            commit_req.rob_ckpt_restore_seqnum
+                        )
+                        # Recompute ckpt_slot_index by scanning from head
+                        max_e = s._state_max_entries[ckpt_tid]
+                        found_slot = False
+                        for i in range(s._cfg_rob_size):
+                            if i >= s._state_count[ckpt_tid]:
+                                break
+                            lp = s._state_head_ptr[ckpt_tid] + i
+                            if max_e > 0:
+                                lp = lp % max_e
+                            phys_idx = s._phys_index(ckpt_tid, lp)
+                            entry = s._state_rob_entries[phys_idx]
+                            if entry.seqnum > commit_req.rob_ckpt_restore_seqnum:
+                                s._state_ckpt_slot_index[ckpt_tid] = lp
+                                found_slot = True
+                                break
+                        if not found_slot:
+                            s._state_ckpt_slot_index[ckpt_tid] = (
+                                s._state_head_ptr[ckpt_tid]
+                            )
+
+            # 3. Initiate squash (spec Section 3.5)
             if commit_req is not None and commit_req.rob_squash_req:
                 stid = commit_req.rob_squash_thread
                 if stid < s._cfg_max_threads:
-                    # ADR 0001, Spec Section 3.5.1: Commit-driven
-                    # youngest_seqnum update takes priority over insert.
                     s._state_youngest_seqnum[stid] = (
                         commit_req.rob_squash_seqnum
                     )
                     if s._state_count[stid] == 0:
-                        # Empty ROB fast path (spec Section 3.5)
                         s._state_done_squashing[stid] = True
                         if s._state_rob_status[stid] == 0:
                             s._state_rob_status[stid] = 1
                     else:
-                        s._state_rob_status[stid] = 2  # ROBSquashing
+                        s._state_rob_status[stid] = 2
                         s._state_done_squashing[stid] = False
                         s._state_squashed_seqnum[stid] = (
                             commit_req.rob_squash_seqnum
@@ -687,12 +879,10 @@ class ROBCL(Component):
                         else:
                             s._state_squash_it[stid] = 0
 
-            # 3. Process squash invalidation walk (spec Section 3.5)
+            # 4. Process squash invalidation walk (spec Section 3.5)
             for tid in range(s._cfg_max_threads):
                 if (s._state_rob_status[tid] == 2 and
                         not s._state_done_squashing[tid]):
-                    # Thread-exiting override (spec Section 3.5):
-                    # squash all remaining in one cycle.
                     if (commit_req is not None and
                             tid < s._cfg_max_threads and
                             commit_req.bc_thread_exiting[tid]):
@@ -722,14 +912,11 @@ class ROBCL(Component):
                                 (sq_it - 1) % max_e
                             )
                     if s._state_done_squashing[tid]:
-                        s._state_rob_status[tid] = 1  # Running
+                        s._state_rob_status[tid] = 1
 
-            # 4. Process WB updates (spec Section 3.3)
+            # 5. Process WB updates (spec Section 3.3)
             if s._pending_wb_update is not None:
                 wb = s._pending_wb_update
-                update_size = wb.wb_rob_update_size
-                if update_size == 0:
-                    update_size = s._cfg_max_width
                 for i in range(s._cfg_max_width):
                     if wb.wb_rob_update_valid[i]:
                         target_seq = wb.wb_rob_update_seqnum[i]
@@ -763,7 +950,7 @@ class ROBCL(Component):
                                     break
                 s._pending_wb_update = None
 
-            # 5. Process insert (spec Section 3.1)
+            # 6. Process insert (spec Section 3.1, ADR 0005: allocated_new)
             if s._pending_insert_req is not None:
                 ireq = s._pending_insert_req
                 itid = ireq.rob_insert_thread
@@ -789,13 +976,11 @@ class ROBCL(Component):
                                 entry, inst,
                                 ireq.rob_insert_set_can_commit[i],
                                 ireq.rob_insert_set_executed[i],
+                                ireq.rob_insert_allocated_new[i],
                             )
                             vcounts[itid] += 1
                             if max_e > 0:
                                 vtail = (vtail + 1) % max_e
-                            # Insert-time update (Scenario 1, §3.5.1).
-                            # Squash-time update (step 2) takes priority
-                            # when both fire in the same cycle.
                             if not (commit_req is not None
                                     and commit_req.rob_squash_req
                                     and commit_req.rob_squash_thread == itid):
@@ -808,10 +993,10 @@ class ROBCL(Component):
                     if inserted_any:
                         s._state_entries_changed[itid] = True
                         if s._state_rob_status[itid] == 0:
-                            s._state_rob_status[itid] = 1  # Idle→Running
+                            s._state_rob_status[itid] = 1
                 s._pending_insert_req = None
 
-            # 6. Process retire (spec Section 3.2)
+            # 7. Process retire (spec Section 3.2)
             if commit_req is not None and commit_req.rob_retire_req:
                 rtid = commit_req.rob_retire_thread
                 if rtid < s._cfg_max_threads:
@@ -841,9 +1026,9 @@ class ROBCL(Component):
                     if retired > 0:
                         s._state_entries_changed[rtid] = True
                         if rcount == 0:
-                            s._state_rob_status[rtid] = 0  # Running→Idle
+                            s._state_rob_status[rtid] = 0
 
-            # 7. Process clear can_commit (spec Section 3.4)
+            # 8. Process clear can_commit (spec Section 3.4)
             if commit_req is not None and commit_req.rob_clear_can_commit_req:
                 ctid = commit_req.rob_clear_can_commit_thread
                 if ctid < s._cfg_max_threads and s._state_count[ctid] > 0:
@@ -855,7 +1040,7 @@ class ROBCL(Component):
                     entry = s._state_rob_entries[phys_idx]
                     entry.can_commit = False
 
-            # 8. Clear pending commit request
+            # 9. Clear pending commit request
             if commit_req is not None:
                 s._pending_commit_req = None
 
@@ -865,7 +1050,6 @@ class ROBCL(Component):
         # Constraints
         # ==================================================================
 
-        # CalleeIfcCL methods must run before @update_once/@update_ff
         s.add_constraints(
             M(s.rob_insert) < U(up_rob),
             M(s.rob_commit) < U(up_rob),
@@ -926,8 +1110,26 @@ class ROBCL(Component):
         s.get_max_entries = get_max_entries
 
         def get_walk_active(tid):
-            return s._state_walk_active[tid]
+            """Return True if either replay or free walk is in progress."""
+            return (s._state_replay_walk_in_progress[tid]
+                    or s._state_free_walk_in_progress[tid])
         s.get_walk_active = get_walk_active
+
+        def get_replay_walk_in_progress(tid):
+            return s._state_replay_walk_in_progress[tid]
+        s.get_replay_walk_in_progress = get_replay_walk_in_progress
+
+        def get_free_walk_in_progress(tid):
+            return s._state_free_walk_in_progress[tid]
+        s.get_free_walk_in_progress = get_free_walk_in_progress
+
+        def get_ckpt_seqnum(tid):
+            return s._state_ckpt_seqnum[tid]
+        s.get_ckpt_seqnum = get_ckpt_seqnum
+
+        def get_ckpt_slot_index(tid):
+            return s._state_ckpt_slot_index[tid]
+        s.get_ckpt_slot_index = get_ckpt_slot_index
 
     # ------------------------------------------------------------------
     # Helper methods (class-level, read-only on s._cfg_*)
@@ -957,16 +1159,6 @@ class ROBCL(Component):
         else:
             return counts[tid] >= s._state_max_entries[tid]
 
-    def _is_full_next(s, counts, tid):
-        """Check if ROB is full using next_max_entries (for @update_once)."""
-        if s._cfg_rob_policy == "Dynamic":
-            total = 0
-            for t in range(s._cfg_max_threads):
-                total += counts[t]
-            return total >= s._cfg_rob_size
-        else:
-            return counts[tid] >= s._next_max_entries[tid]
-
     def _free_entries(s, counts, tid):
         """Compute free entries for thread tid (spec Section 2.3)."""
         if s._cfg_rob_policy == "Dynamic":
@@ -978,23 +1170,23 @@ class ROBCL(Component):
             return s._state_max_entries[tid] - counts[tid]
 
     def _fill_head_inst(s, head_inst, entry):
-        """Fill ROBHeadInst from ROBEntry (spec Section 2.2)."""
+        """Fill ROBHeadInst from ROBEntry (spec Section 2.2, ADR 0005)."""
         head_inst.robhi_seqnum = entry.seqnum
         head_inst.robhi_tid = entry.tid
         head_inst.robhi_pc = entry.pc
         head_inst.robhi_can_commit = entry.can_commit
         if entry.is_squashed:
-            head_inst.robhi_status = 2  # Squashed
+            head_inst.robhi_status = 2
         elif entry.can_commit:
-            head_inst.robhi_status = 1  # CanCommit
+            head_inst.robhi_status = 1
         else:
-            head_inst.robhi_status = 0  # InROB
+            head_inst.robhi_status = 0
         head_inst.robhi_executed = entry.is_executed
         head_inst.robhi_num_dests = entry.num_dests
         for d in range(s._cfg_max_dest_regs):
             head_inst.robhi_flat_dest_reg[d] = entry.flat_dest_reg[d]
             head_inst.robhi_phys_dest_reg[d] = entry.phys_dest_reg[d]
-            head_inst.robhi_prev_phys_reg[d] = entry.prev_phys_reg[d]
+            head_inst.robhi_allocated_new[d] = entry.allocated_new[d]
         head_inst.robhi_fault = entry.fault
         head_inst.robhi_is_store = entry.is_store
         head_inst.robhi_num_misc_dests = entry.num_misc_dests
@@ -1002,8 +1194,9 @@ class ROBCL(Component):
             head_inst.robhi_dest_misc_reg_idx[m] = entry.dest_misc_reg_idx[m]
             head_inst.robhi_dest_misc_reg_val[m] = entry.dest_misc_reg_val[m]
 
-    def _fill_entry_from_inst(s, entry, inst, set_can_commit, set_executed):
-        """Fill ROBEntry from instruction dict (spec Section 2.2)."""
+    def _fill_entry_from_inst(s, entry, inst, set_can_commit, set_executed,
+                              allocated_new):
+        """Fill ROBEntry from instruction dict (spec Section 2.2, ADR 0005)."""
         entry.seqnum = inst.get("seqnum", 0)
         entry.tid = inst.get("tid", 0)
         entry.pc = inst.get("pc", 0)
@@ -1016,10 +1209,9 @@ class ROBCL(Component):
         if regs is not None:
             for d in range(s._cfg_max_dest_regs):
                 entry.phys_dest_reg[d] = regs[d]
-        regs = inst.get("prev_phys_reg")
-        if regs is not None:
-            for d in range(s._cfg_max_dest_regs):
-                entry.prev_phys_reg[d] = regs[d]
+        # ADR 0005: allocated_new passed from Rename (not from inst dict)
+        for d in range(s._cfg_max_dest_regs):
+            entry.allocated_new[d] = allocated_new[d]
         entry.is_store = inst.get("is_store", False)
         entry.serialize_after = inst.get("serialize_after", False)
         entry.num_misc_dests = inst.get("num_misc_dests", 0)

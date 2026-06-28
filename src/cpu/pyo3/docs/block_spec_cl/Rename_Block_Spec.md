@@ -84,7 +84,6 @@ See [RenameMap_Block_Spec.md](RenameMap_Block_Spec.md) for full signal definitio
 | `rmap_set_phys_reg[N_squash]` | PhysRegIdWidth × N_squash | Rename → RenameMap | Previous physical register to restore |
 | `rmap_set_thread` | ThreadIdWidth | Rename → RenameMap | Thread for squash `setEntry` (selects which per-thread speculative map to update) |
 | `rmap_ckpt_save_valid` | 1 | Rename → RenameMap | Checkpoint save request (optional) |
-| `rmap_ckpt_id` | ceil(log2(NumCheckpoints)) | Rename → RenameMap | Checkpoint slot to save into / restore from (optional; globally-unique slot ID) |
 | `rmap_ckpt_tid` | ThreadIdWidth | Rename → RenameMap | Thread to save/restore (optional) |
 | `rmap_ckpt_save_done` | 1 | RenameMap → Rename | Checkpoint save completed (optional) |
 | `rmap_ckpt_save_id` | ceil(log2(NumCheckpoints)) | RenameMap → Rename | Slot ID that was saved (optional) |
@@ -94,6 +93,8 @@ See [RenameMap_Block_Spec.md](RenameMap_Block_Spec.md) for full signal definitio
 | `rmap_ckpt_overflow` | 1 | RenameMap → Rename | One-cycle pulse when checkpoint save overwrites oldest slot (optional) |
 
 > **Intra-bundle dependency handling:** RenameMap lookups must observe same-cycle renames from earlier instructions in the bundle. The RenameMap implements this via a per-cycle bypass write buffer (see RenameMap spec §3.3).
+>
+> **Per-slot checkpoint metadata:** `ckpt_seqNum`/`ckpt_tid`/`ckpt_valid` is stored in RenameMap §3.4 and FreeList §3.2. Rename is the consumer: it performs CAM lookup, slot allocation, and invalidation (see §3.9).
 
 ### 1.4 Rename ↔ FreeList (Combinational Allocation)
 
@@ -157,12 +158,12 @@ ROB insert response:
 | `rob_squash_walk_seqnum[SquashWidth]` | SeqNumWidth × SquashWidth | Entry sequence number |
 | `rob_squash_walk_num_dests[SquashWidth]` | log2(MaxDestRegs+1) × SquashWidth | Number of dest regs |
 | `rob_squash_walk_arch_reg[SquashWidth][MaxDestRegs]` | RegIdWidth × N_squash | Architectural dest register |
-| `rob_squash_walk_prev_phys_reg[SquashWidth][MaxDestRegs]` | PhysRegIdWidth × N_squash | Previous physical register |
+| `rob_squash_walk_allocated_new[SquashWidth][MaxDestRegs]` | 1 × N_squash | 1-bit flag per dest: this dest allocated a new physical register (replaces `prev_phys_reg` per ADR 0005) |
 | `rob_squash_walk_new_phys_reg[SquashWidth][MaxDestRegs]` | PhysRegIdWidth × N_squash | New physical register |
 | `rob_squash_walk_done` | 1 | All squashed entries walked |
 | `rob_squash_walk_abort` | 1 | One-cycle pulse when a new squash supersedes the active walk. Rename discards partial data and restarts from the new squash point |
 
-Walk direction: **tail → squash point** (youngest to oldest). This ensures the final `rmap_set_req` for each architectural register carries the correct pre-squash `prev_phys_reg`.
+Walk direction: Phase 2 (forward replay of survivors) walks `ckpt_seqNum+1 → SQ` (oldest→youngest), applying `setEntry(arch, newPhysReg)`. Phase 3 (free collection of squashed) walks `SQ+1 → tail` (any direction), pushing `newPhysReg` to FIP. Squashed instructions are SKIPPED in Phase 2.
 
 ### 1.8 Rename → Commit: `freeingInProgress` Write (Combinational)
 
@@ -213,6 +214,12 @@ During squash recovery, Rename writes squashed physical registers into Commit's 
 >
 > **Occupancy timing prerequisite:** The combinational occupancy signals above assume same-cycle readback with write-bypass: ROB/IQ/LQ/SQ free-entry counts reflect same-cycle Rename inserts and IEW dispatches. Without the bypass, Rename must maintain `instsInProgress` / `loadsInProgress` / `storesInProgress` shadow counters.
 
+### 1.10 Frontend → Rename: Branch Confidence
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `fe_branch_confidence_high[MaxThreads]` | MaxThreads | Per-thread 1-bit branch-confidence hint. Asserted when the current bundle's conditional branch is high-confidence (skip checkpoint save). Valid in Phase 1 when a conditional branch is in the bundle. Registered Frontend→Rename input. Point-to-point (NOT on backward bus). |
+
 ---
 
 ## 2. Internal Data Structures
@@ -243,6 +250,8 @@ During squash recovery, Rename writes squashed physical registers into Commit's 
 | `toIEWIndex` | log2(MaxWidth+1) | Current write slot into `rename_to_iew` |
 | `blockThisCycle` | 1 | Any thread needs to block this cycle |
 | `wroteToTimeBuffer` | 1 | Activity flag (Rename produced output) |
+
+> **`wroteToTimeBuffer` during squash:** Asserted whenever `renameStatus[tid] == Squashing` and the walk produces any output (`rmap_set_req`, `cmt_fip_write`, or `sq_sb_set_req`).
 
 ### 2.3 Queue Sizing
 
@@ -276,6 +285,10 @@ Cycle N:
     - Evaluate blockThisCycle; assert block/unblock signals
 ```
 
+> **IEW block check (Phase 1):** If `stalls[tid].iew` is asserted, enter `Blocked` and assert `bc_rename_block[tid]` (matches gem5 `checkStall()` at `rename.cc:1283`).
+>
+> **Checkpoint-save stall is not a separate FSM state:** Pre-rename capture stall (§3.9) is a within-`Running` stall, not a separate FSM state. `renameStatus[tid]` remains `Running`; `blockThisCycle` is asserted and the bundle is held.
+
 ### 3.2 Thread Selection and Rename Loop
 
 Rename processes instructions in program order per thread. With SMT, a round-robin pointer selects among active threads each cycle.
@@ -285,6 +298,12 @@ renameLoop(tid):
     queue = (renameStatus[tid] == Unblocking) ? skidBuffer[tid] : insts[tid]
 
     if queue.empty: return
+
+    // rmap_bypass_stall check (M1 bug fix): must be FIRST. A saturated bypass
+    // buffer means pending writes from the previous cycle have not yet
+    // committed to the spec_map; proceeding would drop or mis-order writes.
+    if rmap_bypass_stall:
+        blockThisCycle = true; block(tid); return
 
     // FreeList pre-check for the first instruction
     if !rmap_can_rename_result:
@@ -354,7 +373,9 @@ renameLoop(tid):
 
 > **Partial rename/insert is retained (no rollback):** If `canRename(inst)` fails for a later instruction in the bundle (line 307) or `rob_insert_ack` is deasserted (line 338), the earlier instructions already renamed and inserted in this cycle are **committed** to the pipeline (written to `rename_to_iew` and the ROB). The failing instruction is pushed back to the front of the queue and retried next cycle. There is no mid-cycle rollback. Matches gem5 ref §2.8 "Partial rename handling" and `rename.cc:625-770`.
 
-> **Shadow counters (`CombinationalOccupancyReadback == false`):** Increment `instsInProgress[tid]` on every successful ROB insert and decrement it when Commit broadcasts a retired `bc_rename_commit_seqnum` for this thread. `loadsInProgress[tid]`/`storesInProgress[tid]` (declared in §2.1) are maintained similarly for LSQ capacity, decremented by `bc_dispatched_to_lq[tid]`/`bc_dispatched_to_sq[tid]`.
+> **Shadow counters (`CombinationalOccupancyReadback == false`):** Increment `instsInProgress[tid]` on every successful ROB insert; `loadsInProgress[tid]` for loads, `storesInProgress[tid]` for stores/atomics. Decrement `instsInProgress` by `bc_dispatched_to_*` from IEW; `loadsInProgress` by `bc_dispatched_to_lq`; `storesInProgress` by `bc_dispatched_to_sq`.
+>
+> **NOP IQ-bypass:** NOPs do not consume IQ entries (§1.1, §3.7). The `min_free` calculation conservatively counts all instructions against IQ capacity; a more precise implementation would subtract `count(NOPs in bundle)` from the IQ demand.
 
 ### 3.3 Source Register Renaming
 
@@ -410,7 +431,8 @@ handleMiscRegWaW(inst, tid):
 2. Instruction is held in `serializeInst[tid]`.
 3. `bc_rename_block[tid]` asserted.
 4. Exit when `bc_rob_empty[tid]` is true (with write-bypass) or `bc_rob_empty[tid] && instsInProgress[tid]==0` otherwise.
-5. On exit, clear the temporary `SerializeBefore` flag (if WAW-induced) and re-queue the instruction at the front of the rename input. The `serializeHandled` flag remains set for ISA-level serializing instructions so they are not re-stalled.
+5. Set `renameStatus[tid] = Unblocking` (always; gem5 `rename.cc:1425`). `unblock()` transitions to `Running` if `skidBuffer[tid]` is empty.
+6. Re-queue `serializeInst[tid]` to `skidBuffer[tid].push_front()` if `skidBuffer[tid]` is non-empty, else `insts[tid].push_front()` (gem5 `rename.cc:1435-1438`). Clear the temporary `SerializeBefore` flag (if WAW-induced). The `serializeHandled` flag remains set for ISA-level serializing instructions so they are not re-stalled.
 
 **SerializeAfter / Store-Conditional:**
 
@@ -442,7 +464,7 @@ If `rob_insert_ack[slot]` is deasserted, the instruction remains at the front of
 When `bc_rename_squash[tid]` is asserted:
 
 1. Capture `squash_seq_num = bc_rename_squash_seqnum[tid]`.
-2. Save previous state into `resumeSerialize[tid]` / `resumeUnblocking[tid]`.
+2. Set `resumeSerialize[tid] = true` only if `serializeInst[tid]->seqNum <= squash_seq_num` (the serializing instruction survives the squash); otherwise clear `resumeSerialize[tid]`, null `serializeInst[tid]`, and assert `bc_rename_unblock[tid]` (gem5 `rename.cc:387-399`).
 3. Mark instructions in `decode_to_rename` with `seqNum > squash_seq_num && tid` as squashed.
 4. Clear `insts[tid]` and `skidBuffer[tid]`.
 5. Set `renameStatus[tid] = Squashing`.
@@ -450,23 +472,38 @@ When `bc_rename_squash[tid]` is asserted:
 
 While `renameStatus[tid] == Squashing`, the rename loop (§3.2) is skipped for this thread (see §6.2); new instructions for this thread accumulate in `insts[tid]` / `skidBuffer[tid]` and are processed after the walk completes.
 
-During the walk:
+During the walk (3-phase forward replay, ADR 0005):
 
 ```
-// Walk direction: tail → squash point (youngest to oldest), per §1.7.
-// This ensures the final `rmap_set_req` for each architectural register
-// carries the correct pre-squash `prev_phys_reg` (last-write-wins).
-for each walked entry with seqNum > squash_seq_num:
+// Phase 1: Checkpoint restore (atomic with FreeList, same slot ID)
+ckpt_slot = CAM_lookup(tid, squash_seq_num)  // §3.9
+// Interval-counter safety net guarantees ckpt_slot is found (SquashCheckpointInterval ≤ ROBSize)
+rmap_ckpt_restore_valid = 1; rmap_ckpt_restore_id = ckpt_slot
+fl_ckpt_restore_valid = 1; fl_ckpt_restore_id = ckpt_slot
+stall until rmap_ckpt_restore_done && fl_ckpt_restore_done
+invalidate_younger_checkpoints(tid, ckpt_slot)  // §3.9
+
+// Phase 2: Forward replay of SURVIVING entries (ckpt_seqNum < seqNum <= SQ)
+// Walk OLDEST → YOUNGEST. Apply setEntry(arch, newPhysReg).
+// Phase 2 and Phase 3 proceed SIMULTANEOUSLY (disjoint regions).
+for each walked entry with ckpt_seqNum < seqNum <= SQ:
     for d in 0..num_dests-1:
-        if new_phys_reg[d] != prev_phys_reg[d]:
-            rmap_set_req(arch_reg[d], prev_phys_reg[d])
+        if allocated_new[d]:
+            rmap_set_req(arch_reg[d], new_phys_reg[d])
+// NO FIP push, NO scoreboard interaction in Phase 2.
+
+// Phase 3: Free collection of SQUASHED entries (seqNum > SQ)
+// Walk any direction. Push newPhysReg to FIP; mark scoreboard.
+for each walked entry with seqNum > SQ:
+    for d in 0..num_dests-1:
+        if allocated_new[d]:
             cmt_fip_write_valid = 1
             cmt_fip_write_phys_reg = new_phys_reg[d]
-        // Mark the squashed destination ready. Required for fixed-mapping
-        // registers that remain live; harmless for renameable registers that
-        // will be reclaimed by the FreeList.
-        sq_sb_set_req_valid = 1
-        sq_sb_set_phys_reg = new_phys_reg[d]
+            sq_sb_set_req_valid = 1
+            sq_sb_set_phys_reg = new_phys_reg[d]
+// scoreboard.setReg is Rename-owned (matches gem5 rename.cc:976)
+
+wroteToTimeBuffer = true  // m6
 ```
 
 On walk completion (`rob_squash_walk_done`):
@@ -477,15 +514,27 @@ On walk completion (`rob_squash_walk_done`):
 
 If a new squash arrives during the walk, abort the current walk, clear any speculative rename-map write buffer (the RenameMap bypass write buffer self-flushes every cycle after the SRAM write takes effect — see RenameMap spec §3.3 — so on abort the buffer is empty by the next cycle without explicit action; if using the speculative write buffer approach of gem5 ref §3.7.5, explicitly invalidate the buffer entries on abort), and restart from the new squash point (or restore a checkpoint first). The `freeingInProgress` entries accumulated for this thread are cleared autonomously by Commit on the superseding squash (Commit spec §3.10); Rename does not clear them.
 
-### 3.9 Checkpoint Save / Restore (Optional, deferred to RTL)
+### 3.9 Checkpoint Save / Restore
 
-- **Save:** Assert `rmap_ckpt_save_valid` / `fl_ckpt_save_valid` (with the same `rmap_ckpt_id` / `fl_ckpt_save_id` slot) at branch or interval boundaries, in the **same cycle** to ensure atomic capture of both RenameMap and FreeList state. Per ADR 0003, Rename is stalled during the registered save (Rename does not process new instructions for this thread until `rmap_ckpt_save_done` / `fl_ckpt_save_done` is asserted next cycle). Do not request a new save until `rmap_ckpt_save_done`.
-  - **Checkpoint save triggers (when enabled):**
-    - Every branch instruction (or any instruction that may cause a misprediction).
-    - Every `SquashCheckpointInterval` instructions (bounds worst-case gap walk distance).
-    - Serialization points (when Rename enters `SerializeStall` — ROB is draining, known-good state).
-  - The checkpoint captures the architectural state **before** the trigger instruction's destination registers are renamed. See gem5 ref §2.11 for `SkipUnconditional`/`SkipLowConfidence` policies. (Implementation gap: see CONTEXT.md item 17 — checkpoint initiation not implemented in the CL model.)
-- **Restore:** On squash, if a checkpoint with `ckpt_seqNum <= squash_seq_num` exists, assert `rmap_ckpt_restore_valid` / `fl_ckpt_restore_valid`, stall until `rmap_ckpt_restore_done` / `fl_ckpt_restore_done`, then perform a gap walk from the checkpoint to the squash point.
+Checkpoints are **mandatory for all ROB sizes** (ADR 0005). Forward replay is the only squash-recovery path: checkpoint restore + forward replay of survivors + free collection of squashed (3-phase, §3.8).
+
+**Per-slot state (consumer-side):** Rename maintains a shadow of `ckpt_seqNum[slot]`/`ckpt_tid[slot]`/`ckpt_valid[slot]` (stored in RenameMap §3.4) for CAM lookup. These are read-only views; RenameMap is the owner.
+
+**CAM lookup:** On squash, parallel search across `NumCheckpoints` slots for the largest `ckpt_seqNum` where `ckpt_valid[slot]==1 AND ckpt_tid[slot]==tid AND ckpt_seqNum[slot]<=SQ`. Priority encoder selects the max among matching slots. The interval-counter safety net guarantees a match (`SquashCheckpointInterval ≤ ROBSize`).
+
+**Slot allocation:** Circular next-free pointer. On wrap-around past a still-valid slot, either stall or evict the oldest (implementation choice). `rmap_ckpt_overflow` pulses on wrap-around.
+
+**Invalidation after restore:** After restoring checkpoint N, clear `ckpt_valid[slot]` for all slots with `ckpt_seqNum > N.seqNum` and `ckpt_tid == tid` (LIFO for nested mispredict recovery).
+
+**Save triggers (4 conditions, per ADR 0005):**
+1. Conditional branch — SKIP if `fe_branch_confidence_high[tid]` asserted.
+2. Indirect branch — ALWAYS save.
+3. Interval counter reaches `SquashCheckpointInterval` — ALWAYS save (overrides confidence; safety net).
+4. Serialization point — ALWAYS save.
+
+**Pre-rename capture timing:** Save sequence: detect trigger → stall Rename → save (atomic with FreeList, same slot ID) → resume → rename trigger instruction. `ckpt_seqNum` = trigger seqNum, state captured BEFORE trigger's dest regs renamed. Phase 2 walk range is `(ckpt_seqNum, SQ]` (includes the trigger's rename).
+
+**RTL note:** 1-cycle registered save is the CL model (ADR 0003). RTL derivation must size checkpoint SRAM write ports or adopt multi-cycle save with `CkptSaveWidth`/`CkptRestoreWidth` (see gem5 ref §2.11). SRAM port-width budget is an RTL detail, not specified at CL level (CL uses Pure Pending-Process Pattern, not behavioral SRAM).
 
 ### 3.10 Block / Unblock and Skid Buffer
 
@@ -532,6 +581,7 @@ Interrupt handling is owned by Commit (Commit spec §3.11). Rename plays no role
 | ROB → Rename squash walk | Combinational |
 | Rename → Commit FIP write | Combinational |
 | Rename → Decode block/unblock | Combinational (same-cycle) |
+| `fe_branch_confidence_high` | Registered (1-cycle), valid Phase 1 |
 | Commit/IEW → Rename backward bus | Combinational (with write-bypass) |
 
 ### 4.3 Critical Paths
@@ -561,13 +611,15 @@ Decode → decode_to_rename → Rename
 ```
 Commit → bc_rename_squash + bc_rename_squash_seqnum
     ↓
-Rename → Squashing; clear insts/skid; initiate ROB walk
+Rename → Squashing; clear insts/skid; CAM-lookup checkpoint (§3.9)
     ↓
-ROB → rob_squash_walk_* (tail → squash point)
+Phase 1: rmap_ckpt_restore + fl_ckpt_restore (atomic, same slot) → RenameMap/FreeList restored
     ↓
-Rename → rmap_set_req(prev_phys)  → RenameMap restored
-       → cmt_fip_write(new_phys) → Commit freeingInProgress
-       → sq_sb_set_req (all squashed dests) → Scoreboard ready
+ROB → rob_squash_walk_* (Phase 2: ckpt_seqNum+1 → SQ; Phase 3: SQ+1 → tail; simultaneous)
+    ↓
+Phase 2 (survivors): rmap_set_req(new_phys) → RenameMap replayed (NO FIP, NO scoreboard)
+Phase 3 (squashed):  cmt_fip_write(new_phys) → Commit freeingInProgress
+                     sq_sb_set_req(new_phys) → Scoreboard ready
     ↓
 ROB walk done → Rename resumes (Running / SerializeStall / Unblocking)
     ↓
@@ -622,7 +674,7 @@ Re-queue serializeInst[tid] at front; renameStatus = Running
 | `Running` | Normal rename | Default | Stall → `Blocked`; `SerializeBefore` → `SerializeStall`; squash → `Squashing`; no work → `Idle` |
 | `Blocked` | Structural hazard | `checkStall()` true or `canRename` fail | Stall clears → `Unblocking` |
 | `Unblocking` | Draining skid buffer | `Blocked` or post-squash resume | Skid empty → `Running` |
-| `SerializeStall` | Waiting for ROB drain | `SerializeBefore` instruction | `bc_rob_empty[tid]` → `Running` (skid empty) or `Unblocking` |
+| `SerializeStall` | Waiting for ROB drain | `SerializeBefore` instruction | `bc_rob_empty[tid]` → `Unblocking` (always; `unblock()` → `Running` if skid empty) |
 | `Squashing` | ROB walk in progress | `bc_rename_squash[tid]` | Walk done → `Running` / `SerializeStall` / `Unblocking` |
 
 ### 6.3 State Transition Table
@@ -632,9 +684,13 @@ Re-queue serializeInst[tid] at front; renameStatus = Running
 | Running/Idle | Stall or canRename fail | Blocked | `skidInsert(tid)`, assert `bc_rename_block` |
 | Running/Idle | SerializeBefore | SerializeStall | Hold `serializeInst[tid]`, assert `bc_rename_block` |
 | Running/Idle | Squash | Squashing | Save resume flags, clear queues, initiate ROB walk |
+| Running | `insts[tid]` empty and no squash/block | Idle | — |
 | Blocked | Stall clears | Unblocking | Drain skid buffer |
+| Blocked | Squash | Squashing | Save `resumeUnblocking[tid]`; clear queues; initiate ROB walk |
 | Unblocking | Skid empty and no serialize resume | Running | Assert `bc_rename_unblock` |
-| SerializeStall | `bc_rob_empty` true (with write-bypass); or `bc_rob_empty && instsInProgress==0` (non-bypass — see §3.6) | Running / Unblocking | Re-queue serializing instruction |
+| Unblocking | Squash | Squashing | Save `resumeUnblocking[tid]`; clear queues; initiate ROB walk |
+| SerializeStall | `bc_rob_empty` true (with write-bypass); or `bc_rob_empty && instsInProgress==0` (non-bypass — see §3.6) | Unblocking | Re-queue serializing instruction (`skidBuffer.push_front` if non-empty, else `insts.push_front`); `unblock()` → `Running` if skid empty |
+| SerializeStall | Squash | Squashing | Save `resumeSerialize[tid]` per m3 condition (§3.8 step 2); clear queues; initiate ROB walk |
 | Squashing | Walk done, no resume flags | Running | Resume normal rename |
 | Squashing | Walk done, `resumeSerialize` | SerializeStall | Resume serialization |
 | Squashing | Walk done, `resumeUnblocking` | Unblocking | Drain skid buffer |
@@ -670,6 +726,7 @@ Re-queue serializeInst[tid] at front; renameStatus = Running
 | `renameWidth` | MaxWidth | Effective rename width (≤ MaxWidth) |
 | `decodeWidth` | 8 | Decode throughput |
 | `MaxThreads` | 1 | Hardware threads |
+| `RenameArbPolicy` | RoundRobin | SMT thread selection policy. Masked by `MaxThreads=1` |
 | `MaxSrcRegs` | 4 | Max source registers per instruction |
 | `MaxDestRegs` | 2 | Max destination registers per instruction |
 | `ROBSize` | 256 | ROB entries per thread |
@@ -681,10 +738,11 @@ Re-queue serializeInst[tid] at front; renameStatus = Running
 | `NumRegClasses` | 8 | Total register classes (including Misc) |
 | `NumRegClasses_renameable` | 7 | Renameable classes (excluding Misc) |
 | `SquashWidth` | 8 | ROB walk bandwidth (entries/cycle) |
+| `RmapSquashWidth` | SquashWidth | RenameMap `set_req` width during squash. Defaults to `SquashWidth` |
 | `CombinationalOccupancyReadback` | true | If true, backward bus provides same-cycle occupancy readback with write-bypass (§3.1 prerequisite satisfied); shadow counters (`instsInProgress`/`loadsInProgress`/`storesInProgress`) and cached state (`freeEntries`/`emptyROB`) unused. If false, Rename maintains shadow counters and §3.6 SerializeStall exit condition includes `instsInProgress==0` clause |
 | `FreeInProgressBufDepth` | `2 × SquashWidth × MaxDestRegs` (streaming-drain with back-pressure via `cmt_fip_full`, per ADR 0002). Alternative: `ROBSize × 2` (large-buffer no-back-pressure). | Per-thread FIP buffer depth |
 | `FreeInProgressDrainWidth` | max(1, MaxWidth × MaxDestRegs / 4) | Min FIP drain slots per cycle |
-| `NumCheckpoints` | 8 | Checkpoint slots (globally-unique IDs, no `[tid]` dimension — see FreeList spec §2.4). Optional; must equal FreeList `NumCheckpoints` for atomic save/restore. Slot ID width: `ceil(log2(NumCheckpoints))` |
-| `SquashCheckpointInterval` | 32 | Instructions between interval checkpoints (optional) |
+| `NumCheckpoints` | 8 | Checkpoint slots (globally-unique IDs, no `[tid]` dimension — see FreeList spec §2.4). Must equal FreeList `NumCheckpoints` for atomic save/restore. Slot ID width: `ceil(log2(NumCheckpoints))` |
+| `SquashCheckpointInterval` | 32 | Instructions between interval checkpoints (safety net; §3.9) |
 | `decodeToRenameDelay` | 1 | Decode→Rename pipeline delay |
 | `skidBufferMax` | (decodeToRenameDelay + 1) × decodeWidth | Max skid buffer entries per thread |

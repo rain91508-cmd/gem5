@@ -80,7 +80,7 @@ def make_commit_req(arch_reg, phys_reg, is_commit=True):
     )
 
 
-def make_ckpt_save_req(slot_id, tid=0):
+def make_ckpt_save_req(slot_id, tid=0, seqnum=0):
     """Create a RenameMapCheckpointSaveReq."""
     from o3.interfaces.renamemap_checkpoint_ifc import RenameMapCheckpointSaveReq
 
@@ -88,17 +88,24 @@ def make_ckpt_save_req(slot_id, tid=0):
         rmap_ckpt_save_valid=True,
         rmap_ckpt_id=slot_id,
         rmap_ckpt_tid=tid,
+        rmap_ckpt_seqnum=seqnum,
     )
 
 
-def make_ckpt_restore_req(slot_id, tid=0):
-    """Create a RenameMapCheckpointRestoreReq."""
+def make_ckpt_restore_req(slot_id, tid=0, seqnum=0):
+    """Create a RenameMapCheckpointRestoreReq.
+
+    The seqnum parameter is the squash-point seqnum (SQ) used by CAM
+    lookup (ADR 0005 §4.6 Phase 1).  The slot_id is kept for backward
+    compatibility but is ignored by the CAM-based restore.
+    """
     from o3.interfaces.renamemap_checkpoint_ifc import RenameMapCheckpointRestoreReq
 
     return RenameMapCheckpointRestoreReq(
         rmap_ckpt_restore_valid=True,
         rmap_ckpt_restore_id=slot_id,
         rmap_ckpt_restore_tid=tid,
+        rmap_ckpt_restore_seqnum=seqnum,
     )
 
 
@@ -515,3 +522,255 @@ class TestCanRename:
         rmap = make_rename_map()
         # CC class has 0 phys regs → always empty
         assert rmap.is_class_empty(6)
+
+
+class TestCommitSetReqOldPhysReg:
+    """Spec Section 2.2 (M6 Option B, ADR 0005): write-with-acknowledgment."""
+
+    def test_commit_set_req_returns_old_phys_reg(self):
+        """commit_set_req returns the OLD phys reg from arch_map (M6 Option B).
+
+        Spec Section 2.2: when Commit issues cmt_map_set_req, RenameMap
+        returns cmt_map_old_phys_reg[0] containing the old mapping before
+        the update, so Commit can free it without a dedicated read port.
+        """
+        rmap = make_rename_map()
+        from o3.interfaces.types import RegId, PhysRegId
+
+        # arch_map[0][0][0] is initialized to phys reg (class=0, index=0)
+        old_entry = rmap.get_arch_map_entry(0, 0, 0)
+        assert old_entry.index == 0
+
+        # Commit a new phys reg for arch reg (class=0, index=0)
+        new_phys = PhysRegId(reg_class=0, index=50, flat_index=50)
+        req = make_commit_req(
+            RegId(reg_class=0, index=0), new_phys, is_commit=True
+        )
+        resp = rmap.commit_set_req(req, 0)
+
+        # The response should carry the old phys reg
+        assert resp.cmt_map_set_ack
+        assert resp.cmt_map_old_phys_reg[0].reg_class == 0
+        assert resp.cmt_map_old_phys_reg[0].index == 0  # The old mapping
+
+
+class TestCheckpointSaveMetadata:
+    """Spec Section 3.4, 4.8 (ADR 0005): checkpoint metadata storage."""
+
+    def test_checkpoint_save_stores_metadata(self):
+        """Checkpoint save stores seqnum, tid, and valid per slot.
+
+        Spec Section 3.4 (ADR 0005): ckpt_seqNum, ckpt_tid, ckpt_valid
+        are stored per slot for CAM-driven restore lookup.
+        """
+        rmap = make_rename_map()
+
+        # Save checkpoint with seqnum=100, tid=0, slot=0
+        rmap.checkpoint_save(make_ckpt_save_req(0, tid=0, seqnum=100))
+        rmap.sim_tick()
+
+        # Verify per-slot metadata
+        assert rmap.is_ckpt_valid(0)
+        assert rmap.get_ckpt_seqnum(0) == 100
+        assert rmap.get_ckpt_tid(0) == 0
+
+    def test_checkpoint_save_done_pulse(self):
+        """Save done is a one-cycle pulse."""
+        rmap = make_rename_map()
+        rmap.checkpoint_save(make_ckpt_save_req(0, tid=0, seqnum=10))
+        assert not rmap.is_save_done()
+        rmap.sim_tick()
+        assert rmap.is_save_done()
+        rmap.sim_tick()
+        assert not rmap.is_save_done()
+
+
+class TestCheckpointRestoreCAMLookup:
+    """Spec Section 4.6 Phase 1 (ADR 0005): CAM-driven restore lookup."""
+
+    def test_checkpoint_restore_cam_lookup(self):
+        """CAM lookup finds the largest ckpt_seqnum <= SQ.
+
+        Spec Section 4.6 Phase 1 step 1: parallel CAM lookup across all
+        NumCheckpoints slots; find the largest ckpt_seqNum such that
+        ckpt_valid AND ckpt_tid == tid AND ckpt_seqNum <= SQ.
+        """
+        rmap = make_rename_map()
+        from o3.interfaces.types import RegId
+
+        # Save 3 checkpoints with different spec_map states and seqnums.
+        # Initial: spec_map[0][0][0].index == 0
+        rmap.checkpoint_save(make_ckpt_save_req(0, tid=0, seqnum=10))
+        rmap.sim_tick()
+
+        # Rename to change spec_map[0][0][0] → index 8
+        lookup_req = make_lookup_req([False] * 32, [RegId()] * 32)
+        rename_req = make_rename_req(
+            [True] + [False] * 15,
+            [RegId(reg_class=0, index=0)] + [RegId()] * 15,
+        )
+        rmap.rename_bundle(lookup_req, rename_req, 0)
+        rmap.sim_tick()
+        assert rmap.get_spec_map_entry(0, 0, 0).index == 8
+
+        # Save checkpoint at slot 1, seqnum=50 (captures index=8)
+        rmap.checkpoint_save(make_ckpt_save_req(1, tid=0, seqnum=50))
+        rmap.sim_tick()
+
+        # Rename again → index 9
+        lookup_req2 = make_lookup_req([False] * 32, [RegId()] * 32)
+        rename_req2 = make_rename_req(
+            [True] + [False] * 15,
+            [RegId(reg_class=0, index=0)] + [RegId()] * 15,
+        )
+        rmap.rename_bundle(lookup_req2, rename_req2, 0)
+        rmap.sim_tick()
+        assert rmap.get_spec_map_entry(0, 0, 0).index == 9
+
+        # Save checkpoint at slot 2, seqnum=100 (captures index=9)
+        rmap.checkpoint_save(make_ckpt_save_req(2, tid=0, seqnum=100))
+        rmap.sim_tick()
+
+        # Rename again → index 10
+        lookup_req3 = make_lookup_req([False] * 32, [RegId()] * 32)
+        rename_req3 = make_rename_req(
+            [True] + [False] * 15,
+            [RegId(reg_class=0, index=0)] + [RegId()] * 15,
+        )
+        rmap.rename_bundle(lookup_req3, rename_req3, 0)
+        rmap.sim_tick()
+        assert rmap.get_spec_map_entry(0, 0, 0).index == 10
+
+        # Restore with SQ=60 → CAM should find slot 1 (seqnum=50,
+        # the largest <= 60).  spec_map should be restored to index=8.
+        rmap.checkpoint_restore(make_ckpt_restore_req(0, tid=0, seqnum=60))
+        rmap.sim_tick()
+
+        assert rmap.is_restore_done()
+        assert rmap.get_spec_map_entry(0, 0, 0).index == 8
+
+    def test_checkpoint_restore_invalidates_younger(self):
+        """Restore invalidates younger checkpoints (LIFO for nested mispredict).
+
+        Spec Section 4.6 Phase 1 step 4, Constraint 7: after restoring
+        checkpoint N, all slots m where ckpt_valid AND ckpt_tid == tid
+        AND ckpt_seqnum > N.ckpt_seqnum are invalidated.
+        """
+        rmap = make_rename_map()
+
+        # Save 2 checkpoints: seqnum=50 (slot 0), seqnum=100 (slot 1)
+        rmap.checkpoint_save(make_ckpt_save_req(0, tid=0, seqnum=50))
+        rmap.sim_tick()
+        rmap.checkpoint_save(make_ckpt_save_req(1, tid=0, seqnum=100))
+        rmap.sim_tick()
+
+        assert rmap.is_ckpt_valid(0)
+        assert rmap.is_ckpt_valid(1)
+
+        # Restore with SQ=80 → matches slot 0 (seqnum=50, largest <= 80)
+        rmap.checkpoint_restore(make_ckpt_restore_req(0, tid=0, seqnum=80))
+        rmap.sim_tick()
+
+        assert rmap.is_restore_done()
+        # Slot 0 should still be valid (the restored checkpoint)
+        assert rmap.is_ckpt_valid(0)
+        # Slot 1 (seqnum=100 > 50) should be invalidated
+        assert not rmap.is_ckpt_valid(1)
+
+    def test_checkpoint_restore_no_match(self):
+        """CAM miss leaves restore_done=False (safety net prevents this).
+
+        Spec Section 4.6 Phase 1: if no match, this is an architectural
+        impossibility (interval-counter safety net guarantees a match).
+        The CL model handles it gracefully by not buffering.
+        """
+        rmap = make_rename_map()
+
+        # Save one checkpoint with seqnum=100
+        rmap.checkpoint_save(make_ckpt_save_req(0, tid=0, seqnum=100))
+        rmap.sim_tick()
+
+        # Restore with SQ=50 → no match (100 > 50, no checkpoint <= 50)
+        rmap.checkpoint_restore(make_ckpt_restore_req(0, tid=0, seqnum=50))
+        rmap.sim_tick()
+
+        # restore_done should be False (no restore applied)
+        assert not rmap.is_restore_done()
+
+
+class TestForwardReplayPhase2:
+    """Spec Section 4.6 Phase 2 (ADR 0005): forward replay of surviving entries."""
+
+    def test_forward_replay_phase2_set_entry(self):
+        """After checkpoint restore, set_req replays surviving entries.
+
+        Spec Section 4.6 Phase 2: walk surviving ROB entries
+        (ckpt_seqNum < seqNum <= SQ) and apply setEntry(arch, newPhysReg)
+        to spec_map.  This test verifies the set_req path works after
+        a restore.
+        """
+        rmap = make_rename_map()
+        from o3.interfaces.types import RegId, PhysRegId
+
+        # Save checkpoint at slot 0, seqnum=10 (captures initial state)
+        rmap.checkpoint_save(make_ckpt_save_req(0, tid=0, seqnum=10))
+        rmap.sim_tick()
+
+        # Rename to change spec_map[0][0][0] → index 8
+        lookup_req = make_lookup_req([False] * 32, [RegId()] * 32)
+        rename_req = make_rename_req(
+            [True] + [False] * 15,
+            [RegId(reg_class=0, index=0)] + [RegId()] * 15,
+        )
+        rmap.rename_bundle(lookup_req, rename_req, 0)
+        rmap.sim_tick()
+        assert rmap.get_spec_map_entry(0, 0, 0).index == 8
+
+        # Restore → spec_map returns to initial state (index=0)
+        rmap.checkpoint_restore(make_ckpt_restore_req(0, tid=0, seqnum=20))
+        rmap.sim_tick()
+        assert rmap.is_restore_done()
+        assert rmap.get_spec_map_entry(0, 0, 0).index == 0
+
+        # Phase 2 forward replay: use set_req to replay the surviving
+        # rename entry (arch reg 0 → phys reg 8)
+        replay_phys = PhysRegId(reg_class=0, index=8, flat_index=8)
+        set_req = make_set_req(
+            [True] + [False] * 15,
+            [RegId(reg_class=0, index=0)] + [RegId()] * 15,
+            [replay_phys] + [PhysRegId()] * 15,
+        )
+        rmap.set_req(set_req, 0)
+        rmap.sim_tick()
+
+        # spec_map should now reflect the replayed entry
+        assert rmap.get_spec_map_entry(0, 0, 0).index == 8
+
+
+class TestCircularNextFreeAllocation:
+    """Spec Section 4.8 M8 (ADR 0005): circular-next-free slot allocation."""
+
+    def test_circular_next_free_slot_allocation(self):
+        """Circular-next-free pointer wraps around after NumCheckpoints saves.
+
+        Spec Section 4.8 M8: slot pointer increments by 1 (modulo
+        NumCheckpoints) after each save.
+        """
+        rmap = make_rename_map(num_checkpoints=8)
+
+        # Initial next_free should be 0
+        assert rmap.get_ckpt_next_free() == 0
+
+        # Save 8 checkpoints (slots 0-7), verify pointer advances
+        for i in range(8):
+            rmap.checkpoint_save(make_ckpt_save_req(i, tid=0, seqnum=i * 10))
+            rmap.sim_tick()
+            assert rmap.get_ckpt_next_free() == (i + 1) % 8
+
+        # After 8 saves, pointer should have wrapped to 0
+        assert rmap.get_ckpt_next_free() == 0
+
+        # Save one more (9th) → pointer wraps to 1
+        rmap.checkpoint_save(make_ckpt_save_req(0, tid=0, seqnum=80))
+        rmap.sim_tick()
+        assert rmap.get_ckpt_next_free() == 1

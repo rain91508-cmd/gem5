@@ -56,7 +56,7 @@ Resolved during the O3 Control CL spec review (5 block specs: Commit, FreeList, 
 - **Checkpoint storage ownership**: Each block owns its own checkpoint state — FreeList stores `ckpt_head/tail/count`; RenameMap stores `ckpt_map` + `ckpt_seqNum` + `ckpt_tid` + `ckpt_valid`. Addressed by a common slot ID asserted atomically by Rename. RenameMap §3.4 `ckpt_freeList_head/tail/count` rows removed (duplicate).
 - **Checkpoint save atomicity**: Registered 1-cycle FreeList save (matches RenameMap registered save). Rename is stalled during the save cycle so both observe identical state. See ADR 0003.
 - **Checkpoint restore timing**: N+1 (1-cycle registered restore). Spec aligned to impl (Known Gap #21 resolved). Symmetric with the registered save decision.
-- **Checkpoint save trigger conditions**: Under-specified in CL specs (branch type, interval counter reset, slot-exhaustion policy). Deferred to RTL — CL model does not initiate checkpoints (Known Gap #17). Spec to note checkpoint as a deferred RTL feature with cross-reference to gem5 ref §2.9.
+- **Checkpoint save trigger conditions**: ~~Deferred to RTL — CL model does not initiate checkpoints (Known Gap #17).~~ **[SUPERSEDED 2026-06-28 per ADR 0005]**: Checkpoints are MANDATORY for ALL ROB sizes. Rename initiates checkpoint saves on 4 trigger conditions (conditional branch with confidence gating, indirect branch, interval counter, serialization point). Forward replay is the only recovery path. See ADR 0005.
 
 #### Spec-vs-Impl Alignments
 - **ROB WB→commit latency**: 1-cycle (Pure Pending-Process Pattern). ROB spec §4.1 aligned to impl (already recorded in "Key Design Decisions" above). See ADR 0004.
@@ -70,6 +70,33 @@ Resolved during the O3 Control CL spec review (5 block specs: Commit, FreeList, 
 - **`rmap_bypass_stall` + `rmap_free_entries`**: Added to Rename §1.3 consumed signals. Matches RenameMap §2.1.
 - **`N_squash` definition**: Fixed in Rename §1.3 to `RmapSquashWidth × MaxDestRegs` (was `SquashWidth × MaxDestRegs`). The `rob_squash_walk_*` signals use a separate `N_walk = SquashWidth × MaxDestRegs`.
 - **`rob_is_full`/`rob_is_empty` width**: Per-thread vector `[MaxThreads]` in ROB (matches O3_Control §2.4 + Commit §1.2); scalar projection `rob_is_full[rob_insert_thread]` documented in Rename §1.6.
+
+### O3C Round-2 Review Resolutions (2026-06-28)
+
+Resolved during the O3 Control CL spec round-2 review (5 block specs: Commit, FreeList, ROB, RenameMap, Rename). See `adr/0005` for the pivotal hard-to-reverse decision (checkpoint mandate + forward replay) and `2026-06-28-o3c2-review-resolutions.md` for the full spec-change inventory. Sub-agent responses at `docs/reviews/o3c2_response/`.
+
+#### Architectural Reversal (ADR 0005)
+- **Checkpoints MANDATORY for ALL ROB sizes**: Reverses round-1's "deferred to RTL" (Known Gap #17). Forward replay is the ONLY recovery path (no backward-undo fallback). The interval-counter safety net guarantees CAM never misses (`SquashCheckpointInterval ≤ ROBSize`).
+- **`prev_phys_reg` removed from ROB entry**: Replaced by 1-bit `allocated_new[MaxDestRegs]` flag per entry. Commit derives `prevPhysReg` from `arch_map[arch]` via M6 Option B (write-with-acknowledgment returning `cmt_map_old_phys_reg[N_commit × PhysRegIdWidth]`).
+- **Forward replay (3-phase)**: Phase 1 checkpoint restore (atomic with FreeList) → Phase 2 forward replay of survivors (`ckpt_seqNum < seqNum <= SQ`, oldest→youngest, `setEntry(arch, newPhysReg)`) → Phase 3 free collection (`seqNum > SQ`, push `newPhysReg` to FIP, mark `is_squashed=1`, `scoreboard.setReg`).
+- **`fe_branch_confidence_high[MaxThreads]`**: New point-to-point Frontend→Rename signal. Skip-on-high polarity (deviates from gem5 ref `SkipLowConfidence`). Gates conditional-branch checkpoint saves.
+- **Two walks SIMULTANEOUS at CL**: Phase 2 + Phase 3 proceed simultaneously (Pure Pending-Process Pattern — no port constraint at CL). RTL port-budget choice deferred to RTL derivation.
+- **Checkpoint slot allocation**: Circular-next-free (replaces oldest-eviction). Pairs with invalidation-after-restore (LIFO for nested mispredict recovery).
+- **Checkpoint capture timing**: Pre-rename (ADR 0003-aligned). `ckpt_seqNum = trigger.seqNum`, state captured BEFORE trigger's dest regs renamed.
+- **Checkpoint save triggers (4 conditions)**: (1) conditional branch — skip if `fe_branch_confidence_high`; (2) indirect branch — always; (3) interval counter reaches `SquashCheckpointInterval` — always (safety net); (4) serialization point — always.
+- **Scoreboard ownership**: Rename-owned during Phase 3 (reject review's M5 IEW-ownership proposal). `scoreboard.setReg(newPhysReg)` stays with Rename (matches gem5 `rename.cc:976`). Phase 2 does NOT touch scoreboard.
+- **FIP buffer sizing**: Keep ADR 0002 (`2 × SquashWidth × MaxDestRegs` + `cmt_fip_full` backpressure). §6.4 reconciled.
+- **FIP drain during `ROBSquashing`**: Full `N_free` bandwidth available (commit frees are zero during squash). With forward replay, FIP is only populated by Phase 3.
+
+#### Bug Fixes (all VALID → ACCEPT)
+- **Commit**: M3 (`noCapableFU` MCE → fault path), M4 (trap state cleanup: clear `trapPending`/`trapInFlight`/`trapSquash`/`noSquashFromTC`/`bc_trap_pending`), m3 (`trapCount = trapLatency` not `trapLatency - 1`), m1/m2/m5/m6.
+- **FreeList**: C1 (count double-write — restructure §4.1/§4.2 into single unified commit loop with `count[c] = prev_count + pushes − pops`), C2 (FIP depth contradiction — reconcile §6.4 with ADR 0002).
+- **ROB**: C1 (missing `walk_in_progress` state — split into `replay_walk_in_progress` + `free_walk_in_progress`), M2/M3/M6/m1-m8.
+- **RenameMap**: M1 (CAM lookup), M2 (`ckpt_tid` essential for SMT), M3/M4/M6/M7/M8/m1-m8.
+- **Rename**: M1 (`rmap_bypass_stall` pre-loop check), m1-m12 (FSM transitions, `resumeSerialize` seqNum check, `SerializeStall → Unblocking`, shadow counters, `wroteToTimeBuffer`, slot allocation, etc.).
+
+#### M6 Arch-Map Read Port (Option B)
+- **Write-with-acknowledgment**: Commit sends `cmt_map_set_req` with `arch_reg + new_phys_reg`; RenameMap returns `cmt_map_set_ack` (1-bit bundle ack) + `cmt_map_old_phys_reg[N_commit × PhysRegIdWidth]` (per-slot data vector). Single transaction, no dedicated read port, shorter critical path.
 
 ### SMT Sharing Policies
 
@@ -205,8 +232,8 @@ Resolved during the O3 Control CL spec review (5 block specs: Commit, FreeList, 
 14. **Pinned writes** (RenameMap_Block_Spec 4.2): Pin counter array exists but is never incremented or decremented. The pinned-register reuse path is dead code.
 15. **Architectural map background verification** (RenameMap_Block_Spec 2.2): The background speculative-vs-architectural map comparison scan (`rmap_arch_verify_fail`) is not implemented.
 16. **Commit setEntry not vectorized** (RenameMap_Block_Spec 2.2): `CommitRenameMapReq` is single-slot, limiting commit throughput to 1 destination per cycle.
-17. **Checkpoint initiate by RenameCL** (Rename_Block_Spec 3.9): Optional. Sub-component support (RenameMapCL + FreeListCL) exists but RenameCL never initiates checkpoint save/restore (no branch/interval boundary detection).
-18. **Checkpoint metadata incomplete** (RenameMap_Block_Spec 3.4): `ckpt_seqNum`, `ckpt_tid`, `ckpt_valid` not stored per checkpoint slot.
+17. **Checkpoint initiate by RenameCL** (Rename_Block_Spec 3.9): ~~Optional. Sub-component support (RenameMapCL + FreeListCL) exists but RenameCL never initiates checkpoint save/restore (no branch/interval boundary detection).~~ **[SUPERSEDED 2026-06-28 per ADR 0005]**: Spec correct — checkpoints MANDATORY for ALL ROB sizes. Impl must add checkpoint initiation in RenameCL (branch/interval/serialization detection, CAM lookup, slot allocation, invalidation-after-restore, forward-replay walk orchestration). See ADR 0005.
+18. **Checkpoint metadata incomplete** (RenameMap_Block_Spec 3.4): ~~`ckpt_seqNum`, `ckpt_tid`, `ckpt_valid` not stored per checkpoint slot.~~ **[SUPERSEDED 2026-06-28 per ADR 0005]**: Spec correct — per-slot `ckpt_seqNum`/`ckpt_tid`/`ckpt_valid` specified in RenameMap §3.4. Impl must add per-slot storage. See ADR 0005.
 19. **`fl_alloc_count` not on response message** (FreeList_Block_Spec 2.2): Per-class free count available only via accessor, not as a combinational output signal.
 20. **Reset tail pointer** (FreeList_Block_Spec 4.5): Spec says `tail[c] = NumPhysRegs[c] - 1`. Implementation uses `tail[c] = 0`. **[RESOLVED 2026-06-25]**: Spec to be fixed to `tail[c] = NumPhysRegs[c]` (matches write-then-advance push convention; verified against `free_list.hh:83 push()` + `regfile.cc:154 addRegs`). Impl also needs fix from `tail=0` to `NumPhysRegs[c]`.
 21. **Checkpoint timing** (FreeList_Block_Spec 5.3): Spec says registers available at N+2. Implementation makes them available at N+1. **[RESOLVED 2026-06-25]**: Spec aligned to N+1 (1-cycle registered restore, matches impl + registered-save atomicity decision in ADR 0003).

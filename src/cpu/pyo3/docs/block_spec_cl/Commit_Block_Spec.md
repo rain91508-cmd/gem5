@@ -13,7 +13,9 @@ Notation:
 
 - `N_commit = commitWidth × MaxDestRegs`
 - `N_free   = MaxWidth × MaxDestRegs`
-- `N_fip    = SquashWidth × MaxDestRegs`
+- `N_fip    = RmapSquashWidth × MaxDestRegs`
+
+> **`N_fip` width rationale (M1):** When `RmapSquashWidth < SquashWidth`, the skid buffer between ROB walk output and RenameMap/FIP writes caps throughput at `RmapSquashWidth × MaxDestRegs` per cycle. `N_fip` therefore tracks the RenameMap-side walk width, not the ROB-side walk width.
 
 All combinational signals are resolved within one CL cycle (`@update_once` or direct wire). Registered signals are latched at the cycle boundary (`@update_ff`).
 
@@ -71,6 +73,9 @@ Carries only squash/redirect information. Instruction completion is written dire
 | `cmt_map_phys_reg[N_commit]` | PhysRegIdWidth × N_commit | Commit → RenameMap | Physical register that becomes architectural |
 | `cmt_map_is_commit` | 1 | Commit → RenameMap | Global cycle qualifier: when asserted, both speculative and architectural maps are updated |
 | `cmt_map_set_ack` | 1 | RenameMap → Commit | Single accept for the whole commit bundle |
+| `cmt_map_old_phys_reg[N_commit × PhysRegIdWidth]` | N_commit × PhysRegIdWidth | RenameMap → Commit | Per-slot old physical register returned by the write-with-acknowledgment (M6 Option B). Commit uses this as `prevPhysReg` for FreeList reclamation. |
+
+> **`cmt_map_set_ack` vs `cmt_map_old_phys_reg` (M6 Option B):** `cmt_map_set_ack` remains 1-bit (atomic bundle accept). `cmt_map_old_phys_reg` is a per-slot DATA vector, not a per-slot accept vector.
 
 ### 1.4 Commit ↔ FreeList (Combinational)
 
@@ -254,9 +259,11 @@ Up to `commitWidth` instructions are attempted for the selected thread. Each ite
 4. Update `pc[tid]` to head instruction's PC.
 5. If the head is a `SerializeAfter` instruction and is not yet committed this cycle, assert `bc_serialize_after_active[tid]`.
 6. If head is squashed, silently retire it and **continue**.
-7. If head requires a functional unit not present in the FU pool, raise a machine-check exception and **break**.
+7. If head requires a functional unit not present in the FU pool, inject a machine-check exception fault on `head_inst`, set `head_inst.completed = 1`, and follow the fault path in §3.6 (`cpu_trap`, `noSquashFromTC` critical section, `generateTrapEvent`, `TrapPending`). **Break**.
 8. Call `commitHead(head_inst, inst_num)`.
 9. If `commitHead` returns false, **break** the loop.
+
+> **`rob_retire_ack` semantics (m2):** `rob_retire_ack` means "request processed" (always 1 when `rob_retire_req` is asserted), not "at least one instruction retired." Use `rob_retire_count_actual` for the latter.
 
 ### 3.3 `commitHead()` Return Cases
 
@@ -277,7 +284,7 @@ For each committed instruction:
 
 1. **RenameMap update**: for each destination `d`, drive `cmt_map_set_req_valid` with `arch_reg = flattenedDestIdx(d)`, `phys_reg = renamedDestIdx(d)`; assert `cmt_map_is_commit`.
 2. **MiscReg / CSR update**: if the instruction writes architectural CSRs, `updateMiscRegs(head_inst)`.
-3. **FreeList reclamation**: for each destination `d` where `newPhysReg != prevPhysReg`, push `prevPhysReg` to FreeList via `cmt_fl_free_req_valid`.
+3. **FreeList reclamation + architectural map update**: Read `prevPhysReg = cmt_map_old_phys_reg[i]` (returned by the RenameMap write-with-acknowledgment when Commit issues `cmt_map_set_req` with `arch_reg + new_phys_reg`). Push `prevPhysReg` to FreeList for reclamation. Then `setEntry(arch, new_phys_reg)` updates the architectural map. (Per ADR 0005, `prev_phys_reg` is removed from the ROB entry format; `prevPhysReg` is no longer read from the ROB entry.)
 4. **ROB retire**: advance head pointer by the number of committed entries.
 5. **Broadcast**: `bc_done_seqnum[tid] = head_inst.seqNum` (broadcast to Fetch/BAC, IEW, Rename — §1.6).
 6. **Store flag**: if store/atomic, `committedStores[tid] = 1`.
@@ -312,7 +319,7 @@ When the ROB head carries a fault and the guard (`inst_num == 0 && !iew_has_stor
 1. Mark head completed.
 2. Execute `cpu_trap(tid, fault)` to update ISA state.
 3. Set `noSquashFromTC[tid]` during the critical section.
-4. Schedule `processTrapEvent` after `trapLatency` cycles (or `syscallRetryLatency` for `SyscallRetryFault`, CPU-sourced — CONTEXT.md Known Gap #9: impl uses single `trapLatency` only); set `trapInFlight[tid]` and `trapPending[tid]`, `trapCount[tid] = trapLatency - 1`.
+4. Schedule `processTrapEvent` after `trapLatency` cycles (or `syscallRetryLatency` for `SyscallRetryFault`, CPU-sourced — CONTEXT.md Known Gap #9: impl uses single `trapLatency` only); set `trapInFlight[tid]` and `trapPending[tid]`, `trapCount[tid] = trapLatency`. The authoritative end-to-end latency is `trapLatency + 1` cycles (round-1 §4.2): cycle N detects fault, cycle N+`trapLatency` sets `trapSquash`, cycle N+`trapLatency+1` drives the backward bus.
 5. `commitStatus[tid] = TrapPending`.
 6. `bc_trap_pending[tid] = 1`.
 7. Return false.
@@ -355,6 +362,16 @@ if ic_squash[tid] && commitStatus[tid] != TrapPending
 
 `trapSquash` calls `squashAll(tid)`, which uses `lastCommitedSeqNum[tid]` if the ROB is empty, otherwise `rob_head_seqnum - 1`. It does **not** drive `bc_squash_inst`. `trapSquash` also clears `fip_fifo[tid]`.
 
+In addition to calling `squashAll(tid)` and clearing `fip_fifo[tid]`, `trapSquash` processing clears the following state:
+
+- `trapPending[tid] = 0`
+- `trapInFlight[tid] = 0`
+- `trapSquash[tid] = 0`
+- `noSquashFromTC[tid] = 0`
+- `bc_trap_pending[tid] = 0`
+
+(Matches C++ `squashFromTrap` at `commit.cc:544-549`.)
+
 ### 3.8 `squashAfter` Two-Phase Handling
 
 When a `SerializeAfter` instruction or drain boundary is detected at the ROB head:
@@ -380,18 +397,19 @@ When a `SerializeAfter` instruction or drain boundary is detected at the ROB hea
 >
 > **Consumer-latch requirements:** Rename latches `rob_empty_latched[tid]`; IEW latches `rob_empty_seen[tid]` on observing `bc_rob_empty`.
 
+> **ROB entry readability invariant (C2-reduced):** ROB entries in the replay/fallback walk range remain readable until the walk completes. The ROB squash walk (tail removal) must not deallocate entries that Rename has not yet read. Two acceptable implementations:
+> (a) ROB stalls its squash walk when Rename's walk stalls (e.g., on `cmt_fip_full` for Phase 3).
+> (b) ROB provides walk data combinationally at squash initiation (latched in a buffer), decoupling ROB deallocation from Rename consumption.
+> Phase 2 (forward replay) is bounded by the checkpoint interval, making (a) trivially tractable.
+
 ### 3.10 `freeingInProgress` Drain
 
-When `commitStatus[tid] != ROBSquashing`:
+**FIP drain condition (revised):** The FIP FIFO is drained whenever it is non-empty, with strict priority:
+- During `Running`: commit-time frees occupy the `N_free` FreeList ports first; FIP drain fills leftover slots. A minimum reservation of `MaxDestRegs` ports per cycle is guaranteed for FIP drain when `fip_fifo[tid]` is non-empty.
+- During `ROBSquashing`: commit-time frees are zero (commit stalled), so the **full `N_free` bandwidth** is available for FIP drain. Drain proceeds at `N_free` slots per cycle.
+- `cmt_fip_full` back-pressure (ADR 0002) remains as a safety net.
 
-```
-num_commit_frees = count of prevPhysReg freed by normal commit
-budget = N_free - num_commit_frees
-pop up to budget entries from fip_fifo[tid]
-assign each to remaining cmt_fl_free_req_valid slots
-```
-
-**Strict priority** (ADR 0002): commit-time frees consume all `N_free` FreeList write slots; FIP drain fills leftover. FIP cannot starve (commit bounded by `commitWidth × MaxDestRegs`/cycle). No `MaxDestRegs` minimum reservation (advisory only).
+With forward-replay recovery (per ADR 0005), FIP is only populated by Phase 3 (free collection); the common path (Phase 2 forward replay) does not push FIP entries.
 
 **FIP clear on superseding squash:** When a new squash is initiated (trap, `squashAfter`, IEW), `fip_fifo[tid]` is cleared combinationally before the new walk begins. This enforces the invariant "FIP buffer is empty before the new walk begins."
 
@@ -479,7 +497,7 @@ IEW detects mispredict / memory violation
 Fault written to ROB head by WB (1 cycle)
     → Commit reads faulting head
     → cpu_trap() updates ISA state
-    → generateTrapEvent(): trapInFlight, trapPending, trapCount = trapLatency - 1
+    → generateTrapEvent(): trapInFlight, trapPending, trapCount = trapLatency
     → wait trapLatency cycles (countdown)
     → processTrapEvent(): trapSquash set
     → next cycle: squashAll() → backward bus squash

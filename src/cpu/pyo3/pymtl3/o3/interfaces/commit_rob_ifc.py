@@ -20,10 +20,12 @@ from .types import (
 
 @dataclass
 class CommitToROBReq:
-    """Commit → ROB request (ROB_Block_Spec Section 1.5).
+    """Commit -> ROB request (ROB_Block_Spec Section 1.5).
 
     Commit issues read/retire/clear as combinational operations; squash is a
-    one-cycle pulse that starts a multi-cycle walk.
+    one-cycle pulse that starts a multi-cycle walk. Checkpoint metadata
+    (ADR 0005, Spec Section 1.5) is carried alongside the thread field
+    ``rob_squash_thread`` which doubles as the checkpoint-owner thread.
     """
 
     rob_read_head_req: bool = False
@@ -45,6 +47,12 @@ class CommitToROBReq:
     bc_thread_exiting: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
     )
+    # Checkpoint metadata update (ADR 0005, Spec Section 1.5).
+    # rob_squash_thread identifies the owning thread for both save and restore.
+    rob_ckpt_save_valid: bool = False
+    rob_ckpt_save_seqnum: int = 0
+    rob_ckpt_restore_valid: bool = False
+    rob_ckpt_restore_seqnum: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -66,6 +74,10 @@ class CommitToROBReq:
                 self.rob_clear_can_commit_seqnum
             ),
             "bc_thread_exiting": [bool(v) for v in self.bc_thread_exiting],
+            "rob_ckpt_save_valid": bool(self.rob_ckpt_save_valid),
+            "rob_ckpt_save_seqnum": _u48(self.rob_ckpt_save_seqnum),
+            "rob_ckpt_restore_valid": bool(self.rob_ckpt_restore_valid),
+            "rob_ckpt_restore_seqnum": _u48(self.rob_ckpt_restore_seqnum),
         }
 
     @classmethod
@@ -94,12 +106,21 @@ class CommitToROBReq:
             bc_thread_exiting=d.get(
                 "bc_thread_exiting", [False] * P.MaxThreads
             ),
+            rob_ckpt_save_valid=d.get("rob_ckpt_save_valid", False),
+            rob_ckpt_save_seqnum=d.get("rob_ckpt_save_seqnum", 0),
+            rob_ckpt_restore_valid=d.get("rob_ckpt_restore_valid", False),
+            rob_ckpt_restore_seqnum=d.get("rob_ckpt_restore_seqnum", 0),
         )
 
 
 @dataclass
 class ROBHeadInst:
-    """ROB head instruction fields (Section 3.4.15)"""
+    """ROB head instruction fields (Section 3.4.15).
+
+    ADR 0005: ``robhi_prev_phys_reg`` removed; ``robhi_allocated_new`` added.
+    Commit derives ``prevPhysReg`` from ``arch_map[arch]`` at commit time
+    (M6 Option B).
+    """
 
     robhi_seqnum: int = 0
     robhi_tid: int = 0
@@ -115,8 +136,8 @@ class ROBHeadInst:
     robhi_phys_dest_reg: List[PhysRegId] = field(
         default_factory=lambda: [PhysRegId()] * P.MaxDestRegs
     )
-    robhi_prev_phys_reg: List[PhysRegId] = field(
-        default_factory=lambda: [PhysRegId()] * P.MaxDestRegs
+    robhi_allocated_new: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxDestRegs
     )
     robhi_is_store: bool = False
     robhi_num_misc_dests: int = 0
@@ -143,8 +164,8 @@ class ROBHeadInst:
             "robhi_phys_dest_reg": [
                 r.to_dict() for r in self.robhi_phys_dest_reg
             ],
-            "robhi_prev_phys_reg": [
-                r.to_dict() for r in self.robhi_prev_phys_reg
+            "robhi_allocated_new": [
+                bool(v) for v in self.robhi_allocated_new
             ],
             "robhi_is_store": bool(self.robhi_is_store),
             "robhi_num_misc_dests": self.robhi_num_misc_dests,
@@ -180,11 +201,11 @@ class ROBHeadInst:
                     [PhysRegId().to_dict()] * P.MaxDestRegs,
                 )
             ],
-            robhi_prev_phys_reg=[
-                PhysRegId.from_dict(r)
-                for r in d.get(
-                    "robhi_prev_phys_reg",
-                    [PhysRegId().to_dict()] * P.MaxDestRegs,
+            robhi_allocated_new=[
+                bool(v)
+                for v in d.get(
+                    "robhi_allocated_new",
+                    [False] * P.MaxDestRegs,
                 )
             ],
             robhi_is_store=d.get("robhi_is_store", False),

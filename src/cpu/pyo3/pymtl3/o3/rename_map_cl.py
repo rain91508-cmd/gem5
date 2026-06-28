@@ -127,6 +127,7 @@ class RenameMapCL(Component):
         cfg_max_width=P.MaxWidth,
         cfg_max_src_regs=P.MaxSrcRegs,
         cfg_max_dest_regs=P.MaxDestRegs,
+        cfg_commit_width=P.commitWidth,
     ):
         # ------------------------------------------------------------------
         # Config parameters (s._cfg_*)
@@ -153,6 +154,7 @@ class RenameMapCL(Component):
         s._cfg_max_width = cfg_max_width
         s._cfg_max_src_regs = cfg_max_src_regs
         s._cfg_max_dest_regs = cfg_max_dest_regs
+        s._cfg_commit_width = cfg_commit_width
         s._cfg_num_renameable_classes = 7
         s._cfg_squash_width = P.SquashWidth
         s._cfg_max_arch_regs = max(s._cfg_num_arch_regs_per_class)
@@ -253,6 +255,42 @@ class RenameMapCL(Component):
         s._make_pin_count = _make_pin_count
 
         # cl_check: const_func
+        def _make_ckpt_seqnum():
+            """Create per-slot checkpoint seqnum array: all zeros.
+
+            Spec Section 3.4 (ADR 0005): ckpt_seqNum[slot] stores the
+            sequence number of the saved point for CAM-driven restore
+            lookup (Spec Section 4.6 Phase 1).
+
+            Pure helper (no .append, no comprehensions) — safe for
+            @update_ff under fv-strict.
+            """
+            return [0] * s._cfg_num_checkpoints
+
+        # cl_check: const_func
+        def _make_ckpt_tid():
+            """Create per-slot checkpoint tid array: all zeros.
+
+            Spec Section 3.4 (ADR 0005): ckpt_tid[slot] is ESSENTIAL
+            for SMT correctness — the CAM lookup filters by
+            ckpt_tid[slot] == tid.
+            """
+            return [0] * s._cfg_num_checkpoints
+
+        # cl_check: const_func
+        def _make_ckpt_valid():
+            """Create per-slot checkpoint valid array: all False.
+
+            Spec Section 3.4 (ADR 0005): ckpt_valid[slot] indicates
+            whether a slot is occupied.
+            """
+            return [False] * s._cfg_num_checkpoints
+
+        s._make_ckpt_seqnum = _make_ckpt_seqnum
+        s._make_ckpt_tid = _make_ckpt_tid
+        s._make_ckpt_valid = _make_ckpt_valid
+
+        # cl_check: const_func
         def _make_bypass_phys_reg():
             """Create bypass phys-reg array: all default PhysRegId.
             Pure helper (no comprehensions) — safe for @update_ff under fv-strict."""
@@ -311,6 +349,16 @@ class RenameMapCL(Component):
         s._state_restore_done = False
         s._state_save_done = False
         s._state_save_id = 0
+        # Checkpoint metadata (ADR 0005, Spec Section 3.4):
+        # per-slot seqnum/tid/valid for CAM-driven restore lookup.
+        s._state_ckpt_seqnum = _make_ckpt_seqnum()
+        s._state_ckpt_tid = _make_ckpt_tid()
+        s._state_ckpt_valid = _make_ckpt_valid()
+        # Circular-next-free pointer for slot allocation (Spec Section 4.8 M8).
+        s._state_ckpt_next_free = 0
+        # Overflow pulse (Spec Section 4.8 m8): pulses when a save
+        # overwrites a still-valid slot.
+        s._state_ckpt_overflow = False
 
         # ------------------------------------------------------------------
         # Bulk data buffers (s._pending_*_data_* -- modified in place by
@@ -358,10 +406,13 @@ class RenameMapCL(Component):
         #   phys_reg, is_commit, tid)
         s._pending_commit = None
 
-        # checkpoint_save: None = idle, tuple = (ckpt_id, tid)
+        # checkpoint_save: None = idle, tuple = (ckpt_id, tid, seqnum)
         s._pending_ckpt_save = None
 
-        # checkpoint_restore: None = idle, tuple = (ckpt_id, tid)
+        # checkpoint_restore: None = idle, tuple = (found_slot_id, tid, SQ).
+        # found_slot_id is determined by CAM lookup in the CalleeIfcCL
+        # method (Spec Section 4.6 Phase 1).  None when CAM lookup
+        # found no match (architectural impossibility per ADR 0005).
         s._pending_ckpt_restore = None
 
         # ------------------------------------------------------------------
@@ -689,22 +740,35 @@ class RenameMapCL(Component):
         def _commit_set_req_method(req, tid=0):
             """Process Commit-driven setEntry request.
 
-            Spec reference: RenameMap_Block_Spec.md Section 4.3.
+            Spec reference: RenameMap_Block_Spec.md Section 4.3, 2.2
+            (M6 Option B per ADR 0005).
 
             Buffers a single setEntry operation in pending_* for
             @update_ff to apply.  When cmt_map_is_commit is asserted,
             both spec_map and arch_map are updated.  Otherwise (squash
             recovery via commit path), only spec_map is updated.
 
+            M6 Option B (write-with-acknowledgment): returns the OLD
+            phys reg that was at ``arch_reg`` in ``arch_map`` via
+            ``cmt_map_old_phys_reg[0]`` so Commit can free it without
+            a dedicated read port.
+
             rdy(): always True.
             """
             resp = s._pre_commit_resp
             resp.cmt_map_set_ack = False
+            # Reset old_phys_reg vector for this call (single-slot).
+            for i in range(s._cfg_commit_width):
+                resp.cmt_map_old_phys_reg[i] = _make_phys_reg_id()
             if req.cmt_map_set_req_valid:
                 arch_reg = req.cmt_map_arch_reg
                 c = arch_reg.reg_class
                 a = arch_reg.index
                 if c < s._cfg_num_renameable_classes and a < s._cfg_num_arch_regs_per_class[c]:
+                    # M6 Option B: read OLD phys reg from arch_map before
+                    # the update is applied (Spec Section 2.2, 3.2).
+                    old_phys_reg = s._state_arch_map[tid][c][a]
+                    resp.cmt_map_old_phys_reg[0] = old_phys_reg
                     # Single composite pending var: (class, arch_idx,
                     # phys_reg, is_commit, tid).  @update_ff unpacks the
                     # tuple and applies to spec_map (and arch_map when
@@ -730,18 +794,25 @@ class RenameMapCL(Component):
         def _checkpoint_save_method(req):
             """Buffer checkpoint save request.
 
-            Spec reference: RenameMap_Block_Spec.md Section 4.6, 5.
+            Spec reference: RenameMap_Block_Spec.md Section 4.6, 4.8, 5
+            (ADR 0005: MANDATORY for all ROB sizes).
 
             Buffers the save request in pending_* for @update_ff to
-            apply.  Also forwards to the FreeList for atomic checkpoint
-            save (Spec Section 8.5: checkpoint atomicity).
+            apply.  The save captures spec_map[tid] → ckpt_map[ckpt_id]
+            and stores per-slot metadata (seqnum, tid, valid) for
+            CAM-driven restore lookup (Spec Section 4.6 Phase 1).
+            Also forwards to the FreeList for atomic checkpoint save
+            (Spec Section 8.5: checkpoint atomicity).
 
             rdy(): returns s._pending_ckpt_save is None (can't save
             if already pending).
             """
-            # Single composite pending var: (ckpt_id, tid).
-            # @update_ff unpacks the tuple and saves spec_map to ckpt_map.
-            s._pending_ckpt_save = (req.rmap_ckpt_id, req.rmap_ckpt_tid)
+            # Single composite pending var: (ckpt_id, tid, seqnum).
+            # @update_ff unpacks the tuple and saves spec_map to ckpt_map,
+            # then sets ckpt_seqnum/tid/valid metadata.
+            s._pending_ckpt_save = (
+                req.rmap_ckpt_id, req.rmap_ckpt_tid, req.rmap_ckpt_seqnum
+            )
             # Forward to FreeList for atomic checkpoint (Spec Section 8.5)
             fl_req = s._pre_fl_ckpt_save_req
             fl_req.fl_ckpt_save_valid = True
@@ -760,29 +831,53 @@ class RenameMapCL(Component):
         # ------------------------------------------------------------------
 
         def _checkpoint_restore_method(req):
-            """Buffer checkpoint restore request.
+            """Buffer checkpoint restore request with CAM lookup.
 
-            Spec reference: RenameMap_Block_Spec.md Section 4.6, 5.
+            Spec reference: RenameMap_Block_Spec.md Section 4.6 Phase 1,
+            5 (ADR 0005: forward replay is the only recovery path).
 
-            Buffers the restore request in pending_* for @update_ff to
-            apply.  Restore is a registered 1-cycle operation; state is
-            updated in the next @update_ff.  Also forwards to the
-            FreeList for atomic checkpoint restore (Spec Section 8.5).
+            Performs a parallel CAM lookup across all NumCheckpoints
+            slots to find the largest ckpt_seqNum such that
+            ``ckpt_valid[slot] AND ckpt_tid[slot] == tid AND
+            ckpt_seqNum[slot] <= SQ`` (Spec Section 4.6 Phase 1 step 1).
+            The interval-counter safety net guarantees a match (ADR 0005).
+
+            If found: buffers the restore with ``(found_slot_id, tid,
+            SQ)`` and forwards to FreeList for atomic restore.
+            If not found (architectural impossibility): does not buffer
+            and does not forward; restore_done stays False.
 
             rdy(): returns s._pending_ckpt_restore is None (can't
             restore if already pending).
             """
-            # Single composite pending var: (ckpt_id, tid).
-            # @update_ff unpacks the tuple and restores spec_map from
-            # ckpt_map.
-            s._pending_ckpt_restore = (
-                req.rmap_ckpt_restore_id, req.rmap_ckpt_restore_tid
-            )
-            # Forward to FreeList for atomic checkpoint (Spec Section 8.5)
-            fl_req = s._pre_fl_ckpt_restore_req
-            fl_req.fl_ckpt_restore_valid = True
-            fl_req.fl_ckpt_restore_id = req.rmap_ckpt_restore_id
-            s.call_free_list_ckpt_restore(fl_req)
+            restore_tid = req.rmap_ckpt_restore_tid
+            restore_sq = req.rmap_ckpt_restore_seqnum
+            # CAM lookup: find the largest ckpt_seqnum <= SQ with
+            # ckpt_valid and ckpt_tid match (Spec Section 4.6 Phase 1).
+            found_slot = -1
+            best_seqnum = -1
+            for slot in range(s._cfg_num_checkpoints):
+                if (
+                    s._state_ckpt_valid[slot]
+                    and s._state_ckpt_tid[slot] == restore_tid
+                    and s._state_ckpt_seqnum[slot] <= restore_sq
+                ):
+                    if s._state_ckpt_seqnum[slot] > best_seqnum:
+                        best_seqnum = s._state_ckpt_seqnum[slot]
+                        found_slot = slot
+            if found_slot >= 0:
+                # Single composite pending var: (found_slot_id, tid, SQ).
+                # @update_ff copies ckpt_map[found_slot] → spec_map[tid],
+                # invalidates younger checkpoints, sets restore_done.
+                s._pending_ckpt_restore = (found_slot, restore_tid, restore_sq)
+                # Forward to FreeList for atomic checkpoint restore
+                # (Spec Section 8.5) using the CAM-found slot ID.
+                fl_req = s._pre_fl_ckpt_restore_req
+                fl_req.fl_ckpt_restore_valid = True
+                fl_req.fl_ckpt_restore_id = found_slot
+                s.call_free_list_ckpt_restore(fl_req)
+            # else: CAM miss (architectural impossibility per ADR 0005).
+            # Do not buffer; restore_done stays False.
 
         s.checkpoint_restore = CalleeIfcCL(
             method=_checkpoint_restore_method,
@@ -848,6 +943,12 @@ class RenameMapCL(Component):
                 s._state_restore_done = False
                 s._state_save_done = False
                 s._state_save_id = 0
+                # Reset checkpoint metadata (ADR 0005, Spec Section 3.4, 4.7)
+                s._state_ckpt_seqnum = _make_ckpt_seqnum()
+                s._state_ckpt_tid = _make_ckpt_tid()
+                s._state_ckpt_valid = _make_ckpt_valid()
+                s._state_ckpt_next_free = 0
+                s._state_ckpt_overflow = False
 
                 # Reset bulk data buffers (R17: must match construct init)
                 s._pending_bypass_data_valid = [False] * (s._cfg_max_width * s._cfg_max_dest_regs)
@@ -868,16 +969,33 @@ class RenameMapCL(Component):
                 s._pending_ckpt_restore = None
             else:
                 # 1. Apply pending checkpoint restore (highest priority,
-                #    supersedes all, Spec Section 4.6).  Discards any
-                #    in-flight bypass apply.
+                #    supersedes all, Spec Section 4.6 Phase 1 per ADR 0005).
+                #    The found_slot_id was determined by CAM lookup in the
+                #    CalleeIfcCL method.  Discards any in-flight bypass apply.
                 if s._pending_ckpt_restore is not None:
-                    restore_id, restore_tid = s._pending_ckpt_restore
+                    found_slot, restore_tid, restore_sq = (
+                        s._pending_ckpt_restore
+                    )
+                    # Copy ckpt_map[found_slot] → spec_map[restore_tid]
                     for c in range(s._cfg_num_renameable_classes):
                         for a in range(s._cfg_max_arch_regs):
                             if a < s._cfg_num_arch_regs_per_class[c]:
                                 s._state_spec_map[restore_tid][c][a] = (
-                                    s._state_ckpt_map[restore_id][c][a]
+                                    s._state_ckpt_map[found_slot][c][a]
                                 )
+                    # Invalidate younger checkpoints (Spec Section 4.6
+                    # Phase 1 step 4, Constraint 7): for all slots m
+                    # where ckpt_valid AND ckpt_tid == restore_tid AND
+                    # ckpt_seqnum > restored seqnum, set valid = False.
+                    # LIFO for nested mispredict recovery.
+                    restored_seqnum = s._state_ckpt_seqnum[found_slot]
+                    for m in range(s._cfg_num_checkpoints):
+                        if (
+                            s._state_ckpt_valid[m]
+                            and s._state_ckpt_tid[m] == restore_tid
+                            and s._state_ckpt_seqnum[m] > restored_seqnum
+                        ):
+                            s._state_ckpt_valid[m] = False
                     s._state_restore_done = True
                     s._pending_ckpt_restore = None
                     # Discard any pending bypass (stale after restore)
@@ -933,21 +1051,39 @@ class RenameMapCL(Component):
                         s._state_arch_map[commit_tid][c][a] = commit_phys_reg
                     s._pending_commit = None
 
-                # 6. Apply pending checkpoint save (Spec Section 4.6).
-                #    Captures the final spec_map state after all updates.
+                # 6. Apply pending checkpoint save (Spec Section 4.6, 4.8
+                #    per ADR 0005).  Captures the final spec_map state
+                #    after all updates, stores per-slot metadata for
+                #    CAM-driven restore, advances circular-next-free.
                 if s._pending_ckpt_save is not None:
-                    save_id, save_tid = s._pending_ckpt_save
+                    save_id, save_tid, save_seqnum = s._pending_ckpt_save
+                    # Detect overflow: saving into a still-valid slot
+                    # (Spec Section 4.8 m8).
+                    if s._state_ckpt_valid[save_id]:
+                        s._state_ckpt_overflow = True
+                    else:
+                        s._state_ckpt_overflow = False
+                    # Copy spec_map[save_tid] → ckpt_map[save_id]
                     for c in range(s._cfg_num_renameable_classes):
                         for a in range(s._cfg_max_arch_regs):
                             if a < s._cfg_num_arch_regs_per_class[c]:
                                 s._state_ckpt_map[save_id][c][a] = (
                                     s._state_spec_map[save_tid][c][a]
                                 )
+                    # Store per-slot checkpoint metadata (Spec Section 3.4)
+                    s._state_ckpt_seqnum[save_id] = save_seqnum
+                    s._state_ckpt_tid[save_id] = save_tid
+                    s._state_ckpt_valid[save_id] = True
                     s._state_save_done = True
                     s._state_save_id = save_id
+                    # Advance circular-next-free pointer (Spec Section 4.8 M8)
+                    s._state_ckpt_next_free = (
+                        s._state_ckpt_next_free + 1
+                    ) % s._cfg_num_checkpoints
                     s._pending_ckpt_save = None
                 else:
                     s._state_save_done = False
+                    s._state_ckpt_overflow = False
 
         s.up_rename_map = up_rename_map
 
@@ -972,6 +1108,45 @@ class RenameMapCL(Component):
             return s._state_ckpt_map[slot][c][a]
 
         s.get_ckpt_map_entry = get_ckpt_map_entry
+
+        def get_ckpt_seqnum(slot):
+            """Return the seqnum stored in checkpoint slot.
+
+            Spec Section 3.4 (ADR 0005): per-slot seqnum for CAM-driven
+            restore lookup.
+            """
+            return s._state_ckpt_seqnum[slot]
+
+        s.get_ckpt_seqnum = get_ckpt_seqnum
+
+        def get_ckpt_tid(slot):
+            """Return the tid stored in checkpoint slot.
+
+            Spec Section 3.4 (ADR 0005): per-slot tid, ESSENTIAL for
+            SMT CAM filtering.
+            """
+            return s._state_ckpt_tid[slot]
+
+        s.get_ckpt_tid = get_ckpt_tid
+
+        def is_ckpt_valid(slot):
+            """Return True if checkpoint slot is occupied.
+
+            Spec Section 3.4 (ADR 0005): per-slot valid bit.
+            """
+            return s._state_ckpt_valid[slot]
+
+        s.is_ckpt_valid = is_ckpt_valid
+
+        def get_ckpt_next_free():
+            """Return the circular-next-free slot pointer.
+
+            Spec Section 4.8 M8: slot allocation pointer for
+            circular-next-free allocation.
+            """
+            return s._state_ckpt_next_free
+
+        s.get_ckpt_next_free = get_ckpt_next_free
 
         def is_restore_done():
             """Return True if a checkpoint restore completed this cycle.

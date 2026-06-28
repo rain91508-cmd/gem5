@@ -95,6 +95,7 @@ class CommitCL(Component):
                   cfg_max_width=P.MaxWidth,
                   cfg_max_dest_regs=P.MaxDestRegs,
                   cfg_squash_width=P.SquashWidth,
+                  cfg_rmap_squash_width=P.SquashWidth,
                   cfg_rob_size=P.ROBSize):
 
         # ------------------------------------------------------------------
@@ -111,9 +112,14 @@ class CommitCL(Component):
         s._cfg_max_width = cfg_max_width
         s._cfg_max_dest_regs = cfg_max_dest_regs
         s._cfg_squash_width = cfg_squash_width
+        # ADR 0005 §0.3 / Spec §1.5: N_fip tracks the RenameMap-side walk
+        # width (RmapSquashWidth), not the ROB-side walk width.  Defaults
+        # to SquashWidth; may be smaller when the skid buffer caps throughput.
+        s._cfg_rmap_squash_width = cfg_rmap_squash_width
         s._cfg_rob_size = cfg_rob_size
         s._cfg_n_free = cfg_max_width * cfg_max_dest_regs
-        s._cfg_n_fip = cfg_squash_width * cfg_max_dest_regs
+        s._cfg_n_fip = cfg_rmap_squash_width * cfg_max_dest_regs
+        # FIP FIFO depth stays at 2 * SquashWidth * MaxDestRegs per ADR 0002.
         s._cfg_fip_fifo_depth = 2 * cfg_squash_width * cfg_max_dest_regs
         s._cfg_max_misc_regs = P.MaxMiscRegs
 
@@ -143,6 +149,21 @@ class CommitCL(Component):
             for i in range(s._cfg_max_threads):
                 result[i] = [None] * s._cfg_fip_fifo_depth
             return result
+
+        # cl_check: const_func
+        def _make_bc_squash_inst():
+            """Create a BcSquashInst (R32: wrap external constructor)."""
+            return BcSquashInst()
+
+        # cl_check: const_func
+        def _make_bc_mispredict_inst():
+            """Create a BcMispredictInst (R32: wrap external constructor)."""
+            return BcMispredictInst()
+
+        # cl_check: const_func
+        def _make_fip_write_resp():
+            """Create a RenameCommitFIPWriteResp (R32: wrap external constructor)."""
+            return RenameCommitFIPWriteResp()
 
         # ------------------------------------------------------------------
         # State variables (s._state_* — written only by @update_ff)
@@ -309,7 +330,7 @@ class CommitCL(Component):
             is_full = (
                 current_count + incoming_count >= s._cfg_fip_fifo_depth
             )
-            resp = RenameCommitFIPWriteResp()
+            resp = _make_fip_write_resp()
             resp.cmt_fip_full = is_full
             return resp
 
@@ -466,6 +487,20 @@ class CommitCL(Component):
             # rob_youngest_seqnum is owned by the ROB (ADR 0001); Commit
             # consumes it directly from the ROB response — no local copy.
 
+            # ROB entry readability invariant (Spec Section 3.9):
+            # Commit reads the ROB head entry combinationally every cycle
+            # through rob_resp.rob_head_inst.  This is structurally safe
+            # because the ROB exposes a dedicated commit read port that is
+            # independent of the IEW writeback port; the only hazard — a
+            # same-cycle write+retire on the same entry — is resolved by
+            # the ROB enforcing "write before retire" within a cycle, so
+            # by the time Commit observes rob_head_ready the entry already
+            # reflects its executed result.  Commit therefore does NOT need
+            # to buffer the head locally across cycles; the entry may be
+            # re-fetched each cycle without inconsistency.  hasStoresToWB
+            # falling-edge detection (Spec 3.9) is the one exception that
+            # requires Commit-side latching — see has_stores_to_wb_prev.
+
             # --------------------------------------------------------------
             # 3. Continue ROB squash (Spec Section 3.1)
             #    Advance EXISTING ROBSquashing walks before initiating
@@ -522,6 +557,14 @@ class CommitCL(Component):
                 if s._state_trap_squash[tid]:
                     s._next_trap_squash[tid] = False
                     s._next_trap_pending[tid] = False
+                    # Bug Fix M4 (ADR 0005 §1): clear all trap-related state
+                    # so no stale signal leaks into the post-squash Running
+                    # window.  trap_in_flight may still be asserted if the
+                    # trapLatency countdown was interrupted by a redirect;
+                    # no_squash_from_tc must be cleared so the next TC trap
+                    # is allowed to fire.
+                    s._next_trap_in_flight[tid] = False
+                    s._next_no_squash_from_tc[tid] = False
                     # squashAll: use lastCommitedSeqNum if ROB empty
                     sq_seqnum = s._state_last_committed_seqnum[tid]
                     if rob_resp is not None:
@@ -569,7 +612,7 @@ class CommitCL(Component):
                     s._next_bc_rename_squash_seqnum[tid] = sq_seqnum
                     s._next_bc_done_seqnum[tid] = sq_seqnum
                     # Drive bc_squash_inst from buffered instruction
-                    sq_inst = BcSquashInst()
+                    sq_inst = _make_bc_squash_inst()
                     sq_inst.bc_sq_inst_seqnum = sq_seqnum
                     sq_inst.bc_sq_inst_tid = tid
                     s._next_bc_squash_inst[tid] = sq_inst
@@ -623,7 +666,7 @@ class CommitCL(Component):
                                 iew.ic_next_pc[tid]
                             )
                             # Set bc_squash_inst for IEW squash.
-                            sq_inst = BcSquashInst()
+                            sq_inst = _make_bc_squash_inst()
                             sq_inst.bc_sq_inst_seqnum = squashed_inst
                             sq_inst.bc_sq_inst_tid = tid
                             s._next_bc_squash_inst[tid] = sq_inst
@@ -634,7 +677,7 @@ class CommitCL(Component):
                                         break
                                     mp = iew.ic_mispredict_inst[mi]
                                     if mp.ic_misp_inst_tid == tid:
-                                        mp_inst = BcMispredictInst()
+                                        mp_inst = _make_bc_mispredict_inst()
                                         mp_inst.bc_misp_inst_seqnum = (
                                             mp.ic_misp_inst_seqnum
                                         )
@@ -753,7 +796,50 @@ class CommitCL(Component):
                             rob_req.rob_retire_req = True
                             rob_req.rob_retire_thread = selected_tid
                             rob_req.rob_retire_count = 1
-                        # Step 7: FU check (simplified — always pass)
+                        # Step 7: noCapableFU MCE path (Spec Section 3.2
+                        # step 7, Bug Fix M3).  CL-model convention:
+                        # robhi_status == 3 indicates the head requires an
+                        # FU not present in the FU pool (noCapableFU).
+                        # Inject MCE fault, set completed, follow §3.6
+                        # fault path (cpu_trap, noSquashFromTC critical
+                        # section, generateTrapEvent, TrapPending).  Break.
+                        elif head.robhi_status == 3:
+                            mce_fault = s._pre_fault_info
+                            mce_fault.fault_valid = True
+                            mce_fault.fault_code = 0xFF  # MCE sentinel
+                            mce_fault.fault_addr = 0
+                            if (rob_req.rob_retire_count == 0 and
+                                    not iew_has_stores[selected_tid]):
+                                # Guard met — process trap via fault path
+                                commit_trap_flag[selected_tid] = True
+                                s._next_commit_status[selected_tid] = (
+                                    CommitStatus.TrapPending
+                                )
+                                s._next_bc_trap_pending[selected_tid] = (
+                                    True
+                                )
+                                s._next_no_squash_from_tc[selected_tid] = (
+                                    True
+                                )
+                                if (s.cpu_trap.rdy.method is not None and
+                                        s.cpu_trap.rdy()):
+                                    s.cpu_trap(mce_fault)
+                                # Schedule trap squash (Bug Fix m3:
+                                # trapCount = trapLatency, not trapLatency-1)
+                                if s._cfg_trap_latency <= 1:
+                                    s._next_trap_squash[selected_tid] = (
+                                        True
+                                    )
+                                    s._next_trap_in_flight[selected_tid] = (
+                                        False
+                                    )
+                                else:
+                                    s._next_trap_in_flight[selected_tid] = (
+                                        True
+                                    )
+                                    s._next_trap_count[selected_tid] = (
+                                        s._cfg_trap_latency
+                                    )
                         # Step 8: commitHead
                         elif (not head.robhi_executed and
                               head.robhi_status == 0):
@@ -797,7 +883,10 @@ class CommitCL(Component):
                                 if (s.cpu_trap.rdy.method is not None and
                                         s.cpu_trap.rdy()):
                                     s.cpu_trap(head.robhi_fault)
-                                # Schedule trap squash
+                                # Schedule trap squash (Bug Fix m3:
+                                # trapCount = trapLatency, not trapLatency-1.
+                                # Authoritative latency is trapLatency+1
+                                # cycles per round-1 §4.2.)
                                 if s._cfg_trap_latency <= 1:
                                     s._next_trap_squash[selected_tid] = (
                                         True
@@ -810,14 +899,24 @@ class CommitCL(Component):
                                         True
                                     )
                                     s._next_trap_count[selected_tid] = (
-                                        s._cfg_trap_latency - 1
+                                        s._cfg_trap_latency
                                     )
                         else:
                             # Normal commit (Spec Section 3.4)
-                            # RenameMap update
+                            # M6 Option B (ADR 0005): write-with-acknowledgment.
+                            # For each dest where allocated_new[d] is True,
+                            # send cmt_map_set_req with arch_reg + new_phys_reg;
+                            # RenameMap returns the OLD phys reg (previously at
+                            # arch_reg in arch_map) via cmt_map_old_phys_reg[d].
+                            # Push the OLD phys reg to FreeList for reclamation.
+                            # When allocated_new[d] is False: no set_req and no
+                            # free — pinned-register reuse (old phys reg is
+                            # still the current one).
                             for d in range(s._cfg_max_dest_regs):
                                 if d >= head.robhi_num_dests:
                                     break
+                                if not head.robhi_allocated_new[d]:
+                                    continue
                                 rmap_req = s._pre_rmap_req
                                 rmap_req.cmt_map_set_req_valid = True
                                 rmap_req.cmt_map_arch_reg = (
@@ -829,22 +928,36 @@ class CommitCL(Component):
                                 rmap_req.cmt_map_is_commit = True
                                 if (s.cmt_rmap_req.rdy.method is not None
                                         and s.cmt_rmap_req.rdy()):
-                                    s.cmt_rmap_req(rmap_req)
-
-                            # FreeList reclamation (Spec Section 3.4.3)
-                            for d in range(s._cfg_max_dest_regs):
-                                if d >= head.robhi_num_dests:
-                                    break
-                                prev_reg = head.robhi_prev_phys_reg[d]
-                                new_reg = head.robhi_phys_dest_reg[d]
-                                if (prev_reg.flat_index !=
-                                        new_reg.flat_index):
-                                    commit_free_list[commit_free_count] = (
-                                        prev_reg
+                                    rmap_resp = s.cmt_rmap_req(rmap_req)
+                                    # M6 Option B: cmt_map_old_phys_reg[d]
+                                    # holds the OLD phys reg that was at
+                                    # arch_reg in arch_map.
+                                    old_phys = (
+                                        rmap_resp.cmt_map_old_phys_reg[d]
                                     )
-                                    commit_free_count += 1
+                                    new_reg = head.robhi_phys_dest_reg[d]
+                                    if (old_phys.flat_index !=
+                                            new_reg.flat_index):
+                                        commit_free_list[
+                                            commit_free_count
+                                        ] = old_phys
+                                        commit_free_count += 1
 
                             # ROB retire
+                            # rob_retire_ack semantics (Spec Section 3.2):
+                            # Setting rob_retire_req=True with
+                            # rob_retire_count=1 instructs the ROB to drop
+                            # the head entry at the end of this cycle.  The
+                            # ROB does NOT return a per-retire acknowledgment
+                            # pulse; instead, Commit infers completion from
+                            # the next cycle's rob_head_inst pointing at the
+                            # successor instruction (seqnum advances) and
+                            # from the ROB free-entry count incrementing in
+                            # rob_resp.rob_free_entries.  Multiple retires in
+                            # one cycle are not modeled here (commitWidth=1
+                            # in the CL model); the wider-path production
+                            # Commit would set rob_retire_count = N and rely
+                            # on the same successor-observation invariant.
                             rob_req.rob_retire_req = True
                             rob_req.rob_retire_thread = selected_tid
                             rob_req.rob_retire_count = 1
@@ -932,30 +1045,34 @@ class CommitCL(Component):
                 )
                 fl_free_idx += 1
 
-            # Drain FIP ring buffer if not squashing (Spec Section 3.10)
+            # Drain FIP ring buffer (Spec Section 3.10, ADR 0005 §0.3):
+            # - During Running: commit-time frees occupy N_free first;
+            #   FIP drain fills leftover slots (strict priority).
+            # - During ROBSquashing: commit frees are zero (no retirement),
+            #   so the full N_free bandwidth is available for FIP drain.
+            # FIP cannot starve — commit is bounded by commitWidth ×
+            # MaxDestRegs per cycle.
             for tid in range(s._cfg_max_threads):
-                if (s._next_commit_status[tid] !=
-                        CommitStatus.ROBSquashing):
-                    for i in range(s._cfg_n_free):
-                        if s._next_fip_count[tid] <= 0:
-                            break
-                        if fl_free_idx >= s._cfg_n_free:
-                            break
-                        # Pop from FIP ring buffer (head advances)
-                        phys_reg = (
-                            s._next_fip_data[tid][s._next_fip_head[tid]]
-                        )
-                        s._next_fip_head[tid] = (
-                            s._next_fip_head[tid] + 1
-                        )
-                        if s._next_fip_head[tid] >= s._cfg_fip_fifo_depth:
-                            s._next_fip_head[tid] = 0
-                        s._next_fip_count[tid] -= 1
-                        fl_req.cmt_fl_free_req_valid[fl_free_idx] = True
-                        fl_req.cmt_fl_free_phys_reg[fl_free_idx] = (
-                            phys_reg
-                        )
-                        fl_free_idx += 1
+                for i in range(s._cfg_n_free):
+                    if s._next_fip_count[tid] <= 0:
+                        break
+                    if fl_free_idx >= s._cfg_n_free:
+                        break
+                    # Pop from FIP ring buffer (head advances)
+                    phys_reg = (
+                        s._next_fip_data[tid][s._next_fip_head[tid]]
+                    )
+                    s._next_fip_head[tid] = (
+                        s._next_fip_head[tid] + 1
+                    )
+                    if s._next_fip_head[tid] >= s._cfg_fip_fifo_depth:
+                        s._next_fip_head[tid] = 0
+                    s._next_fip_count[tid] -= 1
+                    fl_req.cmt_fl_free_req_valid[fl_free_idx] = True
+                    fl_req.cmt_fl_free_phys_reg[fl_free_idx] = (
+                        phys_reg
+                    )
+                    fl_free_idx += 1
 
             # Send fl_req if any frees
             fl_req_needed = False
@@ -1215,6 +1332,14 @@ class CommitCL(Component):
         def get_trap_pending(tid):
             return s._next_trap_pending[tid]
         s.get_trap_pending = get_trap_pending
+
+        def get_trap_count(tid):
+            return s._next_trap_count[tid]
+        s.get_trap_count = get_trap_count
+
+        def get_trap_squash(tid):
+            return s._next_trap_squash[tid]
+        s.get_trap_squash = get_trap_squash
 
         def get_committed_stores(tid):
             return s._next_committed_stores[tid]

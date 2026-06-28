@@ -106,7 +106,11 @@ class TestNormalCommit:
                               executed=True, num_dests=1,
                               flat_dest_reg=[arch_reg],
                               phys_dest_reg=[phys_reg],
-                              prev_phys_reg=[prev_reg])
+                              allocated_new=[True])
+        # M6 Option B: RenameMap returns the OLD phys reg via
+        # cmt_map_old_phys_reg[d].  Configure the mock so dest 0 maps to
+        # prev_reg (the register being replaced).
+        rmap.next_old_phys_reg = [prev_reg]
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -118,7 +122,7 @@ class TestNormalCommit:
         assert req.cmt_map_is_commit == True
 
     def test_commit_frees_prev_phys_reg_to_freelist(self):
-        h, c, _, _, fl, _ = make_commit()
+        h, c, _, rmap, fl, _ = make_commit()
         arch_reg = make_reg_id(0, 5)
         phys_reg = make_phys_reg(0, 10, 10)
         prev_reg = make_phys_reg(0, 3, 3)
@@ -126,7 +130,10 @@ class TestNormalCommit:
                               executed=True, num_dests=1,
                               flat_dest_reg=[arch_reg],
                               phys_dest_reg=[phys_reg],
-                              prev_phys_reg=[prev_reg])
+                              allocated_new=[True])
+        # M6 Option B: RenameMap returns prev_reg as the OLD phys reg at
+        # arch_reg.  Commit must push prev_reg to the FreeList.
+        rmap.next_old_phys_reg = [prev_reg]
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -339,9 +346,10 @@ class TestFaultTrap:
     def test_trap_countdown_multi_cycle(self):
         """Multi-cycle trap countdown fires trap_squash after latency.
 
-        With trap_latency=3, the trap countdown takes 2 extra cycles
-        (trap_count starts at latency-1=2). After the countdown reaches
-        zero, trap_squash fires and trap_in_flight is cleared.
+        With trap_latency=3, the trap countdown takes 3 decrement cycles
+        (trap_count starts at latency=3 per Bug Fix m3, ADR 0005 §1).
+        After the countdown reaches zero, trap_squash fires and
+        trap_in_flight is cleared.
         """
         h, c, _, _, _, _ = make_commit(trap_latency=3)
         fault = make_fault(fault_valid=True, fault_code=1)
@@ -352,22 +360,26 @@ class TestFaultTrap:
         resp.rob_head_ready_per_thread[0] = True
         c.rob_resp(resp)
         h.sim_tick()
-        # Cycle 1: trap initiated
+        # Cycle 1: trap initiated (trap_count = trapLatency = 3)
         assert c.get_trap_in_flight(0) == True
         assert c.get_commit_status(0) == CommitStatus.TrapPending
-        # Cycle 2: countdown decrements
+        # Cycle 2: countdown decrements (3 -> 2)
         c.rob_resp(make_rob_resp(is_empty=[True]))
         h.sim_tick()
         assert c.get_trap_in_flight(0) == True
-        # Cycle 3: countdown decrements to 0
+        # Cycle 3: countdown decrements (2 -> 1)
         c.rob_resp(make_rob_resp(is_empty=[True]))
         h.sim_tick()
         assert c.get_trap_in_flight(0) == True
-        # Cycle 4: countdown reaches 0, trap_squash fires, trap_in_flight cleared
+        # Cycle 4: countdown decrements (1 -> 0)
+        c.rob_resp(make_rob_resp(is_empty=[True]))
+        h.sim_tick()
+        assert c.get_trap_in_flight(0) == True
+        # Cycle 5: countdown reaches 0, trap_squash fires, trap_in_flight cleared
         c.rob_resp(make_rob_resp(is_empty=[True]))
         h.sim_tick()
         assert c.get_trap_in_flight(0) == False
-        # Cycle 5: trap_squash handling initiates squash
+        # Cycle 6: trap_squash handling initiates squash
         c.rob_resp(make_rob_resp(is_empty=[True]))
         h.sim_tick()
         assert c.get_commit_status(0) == CommitStatus.ROBSquashing
@@ -541,7 +553,7 @@ class TestFIPDrain:
         assert any(fl_req.cmt_fl_free_req_valid)
 
     def test_fip_commit_frees_have_priority(self):
-        h, c, _, _, fl, _ = make_commit()
+        h, c, _, rmap, fl, _ = make_commit()
         fip_reg = make_phys_reg(0, 7, 7)
         fip_req = make_fip_write([True], [fip_reg], thread=0)
         c.fip_write(fip_req)
@@ -553,7 +565,9 @@ class TestFIPDrain:
                               executed=True, num_dests=1,
                               flat_dest_reg=[arch_reg],
                               phys_dest_reg=[phys_reg],
-                              prev_phys_reg=[prev_reg])
+                              allocated_new=[True])
+        # M6 Option B: RenameMap returns prev_reg as the OLD phys reg.
+        rmap.next_old_phys_reg = [prev_reg]
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -732,3 +746,286 @@ class TestADRCompliance:
         # Tick again with no new bc_in — prev latch falls to False.
         h.sim_tick()
         assert c.get_has_stores_to_wb_prev(0) == False
+
+
+class TestADR0005M6OptionB:
+    """ADR 0005 §0.3 / Spec §1.5: M6 Option B (write-with-acknowledgment)
+    and FIP drain during ROBSquashing.
+    """
+
+    def test_commit_derives_prev_phys_reg_via_m6_option_b(self):
+        """M6 Option B: Commit sends cmt_map_set_req with arch_reg +
+        new_phys_reg; RenameMap returns OLD phys reg via
+        cmt_map_old_phys_reg[d].  Commit must push the OLD phys reg
+        (NOT the new one) to the FreeList.
+        """
+        h, c, _, rmap, fl, _ = make_commit()
+        arch_reg = make_reg_id(0, 5)
+        new_phys = make_phys_reg(0, 10, 10)  # the new phys reg
+        old_phys = make_phys_reg(0, 3, 3)    # the prev phys reg
+        head = make_head_inst(seqnum=1, pc=0x100, can_commit=True,
+                              executed=True, num_dests=1,
+                              flat_dest_reg=[arch_reg],
+                              phys_dest_reg=[new_phys],
+                              allocated_new=[True])
+        # RenameMap returns old_phys as the OLD phys reg at arch_reg.
+        rmap.next_old_phys_reg = [old_phys]
+        resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp)
+        h.sim_tick()
+        # Verify rmap got a set_req for the new phys reg.
+        assert len(rmap.captured_reqs) > 0
+        req = rmap.captured_reqs[-1]
+        assert req.cmt_map_set_req_valid == True
+        assert req.cmt_map_phys_reg.flat_index == new_phys.flat_index
+        # Verify FreeList got old_phys (NOT new_phys) for reclamation.
+        assert len(fl.captured_reqs) > 0
+        fl_req = fl.captured_reqs[-1]
+        freed_indices = [
+            fl_req.cmt_fl_free_phys_reg[i].flat_index
+            for i in range(16)
+            if fl_req.cmt_fl_free_req_valid[i]
+        ]
+        assert old_phys.flat_index in freed_indices
+        assert new_phys.flat_index not in freed_indices
+
+    def test_commit_skips_free_when_allocated_new_false(self):
+        """M6 Option B: when allocated_new[d] is False (pinned-register
+        reuse), Commit must NOT issue cmt_map_set_req and must NOT push
+        any phys reg to the FreeList for that dest.
+        """
+        h, c, _, rmap, fl, _ = make_commit()
+        arch_reg = make_reg_id(0, 5)
+        phys_reg = make_phys_reg(0, 10, 10)
+        head = make_head_inst(seqnum=1, pc=0x100, can_commit=True,
+                              executed=True, num_dests=1,
+                              flat_dest_reg=[arch_reg],
+                              phys_dest_reg=[phys_reg],
+                              allocated_new=[False])  # pinned reuse
+        resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp)
+        h.sim_tick()
+        # No rmap set_req should be issued for this dest.
+        assert len(rmap.captured_reqs) == 0
+        # No FreeList free should be issued.
+        assert len(fl.captured_reqs) == 0
+
+    def test_fip_drain_during_rob_squashing_full_bandwidth(self):
+        """ADR 0005 §0.3 / Spec §3.10: FIP drains during ROBSquashing.
+        During ROBSquashing, commit frees are zero, so the full N_free
+        bandwidth is available for FIP drain.  Push 2 FIP entries, enter
+        ROBSquashing, and verify they drain in a single cycle.
+        """
+        # squash_width=1, max_dest_regs=1 → N_fip=1, N_free=8*1=8
+        # FIP FIFO depth = 2*1*1 = 2
+        h, c, _, _, fl, _ = make_commit(squash_width=1, max_dest_regs=1)
+        # Push 2 FIP entries (fills FIFO to depth=2 over 2 cycles).
+        fip_reg_a = make_phys_reg(0, 7, 7)
+        fip_reg_b = make_phys_reg(0, 8, 8)
+        c.fip_write(make_fip_write([True], [fip_reg_a], thread=0))
+        h.sim_tick()
+        # After tick: state_count=1 (drain happened first when count=0,
+        # then push).  Now push second entry.
+        c.fip_write(make_fip_write([True], [fip_reg_b], thread=0))
+        h.sim_tick()
+        # After tick: drain happens first (1 entry drained, count=0),
+        # then push (count=1).  So count=1 here.
+        assert c.get_fip_fifo_count(0) == 1
+        # Now enter ROBSquashing via IEW squash.
+        c.rob_resp(make_rob_resp(youngest_seqnum=[100]))
+        iew = make_iew_req(squash=True, tid=0, seqnum=50, next_pc=0x200)
+        c.iew_from(iew)
+        h.sim_tick()
+        # Squash clears FIP FIFO (Spec 3.10), so count=0 after squash tick.
+        # The pre-squash entry is wiped.  Now push another FIP during
+        # ROBSquashing and verify it drains next cycle (full bandwidth).
+        c.fip_write(make_fip_write([True], [fip_reg_a], thread=0))
+        h.sim_tick()
+        # Push happened AFTER drain (count was 0), so count=1 this cycle.
+        assert c.get_fip_fifo_count(0) == 1
+        # Next cycle: drain consumes the entry (full N_free bandwidth
+        # available during ROBSquashing).
+        c.rob_resp(make_rob_resp(is_empty=[True], squash_done=[True]))
+        h.sim_tick()
+        assert c.get_fip_fifo_count(0) == 0
+        # FreeList should have received the FIP entry.
+        assert len(fl.captured_reqs) > 0
+
+    def test_fip_drain_during_running_strict_priority(self):
+        """ADR 0005 §0.3 / Spec §3.10: during Running, commit-time frees
+        occupy N_free slots first (strict priority).  FIP drain fills
+        leftover slots.  Verify both commit free and FIP free coexist
+        in the same FreeList request when both are present.
+        """
+        h, c, _, rmap, fl, _ = make_commit()
+        # Pre-load FIP entry (will accumulate for one cycle, then drain).
+        fip_reg = make_phys_reg(0, 7, 7)
+        c.fip_write(make_fip_write([True], [fip_reg], thread=0))
+        h.sim_tick()
+        # After tick: count=1 (drain first when count=0, then push).
+        assert c.get_fip_fifo_count(0) == 1
+        # Now commit an instruction with a dest (will produce a commit
+        # free) while FIP entry is still pending drain.
+        arch_reg = make_reg_id(0, 5)
+        new_phys = make_phys_reg(0, 10, 10)
+        old_phys = make_phys_reg(0, 3, 3)
+        head = make_head_inst(seqnum=1, pc=0x100, can_commit=True,
+                              executed=True, num_dests=1,
+                              flat_dest_reg=[arch_reg],
+                              phys_dest_reg=[new_phys],
+                              allocated_new=[True])
+        rmap.next_old_phys_reg = [old_phys]
+        resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp)
+        h.sim_tick()
+        # Both commit free (old_phys) and FIP free (fip_reg) should be
+        # in the same FreeList request, with commit free at lower index.
+        assert len(fl.captured_reqs) > 0
+        fl_req = fl.captured_reqs[-1]
+        freed_indices = [
+            fl_req.cmt_fl_free_phys_reg[i].flat_index
+            for i in range(16)
+            if fl_req.cmt_fl_free_req_valid[i]
+        ]
+        # Commit free (old_phys) must come before FIP free (fip_reg).
+        assert old_phys.flat_index in freed_indices
+        assert fip_reg.flat_index in freed_indices
+        assert (
+            freed_indices.index(old_phys.flat_index)
+            < freed_indices.index(fip_reg.flat_index)
+        )
+
+
+class TestADR0005BugFixes:
+    """ADR 0005 §1: Bug fixes m3, M3, M4."""
+
+    def test_trap_count_init_trapLatency_not_minus_1(self):
+        """Bug Fix m3: trapCount initializes to trapLatency (not
+        trapLatency-1).  With trap_latency=2, the countdown takes 2
+        decrement cycles before trap_squash fires (was 1 cycle before
+        the fix).
+        """
+        h, c, _, _, _, _ = make_commit(trap_latency=2)
+        fault = make_fault(fault_valid=True, fault_code=1)
+        head = make_head_inst(seqnum=5, pc=0x100, can_commit=True,
+                              executed=True, fault=fault, num_dests=0)
+        resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp)
+        h.sim_tick()
+        # Cycle 1: trap initiated, trap_count = 2 (NOT 1)
+        assert c.get_trap_in_flight(0) == True
+        assert c.get_trap_count(0) == 2
+        # Cycle 2: decrement (2 -> 1)
+        c.rob_resp(make_rob_resp(is_empty=[True]))
+        h.sim_tick()
+        assert c.get_trap_in_flight(0) == True
+        assert c.get_trap_count(0) == 1
+        # Cycle 3: decrement (1 -> 0)
+        c.rob_resp(make_rob_resp(is_empty=[True]))
+        h.sim_tick()
+        assert c.get_trap_in_flight(0) == True
+        # Cycle 4: count==0 fires trap_squash
+        c.rob_resp(make_rob_resp(is_empty=[True]))
+        h.sim_tick()
+        assert c.get_trap_in_flight(0) == False
+        assert c.get_trap_squash(0) == True
+
+    def test_trap_state_cleanup_after_trapSquash(self):
+        """Bug Fix M4: trapSquash handler clears all trap-related state
+        (trap_in_flight, no_squash_from_tc, trap_pending, trap_squash)
+        so no stale signal leaks into the post-squash Running window.
+        """
+        h, c, _, _, _, _ = make_commit(trap_latency=1)
+        fault = make_fault(fault_valid=True, fault_code=1)
+        head = make_head_inst(seqnum=5, pc=0x100, can_commit=True,
+                              executed=True, fault=fault, num_dests=0)
+        resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp)
+        h.sim_tick()
+        # Cycle 1: trap initiated.  trap_latency=1 → trap_squash fires
+        # immediately, no_squash_from_tc set during critical section.
+        assert c.get_trap_squash(0) == True
+        assert c.get_no_squash_from_tc(0) == True
+        # Cycle 2: trapSquash handler runs, clears all trap state and
+        # initiates ROBSquashing.
+        c.rob_resp(make_rob_resp(is_empty=[True]))
+        h.sim_tick()
+        assert c.get_trap_squash(0) == False
+        assert c.get_trap_pending(0) == False
+        assert c.get_trap_in_flight(0) == False
+        assert c.get_no_squash_from_tc(0) == False
+        assert c.get_commit_status(0) == CommitStatus.ROBSquashing
+
+    def test_no_capable_fu_mce_follows_fault_path(self):
+        """Bug Fix M3: noCapableFU (robhi_status==3) injects an MCE fault
+        and follows the §3.6 fault path (cpu_trap, noSquashFromTC,
+        TrapPending).  Verify the trap FSM is entered and cpu_trap is
+        called with an MCE-marked fault (fault_code=0xFF).
+        """
+        h, c, _, _, _, trap = make_commit(trap_latency=1)
+        # robhi_status==3 → noCapableFU MCE path (CL-model convention).
+        head = make_head_inst(seqnum=5, pc=0x100, can_commit=True,
+                              executed=True, num_dests=0, status=3)
+        resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp)
+        h.sim_tick()
+        # cpu_trap should have been called with an MCE fault.
+        assert len(trap.captured_reqs) > 0
+        trap_req = trap.captured_reqs[-1]
+        assert trap_req.fault_valid == True
+        assert trap_req.fault_code == 0xFF  # MCE sentinel
+        # Commit FSM should enter TrapPending with noSquashFromTC set.
+        assert c.get_commit_status(0) == CommitStatus.TrapPending
+        assert c.get_no_squash_from_tc(0) == True
+        assert c.get_bc_trap_pending(0) == True
+
+    def test_rob_retire_ack_semantics(self):
+        """Spec Section 3.2: rob_retire_req with rob_retire_count=1
+        instructs the ROB to drop the head entry.  Completion is inferred
+        from the next cycle's rob_head_inst pointing at the successor
+        (seqnum advances); there is no per-retire ack pulse.  Verify
+        that after a retire, the next ROB response with a successor
+        seqnum is observable without an explicit ack.
+        """
+        h, c, rob, _, _, _ = make_commit()
+        # Cycle 1: commit instruction at seqnum=1.
+        head1 = make_head_inst(seqnum=1, pc=0x100, can_commit=True,
+                               executed=True, num_dests=0)
+        resp1 = make_rob_resp(head_valid=True, head_ready=True,
+                              head_inst=head1)
+        resp1.rob_head_valid_per_thread[0] = True
+        resp1.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp1)
+        h.sim_tick()
+        # Verify rob_retire_req was issued for seqnum 1.
+        req1 = rob.captured_reqs[-1]
+        assert req1.rob_retire_req == True
+        assert req1.rob_retire_count == 1
+        assert c.get_last_committed_seqnum(0) == 1
+        # Cycle 2: ROB now exposes the successor (seqnum=2).  No ack
+        # pulse — Commit observes the successor via rob_head_inst.
+        head2 = make_head_inst(seqnum=2, pc=0x104, can_commit=True,
+                               executed=True, num_dests=0)
+        resp2 = make_rob_resp(head_valid=True, head_ready=True,
+                              head_inst=head2)
+        resp2.rob_head_valid_per_thread[0] = True
+        resp2.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp2)
+        h.sim_tick()
+        # Commit advances to seqnum 2 — inferred completion, no ack.
+        assert c.get_last_committed_seqnum(0) == 2
+        req2 = rob.captured_reqs[-1]
+        assert req2.rob_retire_req == True
+        assert req2.rob_retire_count == 1

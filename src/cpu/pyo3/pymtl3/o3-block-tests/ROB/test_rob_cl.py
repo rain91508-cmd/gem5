@@ -543,10 +543,21 @@ class TestSquash:
 
 
 class TestSquashRecoveryWalk:
-    """Spec Section 3.6: Squash Recovery Walk (Rename)."""
+    """Spec Section 3.6: Squash Recovery Walk (Rename), ADR 0005.
+
+    ADR 0005 splits the walk into two simultaneous phases:
+      Phase 2 (forward replay): ckpt_seqnum < seqnum <= SQ, oldest→youngest
+      Phase 3 (free collection): seqnum > SQ, youngest→oldest
+    Both proceed simultaneously at CL. Phase 2 is NOT FIP-limited;
+    Phase 3 is back-pressured by cmt_fip_full.
+    """
 
     def test_walk_youngest_to_oldest(self):
-        """Walk returns entries in youngest→oldest order."""
+        """Phase 3 (free) walks entries in youngest→oldest order.
+
+        With ckpt_seqnum == SQ, Phase 2 has no entries (empty range
+        ``SQ < seqnum <= SQ``), so only Phase 3 produces beats.
+        """
         rob = make_rob()
         # Insert 5 entries in 2 batches
         rob.rob_insert(make_insert_req(
@@ -561,8 +572,9 @@ class TestSquashRecoveryWalk:
         # Squash seqnum 2 (entries 3,4,5 squashed)
         rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=2))
         rob.sim_tick()
-        # Walk from youngest (seqnum 5) to oldest (seqnum 3)
-        walk_req = make_walk_req(req=True, thread=0, start_seqnum=2)
+        # Walk: ckpt_seqnum=SQ=2 → Phase 2 empty, Phase 3 walks 5,4,3
+        walk_req = make_walk_req(req=True, thread=0, start_seqnum=2,
+                                 ckpt_seqnum=2)
         resp = rob.rob_squash_walk(walk_req)
         # 3 entries to walk, all fit in one beat (SquashWidth=4)
         assert resp.rob_squash_walk_valid[0]
@@ -571,10 +583,11 @@ class TestSquashRecoveryWalk:
         assert resp.rob_squash_walk_seqnum[1] == 4
         assert resp.rob_squash_walk_valid[2]
         assert resp.rob_squash_walk_seqnum[2] == 3  # oldest squashed
-        assert resp.rob_squash_walk_done
+        assert resp.rob_replay_walk_done  # Phase 2 empty → done
+        assert resp.rob_free_walk_done    # Phase 3 complete
 
     def test_walk_done_with_last_beat(self):
-        """done asserted with last valid beat."""
+        """free_walk_done asserted with last valid Phase 3 beat."""
         rob = make_rob()
         insts = [make_inst(i + 1) for i in range(4)]
         req = make_insert_req([True] * 4, thread=0, inst_list=insts)
@@ -582,11 +595,12 @@ class TestSquashRecoveryWalk:
         rob.sim_tick()
         rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=1))
         rob.sim_tick()
-        # Walk entries 2,3,4 (3 entries, fits in one beat)
-        walk_req = make_walk_req(req=True, thread=0, start_seqnum=1)
+        # Walk: ckpt_seqnum=SQ=1 → Phase 2 empty, Phase 3 walks 4,3,2
+        walk_req = make_walk_req(req=True, thread=0, start_seqnum=1,
+                                 ckpt_seqnum=1)
         resp = rob.rob_squash_walk(walk_req)
-        assert resp.rob_squash_walk_done
-        # Last valid beat has done=True
+        assert resp.rob_free_walk_done
+        assert resp.rob_replay_walk_done  # Phase 2 empty
         valid_count = sum(resp.rob_squash_walk_valid)
         assert valid_count == 3
 
@@ -608,50 +622,59 @@ class TestSquashRecoveryWalk:
         rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=2))
         rob.sim_tick()
         # Start walk (6 entries, 2 cycles with SquashWidth=4)
-        walk_req1 = make_walk_req(req=True, thread=0, start_seqnum=2)
+        # ckpt_seqnum=2 → Phase 2 empty, only Phase 3 active
+        walk_req1 = make_walk_req(req=True, thread=0, start_seqnum=2,
+                                  ckpt_seqnum=2)
         resp1 = rob.rob_squash_walk(walk_req1)
-        assert not resp1.rob_squash_walk_done  # walk not done
+        assert not resp1.rob_free_walk_done  # Phase 3 not done
         rob.sim_tick()
         # Walk in progress — send new walk request
-        walk_req2 = make_walk_req(req=True, thread=0, start_seqnum=1)
+        walk_req2 = make_walk_req(req=True, thread=0, start_seqnum=1,
+                                  ckpt_seqnum=1)
         resp2 = rob.rob_squash_walk(walk_req2)
         assert resp2.rob_squash_walk_abort
 
     def test_walk_fields(self):
-        """arch_reg, prev_phys_reg, new_phys_reg returned correctly."""
+        """arch_reg, allocated_new, new_phys_reg returned correctly."""
         from o3.interfaces.types import RegId, PhysRegId
         from o3.params import O3Params as P
         rob = make_rob()
         # Build full-length dest reg lists (P.MaxDestRegs=2)
         flat = [RegId(reg_class=0, index=5)] + [RegId() for _ in range(P.MaxDestRegs - 1)]
         phys = [PhysRegId(reg_class=0, index=10, flat_index=10)] + [PhysRegId() for _ in range(P.MaxDestRegs - 1)]
-        prev = [PhysRegId(reg_class=0, index=3, flat_index=3)] + [PhysRegId() for _ in range(P.MaxDestRegs - 1)]
+        # ADR 0005: allocated_new replaces prev_phys_reg
+        alloc_new = [True] + [False] * (P.MaxDestRegs - 1)
         inst = make_inst(
             seqnum=1, num_dests=1,
             flat_dest_reg=flat,
             phys_dest_reg=phys,
-            prev_phys_reg=prev,
+            allocated_new=alloc_new,
         )
-        req = make_insert_req([True], thread=0, inst_list=[inst])
+        req = make_insert_req([True], thread=0, inst_list=[inst],
+                              allocated_new=[alloc_new])
         rob.rob_insert(req)
         rob.sim_tick()
         rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=0))
         rob.sim_tick()
-        walk_req = make_walk_req(req=True, thread=0, start_seqnum=0)
+        # ckpt_seqnum=0 → Phase 2 walks seqnum 1 (0 < 1 <= 0 is empty),
+        # actually SQ=0 so Phase 2 range is 0 < seqnum <= 0 = empty.
+        # Phase 3 walks seqnum > 0 = entry 1.
+        walk_req = make_walk_req(req=True, thread=0, start_seqnum=0,
+                                 ckpt_seqnum=0)
         resp = rob.rob_squash_walk(walk_req)
         assert resp.rob_squash_walk_valid[0]
         assert resp.rob_squash_walk_num_dests[0] == 1
         assert resp.rob_squash_walk_arch_reg[0][0].index == 5
-        assert resp.rob_squash_walk_prev_phys_reg[0][0].flat_index == 3
+        assert resp.rob_squash_walk_allocated_new[0][0] == True
         assert resp.rob_squash_walk_new_phys_reg[0][0].flat_index == 10
 
     def test_cmt_fip_full_stall(self):
-        """ADR 0002: walk holds stable when cmt_fip_full asserted.
+        """ADR 0002/0005: cmt_fip_full stalls Phase 3 only.
 
-        When Commit's FIP FIFO is full (cmt_fip_full=True on a continuation
-        request), the ROB walk FSM holds walk_ptr and walk_valid[] stable —
-        no advance. The previous beat is returned unchanged. When
-        cmt_fip_full deasserts, the walk resumes from the held position.
+        With ckpt_seqnum=SQ, Phase 2 is empty (no FIP-limited beats).
+        Phase 3 is back-pressured by cmt_fip_full: when asserted on a
+        continuation, Phase 3 holds free_walk_ptr stable and produces no
+        new beats. When deasserted, Phase 3 resumes from the held position.
         """
         rob = make_rob()
         # Insert 8 entries (seqnums 1-8) in 2 batches
@@ -669,32 +692,296 @@ class TestSquashRecoveryWalk:
         # Squash seqnum 2 (entries 3-8 squashed, 6 entries to walk)
         rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=2))
         rob.sim_tick()
-        # Walk 1: 4 beats (seqnums 8,7,6,5), not done (2 remaining)
-        walk_req1 = make_walk_req(req=True, thread=0, start_seqnum=2)
+        # Walk 1: ckpt_seqnum=2 → Phase 2 empty, Phase 3 walks 4 beats
+        # (seqnums 8,7,6,5), not done (2 remaining)
+        walk_req1 = make_walk_req(req=True, thread=0, start_seqnum=2,
+                                  ckpt_seqnum=2)
         resp1 = rob.rob_squash_walk(walk_req1)
         assert sum(resp1.rob_squash_walk_valid) == 4
-        assert not resp1.rob_squash_walk_done
-        # Capture beat values for stall comparison
-        seqnums_1 = list(resp1.rob_squash_walk_seqnum)
-        valid_1 = list(resp1.rob_squash_walk_valid)
+        assert not resp1.rob_free_walk_done
         rob.sim_tick()
         assert rob.get_walk_active(0)
-        # Walk 2: cmt_fip_full=True → stall, retains previous beat
+        # Walk 2: cmt_fip_full=True → Phase 3 stalls, no new beats,
+        # free_walk_ptr held stable (not advanced)
         walk_req2 = make_walk_req(req=False, thread=0, start_seqnum=2,
-                                  cmt_fip_full=True)
+                                  cmt_fip_full=True, ckpt_seqnum=2)
         resp2 = rob.rob_squash_walk(walk_req2)
-        assert list(resp2.rob_squash_walk_seqnum) == seqnums_1
-        assert list(resp2.rob_squash_walk_valid) == valid_1
-        assert not resp2.rob_squash_walk_done
+        assert sum(resp2.rob_squash_walk_valid) == 0  # no beats during stall
+        assert not resp2.rob_free_walk_done
         rob.sim_tick()
-        # walk_ptr should NOT have advanced — still active
+        # free_walk_ptr should NOT have advanced — still active
         assert rob.get_walk_active(0)
         # Walk 3: cmt_fip_full=False → resume, completes with 2 beats
+        # (seqnums 4,3)
         walk_req3 = make_walk_req(req=False, thread=0, start_seqnum=2,
-                                  cmt_fip_full=False)
+                                  cmt_fip_full=False, ckpt_seqnum=2)
         resp3 = rob.rob_squash_walk(walk_req3)
         assert sum(resp3.rob_squash_walk_valid) == 2
-        assert resp3.rob_squash_walk_done
+        assert resp3.rob_free_walk_done
+
+
+class TestSquashRecoveryWalkADR0005:
+    """ADR 0005 new tests: Phase 2/3 split, simultaneous, abort, ckpt."""
+
+    def test_rob_insert_stores_allocated_new(self):
+        """ADR 0005: insert stores allocated_new per destination."""
+        from o3.interfaces.types import RegId, PhysRegId
+        from o3.params import O3Params as P
+        rob = make_rob()
+        flat = [RegId(reg_class=0, index=5)] + [RegId() for _ in range(P.MaxDestRegs - 1)]
+        phys = [PhysRegId(reg_class=0, index=10, flat_index=10)] + [PhysRegId() for _ in range(P.MaxDestRegs - 1)]
+        alloc_new = [True, False]
+        inst = make_inst(seqnum=1, num_dests=1,
+                         flat_dest_reg=flat, phys_dest_reg=phys,
+                         allocated_new=alloc_new)
+        req = make_insert_req([True], thread=0, inst_list=[inst],
+                              allocated_new=[alloc_new])
+        rob.rob_insert(req)
+        rob.sim_tick()
+        entry = rob.get_entry(0)
+        assert entry.allocated_new[0] == True
+        assert entry.allocated_new[1] == False
+
+    def test_rob_squash_walk_phase2_replay(self):
+        """Phase 2: forward replay walks ckpt_seqnum < seqnum <= SQ.
+
+        With 4 entries (seqnums 1..4), SQ=3, ckpt_seqnum=1:
+          Phase 2 walks entries 2,3 (1 < seqnum <= 3), oldest→youngest
+          Phase 3 walks entry 4 (seqnum > 3), youngest→oldest
+        Both fit in one beat (SquashWidth=4).
+        """
+        rob = make_rob()
+        rob.rob_insert(make_insert_req(
+            [True, True, True, True], thread=0,
+            inst_list=[make_inst(1), make_inst(2), make_inst(3), make_inst(4)],
+        ))
+        rob.sim_tick()
+        # Squash at seqnum 3 (entry 4 squashed)
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=3))
+        rob.sim_tick()
+        # Walk: Phase 2 walks 2,3 (1 < seqnum <= 3), oldest→youngest
+        walk_req = make_walk_req(req=True, thread=0, start_seqnum=3,
+                                 ckpt_seqnum=1)
+        resp = rob.rob_squash_walk(walk_req)
+        # Phase 2 beats come first: [2, 3]
+        assert resp.rob_squash_walk_valid[0]
+        assert resp.rob_squash_walk_seqnum[0] == 2  # oldest survivor
+        assert resp.rob_squash_walk_valid[1]
+        assert resp.rob_squash_walk_seqnum[1] == 3  # SQ itself
+        # Phase 3: entry 4 (seqnum > 3)
+        assert resp.rob_squash_walk_valid[2]
+        assert resp.rob_squash_walk_seqnum[2] == 4
+        assert resp.rob_replay_walk_done
+        assert resp.rob_free_walk_done
+
+    def test_rob_squash_walk_phase3_free(self):
+        """Phase 3: free collection walks seqnum > SQ, youngest→oldest."""
+        rob = make_rob()
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 1) for i in range(4)],
+        ))
+        rob.sim_tick()
+        rob.rob_insert(make_insert_req(
+            [True], thread=0, inst_list=[make_inst(5)],
+        ))
+        rob.sim_tick()
+        # Squash at seqnum 2 (entries 3,4,5 squashed)
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=2))
+        rob.sim_tick()
+        # Walk: ckpt_seqnum=2 → Phase 2 empty, Phase 3 walks 5,4,3
+        walk_req = make_walk_req(req=True, thread=0, start_seqnum=2,
+                                 ckpt_seqnum=2)
+        resp = rob.rob_squash_walk(walk_req)
+        assert resp.rob_squash_walk_seqnum[0] == 5  # youngest
+        assert resp.rob_squash_walk_seqnum[1] == 4
+        assert resp.rob_squash_walk_seqnum[2] == 3  # oldest squashed
+        assert resp.rob_replay_walk_done
+        assert resp.rob_free_walk_done
+
+    def test_rob_squash_walk_simultaneous(self):
+        """Both phases produce beats in the same response.
+
+        With 8 entries (seqnums 1..8), SQ=4, ckpt_seqnum=1:
+          Phase 2 walks 2,3,4 (oldest→youngest) → 3 beats
+          Phase 3 walks 8,7,6,5 (youngest→oldest) → 4 beats
+        SquashWidth=4: first call produces [2,3,4,8] (3 Phase 2 + 1 Phase 3),
+        second call produces [7,6,5] (continuation of Phase 3 only).
+        """
+        rob = make_rob()
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 1) for i in range(4)],
+        ))
+        rob.sim_tick()
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 5) for i in range(4)],
+        ))
+        rob.sim_tick()
+        # Squash at seqnum 4
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=4))
+        rob.sim_tick()
+        # Walk 1: Phase 2 produces [2,3,4], Phase 3 produces [8]
+        walk_req1 = make_walk_req(req=True, thread=0, start_seqnum=4,
+                                  ckpt_seqnum=1)
+        resp1 = rob.rob_squash_walk(walk_req1)
+        assert sum(resp1.rob_squash_walk_valid) == 4
+        assert resp1.rob_squash_walk_seqnum[0] == 2  # Phase 2 beat 0
+        assert resp1.rob_squash_walk_seqnum[1] == 3  # Phase 2 beat 1
+        assert resp1.rob_squash_walk_seqnum[2] == 4  # Phase 2 beat 2 (SQ)
+        assert resp1.rob_squash_walk_seqnum[3] == 8  # Phase 3 beat 0
+        assert resp1.rob_replay_walk_done  # Phase 2 complete
+        assert not resp1.rob_free_walk_done  # Phase 3 has more
+        rob.sim_tick()
+        # Walk 2: Phase 3 continues [7,6,5]
+        walk_req2 = make_walk_req(req=False, thread=0, start_seqnum=4,
+                                  ckpt_seqnum=1)
+        resp2 = rob.rob_squash_walk(walk_req2)
+        assert sum(resp2.rob_squash_walk_valid) == 3
+        assert resp2.rob_squash_walk_seqnum[0] == 7
+        assert resp2.rob_squash_walk_seqnum[1] == 6
+        assert resp2.rob_squash_walk_seqnum[2] == 5
+        assert resp2.rob_free_walk_done
+
+    def test_rob_squash_walk_empty_rob_fast_path(self):
+        """Empty-ROB fast path: both done signals asserted immediately."""
+        rob = make_rob()
+        # No entries inserted; squash immediately to walk
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=5))
+        rob.sim_tick()
+        # Walk on empty ROB → both done immediately
+        walk_req = make_walk_req(req=True, thread=0, start_seqnum=5,
+                                 ckpt_seqnum=0)
+        resp = rob.rob_squash_walk(walk_req)
+        assert resp.rob_replay_walk_done
+        assert resp.rob_free_walk_done
+        assert sum(resp.rob_squash_walk_valid) == 0
+
+    def test_rob_squash_walk_cmt_fip_full_stalls_phase3_only(self):
+        """cmt_fip_full stalls Phase 3 only; Phase 2 continues.
+
+        With ckpt_seqnum=1, SQ=4, entries 1..8:
+          Phase 2 walks 2,3,4 (3 beats, NOT FIP-limited)
+          Phase 3 walks 8,7,6,5 (4 beats, FIP-limited)
+        On the first call, Phase 2 completes (3 beats) and Phase 3
+        produces 1 beat (entry 8). On the second call with cmt_fip_full=True,
+        Phase 3 holds stable (no advance, same beat). On the third call
+        with cmt_fip_full=False, Phase 3 resumes and completes.
+        """
+        rob = make_rob()
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 1) for i in range(4)],
+        ))
+        rob.sim_tick()
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 5) for i in range(4)],
+        ))
+        rob.sim_tick()
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=4))
+        rob.sim_tick()
+        # Walk 1: Phase 2 [2,3,4] + Phase 3 [8] = 4 beats
+        walk_req1 = make_walk_req(req=True, thread=0, start_seqnum=4,
+                                  ckpt_seqnum=1)
+        resp1 = rob.rob_squash_walk(walk_req1)
+        assert resp1.rob_replay_walk_done  # Phase 2 done
+        assert not resp1.rob_free_walk_done  # Phase 3 not done
+        assert resp1.rob_squash_walk_seqnum[3] == 8
+        rob.sim_tick()
+        # Walk 2: cmt_fip_full=True → Phase 3 stalls, no beats, no advance
+        walk_req2 = make_walk_req(req=False, thread=0, start_seqnum=4,
+                                  cmt_fip_full=True, ckpt_seqnum=1)
+        resp2 = rob.rob_squash_walk(walk_req2)
+        assert sum(resp2.rob_squash_walk_valid) == 0  # no beats produced
+        assert not resp2.rob_free_walk_done
+        rob.sim_tick()
+        # free_walk_ptr should NOT have advanced — Phase 3 still active
+        assert rob.get_free_walk_in_progress(0)
+        # Walk 3: cmt_fip_full=False → Phase 3 resumes [7,6,5]
+        walk_req3 = make_walk_req(req=False, thread=0, start_seqnum=4,
+                                  cmt_fip_full=False, ckpt_seqnum=1)
+        resp3 = rob.rob_squash_walk(walk_req3)
+        assert sum(resp3.rob_squash_walk_valid) == 3
+        assert resp3.rob_squash_walk_seqnum[0] == 7
+        assert resp3.rob_squash_walk_seqnum[1] == 6
+        assert resp3.rob_squash_walk_seqnum[2] == 5
+        assert resp3.rob_free_walk_done
+
+    def test_rob_squash_walk_abort_superseding(self):
+        """Superseding squash during active walk → abort pulse.
+
+        With 8 entries, SQ=4, ckpt_seqnum=1: Phase 2 walks 3 beats,
+        Phase 3 walks 4 beats (needs 2 cycles). A new walk request
+        during the second cycle triggers abort.
+        """
+        rob = make_rob()
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 1) for i in range(4)],
+        ))
+        rob.sim_tick()
+        rob.rob_insert(make_insert_req(
+            [True] * 4, thread=0,
+            inst_list=[make_inst(i + 5) for i in range(4)],
+        ))
+        rob.sim_tick()
+        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=4))
+        rob.sim_tick()
+        # Walk 1: Phase 2 done, Phase 3 has 3 more entries
+        walk_req1 = make_walk_req(req=True, thread=0, start_seqnum=4,
+                                  ckpt_seqnum=1)
+        resp1 = rob.rob_squash_walk(walk_req1)
+        assert resp1.rob_replay_walk_done
+        assert not resp1.rob_free_walk_done
+        rob.sim_tick()
+        # Walk 2: new req=True while walks active → abort
+        walk_req2 = make_walk_req(req=True, thread=0, start_seqnum=2,
+                                  ckpt_seqnum=1)
+        resp2 = rob.rob_squash_walk(walk_req2)
+        assert resp2.rob_squash_walk_abort
+        # No beats produced during abort cycle
+        assert sum(resp2.rob_squash_walk_valid) == 0
+
+    def test_rob_ckpt_metadata_save_restore(self):
+        """ADR 0005: checkpoint save/restore metadata updates ckpt_seqnum.
+
+        Save: rob_ckpt_save_valid + rob_ckpt_save_seqnum sets
+        ckpt_seqnum[tid] = save_seqnum and ckpt_slot_index[tid] = tail_ptr.
+        Restore: rob_ckpt_restore_valid + rob_ckpt_restore_seqnum sets
+        ckpt_seqnum[tid] = restore_seqnum and recomputes ckpt_slot_index.
+        """
+        rob = make_rob()
+        # Insert 3 entries (seqnums 1,2,3)
+        rob.rob_insert(make_insert_req(
+            [True, True, True], thread=0,
+            inst_list=[make_inst(1), make_inst(2), make_inst(3)],
+        ))
+        rob.sim_tick()
+        # Checkpoint save at seqnum 2 (tail_ptr=3 after insert)
+        rob.rob_commit(make_commit_req(
+            thread=0, ckpt_save_valid=True, ckpt_save_seqnum=2,
+        ))
+        rob.sim_tick()
+        assert rob.get_ckpt_seqnum(0) == 2
+        # ckpt_slot_index should be tail_ptr = 3
+        assert rob.get_ckpt_slot_index(0) == 3
+        # Insert 2 more (seqnums 4,5)
+        rob.rob_insert(make_insert_req(
+            [True, True], thread=0,
+            inst_list=[make_inst(4), make_inst(5)],
+        ))
+        rob.sim_tick()
+        # Checkpoint restore at seqnum 2
+        rob.rob_commit(make_commit_req(
+            thread=0, ckpt_restore_valid=True, ckpt_restore_seqnum=2,
+        ))
+        rob.sim_tick()
+        assert rob.get_ckpt_seqnum(0) == 2
+        # ckpt_slot_index should be recomputed: first entry with
+        # seqnum > 2 is entry 3 (seqnum=3), at logical index 2
+        assert rob.get_ckpt_slot_index(0) == 2
 
 
 class TestFindBySeqNum:

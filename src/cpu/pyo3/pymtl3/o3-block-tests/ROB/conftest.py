@@ -121,7 +121,8 @@ def make_rob(**kwargs):
 # ---------------------------------------------------------------------------
 
 def make_insert_req(valid_list, thread=0, inst_list=None,
-                    set_can_commit=None, set_executed=None):
+                    set_can_commit=None, set_executed=None,
+                    allocated_new=None):
     """Create a RenameROBInsertReq for insertion.
 
     Args:
@@ -130,6 +131,10 @@ def make_insert_req(valid_list, thread=0, inst_list=None,
         inst_list: list of instruction dicts (seqnum, pc, etc.)
         set_can_commit: list of bools for can_commit at insert
         set_executed: list of bools for is_executed at insert
+        allocated_new: list of per-slot [MaxDestRegs] bool lists (ADR 0005).
+            If None, defaults to all-False per slot. If an inst dict in
+            inst_list carries an "allocated_new" key, that value is used
+            unless explicitly overridden by this argument.
     """
     from o3.interfaces.rename_rob_ifc import RenameROBInsertReq
     from o3.params import O3Params as P
@@ -152,16 +157,39 @@ def make_insert_req(valid_list, thread=0, inst_list=None,
         for i in range(min(len(set_executed), N)):
             req.rob_insert_set_executed[i] = set_executed[i]
 
+    # ADR 0005: allocated_new is a per-slot per-destination flag
+    if allocated_new is not None:
+        for i in range(min(len(allocated_new), N)):
+            for d in range(P.MaxDestRegs):
+                req.rob_insert_allocated_new[i][d] = bool(
+                    allocated_new[i][d]
+                )
+    else:
+        # Default: pull from inst dicts if present, else all False
+        if inst_list is not None:
+            for i in range(min(len(inst_list), N)):
+                inst = inst_list[i]
+                if inst is not None and "allocated_new" in inst:
+                    src = inst["allocated_new"]
+                    for d in range(P.MaxDestRegs):
+                        req.rob_insert_allocated_new[i][d] = bool(src[d])
+
     return req
 
 
 def make_inst(seqnum, tid=0, pc=0, num_dests=0,
-              flat_dest_reg=None, phys_dest_reg=None, prev_phys_reg=None,
+              flat_dest_reg=None, phys_dest_reg=None, allocated_new=None,
               is_store=False, serialize_after=False,
               num_misc_dests=0, dest_misc_reg_idx=None):
     """Create an instruction dict for insertion into the ROB.
 
     Returns a dict with the fields needed by ROBEntry (spec Section 2.2).
+
+    ADR 0005: ``allocated_new`` replaces ``prev_phys_reg``. The
+    ``allocated_new`` flag is passed via ``RenameROBInsertReq`` (not the
+    inst dict) at insert time; it is included here only for documentation
+    symmetry and is consumed by tests that build ``make_insert_req`` with
+    explicit ``allocated_new`` slots.
     """
     from o3.interfaces.types import RegId, PhysRegId
     from o3.params import O3Params as P
@@ -173,7 +201,7 @@ def make_inst(seqnum, tid=0, pc=0, num_dests=0,
         "num_dests": num_dests,
         "flat_dest_reg": flat_dest_reg or [RegId() for _ in range(P.MaxDestRegs)],
         "phys_dest_reg": phys_dest_reg or [PhysRegId() for _ in range(P.MaxDestRegs)],
-        "prev_phys_reg": prev_phys_reg or [PhysRegId() for _ in range(P.MaxDestRegs)],
+        "allocated_new": allocated_new or [False] * P.MaxDestRegs,
         "is_store": is_store,
         "serialize_after": serialize_after,
         "num_misc_dests": num_misc_dests,
@@ -188,7 +216,9 @@ def make_inst(seqnum, tid=0, pc=0, num_dests=0,
 def make_commit_req(read_head=False, retire=False, squash=False, find=False,
                     thread=0, retire_count=0, squash_seqnum=0, find_seqnum=0,
                     clear_can_commit=False, clear_seqnum=0,
-                    bc_thread_exiting=None):
+                    bc_thread_exiting=None,
+                    ckpt_save_valid=False, ckpt_save_seqnum=0,
+                    ckpt_restore_valid=False, ckpt_restore_seqnum=0):
     """Create a CommitToROBReq.
 
     Args:
@@ -204,6 +234,10 @@ def make_commit_req(read_head=False, retire=False, squash=False, find=False,
         clear_seqnum: seqnum of head entry being cleared
         bc_thread_exiting: per-thread thread-exiting override (Spec 3.5).
             Accepts an int (sets that thread to True) or a list of bools.
+        ckpt_save_valid: ADR 0005 checkpoint save metadata pulse
+        ckpt_save_seqnum: seqnum of the trigger instruction (save)
+        ckpt_restore_valid: ADR 0005 checkpoint restore metadata pulse
+        ckpt_restore_seqnum: seqnum of the restored checkpoint
     """
     from o3.interfaces.commit_rob_ifc import CommitToROBReq
     from o3.params import O3Params as P
@@ -223,6 +257,10 @@ def make_commit_req(read_head=False, retire=False, squash=False, find=False,
         rob_clear_can_commit_req=clear_can_commit,
         rob_clear_can_commit_thread=thread,
         rob_clear_can_commit_seqnum=clear_seqnum,
+        rob_ckpt_save_valid=ckpt_save_valid,
+        rob_ckpt_save_seqnum=ckpt_save_seqnum,
+        rob_ckpt_restore_valid=ckpt_restore_valid,
+        rob_ckpt_restore_seqnum=ckpt_restore_seqnum,
     )
     if bc_thread_exiting is not None:
         if isinstance(bc_thread_exiting, int):
@@ -284,15 +322,19 @@ def make_wb_update(valid_list, seqnum_list, set_completed=None,
 # Helper: create squash walk request
 # ---------------------------------------------------------------------------
 
-def make_walk_req(req=False, thread=0, start_seqnum=0, cmt_fip_full=False):
+def make_walk_req(req=False, thread=0, start_seqnum=0, cmt_fip_full=False,
+                  ckpt_seqnum=0):
     """Create a RenameROBSquashWalkReq.
 
     Args:
         req: True to start a new walk, False to continue
         thread: thread ID
-        start_seqnum: squash point seqnum (walk stops at <= this)
+        start_seqnum: squash point seqnum (SQ; walk stops at <= this)
         cmt_fip_full: Commit FIP FIFO full back-pressure (ADR 0002).
-            When True on a continuation, the walk holds stable.
+            When True on a continuation, Phase 3 (free collection) holds
+            stable. Phase 2 (forward replay) is NOT FIP-limited.
+        ckpt_seqnum: ADR 0005 checkpoint seqNum bounding Phase 2's lower
+            end. Phase 2 walks ``ckpt_seqnum < seqnum <= SQ``.
     """
     from o3.interfaces.rename_rob_ifc import RenameROBSquashWalkReq
 
@@ -300,6 +342,7 @@ def make_walk_req(req=False, thread=0, start_seqnum=0, cmt_fip_full=False):
         rob_squash_walk_req=req,
         rob_squash_walk_thread=thread,
         rob_squash_walk_start_seqnum=start_seqnum,
+        rob_squash_walk_ckpt_seqnum=ckpt_seqnum,
         cmt_fip_full=cmt_fip_full,
     )
 

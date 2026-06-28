@@ -49,6 +49,8 @@ The FreeList manages the pool of available physical registers for each renameabl
 
 The per-class FIFOs are **shared** across all hardware threads (matches gem5 `UnifiedFreeList`). The FreeList performs **no thread arbitration** — it responds to whatever `fl_alloc_req_*` appears on its interface; Rename is responsible for fairly multiplexing per-thread requests (round-robin recommended). `fl_alloc_empty[]`/`fl_alloc_count[]` reflect **global** per-class availability; a thread may see a class as non-empty but lose the register to another thread in the same cycle — Rename must re-check `fl_alloc_empty[]` each cycle and handle the race (a lost allocation deasserts `fl_alloc_resp_valid[i]`; Rename must not consume the undefined `phys_reg`). Per-thread `freeingInProgress` buffers and `squash_in_progress[]` flags live in Commit, not in the FreeList (see [Commit_Block_Spec.md](Commit_Block_Spec.md) §2.3). FIFO ordering across threads is non-deterministic (depends on interleaved commit timing); this does not affect correctness (any free register is a valid allocation).
 
+**SMT FIP drain thread arbitration:** When multiple threads' FIPs are ready, drain in round-robin order. A thread with a near-full FIP (`entries ≥ depth − SquashWidth × MaxDestRegs`) takes priority.
+
 ---
 
 ## 2. Interfaces and Signals
@@ -94,6 +96,8 @@ No response channel exists. Reclamation is fire-and-forget.
 **Checkpoint ownership:** Each block owns its own checkpoint state — FreeList stores `ckpt_head/tail/count` + `ckpt_valid`; RenameMap stores `ckpt_map` + `ckpt_seqNum` + `ckpt_tid` + `ckpt_valid`. Addressed by a common slot ID.
 
 **Naming convention:** `_ckpt_` infix + `_done` verb across FreeList, RenameMap, Rename.
+
+**Mandatory checkpoints (ADR 0005):** Per ADR 0005, checkpoint save/restore is MANDATORY for ALL ROB sizes. Checkpoint storage is not an optional optimization and is not deferred to RTL — the `ckpt_head/tail/count` + `ckpt_valid` storage (§3.2) is a required part of the FreeList for every configuration.
 
 ---
 
@@ -147,10 +151,11 @@ for i in 0..N-1:
         else:
             fl_alloc_resp_valid[i] = 0
 
-// Commit updated pointers
+// Record per-class pop counts for the unified commit (see §4.2).
+// head[c] and count[c] are NOT written here — the single unified commit
+// in §4.2 writes each pointer ONCE per cycle (Fix C1: count double-write race).
 for c in 0..NumRenameableRegClasses-1:
-    head[c] = next_head[c]
-    count[c] = pops_remaining[c]
+    num_pops[c] = count[c] - pops_remaining[c]
 ```
 
 - Allocation is combinational.
@@ -174,10 +179,15 @@ for j in 0..N-1:
         next_tail[c] = (next_tail[c] + 1) % depth[c]
         next_count[c] += 1
 
-// Commit updated pointers
+// Single unified commit for class c (Fix C1: count[c] written ONCE per cycle).
+// Combines allocation pops (§4.1) and reclamation pushes (§4.2) into one
+// registered update so count[c] is not double-written.
 for c in 0..NumRenameableRegClasses-1:
-    tail[c] = next_tail[c]
-    count[c] = next_count[c]
+    num_pushes[c] = next_count[c] - count[c]            // reclamation pushes this cycle
+    // num_pops[c] from §4.1 allocation this cycle
+    head[c]  = next_head[c]                              // from §4.1 allocation
+    tail[c]  = next_tail[c]
+    count[c] = count[c] + num_pushes[c] - num_pops[c]   // net delta, written ONCE
 ```
 
 - Reclamation is combinational.
@@ -186,6 +196,9 @@ for c in 0..NumRenameableRegClasses-1:
 - Reclaimed registers are visible to allocation in the next cycle.
 - **Combinational bypass (permitted optimization):** If allocation and reclamation occur in the same cycle for the same class, the allocation response reflects the state before reclamation — **no combinational bypass is provided by default**. An optional combinational bypass from `cmt_fl_free_*` to `fl_alloc_resp_*` (same-cycle freed register directly to same-cycle allocation of same class) is a permitted performance optimization; see gem5 reference §4.2 for the trade-off (mux + per-class popcount on the allocation critical path).
 - **Zero/locked register handling:** Guard G1 (`newPhysReg != prevPhysReg`) naturally handles zero/constant registers (e.g. RISC-V `x0`, mapped to a fixed physical register at init) and initial architectural mappings: such registers have `newPhysReg == prevPhysReg` on every commit/squash path, so they never enter the free/reclaim path. The FreeList has no special zero-register handling and no awareness of which physical registers are currently mapped; it only tracks which are free.
+
+- **C1 fix — count register single write:** The key fix is that `count[c]` must be written ONCE per cycle with the net `+ pushes − pops` value, not twice (once for pops, once for pushes). The previous structure had two separate "Commit updated pointers" loops (§4.1 for pops, §4.2 for pushes) that each wrote `count[c]` — a registered-update race. The unified commit above (§4.2) resolves this by writing `count[c] = prev_count[c] + num_pushes[c] − num_pops[c]` in a single loop, along with `head[c]` and `tail[c]`.
+- **Per-class write-port limits for reclamation (mirrors §4.1 read-port serialization):** When per-class reclamation demand exceeds available write ports, Commit is responsible for serializing across cycles (cumulative-demand algorithm, symmetric to Rename's read-port serialization). The FreeList performs no truncation — it accepts whatever `cmt_fl_free_req_*` it receives; Commit must not assert more valid slots for a single class than the per-class write-port budget.
 
 ### 4.3 Checkpoint Save
 
@@ -213,6 +226,10 @@ if fl_ckpt_restore_valid:
 ```
 
 Checkpoint restore is a registered 1-cycle operation. `fl_ckpt_restore_done` is asserted one cycle after the restore request. Restored registers are available for allocation in the cycle after restore completes (N+1, aligned to impl per CONTEXT item 21).
+
+**Rename stall during restore (ADR 0005):** Rename is stalled from `fl_ckpt_restore_valid` assertion through `fl_ckpt_restore_done`, consistent with the save stall (§2.4). Concurrent allocation/free during pointer restore is forbidden.
+
+**N+1 availability qualification:** N+1 availability assumes the per-class FIFO storage has combinational read (Pure Passive Pattern, matching the CL model and ADR 0003). RTL implementations using registered-output SRAM incur one additional read cycle (N+2); the Restore→forward-replay handoff must then be delayed by one cycle.
 
 ### 4.5 Reset and Initialization
 
@@ -322,7 +339,7 @@ The FreeList is not involved in the `freeingInProgress` protocol directly; it on
 
 ### 6.4 Superseding Squash FIP Behavior
 
-When a new squash supersedes a prior in-progress squash for `tid`, the `freeingInProgress[tid]` buffer **must be cleared** before the new ROB walk begins — for both prior-state cases: (Phase 2 prior) abandon the current walk, clear FIP, re-walk from the new (older) squash point; (Phase 3 prior) halt drain, clear FIP, perform checkpoint restore from the new squash point (the restore moves the FreeList `tail` back, undoing partially-drained entries), then re-walk. Clearing is combinational and precedes the 1-cycle checkpoint restore. This enforces the §8 constraint 7 invariant "FIP buffer is empty before the new walk begins," bounding `FreeInProgressBufDepth` at `ROBSize × MaxDestRegs` (only one squash per thread in flight). The FreeList itself is not involved in FIP clearing (the buffer lives in Commit); it only observes the resulting `cmt_fl_free_req_*` traffic. See [Commit_Block_Spec.md](Commit_Block_Spec.md) for the FIP buffer ownership.
+When a new squash supersedes a prior in-progress squash for `tid`, the `freeingInProgress[tid]` buffer **must be cleared** before the new ROB walk begins — for both prior-state cases: (Phase 2 prior) abandon the current walk, clear FIP, re-walk from the new (older) squash point; (Phase 3 prior) halt drain, clear FIP, perform checkpoint restore from the new squash point (the restore moves the FreeList `tail` back, undoing partially-drained entries), then re-walk. Clearing is combinational and precedes the 1-cycle checkpoint restore. This enforces the §8 constraint 7 invariant "FIP buffer is empty before the new walk begins," bounding `FreeInProgressBufDepth` at `2 × SquashWidth × MaxDestRegs` (the chosen design point per ADR 0002, with `cmt_fip_full` backpressure). `ROBSize × MaxDestRegs` is the no-backpressure worst case (not the chosen design). A near-full threshold is enforced: `cmt_fip_full` is asserted when `entries ≥ depth − SquashWidth × MaxDestRegs` (one-beat headroom). Sufficiency proof: With `cmt_fip_full` asserted at the threshold, the walk stalls before the next beat can overflow. Drain bandwidth is `N_free − commit_frees ≥ 0` per cycle; the buffer never exceeds `depth = 2 × SquashWidth × MaxDestRegs`. The FreeList itself is not involved in FIP clearing (the buffer lives in Commit); it only observes the resulting `cmt_fl_free_req_*` traffic. See [Commit_Block_Spec.md](Commit_Block_Spec.md) for the FIP buffer ownership.
 
 ---
 

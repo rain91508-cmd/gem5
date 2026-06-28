@@ -62,6 +62,12 @@ from .interfaces.rename_commit_fip_ifc import (
     RenameCommitFIPWriteReq,
     RenameCommitFIPWriteResp,
 )
+from .interfaces.renamemap_checkpoint_ifc import (
+    RenameMapCheckpointSaveReq,
+    RenameMapCheckpointSaveResp,
+    RenameMapCheckpointRestoreReq,
+    RenameMapCheckpointRestoreResp,
+)
 from .interfaces.rename_iew_ifc import RenameToIEWReq
 from .interfaces.types import PhysRegId, RegId, REG_CLASS_MISC
 from .params import O3Params as P
@@ -98,6 +104,11 @@ class RenameStatus(IntEnum):
 
 _MEM_READ_OPS = {10, 12}   # FloatMemReadOp, MemReadOp
 _MEM_WRITE_OPS = {11, 13}  # FloatMemWriteOp, MemWriteOp
+# ADR 0005 Spec §3.9: checkpoint save trigger op classes.
+# Conditional branch: SKIP checkpoint if fe_branch_confidence_high[tid].
+# Indirect branch: ALWAYS checkpoint.
+_COND_BRANCH_OPS = {14}     # ConditionalBranchOp
+_INDIRECT_BRANCH_OPS = {15}  # IndirectBranchOp
 
 # Status name lookup for trace
 _status_name = {
@@ -160,6 +171,8 @@ class RenameCL(Component):
         cfg_decode_to_rename_delay=1,
         cfg_decode_width=P.MaxWidth,
         cfg_comb_occupancy_readback=True,
+        cfg_squash_checkpoint_interval=P.SquashCheckpointInterval,
+        cfg_num_checkpoints=P.MaxCheckpoints,
     ):
         # ------------------------------------------------------------------
         # Config parameters (s._cfg_*)
@@ -175,11 +188,24 @@ class RenameCL(Component):
         s._cfg_sq_size = cfg_sq_size
         s._cfg_squash_width = cfg_squash_width
         s._cfg_max_width = P.MaxWidth
+        # ADR 0005: checkpoint mandate parameters (Spec §3.9, §7).
+        s._cfg_squash_checkpoint_interval = cfg_squash_checkpoint_interval
+        s._cfg_num_checkpoints = cfg_num_checkpoints
         # Spec Section 7: CombinationalOccupancyReadback parameter.
         # When true (default), backward bus provides same-cycle occupancy
         # readback with write-bypass; shadow counters unused.
         # When false, Rename maintains shadow counters and cached state.
         s._cfg_comb_occupancy_readback = cfg_comb_occupancy_readback
+
+        # ------------------------------------------------------------------
+        # Public input attribute: fe_branch_confidence_high (Spec §1.10)
+        # ADR 0005: Per-thread 1-bit branch-confidence hint from Frontend.
+        # Asserted when the current bundle's conditional branch is
+        # high-confidence (skip checkpoint save). Point-to-point signal
+        # (NOT on backward bus). Tests/parent set this directly before
+        # sim_tick().
+        # ------------------------------------------------------------------
+        s._pending_fe_branch_confidence_high = [False] * s._cfg_max_threads
 
         if cfg_num_phys_regs_per_class is None:
             cfg_num_phys_regs_per_class = [
@@ -242,7 +268,7 @@ class RenameCL(Component):
             cfg_num_phys_regs_per_class=s._cfg_num_phys_regs_per_class,
             cfg_num_arch_regs_per_class=s._cfg_num_arch_regs_per_class,
             cfg_max_threads=cfg_max_threads,
-            cfg_num_checkpoints=P.MaxCheckpoints,
+            cfg_num_checkpoints=s._cfg_num_checkpoints,
             cfg_max_width=P.MaxWidth,
             cfg_max_src_regs=s._cfg_max_src_regs,
             cfg_max_dest_regs=s._cfg_max_dest_regs,
@@ -282,6 +308,33 @@ class RenameCL(Component):
         # the squash walk is stalled.
         s._state_fip_full = [False] * s._cfg_max_threads
 
+        # ADR 0005 checkpoint state (Spec §3.8, §3.9):
+        # _state_ckpt_seqnum[tid]: seqnum of restored checkpoint (bounds
+        #   Phase 2 forward replay range). 0 if no checkpoint found.
+        # _state_restore_pending[tid]: True while checkpoint restore is
+        #   in progress (Phase 1). Walk processing stalls until done.
+        # _state_ckpt_save_pending[tid]: True while a checkpoint save is
+        #   in progress. Rename stalls until save completes.
+        # _state_interval_counter[tid]: instructions renamed since last
+        #   checkpoint save. Triggers mandatory save at threshold.
+        # _state_replay_walk_done[tid]: Phase 2 (forward replay) done.
+        # _state_free_walk_done[tid]: Phase 3 (free collection) done.
+        s._state_ckpt_seqnum = [0] * s._cfg_max_threads
+        s._state_restore_pending = [False] * s._cfg_max_threads
+        s._state_ckpt_save_pending = [False] * s._cfg_max_threads
+        s._state_interval_counter = [0] * s._cfg_max_threads
+        s._state_replay_walk_done = [False] * s._cfg_max_threads
+        s._state_free_walk_done = [False] * s._cfg_max_threads
+
+        # ADR 0005 local checkpoint metadata mirror (avoids R26 direct
+        # sub-component calls to RenameMapCL accessors).  Mirrors
+        # RenameMap's per-slot valid/tid/seqnum and next-free pointer.
+        # Updated in @update_ff via _pending_ckpt_meta_save/_inval.
+        s._state_ckpt_meta_valid = [False] * s._cfg_num_checkpoints
+        s._state_ckpt_meta_tid = [0] * s._cfg_num_checkpoints
+        s._state_ckpt_meta_seqnum = [0] * s._cfg_num_checkpoints
+        s._state_ckpt_next_free_local = 0
+
         # Global state (Spec Section 2.2)
         s._state_rr_ptr = 0
         s._state_wrote_to_time_buffer = False
@@ -313,6 +366,16 @@ class RenameCL(Component):
         s._pending_skid_push = _make_empty_lists()  # cl_check: allow=R_VAR
         s._pending_skid_pop_count = [0] * s._cfg_max_threads
         s._pending_skid_flush_valid = [False] * s._cfg_max_threads
+        # m11: skid_push_front for SerializeStall re-queue when skid
+        # is non-empty (Spec §3.6 step 5, §6.3).
+        s._pending_skid_push_front = [None] * s._cfg_max_threads
+
+        # ADR 0005 checkpoint metadata mirror pending operations
+        # (written by @update_once, consumed by @update_ff).
+        # _pending_ckpt_meta_save: (slot, tid, seqnum) when save initiated.
+        # _pending_ckpt_meta_inval: (tid, restored_seqnum) when restore initiated.
+        s._pending_ckpt_meta_save = None
+        s._pending_ckpt_meta_inval = None
 
         # ------------------------------------------------------------------
         # Next-state wires (s._next_* — written by @update_once,
@@ -331,6 +394,27 @@ class RenameCL(Component):
         # Next-state wire for FIP back-pressure flag (Spec Section 1.8).
         # Written by @update_once (up_rename), committed by @update_ff.
         s._next_fip_full = [False] * s._cfg_max_threads
+
+        # Next-state wires to remove R15 waivers (move direct state writes
+        # to next-state pattern):
+        # - _next_squash_seqnum: replaces direct _state_squash_seqnum write
+        # - _next_rob_squashing: replaces direct _state_rob_squashing write
+        # - _next_serialize_inst_set_valid/_set_val/_clear: replaces direct
+        #   _state_serialize_inst writes (set on SerializeBefore, clear on
+        #   SerializeStall exit)
+        s._next_squash_seqnum = [0] * s._cfg_max_threads
+        s._next_rob_squashing = [False] * s._cfg_max_threads
+        s._pending_serialize_inst_set_valid = [False] * s._cfg_max_threads
+        s._pending_serialize_inst_set_val = [None] * s._cfg_max_threads
+        s._pending_serialize_inst_clear = [False] * s._cfg_max_threads
+
+        # ADR 0005 checkpoint next-state wires (Spec §3.8, §3.9):
+        s._next_ckpt_seqnum = [0] * s._cfg_max_threads
+        s._next_restore_pending = [False] * s._cfg_max_threads
+        s._next_ckpt_save_pending = [False] * s._cfg_max_threads
+        s._next_interval_counter = [0] * s._cfg_max_threads
+        s._next_replay_walk_done = [False] * s._cfg_max_threads
+        s._next_free_walk_done = [False] * s._cfg_max_threads
 
         # CallerIfcCL request buffer for rename_to_iew
         s._next_caller_rename_to_iew_req = None
@@ -351,6 +435,11 @@ class RenameCL(Component):
         s._pre_rob_insert_resp = RenameROBInsertResp()
         s._pre_cmt_fip_write_req = RenameCommitFIPWriteReq()
         s._pre_rename_to_iew_req = RenameToIEWReq()
+        # ADR 0005: pre-allocated checkpoint request/response objects.
+        s._pre_ckpt_save_req = RenameMapCheckpointSaveReq()
+        s._pre_ckpt_save_resp = RenameMapCheckpointSaveResp()
+        s._pre_ckpt_restore_req = RenameMapCheckpointRestoreReq()
+        s._pre_ckpt_restore_resp = RenameMapCheckpointRestoreResp()
 
         # ==================================================================
         # Layer 1: CalleeIfcCL methods
@@ -466,6 +555,19 @@ class RenameCL(Component):
         s.call_rename_map_bundle = CallerIfcCL(Type=None)
         s.call_rename_map_bundle //= s.rename_map.rename_bundle
 
+        # ADR 0005: rename_map checkpoint save/restore ports.
+        # rename_map_ckpt_save -> rename_map.checkpoint_save
+        s.call_rename_map_ckpt_save = CallerIfcCL(
+            Type=RenameMapCheckpointSaveResp
+        )
+        s.call_rename_map_ckpt_save //= s.rename_map.checkpoint_save
+
+        # rename_map_ckpt_restore -> rename_map.checkpoint_restore
+        s.call_rename_map_ckpt_restore = CallerIfcCL(
+            Type=RenameMapCheckpointRestoreResp
+        )
+        s.call_rename_map_ckpt_restore //= s.rename_map.checkpoint_restore
+
         # ==================================================================
         # Queue operation helpers (insts and skidBuffer)
         # Python lists with pending push/pop/flush pattern.
@@ -521,8 +623,10 @@ class RenameCL(Component):
         # --- skidBuffer queue helpers ---
 
         def _skid_count(tid):
-            """Effective count: committed + pending pushes - pops."""
+            """Effective count: committed + push_front + pending pushes - pops."""
             count = len(s._state_skid_buffer[tid])
+            if s._pending_skid_push_front[tid] is not None:
+                count += 1
             count += len(s._pending_skid_push[tid])
             count -= s._pending_skid_pop_count[tid]
             return count
@@ -530,6 +634,11 @@ class RenameCL(Component):
         def _skid_peek(tid, offset=0):
             """Peek at item at position (pop_count + offset) in effective queue."""
             pos = s._pending_skid_pop_count[tid] + offset
+
+            if s._pending_skid_push_front[tid] is not None:
+                if pos == 0:
+                    return s._pending_skid_push_front[tid]
+                pos -= 1
 
             committed = s._state_skid_buffer[tid]
             if pos < len(committed):
@@ -549,6 +658,11 @@ class RenameCL(Component):
         def _skid_push(tid, inst):
             """Buffer a push to skidBuffer[tid]."""
             s._pending_skid_push[tid].append(inst)  # cl_check: allow=R24
+
+        def _skid_push_front(tid, inst):
+            """Buffer a push to front of skidBuffer[tid] (m11: SerializeStall
+            re-queue when skid is non-empty, Spec §3.6 step 5)."""
+            s._pending_skid_push_front[tid] = inst
 
         def _skid_flush(tid):
             """Buffer a flush of skidBuffer[tid]."""
@@ -627,17 +741,22 @@ class RenameCL(Component):
         # ==================================================================
 
         def _process_squash_walk(walk, tid):
-            """Process ROB squash walk entries for squash recovery.
+            """Process ROB squash walk entries for 3-phase forward replay.
 
-            Spec reference: Rename_Block_Spec.md Section 3.8.
+            Spec reference: Rename_Block_Spec.md Section 3.8 (ADR 0005).
 
-            For each walked entry:
-              - Restore RenameMap: set_req(arch_reg, prev_phys_reg)
-              - Write to Commit FIP: cmt_fip_write(new_phys_reg)
-              - Set Scoreboard: sb_set(new_phys_reg)
+            ADR 0005 3-phase forward replay:
+              - Phase 2 (survivors): ckpt_seqnum < seqnum <= SQ
+                Apply setEntry(arch, newPhysReg) via set_req.
+                No FIP push, no scoreboard interaction.
+              - Phase 3 (squashed): seqnum > SQ
+                Push newPhysReg to FIP via cmt_fip_write.
+                Mark scoreboard via sb_set.
+              Entries with seqnum == 0 (sentinel) or seqnum <= ckpt_seqnum
+              are neither (already restored from checkpoint).
 
-            Only restore/FIP when new_phys != prev_phys.  Scoreboard set
-            is issued for all squashed dests.
+            The allocated_new flag gates both Phase 2 setEntry and Phase 3
+            FIP/scoreboard operations (skip pinned-register-reuse entries).
             """
             set_req = s._pre_set_req
             cmt_fip_req = s._pre_cmt_fip_write_req
@@ -654,48 +773,78 @@ class RenameCL(Component):
 
             cmt_fip_req.cmt_fip_write_thread = tid
 
+            ckpt_seqnum = s._state_ckpt_seqnum[tid]
+            squash_seqnum = s._state_squash_seqnum[tid]
+
+            has_fip_write = False  # ADR 0005: track valid Phase 3 entries
             for slot_idx in range(s._cfg_squash_width):
                 if not walk.rob_squash_walk_valid[slot_idx]:
                     continue
+                entry_seqnum = walk.rob_squash_walk_seqnum[slot_idx]
                 num_dests = walk.rob_squash_walk_num_dests[slot_idx]
+
+                # Classify entry into Phase 2 or Phase 3 (ADR 0005 §3.8).
+                # Phase 2: ckpt_seqnum < seqnum <= SQ (survivors)
+                # Phase 3: seqnum > SQ (squashed)
+                is_phase2 = (
+                    entry_seqnum > ckpt_seqnum
+                    and entry_seqnum <= squash_seqnum
+                )
+                is_phase3 = entry_seqnum > squash_seqnum
+
+                if not is_phase2 and not is_phase3:
+                    continue
+
                 for d in range(s._cfg_max_dest_regs):
                     if d >= num_dests:
                         break
                     i = slot_idx * s._cfg_max_dest_regs + d
                     if i >= s._cfg_squash_width * s._cfg_max_dest_regs:
                         break
+                    allocated_new = walk.rob_squash_walk_allocated_new[
+                        slot_idx
+                    ][d]
+                    if not allocated_new:
+                        continue
+
                     arch_reg = walk.rob_squash_walk_arch_reg[slot_idx][d]
-                    prev_phys = walk.rob_squash_walk_prev_phys_reg[slot_idx][d]
                     new_phys = walk.rob_squash_walk_new_phys_reg[slot_idx][d]
 
-                    # Restore prev mapping and FIP only if new != prev
-                    # (Spec Section 3.8)
-                    if new_phys.flat_index != prev_phys.flat_index:
+                    if is_phase2:
+                        # Phase 2: setEntry(arch, newPhysReg) — replay
+                        # survivor's dest mapping (ADR 0005 §3.8 Phase 2).
                         set_req.set_req_valid[i] = True
                         set_req.set_arch_reg[i] = arch_reg
-                        set_req.set_phys_reg[i] = prev_phys
-
+                        set_req.set_phys_reg[i] = new_phys
+                    elif is_phase3:
+                        # Phase 3: FIP push + scoreboard set (ADR 0005
+                        # §3.8 Phase 3, §1.8, §1.5).
                         cmt_fip_req.cmt_fip_write_valid[i] = True
                         cmt_fip_req.cmt_fip_write_phys_reg[i] = new_phys
+                        sb_set_req.sq_sb_set_valid[i] = True
+                        sb_set_req.sq_sb_set_phys_reg[i] = new_phys
+                        has_fip_write = True
 
-                    # Mark squashed dest ready in scoreboard (all dests)
-                    sb_set_req.sq_sb_set_valid[i] = True
-                    sb_set_req.sq_sb_set_phys_reg[i] = new_phys
-
-            # Call rename_map.set_req (via CallerIfcCL //= rename_map.set_req)
+            # Call rename_map.set_req (Phase 2: setEntry for survivors)
             s.call_rename_map_set(set_req, tid)
 
-            # Call cmt_fip_write (external CallerIfcCL).
+            # Call cmt_fip_write (Phase 3: FIP push for squashed).
             # Capture cmt_fip_full response for walk back-pressure
-            # (Spec Section 1.8, ADR 0002).
+            # (Spec Section 1.8, ADR 0002). Phase 3 is FIP-limited;
+            # Phase 2 is NOT FIP-limited (ADR 0005). Only call when
+            # there are valid Phase 3 entries (allocated_new=True).
             fip_full = False
-            if s.cmt_fip_write.rdy.method is not None and s.cmt_fip_write.rdy():
+            if (
+                has_fip_write
+                and s.cmt_fip_write.rdy.method is not None
+                and s.cmt_fip_write.rdy()
+            ):
                 fip_resp = s.cmt_fip_write(cmt_fip_req)
                 if fip_resp is not None:
                     fip_full = fip_resp.cmt_fip_full
             s._next_fip_full[tid] = fip_full
 
-            # Call sb_set (external CallerIfcCL)
+            # Call sb_set (Phase 3: mark squashed dest ready)
             if s.sb_set.rdy.method is not None and s.sb_set.rdy():
                 s.sb_set(sb_set_req)
 
@@ -734,6 +883,22 @@ class RenameCL(Component):
                 # overwritten by _process_squash_walk if a walk is processed.
                 s._next_fip_full[tid] = s._state_fip_full[tid]
 
+                # Carry forward state to next-state defaults (R15 fix:
+                # all state_ writes go through next_ → @update_ff commit).
+                s._next_squash_seqnum[tid] = s._state_squash_seqnum[tid]
+                s._next_rob_squashing[tid] = s._state_rob_squashing[tid]
+                s._pending_serialize_inst_set_valid[tid] = False
+                s._pending_serialize_inst_set_val[tid] = None
+                s._pending_serialize_inst_clear[tid] = False
+
+                # ADR 0005 checkpoint next-state defaults (carry forward).
+                s._next_ckpt_seqnum[tid] = s._state_ckpt_seqnum[tid]
+                s._next_restore_pending[tid] = s._state_restore_pending[tid]
+                s._next_ckpt_save_pending[tid] = s._state_ckpt_save_pending[tid]
+                s._next_interval_counter[tid] = s._state_interval_counter[tid]
+                s._next_replay_walk_done[tid] = s._state_replay_walk_done[tid]
+                s._next_free_walk_done[tid] = s._state_free_walk_done[tid]
+
                 # Reset pending queue operations
                 s._pending_insts_push[tid] = []
                 s._pending_insts_pop_count[tid] = 0
@@ -742,6 +907,7 @@ class RenameCL(Component):
                 s._pending_skid_push[tid] = []
                 s._pending_skid_pop_count[tid] = 0
                 s._pending_skid_flush_valid[tid] = False
+                s._pending_skid_push_front[tid] = None
 
             # Reset rename_to_iew request buffer
             for i in range(s._cfg_max_width):
@@ -767,19 +933,29 @@ class RenameCL(Component):
 
             if bc is not None:
                 for tid in range(s._cfg_max_threads):
-                    # Squash signal (Spec Section 3.8)
+                    # Squash signal (Spec Section 3.8, ADR 0005)
                     if bc.bc_rename_squash[tid]:
-                        # Save resume flags (Spec Section 3.8 step 2)
+                        squash_sq = bc.bc_rename_squash_seqnum[tid]
+
+                        # m3: Save resumeSerialize only if serializeInst
+                        # survives the squash (seqNum <= squash_seqnum).
+                        # Otherwise clear serializeInst and assert unblock
+                        # (Spec §3.8 step 2, gem5 rename.cc:387-399).
                         if s._state_rename_status[tid] == RenameStatus.SerializeStall:
-                            s._next_resume_serialize[tid] = True
+                            held_inst = s._state_serialize_inst[tid]
+                            if held_inst is not None and held_inst.dr_inst_seqnum <= squash_sq:
+                                s._next_resume_serialize[tid] = True
+                            else:
+                                # SerializeInst squashed: clear via next-state
+                                s._pending_serialize_inst_clear[tid] = True
+                                s._next_bc_rename_unblock[tid] = True
                         if s._state_rename_status[tid] == RenameStatus.Unblocking:
                             s._next_resume_unblocking[tid] = True
 
                         # Set Squashing state
                         s._next_rename_status[tid] = RenameStatus.Squashing
-                        s._state_squash_seqnum[tid] = (  # cl_check: allow=R15
-                            bc.bc_rename_squash_seqnum[tid]
-                        )
+                        # R15 fix: write through next-state pattern.
+                        s._next_squash_seqnum[tid] = squash_sq
 
                         # Clear queues (Spec Section 3.8 step 4)
                         _insts_flush(tid)
@@ -789,6 +965,54 @@ class RenameCL(Component):
                         # (Spec Section 3.8, 1.8)
                         s._next_fip_full[tid] = False
 
+                        # ADR 0005 Phase 1: Initiate checkpoint restore.
+                        # CAM lookup across all checkpoint slots for the
+                        # largest ckpt_seqnum <= SQ with matching tid
+                        # (Spec §3.9, §3.8 Phase 1). The interval-counter
+                        # safety net guarantees a match.  Uses local
+                        # metadata mirror to avoid R26 direct sub-component
+                        # calls (mirror is kept in sync via
+                        # _pending_ckpt_meta_save/_inval in @update_ff).
+                        found_slot = -1
+                        best_seqnum = -1
+                        for slot in range(s._cfg_num_checkpoints):
+                            if (
+                                s._state_ckpt_meta_valid[slot]
+                                and s._state_ckpt_meta_tid[slot] == tid
+                                and s._state_ckpt_meta_seqnum[slot] <= squash_sq
+                            ):
+                                if s._state_ckpt_meta_seqnum[slot] > best_seqnum:
+                                    best_seqnum = s._state_ckpt_meta_seqnum[slot]
+                                    found_slot = slot
+
+                        if found_slot >= 0:
+                            # Call checkpoint_restore (RenameMap does its
+                            # own internal CAM lookup; we pre-compute the
+                            # ckpt_seqnum for Phase 2/3 classification).
+                            s._next_ckpt_seqnum[tid] = best_seqnum
+                            s._next_restore_pending[tid] = True
+                            # Buffer metadata invalidation for local mirror
+                            # (younger checkpoints invalidated on restore).
+                            s._pending_ckpt_meta_inval = (tid, best_seqnum)
+                            if s.call_rename_map_ckpt_restore.rdy.method is None or s.call_rename_map_ckpt_restore.rdy():
+                                ckpt_req = s._pre_ckpt_restore_req
+                                ckpt_req.rmap_ckpt_restore_valid = True
+                                ckpt_req.rmap_ckpt_restore_id = found_slot
+                                ckpt_req.rmap_ckpt_restore_tid = tid
+                                ckpt_req.rmap_ckpt_restore_seqnum = squash_sq
+                                s.call_rename_map_ckpt_restore(ckpt_req)
+                        else:
+                            # CAM miss (architectural impossibility per
+                            # ADR 0005 interval-counter safety net, but
+                            # handle gracefully): no restore, Phase 2
+                            # replays all survivors (ckpt_seqnum=0).
+                            s._next_ckpt_seqnum[tid] = 0
+                            s._next_restore_pending[tid] = False
+
+                        # Reset walk-done flags for new squash (ADR 0005).
+                        s._next_replay_walk_done[tid] = False
+                        s._next_free_walk_done[tid] = False
+
                         s._next_wrote_to_time_buffer = True
 
                     # IEW block/unblock (Spec Section 1.9)
@@ -797,8 +1021,8 @@ class RenameCL(Component):
                     if bc.bc_iew_unblock[tid]:
                         s._next_stalls_iew[tid] = False
 
-                    # Cache ROB squashing flag
-                    s._state_rob_squashing[tid] = bc.bc_rename_rob_squashing[tid]  # cl_check: allow=R15
+                    # R15 fix: Cache ROB squashing flag via next-state.
+                    s._next_rob_squashing[tid] = bc.bc_rename_rob_squashing[tid]
 
                     # Cache occupancy signals (Spec Section 1.9)
                     free_rob[tid] = bc.bc_free_rob_entries[tid]
@@ -848,8 +1072,19 @@ class RenameCL(Component):
                 if to_iew_index >= s._cfg_rename_width:
                     break
 
-                # --- Squashing (Spec Section 3.8) ---
+                # --- Squashing (Spec Section 3.8, ADR 0005) ---
                 if status == RenameStatus.Squashing:
+                    # ADR 0005 Phase 1: Wait for checkpoint restore to
+                    # complete before processing walk beats.
+                    # _state_restore_pending was committed by @update_ff
+                    # this cycle, which means RenameMap's @update_ff also
+                    # processed the restore (same @update_ff phase).  So
+                    # _state_restore_pending being True means restore is
+                    # done.  This replaces the is_restore_done() 1-cycle
+                    # pulse from RenameMap (avoids R26 direct call).
+                    if s._state_restore_pending[tid]:
+                        s._next_restore_pending[tid] = False
+
                     walk = s._pending_walk if s._pending_walk_valid else None
 
                     # FIP back-pressure (Spec Section 1.8, ADR 0002):
@@ -874,9 +1109,17 @@ class RenameCL(Component):
                             # this thread are cleared externally by Commit
                             # (Commit spec Section 3.10); Rename does not
                             # clear them.
-                        if walk.rob_squash_walk_done:
-                            # Transition based on resume flags
-                            # (Spec Section 3.8, 6.3)
+
+                        # ADR 0005: Track Phase 2 and Phase 3 done flags
+                        # separately. Both must be True to exit Squashing.
+                        if walk.rob_replay_walk_done:
+                            s._next_replay_walk_done[tid] = True
+                        if walk.rob_free_walk_done:
+                            s._next_free_walk_done[tid] = True
+
+                        if s._next_replay_walk_done[tid] and s._next_free_walk_done[tid]:
+                            # Both walks complete — transition based on
+                            # resume flags (Spec Section 3.8, 6.3).
                             if s._next_resume_serialize[tid]:
                                 s._next_resume_serialize[tid] = False
                                 s._next_rename_status[tid] = (
@@ -889,23 +1132,28 @@ class RenameCL(Component):
                                 )
                             else:
                                 s._next_rename_status[tid] = RenameStatus.Running
-                        # If abort but not done, stay in Squashing
+                        # If not both done, stay in Squashing
                     continue
 
                 # --- SerializeStall (Spec Section 3.6) ---
                 if status == RenameStatus.SerializeStall:
                     if rob_empty[tid]:
-                        # Re-queue serializeInst at front of insts
-                        # (Spec Section 3.6 step 5)
+                        # m4: Always transition to Unblocking (Spec §6.3).
+                        # m11: Re-queue serializeInst at front of skid if
+                        # skid is non-empty, else insts.push_front
+                        # (Spec §3.6 step 5, §6.3).
                         if s._state_serialize_inst[tid] is not None:
-                            _insts_push_front(
-                                tid, s._state_serialize_inst[tid]
-                            )
-                            s._state_serialize_inst[tid] = None  # cl_check: allow=R15
-                        if _skid_count(tid) > 0:
-                            s._next_rename_status[tid] = RenameStatus.Unblocking
-                        else:
-                            s._next_rename_status[tid] = RenameStatus.Running
+                            if _skid_count(tid) > 0:
+                                _skid_push_front(
+                                    tid, s._state_serialize_inst[tid]
+                                )
+                            else:
+                                _insts_push_front(
+                                    tid, s._state_serialize_inst[tid]
+                                )
+                            # R15 fix: clear via next-state pattern.
+                            s._pending_serialize_inst_clear[tid] = True
+                        s._next_rename_status[tid] = RenameStatus.Unblocking
                         # Don't process this cycle; resume next cycle
                         continue
                     else:
@@ -940,6 +1188,31 @@ class RenameCL(Component):
 
                 # --- Rename loop (Spec Section 3.2) ---
 
+                # M1: rmap_bypass_stall pre-loop check (Spec §3.2, §1.3).
+                # When the RenameMap bypass write buffer cannot accept new
+                # writes (rdy() returns False), hold the current bundle for
+                # one cycle. Detected via rename_bundle.rdy() returning
+                # False (rdy checks _pending_bypass_apply is None).
+                if (
+                    s.call_rename_map_bundle.rdy.method is not None
+                    and not s.call_rename_map_bundle.rdy()
+                ):
+                    s._next_bc_rename_block[tid] = True
+                    if status in (RenameStatus.Running, RenameStatus.Idle):
+                        s._next_rename_status[tid] = RenameStatus.Blocked
+                    continue
+
+                # ADR 0005: Checkpoint save pending stall (Spec §3.9).
+                # _state_ckpt_save_pending was committed by @update_ff
+                # this cycle, which means RenameMap's @update_ff also
+                # processed the save (same @update_ff phase).  So the
+                # pending flag being True means save is done.  This
+                # replaces the is_save_done() 1-cycle pulse (avoids R26).
+                if s._state_ckpt_save_pending[tid]:
+                    s._next_ckpt_save_pending[tid] = False
+                    # Reset interval counter after successful save.
+                    s._next_interval_counter[tid] = 0
+
                 queue_count = _queue_count(source, tid)
                 if queue_count == 0:
                     if status == RenameStatus.Running:
@@ -961,6 +1234,8 @@ class RenameCL(Component):
                     s._cfg_rename_width - to_iew_index,
                 )
                 collected = []
+                ckpt_trigger_offset = -1  # ADR 0005: checkpoint trigger
+                ckpt_trigger_seqnum = 0
                 for offset in range(s._cfg_max_width):
                     if offset >= max_insts:
                         break
@@ -975,18 +1250,52 @@ class RenameCL(Component):
                     if ri_inst.ri_inst_is_store and free_sq[tid] <= 0:
                         break
 
+                    # ADR 0005: Checkpoint save trigger detection (Spec §3.9).
+                    # Check BEFORE collecting this instruction (pre-rename
+                    # capture: state saved BEFORE trigger's dest regs renamed).
+                    # 4 triggers: conditional branch (skip if high confidence),
+                    # indirect branch (always), interval counter (always),
+                    # serialization point (always).
+                    op_class = ri_inst.ri_inst_op_class
+                    is_cond_branch = op_class in _COND_BRANCH_OPS
+                    is_indirect_branch = op_class in _INDIRECT_BRANCH_OPS
+                    is_serialization = (
+                        ri_inst.ri_inst_serialize_before
+                        or ri_inst.ri_inst_serialize_after
+                    )
+                    interval_reached = (
+                        s._state_interval_counter[tid] + offset
+                        >= s._cfg_squash_checkpoint_interval
+                    )
+                    skip_cond_branch = (
+                        is_cond_branch
+                        and s._pending_fe_branch_confidence_high[tid]
+                    )
+                    needs_ckpt = (
+                        (is_cond_branch and not skip_cond_branch)
+                        or is_indirect_branch
+                        or interval_reached
+                        or is_serialization
+                    )
+                    if needs_ckpt and ckpt_trigger_offset < 0:
+                        # Only trigger once per cycle. Don't collect the
+                        # trigger instruction — it will be renamed next
+                        # cycle after the save completes.
+                        ckpt_trigger_offset = offset
+                        ckpt_trigger_seqnum = inst.dr_inst_seqnum
+                        break
+
                     # SerializeBefore handling (Spec Section 3.6)
-                    # In the initial implementation, serialize flags
-                    # are always False (not decoded yet).  The logic
-                    # is included for completeness.
                     if (
                         ri_inst.ri_inst_serialize_before
                         and not ri_inst.ri_inst_serialize_handled
                     ):
                         if not ri_inst.ri_inst_serialize_before_temporary:
                             ri_inst.ri_inst_serialize_handled = True
-                        # Hold instruction and stall
-                        s._state_serialize_inst[tid] = inst  # cl_check: allow=R15
+                        # Hold instruction and stall.
+                        # R15 fix: set via next-state pattern.
+                        s._pending_serialize_inst_set_valid[tid] = True
+                        s._pending_serialize_inst_set_val[tid] = inst
                         s._next_rename_status[tid] = RenameStatus.SerializeStall
                         s._next_bc_rename_block[tid] = True
                         # Pop this instruction from the queue
@@ -1002,6 +1311,27 @@ class RenameCL(Component):
 
                     collected.append((inst, ri_inst))  # cl_check: allow=R24
 
+                # ADR 0005: Initiate checkpoint save if trigger detected
+                # and no save is already pending (Spec §3.9).  Uses local
+                # mirror for next-free slot (avoids R26 direct call).
+                if ckpt_trigger_offset >= 0 and not s._state_ckpt_save_pending[tid]:
+                    save_slot = s._state_ckpt_next_free_local
+                    if (
+                        s.call_rename_map_ckpt_save.rdy.method is None
+                        or s.call_rename_map_ckpt_save.rdy()
+                    ):
+                        ckpt_save_req = s._pre_ckpt_save_req
+                        ckpt_save_req.rmap_ckpt_save_valid = True
+                        ckpt_save_req.rmap_ckpt_id = save_slot
+                        ckpt_save_req.rmap_ckpt_tid = tid
+                        ckpt_save_req.rmap_ckpt_seqnum = ckpt_trigger_seqnum
+                        s.call_rename_map_ckpt_save(ckpt_save_req)
+                        s._next_ckpt_save_pending[tid] = True
+                        # Buffer metadata update for local mirror
+                        s._pending_ckpt_meta_save = (
+                            save_slot, tid, ckpt_trigger_seqnum
+                        )
+
                 if len(collected) == 0:
                     # Could not collect any (LQ/SQ full or serialize stall)
                     if (
@@ -1009,7 +1339,17 @@ class RenameCL(Component):
                         not in (RenameStatus.SerializeStall,)
                     ):
                         s._next_bc_rename_block[tid] = True
-                        if status in (RenameStatus.Running, RenameStatus.Idle):
+                        # ADR 0005: Don't transition to Blocked if a
+                        # checkpoint save was just initiated — the
+                        # ckpt_save_pending check in the rename loop
+                        # will handle the stall (Spec §3.9). Going to
+                        # Blocked would bypass that check (Blocked →
+                        # Unblocking → Running) and miss the is_save_done
+                        # 1-cycle pulse.
+                        if (
+                            status in (RenameStatus.Running, RenameStatus.Idle)
+                            and ckpt_trigger_offset < 0
+                        ):
                             s._next_rename_status[tid] = RenameStatus.Blocked
                     continue
 
@@ -1178,6 +1518,7 @@ class RenameCL(Component):
 
                 # --------------------------------------------------
                 # Build rob_insert request and call (Spec Section 3.7)
+                # ADR 0005: populate rob_insert_allocated_new (Spec §1.6).
                 # --------------------------------------------------
                 rob_insert_req = s._pre_rob_insert_req
                 for j in range(s._cfg_max_width):
@@ -1185,6 +1526,8 @@ class RenameCL(Component):
                     rob_insert_req.rob_insert_inst[j] = None
                     rob_insert_req.rob_insert_set_can_commit[j] = False
                     rob_insert_req.rob_insert_set_executed[j] = False
+                    for d_idx in range(s._cfg_max_dest_regs):
+                        rob_insert_req.rob_insert_allocated_new[j][d_idx] = False
                 rob_insert_req.rob_insert_thread = tid
 
                 for inst_idx in range(s._cfg_max_width * s._cfg_max_dest_regs):
@@ -1202,6 +1545,21 @@ class RenameCL(Component):
                     rob_insert_req.rob_insert_set_executed[inst_idx] = (
                         ri_inst.ri_inst_is_nop
                     )
+                    # ADR 0005: allocated_new[d] = (new_phys != prev_phys).
+                    # Gates Phase 2 setEntry and Phase 3 FIP/scoreboard.
+                    dst_base = inst_idx * s._cfg_max_dest_regs
+                    for d_idx in range(s._cfg_max_dest_regs):
+                        if d_idx >= ri_inst.ri_inst_num_dests:
+                            break
+                        slot = dst_base + d_idx
+                        if slot < P.MaxWidth * s._cfg_max_dest_regs:
+                            new_phys = rename_resp.rename_new_phys_reg[slot]
+                            prev_phys = rename_resp.rename_prev_phys_reg[slot]
+                            rob_insert_req.rob_insert_allocated_new[
+                                inst_idx
+                            ][d_idx] = (
+                                new_phys.flat_index != prev_phys.flat_index
+                            )
 
                 # Call rob_insert (external CallerIfcCL)
                 rob_insert_resp = None
@@ -1257,6 +1615,13 @@ class RenameCL(Component):
 
                 s._next_wrote_to_time_buffer = True
 
+                # ADR 0005: Increment interval counter by num_accepted
+                # (Spec §3.9 trigger 3). Reset to 0 when a checkpoint
+                # save completes (handled in save-pending check above).
+                s._next_interval_counter[tid] = (
+                    s._state_interval_counter[tid] + num_accepted
+                )
+
                 # If not all accepted, block
                 if num_accepted < num_renamed:
                     s._next_bc_rename_block[tid] = True
@@ -1306,6 +1671,14 @@ class RenameCL(Component):
                 s._state_squash_seqnum = [0] * s._cfg_max_threads
                 s._state_rob_squashing = [False] * s._cfg_max_threads
 
+                # ADR 0005: Reset checkpoint state (Spec §6.4, §3.9)
+                s._state_ckpt_seqnum = [0] * s._cfg_max_threads
+                s._state_restore_pending = [False] * s._cfg_max_threads
+                s._state_ckpt_save_pending = [False] * s._cfg_max_threads
+                s._state_interval_counter = [0] * s._cfg_max_threads
+                s._state_replay_walk_done = [False] * s._cfg_max_threads
+                s._state_free_walk_done = [False] * s._cfg_max_threads
+
                 # Reset per-thread queues using pure helper
                 s._state_insts = _make_empty_lists()
                 s._state_skid_buffer = _make_empty_lists()
@@ -1332,6 +1705,7 @@ class RenameCL(Component):
                 s._pending_skid_push = _make_empty_lists()
                 s._pending_skid_pop_count = [0] * s._cfg_max_threads
                 s._pending_skid_flush_valid = [False] * s._cfg_max_threads
+                s._pending_skid_push_front = [None] * s._cfg_max_threads
 
                 # Reset next-state
                 s._next_rename_status = [0] * s._cfg_max_threads
@@ -1341,6 +1715,19 @@ class RenameCL(Component):
                 s._next_bc_rename_block = [False] * s._cfg_max_threads
                 s._next_bc_rename_unblock = [False] * s._cfg_max_threads
                 s._next_fip_full = [False] * s._cfg_max_threads
+                # R15 fix: reset next-state vars for formerly-waivered writes
+                s._next_squash_seqnum = [0] * s._cfg_max_threads
+                s._next_rob_squashing = [False] * s._cfg_max_threads
+                s._pending_serialize_inst_set_valid = [False] * s._cfg_max_threads
+                s._pending_serialize_inst_set_val = [None] * s._cfg_max_threads
+                s._pending_serialize_inst_clear = [False] * s._cfg_max_threads
+                # ADR 0005: reset checkpoint next-state
+                s._next_ckpt_seqnum = [0] * s._cfg_max_threads
+                s._next_restore_pending = [False] * s._cfg_max_threads
+                s._next_ckpt_save_pending = [False] * s._cfg_max_threads
+                s._next_interval_counter = [0] * s._cfg_max_threads
+                s._next_replay_walk_done = [False] * s._cfg_max_threads
+                s._next_free_walk_done = [False] * s._cfg_max_threads
 
                 # Reset global state
                 s._state_rr_ptr = 0
@@ -1355,6 +1742,22 @@ class RenameCL(Component):
                 s._pending_bc_valid = False
                 s._pending_walk = None
                 s._pending_walk_valid = False
+                s._pending_fe_branch_confidence_high = (
+                    [False] * s._cfg_max_threads
+                )
+                # ADR 0005: reset checkpoint metadata mirror
+                s._state_ckpt_meta_valid = (
+                    [False] * s._cfg_num_checkpoints
+                )
+                s._state_ckpt_meta_tid = (
+                    [0] * s._cfg_num_checkpoints
+                )
+                s._state_ckpt_meta_seqnum = (
+                    [0] * s._cfg_num_checkpoints
+                )
+                s._state_ckpt_next_free_local = 0
+                s._pending_ckpt_meta_save = None
+                s._pending_ckpt_meta_inval = None
 
                 # Reset CallerIfcCL buffer
                 s._next_caller_rename_to_iew_valid = False
@@ -1372,6 +1775,42 @@ class RenameCL(Component):
                     )
                     # Commit FIP back-pressure flag (Spec Section 1.8)
                     s._state_fip_full[tid] = s._next_fip_full[tid]
+
+                    # R15 fix: commit formerly-waivered state writes via
+                    # next-state pattern (Spec §3.8, §3.6).
+                    s._state_squash_seqnum[tid] = s._next_squash_seqnum[tid]
+                    s._state_rob_squashing[tid] = s._next_rob_squashing[tid]
+
+                    # Apply serialize_inst set/clear via next-state pattern
+                    # (m3, R15 fix). Clear takes precedence over set only
+                    # when both are requested the same cycle, but the
+                    # @update_once logic never asserts both together.
+                    if s._pending_serialize_inst_clear[tid]:
+                        s._state_serialize_inst[tid] = None
+                        s._pending_serialize_inst_clear[tid] = False
+                    if s._pending_serialize_inst_set_valid[tid]:
+                        s._state_serialize_inst[tid] = (
+                            s._pending_serialize_inst_set_val[tid]
+                        )
+                        s._pending_serialize_inst_set_valid[tid] = False
+                        s._pending_serialize_inst_set_val[tid] = None
+
+                    # ADR 0005: commit checkpoint next-state (Spec §3.8, §3.9)
+                    s._state_ckpt_seqnum[tid] = s._next_ckpt_seqnum[tid]
+                    s._state_restore_pending[tid] = (
+                        s._next_restore_pending[tid]
+                    )
+                    s._state_ckpt_save_pending[tid] = (
+                        s._next_ckpt_save_pending[tid]
+                    )
+                    s._state_interval_counter[tid] = (
+                        s._next_interval_counter[tid]
+                    )
+                    s._state_replay_walk_done[tid] = (
+                        s._next_replay_walk_done[tid]
+                    )
+                    s._state_free_walk_done[tid] = s._next_free_walk_done[tid]
+
                 s._state_rr_ptr = s._next_rr_ptr
                 s._state_wrote_to_time_buffer = s._next_wrote_to_time_buffer
 
@@ -1416,7 +1855,15 @@ class RenameCL(Component):
                         s._pending_skid_pop_count[tid] = 0
                         # Don't clear pending pushes
 
-                    # 2. Pushes (append before pops for same-cycle
+                    # 2. Push_front (m11: SerializeStall re-queue when
+                    #    skid is non-empty, Spec §3.6 step 5, §6.3).
+                    if s._pending_skid_push_front[tid] is not None:
+                        s._state_skid_buffer[tid].insert(  # cl_check: allow=R24
+                            0, s._pending_skid_push_front[tid]
+                        )
+                        s._pending_skid_push_front[tid] = None
+
+                    # 3. Pushes (append before pops for same-cycle
                     #    push-then-pop visibility)
                     if s._pending_skid_push[tid]:
                         s._state_skid_buffer[tid].extend(  # cl_check: allow=R24
@@ -1424,13 +1871,39 @@ class RenameCL(Component):
                         )
                         s._pending_skid_push[tid] = []
 
-                    # 3. Pops
+                    # 4. Pops
                     if s._pending_skid_pop_count[tid] > 0:
                         pc = s._pending_skid_pop_count[tid]
                         s._state_skid_buffer[tid] = (
                             s._state_skid_buffer[tid][pc:]
                         )
                         s._pending_skid_pop_count[tid] = 0
+
+                # ADR 0005: Apply checkpoint metadata mirror updates
+                # (pending buffers written by @update_once, Spec §3.8/§3.9).
+                # Kept in sync with RenameMap's internal checkpoint metadata.
+                if s._pending_ckpt_meta_save is not None:
+                    m_slot, m_tid, m_seqnum = s._pending_ckpt_meta_save
+                    s._state_ckpt_meta_valid[m_slot] = True
+                    s._state_ckpt_meta_tid[m_slot] = m_tid
+                    s._state_ckpt_meta_seqnum[m_slot] = m_seqnum
+                    s._state_ckpt_next_free_local = (
+                        (m_slot + 1) % s._cfg_num_checkpoints
+                    )
+                    s._pending_ckpt_meta_save = None
+
+                if s._pending_ckpt_meta_inval is not None:
+                    inval_tid, restored_seqnum = (
+                        s._pending_ckpt_meta_inval
+                    )
+                    for m in range(s._cfg_num_checkpoints):
+                        if (
+                            s._state_ckpt_meta_valid[m]
+                            and s._state_ckpt_meta_tid[m] == inval_tid
+                            and s._state_ckpt_meta_seqnum[m] > restored_seqnum
+                        ):
+                            s._state_ckpt_meta_valid[m] = False
+                    s._pending_ckpt_meta_inval = None
 
         s.up_rename = up_rename
         s.up_rename_ff = up_rename_ff
@@ -1492,8 +1965,10 @@ class RenameCL(Component):
         s.get_serialize_inst = get_serialize_inst
 
         def get_squash_seqnum(tid):
-            """Get the squash sequence number for thread."""
-            return s._state_squash_seqnum[tid]
+            """Get the squash sequence number for thread (same-cycle
+            visibility via next-state, preserving former R15-waiver
+            behavior)."""
+            return s._next_squash_seqnum[tid]
 
         s.get_squash_seqnum = get_squash_seqnum
 
@@ -1504,6 +1979,68 @@ class RenameCL(Component):
             return s._state_fip_full[tid]
 
         s.get_fip_full = get_fip_full
+
+        # ADR 0005: Checkpoint-related accessors (Spec §3.8, §3.9).
+        # All read next-state for same-cycle visibility (matching the
+        # get_status pattern), since these are set in @update_once and
+        # committed by @update_ff the following cycle.
+
+        def get_ckpt_seqnum(tid):
+            """Get the restored checkpoint seqnum for thread (ADR 0005
+            §3.8 Phase 1). Bounds the Phase 2 forward-replay range:
+            survivors satisfy ckpt_seqnum < seqnum <= squash_seqnum."""
+            return s._next_ckpt_seqnum[tid]
+
+        s.get_ckpt_seqnum = get_ckpt_seqnum
+
+        def get_restore_pending(tid):
+            """Get the checkpoint-restore-in-progress flag for thread
+            (ADR 0005 §3.8 Phase 1). While True, walk processing stalls
+            until RenameMap signals is_restore_done()."""
+            return s._next_restore_pending[tid]
+
+        s.get_restore_pending = get_restore_pending
+
+        def get_ckpt_save_pending(tid):
+            """Get the checkpoint-save-in-progress flag for thread
+            (ADR 0005 §3.9). While True, rename stalls until RenameMap
+            signals is_save_done()."""
+            return s._next_ckpt_save_pending[tid]
+
+        s.get_ckpt_save_pending = get_ckpt_save_pending
+
+        def get_interval_counter(tid):
+            """Get the per-thread interval counter for thread (ADR 0005
+            §3.9 trigger 3). Counts instructions renamed since the last
+            checkpoint save; triggers a mandatory save at threshold."""
+            return s._next_interval_counter[tid]
+
+        s.get_interval_counter = get_interval_counter
+
+        def get_replay_walk_done(tid):
+            """Get the Phase 2 (forward replay) walk-done flag for
+            thread (ADR 0005 §3.8). Set when the ROB reports
+            rob_replay_walk_done for this thread."""
+            return s._next_replay_walk_done[tid]
+
+        s.get_replay_walk_done = get_replay_walk_done
+
+        def get_free_walk_done(tid):
+            """Get the Phase 3 (free collection) walk-done flag for
+            thread (ADR 0005 §3.8). Set when the ROB reports
+            rob_free_walk_done for this thread."""
+            return s._next_free_walk_done[tid]
+
+        s.get_free_walk_done = get_free_walk_done
+
+        def get_rob_squashing(tid):
+            """Get the cached bc_rename_rob_squashing flag for thread
+            (Spec Section 1.9). Captured each cycle from the backward
+            control bus via the next-state pattern. Reads next-state
+            for same-cycle visibility (former R15-waiver behavior)."""
+            return s._next_rob_squashing[tid]
+
+        s.get_rob_squashing = get_rob_squashing
 
         def get_comb_occupancy_readback():
             """Get the CombinationalOccupancyReadback config parameter

@@ -14,9 +14,9 @@ Three logical views of the mapping state exist:
 
 - **Speculative map** — the active working copy, updated on every `rename()` and squash-recovery `setEntry()`.
 - **Architectural (commit) map** — a shadow copy updated only by Commit-driven `setEntry()` (when `cmt_map_is_commit` is asserted). It represents the precise architectural state and serves as a post-squash verification anchor.
-- **Checkpoint maps** *(optional, deferred to RTL)* — periodic snapshots of the speculative map taken at branch prediction points. When implemented, they bound squash-recovery latency.
+- **Checkpoint maps** — periodic snapshots of the speculative map taken at branch prediction points. MANDATORY for ALL ROB sizes per ADR 0005.
 
-Squash recovery is primarily ROB-walk based (see `O3_Control_Spec.md`); checkpoint save/restore is an optional accelerator (deferred to RTL — see §4.8).
+Squash recovery uses checkpoint-based forward replay (§4.6). Per ADR 0005, checkpoints are mandatory and forward replay is the only recovery path.
 
 ### 1.1 Register Classes Managed
 
@@ -72,9 +72,14 @@ Notation:
 | `rmap_lookup_resp_valid[N_lookup]` | `N_lookup` | RenameMap → Rename | Combinational | Per-source lookup result valid |
 | `rmap_lookup_phys_reg[N_lookup]` | `PhysRegIdWidth × N_lookup` | RenameMap → Rename | Combinational | Current physical register mapping |
 | `rmap_set_resp_done[N_squash]` | `N_squash` | RenameMap → Rename | Combinational | Per-destination set request accepted (SRAM write visible next cycle) |
-| `rmap_can_rename_result` | 1 | RenameMap → Rename | Combinational | True when every renameable class has at least one free register (`AND_over_c fl_alloc_empty[c] == 0`) |
+| `rmap_can_rename_result` | 1 | RenameMap → Rename | Combinational | True when for all renameable classes `c`, `fl_alloc_empty[c] == 0` (all classes have at least one free register). |
 | `rmap_free_entries[NumRegClasses_renameable]` | `log2(max(NumPhysRegs[c])+1) × NumRegClasses_renameable` | RenameMap → Rename | Combinational | Per-class free physical register count (pass-through from FreeList) |
 | `rmap_bypass_stall` | 1 | RenameMap → Rename | Combinational | Asserted when the bypass write buffer cannot accept all pending writes; Rename holds the current rename bundle for one cycle |
+| `rmap_arch_verify_fail[MaxThreads]` | `MaxThreads` | RenameMap → Commit/ROB | Registered | Per-thread architectural-map verification fault (deferred-RTL diagnostic). Deferred to RTL derivation; not implemented in CL model (CONTEXT.md item 15). |
+
+> **Per-thread bank selection (SMT):** rename and lookup requests carry an implicit per-thread bank select (driven by `rmap_set_thread` for squash and by the Rename stage's current-thread context for rename/lookup). The spec does not add an explicit `tid` vector to every rename/lookup slot; the active thread is known from the Rename stage context.
+
+> **`rmap_rename_new_phys_reg` is an OUTPUT:** RenameMap allocates the new physical register internally via the FreeList per the encapsulation hierarchy (matches gem5 C++ `rename_map.cc:91`). The FreeList allocation request is an internal RenameMap → FreeList transaction, not exposed on the Rename → RenameMap request interface.
 
 ### 2.2 Commit ↔ RenameMap
 
@@ -91,17 +96,20 @@ Notation:
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
-| `cmt_map_set_ack[N_commit]` | `N_commit` | RenameMap → Commit | Combinational | Per-destination set request accepted |
+| `cmt_map_set_ack[N_commit]` | `N_commit` | RenameMap → Commit | Combinational | Per-destination set request accepted (write-with-acknowledgment, M6 Option B per ADR 0005) |
+| `cmt_map_old_phys_reg[N_commit × PhysRegIdWidth]` | `PhysRegIdWidth × N_commit` | RenameMap → Commit | Combinational | Per-slot old physical register returned when Commit issues `cmt_map_set_req` (the old mapping before the update). Commit uses this as `prevPhysReg` to free via the FreeList — no dedicated read port required. |
 
 > **Implementation note (CONTEXT.md item 16):** the spec declares `N_commit = commitWidth × MaxDestRegs`, but the current PyMTL3 CL model is single-slot (1 destination per cycle). The spec is correct; the implementation deviates.
 
-### 2.3 Checkpoint Save/Restore *(optional, deferred to RTL)*
+### 2.3 Checkpoint Save/Restore
 
-These signals mirror `renamemap_checkpoint_ifc.py`. They are only required when checkpoint-based squash recovery is implemented. The RenameMap checkpoint is always saved/restored atomically with the FreeList checkpoint (`fl_ckpt_*`).
+These signals mirror `renamemap_checkpoint_ifc.py`. Checkpoint-based squash recovery is MANDATORY for ALL ROB sizes per ADR 0005. The RenameMap checkpoint is always saved/restored atomically with the FreeList checkpoint (`fl_ckpt_*`).
 
 > **Atomic capture:** Rename asserts `rmap_ckpt_save_valid` (to RenameMap) and `fl_ckpt_save_valid` (to FreeList) in the **same cycle**, with the same slot ID, to ensure atomic capture of both structures. The restore pair (`rmap_ckpt_restore_valid` + `fl_ckpt_restore_valid`) is similarly asserted simultaneously. See gem5 ref §2.9.
 
 > Per ADR 0003: checkpoint save is a 1-cycle registered operation in both RenameMap and FreeList; Rename is stalled during the save cycle so both snapshots observe identical state. Restore is 1-cycle registered (N+1); see §5.
+
+> Per ADR 0003, 1-cycle save/restore latency applies to BOTH RenameMap and FreeList, asserted together (same slot ID, same cycle) and completed together.
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
@@ -109,13 +117,24 @@ These signals mirror `renamemap_checkpoint_ifc.py`. They are only required when 
 | `rmap_ckpt_id` | `ceil(log2(NumCheckpoints))` | Rename → RenameMap | Combinational | Checkpoint slot ID to save into |
 | `rmap_ckpt_tid` | `ThreadIdWidth` | Rename → RenameMap | Combinational | Thread ID to save |
 | `rmap_ckpt_save_done` | 1 | RenameMap → Rename | Registered | Save complete (one-cycle pulse) |
-| `rmap_ckpt_save_id` | `ceil(log2(NumCheckpoints))` | RenameMap → Rename | Registered | Slot ID that was saved |
+| `rmap_ckpt_save_done_id` | `ceil(log2(NumCheckpoints))` | RenameMap → Rename | Registered | Slot ID that was saved |
 | `rmap_ckpt_restore_valid` | 1 | Rename → RenameMap | Combinational | Restore speculative map from checkpoint slot |
 | `rmap_ckpt_restore_id` | `ceil(log2(NumCheckpoints))` | Rename → RenameMap | Combinational | Checkpoint slot ID to restore from |
 | `rmap_ckpt_restore_tid` | `ThreadIdWidth` | Rename → RenameMap | Combinational | Thread ID to restore |
 | `rmap_ckpt_restore_done` | 1 | RenameMap → Rename | Registered | Restore complete (one-cycle pulse) |
-| `rmap_ckpt_restore_id` | `ceil(log2(NumCheckpoints))` | RenameMap → Rename | Registered | Slot ID that was restored |
+| `rmap_ckpt_restore_done_id` | `ceil(log2(NumCheckpoints))` | RenameMap → Rename | Registered | Slot ID that was restored |
 | `rmap_ckpt_overflow` | 1 | RenameMap → Rename | Registered | One-cycle pulse when a checkpoint save overwrites the oldest occupied slot |
+| `rmap_ckpt_seqnum[NumCheckpoints]` | `SeqNumWidth × NumCheckpoints` | RenameMap → Rename | Combinational | Per-slot sequence number; for CAM drive and verification |
+| `rmap_ckpt_tid[NumCheckpoints]` | `ThreadIdWidth × NumCheckpoints` | RenameMap → Rename | Combinational | Per-slot thread ID; for CAM drive and verification |
+| `rmap_ckpt_valid[NumCheckpoints]` | `NumCheckpoints` | RenameMap → Rename | Combinational | Per-slot valid bit; for CAM drive and verification |
+
+### 2.4 Frontend → Rename: Branch Confidence
+
+> **Note:** This signal is on the **Rename interface**, NOT the RenameMap interface. RenameMap does NOT directly consume it. It is documented here for cross-reference because §4.8's checkpoint save trigger logic consumes it at the Rename stage.
+
+| Signal | Width | Direction | Timing | Description |
+|--------|-------|-----------|--------|-------------|
+| `fe_branch_confidence_high[MaxThreads]` | `MaxThreads` | Frontend → Rename | Combinational | Per-thread 1-bit branch-confidence hint. Asserted when the current bundle's conditional branch is high-confidence (skip checkpoint save). Rename consumes this; RenameMap does NOT directly consume it. |
 
 ---
 
@@ -139,6 +158,8 @@ These signals mirror `renamemap_checkpoint_ifc.py`. They are only required when 
 - Updated only when Commit asserts `cmt_map_is_commit`.
 - Separate SRAM from the speculative map to avoid port conflicts.
 
+> **Architectural map read port for Commit (M6 Option B, ADR 0005):** Commit derives `prevPhysReg` via write-with-acknowledgment: when Commit issues `cmt_map_set_req`, RenameMap returns `cmt_map_old_phys_reg[N_commit × PhysRegIdWidth]` (the old mapping before the update). No dedicated read port is needed.
+
 > **Architectural map verification (deferred RTL feature):** A background diagnostic scan comparing the speculative map's committed-prefix entries against the architectural map (per gem5 ref §2.8, with `ArchVerifyStealInterval` cycle-stealing) is not implemented in the CL model (CONTEXT.md item 15). The `rmap_arch_verify_fail` fault signal and the scan logic are deferred to the RTL derivation. The architectural map is still maintained (updated at commit) so the verification scan can be added without spec changes.
 
 ### 3.3 Bypass Write Buffer *(hardware detail)*
@@ -156,11 +177,13 @@ Because speculative-map SRAM writes are registered, a small per-class bypass buf
 
 In the PyMTL3 CL model the map is modeled as updated immediately, so the bypass buffer is implicit.
 
+> **Reset:** On reset, all per-class bypass buffer entries are invalidated (see §4.7).
+
 > **RTL buffer depth (per class):** `max(MaxWidth × MaxDestRegs + MaxDestRegs, RmapSquashWidth × MaxDestRegs)`. The two terms correspond to mutually exclusive modes (normal rename+commit vs. squash recovery). E.g., `MaxWidth=8, MaxDestRegs=2, RmapSquashWidth=8` → 18 entries/class. See gem5 ref §2.3.1.
 
 > **SRAM write priority (same-cycle conflicting writes to the same `arch_reg`):** (1) Commit `setEntry()` (via `cmt_map_*`, `cmt_map_is_commit` asserted) has highest priority — a concurrent `rename()` write to the same `arch_reg` is discarded and Rename stalls/retries. (2) Squash recovery `setEntry()` (via `rmap_set_*`) never conflicts with `rename()` (Rename is stalled during squash) or with Commit `setEntry()` (a squash stalls the pipeline, preventing Commit). See gem5 ref §4.1.
 
-### 3.4 Checkpoint Storage *(optional, deferred to RTL)*
+### 3.4 Checkpoint Storage
 
 | Variable | Type | Description |
 |----------|------|-------------|
@@ -171,7 +194,7 @@ In the PyMTL3 CL model the map is modeled as updated immediately, so the bypass 
 
 > Per the cross-block resolution (CONTEXT.md "Checkpoint Conventions"): each block owns its own checkpoint state. RenameMap stores `ckpt_map` + `ckpt_seqNum` + `ckpt_tid` + `ckpt_valid` (addressed by a common slot ID asserted atomically by Rename). FreeList stores its own `ckpt_head`/`ckpt_tail`/`ckpt_count` (see `FreeList_Block_Spec.md` §3.2).
 
-> Checkpoint slot IDs are **globally unique** across all threads (no `[tid]` dimension on the slot). `ckpt_tid[slot]` records the owning thread as metadata for traceability only.
+> `ckpt_tid[slot]` is ESSENTIAL for SMT correctness: the CAM lookup on squash (§4.6 Phase 1) filters by `ckpt_tid[slot] == tid` to avoid restoring another thread's checkpoint. Slot IDs are globally unique across threads (no `[tid]` dimension on the slot), so `ckpt_tid` is the only thread-ownership record.
 
 > **Implementation note (CONTEXT.md item 18):** `ckpt_seqNum`, `ckpt_tid`, `ckpt_valid` are not stored in the current PyMTL3 CL model. The spec is correct; the implementation deviates.
 
@@ -263,17 +286,34 @@ The Rename stage checks FreeList availability before issuing `rename()` requests
 
 ### 4.6 Squash Recovery
 
-When Commit initiates a squash at sequence number `SQ`, Rename restores the RenameMap using ROB-carried history:
+When Commit initiates a squash at sequence number `SQ`, RenameMap is restored using **checkpoint-based forward replay** — the only recovery path per ADR 0005 (MANDATORY for ALL ROB sizes; no backward-undo fallback).
 
-1. *(Optional, deferred to RTL)* Restore the nearest checkpoint and the FreeList state from that checkpoint. Invalidate the bypass write buffer so that stale pre-restore entries are not forwarded.
-2. Walk the ROB from the checkpoint sequence number (or from `SQ` if no checkpoint is used) toward the tail.
-3. For every walked destination where `newPhysReg != prevPhysReg`:
-   - Drive `rmap_set_req(arch_reg, prevPhysReg)` to restore the speculative map.
-   - Drive `cmt_fip_write(newPhysReg)` to populate Commit's `freeingInProgress` buffer (see `Rename_Block_Spec.md` §1.8 and `Commit_Block_Spec.md` §1.5 for the `cmt_fip_write_*` interface; this is a Rename→Commit signal, not a RenameMap signal).
-   - Notify the Scoreboard to `setReg(newPhysReg)` so fixed-mapping registers become ready again.
-4. Rename remains stalled until the walk completes.
+**Primary path — Checkpoint-based forward replay (per ADR 0005, MANDATORY for ALL ROB sizes):**
 
-The checkpoint path reduces recovery latency for large ROBs; the pure ROB-walk path is sufficient for small ROBs.
+**Phase 1 — Checkpoint restore (1 cycle, atomic with FreeList):**
+1. CAM lookup: parallel comparison across all `NumCheckpoints` slots; find the largest `ckpt_seqNum` such that `ckpt_valid[slot] == 1 AND ckpt_tid[slot] == tid AND ckpt_seqNum[slot] <= SQ`. The interval-counter safety net guarantees a match (`SquashCheckpointInterval ≤ ROBSize`).
+2. Restore `spec_map` from `ckpt_map[slot]`. Restore FreeList state (head/tail/count) atomically.
+3. Invalidate bypass write buffer.
+4. Invalidate younger checkpoints: for all slots `m` where `ckpt_valid[m] == 1 AND ckpt_tid[m] == tid AND ckpt_seqNum[m] > ckpt_seqNum[slot]`, set `ckpt_valid[m] = 0` (LIFO for nested mispredict recovery).
+5. Record `ckpt_seqNum` of the restored checkpoint for Phase 2 range.
+
+**Phase 2 — Forward replay of surviving entries (OLDEST → YOUNGEST):**
+1. Walk ROB entries `e` where `ckpt_seqNum < e.seqNum <= SQ`, in program order (oldest → youngest).
+2. For each surviving entry, for each destination where `allocated_new == 1`: `setEntry(arch, newPhysReg)` to spec_map.
+3. Direction matters: oldest → youngest ensures the youngest surviving rename wins per arch register.
+4. Squashed instructions (`seqNum > SQ`) are SKIPPED in Phase 2.
+5. NO FIP push, NO scoreboard interaction in Phase 2. (Surviving entries' `newPhysReg` remains in-flight; scoreboard state preserved from original rename.)
+6. Throttle to `N_squash = RmapSquashWidth × MaxDestRegs` setEntry writes per cycle; use the §7 skid buffer if `SquashWidth > RmapSquashWidth`.
+
+**Phase 3 — Free collection + invalidation (any direction):**
+1. Walk ROB entries `e` where `e.seqNum > SQ` (squashed entries). Direction does NOT matter.
+2. For each squashed entry, for each destination where `allocated_new == 1`: push `newPhysReg` to FIP via `cmt_fip_write_*`. If `allocated_new == 0` (pinned reuse), skip.
+3. Mark each squashed ROB entry `is_squashed = 1` (triggers IEW's `DynInst::setSquashed()` for pinned-counter restoration, per m1).
+4. Drive `scoreboard.setReg(newPhysReg)` for squashed entries where `allocated_new == 1` (required for fixed-mapping misc registers; matches gem5 `rename.cc:976`). **Rename-owned — do NOT move to IEW.** `DynInst::setSquashed()` (`dyn_inst.cc:339-341`) handles only pinned-counter restoration, NOT scoreboard.
+
+**Phase 2 and Phase 3 proceed SIMULTANEOUSLY** (disjoint entry regions; Pure Pending-Process Pattern — no port constraint at CL).
+
+**Note (m1):** Pinned-counter restoration (`incrNumPinnedWrites`, `incrNumPinnedWritesToComplete`) is owned by IEW via `DynInst::setSquashed()` (`dyn_inst.cc:339-341`), not by RenameMap. The forward-replay Phase 2 skips squashed instructions; Phase 3 marking triggers IEW's `setSquashed()`.
 
 ### 4.7 Reset and Initialization
 
@@ -293,17 +333,22 @@ invalidate_all_checkpoints()
 
 The FreeList must be initialized before the RenameMap because the initial architectural mappings consume the first `NumArchRegs` physical registers of each class. The bypass write buffer is cleared on reset to prevent stale entries from forwarding incorrect mappings.
 
-### 4.8 Checkpoint Save Triggers *(optional, deferred to RTL)*
+### 4.8 Checkpoint Save Triggers
 
-A checkpoint save is triggered when any of the following conditions is met (per gem5 ref §2.9):
+A checkpoint save is triggered when any of the following conditions is met (per ADR 0005):
 
-1. A **conditional branch** instruction is renamed.
-2. An **indirect branch** instruction is renamed.
-3. An **interval counter** reaches `SquashCheckpointInterval` instructions since the last checkpoint (bounds worst-case recovery latency in long straight-line code). The interval counter resets to zero after each checkpoint save.
+1. **Conditional branch** renamed — BUT skip save if `fe_branch_confidence_high[tid]` is asserted (high confidence = unlikely to mispredict). (C3)
+2. **Indirect branch** renamed — always save (no confidence gating).
+3. **Interval counter** reaches `SquashCheckpointInterval` — always save (overrides confidence; safety net guaranteeing CAM never misses).
+4. **Serialization point** — always save.
 
-**Slot-exhaustion policy:** When all `NumCheckpoints` slots are occupied and a new save is triggered, the oldest checkpoint (lowest `ckpt_seqNum`) is overwritten. The `rmap_ckpt_overflow` signal pulses for one cycle.
+**Pre-rename capture (C5):** In all cases, capture state BEFORE the trigger's destination registers are renamed. Sequence: (1) detect trigger; (2) for conditional branches, check `fe_branch_confidence_high[tid]` — if high AND no interval/serialization trigger this cycle, skip save; (3) stall Rename → save (spec_map + FreeList atomic, per ADR 0003) → resume → rename trigger; (4) `ckpt_seqNum = trigger.seqNum`.
 
-**Implementation note (CONTEXT.md item 17):** In the current PyMTL3 CL model, RenameCL never initiates checkpoint save/restore — there is no branch/interval boundary detection. Sub-component support exists but is unused. Checkpoint-based squash recovery is a deferred RTL feature; the ROB-walk fallback (§4.6) is the active recovery path.
+**Slot allocation (M8):** Circular next-free pointer. Slot pointer increments by 1 (modulo `NumCheckpoints`) after each save. On wrap-around past a still-valid slot, either stall or evict the oldest (implementation choice). `rmap_ckpt_overflow` pulses on wrap-around.
+
+**Overflow (m8):** `rmap_ckpt_overflow` pulses ONLY when an actual save finds no free slot; skipped saves do NOT trigger overflow.
+
+**Implementation note (CONTEXT.md item 17):** In the current PyMTL3 CL model, RenameCL does not yet initiate checkpoint save/restore — branch/interval boundary detection and the confidence-gating path must be added per ADR 0005. Sub-component support exists but is unused. Checkpoint-based squash recovery is MANDATORY per ADR 0005 (no ROB-walk fallback).
 
 ---
 
@@ -318,6 +363,8 @@ A checkpoint save is triggered when any of the following conditions is met (per 
 | Checkpoint restore | 1-cycle registered | `rmap_ckpt_restore_done` asserted N+1; restored map visible at N+1. |
 
 > **CL model:** In the PyMTL3 CL model the map is updated immediately (bypass is implicit), so the checkpoint snapshot captures the post-rename state atomically at end-of-cycle — no snapshot buffer or rename stall is needed. The multi-cycle save consistency analysis (snapshot-buffer vs. stall-rename vs. accept-inconsistency) in gem5 ref §2.9 applies to the RTL target.
+
+> **ADR 0003 atomicity (BOTH RenameMap and FreeList):** Per ADR 0003, the 1-cycle save/restore latency applies to BOTH RenameMap and FreeList, asserted together (same slot ID, same cycle) and completed together.
 
 ---
 
@@ -358,16 +405,22 @@ Commit reads ROB head
 Commit broadcasts squash at SQ
             │
             ▼
-    Rename walks ROB (with optional checkpoint restore first)
-            │
-            ├── rmap_set_req(arch_reg, prev_phys_reg) → RenameMap
-            │
-            ├── cmt_fip_write(new_phys_reg) → Commit
-            │
-            └── scoreboard.setReg(new_phys_reg)
+    Phase 1: Checkpoint restore (1 cycle, atomic with FreeList)
+            │   CAM lookup (ckpt_tid == tid, ckpt_seqNum <= SQ)
+            │   restore spec_map + FreeList; invalidate bypass + younger ckpts
             │
             ▼
-    ROB walk done → Commit drains freeingInProgress → FreeList
+    Phase 2 (OLDEST→YOUNGEST, surviving)  +  Phase 3 (any dir, squashed)  [SIMULTANEOUS]
+            │                                        │
+            ├── rmap_set_req(arch_reg, new_phys_reg) │  [allocated_new==1]
+            │   (allocated_new==1, seqNum in          │
+            │    (ckpt_seqNum, SQ])                   ├── cmt_fip_write(new_phys_reg) → Commit
+            │                                        │      (allocated_new==1, seqNum > SQ)
+            │                                        ├── mark is_squashed=1 → IEW setSquashed()
+            │                                        └── scoreboard.setReg(new_phys_reg) [Rename-owned]
+            │
+            ▼
+    Walks done → Commit drains freeingInProgress → FreeList
 ```
 
 ---
@@ -387,8 +440,8 @@ Commit broadcasts squash at SQ
 | `MaxDestRegs` | Max destination registers per instruction | 2–4 |
 | `SquashWidth` | ROB entries read per cycle during squash walk | 4–8 |
 | `RmapSquashWidth` | RenameMap `setEntry` slots per cycle during squash recovery | 4–8 (≤ `SquashWidth`) |
-| `NumCheckpoints` | Maximum rename map checkpoint slots *(optional, deferred to RTL)* | 8–16 |
-| `SquashCheckpointInterval` | Instructions between interval checkpoints *(optional, deferred to RTL)* | 16–32 |
+| `NumCheckpoints` | Maximum rename map checkpoint slots | 8–16 |
+| `SquashCheckpointInterval` | Instructions between interval checkpoints | 16–32 |
 | `MaxPinnedWrites` | Max pinned writes per instruction | ISA-dependent (2–4 scalar, up to 255 for wide SIMD) |
 
 > **Skid-buffer requirement (when `RmapSquashWidth < SquashWidth`):** the ROB produces `SquashWidth` walk entries per cycle but the RenameMap consumes only `RmapSquashWidth`. Rename must buffer the excess in a skid buffer of depth `ceil(SquashWidth / RmapSquashWidth) × (SeqNumWidth + log2(MaxDestRegs+1) × (RegIdWidth + 2 × PhysRegIdWidth))` bits and process them over subsequent cycles. See gem5 ref §3.3.1 and `Rename_Block_Spec.md`.
@@ -401,5 +454,7 @@ Commit broadcasts squash at SQ
 2. **Commit/squash mutual exclusion:** `rmap_set_*` (squash) and `cmt_map_*` (commit) cannot be active in the same cycle. **Implementation note (CONTEXT.md item 25):** in the current PyMTL3 CL model this mutual exclusion is not enforced at the interface — both `rmap_set_*` and `cmt_map_*` can be called in the same cycle without error. The CL model relies on the caller (Commit/Rename) to honor the exclusion. The RTL implementation should add an assertion or arbiter.
 3. **Same-cycle read-after-write:** A `lookup()` for an architectural register renamed or committed in the same cycle must observe the new mapping via the bypass path.
 4. **Architectural map shadowing:** The architectural map must only be written when `cmt_map_is_commit` is asserted.
-5. **Checkpoint atomicity *(optional)*:** A checkpoint must capture a consistent snapshot of the speculative map and FreeList state, including same-cycle renames via the bypass buffer.
+5. **Checkpoint atomicity:** A checkpoint must capture a consistent snapshot of the speculative map and FreeList state, including same-cycle renames via the bypass buffer.
 6. **Reset ordering:** FreeList initialization must complete before the RenameMap consumes initial architectural mappings.
+7. **Checkpoint invalidation after restore:** After restoring checkpoint N, all slots `m` with `ckpt_valid[m] == 1 AND ckpt_tid[m] == tid AND ckpt_seqNum[m] > N.ckpt_seqNum` must be invalidated (`ckpt_valid[m] = 0`).
+8. **Forward-replay direction:** Phase 2 walks OLDEST → YOUNGEST to ensure the youngest surviving rename wins per arch register. Phase 3 direction is irrelevant (each entry is independent).

@@ -134,7 +134,7 @@ The RenameMap maintains the arch→phys mapping for all renameable register clas
 Three logical views of the mapping state exist:
 - **Speculative map** — the active working copy, updated on every `rename()` call. Reflects the most recent rename state including uncommitted instructions.
 - **Architectural (commit) map** — updated only when instructions commit via `setEntry()`. Represents the precise architectural state.
-- **Checkpoint maps** — periodic snapshots taken at branch points for fast squash recovery (hardware optimization; gem5 uses historyBuffer instead).
+- **Checkpoint maps** — periodic snapshots taken at branch points for fast squash recovery. Per ADR 0005, checkpoints are MANDATORY (not an optional hardware optimization); gem5's historyBuffer approach is NOT used. The interval-counter safety net (`SquashCheckpointInterval <= ROBSize`) guarantees the checkpoint CAM never misses.
 
 ### 2.3 FreeList — Physical Register Pool
 
@@ -277,16 +277,34 @@ For each squash, Commit validates the squash sequence number (must be older than
 
 When a squash occurs, the control subsystem must restore the RenameMap to the correct pre-squash state and reclaim squashed physical registers. This is a multi-stage process:
 
-**Stage 1 — Rename undoes mappings and records squashed registers (immediate):**
+> **Note (ADR 0005):** Per ADR 0005, checkpoints are MANDATORY for ALL ROB sizes. Forward replay is the only recovery path. The interval-counter safety net (`SquashCheckpointInterval <= ROBSize`) guarantees CAM never misses.
 
-Rename walks the ROB from the squash point toward the tail. For every instruction with `seqNum > squashedSeqNum`:
-```
-renameMap->setEntry(archReg, prevPhysReg)   // restore old mapping
-scoreboard->setReg(newPhysReg)              // mark as ready (Scoreboard in Execution)
-freeingInProgress.push(newPhysReg)          // defer free list update
-```
+**Stage 1 — Squash Recovery (3-phase forward replay):**
 
-The register-reclaim records are written into a per-thread `freeingInProgress` buffer. In this spec the buffer is physically located in **Commit**; Rename populates it via the `cmt_fip_write_*` interface, and Commit drains it to the FreeList via `cmt_fl_free_req_*` when the squash is complete.
+Stage 1 implements 3-phase forward replay per ADR 0005. `SQ` denotes the squash sequence number (`squashedSeqNum`); `tid` denotes the squashing thread.
+
+**Phase 1 — Checkpoint Restore (1 cycle, atomic with FreeList, same slot ID, per ADR 0003):**
+1. CAM lookup: parallel search across all `NumCheckpoints` slots for the largest `ckpt_seqNum` where `ckpt_valid[slot]==1` AND `ckpt_tid[slot]==tid` AND `ckpt_seqNum[slot]<=SQ`. The interval-counter safety net guarantees a match (`SquashCheckpointInterval <= ROBSize`).
+2. Restore `spec_map` from `ckpt_map[slot]`. Restore FreeList state (head/tail/count) atomically.
+3. Invalidate bypass write buffer.
+4. Invalidate younger checkpoints: for all slots `m` where `ckpt_valid[m]==1` AND `ckpt_tid[m]==tid` AND `ckpt_seqNum[m]>ckpt_seqNum[slot]`, set `ckpt_valid[m]=0` (LIFO for nested mispredict recovery).
+5. Record `ckpt_seqNum` of the restored checkpoint for Phase 2 range.
+
+**Phase 2 — Forward Replay of Surviving Entries (`ckpt_seqNum < seqNum <= SQ`, oldest→youngest):**
+1. Walk ROB entries `e` where `ckpt_seqNum < e.seqNum <= SQ`, in program order (oldest→youngest).
+2. For each surviving entry, for each destination where `allocated_new==1`: `setEntry(arch, newPhysReg)` to `spec_map`.
+3. Direction matters: oldest→youngest ensures the youngest surviving rename wins per arch register.
+4. Squashed instructions (`seqNum > SQ`) are SKIPPED in Phase 2.
+5. NO FIP push, NO scoreboard interaction in Phase 2 (surviving entries' `newPhysReg` stays in-flight).
+6. Throttle to `N_squash = RmapSquashWidth × MaxDestRegs` setEntry writes per cycle.
+
+**Phase 3 — Free Collection + Invalidation (`seqNum > SQ`, any direction):**
+1. Walk ROB entries `e` where `e.seqNum > SQ` (squashed entries). Direction does NOT matter.
+2. For each squashed entry, for each destination where `allocated_new==1`: push `newPhysReg` to FIP via `cmt_fip_write_*`. Mark `is_squashed=1`.
+3. Drive `scoreboard.setReg(newPhysReg)` for squashed entries where `allocated_new==1` (Rename-owned, matches gem5 `rename.cc:976`; required for fixed-mapping misc registers).
+4. Phase 2 and Phase 3 proceed SIMULTANEOUSLY (disjoint entry regions; Pure Pending-Process Pattern — no port constraint at CL).
+
+The register-reclaim records are written into a per-thread `freeingInProgress` buffer. In this spec the buffer is physically located in **Commit**; Rename populates it via the `cmt_fip_write_*` interface (Phase 3), and Commit drains it to the FreeList via `cmt_fl_free_req_*` when the squash is complete.
 
 **Stage 2 — ROB marks instructions as squashed (multi-cycle):**
 

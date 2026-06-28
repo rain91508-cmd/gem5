@@ -20,8 +20,12 @@ from .conftest import make_rename
 def make_dyn_inst(seqnum=1, tid=0, num_srcs=0, num_dests=1,
                   src_regs=None, dest_regs=None, is_load=False,
                   is_store=False, is_nop=False, serialize_before=False,
-                  serialize_after=False):
-    """Create a DynInstDecodeRename for testing (matches Decode→Rename interface)."""
+                  serialize_after=False, op_class=0):
+    """Create a DynInstDecodeRename for testing (matches Decode→Rename interface).
+
+    ADR 0005: ``op_class`` selects the operation class for checkpoint
+    trigger testing (14=CondBranch, 15=IndirectBranch, per Spec §3.9).
+    """
     from o3.interfaces.decode_rename_ifc import DynInstDecodeRename
     from o3.interfaces.types import RegId
 
@@ -41,6 +45,7 @@ def make_dyn_inst(seqnum=1, tid=0, num_srcs=0, num_dests=1,
     inst.dr_inst_is_nop = is_nop
     inst.dr_inst_serialize_before = serialize_before
     inst.dr_inst_serialize_after = serialize_after
+    inst.dr_inst_op_class = op_class
     return inst
 
 
@@ -81,30 +86,33 @@ def make_backward_ctrl(tid=0, free_rob=192, free_iq=64, free_lq=32, free_sq=32,
     return bc
 
 
-def make_walk_resp(done=False, abort=False, num_dests=1,
-                   arch_reg_class=0, arch_reg_index=0,
-                   prev_flat_index=0, new_flat_index=1):
-    """Create a RenameROBSquashWalkResp with one valid slot.
+def make_walk_resp(replay_done=False, free_done=False, abort=False,
+                   num_dests=1, arch_reg_class=0, arch_reg_index=0,
+                   new_flat_index=1, allocated_new=True, seqnum=1):
+    """Create a RenameROBSquashWalkResp with one valid slot (ADR 0005).
 
-    The slot has one destination register where new_phys != prev_phys,
-    which triggers both rmap_set_req and cmt_fip_write (Spec 3.8, 1.8).
+    The slot has one destination register. ``allocated_new`` gates both
+    Phase 2 setEntry and Phase 3 FIP/scoreboard (Spec §3.8). ``seqnum``
+    classifies the entry: Phase 2 (ckpt_seqnum < seqnum <= SQ) or
+    Phase 3 (seqnum > SQ). ``replay_done``/``free_done`` replace the
+    former ``rob_squash_walk_done`` (ADR 0005 split).
     """
     from o3.interfaces.rename_rob_ifc import RenameROBSquashWalkResp
     from o3.interfaces.types import RegId, PhysRegId
 
     walk = RenameROBSquashWalkResp()
     walk.rob_squash_walk_valid[0] = True
+    walk.rob_squash_walk_seqnum[0] = seqnum
     walk.rob_squash_walk_num_dests[0] = num_dests
     walk.rob_squash_walk_arch_reg[0][0] = RegId(
         reg_class=arch_reg_class, index=arch_reg_index
     )
-    walk.rob_squash_walk_prev_phys_reg[0][0] = PhysRegId(
-        reg_class=arch_reg_class, index=0, flat_index=prev_flat_index
-    )
+    walk.rob_squash_walk_allocated_new[0][0] = allocated_new
     walk.rob_squash_walk_new_phys_reg[0][0] = PhysRegId(
         reg_class=arch_reg_class, index=1, flat_index=new_flat_index
     )
-    walk.rob_squash_walk_done = done
+    walk.rob_replay_walk_done = replay_done
+    walk.rob_free_walk_done = free_done
     walk.rob_squash_walk_abort = abort
     return walk
 
@@ -456,7 +464,7 @@ class TestFIPBackPressure:
         assert rename.get_status(0) == RenameStatus.Squashing
 
         # Cycle 2: send walk — _process_squash_walk captures cmt_fip_full=True
-        rename.rob_squash_walk(make_walk_resp())
+        rename.rob_squash_walk(make_walk_resp(seqnum=10))
         rename.backward_ctrl(make_backward_ctrl())
         rename.sim_tick()
 
@@ -487,12 +495,12 @@ class TestFIPBackPressure:
         assert rename.get_status(0) == RenameStatus.Squashing
 
         # Cycle 2: process walk1 → _next_fip_full=True
-        rename.rob_squash_walk(make_walk_resp())
+        rename.rob_squash_walk(make_walk_resp(seqnum=10))
         rename.backward_ctrl(make_backward_ctrl())
         rename.sim_tick()
 
         # Cycle 3: _state_fip_full=True committed; send walk2 → stalled
-        rename.rob_squash_walk(make_walk_resp())
+        rename.rob_squash_walk(make_walk_resp(seqnum=10))
         rename.backward_ctrl(make_backward_ctrl())
         rename.sim_tick()
 
@@ -527,7 +535,7 @@ class TestFIPBackPressure:
         rename.sim_tick()
 
         # Cycle 2: process walk1 → _next_fip_full=True
-        rename.rob_squash_walk(make_walk_resp())
+        rename.rob_squash_walk(make_walk_resp(seqnum=10))
         rename.backward_ctrl(make_backward_ctrl())
         rename.sim_tick()
 
@@ -577,3 +585,209 @@ class TestShadowCounters:
         assert rename._state_free_entries_lq[0] == 0
         assert rename._state_free_entries_sq[0] == 0
         assert rename._state_empty_rob[0] is False
+
+
+class TestADR0005CheckpointState:
+    """ADR 0005: Checkpoint state initialization and accessors (Spec §3.8, §3.9)."""
+
+    def test_ckpt_state_reset(self):
+        """All checkpoint state variables reset to defaults after reset
+        (Spec §6.4, ADR 0005)."""
+        rename = make_rename()
+        assert rename.get_ckpt_seqnum(0) == 0
+        assert rename.get_restore_pending(0) is False
+        assert rename.get_ckpt_save_pending(0) is False
+        assert rename.get_interval_counter(0) == 0
+        assert rename.get_replay_walk_done(0) is False
+        assert rename.get_free_walk_done(0) is False
+        assert rename.get_rob_squashing(0) is False
+
+    def test_fe_branch_confidence_high_default_false(self):
+        """_pending_fe_branch_confidence_high defaults to False per thread
+        (Spec §1.10, ADR 0005)."""
+        rename = make_rename()
+        assert rename._pending_fe_branch_confidence_high[0] is False
+
+
+class TestADR0005CheckpointSaveTrigger:
+    """ADR 0005: Checkpoint save trigger detection (Spec §3.9).
+
+    4 trigger conditions: conditional branch (skip if high confidence),
+    indirect branch (always), interval counter (always), serialization
+    point (always). Pre-rename capture: state saved BEFORE trigger's
+    dest regs renamed.
+    """
+
+    def test_cond_branch_triggers_checkpoint_save(self):
+        """Conditional branch (op_class=14) with low confidence triggers
+        a checkpoint save (Spec §3.9 trigger 1, ADR 0005)."""
+        from o3.interfaces.types import RegId
+
+        rename = make_rename()
+        inst = make_dyn_inst(
+            seqnum=1, tid=0, num_dests=1,
+            dest_regs=[RegId(reg_class=0, index=0)],
+            op_class=14,  # ConditionalBranchOp
+        )
+        rename.decode_from(make_decode_req([inst]))
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        # Trigger detected → save initiated → ckpt_save_pending=True
+        assert rename.get_ckpt_save_pending(0) is True
+
+    def test_cond_branch_high_confidence_skips_save(self):
+        """Conditional branch with _pending_fe_branch_confidence_high=True skips
+        the checkpoint save (Spec §3.9 trigger 1, §1.10, ADR 0005)."""
+        from o3.interfaces.types import RegId
+
+        rename = make_rename()
+        rename._pending_fe_branch_confidence_high[0] = True
+        inst = make_dyn_inst(
+            seqnum=1, tid=0, num_dests=1,
+            dest_regs=[RegId(reg_class=0, index=0)],
+            op_class=14,  # ConditionalBranchOp
+        )
+        rename.decode_from(make_decode_req([inst]))
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        # High confidence → no checkpoint save
+        assert rename.get_ckpt_save_pending(0) is False
+
+    def test_indirect_branch_triggers_checkpoint_save(self):
+        """Indirect branch (op_class=15) ALWAYS triggers a checkpoint
+        save, regardless of _pending_fe_branch_confidence_high (Spec §3.9 trigger
+        2, ADR 0005)."""
+        from o3.interfaces.types import RegId
+
+        rename = make_rename()
+        rename._pending_fe_branch_confidence_high[0] = True  # should not matter
+        inst = make_dyn_inst(
+            seqnum=1, tid=0, num_dests=1,
+            dest_regs=[RegId(reg_class=0, index=0)],
+            op_class=15,  # IndirectBranchOp
+        )
+        rename.decode_from(make_decode_req([inst]))
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        assert rename.get_ckpt_save_pending(0) is True
+
+    def test_interval_counter_increments_on_rename(self):
+        """Interval counter increments by num_accepted after a successful
+        rename of a non-trigger instruction (Spec §3.9 trigger 3, ADR 0005)."""
+        from o3.interfaces.types import RegId
+
+        rename = make_rename()
+        inst = make_dyn_inst(
+            seqnum=1, tid=0, num_dests=1,
+            dest_regs=[RegId(reg_class=0, index=0)],
+            op_class=0,  # Non-trigger op class
+        )
+        rename.decode_from(make_decode_req([inst]))
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        # One instruction renamed → counter = 1
+        assert rename.get_interval_counter(0) == 1
+
+
+class TestADR0005ForwardReplay:
+    """ADR 0005: 3-phase forward replay squash recovery (Spec §3.8).
+
+    Phase 2 (survivors): ckpt_seqnum < seqnum <= SQ → setEntry only.
+    Phase 3 (squashed): seqnum > SQ → FIP push + scoreboard set.
+    allocated_new gates both phases (skip pinned-register-reuse entries).
+    """
+
+    def test_phase3_walk_triggers_fip_write(self):
+        """Phase 3 walk entry (seqnum > SQ) triggers cmt_fip_write and
+        captures cmt_fip_full (Spec §3.8 Phase 3, §1.8, ADR 0005)."""
+        from o3.rename_cl import RenameStatus
+
+        rename = make_rename()
+        mock_fip_write(rename, cmt_fip_full=True)
+        # Enter Squashing with SQ=5
+        rename.backward_ctrl(make_backward_ctrl(squash=True, squash_seqnum=5))
+        rename.sim_tick()
+        assert rename.get_status(0) == RenameStatus.Squashing
+        # Walk with seqnum=10 > SQ=5 → Phase 3 → FIP write
+        rename.rob_squash_walk(make_walk_resp(seqnum=10))
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        # Commit _next_fip_full=True
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        assert rename.get_fip_full(0) is True
+
+    def test_allocated_new_false_skips_fip_write(self):
+        """allocated_new=False skips Phase 3 FIP write (pinned-register-
+        reuse entries, Spec §3.8, ADR 0005)."""
+        from o3.rename_cl import RenameStatus
+
+        rename = make_rename()
+        mock_fip_write(rename, cmt_fip_full=True)
+        rename.backward_ctrl(make_backward_ctrl(squash=True, squash_seqnum=5))
+        rename.sim_tick()
+        # Walk with seqnum=10 (Phase 3) but allocated_new=False
+        rename.rob_squash_walk(make_walk_resp(seqnum=10, allocated_new=False))
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        # FIP full should NOT be set (allocated_new=False skips FIP write)
+        assert rename.get_fip_full(0) is False
+
+
+class TestADR0005SquashRecovery:
+    """ADR 0005: Squash recovery with checkpoint restore and walk-done
+    tracking (Spec §3.8, §3.9)."""
+
+    def test_walk_done_flags_reset_on_squash(self):
+        """A new squash resets replay_walk_done and free_walk_done flags
+        (Spec §3.8, ADR 0005)."""
+        from o3.rename_cl import RenameStatus
+
+        rename = make_rename()
+        # First squash
+        rename.backward_ctrl(make_backward_ctrl(squash=True, squash_seqnum=5))
+        rename.sim_tick()
+        # Walk with both done flags
+        rename.rob_squash_walk(
+            make_walk_resp(seqnum=10, replay_done=True, free_done=True)
+        )
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        # Commit done flags
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        assert rename.get_replay_walk_done(0) is True
+        assert rename.get_free_walk_done(0) is True
+        # New squash resets done flags
+        rename.backward_ctrl(make_backward_ctrl(squash=True, squash_seqnum=8))
+        rename.sim_tick()
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        assert rename.get_replay_walk_done(0) is False
+        assert rename.get_free_walk_done(0) is False
+
+    def test_squash_exits_on_both_walks_done(self):
+        """Squashing state exits only when both replay_walk_done and
+        free_walk_done are True (Spec §3.8, §6.3, ADR 0005)."""
+        from o3.rename_cl import RenameStatus
+
+        rename = make_rename()
+        rename.backward_ctrl(make_backward_ctrl(squash=True, squash_seqnum=5))
+        rename.sim_tick()
+        assert rename.get_status(0) == RenameStatus.Squashing
+        # Walk with only replay_done → stay in Squashing
+        rename.rob_squash_walk(
+            make_walk_resp(seqnum=10, replay_done=True, free_done=False)
+        )
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        assert rename.get_status(0) == RenameStatus.Squashing
+        # Walk with free_done → both done → exit to Running
+        rename.rob_squash_walk(
+            make_walk_resp(seqnum=10, replay_done=False, free_done=True)
+        )
+        rename.backward_ctrl(make_backward_ctrl())
+        rename.sim_tick()
+        assert rename.get_status(0) == RenameStatus.Running

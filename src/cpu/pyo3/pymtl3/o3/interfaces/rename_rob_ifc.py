@@ -23,6 +23,11 @@ class RenameROBInsertReq:
     Per-instruction insert request across the rename bundle. Rename writes
     in the first half-cycle while Commit reads the ROB head in the second
     half-cycle (half-cycle boundary for RAW hazard resolution).
+
+    ADR 0005: ``rob_insert_allocated_new`` replaces ``prev_phys_reg``. Rename
+    computes ``allocated_new[d] = (phys_dest_reg[d] != prev_phys_reg[d])``
+    and discards ``prev_phys_reg``. Commit derives ``prevPhysReg`` from
+    ``arch_map[arch]`` at commit time (M6 Option B).
     """
 
     rob_insert_req_valid: List[bool] = field(
@@ -37,6 +42,11 @@ class RenameROBInsertReq:
     )
     rob_insert_set_executed: List[bool] = field(
         default_factory=lambda: [False] * P.MaxWidth
+    )
+    rob_insert_allocated_new: List[List[bool]] = field(
+        default_factory=lambda: [
+            [False] * P.MaxDestRegs for _ in range(P.MaxWidth)
+        ]
     )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -55,6 +65,10 @@ class RenameROBInsertReq:
             "rob_insert_set_executed": [
                 bool(v) for v in self.rob_insert_set_executed
             ],
+            "rob_insert_allocated_new": [
+                [bool(v) for v in row]
+                for row in self.rob_insert_allocated_new
+            ],
         }
 
     @classmethod
@@ -72,6 +86,13 @@ class RenameROBInsertReq:
             ),
             rob_insert_set_executed=d.get(
                 "rob_insert_set_executed", [False] * P.MaxWidth
+            ),
+            rob_insert_allocated_new=d.get(
+                "rob_insert_allocated_new",
+                [
+                    [False] * P.MaxDestRegs
+                    for _ in range(P.MaxWidth)
+                ],
             ),
         )
 
@@ -128,18 +149,24 @@ class RenameROBInsertResp:
 @dataclass
 class RenameROBSquashWalkReq:
     """Rename -> ROB squash recovery walk request (spec Rename_Block_Spec.md
-    Section 1.7).
+    Section 1.7, ADR 0005).
 
-    Requests the ROB walk from the tail to the squash point (youngest to
-    oldest). The walk supplies the architectural/prev/new physical
-    mappings needed to restore the RenameMap and Scoreboard.
+    Requests the ROB recovery walk. Per ADR 0005, the walk is split into
+    two simultaneous phases: Phase 2 (forward replay) walks
+    ``ckpt_seqNum < seqNum <= SQ`` oldest→youngest; Phase 3 (free
+    collection) walks ``seqNum > SQ`` any direction. Both proceed
+    simultaneously at CL (Pure Pending-Process Pattern).
     """
 
     rob_squash_walk_req: bool = False
     rob_squash_walk_thread: int = 0
     rob_squash_walk_start_seqnum: int = 0
+    # Checkpoint seqNum bounding Phase 2's lower end (ADR 0005, Spec §1.3).
+    # Driven by Rename; bounds the forward replay range.
+    rob_squash_walk_ckpt_seqnum: int = 0
     # Commit FIP FIFO full back-pressure (ADR 0002, Spec Section 1.4/3.6).
-    # When asserted, the ROB walk FSM holds walk_ptr and walk_valid[] stable.
+    # When asserted, the ROB holds free_walk_ptr and Phase 3 beats stable.
+    # Phase 2 (forward replay) is NOT FIP-limited and continues unaffected.
     cmt_fip_full: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
@@ -148,6 +175,9 @@ class RenameROBSquashWalkReq:
             "rob_squash_walk_thread": self.rob_squash_walk_thread,
             "rob_squash_walk_start_seqnum": _u48(
                 self.rob_squash_walk_start_seqnum
+            ),
+            "rob_squash_walk_ckpt_seqnum": _u48(
+                self.rob_squash_walk_ckpt_seqnum
             ),
             "cmt_fip_full": bool(self.cmt_fip_full),
         }
@@ -160,6 +190,9 @@ class RenameROBSquashWalkReq:
             rob_squash_walk_start_seqnum=d.get(
                 "rob_squash_walk_start_seqnum", 0
             ),
+            rob_squash_walk_ckpt_seqnum=d.get(
+                "rob_squash_walk_ckpt_seqnum", 0
+            ),
             cmt_fip_full=d.get("cmt_fip_full", False),
         )
 
@@ -167,12 +200,17 @@ class RenameROBSquashWalkReq:
 @dataclass
 class RenameROBSquashWalkResp:
     """ROB -> Rename squash recovery walk response (spec Rename_Block_Spec.md
-    Section 1.7).
+    Section 1.7, ADR 0005).
 
     Vectorized over the squash width; each slot carries up to MaxDestRegs
-    architectural/prev/new physical register mappings. ``rob_squash_walk_done``
-    indicates all squashed entries have been walked; ``rob_squash_walk_abort``
-    is a one-cycle pulse when a new squash supersedes the active walk.
+    architectural/allocated_new/new physical register mappings. Per ADR 0005,
+    ``rob_squash_walk_done`` is split into ``rob_replay_walk_done`` (Phase 2
+    forward replay complete) and ``rob_free_walk_done`` (Phase 3 free
+    collection complete). ``rob_squash_walk_abort`` is a one-cycle pulse when
+    a new squash supersedes the active walk; both walks must be aborted.
+
+    ``rob_squash_walk_prev_phys_reg`` is REMOVED per ADR 0005; consumers
+    derive ``prev_phys_reg`` from ``arch_map`` via M6 Option B.
     """
 
     rob_squash_walk_valid: List[bool] = field(
@@ -189,9 +227,9 @@ class RenameROBSquashWalkResp:
             [RegId()] * P.MaxDestRegs for _ in range(P.SquashWidth)
         ]
     )
-    rob_squash_walk_prev_phys_reg: List[List[PhysRegId]] = field(
+    rob_squash_walk_allocated_new: List[List[bool]] = field(
         default_factory=lambda: [
-            [PhysRegId()] * P.MaxDestRegs for _ in range(P.SquashWidth)
+            [False] * P.MaxDestRegs for _ in range(P.SquashWidth)
         ]
     )
     rob_squash_walk_new_phys_reg: List[List[PhysRegId]] = field(
@@ -199,7 +237,8 @@ class RenameROBSquashWalkResp:
             [PhysRegId()] * P.MaxDestRegs for _ in range(P.SquashWidth)
         ]
     )
-    rob_squash_walk_done: bool = False
+    rob_replay_walk_done: bool = False
+    rob_free_walk_done: bool = False
     rob_squash_walk_abort: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
@@ -217,15 +256,16 @@ class RenameROBSquashWalkResp:
                 [r.to_dict() for r in row]
                 for row in self.rob_squash_walk_arch_reg
             ],
-            "rob_squash_walk_prev_phys_reg": [
-                [r.to_dict() for r in row]
-                for row in self.rob_squash_walk_prev_phys_reg
+            "rob_squash_walk_allocated_new": [
+                [bool(v) for v in row]
+                for row in self.rob_squash_walk_allocated_new
             ],
             "rob_squash_walk_new_phys_reg": [
                 [r.to_dict() for r in row]
                 for row in self.rob_squash_walk_new_phys_reg
             ],
-            "rob_squash_walk_done": bool(self.rob_squash_walk_done),
+            "rob_replay_walk_done": bool(self.rob_replay_walk_done),
+            "rob_free_walk_done": bool(self.rob_free_walk_done),
             "rob_squash_walk_abort": bool(self.rob_squash_walk_abort),
         }
 
@@ -248,11 +288,11 @@ class RenameROBSquashWalkResp:
                     [[RegId().to_dict()] * P.MaxDestRegs for _ in range(P.SquashWidth)],
                 )
             ],
-            rob_squash_walk_prev_phys_reg=[
-                [PhysRegId.from_dict(r) for r in row]
+            rob_squash_walk_allocated_new=[
+                [bool(v) for v in row]
                 for row in d.get(
-                    "rob_squash_walk_prev_phys_reg",
-                    [[PhysRegId().to_dict()] * P.MaxDestRegs for _ in range(P.SquashWidth)],
+                    "rob_squash_walk_allocated_new",
+                    [[False] * P.MaxDestRegs for _ in range(P.SquashWidth)],
                 )
             ],
             rob_squash_walk_new_phys_reg=[
@@ -262,6 +302,7 @@ class RenameROBSquashWalkResp:
                     [[PhysRegId().to_dict()] * P.MaxDestRegs for _ in range(P.SquashWidth)],
                 )
             ],
-            rob_squash_walk_done=d.get("rob_squash_walk_done", False),
+            rob_replay_walk_done=d.get("rob_replay_walk_done", False),
+            rob_free_walk_done=d.get("rob_free_walk_done", False),
             rob_squash_walk_abort=d.get("rob_squash_walk_abort", False),
         )

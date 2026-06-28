@@ -1,11 +1,33 @@
 """FreeListCL — Free List (CL implementation).
 
 Spec reference: FreeList_Block_Spec.md Sections 1-8.
+ADR references: 0002 (FIP buffer sizing), 0003 (checkpoint save atomicity),
+                0005 (checkpoint mandate + forward replay).
 
 Manages the pool of available physical registers for each renameable
 register class (0-6). Allocates registers on demand from Rename and
 reclaims freed registers from Commit. Supports checkpoint save/restore
 for squash recovery.
+
+ADR 0005 (checkpoint mandate): Checkpoint save/restore is MANDATORY for
+ALL ROB sizes. The ckpt_head/tail/count + ckpt_valid storage (Spec §3.2)
+is a required part of the FreeList for every configuration — it is not an
+optional optimization and is not deferred to RTL.
+
+Bug Fix C1 (count double-write): count[c] is written exactly ONCE per
+@update_ff invocation via a single unified commit loop that combines
+allocation pops and reclamation pushes into one registered update:
+count[c] = prev_count[c] + num_pushes[c] - num_pops[c] (Spec §4.1/§4.2,
+R14 single-writer).
+
+Bug Fix C2 (FIP depth reconciliation): Per ADR 0002, FreeInProgressBufDepth
+= 2 * SquashWidth * MaxDestRegs (streaming-drain with cmt_fip_full
+backpressure — the chosen design point). ROBSize * MaxDestRegs is the
+no-backpressure worst case (NOT the chosen design). The FIP buffer lives
+in Commit, not in the FreeList; the FreeList only observes the resulting
+cmt_fl_free_req_* traffic (Spec §6.4). A near-full threshold is enforced
+in Commit: cmt_fip_full is asserted when entries >= depth -
+SquashWidth * MaxDestRegs (one-beat headroom).
 
 Interface Contract:
   - CalleeIfcCL: alloc_req (Rename -> FreeList allocation request/response),
@@ -53,11 +75,31 @@ class FreeListCL(Component):
     """Free List -- Cycle-Level component.
 
     Spec reference: FreeList_Block_Spec.md Sections 1-8.
+    ADR references: 0002 (FIP buffer sizing), 0003 (checkpoint save
+                    atomicity), 0005 (checkpoint mandate + forward replay).
 
     Manages the pool of available physical registers for each renameable
     register class (0-6). Allocates registers on demand from Rename and
     reclaims freed registers from Commit. Supports checkpoint save/restore
     for squash recovery.
+
+    ADR 0005 (checkpoint mandate): Checkpoint save/restore is MANDATORY
+    for ALL ROB sizes. The ckpt_head/tail/count + ckpt_valid storage
+    (Spec §3.2) is a required part of the FreeList for every
+    configuration — not optional, not deferred to RTL.
+
+    Bug Fix C1 (count double-write): count[c] is written exactly ONCE per
+    @update_ff invocation via a single unified commit loop combining
+    allocation pops and reclamation pushes: count[c] = prev_count[c] +
+    num_pushes[c] - num_pops[c] (Spec §4.1/§4.2, R14 single-writer).
+
+    Bug Fix C2 (FIP depth reconciliation, Spec §6.4): FreeInProgressBufDepth
+    = 2 * SquashWidth * MaxDestRegs per ADR 0002 (with cmt_fip_full
+    backpressure — the chosen design point). ROBSize * MaxDestRegs is the
+    no-backpressure worst case (NOT the chosen design). The FIP buffer is
+    Commit-owned; the FreeList only observes the resulting cmt_fl_free_req_*
+    traffic. SMT FIP drain thread arbitration (Spec §8.8) is also a
+    Commit-side concern.
 
     State invariants:
       - _state_* is only written by @update_ff (registered state)
@@ -340,6 +382,13 @@ class FreeListCL(Component):
             final available counts.
 
             rdy(): always True (can always accept allocation requests).
+            Note (Spec §2.4/§4.4, ADR 0005): Rename is stalled from
+            fl_ckpt_restore_valid assertion through fl_ckpt_restore_done
+            — concurrent allocation/free during pointer restore is
+            forbidden. Ideally alloc_req.rdy() would return False during
+            restore; since Rename is stalled upstream, the always-True
+            rdy() is functionally correct, and the @update_ff priority
+            (restore supersedes alloc/free) provides the safety net.
             """
             resp = s._pre_alloc_resp
 
@@ -409,6 +458,20 @@ class FreeListCL(Component):
             register must be pushed only to the FIFO matching its
             reg_class.
 
+            Per-class write-port limits (Spec §4.2): when per-class
+            reclamation demand exceeds available write ports, Commit is
+            responsible for serializing across cycles (cumulative-demand
+            algorithm, symmetric to Rename's read-port serialization).
+            The CL model assumes sufficient write ports and processes
+            all frees in one cycle.
+
+            Note (Spec §2.4/§4.4, ADR 0005): Rename is stalled from
+            fl_ckpt_restore_valid assertion through fl_ckpt_restore_done
+            — concurrent allocation/free during pointer restore is
+            forbidden. The always-True rdy() is functionally correct
+            because the @update_ff priority (restore supersedes
+            alloc/free) provides the safety net.
+
             rdy(): always True.
             """
             for i in range(s._cfg_alloc_width):
@@ -459,6 +522,17 @@ class FreeListCL(Component):
             updated in the next @update_ff. fl_ckpt_restore_done is
             asserted one cycle after the restore request (tracked via
             state_restore_done / is_restore_done()).
+
+            Rename stall during restore (Spec §2.4/§4.4, ADR 0005):
+            Rename is stalled from fl_ckpt_restore_valid assertion
+            through fl_ckpt_restore_done. Concurrent allocation/free
+            during pointer restore is forbidden; the @update_ff priority
+            (restore supersedes alloc/free) discards any concurrent
+            pending alloc/free buffers when a restore is applied.
+            Restored registers are available for allocation in the cycle
+            after restore completes (N+1, Spec §5.3b; assumes
+            combinational FIFO read per Pure Passive Pattern — RTL with
+            registered-output SRAM incurs N+2).
 
             rdy(): returns not s._pending_ckpt_restore_valid (can't
             restore if already pending).
@@ -518,11 +592,26 @@ class FreeListCL(Component):
                 s._pending_ckpt_restore_valid = False
                 s._pending_ckpt_restore_id = 0
             else:
+                # Default: deassert both 1-cycle done pulses (Spec §2.4,
+                # §5.3a/5.3b). They are only asserted below when the
+                # corresponding operation completes this cycle.
+                s._state_restore_done = False
+                s._state_save_done = False
+
                 # 1. Apply pending checkpoint restore (highest priority,
                 #    supersedes alloc/free) (Spec Section 4.4).
                 #    Registered 1-cycle operation; restored registers
                 #    available for allocation in the cycle after restore
-                #    completes (N+1, Spec Section 5.3b).
+                #    completes (N+1, Spec Section 5.3b; assumes
+                #    combinational FIFO read per Pure Passive Pattern).
+                #
+                #    Rename stall during restore (Spec §2.4/§4.4, ADR 0005):
+                #    Rename is stalled from fl_ckpt_restore_valid assertion
+                #    through fl_ckpt_restore_done. Concurrent allocation/free
+                #    during pointer restore is forbidden. When a restore is
+                #    applied, any concurrent pending alloc/free buffers are
+                #    discarded (restore supersedes alloc/free), and the save
+                #    + unified commit (steps 2-4) are skipped.
                 if s._pending_ckpt_restore_valid:
                     restore_id = s._pending_ckpt_restore_id
                     for c in range(s._cfg_num_renameable_classes):
@@ -532,75 +621,123 @@ class FreeListCL(Component):
                     # fl_ckpt_restore_done pulse (1-cycle)
                     s._state_restore_done = True
                     s._pending_ckpt_restore_valid = False
-                else:
-                    # Deassert the 1-cycle restore-done pulse
-                    s._state_restore_done = False
-
-                # 2. Apply pending checkpoint save (Spec Section 4.3).
-                #    Registered 1-cycle operation per ADR 0003; Rename is
-                #    stalled during the save cycle so FreeList and
-                #    RenameMap observe identical state. fl_ckpt_save_done
-                #    is asserted one cycle after the save request.
-                if s._pending_ckpt_save_valid:
-                    save_id = s._pending_ckpt_save_id
-                    for c in range(s._cfg_num_renameable_classes):
-                        s._state_ckpt_head[c][save_id] = s._state_head[c]
-                        s._state_ckpt_tail[c][save_id] = s._state_tail[c]
-                        s._state_ckpt_count[c][save_id] = s._state_count[c]
-                    # Spec Section 3.2 + 4.3: mark slot occupied
-                    s._state_ckpt_valid[save_id] = True
-                    # fl_ckpt_save_done pulse (1-cycle)
-                    s._state_save_done = True
-                    s._pending_ckpt_save_valid = False
-                else:
-                    # Deassert the 1-cycle save-done pulse
-                    s._state_save_done = False
-
-                # 3. Apply pending frees (push to FIFO) (Spec Section 4.2)
-                for i in range(s._cfg_alloc_width):
-                    if s._pending_free_valid[i]:
-                        c = s._pending_free_reg[i].reg_class
-                        if (
-                            c < s._cfg_num_renameable_classes
-                            and s._cfg_num_phys_regs_per_class[c] > 0
-                        ):
-                            # Spec Section 3.1: oversized depth for
-                            # checkpoint wrap-around safety.
-                            depth = max(
-                                1,
-                                s._cfg_num_phys_regs_per_class[c]
-                                + s._cfg_max_pushes_between_checkpoints,
-                            )
-                            s._state_free_list[c][s._state_tail[c]] = (
-                                s._pending_free_reg[i]
-                            )
-                            s._state_tail[c] = (
-                                s._state_tail[c] + 1
-                            ) % depth
-                            s._state_count[c] += 1
-                        s._pending_free_valid[i] = False
-
-                # 4. Apply pending allocations (pop from FIFO)
-                #    (Spec Section 4.1)
-                for i in range(s._cfg_alloc_width):
-                    if s._pending_alloc_valid[i]:
-                        c = s._pending_alloc_class[i]
-                        if (
-                            c < s._cfg_num_renameable_classes
-                            and s._state_count[c] > 0
-                        ):
-                            # Spec Section 3.1: oversized depth for
-                            # checkpoint wrap-around safety.
-                            depth = max(
-                                1,
-                                s._cfg_num_phys_regs_per_class[c]
-                                + s._cfg_max_pushes_between_checkpoints,
-                            )
-                            s._state_head[c] = (
-                                s._state_head[c] + 1
-                            ) % depth
-                            s._state_count[c] -= 1
+                    # Discard concurrent alloc/free (superseded by restore).
+                    # Rename is stalled upstream so this is a safety net.
+                    for i in range(s._cfg_alloc_width):
                         s._pending_alloc_valid[i] = False
+                        s._pending_free_valid[i] = False
+                else:
+                    # 2. Apply pending checkpoint save (Spec Section 4.3).
+                    #    Registered 1-cycle operation per ADR 0003; Rename is
+                    #    stalled during the save cycle so FreeList and
+                    #    RenameMap observe identical state. fl_ckpt_save_done
+                    #    is asserted one cycle after the save request.
+                    #    Save captures the pre-alloc/free committed state.
+                    if s._pending_ckpt_save_valid:
+                        save_id = s._pending_ckpt_save_id
+                        for c in range(s._cfg_num_renameable_classes):
+                            s._state_ckpt_head[c][save_id] = s._state_head[c]
+                            s._state_ckpt_tail[c][save_id] = s._state_tail[c]
+                            s._state_ckpt_count[c][save_id] = s._state_count[c]
+                        # Spec Section 3.2 + 4.3: mark slot occupied
+                        s._state_ckpt_valid[save_id] = True
+                        # fl_ckpt_save_done pulse (1-cycle)
+                        s._state_save_done = True
+                        s._pending_ckpt_save_valid = False
+
+                    # 3-4. Unified commit: frees + allocs (Fix C1).
+                    #
+                    # Per-class write-port limits for reclamation (Spec
+                    # §4.2): when per-class reclamation demand exceeds
+                    # available write ports, Commit is responsible for
+                    # serializing across cycles. The CL model assumes
+                    # sufficient write ports and processes all frees in
+                    # one cycle.
+                    #
+                    # Fix C1 (count double-write, Spec §4.1/§4.2, R14):
+                    # count[c] is written exactly ONCE per @update_ff
+                    # invocation. Per-class num_pops and num_pushes are
+                    # accumulated first, then a single atomic update writes
+                    # count[c] = prev_count[c] + num_pushes[c] - num_pops[c].
+                    # The previous structure had separate free/alloc loops
+                    # that each wrote count[c] (a registered-update race).
+
+                    # Step A: accumulate per-class num_pops and num_pushes.
+                    num_pops = [0] * s._cfg_num_renameable_classes
+                    num_pushes = [0] * s._cfg_num_renameable_classes
+                    for i in range(s._cfg_alloc_width):
+                        if s._pending_free_valid[i]:
+                            c = s._pending_free_reg[i].reg_class
+                            if (
+                                c < s._cfg_num_renameable_classes
+                                and s._cfg_num_phys_regs_per_class[c] > 0
+                            ):
+                                num_pushes[c] += 1
+                        if s._pending_alloc_valid[i]:
+                            c = s._pending_alloc_class[i]
+                            if (
+                                c < s._cfg_num_renameable_classes
+                                and s._state_count[c] > 0
+                            ):
+                                num_pops[c] += 1
+
+                    # Step B: apply frees (push to FIFO) and advance tail
+                    # (Spec Section 4.2). count[c] is NOT updated here --
+                    # the single atomic update in Step D writes it once.
+                    for i in range(s._cfg_alloc_width):
+                        if s._pending_free_valid[i]:
+                            c = s._pending_free_reg[i].reg_class
+                            if (
+                                c < s._cfg_num_renameable_classes
+                                and s._cfg_num_phys_regs_per_class[c] > 0
+                            ):
+                                # Spec Section 3.1: oversized depth for
+                                # checkpoint wrap-around safety.
+                                depth = max(
+                                    1,
+                                    s._cfg_num_phys_regs_per_class[c]
+                                    + s._cfg_max_pushes_between_checkpoints,
+                                )
+                                s._state_free_list[c][s._state_tail[c]] = (
+                                    s._pending_free_reg[i]
+                                )
+                                s._state_tail[c] = (
+                                    s._state_tail[c] + 1
+                                ) % depth
+                            s._pending_free_valid[i] = False
+
+                    # Step C: apply allocations (pop from FIFO) and advance
+                    # head (Spec Section 4.1). count[c] is NOT updated
+                    # here -- the single atomic update in Step D writes it.
+                    for i in range(s._cfg_alloc_width):
+                        if s._pending_alloc_valid[i]:
+                            c = s._pending_alloc_class[i]
+                            if (
+                                c < s._cfg_num_renameable_classes
+                                and s._state_count[c] > 0
+                            ):
+                                # Spec Section 3.1: oversized depth for
+                                # checkpoint wrap-around safety.
+                                depth = max(
+                                    1,
+                                    s._cfg_num_phys_regs_per_class[c]
+                                    + s._cfg_max_pushes_between_checkpoints,
+                                )
+                                s._state_head[c] = (
+                                    s._state_head[c] + 1
+                                ) % depth
+                            s._pending_alloc_valid[i] = False
+
+                    # Step D: single atomic count update per class (Fix C1:
+                    # count[c] written ONCE per @update_ff invocation, R14
+                    # single-writer). Combines pushes (Step B) and pops
+                    # (Step C) into one registered update.
+                    for c in range(s._cfg_num_renameable_classes):
+                        s._state_count[c] = (
+                            s._state_count[c]
+                            + num_pushes[c]
+                            - num_pops[c]
+                        )
 
         s.up_free_list = up_free_list
 

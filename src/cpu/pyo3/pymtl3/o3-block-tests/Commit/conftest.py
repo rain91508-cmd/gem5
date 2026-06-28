@@ -119,16 +119,30 @@ class MockROB(Component):
 
 
 class MockRenameMap(Component):
-    """Mock RenameMap callee that captures CommitRenameMapReq calls."""
+    """Mock RenameMap callee that captures CommitRenameMapReq calls.
+
+    M6 Option B (ADR 0005): supports ``next_old_phys_reg`` — a list of
+    ``PhysRegId`` indexed by dest slot ``d``.  When set, each call returns
+    a ``CommitRenameMapResp`` whose ``cmt_map_old_phys_reg[d]`` matches
+    this list, simulating RenameMap returning the OLD phys reg that was
+    at ``arch_reg`` before the write.  Tests configure this to drive the
+    FreeList-reclamation path in Commit.
+    """
 
     def construct(s):
         s.captured_reqs = []
+        s.next_old_phys_reg = None
 
         def _commit_set_req_method(req):
             s.captured_reqs.append(req)
             from o3.interfaces.commit_renamemap_ifc import CommitRenameMapResp
             resp = CommitRenameMapResp()
             resp.cmt_map_set_ack = True
+            if s.next_old_phys_reg is not None:
+                for d in range(len(s.next_old_phys_reg)):
+                    resp.cmt_map_old_phys_reg[d] = (
+                        s.next_old_phys_reg[d]
+                    )
             return resp
 
         def _commit_set_req_rdy():
@@ -328,10 +342,16 @@ def make_rob_resp(head_valid=False, head_ready=False, head_inst=None,
 
 def make_head_inst(seqnum=0, tid=0, pc=0, can_commit=True, executed=True,
                    squashed=False, num_dests=0, flat_dest_reg=None,
-                   phys_dest_reg=None, prev_phys_reg=None,
+                   phys_dest_reg=None, allocated_new=None,
                    is_store=False, fault=None, status=None,
                    serialize_after=False):
     """Create an ROBHeadInst for test setup.
+
+    allocated_new: List[bool] indexed by dest slot d (M6 Option B,
+    ADR 0005).  When allocated_new[d] is True, Commit will issue
+    cmt_map_set_req for dest d and free the OLD phys reg returned by
+    RenameMap.  When False, the dest reuses a pinned phys reg and no
+    set_req / free is issued.
 
     serialize_after: when True, sets is_store=True as a proxy so the
     commit logic's head.robhi_is_store check treats this instruction as
@@ -365,9 +385,9 @@ def make_head_inst(seqnum=0, tid=0, pc=0, can_commit=True, executed=True,
     if phys_dest_reg is not None:
         for d in range(len(phys_dest_reg)):
             head.robhi_phys_dest_reg[d] = phys_dest_reg[d]
-    if prev_phys_reg is not None:
-        for d in range(len(prev_phys_reg)):
-            head.robhi_prev_phys_reg[d] = prev_phys_reg[d]
+    if allocated_new is not None:
+        for d in range(len(allocated_new)):
+            head.robhi_allocated_new[d] = allocated_new[d]
     return head
 
 
