@@ -479,7 +479,12 @@ def format AtomicMemOp(code, postacc_code={{ }},
         ea_str = 'EA = rvSext(Rs1)'
     # Use dedent to remove common leading whitespace from multi-line code
     code_str = textwrap.dedent(code).strip()
-    combined_code = ea_str + '\n' + code_str
+    # Extract amo_op from mnemonic: "amoadd_w" -> "add", "amoswap_d" -> "swap", etc.
+    amo_op = name[3:-2] if isinstance(name, str) and name.startswith('amo') else ''
+    combined_code = (
+        "        self.amo_op = '" + amo_op + "'\n"
+        + ea_str + '\n' + code_str
+    )
     iop = InstObjParams(name, Name, 'AtomicMemOp',
         {'code': combined_code, 'ea_code': ea_str}, inst_flags)
     header_output = AtomicPhasedDeclare.subst(iop)

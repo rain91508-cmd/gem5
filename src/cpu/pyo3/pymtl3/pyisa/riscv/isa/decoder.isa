@@ -8824,48 +8824,78 @@ decode QUADRANT default Unknown::unknown() {
                     0x0: vsetvli({{
                         rd_bits = RD(self.machInst)
                         rs1_bits = RS1(self.machInst)
-                        requested_vl = xc.get_int_reg(RS1(self.machInst))
+                        if 'operands' in dir():
+                            requested_vl = operands.src_val_0
+                            old_vtype = operands.vtype_val
+                            current_vl = operands.csr_vl
+                        else:
+                            requested_vl = xc.get_int_reg(RS1(self.machInst))
+                            old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
+                            current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
                         requested_vtype = ZIMM_VSETVLI(self.machInst)
-                        old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
                         vlmax = get_vlmax(old_vtype, 128)
-                        current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
                         new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
                         vlmax = get_vlmax(new_vtype_val, 128)
                         new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
-                        xc.set_int_reg(RD(self.machInst), new_vl)
-                        xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
-                        xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
+                        if 'operands' in dir():
+                            result_0 = new_vl
+                            new_vl = new_vl
+                            new_vtype = new_vtype_val
+                        else:
+                            xc.set_int_reg(RD(self.machInst), new_vl)
+                            xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
+                            xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
                     }}, SimdConfigOp, IsUncondControl, IsIndirectControl);
                     0x1: decode BIT30 {
                         0x0: vsetvl({{
                             rd_bits = RD(self.machInst)
                             rs1_bits = RS1(self.machInst)
-                            requested_vl = xc.get_int_reg(RS1(self.machInst))
-                            requested_vtype = xc.get_int_reg(RS2(self.machInst))
-                            old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
+                            if 'operands' in dir():
+                                requested_vl = operands.src_val_0
+                                requested_vtype = operands.src_val_1
+                                old_vtype = operands.vtype_val
+                                current_vl = operands.csr_vl
+                            else:
+                                requested_vl = xc.get_int_reg(RS1(self.machInst))
+                                requested_vtype = xc.get_int_reg(RS2(self.machInst))
+                                old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
+                                current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
                             vlmax = get_vlmax(old_vtype, 128)
-                            current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
                             new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
                             vlmax = get_vlmax(new_vtype_val, 128)
                             new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
-                            xc.set_int_reg(RD(self.machInst), new_vl)
-                            xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
-                            xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
+                            if 'operands' in dir():
+                                result_0 = new_vl
+                                new_vl = new_vl
+                                new_vtype = new_vtype_val
+                            else:
+                                xc.set_int_reg(RD(self.machInst), new_vl)
+                                xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
+                                xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
                         }}, SimdConfigOp, IsUncondControl, IsIndirectControl);
                         0x1: vsetivli({{
                             rd_bits = RD(self.machInst)
                             rs1_bits = -1
                             requested_vl = UIMM_VSETIVLI(self.machInst)
                             requested_vtype = ZIMM_VSETIVLI(self.machInst)
-                            old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
+                            if 'operands' in dir():
+                                old_vtype = operands.vtype_val
+                                current_vl = operands.csr_vl
+                            else:
+                                old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
+                                current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
                             vlmax = get_vlmax(old_vtype, 128)
-                            current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
                             new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
                             vlmax = get_vlmax(new_vtype_val, 128)
                             new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
-                            xc.set_int_reg(RD(self.machInst), new_vl)
-                            xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
-                            xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
+                            if 'operands' in dir():
+                                result_0 = new_vl
+                                new_vl = new_vl
+                                new_vtype = new_vtype_val
+                            else:
+                                xc.set_int_reg(RD(self.machInst), new_vl)
+                                xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
+                                xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
                         }}, SimdConfigOp, IsUncondControl, IsDirectControl);
                     }
                 }

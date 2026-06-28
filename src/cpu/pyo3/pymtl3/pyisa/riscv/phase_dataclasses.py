@@ -9,6 +9,70 @@ from typing import Optional, List, Any
 from enum import IntEnum
 
 
+class VecBits:
+    """VLEN-wide bit-bundle with element-wise access.
+    
+    Backed by a single int. Provides element get/set similar to
+    read_vec_element/write_vec_element in runtime.py.
+    """
+    def __init__(self, value: int = 0, vlen: int = 128, sew: int = 8):
+        self._value = int(value)
+        self._vlen = vlen
+        self._sew = sew
+
+    def get_element(self, i: int, sew: int = None) -> int:
+        sew = sew or self._sew
+        mask = (1 << sew) - 1
+        return (self._value >> (i * sew)) & mask
+
+    def set_element(self, i: int, val: int, sew: int = None) -> None:
+        sew = sew or self._sew
+        mask = (1 << sew) - 1
+        self._value = (self._value & ~(mask << (i * sew))) | ((val & mask) << (i * sew))
+
+    @property
+    def value(self) -> int:
+        return self._value
+
+    @value.setter
+    def value(self, v: int) -> None:
+        self._value = int(v)
+
+    def to_list(self, sew: int = None) -> list:
+        """Convert to list of element values (for backward compatibility)."""
+        sew = sew or self._sew
+        num_elements = self._vlen // sew
+        return [self.get_element(i, sew) for i in range(num_elements)]
+
+    @staticmethod
+    def from_list(elements: list, vlen: int = 128, sew: int = 8) -> 'VecBits':
+        """Create VecBits from list of element values."""
+        vb = VecBits(0, vlen, sew)
+        for i, val in enumerate(elements):
+            if i * sew < vlen:
+                vb.set_element(i, val, sew)
+        return vb
+
+    @staticmethod
+    def from_bytes(b: bytes, vlen: int = 128) -> 'VecBits':
+        """Create VecBits from bytes (little-endian, as stored by get_vec_reg)."""
+        if not b:
+            return VecBits(0, vlen)
+        val = int.from_bytes(b[:vlen//8], 'little')
+        return VecBits(val, vlen)
+
+    def __eq__(self, other):
+        if isinstance(other, VecBits):
+            return self._value == other._value and self._vlen == other._vlen
+        return NotImplemented
+
+    def __repr__(self):
+        return f"VecBits(value={self._value}, vlen={self._vlen}, sew={self._sew})"
+
+    def __int__(self):
+        return self._value
+
+
 class TrapType(IntEnum):
     """Type of trap detected by compute() for trap-at-Commit mechanism."""
     NONE = 0
@@ -265,62 +329,86 @@ class VecLsuStubOperands:
 @dataclass
 class IntAluRRResult:
     result_0: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class IntAluRIResult:
     result_0: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class LuiAuipcResult:
     result_0: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class IntAluCmMVSAResult:
     result_0: int = 0
     result_1: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 # --- LSU ---
 @dataclass
 class LsuEaResult:
     eff_addr: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class LsuStoreComputeResult:
     """Result from store compute(): EA + store data (no mem_write yet)."""
     eff_addr: int = 0
     store_data: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class LsuIntLoadResult:
     result_0: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class LsuIntStoreResult:
-    pass
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class LsuFloatLoadResult:
     result_0: int = 0  # float bits
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class LsuFloatStoreResult:
-    pass
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class LsuAtomicResult:
     result_0: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class LsuLrScResult:
     result_0: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class LsuCboResult:
-    pass
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class LsuPrefetchResult:
-    pass
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class LsuCmPushPopRetResult:
@@ -331,72 +419,105 @@ class LsuCmPushPopRetResult:
     reg_list: list = field(default_factory=list)  # list of register indices to write
     reg_values: list = field(default_factory=list)  # values to write to those registers
     mem_base: int = 0  # base address for memory access
+    fault_detect: bool = False
+    fault_type: int = 0
 
 # --- FPU ---
 @dataclass
 class FpuRRResult:
     result_0: int = 0  # float bits
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class FpuRIResult:
     result_0: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class FpuFMAResult:
     result_0: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class FpuCompareResult:
     result_0: int = 0  # int result
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class FpuFloatToIntResult:
     result_0: int = 0  # int result
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class FpuIntToFloatResult:
     result_0: int = 0  # float bits
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class FpuFmvpDxResult:
     result_0: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class FpuFcvtLdResult:
     result_0: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class FpuFliResult:
     result_0: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 # --- Branch ---
 @dataclass
 class BranchResult:
     new_npc: int = 0
+    branch_taken: bool = False
+    fault_detect: bool = False
+    fault_type: int = 0
 
 # --- Jump ---
 @dataclass
 class JumpJalResult:
     result_0: int = 0  # link register value
     new_npc: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class JumpJalrResult:
     result_0: int = 0
     new_npc: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class JumpCJResult:
     new_npc: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class JumpCJRResult:
     new_npc: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class JumpCmJaltResult:
     result_0: int = 0
     new_npc: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 # --- CSR ---
 @dataclass
@@ -404,6 +525,8 @@ class CsrResult:
     result_0: int = 0
     new_csr_val: int = 0
     csr_num: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 # --- System ---
 @dataclass
@@ -412,6 +535,8 @@ class SystemPrivResult:
     trap_detect: bool = False
     trap_type: int = 0
     trap_cause: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class SystemFenceResult:
@@ -426,6 +551,8 @@ class SystemVsetvlResult:
     result_0: int = 0
     new_vtype: int = 0
     new_vl: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class SystemMiscStubResult:
@@ -435,36 +562,70 @@ class SystemMiscStubResult:
 @dataclass
 class VecAluVVResult:
     vec_result: list = field(default_factory=list)
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class VecAluVXResult:
     vec_result: list = field(default_factory=list)
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class VecMaskResult:
     vec_result: list = field(default_factory=list)
     int_result: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class VecWholeRegMoveResult:
     vec_result: list = field(default_factory=list)
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class VecScalarMoveResult:
     vec_result: list = field(default_factory=list)
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class VecExtractToScalarResult:
     result_0: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class VecLsuUnitStrideLoadResult:
     vec_result: list = field(default_factory=list)
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class VecLsuUnitStrideStoreResult:
-    pass
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class VecLsuStubResult:
-    pass
+    fault_detect: bool = False
+    fault_type: int = 0
+
+
+@dataclass
+class ExtractedResult:
+    """Flat, arrayed format consumed by FUPool/fu_complete.
+    
+    Each category's extractor populates the relevant fields.
+    Unused fields remain at their defaults.
+    """
+    dest_vals: list = field(default_factory=lambda: [0] * 4)  # MaxDestRegs
+    eff_addr: int = 0
+    branch_taken: bool = False
+    actual_target: int = 0
+    fault_detect: bool = False
+    fault_type: int = 0
+    trap_detect: bool = False
+    trap_type: int = 0
+    trap_cause: int = 0

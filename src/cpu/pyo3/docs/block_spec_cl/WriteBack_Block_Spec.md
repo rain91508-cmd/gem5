@@ -11,6 +11,8 @@
 
 The WriteBack block is the **Phase C owner** of the O3 execution pipeline. It is a datapath sibling of ReadOperand (Phase A), FUPool (Phase B), and LSQ (Phase B2), and a child of the O3 Execution block. Per [ADR 0001](../changes/o3_execute/adr/0001-phase-c-regfile-write.md), it owns the canonical Phase C ordering `wakeDependents → setReg → rf_write → wb_rob_update`. Per [ADR 0007](../changes/o3_execute/adr/0007-iew-control-datapath-split.md), it is the new home for in-flight instruction tracking (item 11), the pending WB queue (was IEW §2.3), and `pinnedWritesToComplete` (was IEW §2.4). Per [ADR 0009](../changes/o3_execute/adr/0009-fupool-completion-via-writeback.md), it is the single consumer of FUPool completion (`fu_complete_*`) and the producer of `wb_wake_seqnum` to the IQ for `wakeDependents`. It also consumes LSQ `execute_resp` for async load/store writebacks and routes the store-conditional (SC) result datapath, coordinating with IEW Control for SC completion/fault control (ADR 0007 item 8 split).
 
+Per [ADR 0002](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md) (pyisa Scope Boundary), WriteBack integrates with the pyisa FU model in two ways: (1) **Squashed completion path** — when FUPool bypasses a squashed instruction (skipping `compute()`), it still sends `fu_complete` with `squashed=true`; WriteBack skips PhysRegFile/Scoreboard/IEWControl outputs but still calls `wakeDependents` (via `wb_wake_seqnum`) so the wakeup chain completes and dependents (which may also be squashed/bypassed) can decrement `wbOutstanding` — avoids deadlock; (2) **Fault detection fields** — `fu_complete_trap_detect` (ADR 0012) is replaced by `fu_complete_fault_detect` + `fu_complete_fault_type` (operand-dependent faults detected by `compute()`: misaligned EA, divide by zero, illegal SRET); unconditional traps (ECALL/MRET/SRET/WFI) are read by Commit from `inst.op_class` (decode-scope, on the Instruction object). ADR 0002 also clarifies that WriteBack reads decode-scope metadata (`destRegSpecs`, `csr_num`, `csr_write_valid`) from the Instruction object carried alongside `fu_complete`.
+
 WriteBack owns **Phase C only** — Phase A (operand read) is in ReadOperand, Phase B (compute) is in FUPool ([ADR 0006](../changes/o3_execute/adr/0006-fupool-owns-phase-b-compute.md)), Phase B2 (memory access) is in LSQ.
 
 ---
@@ -32,13 +34,17 @@ Single output port from FUPool (per ADR 0009). Carries the arrayed result data p
 | `fu_complete_branch_taken` | 1 | Actual branch direction (1=taken). Valid only when `fu_complete_valid` and the op is a branch/jump/call/return (cluster=Branch); 0 for non-branches. Sourced from FUPool's pyisa `compute()` result comparison against `inst.predicted_target` (per ADR 0012 — all ops use pure `compute()`) |
 | `fu_complete_branch_mispredict` | 1 | Mispredict flag (1 = predicted target/direction != actual). Valid only for branch ops; 0 for non-branches. Produced by FUPool's Branch cluster at Phase B completion (per ADR 0009, WriteBack aggregates FUPool Phase B branch completions) |
 | `fu_complete_branch_info` | BranchInfoWidth | Branch resolution bundle: `{actualTarget (PCStateWidth), branchType (3 bits), predictedTarget (PCStateWidth)}`. Valid when `fu_complete_valid` and op is a branch. Drives WriteBack's `wb_mispredict_inst` (H1 → IEW Control) and `wb_rob_update_branch_*` (§1.8, → ROB) |
-| `fu_complete_trap_detect` | 1 | Trap-detect bit (per ADR 0012). Set when the op is SYSTEM_PRIV (ECALL/MRET/SRET/WFI) or causes an exception detectable at `compute()` time. WriteBack forwards it to IEW Control via `wb_trap_detect` (§1.9); Commit executes the actual trap via `ExecContext`. 0 for all non-trapping ops |
+| `fu_complete_squashed` | 1 | Squashed-bypass flag (per ADR 0002). Set when FUPool bypassed a squashed instruction (skipped `compute()`, read `destRegSpecs` only) and is sending a synthetic completion so the wakeup chain can complete. WriteBack skips PhysRegFile write, Scoreboard set, and IEWControl signaling for this completion but STILL sends `wb_wake_seqnum` to IQ (with `decr_wb_outstanding` if multi-cycle) so dependents — who may also be squashed and bypassed — can decrement `wbOutstanding` and the chain does not deadlock. 0 for normal (non-bypassed) completions |
+| `fu_complete_fault_detect` | 1 | Operand-dependent fault-detect bit (per ADR 0002, replaces ADR 0012 `trap_detect`). Set when `compute()` detected an operand-dependent fault (misaligned EA, divide-by-zero, illegal SRET from U-mode). WriteBack forwards it to IEW Control via `wb_fault_detect` (§1.9) for Commit trap handling. 0 for non-faulting ops. Unconditional traps (ECALL/MRET/SRET/WFI) are NOT detected here — Commit reads `inst.op_class` (decode-scope) for those |
+| `fu_complete_fault_type` | FaultTypeWidth | Operand-dependent fault type enum (per ADR 0002). Valid when `fu_complete_fault_detect=1`. Encodes the fault class (misaligned / div-by-zero / illegal-SRET / ...). Forwarded to IEW Control via `wb_fault_type` (§1.9) → Commit for trap-cause selection |
 
 > The `fu_complete_*` interface was previously routed FUPool→IQ (gem5 model). Per ADR 0009, it now routes FUPool→WriteBack, and WriteBack signals IQ via `wb_wake_seqnum` (§1.7). FUPool stores only `seqnum` (no `iq_idx`); WriteBack does the seqnum CAM on its small in-flight table.
 >
 > **Branch metadata side-channel (H2 fix, ADR 0009):** `fu_complete_branch_taken` / `fu_complete_branch_mispredict` / `fu_complete_branch_info` are side-channel info, not register destinations — they ride the `fu_complete` interface alongside `result_data[MaxDestRegs]` (ADR 0006 D6 covers register destinations only). For non-branch ops all three fields are 0. WriteBack forwards branch metadata to IEW Control (`wb_mispredict_*`, §1.9 — control-plane squash trigger, H1) and to the ROB (`wb_rob_update_branch_*`, §1.8 — record-keeping).
 >
-> **Trap detection (ADR 0012):** With all FU ops using pure `compute()` (no `ExecContext`/`DynInst` on `fu_operand`), SYSTEM_PRIV traps are detected by `compute()` returning a `trap_detect` bit. WriteBack forwards `trap_detect` to IEW Control (§1.9 `wb_trap_detect`); Commit executes the trap via `ExecContext` — traps are precise at Commit by definition. FUPool Phase B `compute()` does not produce faults for the pure-compute path (the `fault: NoFault` hardcoding in §3.1 is correct per ADR 0012).
+> **Fault detection (ADR 0002, refines ADR 0012):** With all FU ops using pure `compute()` (no `ExecContext`/`DynInst` on `fu_operand`), operand-dependent faults are detected by `compute()` returning `fault_detect` + `fault_type`. WriteBack forwards `fault_detect`/`fault_type` to IEW Control (§1.9 `wb_fault_detect`/`wb_fault_type`) → Commit for trap handling. Unconditional traps (ECALL/MRET/SRET/WFI) are NOT detected by `compute()` — Commit reads `inst.op_class` (decode-scope, on the Instruction object carried alongside `fu_complete`) for the unconditional trap type. FUPool Phase B `compute()` does not produce `fault: NoFault` style faults for the pure-compute path (the `fault: NoFault` hardcoding in §3.1 is correct per ADR 0012); operand-dependent faults flow via `fault_detect`/`fault_type`, not via the `fault` field. ADR 0012's `trap_detect` is replaced by `fault_detect` per ADR 0002.
+>
+> **Squashed bypass completion (ADR 0002):** FUPool's lazy-squash bypass path sends `fu_complete` with `squashed=true` for instructions squashed before `compute()` ran (skipped compute, read `destRegSpecs` only). WriteBack consumes this completion, skips PhysRegFile/Scoreboard/IEWControl outputs, but STILL sends `wb_wake_seqnum` to IQ so the wakeup chain completes (dependents may also be squashed/bypassed — they need the wake to decrement their own `wbOutstanding`). Without this, a squashed producer would never wake its (possibly-squashed) dependents and the `wbOutstanding` counter would leak, breaking drain detection. See §3.1 (consumption) and §3.2/§3.3 (filter).
 
 ### 1.2 LSQ → WriteBack: `lsq_execute_resp` (CalleeIfcCL, async/combinational)
 
@@ -130,13 +136,15 @@ Per ADR 0009: WriteBack signals IQ that an instruction completed (seqnum), and I
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `wb_wake_seqnum_valid[WritebackWidth]` | WritebackWidth | Per-instruction wakeup valid. Asserted for EVERY completion (squashed or not) so the IQ can decrement `state_wbOutstanding` (decision C, IQ C3) — the IQ internally filters the wake for squashed producers via `isSquashedInIQ()` |
+| `wb_wake_seqnum_valid[WritebackWidth]` | WritebackWidth | Per-instruction wakeup valid. Asserted for EVERY completion (squashed or not) so the IQ can decrement `state_wbOutstanding` (decision C, IQ C3) AND propagate wakeup to dependents (ADR 0002 — the wakeup chain must complete to avoid deadlock; dependents may also be squashed/bypassed but still need the wake to decrement their own `wbOutstanding`). The IQ does NOT filter the wake for squashed producers — it walks `dependGraph[dest_reg.flatIndex()]` for each dest of the matching producer (per ADR 0002, the IQ's `dependGraph` is direct-indexed by `phys_reg_flatIndex`) |
 | `wb_wake_seqnum[WritebackWidth]` | SeqNumWidth | Seqnum of the completed producer instruction — IQ CAMs its dependency graph for the matching seqnum |
 | `wb_wake_decr_wb_outstanding[WritebackWidth]` | WritebackWidth | Decrement `state_wbOutstanding` directive (decision C). Set to 1 when the completing op was multi-cycle (`op_latency > 1`, read from the in-flight table entry §2.1). The IQ decrements `state_wbOutstanding` whenever this bit is set, regardless of CAM validity or squash state — matches gem5's unconditional `--wbOutstanding` at `inst_queue.cc:830`. Without this bit, a squashed multi-cycle completion would leak the outstanding counter (CAM entry cleared by squash, so the IQ's `if not entry.valid: continue` path would skip the decrement) and permanently break drain detection |
 
 > The IQ reuses its existing dependency-graph CAM (already needed for `wakeDependents` in gem5, `inst_queue.cc:1168`). WriteBack does NOT pass `iq_idx` — seqnum is the identifier (ADR 0009 R2-C3 resolution). The extra hop (FUPool→WriteBack→IQ) is invisible at cycle-level: WriteBack processes completion and signals IQ in the same `@update_once` phase.
 >
 > **wbOutstanding leak fix (decision C, IQ C3):** `wb_wake_decr_wb_outstanding` is required because the IQ's seqnum CAM stores only `{cluster_id, cluster_iq_idx}` — not `op_latency`. Once squash clears the CAM entry, the IQ cannot tell whether the completing op was multi-cycle. WriteBack knows `op_latency` from its in-flight table (populated at `ro_inst_issued`, §1.3) and sets the bit accordingly. This avoids a permanent `state_wbOutstanding` leak after any squashed multi-cycle op (which would break drain detection).
+>
+> **`wakeup_dest_reg_flatIndex` / dependGraph direct-indexing (ADR 0002):** The `wb_wake_seqnum` mechanism is RETAINED (WriteBack sends seqnum, IQ CAMs its dependency graph for the matching seqnum, then walks `dependGraph`). Per ADR 0002, the IQ's `dependGraph` is direct-indexed by `phys_reg_flatIndex` (no CAM — `dependGraph[dest_reg.flatIndex()]` is an O(1) lookup). WriteBack reads `inst.destRegSpecs` from the Instruction object (carried alongside `fu_complete` per ADR 0002) to know which dest regs to wake; for each dest, the IQ uses `dest_reg.flatIndex()` to find dependents in `dependGraph`. The seqnum-based `wb_wake_seqnum` interface (this section) is the inter-block contract; the flatIndex-based dependGraph lookup is IQ-internal (the IQ looks up the seqnum via its CAM, then walks `dependGraph[dest.flatIndex()]` for each dest of the matching producer). WriteBack does NOT need to send `wakeup_dest_reg_flatIndex` as a separate Bits wire — the IQ recovers dest regs from its instList entry (keyed by the seqnum CAM hit).
 
 ### 1.8 WriteBack → ROB: `wb_rob_update` (CallerIfcCL, combinational, writeback cycle)
 
@@ -154,11 +162,11 @@ Up to `WritebackWidth` completions per cycle. Writes completion status, results,
 | `wb_rob_update_effective_addr[WritebackWidth]` | AddrWidth | Effective address for load/store |
 | `wb_rob_update_size` | log2(WritebackWidth+1) | Number of valid updates (derivable) |
 
-> CSR/misc register writes occur at commit time via the ThreadContext CSR file (PhysRegFile §2.3), not at writeback. WriteBack does not forward misc reg data — the `wb_rob_update_misc_reg_*` signals were removed (L12 fix). Miscellaneous register class in PhysRegFile §3.1 has no data SRAM (CSR file lives elsewhere).
+> **CSR write path (ADR 0002):** Per ADR 0002, the CSR write is performed by WriteBack at Phase C (not at commit) using `new_csr_val` from the Result (computed by pyisa `compute()`) + `inst.csr_num` + `inst.csr_write_valid` from the Instruction object. See §1.10 for the `wb_csr_write` interface and §3.2 step 7 for the Phase C CSR write logic. If `inst.csr_write_valid` is false (e.g., CSRRS/CSRRC with rs1=x0), WriteBack skips the CSR write. The previous "CSR/misc register writes occur at commit time" model is superseded — Commit now only handles unconditional traps (ECALL/MRET/SRET/WFI) via `inst.op_class`, not CSR writes. Miscellaneous register class in PhysRegFile §3.1 has no data SRAM (CSR file lives elsewhere — WriteBack writes it directly via §1.10). The `wb_rob_update_misc_reg_*` signals remain removed (L12 fix) — CSR data does not ride the ROB update interface.
 
 ### 1.9 IEW Control ↔ WriteBack: control coordination (CalleeIfcCL in / CallerIfcCL out)
 
-Per ADR 0007, IEW Control owns the control plane (squash, drain, retry, SC control). WriteBack consumes IEW Control's squash/drain signals and reports drain/SC-status, branch-resolution, and trap-detect back. Per the round-3 SC direction fix (IEWControl C3), `ic_sc_complete` / `ic_sc_fault` are **WriteBack → IEW Control** outputs (events originate in WriteBack's LL/SC reservation check); the previous listing as inputs was reversed. The `ic_` prefix is a naming inconsistency retained to avoid churn.
+Per ADR 0007, IEW Control owns the control plane (squash, drain, retry, SC control). WriteBack consumes IEW Control's squash/drain signals and reports drain/SC-status, branch-resolution, and fault-detect (operand-dependent faults, per ADR 0002 — replaces ADR 0012 trap-detect) back. Per the round-3 SC direction fix (IEWControl C3), `ic_sc_complete` / `ic_sc_fault` are **WriteBack → IEW Control** outputs (events originate in WriteBack's LL/SC reservation check); the previous listing as inputs was reversed. The `ic_` prefix is a naming inconsistency retained to avoid churn.
 
 **IEW Control → WriteBack (CalleeIfcCL inputs):**
 
@@ -176,7 +184,8 @@ Per ADR 0007, IEW Control owns the control plane (squash, drain, retry, SC contr
 | `wb_mispredict_valid[MaxThreads]` | MaxThreads | A branch resolution arrived this cycle with a mispredict. Asserted when Phase C processes a completing branch whose `branch_mispredict` bit is set (per ADR 0009 — WriteBack aggregates FUPool Phase B branch completions). One-cycle combinational pulse (H1 fix, IEWControl C2) |
 | `wb_mispredict_inst[MaxThreads]` | BranchInfoWidth | Mispredicted branch info bundle: `{seqNum, tid, pc, branchType, predictedTarget, actualTarget}`. Valid when `wb_mispredict_valid`. Drives IEW Control's `ic_mispredict_inst` on `iew_to_commit` (IEWControl §1.1) for squash origination (H1 fix) |
 | `wb_branch_taken[MaxThreads]` | MaxThreads | Actual branch direction (valid when `wb_mispredict_valid`). Drives IEW Control's `ic_branch_taken` (IEWControl §1.1) (H1 fix) |
-| `wb_trap_detect[MaxThreads]` | MaxThreads | Trap-detect bit forwarded from FUPool's `fu_complete_trap_detect` (ADR 0012). Set when Phase C processes a completing SYSTEM_PRIV op (ECALL/MRET/SRET/WFI) or an op whose `compute()` returned a trap. IEW Control forwards it to Commit, which executes the trap via `ExecContext` — traps are precise at Commit |
+| `wb_fault_detect[MaxThreads]` | MaxThreads | Operand-dependent fault-detect bit forwarded from FUPool's `fu_complete_fault_detect` (ADR 0002, replaces ADR 0012 `wb_trap_detect`). Set when Phase C processes a completing op whose `compute()` returned `fault_detect=1` (misaligned EA, divide-by-zero, illegal SRET from U-mode). IEW Control forwards it to Commit for trap handling. Unconditional traps (ECALL/MRET/SRET/WFI) are NOT signaled here — Commit reads `inst.op_class` (decode-scope) for those |
+| `wb_fault_type[MaxThreads]` | FaultTypeWidth | Operand-dependent fault type enum forwarded from FUPool's `fu_complete_fault_type` (ADR 0002). Valid when `wb_fault_detect=1`. IEW Control forwards to Commit for trap-cause selection |
 | `ic_sc_complete` | 1 + SeqNumWidth + 1 | WriteBack → IEW Control. SC completion notification: `{valid, seqNum, succeeded}`. Asserted when Phase C processes a completing store-conditional whose LL/SC reservation check has been performed. `succeeded=1` if the store succeeded; `succeeded=0` if the reservation was lost (IEW Control initiates retry). Direction reversed per IEWControl C3 — events originate in WriteBack's LL/SC check |
 | `ic_sc_fault` | 1 + SeqNumWidth + 1 | WriteBack → IEW Control. SC fault notification: `{valid, seqNum, fault}`. Asserted when an SC completes with a fault (e.g., memory access fault). IEW Control coordinates the fault path with Commit. Direction reversed per IEWControl C3 |
 
@@ -184,7 +193,23 @@ Per ADR 0007, IEW Control owns the control plane (squash, drain, retry, SC contr
 >
 > **Mispredict routing (H1 fix, IEWControl C2, ADRs 0006/0007/0009):** gem5 detects mispredict in `IEW::executeInsts()` (`iew.cc:1296`) and writes the squash bundle directly to `toCommit` via `squashDueToBranch()` (`iew.cc:473–494`). The CL model re-routes this as **FUPool→WriteBack→IEW Control→Commit**: FUPool detects the mispredict at Phase B completion, WriteBack forwards the metadata at Phase C, IEW Control originates the squash (control plane). The extra hops are invisible at cycle-level — WriteBack processes completion and signals IEW Control in the same `@update_once` phase. The three signals (`wb_mispredict_valid`, `wb_mispredict_inst`, `wb_branch_taken`) match IEWControl §1.5 expectations.
 >
-> **Trap routing (ADR 0012):** With all FU ops using pure `compute()`, SYSTEM_PRIV traps are detected by `compute()` returning `trap_detect`. WriteBack forwards `trap_detect` to IEW Control (`wb_trap_detect`); IEW Control forwards to Commit, which executes the trap via `ExecContext` (the only place `ExecContext` is used in the pipeline). Traps are precise at Commit by definition.
+> **Fault routing (ADR 0002, refines ADR 0012):** With all FU ops using pure `compute()`, operand-dependent faults are detected by `compute()` returning `fault_detect` + `fault_type`. WriteBack forwards `fault_detect`/`fault_type` to IEW Control (`wb_fault_detect`/`wb_fault_type`); IEW Control forwards to Commit, which executes the trap via `ExecContext` (the only place `ExecContext` is used in the pipeline) — traps are precise at Commit by definition. Unconditional traps (ECALL/MRET/SRET/WFI) are NOT routed via `wb_fault_detect` — Commit reads `inst.op_class` (decode-scope, on the Instruction object) directly for those. ADR 0012's `wb_trap_detect` is replaced by `wb_fault_detect`/`wb_fault_type` per ADR 0002.
+
+### 1.10 WriteBack → CSR File: `wb_csr_write` (CallerIfcCL, combinational, writeback cycle)
+
+Per ADR 0002, the CSR write is performed by WriteBack at Phase C (not at commit). WriteBack reads `new_csr_val` from the Result (computed by pyisa `compute()`, carried in `fu_complete_result_data[]` for CSR ops) + `inst.csr_num` + `inst.csr_write_valid` from the Instruction object (carried alongside `fu_complete` per ADR 0002) to decide whether to write the CSR file. The CSR file is a separate structure (not part of PhysRegFile — see PhysRegFile §3.1, miscellaneous register class has no data SRAM).
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `wb_csr_write_valid[WritebackWidth]` | WritebackWidth | Per-instruction CSR write request. Asserted only when the completing op is a CSR op AND `inst.csr_write_valid` is true (per ADR 0002) AND the writeback filter passes (§3.3 — not squashed, executed, no fault) |
+| `wb_csr_write_num[WritebackWidth]` | CSRNumWidth | CSR number to write (from `inst.csr_num`, decode-scope on the Instruction object per ADR 0002). Valid when `wb_csr_write_valid` |
+| `wb_csr_write_data[WritebackWidth]` | RegDataWidth | New CSR value (from `new_csr_val` in the Result, computed by pyisa `compute()`). Valid when `wb_csr_write_valid` |
+
+> **CSR write gating (ADR 0002):** `inst.csr_write_valid` is a decode-scope flag on the Instruction object. For CSRRW/CSRRWI it is always true (unconditional write). For CSRRS/CSRRC/CSRRSI/CSRRCI it is false when `rs1=x0` (read-only access — no CSR write). WriteBack reads `inst.csr_write_valid` from the object and skips the CSR write (deasserts `wb_csr_write_valid`) when it is false. This matches the RISC-V spec: CSRRS/CSRRC with rs1=x0 do not write the CSR.
+>
+> **Squashed/faulting CSR ops (ADR 0002):** Squashed CSR completions (from FUPool's squashed bypass path, `fu_complete_squashed=1`) skip the CSR write — they are filtered by §3.3 (squashed filter). CSR ops that fault (operand-dependent fault, `fu_complete_fault_detect=1`) also skip the CSR write — they are filtered by §3.3 (fault filter). The CSR write is only performed for non-squashed, non-faulting CSR ops with `inst.csr_write_valid=true`.
+>
+> **CSR read path (not WriteBack's job):** CSR reads (the old value returned to the destination register) are handled by ReadOperand (per ADR 0002, ReadOperand has a CSR read port that reads the CSR file using `inst.csr_num`). WriteBack only writes the new CSR value — the old value flows through the Result's `dest_vals` as a normal destination register writeback (rf_write to the IntReg dest, §1.5).
 
 ---
 
@@ -199,7 +224,7 @@ Small CAM-indexed table tracking every instruction from issue to writeback compl
 | **Type** | Per-thread (or unified with thread tag) CAM-indexed table |
 | **Depth** | `≤ IssueWidth × maxLatency` entries (e.g., 4×20 = 80 entries for a 4-issue machine with 20-cycle max latency) |
 | **CAM key** | `seqnum` (per ADR 0009, seqnum is the identifier — no `iq_idx`) |
-| **Entry fields** | `seqnum`, `dest_phys_reg[MaxDestRegs]`, `dest_count`, `thread`, `flags`, `issued`, `executed`, `pending_wb`, `isSquashed`, `pinned_writes_remaining`, `op_latency`, `trap_detect`, `branch_taken`, `branch_mispredict`, `branch_info` |
+| **Entry fields** | `seqnum`, `dest_phys_reg[MaxDestRegs]`, `dest_count`, `thread`, `flags`, `issued`, `executed`, `pending_wb`, `isSquashed`, `squashed_from_fu`, `pinned_writes_remaining`, `op_latency`, `fault_detect`, `fault_type`, `branch_taken`, `branch_mispredict`, `branch_info` |
 
 | Entry field | Width | Description |
 |-------------|-------|-------------|
@@ -211,17 +236,19 @@ Small CAM-indexed table tracking every instruction from issue to writeback compl
 | `issued` | 1 | Set when `ro_inst_issued` received (entry created) |
 | `executed` | 1 | Set when `ro_inst_executed` received (FUPool for non-mem; LSQ for mem) — gates writeback filter §3.3 |
 | `pending_wb` | 1 | Set when result data arrives (`fu_complete`/`lsq_execute_resp`) and entry is queued for Phase C; cleared when Phase C completes |
-| `isSquashed` | 1 | Set by `ic_squash` (§3.7) — entry will be filtered/deallocated |
+| `isSquashed` | 1 | Set by `ic_squash` (§3.7) — entry will be filtered/deallocated. Also set when `fu_complete_squashed=1` arrives (FUPool bypass path, ADR 0002) — see `squashed_from_fu` for the source distinction |
+| `squashed_from_fu` | 1 | Set when `fu_complete_squashed=1` arrived (FUPool's squashed bypass path, ADR 0002). Distinguishes the FUPool-bypass squash (still must call `wakeDependents` to complete the wakeup chain) from the IEWControl-driven `ic_squash` path. When set, the §3.2 squashed completion path skips PhysRegFile/Scoreboard/IEWControl outputs but STILL sends `wb_wake_seqnum` to IQ so dependents (who may also be squashed/bypassed) can decrement `wbOutstanding`. 0 for normal completions and for `ic_squash`-driven squashes |
 | `pinned_writes_remaining` | log2(MaxDestRegs+1) | Per-instruction counter for multi-dest writes (M7 fix — was `pinnedWritesToComplete[seqnum]` separate seqnum-indexed array in §2.3). Initialized to `dest_count` at `ro_inst_issued` (sourced from `ro_inst_issued_initial_pinned`, §1.3). Decremented per dest at Phase C; `wb_sb_set_req_valid` gated by `== 0`. Stored in the entry (no parallel CAM lookup needed — HW-friendlier) |
 | `op_latency` | LatencyWidth | FU opLatency (from `ro_inst_issued_op_latency`, §1.3). Used at Phase C to set `wb_wake_decr_wb_outstanding` (§1.7, decision C) when `op_latency > 1` (multi-cycle op) |
-| `trap_detect` | 1 | Trap-detect bit (from `fu_complete_trap_detect`, §1.1, ADR 0012). Forwarded to IEW Control via `wb_trap_detect` (§1.9) at Phase C. 0 for non-SYSTEM_PRIV ops |
+| `fault_detect` | 1 | Operand-dependent fault-detect bit (from `fu_complete_fault_detect`, §1.1, ADR 0002 — replaces ADR 0012 `trap_detect`). Forwarded to IEW Control via `wb_fault_detect` (§1.9) at Phase C. 0 for non-faulting ops. Unconditional traps (ECALL/MRET/SRET/WFI) are NOT recorded here — Commit reads `inst.op_class` from the Instruction object |
+| `fault_type` | FaultTypeWidth | Operand-dependent fault type enum (from `fu_complete_fault_type`, §1.1, ADR 0002). Valid when `fault_detect=1`. Forwarded to IEW Control via `wb_fault_type` (§1.9) at Phase C |
 | `branch_taken` | 1 | Actual branch direction (from `fu_complete_branch_taken`, §1.1, H2 fix). Forwarded to ROB (`wb_rob_update_branch_taken`) and IEW Control (`wb_branch_taken`, §1.9). 0 for non-branches |
 | `branch_mispredict` | 1 | Mispredict flag (from `fu_complete_branch_mispredict`, §1.1, H2 fix). Drives `wb_mispredict_valid` (§1.9) and `wb_rob_update_branch_mispredict`. 0 for non-branches |
 | `branch_info` | BranchInfoWidth | Branch resolution bundle `{actualTarget, branchType, predictedTarget}` (from `fu_complete_branch_info`, §1.1, H2 fix). Drives `wb_mispredict_inst` (§1.9). Don't-care for non-branches |
 
 | Operation | Trigger | Action site |
 |-----------|---------|-------------|
-| **Allocate** | `ro_inst_issued` (§1.3) | `@update_ff`: write free slot, set `issued=1`, `executed=0`, `pending_wb=0`, `pinned_writes_remaining=ro_inst_issued_initial_pinned`, `op_latency=ro_inst_issued_op_latency`; branch/trap fields cleared (populated at `fu_complete`) |
+| **Allocate** | `ro_inst_issued` (§1.3) | `@update_ff`: write free slot, set `issued=1`, `executed=0`, `pending_wb=0`, `isSquashed=0`, `squashed_from_fu=0`, `pinned_writes_remaining=ro_inst_issued_initial_pinned`, `op_latency=ro_inst_issued_op_latency`; branch/fault fields cleared (populated at `fu_complete`) |
 | **CAM lookup** | `fu_complete` / `lsq_execute_resp` arrival | `@update_once`: combinational CAM for matching seqnum |
 | **Mark executed** | `ro_inst_executed` (§1.4) | `@update_ff`: set `executed=1` on matching seqnum |
 | **Queue for WB** | Completion (`fu_complete`/`lsq_execute_resp`) | `@update_once`: set `pending_wb=1`, push result into pending WB queue (§2.2) |
@@ -236,7 +263,7 @@ Bounded FIFO queue replacing gem5's `TimeBuffer<IEWStruct>` indexed by `wbCycle`
 
 | Element | Description |
 |---------|-------------|
-| Storage | `PendingWBQueueDepth` entries, each holding `{seqnum, result_data[MaxDestRegs], dest_phys_reg[MaxDestRegs], dest_count, thread, flags, fault, branch_taken, branch_mispredict, branch_info (BranchInfoWidth), trap_detect, effective_addr, isSquashed, isExecuted}` |
+| Storage | `PendingWBQueueDepth` entries, each holding `{seqnum, result_data[MaxDestRegs], dest_phys_reg[MaxDestRegs], dest_count, thread, flags, fault, branch_taken, branch_mispredict, branch_info (BranchInfoWidth), fault_detect, fault_type, squashed_from_fu, effective_addr, isSquashed, isExecuted}` |
 | Write pointer | Advanced by completion acceptance (`fu_complete` / `lsq_execute_resp` processed in `@update_once`, pointer commit in `@update_ff`) |
 | Read pointer | Advances by `WritebackWidth` per cycle — `@update_once` reads the head entry (up to `WritebackWidth`), `@update_ff` commits the pointer advance |
 | Full → backpressure | No new completions accepted (WriteBack deasserts `rdy()` on the `CalleeIfcCL` methods); FUPool/LSQ must hold the completion |
@@ -286,11 +313,12 @@ process_fu_complete():
         return
     seqnum = pending_fu_complete.seqnum
     result_data = pending_fu_complete.result_data   # arrayed [MaxDestRegs]
+    squashed = pending_fu_complete.squashed         # ADR 0002 — FUPool bypass flag
 
     # 1. CAM in-flight table for matching seqnum
     entry = inflight_table.CAM(seqnum)
     if entry is None:
-        # stale completion (squashed or already written back) — drop
+        # stale completion (already written back / never tracked) — drop
         return
 
     # 2. Push result into pending WB queue (allocates slot via wbCycle/wbNumInst)
@@ -302,18 +330,25 @@ process_fu_complete():
         thread:        entry.thread,
         flags:         entry.flags,
         fault:         NoFault,                      # FUPool Phase B is pure compute (ADR 0012);
-                                                    # traps go via trap_detect, not fault
-        branch_taken:      pending_fu_complete.branch_taken,       # NEW (H2) — from FUPool
-        branch_mispredict: pending_fu_complete.branch_mispredict,  # NEW (H2) — from FUPool
-        branch_info:       pending_fu_complete.branch_info,        # NEW (H2) — from FUPool
-        trap_detect:       pending_fu_complete.trap_detect,        # NEW (ADR 0012) — SYSTEM_PRIV
+                                                    # operand-dependent faults go via fault_detect, not fault
+        branch_taken:      pending_fu_complete.branch_taken,       # H2 — from FUPool
+        branch_mispredict: pending_fu_complete.branch_mispredict,  # H2 — from FUPool
+        branch_info:       pending_fu_complete.branch_info,        # H2 — from FUPool
+        fault_detect:      pending_fu_complete.fault_detect,       # ADR 0002 — operand-dependent
+        fault_type:        pending_fu_complete.fault_type,         # ADR 0002 — operand-dependent
+        squashed_from_fu:  squashed,                            # ADR 0002 — FUPool bypass flag
+        isSquashed:        squashed,                            # ADR 0002 — gate Phase C outputs
         ...
     })
-    # Also latch branch/trap metadata into the in-flight entry (for Phase C forwarding)
+    # Also latch branch/fault/squashed metadata into the in-flight entry (for Phase C forwarding)
     entry.branch_taken      = pending_fu_complete.branch_taken
     entry.branch_mispredict = pending_fu_complete.branch_mispredict
     entry.branch_info       = pending_fu_complete.branch_info
-    entry.trap_detect       = pending_fu_complete.trap_detect
+    entry.fault_detect      = pending_fu_complete.fault_detect
+    entry.fault_type        = pending_fu_complete.fault_type
+    entry.squashed_from_fu  = squashed
+    if squashed:
+        entry.isSquashed    = 1                       # ADR 0002 — gate Phase C outputs
     entry.pending_wb = 1
 
     # 3. Phase C follows (§3.2) — reads pending WB queue head
@@ -321,7 +356,9 @@ process_fu_complete():
 
 > The CAM is small (≤80 entries, §2.1) and combinational. Per ADR 0009, this is the single consumer of FUPool completion — FUPool has one output port.
 >
-> **Branch metadata + trap_detect population (H2 fix, ADR 0012):** `branch_taken` / `branch_mispredict` / `branch_info` are sourced from `pending_fu_complete` (populated by FUPool's Branch cluster at Phase B completion per §1.1). For non-branch ops all three are 0. `trap_detect` is sourced from `pending_fu_complete.trap_detect` (ADR 0012 — set by `compute()` for SYSTEM_PRIV ops). Both the pending WB queue entry AND the in-flight table entry are populated — the in-flight entry is the authoritative source for Phase C forwarding to IEW Control (§1.9 `wb_mispredict_*` / `wb_trap_detect`) and the ROB (§1.8 `wb_rob_update_branch_*`). `fault: NoFault` is correct for the FUPool path per ADR 0012 (pure `compute()` does not fault; traps are detected via `trap_detect`, not via a fault field).
+> **Branch metadata + fault_detect + squashed_from_fu population (H2 fix, ADR 0002):** `branch_taken` / `branch_mispredict` / `branch_info` are sourced from `pending_fu_complete` (populated by FUPool's Branch cluster at Phase B completion per §1.1). For non-branch ops all three are 0. `fault_detect`/`fault_type` are sourced from `pending_fu_complete.fault_detect`/`fault_type` (ADR 0002 — operand-dependent faults detected by `compute()`: misaligned EA, divide-by-zero, illegal SRET). `squashed_from_fu` is sourced from `pending_fu_complete.squashed` (ADR 0002 — FUPool's squashed bypass path; the FU skipped `compute()` and read `destRegSpecs` only). Both the pending WB queue entry AND the in-flight table entry are populated — the in-flight entry is the authoritative source for Phase C forwarding to IEW Control (§1.9 `wb_mispredict_*` / `wb_fault_detect` / `wb_fault_type`) and the ROB (§1.8 `wb_rob_update_branch_*`). `fault: NoFault` is correct for the FUPool path per ADR 0012 (pure `compute()` does not produce `fault: NoFault`-style faults; operand-dependent faults flow via `fault_detect`/`fault_type`, not via the `fault` field).
+>
+> **Squashed bypass handling (ADR 0002):** When `pending_fu_complete.squashed=1`, the result_data is synthetic (FUPool skipped `compute()`) — WriteBack does NOT write it to PhysRegFile. The `isSquashed` flag is set on both the queue entry and the in-flight entry so §3.2's squashed completion path (skip PhysRegFile/Scoreboard/IEWControl, STILL send `wb_wake_seqnum`) handles it. The `squashed_from_fu` flag distinguishes this path from the `ic_squash`-driven path (§3.7) for diagnostics — both produce the same Phase C behavior.
 
 ### 3.2 Phase C Canonical Ordering (Combinational, @update_once)
 
@@ -332,12 +369,20 @@ writebackInsts():
     for slot, inst in enumerate(pendingWBQueue_head[:WritebackWidth]):
         # --- H3 fix: always advance; gate only wake/setReg/rf_write ---
         if inst.isSquashed():
-            # Squashed: assert wb_wake_seqnum_valid for wbOutstanding decrement
-            # (decision C / IQ C3), suppress all other outputs, ADVANCE pointer
+            # Squashed completion path (ADR 0002 — covers BOTH ic_squash-driven
+            # and FUPool-bypass-driven squashes; squashed_from_fu distinguishes source):
+            #   - SKIP PhysRegFile write (no register write for squashed instructions)
+            #   - SKIP Scoreboard set (no readiness update)
+            #   - SKIP IEWControl signaling (no fault/violation/mispredict propagation)
+            #   - SKIP ROB update (squashed entries don't reach ROB)
+            #   - STILL send wb_wake_seqnum to IQ (with decr_wb_outstanding if multi-cycle)
+            #     so IQ can decrement wbOutstanding AND propagate wakeup to dependents
+            #     (who may also be squashed/bypassed — wakeup chain must complete to avoid
+            #     deadlock and wbOutstanding leak).
             wb_wake_seqnum_valid[slot]            = 1
             wb_wake_seqnum[slot]                  = inst.seqnum
             wb_wake_decr_wb_outstanding[slot]     = (inst.op_latency > 1)
-            advance_pointer(slot)                  # IQ filters wake via isSquashedInIQ()
+            advance_pointer(slot)                  # IQ propagates wake to dependents
             continue
 
         if not inst.isExecuted():
@@ -404,9 +449,19 @@ writebackInsts():
                                                 actualTarget:    inst.branch_info.actual_target}
             wb_branch_taken[inst.thread]     = inst.branch_taken
 
-        # 6. Trap-detect forwarding to IEW Control (ADR 0012 — pure compute, trap at Commit)
-        if inst.trap_detect:
-            wb_trap_detect[inst.thread] = 1
+        # 6. Fault-detect forwarding to IEW Control (ADR 0002 — operand-dependent faults;
+        #    replaces ADR 0012 trap_detect. Unconditional traps read by Commit via op_class.)
+        if inst.fault_detect:
+            wb_fault_detect[inst.thread] = 1
+            wb_fault_type[inst.thread]   = inst.fault_type
+
+        # 7. CSR write (ADR 0002 — new_csr_val from Result + csr_num/csr_write_valid from
+        #    Instruction object; skipped when inst.csr_write_valid is false, e.g. CSRRS/CSRRC
+        #    with rs1=x0. CSR read (old value → IntReg dest) already handled by step 3 rf_write.)
+        if inst.flags.is_csr and inst.csr_write_valid:
+            wb_csr_write_valid[slot] = 1
+            wb_csr_write_num[slot]   = inst.csr_num           # decode-scope, from Instruction object
+            wb_csr_write_data[slot]  = inst.result_data[0].data  # new_csr_val from Result (compute())
 
         advance_pointer(slot)
 
@@ -424,7 +479,11 @@ writebackInsts():
 >
 > **H1 fix (mispredict signaling):** Step 5 forwards branch-resolution metadata to IEW Control for squash origination. The three signals (`wb_mispredict_valid`, `wb_mispredict_inst`, `wb_branch_taken`) match IEWControl §1.5 expectations. This re-routes gem5's direct IEW→Commit mispredict path as FUPool→WriteBack→IEW Control→Commit (per ADRs 0006/0007/0009).
 >
-> **ADR 0012 (trap_detect forwarding):** Step 6 forwards the trap-detect bit to IEW Control. Commit executes the actual trap via `ExecContext` — traps are precise at Commit.
+> **ADR 0002 (fault_detect forwarding, replaces ADR 0012 trap_detect):** Step 6 forwards the operand-dependent fault-detect bit + fault-type enum to IEW Control. Commit executes the actual trap via `ExecContext` — traps are precise at Commit. Unconditional traps (ECALL/MRET/SRET/WFI) are NOT signaled here — Commit reads `inst.op_class` (decode-scope, on the Instruction object) directly for those. ADR 0012's `trap_detect` is replaced by `fault_detect`/`fault_type` per ADR 0002.
+>
+> **ADR 0002 (squashed completion path):** The `isSquashed` branch handles BOTH `ic_squash`-driven squashes (§3.7) and FUPool-bypass-driven squashes (`fu_complete_squashed=1`, §3.1). In both cases WriteBack skips PhysRegFile/Scoreboard/IEWControl/ROB outputs but STILL sends `wb_wake_seqnum` to IQ so the wakeup chain completes (dependents may also be squashed/bypassed — they need the wake to decrement their own `wbOutstanding`). Without this, a squashed producer would never wake its (possibly-squashed) dependents and the `wbOutstanding` counter would leak, breaking drain detection. The `squashed_from_fu` flag (§2.1) distinguishes the source for diagnostics only — both paths produce identical Phase C behavior.
+>
+> **ADR 0002 (CSR write at Phase C, step 7):** The CSR write is performed by WriteBack at Phase C (not at commit) using `new_csr_val` from the Result + `inst.csr_num` + `inst.csr_write_valid` from the Instruction object (carried alongside `fu_complete` per ADR 0002). Gated by `inst.csr_write_valid` (false for CSRRS/CSRRC with rs1=x0). The CSR read (old value → IntReg dest) is handled by step 3 `rf_write` — the old CSR value flows through `result_data` as a normal destination register writeback. See §1.10 for the `wb_csr_write` interface.
 
 ### 3.3 Writeback Filter
 
@@ -432,14 +491,16 @@ For each instruction at the pending WB queue head, the writeback filter determin
 
 | Filter Condition | Effect | Rationale |
 |------------------|--------|-----------|
-| `inst.isSquashed()` | Phase C squashed: assert `wb_wake_seqnum_valid` + `wb_wake_decr_wb_outstanding` (if multi-cycle) for `wbOutstanding` decrement (decision C / IQ C3); suppress `rf_write`/`sb_set`/`wb_rob_update`. ADVANCE pointer. | Squashed after entering the WB queue (set by `ic_squash`, §3.7). Squashed instructions do NOT update Scoreboard, do NOT write PhysRegFile, do NOT update ROB. The `wb_wake_seqnum_valid` pulse is still sent so the IQ can decrement `wbOutstanding` (the IQ internally filters the wake via `isSquashedInIQ()`). |
-| `!inst.isExecuted()` | Phase C partial: forward to ROB (`wb_rob_update_valid=1`, `wb_rob_update_set_completed=0`); suppress `rf_write`/`sb_set`/`wake`. ADVANCE queue pointer. | Not yet complete (strictly-ordered loads waiting for commit release; SC waiting for store writeback). The instruction is forwarded to the ROB uncompleted; commit will release it (strictly-ordered) or it will be re-executed via retry. The queue pointer advances so younger completions are NOT blocked. Matches gem5 `writebackInsts()` (`iew.cc:1387,1398,1405`) where the loop always advances, `ppToCommit->notify` is unconditional, and only `wakeDependents`/`setReg` are gated by `isExecuted()`. |
-| `inst.fault != NoFault` | Phase C partial: `set_completed` + `fault` only; ADVANCE pointer. | Faulting instructions don't produce valid results — `rf_write`/`sb_set`/`wake` suppressed, but `wb_rob_update_set_completed` and `wb_rob_update_fault` are still asserted so Commit sees the fault. |
-| (passes all filters) | Full Phase C: canonical ordering `wakeDependents → setReg → rf_write → wb_rob_update` + mispredict/trap forwarding (§3.2). ADVANCE pointer. | Normal writeback path. |
+| `inst.isSquashed()` | Phase C squashed completion path (ADR 0002): assert `wb_wake_seqnum_valid` + `wb_wake_decr_wb_outstanding` (if multi-cycle) for `wbOutstanding` decrement AND dependents wakeup; SKIP `rf_write`/`sb_set`/`wb_rob_update`/IEWControl signaling/CSR write. ADVANCE pointer. | Covers BOTH `ic_squash`-driven squashes (§3.7) and FUPool-bypass-driven squashes (`fu_complete_squashed=1`, §3.1 — `squashed_from_fu` distinguishes source for diagnostics). Squashed instructions do NOT update Scoreboard, do NOT write PhysRegFile, do NOT update ROB, do NOT signal IEWControl (no fault/violation/mispredict propagation), do NOT write CSR. The `wb_wake_seqnum_valid` pulse is STILL sent so the IQ can (1) decrement `wbOutstanding` (avoiding leak that would break drain detection) AND (2) propagate wakeup to dependents — who may also be squashed/bypassed but still need the wake to decrement their own `wbOutstanding` (wakeup chain must complete to avoid deadlock). |
+| `!inst.isExecuted()` | Phase C partial: forward to ROB (`wb_rob_update_valid=1`, `wb_rob_update_set_completed=0`); suppress `rf_write`/`sb_set`/`wake`/`wb_csr_write`. ADVANCE queue pointer. | Not yet complete (strictly-ordered loads waiting for commit release; SC waiting for store writeback). The instruction is forwarded to the ROB uncompleted; commit will release it (strictly-ordered) or it will be re-executed via retry. The queue pointer advances so younger completions are NOT blocked. Matches gem5 `writebackInsts()` (`iew.cc:1387,1398,1405`) where the loop always advances, `ppToCommit->notify` is unconditional, and only `wakeDependents`/`setReg` are gated by `isExecuted()`. |
+| `inst.fault != NoFault` | Phase C partial: `set_completed` + `fault` only; ADVANCE pointer. | Faulting instructions don't produce valid results — `rf_write`/`sb_set`/`wake`/`wb_csr_write` suppressed, but `wb_rob_update_set_completed` and `wb_rob_update_fault` are still asserted so Commit sees the fault. (Note: operand-dependent faults from `compute()` flow via `fault_detect`/`fault_type` — see §3.2 step 6 — not via this `inst.fault` field, which is for LSQ-sourced faults.) |
+| (passes all filters) | Full Phase C: canonical ordering `wakeDependents → setReg → rf_write → wb_rob_update` + mispredict forwarding + fault_detect forwarding + CSR write (§3.2). ADVANCE pointer. | Normal writeback path. |
 
-> Per IEW §3.6 note: "IEW does NOT clear destination registers in PhysRegFile or unset Scoreboard bits during squash — that is Rename's responsibility. Squashed instructions reaching writeback are filtered out and do not update the Scoreboard or wake dependents." This responsibility now belongs to WriteBack.
+> Per IEW §3.6 note: "IEW does NOT clear destination registers in PhysRegFile or unset Scoreboard bits during squash — that is Rename's responsibility. Squashed instructions reaching writeback are filtered out and do not update the Scoreboard." This responsibility now belongs to WriteBack. Note however that squashed completions STILL call `wakeDependents` (via `wb_wake_seqnum`) per ADR 0002 — the wakeup chain must complete to avoid deadlock.
 >
 > **H3 fix:** The previous spec retained `!isExecuted` entries at the queue head ("Retains queue head — younger entries stall behind"), which is factually wrong versus gem5 and creates head-of-line blocking. The corrected behavior always advances the pointer, gating only `wakeDependents`/`setReg`/`rf_write` — simpler HW (no stall logic) and higher performance. See §4.3 for the timing table.
+>
+> **ADR 0002 (squashed completion path):** The squashed filter row is expanded to explicitly list what is SKIPPED (PhysRegFile/Scoreboard/ROB/IEWControl/CSR) and what is RETAINED (`wb_wake_seqnum` for both `wbOutstanding` decrement AND dependents wakeup). The FUPool-bypass path (`fu_complete_squashed=1`) feeds into this same filter via the `isSquashed` flag set in §3.1.
 
 ### 3.4 LSQ execute_resp Consumption (Async / Combinational, @update_once)
 
@@ -477,7 +538,10 @@ process_lsq_execute_resp():
         branch_taken:      0,                       # memory ops are not branches (H2)
         branch_mispredict: 0,
         branch_info:       0,
-        trap_detect:       0,                       # memory ops don't trap via compute() (ADR 0012)
+        fault_detect:      0,                       # memory ops don't fault via compute() (ADR 0002);
+                                                    # LSQ faults flow via resp.fault, not fault_detect
+        fault_type:        0,
+        squashed_from_fu:  0,                       # LSQ path is not FUPool-bypass (ADR 0002)
         ...
     })
     entry.pending_wb   = 1
@@ -553,7 +617,7 @@ WriteBack consumes `ic_squash` from IEW Control (§1.9) and performs two squash 
 
 | Action | Target | Effect |
 |--------|--------|--------|
-| **Filter pending WB queue** | Pending WB queue entries with `seqnum > ic_squash_seqnum` | Mark as squashed (set `isSquashed=1`); writeback filter (§3.3) drops them — no `rf_write`, no `sb_set`, no wake, no rob result write |
+| **Filter pending WB queue** | Pending WB queue entries with `seqnum > ic_squash_seqnum` | Mark as squashed (set `isSquashed=1`); writeback filter (§3.3) drops them — no `rf_write`, no `sb_set`, no `wb_rob_update`, no IEWControl signaling, no `wb_csr_write`. STILL sends `wb_wake_seqnum` (per ADR 0002 — wakeup chain must complete to avoid deadlock and `wbOutstanding` leak). |
 | **Clear in-flight table** | In-flight table entries with `seqnum > ic_squash_seqnum` | Invalidate entries (free slots) in `@update_ff` |
 
 ```
@@ -561,7 +625,9 @@ on_squash(tid, squash_seqnum):
     # @update_once: mark pending WB queue entries
     for entry in pending_wb_queue:
         if entry.thread == tid and entry.seqnum > squash_seqnum:
-            entry.isSquashed = 1                    # writeback filter will drop
+            entry.isSquashed = 1                    # writeback filter (§3.3) handles:
+                                                    #   skip rf_write/sb_set/rob_update/IEWControl/CSR
+                                                    #   STILL send wb_wake_seqnum (ADR 0002)
 
     # @update_ff: clear in-flight table entries
     for slot in inflight_table:
@@ -570,6 +636,8 @@ on_squash(tid, squash_seqnum):
 ```
 
 > WriteBack does NOT clear destination registers in PhysRegFile or unset Scoreboard bits during squash — that is Rename's responsibility via its squash recovery path. WriteBack only filters its own queue and clears its own in-flight table.
+>
+> **ADR 0002 (squashed completion path):** Squashed entries (whether from `ic_squash` here or from FUPool's bypass path `fu_complete_squashed=1` in §3.1) STILL send `wb_wake_seqnum` to IQ — the wakeup chain must complete so dependents (who may also be squashed/bypassed) can decrement their own `wbOutstanding`. Without this, a squashed producer would never wake its dependents and the `wbOutstanding` counter would leak, breaking drain detection. The `squashed_from_fu` flag (§2.1) distinguishes the FUPool-bypass source from the `ic_squash` source for diagnostics — both produce the same Phase C behavior (skip PhysRegFile/Scoreboard/IEWControl/ROB/CSR, retain `wb_wake_seqnum`).
 
 ### 3.8 Drain Status Query
 
@@ -632,10 +700,10 @@ Cycle N+D+L+2    (Schedule):  woken dependents eligible next cycle
 
 | Filter condition | Effect on queue entry |
 |------------------|----------------------|
-| `isSquashed` | Phase C squashed: `wb_wake_seqnum_valid` + `wb_wake_decr_wb_outstanding` (if multi-cycle) asserted for `wbOutstanding` decrement; no `rf_write`/`sb_set`/`wb_rob_update`; pointer ADVANCES |
-| `!isExecuted` | Phase C partial (forward to ROB uncompleted, no wake/setReg/rf_write); pointer ADVANCES |
-| `fault != NoFault` | Phase C partial: `set_completed` + `fault` only; no `rf_write`/`sb_set`/`wake`; pointer ADVANCES |
-| (passes all filters) | Full Phase C: canonical ordering + mispredict/trap forwarding; pointer ADVANCES |
+| `isSquashed` | Phase C squashed (ADR 0002): `wb_wake_seqnum_valid` + `wb_wake_decr_wb_outstanding` (if multi-cycle) asserted for `wbOutstanding` decrement AND dependents wakeup; no `rf_write`/`sb_set`/`wb_rob_update`/IEWControl signaling/`wb_csr_write`; pointer ADVANCES |
+| `!isExecuted` | Phase C partial (forward to ROB uncompleted, no wake/setReg/rf_write/wb_csr_write); pointer ADVANCES |
+| `fault != NoFault` | Phase C partial: `set_completed` + `fault` only; no `rf_write`/`sb_set`/`wake`/`wb_csr_write`; pointer ADVANCES |
+| (passes all filters) | Full Phase C: canonical ordering + mispredict forwarding + fault_detect forwarding + CSR write (§3.2); pointer ADVANCES |
 
 > **H3 fix:** The `!isExecuted` partial path forwards the instruction to the ROB uncompleted (matching gem5's `ppToCommit->notify(inst)` at `iew.cc:1398`). The ROB marks the entry not-ready; commit handles the wait (strictly-ordered loads release via `replayMemInst` at `iew.cc:1506`, deferred SC completes via the 1-cycle `WritebackEvent`). Younger completions are NOT blocked — the queue pointer advances, mirroring gem5's always-advance `writebackInsts()` loop (`iew.cc:1387`). The previous spec's "Retained (pointer does NOT advance; re-evaluated next cycle)" was factually wrong versus gem5 and created head-of-line blocking.
 
@@ -670,7 +738,7 @@ Cycle N+2     (Phase C):   wakeDependents → setReg → rf_write (result=0) →
 | LSQ execute_resp | Async (loads) / Combinational (stores/AMO) | `lsq_execute_resp_*` |
 | ReadOperand issued | Combinational (issue cycle) | `ro_inst_issued_*` |
 | FUPool/LSQ executed | Combinational (completion cycle) | `ro_inst_executed_*` |
-| Phase C outputs (`rf_write`, `wb_sb_set`, `wb_rob_update`, `wb_wake_seqnum`, `wb_mispredict_*`, `wb_trap_detect`, `ic_sc_*`) | Combinational (writeback cycle, `@update_once`) | All WriteBack→consumer outputs |
+| Phase C outputs (`rf_write`, `wb_sb_set`, `wb_rob_update`, `wb_wake_seqnum`, `wb_mispredict_*`, `wb_fault_detect`, `wb_fault_type`, `wb_csr_write`, `ic_sc_*`) | Combinational (writeback cycle, `@update_once`) | All WriteBack→consumer outputs |
 | IEW Control inputs (`ic_squash`, `ic_drain_query`) | Registered (`commitToIEWDelay`) or combinational | `ic_squash`, `ic_drain_query` |
 | Drain/status outputs (`wb_drain_done`) | Combinational (query response) | `wb_drain_done` |
 | Pending WB queue pointers | Registered (`@update_ff`) | `wbCycle`, `wbNumInst`, read/write pointers |
@@ -685,23 +753,29 @@ Cycle N+2     (Phase C):   wakeDependents → setReg → rf_write (result=0) →
 FUPool (Phase B complete, N+opLatency)
     │
     │ fu_complete_valid + fu_complete_seqnum + fu_complete_result_data[MaxDestRegs]
-    │   + fu_complete_branch_taken/_mispredict/_info (H2) + fu_complete_trap_detect (ADR 0012)
+    │   + fu_complete_branch_taken/_mispredict/_info (H2)
+    │   + fu_complete_squashed (ADR 0002 — FUPool bypass path)
+    │   + fu_complete_fault_detect/_type (ADR 0002 — operand-dependent faults, replaces ADR 0012 trap_detect)
+    │   + Instruction object reference (carries destRegSpecs, csr_num, csr_write_valid, op_class — ADR 0002)
     ▼
 WriteBack (Phase C owner)
     │
     ├─ CAM in-flight table for seqnum (§2.1)
-    ├─ Push result + branch/trap metadata into pending WB queue (§2.2)
+    ├─ Push result + branch/fault/squashed metadata into pending WB queue (§2.2)
+    │   (if fu_complete_squashed=1: set isSquashed=1 + squashed_from_fu=1 — synthetic result_data, not written to PhysRegFile)
     │
     │ (next @update_once, queue head)
     ▼
 WriteBack.writebackInsts() — canonical Phase C ordering (ADR 0001):
     │
     ├─→ IQ.wakeDependents        (wb_wake_seqnum + wb_wake_decr_wb_outstanding)  [critical path — readiness-bypass]
+    │                             [ALSO sent for squashed completions — wakeup chain must complete (ADR 0002)]
     ├─→ Scoreboard.setReg        (wb_sb_set_*)            [critical path — readiness-bypass]
     ├─→ PhysRegFile.write        (rf_write_* per-class, ADR 0010)  [off critical path — registered write]
     ├─→ ROB.update               (wb_rob_update_*)        [off critical path — completion status]
     ├─→ IEW Control.mispredict   (wb_mispredict_*, H1)    [control-plane squash trigger — if branch mispredict]
-    └─→ IEW Control.trap         (wb_trap_detect, ADR 0012) [trap forwarding — if SYSTEM_PRIV]
+    ├─→ IEW Control.fault        (wb_fault_detect/_type, ADR 0002) [fault forwarding — if operand-dependent fault]
+    └─→ CSR File.write           (wb_csr_write_*, ADR 0002) [CSR write — if CSR op + csr_write_valid]
     │
     ▼
 IQ.scheduleReadyInsts (woken dependents eligible next cycle, or same cycle if IQ_WAKE_SELECT_CYCLES = 1)
@@ -754,11 +828,15 @@ LSQ store writeback → LL/SC reservation check
 IEW Control ──ic_squash + ic_squash_seqnum──→ WriteBack
     │
     ├─ Mark pending WB queue entries (seqnum > squash_seqnum) as isSquashed=1
-    │       └─ writeback filter (§3.3) drops them — no rf_write/sb_set/wake/rob_result
+    │       └─ writeback filter (§3.3) drops them — no rf_write/sb_set/wb_rob_update/IEWControl/CSR
+    │          STILL sends wb_wake_seqnum to IQ (ADR 0002 — wakeup chain must complete)
     │
     └─ Clear in-flight table entries (seqnum > squash_seqnum) — free slots (@update_ff)
             │
             └─ in-flight table deallocated; no stale completions accepted
+
+(FUPool-bypass path: fu_complete_squashed=1 → §3.1 sets isSquashed=1 + squashed_from_fu=1
+ → same §3.3 squashed completion path — identical Phase C behavior)
 ```
 
 ---
@@ -787,6 +865,8 @@ IEW Control ──ic_squash + ic_squash_seqnum──→ WriteBack
 | `SCResultWidth` | 1 | SC result bit width (success/failure) |
 | `LatencyWidth` | — | FU opLatency bit width (drives `ro_inst_issued_op_latency`, §1.3, and `wb_wake_decr_wb_outstanding`, §1.7) |
 | `BranchInfoWidth` | — | Branch resolution bundle width `{actualTarget, branchType, predictedTarget}` (drives `fu_complete_branch_info`, §1.1; `wb_mispredict_inst`, §1.9) |
+| `FaultTypeWidth` | — | Operand-dependent fault type enum width (ADR 0002 — drives `fu_complete_fault_type`, §1.1; `wb_fault_type`, §1.9; `fault_type` in-flight entry field, §2.1) |
+| `CSRNumWidth` | 12 (RISC-V) | CSR number width (ADR 0002 — drives `wb_csr_write_num`, §1.10; sourced from `inst.csr_num` decode-scope field) |
 | `WritePorts[class]` | `min(WritebackWidth, Σ IssueWidth_c)` per ADR 0010 | Per-class PhysRegFile write port count (drives `rf_write` interface dimensioning, §1.5) |
 | `issueToExecuteDelay` | 1 | Pipeline register delay Issue→Execute (referenced for Phase B→C timing) |
 | `RF_READ_LATENCY` | 0 | PhysRegFile read latency (referenced for timing; WriteBack does not read, only writes) |
@@ -818,7 +898,7 @@ assert(forall entry at allocate: entry.pinned_writes_remaining == entry.dest_cou
 | Pending WB queue head read + Phase C processing | `@update_once` (Layer 4, combinational) |
 | `pinned_writes_remaining` (in-flight entry field, §2.1 — M7 fix) | `@update_ff` (state, decremented per dest at Phase C) |
 | Callee inputs (`fu_complete`, `lsq_execute_resp`, `ro_inst_issued`, `ro_inst_executed`, `ic_squash`, `ic_drain_query`) | `CalleeIfcCL` methods — buffer into `pending_*` (Layer 1) with `=`; consumed by `@update_once` and cleared by `@update_ff` |
-| Caller outputs (`rf_write_*`, `wb_sb_set_*`, `wb_rob_update_*`, `wb_wake_seqnum`, `wb_drain_done`, `wb_mispredict_*`, `wb_branch_taken`, `wb_trap_detect`, `ic_sc_complete`, `ic_sc_fault`) | `CallerIfcCL` calls in `@update_once` (Layer 4) — combinational dispatch to PhysRegFile/Scoreboard/ROB/IQ/IEW Control |
+| Caller outputs (`rf_write_*`, `wb_sb_set_*`, `wb_rob_update_*`, `wb_wake_seqnum`, `wb_drain_done`, `wb_mispredict_*`, `wb_branch_taken`, `wb_fault_detect`, `wb_fault_type`, `wb_csr_write_*`, `ic_sc_complete`, `ic_sc_fault`) | `CallerIfcCL` calls in `@update_once` (Layer 4) — combinational dispatch to PhysRegFile/Scoreboard/ROB/IQ/IEW Control/CSR File |
 | SC failure 1-cycle `WritebackEvent` | `pending_*` entry scheduled in `@update_ff` (Layer 5), processed in `@update_once` of the next cycle — models `curTick() + 1` deferred completion |
 | `@update_ff` runs BEFORE `@update_once` | No interface calls inside `@update_ff` (no `CallerIfcCL`/`CalleeIfcCL` calls) |
 | Squash handling | `@update_once` marks pending WB queue entries (combinational flag); `@update_ff` clears in-flight table entries (state commit) |

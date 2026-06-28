@@ -1,452 +1,345 @@
-# pyisa Pure `compute()` for Monolithic-Fallback Categories — Implementation Requirements
+# pyisa Pure `compute()` for FU CL Integration — Implementation Requirements
 
-> **Related ADR:** [ADR 0012 — Pure compute, trap at Commit](../o3_execute/adr/0012-pure-compute-trap-at-commit.md)
+> **Related ADRs:** [ADR 0002 — pyisa Scope Boundary](adr/0002-pyisa-scope-boundary.md), [ADR 0012 — Pure compute, trap at Commit](../o3_execute/adr/0012-pure-compute-trap-at-commit.md)
+> **Gap analysis:** [fu_cl_integration_gap_analysis.md](fu_cl_integration_gap_analysis.md)
 > **Related specs:** [pyisa_Execute_Adaptation_Requirements.md](pyisa_Execute_Adaptation_Requirements.md), [pyisa_Instruction_Categories.md](pyisa_Instruction_Categories.md)
 > **Source:** `/home/cp/gem5/src/cpu/pyo3/pymtl3/pyisa/riscv/`
-> **Status:** Requirements — to be implemented
+> **Status:** Requirements — to be implemented (revised post-grilling)
 
 ---
 
-## 1. Background
+## 1. Scope Boundary Principle
 
-ADR 0012 mandates that **all FU operations use pure `compute(operands)`** — no `ExecContext` (`xc`), no `DynInst` on the `fu_operand` interface. The O3 execute path (FUPool) must never call `execute(xc, trace_data)`.
+**pyisa `compute()` produces ONLY info that depends on source operand values.**
 
-pyisa already provides dual methods:
-- `compute(operands)` — pure function, takes source operand dataclasses, returns a Result dataclass.
-- `execute(xc, trace_data)` — monolithic, takes `ExecContext`, performs side effects directly.
+| Category | Owner | Examples |
+|----------|-------|----------|
+| Source-operand-dependent values | pyisa `compute()` | EA, branch_taken, new_csr_val, fault_detect, vector results |
+| Encoding-derivable metadata | decode (on Instruction object) | amo_op, csr_num, size, trap_type, is_lr/is_sc, fence_pred/succ, csr_write_valid |
+| Side effects | CL block specs (pyisa as reference) | Memory access (LSQ), CSR writes (WriteBack), trap execution (Commit) |
 
-The phased execution framework (`phase_executor.py` line 512-520) excludes 10 categories from phased execution, falling back to `execute(xc)` (line 536-541, 566). This document specifies how to implement `compute()` for each of those 10 categories so the fallback can be eliminated.
+**Test:** "Does this info depend on source operand values?" → Yes: pyisa produces it. "Is it derivable from instruction encoding alone?" → Yes: decode produces it. "Does it perform a side effect?" → CL spec implements it.
 
-**Goal:** Remove `_PHASED_COMPATIBLE_CATEGORIES` exclusion list entirely — all categories use `compute()`.
-
----
-
-## 2. The 10 Monolithic-Fallback Categories
-
-From `phase_executor.py` line 512-520 (`_PHASED_COMPATIBLE_CATEGORIES` excludes these):
-
-| # | Category | pyisa Source | Current `execute(xc)` Usage | Pure-able? |
-|---|----------|-------------|----------------------------|------------|
-| 1 | CSR | `decoder.isa:9054-9103` | `xc.readMiscReg()`, `xc.setMiscReg()` | YES — CSR read is pure; CSR write in Result |
-| 2 | SYSTEM_PRIV | `decoder.isa:8935-9018` | `xc.do_ecall()`, `xc.do_mret()`, `xc.do_sret()`, `xc.do_wfi()` | NO — trap at Commit |
-| 3 | SYSTEM_FENCE | `decoder.isa:1106-1116` | `xc.do_fence()`, `xc.do_fence_i()` | YES — no-op in functional model |
-| 4 | LSU_ATOMIC | `mem.isa:392-429` (AmoPhasedDeclare) | `xc.mem_read()`, `xc.mem_write()` | YES — LSQ handles Phase B2 |
-| 5 | LSU_LR_SC | `decoder.isa:1815-1894` | `xc.load_reserved()`, `xc.store_conditional()` | YES — LSQ handles reservation |
-| 6 | ZCMP_STACK | `runtime.py:1114` (atomic_rmw) | `xc.mem_read()`, `xc.mem_write()`, multi-reg WB | YES — LSQ + WriteBack |
-| 7 | ZCMP_MV | `phase_dataclasses.py:258` (IntAluCmMVSA) | `xc.get_int_reg()`, `xc.set_int_reg()` | YES — pure register move |
-| 8 | PSEUDO_OP | `standard.isa` | Various — often no-op | YES — pure arithmetic or no-op |
-| 9 | SYSTEM_VSETVL | `decoder.isa:8827-8872` | `xc.setMiscReg()` for vl/vtype | YES — pure computation |
-| 10 | VEC_* | Various vector ISA files | `xc.get_vec_reg()`, `xc.set_vec_reg()`, `xc.read_vec_element()` | YES — pure vector arithmetic |
-
-**9 of 10 are pure-able.** Only SYSTEM_PRIV (category 2) requires `ExecContext` — handled via trap-at-Commit.
+See [ADR 0002](adr/0002-pyisa-scope-boundary.md) for full rationale.
 
 ---
 
-## 3. Result Dataclass Extensions
+## 2. Integration Mechanism
 
-The existing `Result` dataclass (`phase_dataclasses.py`) must be extended to carry side-effect information that was previously performed directly via `xc`:
+### 2.1 Instruction Object Reference on `fu_operand`
 
-### 3.1 New Result Fields
+The `fu_operand` bundle carries a reference to the pyisa Instruction object (NOT DynInst). The Instruction object is a lightweight decoded-state container with:
+- `opClass` — for FU selection and latency tracking
+- `compute(operands)` method — the pure compute function
+- Decoded metadata: `imm`, `csr_num`, `amo_op`, `size`, `fence_pred/succ`, etc.
+- `numSrcRegs`, `numDestRegs`, `srcRegSpecs`, `destRegSpecs`
+- `seqNum`, `tid` — for squash check (IQ) and ROB tracking (Commit reads from ROB, not instList)
+
+### 2.2 Dispatch
+
+FUPool calls `inst.compute(operands)` directly. No `opClass → compute_func` registry needed — the method is on the object. `op_class` is read from the Instruction object by FUPool for FU cluster selection and latency tracking.
+
+### 2.3 Result Extraction
+
+Each category registers a per-category `extract_results(result)` function alongside compute. FUPool calls the extractor after `compute()` to populate the arrayed `fu_complete` Bits fields:
 
 ```python
-@dataclass
-class Result:
-    # Existing fields
-    dest_vals: List[Bits]           # destination register values
-    fault: Fault                     # fault type (None for success)
+def extract_results_int_alu_rr(result: IntAluRRResult) -> ExtractedResult:
+    return ExtractedResult(
+        dest_vals=[result.result_0],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
 
-    # New fields for ADR 0012
-    csr_write_valid: bool            # CSR write requested
-    csr_write_addr: Bits             # CSR address (MiscReg index)
-    csr_write_val: Bits              # CSR write value
+def extract_results_lsu_int_load(result: LsuEaResult) -> ExtractedResult:
+    return ExtractedResult(
+        dest_vals=[],  # dest filled by LSQ after memory access
+        eff_addr=result.eff_addr,
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
 
-    trap_detect: bool                # SYSTEM_PRIV trap detected (ECALL/MRET/SRET/WFI/exception)
-    trap_type: TrapType              # Type of trap (for Commit to execute)
-    trap_cause: Bits                 # Trap cause value
-
-    new_npc: Optional[Bits]          # PC redirect (for MRET/SRET — new NPC after trap)
-    branch_taken: bool               # Branch direction (for branch instructions)
-    branch_mispredict: bool          # Mispredict flag
-    actual_target: Optional[Bits]    # Actual branch target
-```
-
-### 3.2 Default Values
-
-For categories that don't use a field, the default is:
-- `csr_write_valid = False`
-- `trap_detect = False`
-- `new_npc = None`
-- `branch_taken = False`, `branch_mispredict = False`, `actual_target = None`
-
----
-
-## 4. Category-by-Category Implementation
-
-### 4.1 CSR (Category 1)
-
-**Current `execute(xc)`:** Reads CSR via `xc.readMiscReg(csr)`, computes new value, writes via `xc.setMiscReg(csr, val)`.
-
-**Pure `compute(operands)`:**
-- **Input:** `operands` includes the current CSR value (read from CSR file at Phase A by ReadOperand — add CSR read port to ReadOperand's PhysRegFile-equivalent for the CSR file).
-- **Computation:** Pure arithmetic on old CSR value + source operands. Example: CSRRW swaps `rs1` and CSR value.
-- **Output:** `Result.dest_vals[0] = old_csr_value` (for `rd`), `Result.csr_write_valid = True`, `Result.csr_write_addr = csr_index`, `Result.csr_write_val = new_csr_value`.
-- **Commit:** WriteBack writes `csr_write_val` to the CSR file at Phase C (same as register writeback, but to the CSR file instead of PhysRegFile).
-
-**CSR read port requirement:** ReadOperand must add a CSR read port to read the current CSR value at Phase A. The CSR index comes from the instruction's `csr` immediate field (decoded at Fetch, carried in the instruction metadata).
-
-**Implementation:**
-```python
-def compute(self, operands):
-    old_csr_val = operands.csr_val    # pre-read at Phase A
-    rs1_val = operands.src_vals[0]
-    new_csr_val = rs1_val             # CSRRW: write rs1 to CSR
-    return Result(
-        dest_vals=[old_csr_val],      # rd = old CSR value
-        csr_write_valid=True,
-        csr_write_addr=self.csr_index,
-        csr_write_val=new_csr_val,
+def extract_results_branch(result: BranchResult) -> ExtractedResult:
+    return ExtractedResult(
+        dest_vals=[],
+        branch_taken=result.branch_taken,
+        actual_target=result.new_npc,
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
     )
 ```
 
-### 4.2 SYSTEM_PRIV (Category 2) — Trap at Commit
+The `ExtractedResult` dataclass has all possible `fu_complete` fields; unused fields default to 0/False.
 
-**Current `execute(xc)`:** Calls `xc.do_ecall()`, `xc.do_mret()`, `xc.do_sret()`, `xc.do_wfi()` — these perform CSR writes (mepc, mcause, mstatus, etc.), PC redirects, and privilege mode changes.
+### 2.4 VecBits Type
 
-**Pure `compute(operands)`:** Cannot be fully pure — the trap requires architectural state transitions (CSR writes + PC redirect + privilege change). Instead:
-- `compute()` **detects** the trap and returns `trap_detect = True` with `trap_type` and `trap_cause`.
-- `compute()` **does not** perform the trap — it only signals it.
-- **Commit** executes the actual trap via `ExecContext` (the only place `xc` is used in the pipeline).
+Vector operands use a new `VecBits` type backed by `int`:
 
-**Implementation:**
 ```python
-def compute(self, operands):
-    # Detect trap type based on instruction
-    if self.is_ecall:
-        return Result(trap_detect=True, trap_type=TrapType.ECALL,
-                      trap_cause=self._ecall_cause(operands.priv_mode))
-    elif self.is_mret:
-        return Result(trap_detect=True, trap_type=TrapType.MRET,
-                      new_npc=operands.mepc)   # return to mepc
-    elif self.is_sret:
-        return Result(trap_detect=True, trap_type=TrapType.SRET,
-                      new_npc=operands.sepc)   # return to sepc
-    elif self.is_wfi:
-        return Result(trap_detect=True, trap_type=TrapType.WFI)
-    # Exceptions (illegal instruction, misaligned, etc.)
-    return Result(trap_detect=True, trap_type=TrapType.EXCEPTION,
-                  trap_cause=self._exception_cause(operands))
+class VecBits:
+    """VLEN-wide bit-bundle with element-wise access."""
+    def __init__(self, value: int, vlen: int, sew: int = 0):
+        self._value = value
+        self._vlen = vlen
+        self._sew = sew
+
+    def get_element(self, i: int, sew: int = None) -> int:
+        sew = sew or self._sew
+        mask = (1 << sew) - 1
+        return (self._value >> (i * sew)) & mask
+
+    def set_element(self, i: int, val: int, sew: int = None) -> None:
+        sew = sew or self._sew
+        mask = (1 << sew) - 1
+        self._value = (self._value & ~(mask << (i * sew))) | ((val & mask) << (i * sew))
+
+    @property
+    def value(self) -> int:
+        return self._value
 ```
 
-**Commit trap execution:** When `trap_detect` is set, Commit calls the existing `runtime.py` functions (`do_ecall`, `do_mret`, `do_sret`, `do_wfi`) via `ExecContext`. This is safe because:
-- Traps are precise at Commit (all older instructions have committed).
-- The architectural state transitions (CSR writes, PC redirect) happen in-order.
-- No speculation — the trap is committed only when the instruction reaches Commit's head.
+Replaces the current `list` representation. The CL adapter packs/unpacks between `MaxDataWidth` Bits and `VecBits`.
 
-**Operand requirements:** `compute()` needs `priv_mode`, `mepc`, `sepc` — these are CSR values read at Phase A via the CSR read port (same as category 4.1).
+---
 
-### 4.3 SYSTEM_FENCE (Category 3)
+## 3. Per-Category Implementation
 
-**Current `execute(xc)`:** Calls `xc.do_fence(succ, pred, fm)` or `xc.do_fence_i()`.
+For each category, the table shows: what `compute()` produces (source-operand-dependent), what's from decode (on Instruction object), and what CL specs implement.
 
-**Pure `compute(operands)`:** FENCE and FENCE.I are **no-ops in the functional model** — ordering is enforced by the LSQ and MemDepUnit in hardware. The `compute()` returns an empty Result (no dest_vals, no side effects).
+### 3.1 INT_ALU (RR/RI/CM_MV)
 
-**Implementation:**
-```python
-def compute(self, operands):
-    return Result()  # no-op — ordering enforced by LSQ/MemDepUnit
+| Aspect | Owner | Fields |
+|--------|-------|--------|
+| compute() produces | pyisa | `result_0` (dest reg value), `fault_detect` (overflow) |
+| From decode | Instruction object | `imm` (for RI), `op_class` |
+| CL spec implements | WriteBack | Write `result_0` to PhysRegFile |
+
+**Status:** [IMPLEMENTED] compute() is pure. `fault_detect` field [GAP — needs adding to IntAluRRResult].
+
+### 3.2 Branch
+
+| Aspect | Owner | Fields |
+|--------|-------|--------|
+| compute() produces | pyisa | `branch_taken` (condition result), `new_npc` (actual target = PC + imm or rs1), `fault_detect` (misaligned target) |
+| From decode | Instruction object | `imm`, branch type (from op_class) |
+| CL spec implements | FUPool | Compare `branch_taken`/`new_npc` vs prediction → `branch_mispredict`; WriteBack → IEWControl → Commit |
+
+**Status:** `branch_taken` + `new_npc` [GAP — BranchResult currently only has `new_npc`]. `fault_detect` [GAP].
+
+### 3.3 LSU Load
+
+| Aspect | Owner | Fields |
+|--------|-------|--------|
+| compute() produces | pyisa | `eff_addr` (EA = rs1 + imm), `fault_detect` (misaligned EA) |
+| From decode | Instruction object | `size` (from funct3), `sign_extend` (from funct3) |
+| CL spec implements | LSQ | Memory access using `eff_addr` + `inst.size` + `inst.sign_extend`; WriteBack writes loaded value |
+
+**Status:** `eff_addr` [IMPLEMENTED in LsuEaResult]. `fault_detect` [GAP].
+
+### 3.4 LSU Store
+
+| Aspect | Owner | Fields |
+|--------|-------|--------|
+| compute() produces | pyisa | `eff_addr`, `store_data` (= rs2 passthrough), `fault_detect` (misaligned EA) |
+| From decode | Instruction object | `size` (from funct3) |
+| CL spec implements | LSQ | Memory write using `eff_addr` + `store_data` + `inst.size` |
+
+**Status:** `eff_addr` + `store_data` [IMPLEMENTED in LsuStoreComputeResult]. `fault_detect` [GAP].
+
+### 3.5 LSU_ATOMIC (AMO)
+
+| Aspect | Owner | Fields |
+|--------|-------|--------|
+| compute() produces | pyisa | `eff_addr`, `fault_detect` (misaligned EA) |
+| From decode | Instruction object | `amo_op` (ADD/SWAP/XOR from funct5), `size` (from funct3) |
+| CL spec implements | LSQ | Memory RMW using `eff_addr` + `inst.amo_op` + `inst.size` + `rs2` (source operand) |
+
+**Status:** `eff_addr` [IMPLEMENTED]. `fault_detect` [GAP]. `amo_op` on Instruction object [GAP — currently parsed from `inst.mnemonic` string in Phase B2 handler; needs proper decode field].
+
+**Note:** `amo_data` (rs2) is a source operand already on `fu_operand`. LSQ reads it from there, not from Result. No `amo_data` field in Result.
+
+### 3.6 LSU_LR_SC
+
+| Aspect | Owner | Fields |
+|--------|-------|--------|
+| compute() produces | pyisa | `eff_addr`, `fault_detect` (misaligned EA) |
+| From decode | Instruction object | `is_lr`/`is_sc` (from op_class — LrOp vs ScOp), `size` (from funct3) |
+| CL spec implements | LSQ | LR: set reservation at `eff_addr`; SC: check reservation, write `rs2` if reserved |
+
+**Status:** `eff_addr` [IMPLEMENTED]. `fault_detect` [GAP]. `is_lr`/`is_sc` derivable from op_class [NO GAP — just use `inst.opClass`].
+
+### 3.7 CSR
+
+| Aspect | Owner | Fields |
+|--------|-------|--------|
+| compute() produces | pyisa | `result_0` (rd = old CSR value), `new_csr_val` (computed new value) |
+| From decode | Instruction object | `csr_num` (bits 31-20), `csr_write_valid` (opcode + rs1 field check) |
+| CL spec implements | WriteBack | Write `new_csr_val` to CSR file at `inst.csr_num` if `inst.csr_write_valid` |
+
+**Status:** `result_0` + `new_csr_val` [IMPLEMENTED in CsrResult]. `csr_num` on Instruction object [GAP — currently in `inst.machInst` bits, needs explicit decode field]. `csr_write_valid` [GAP — currently inferred by Phase C writer heuristic `if new_csr_val != 0`].
+
+**CSR read port:** ReadOperand inspects `inst.csr_num` to read the CSR value at Phase A. The CSR value is passed to `compute()` via `CsrOperands.csr_val`.
+
+### 3.8 SYSTEM_PRIV (ECALL/MRET/SRET/WFI)
+
+| Aspect | Owner | Fields |
+|--------|-------|--------|
+| compute() produces | pyisa | (nothing — trap is unconditional, from decode) |
+| From decode | Instruction object | `trap_type` (ECALL/MRET/SRET/WFI from op_class) |
+| CL spec implements | Commit | Execute trap via `ExecContext` using `inst.opClass` (trap_type). ECALL: do_ecall(). MRET: do_mret(). SRET: do_sret(). WFI: do_wfi(). |
+
+**Status:** `trap_detect` in SystemPrivResult [REMOVE — trap is unconditional, detected at decode]. Trap execution at Commit [CL spec, not pyisa].
+
+**Fault detection for illegal SRET:** If SRET from U-mode is illegal (depends on `priv_mode` CSR value), `compute()` returns `fault_detect = True` + `fault_type = IllegalInstruction`. This is the only SYSTEM_PRIV case where compute() produces output.
+
+### 3.9 SYSTEM_FENCE
+
+| Aspect | Owner | Fields |
+|--------|-------|--------|
+| compute() produces | pyisa | (nothing — no-op) |
+| From decode | Instruction object | `fence_pred`, `fence_succ`, `fm` (from immediate fields) |
+| CL spec implements | LSQ/MemDepUnit | Enforce ordering using `inst.fence_pred`/`inst.fence_succ` |
+
+**Status:** compute() returns empty Result [IMPLEMENTED]. `fence_*` on Instruction object [GAP — currently `xc.do_fence()` in code block; needs decode field extraction]. Phase C writer calls `inst.execute(xc)` [GAP — replace with no-op].
+
+### 3.10 SYSTEM_VSETVL
+
+| Aspect | Owner | Fields |
+|--------|-------|--------|
+| compute() produces | pyisa | `result_0` (rd = new_vl), `new_vl` (for VL CSR write), `new_vtype` (for VTYPE CSR write) |
+| From decode | Instruction object | (csr_write_valid always true for VSETVL) |
+| CL spec implements | WriteBack | Write `new_vl` to VL CSR, `new_vtype` to VTYPE CSR |
+
+**Status:** `new_vl` + `new_vtype` [GAP — compute() body still calls `xc.read_misc_reg`/`xc.write_misc_reg`]. Needs refactoring: read old vl/vtype from Operands (CSR read port), compute new values, return in Result.
+
+### 3.11 ZCMP_STACK
+
+| Aspect | Owner | Fields |
+|--------|-------|--------|
+| compute() produces | pyisa | `result_0` (new SP = old SP - N*4) |
+| From decode | Instruction object | `reg_list` (which regs to push/pop), `N` (count) |
+| CL spec implements | LSQ | Multi-word memory push/pop using `eff_addr` + `inst.reg_list`. WriteBack: multi-reg writeback. |
+
+**Status:** `new_sp` [PARTIALLY IMPLEMENTED]. `reg_list`/`N` on Instruction object [GAP].
+
+### 3.12 ZCMP_MV
+
+| Aspect | Owner | Fields |
+|--------|-------|--------|
+| compute() produces | pyisa | `result_0` (source reg value passthrough) |
+| From decode | Instruction object | (none) |
+| CL spec implements | WriteBack | Write `result_0` to dest regs |
+
+**Status:** [IMPLEMENTED] — pure register move.
+
+### 3.13 PSEUDO_OP
+
+| Aspect | Owner | Fields |
+|--------|-------|--------|
+| compute() produces | pyisa | (nothing — no-op) |
+| From decode | Instruction object | (none) |
+| CL spec implements | (none) | No-op |
+
+**Status:** [IMPLEMENTED] — empty Result.
+
+### 3.14 VEC_*
+
+| Aspect | Owner | Fields |
+|--------|-------|--------|
+| compute() produces | pyisa | `vec_result` (VecBits) |
+| From decode | Instruction object | `vl`, `vtype` (from CSR read, not decode — these are CSR values read at Phase A) |
+| CL spec implements | WriteBack | Write `vec_result` to PhysRegFile vector array |
+
+**Status:** `vec_result` [GAP — uses `list`, needs VecBits]. VEC_* not in `_PHASED_COMPATIBLE_CATEGORIES` [GAP]. compute() body may have `xc.*` calls [GAP — needs audit].
+
+---
+
+## 4. Fault Detection
+
+### 4.1 Fault Types Detectable at compute() Time
+
+| Fault | Condition | Detection |
+|-------|-----------|-----------|
+| Misaligned EA | EA % size != 0 | `eff_addr % inst.size != 0` |
+| Divide by zero | Divisor == 0 | `src_val_1 == 0` |
+| Integer overflow | Signed overflow | Check carry/sign bits |
+| Illegal SRET | SRET from U-mode | `priv_mode == U_MODE` (from CSR read) |
+
+### 4.2 Fault Propagation Path
+
+```
+compute() → Result.fault_detect → FUPool → fu_complete_fault_detect → WriteBack → IEWControl → Commit
 ```
 
-### 4.4 LSU_ATOMIC (Category 4)
+Commit handles the fault: squash younger instructions, write fault CSR state, redirect PC to trap vector.
 
-**Current `execute(xc)`:** AMO instructions call `xc.mem_read(addr, size)` to read memory, compute the modify step, then `xc.mem_write(addr, size, val)` to write back.
+### 4.3 Result Field
 
-**Pure `compute(operands)`:**
-- FUPool's `compute()` handles only the **address computation** and **modify step** — pure arithmetic.
-- The LSQ handles the actual memory read/write in Phase B2.
-- The `compute()` returns the modified value in `dest_vals[0]` (for the destination register) and the store data in `dest_vals[1]` (for the LSQ to write to memory).
+Add to Result dataclasses that can fault (INT_ALU, LSU, CSR, SYSTEM_PRIV):
 
-**Implementation:**
 ```python
-def compute(self, operands):
-    addr = operands.src_vals[0] + self.imm
-    rs2_val = operands.src_vals[1]
-    # AMO operation (e.g., AMOADD: return old+rs2 for store, old for dest)
-    # The LSQ will read memory, apply this function, and write back.
-    # compute() returns the operation type and operands for the LSQ.
-    return Result(
-        dest_vals=[None],              # dest filled by LSQ after memory read
-        amo_op=self.amo_op,            # operation type (ADD, AND, OR, XOR, SWAP, etc.)
-        amo_addr=addr,
-        amo_data=rs2_val,
-    )
-```
-
-**Note:** The actual AMO semantics (read-modify-write) are in the LSQ. FUPool's `compute()` only does the address calculation and identifies the operation. The LSQ performs the memory access and fills in the destination value. This requires extending the LSQ's execute interface to accept AMO operation info.
-
-### 4.5 LSU_LR_SC (Category 5)
-
-**Current `execute(xc)`:** LR calls `xc.load_reserved(addr)`; SC calls `xc.store_conditional(addr, val)`.
-
-**Pure `compute(operands)`:**
-- LR: FUPool computes the address; LSQ performs the load and sets the reservation.
-- SC: FUPool computes the address and store data; LSQ checks the reservation and performs the store. SC's destination register (success/failure) is filled by the LSQ.
-
-**Implementation:**
-```python
-# LR
-def compute(self, operands):
-    addr = operands.src_vals[0] + self.imm
-    return Result(
-        dest_vals=[None],              # dest filled by LSQ after load
-        lr_addr=addr,                  # LSQ sets reservation
-    )
-
-# SC
-def compute(self, operands):
-    addr = operands.src_vals[0] + self.imm
-    rs2_val = operands.src_vals[1]
-    return Result(
-        dest_vals=[None],              # dest (0=success, 1=failure) filled by LSQ
-        sc_addr=addr,
-        sc_data=rs2_val,               # LSQ checks reservation, writes if reserved
-    )
-```
-
-### 4.6 ZCMP_STACK (Category 6)
-
-**Current `execute(xc)`:** Stack push/pop (CM.Push/CM.Pop) — reads/writes multiple registers + memory.
-
-**Pure `compute(operands)`:**
-- FUPool computes the stack pointer adjustment (pure arithmetic).
-- LSQ handles the memory accesses (multi-word push/pop).
-- WriteBack handles the multi-register writeback (arrayed result interface per ADR 0009).
-
-**Implementation:**
-```python
-# CM.Push: sp -= N*4; push regs ra, s0-sN to [sp]
-def compute(self, operands):
-    sp = operands.src_vals[0]
-    new_sp = sp - self.num_regs * 4
-    return Result(
-        dest_vals=[new_sp],            # sp update
-        stack_op=StackOp.PUSH,
-        stack_base=new_sp,
-        stack_regs=self.reg_list,      # list of registers to push
-    )
-
-# CM.Pop: pop regs from [sp]; sp += N*4
-def compute(self, operands):
-    sp = operands.src_vals[0]
-    new_sp = sp + self.num_regs * 4
-    return Result(
-        dest_vals=[new_sp] + [None]*self.num_regs,  # sp + popped regs (filled by LSQ)
-        stack_op=StackOp.POP,
-        stack_base=sp,
-        stack_regs=self.reg_list,
-    )
-```
-
-### 4.7 ZCMP_MV (Category 7)
-
-**Current `execute(xc)`:** CM.MVSA01 / CM.SA01 — register move to/from s0/s1.
-
-**Pure `compute(operands)`:** Pure register move — no side effects.
-
-**Implementation:**
-```python
-def compute(self, operands):
-    return Result(dest_vals=[operands.src_vals[0]])
-```
-
-### 4.8 PSEUDO_OP (Category 8)
-
-**Current `execute(xc)`:** Various — often no-op (NOP) or simple arithmetic.
-
-**Pure `compute(operands)`:** Pure arithmetic or no-op.
-
-**Implementation:**
-```python
-def compute(self, operands):
-    if self.is_nop:
-        return Result()
-    return Result(dest_vals=[self._compute(operands.src_vals)])
-```
-
-### 4.9 SYSTEM_VSETVL (Category 9)
-
-**Current `execute(xc)`:** Writes `vl` and `vtype` CSRs via `xc.setMiscReg()`.
-
-**Pure `compute(operands)`:**
-- Compute `vl` and `vtype` from `rs1` (avl), `rs2` (vtype), and `vl` CSR.
-- Return CSR writes in Result.
-
-**Implementation:**
-```python
-def compute(self, operands):
-    avl = operands.src_vals[0]         # rs1 (avl)
-    vtype_req = operands.src_vals[1]   # rs2 (new vtype)
-    vl_old = operands.csr_vl           # current vl CSR
-
-    # Compute new vl and vtype (pure computation)
-    new_vl, new_vtype = self._compute_vl_vtype(avl, vtype_req, vl_old)
-
-    return Result(
-        dest_vals=[new_vl],            # rd = new vl
-        csr_write_valid=True,
-        csr_write_addr=MISCREG_VL,
-        csr_write_val=new_vl,
-        # vtype is a second CSR write — may need multi-CSR write support
-        csr_write_valid_2=True,
-        csr_write_addr_2=MISCREG_VTYPE,
-        csr_write_val_2=new_vtype,
-    )
-```
-
-**Multi-CSR write note:** VSETVL writes two CSRs (vl + vtype). The Result dataclass may need a second CSR write slot, or WriteBack can handle it as a special case.
-
-### 4.10 VEC_* (Category 10)
-
-**Current `execute(xc)`:** Vector instructions use `xc.get_vec_reg()`, `xc.set_vec_reg()`, `xc.read_vec_element()`, `xc.write_vec_element()`.
-
-**Pure `compute(operands)`:**
-- All vector operands are pre-read at Phase A (vector register reads from PhysRegFile).
-- `compute()` performs pure vector arithmetic on the pre-read operand values.
-- Results are returned in `dest_vals` (vector results written to PhysRegFile at Phase C).
-
-**Implementation:**
-```python
-def compute(self, operands):
-    vs1 = operands.src_vals[0]         # vector register (MaxDataWidth-wide)
-    vs2 = operands.src_vals[1]         # vector register
-    mask = operands.src_vals[2]        # v0 mask (if used)
-    vl = operands.csr_vl               # vector length
-    # Pure vector computation
-    result = self._vector_compute(vs1, vs2, mask, vl)
-    return Result(dest_vals=[result])
+fault_detect: bool = False
+fault_type: int = 0   # FaultType enum value
 ```
 
 ---
 
-## 5. Phase A CSR Read Port
+## 5. pyisa Framework Changes Checklist
 
-Several categories (CSR, SYSTEM_PRIV, SYSTEM_VSETVL, VEC_*) need CSR values at Phase A. ReadOperand must add a **CSR read port** alongside the PhysRegFile read port:
+### 5.1 Result Dataclass Extensions
 
-- **CSR read request:** `{csr_index, valid}` — driven from `fromIQ[]` (instruction metadata carries the CSR index from decode).
-- **CSR read data:** `csr_val` — combinational read from the CSR file (same model as PhysRegFile reads).
-- **CSR values needed:**
-  - CSR instructions: the target CSR's current value.
-  - SYSTEM_PRIV: `mepc`, `sepc`, `mstatus`, `priv_mode` (for trap detection).
-  - VSETVL: `vl` (current vector length).
-  - VEC_*: `vl`, `vtype` (vector configuration).
+- [ ] Add `fault_detect: bool` + `fault_type: int` to all Result dataclasses that can fault (INT_ALU, LSU, CSR, SYSTEM_PRIV).
+- [ ] Add `branch_taken: bool` to `BranchResult` (currently only has `new_npc`).
+- [ ] Remove `trap_detect` from `SystemPrivResult` (trap is unconditional, from decode).
+- [ ] Add `new_vl` + `new_vtype` to `SystemVsetvlResult` (if not already present).
+- [ ] Replace `vec_result: list` with `vec_result: VecBits` in all Vec*Result dataclasses.
 
-The CSR file is a separate block (not PhysRegFile). Its read interface is combinational (same as PhysRegFile). WriteBack writes CSR values at Phase C when `csr_write_valid` is set in the Result.
+### 5.2 Operands Dataclass Extensions
 
----
+- [ ] Replace `vec_src_*: list` with `vec_src_*: VecBits` in all Vec*Operands dataclasses.
+- [ ] Add CSR value fields to Operands for CSR/VSETVL/SYSTEM_PRIV (csr_val, old_vl, old_vtype, priv_mode, mepc, sepc).
 
-## 6. WriteBack CSR Write Path
+### 5.3 compute() Body Refactoring
 
-WriteBack must add a **CSR write path** alongside the PhysRegFile write path:
+- [ ] **VSETVL**: Remove `xc.*` calls from compute() body. Read old vl/vtype from Operands. Return new_vl/new_vtype in Result.
+- [ ] **FENCE**: compute() returns empty Result (no-op). Remove `xc.do_fence()` from code block.
+- [ ] **sfence_vma/hfence_***: Remove `xc.*` calls. FENCE info on Instruction object. LSQ consumes it.
+- [ ] **VEC_***: Audit compute() bodies for `xc.*` calls. Remove them. Use VecBits from Operands.
 
-- When a completing instruction's Result has `csr_write_valid = True`, WriteBack writes `csr_write_val` to `csr_write_addr` in the CSR file at Phase C.
-- The CSR file write is registered (same as PhysRegFile writes) — visible next cycle.
-- Multiple CSR writes in the same cycle: arbitrate by age (oldest first). In practice, CSR-writing instructions are rare, so 1 CSR write port is sufficient.
+### 5.4 Phase C Writer Fixes
 
----
+- [ ] **SYSTEM_FENCE**: Replace `inst.execute(xc)` with no-op (fence is no-op in functional model; ordering by LSQ).
+- [ ] **SYSTEM_FENCE_I**: Same as above.
+- [ ] **SYSTEM_MISC_STUB**: Replace `inst.execute(xc)` with no-op.
+- [ ] **SYSTEM_PRIV**: Remove in-place trap execution from Phase C writer (`xc.do_ecall()` etc.). Trap execution is Commit's job.
 
-## 7. Trap-at-Commit Mechanism
+### 5.5 Whitelist Updates
 
-### 7.1 Signal Path
+- [ ] Add VEC_* categories to `_PHASED_COMPATIBLE_CATEGORIES` after compute() is made pure.
+- [ ] Add SYSTEM_VSETVL to whitelist after compute() refactoring.
+- [ ] Add SYSTEM_MISC_STUB to whitelist (no-op).
 
-```
-FUPool.compute() → Result.trap_detect → WriteBack → IEWControl → Commit
-```
+### 5.6 Decode Field Extraction
 
-1. **FUPool** `compute()` sets `trap_detect = True` with `trap_type` and `trap_cause`.
-2. **WriteBack** forwards `trap_detect` on `fu_complete` → `wb_trap_detect` to IEWControl.
-3. **IEWControl** forwards `wb_trap_detect` to Commit via `iew_to_commit` backward bus.
-4. **Commit** executes the trap via `ExecContext` when the instruction reaches Commit's head:
-   - ECALL: calls `do_ecall(xc)` — writes mepc/mcause/mstatus, redirects PC to trap vector.
-   - MRET: calls `do_mret(xc)` — restores mepc/mstatus, redirects PC to mepc.
-   - SRET: calls `do_sret(xc)` — restores sepc/sstatus, redirects PC to sepc.
-   - WFI: calls `do_wfi(xc)` — halts until interrupt.
-   - EXCEPTION: writes mepc/mcause/mstatus, redirects PC to trap vector.
+- [ ] Add `csr_num` as explicit decode field on Instruction object (from bits 31-20).
+- [ ] Add `amo_op` as explicit decode field (from funct5).
+- [ ] Add `fence_pred`, `fence_succ`, `fm` as explicit decode fields.
+- [ ] Add `csr_write_valid` as explicit decode field (encoding check: CSRRS/CSRRC with rs1=x0 → False; else True).
 
-### 7.2 Why Commit?
+### 5.7 Result Extractor Functions
 
-- **Precise traps:** Traps must be precise (all older instructions committed, all younger instructions squashed). Commit is the only in-order stage that guarantees this.
-- **Architectural state:** Trap handlers modify CSR state (mepc, mcause, mstatus, priv mode). These are architectural state transitions that must happen in-order.
-- **No speculation:** The trap is not executed until the instruction reaches Commit's head — no speculative trap handling.
+- [ ] Write per-category `extract_results(result)` functions for all categories.
+- [ ] Register extractors alongside compute in a dispatch table or on the Instruction class.
 
-### 7.3 Flush on Trap
+### 5.8 VecBits Type
 
-When Commit executes a trap:
-1. Commit redirects PC to the trap vector (or mepc/sepc for MRET/SRET).
-2. Commit signals squash to IEWControl (via `commit_squash` backward bus).
-3. IEWControl broadcasts `ic_squash` to IQ, LSQ, FUPool, ReadOperand, WriteBack.
-4. All younger instructions are squashed.
-5. Fetch restarts from the trap vector.
+- [ ] Implement `VecBits` class with `get_element`/`set_element`/`value` methods.
+- [ ] Update all vector Operands/Result dataclasses to use `VecBits`.
+- [ ] Update vector compute() bodies to use VecBits element-wise access.
 
----
+### 5.9 Purity Test Infrastructure
 
-## 8. Implementation Checklist
+- [ ] Add `tests/test_compute_purity.py` that iterates all Instruction subclasses, calls `compute()` with minimal operands, and asserts no `xc.*` access (using a sentinel ExecContext that raises on any method call).
+- [ ] Add golden-vector test: capture `(operands, result)` pairs from functional `execute_phased()` and replay against `compute()`.
 
-### 8.1 pyisa Framework Changes
 
-- [ ] Extend `Result` dataclass with `csr_write_valid/addr/val`, `trap_detect/type/cause`, `new_npc`, `branch_taken/mispredict/actual_target` fields.
-- [ ] Implement `compute()` for CSR instructions (category 1).
-- [ ] Implement `compute()` for SYSTEM_PRIV with trap detection (category 2).
-- [ ] Implement `compute()` for FENCE/FENCE.I as no-op (category 3).
-- [ ] Implement `compute()` for AMO — address calc + modify step (category 4).
-- [ ] Implement `compute()` for LR/SC — address calc + reservation info (category 5).
-- [ ] Implement `compute()` for ZCMP_STACK — SP adjustment + stack op info (category 6).
-- [ ] Implement `compute()` for ZCMP_MV — register move (category 7).
-- [ ] Implement `compute()` for PSEUDO_OP — arithmetic or no-op (category 8).
-- [ ] Implement `compute()` for VSETVL — vl/vtype computation + CSR writes (category 9).
-- [ ] Implement `compute()` for VEC_* — vector arithmetic (category 10).
-- [ ] Remove `_PHASED_COMPATIBLE_CATEGORIES` exclusion list from `phase_executor.py`.
-- [ ] Remove monolithic fallback path (`execute(xc)` call) from `phase_executor.py`.
-
-### 8.2 ReadOperand Changes
-
-- [ ] Add CSR read port to ReadOperand (reads CSR file at Phase A).
-- [ ] Add CSR value to `fu_operand` bundle (carried to FUPool alongside source operands).
-- [ ] Remove `DynInst` and `monolithic` flag from `fu_operand` interface (per ADR 0012).
-
-### 8.3 FUPool Changes
-
-- [ ] Dispatch all categories to `compute(operands)` — no `execute(xc)` fallback.
-- [ ] Pass CSR values (from `fu_operand`) to `compute()` as part of the operands dataclass.
-- [ ] Extract `trap_detect`, `branch_*` from Result and emit on `fu_complete` interface.
-
-### 8.4 WriteBack Changes
-
-- [ ] Add CSR write path (writes CSR file at Phase C when `csr_write_valid`).
-- [ ] Forward `trap_detect` to IEWControl.
-- [ ] Forward `branch_taken/mispredict/actual_target` to IEWControl.
-
-### 8.5 IEWControl Changes
-
-- [ ] Forward `trap_detect` to Commit via `iew_to_commit` backward bus.
-
-### 8.6 Commit Changes
-
-- [ ] Execute trap via `ExecContext` when `trap_detect` is set and instruction reaches Commit head.
-- [ ] Call `do_ecall`, `do_mret`, `do_sret`, `do_wfi` from `runtime.py` via `xc`.
-- [ ] Redirect PC and signal squash after trap execution.
-
-### 8.7 CSR File Block
-
-- [ ] Define CSR file read interface (combinational, same as PhysRegFile).
-- [ ] Define CSR file write interface (registered, same as PhysRegFile).
-- [ ] Instantiate CSR file as a separate block (not inside PhysRegFile).
-
----
-
-## 9. Testing Strategy
-
-1. **Unit tests:** Each `compute()` implementation tested independently with known operand values.
-2. **Integration tests:** Run hello world and verify 100% phased execution (0 monolithic fallbacks). Compare against pre-change baseline (99.6% phased, 26 fallbacks).
-3. **Trap tests:** ECALL/MRET/SRET/WFI — verify trap detection at FUPool, forwarding through WriteBack/IEWControl, and execution at Commit.
-4. **CSR tests:** CSRRW/CSRRS/CSRRC — verify CSR read at Phase A, write at Phase C.
-5. **AMO tests:** LR/SC/AMO — verify address calc at FUPool, memory access at LSQ.
-6. **Vector tests:** VADD/VMUL — verify vector operand read, computation, and writeback.

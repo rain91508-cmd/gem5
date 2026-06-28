@@ -5,9 +5,11 @@
 > **Sibling specs (ADR 0007):** datapath — [ReadOperand_Block_Spec.md](ReadOperand_Block_Spec.md), [FUPool_Block_Spec.md](FUPool_Block_Spec.md), [WriteBack_Block_Spec.md](WriteBack_Block_Spec.md); shared — [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md), [Scoreboard_Block_Spec.md](Scoreboard_Block_Spec.md); control-plane — [IEWControl_Block_Spec.md](IEWControl_Block_Spec.md) (`IQ_Block_Spec.md` and `MemDepUnit_Block_Spec.md` are sub-blocks inside IEW, not LSQ siblings)
 > **gem5 reference:** `src/cpu/o3/lsq.hh`, `src/cpu/o3/lsq.cc`, `src/cpu/o3/lsq_unit.hh`, `src/cpu/o3/lsq_unit.cc`
 > **External collaborators:** D-Cache, DTLB (memory subsystem), Commit (Control), IEW Control (squash/drain/retry), IQ/MemDepUnit (StoreSet training), WriteBack (Phase C result routing + in-flight tracking)
-> **ADRs:** [0007-iew-control-datapath-split.md](../changes/o3_execute/adr/0007-iew-control-datapath-split.md) — LSQ relocated as IEW datapath sibling (not a child); [0013-full-tlbi-controller.md](../changes/o3_execute/adr/0013-full-tlbi-controller.md) — full TLBI controller integration (`tlbi_inv` / `tlbi_sync_comp`)
+> **ADRs:** [0007-iew-control-datapath-split.md](../changes/o3_execute/adr/0007-iew-control-datapath-split.md) — LSQ relocated as IEW datapath sibling (not a child); [0013-full-tlbi-controller.md](../changes/o3_execute/adr/0013-full-tlbi-controller.md) — full TLBI controller integration (`tlbi_inv` / `tlbi_sync_comp`); [pyisa 0002 — Scope Boundary](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md) — LSQ consumes pyisa-computed `eff_addr` (from the FU `Result`, forwarded via WriteBack) + Instruction-object decode-scope metadata (`amo_op` / `opClass` / `size` / `fence_pred` / `fence_succ`) for memory operations; LSQ signals `fu_or_lsq_done_idx` to the IQ for instList lifecycle management (§1.10)
 
 The LSQ is the Phase B2 memory-access datapath block, a sibling of IEW, FUPool, ReadOperand, and WriteBack within the O3 Execution subsystem (ADR 0007). IEW is the control plane (Dispatch + IQ + MemDepUnit + IEW Control); the LSQ is a datapath sibling, not a child of IEW. It is instantiated **per thread** as a pair of circular SRAM buffers — the Load Queue (LQ) and the Store Queue (SQ) — and arbitrates the D-Cache/DTLB request/response ports. Loads execute speculatively and out-of-order; stores accumulate data at execute and write the D-Cache only at commit (in program order, serialized by `storeInFlight` under TSO).
+
+> **pyisa FU integration (ADR 0002 — pyisa Scope Boundary):** per [pyisa ADR 0002](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md), the LSQ consumes the effective address from the pyisa FU's `Result.eff_addr` (computed by the Mem cluster's `AddressCalcFU.compute()` in Phase B, extracted by `extract_results(result)`, and forwarded to the LSQ via WriteBack's `fu_complete_eff_addr` — see [FUPool_Block_Spec.md](FUPool_Block_Spec.md) §1.2). The LSQ does **not** recompute the EA. Decode-scope metadata required for memory operations is read directly from the pyisa **Instruction object** (carried on `fu_operand` / the execute request, NOT as separate Bits wires): `inst.amo_op` (AMO operation — ADD/SWAP/XOR from funct5), `inst.opClass` (distinguishes `LrOp` vs `ScOp` — `is_lr`/`is_sc`), `inst.size` (access size from funct3), `inst.fence_pred` / `inst.fence_succ` (FENCE predecessor/successor sets). `rs2` (the AMO/SC source operand data) is already present on `fu_operand` as a source-operand data value. The three-way classification of ADR 0002 places memory side effects (AMO RMW, LR/SC reservation, load/store, FENCE ordering) in this LSQ CL spec. The LSQ additionally signals `fu_or_lsq_done_idx` to the IQ (§1.10) so the IQ can release the instList entry once the memory-execute path is complete — this is for instList lifecycle only, NOT for `wakeDependents` (which remains via WriteBack → IQ `wb_wake_seqnum`, ADR 0009).
 
 ---
 
@@ -41,6 +43,10 @@ Called by the IQ when a memory instruction is issued (all register + MemDepUnit 
 | `execute_store` | `(inst, tid, sq_idx, eff_vaddr, size, store_data, flags)` | entry FSM == `Idle` && **any** `pending_exec_store[p] is None` | `pending_exec_store[StorePorts]` (per-port slot) | `@update_once`: DTLB req → (on paddr) write `state_sq_data`/`state_sq_eff_addr` at edge; run violation scan; AMO/SC set `canWB` |
 
 `lq_idx`/`sq_idx` are the dispatch-allocated entry indices (echoed back from the DynInst). `eff_vaddr` is the Phase-B effective (virtual) address. The LSQ does **not** compute the EA.
+
+> **`eff_vaddr` source — pyisa ADR 0002:** the effective address carried on `execute_load`/`execute_store` is the pyisa FU's `Result.eff_addr`, computed by the Mem cluster's `AddressCalcFU.compute()` in Phase B and forwarded to the LSQ via WriteBack's `fu_complete_eff_addr` (see [FUPool_Block_Spec.md](FUPool_Block_Spec.md) §1.2). Decode-scope metadata needed by the LSQ for AMO/LR/SC/FENCE (`inst.amo_op`, `inst.opClass`, `inst.size`, `inst.fence_pred`/`inst.fence_succ`) is read directly from the pyisa Instruction object carried on the `inst` argument (NOT as separate Bits wires — per ADR 0002's three-way classification). See §3.9 (AMO/SC), §3.12 (FENCE). `rs2` for AMO/SC is already present as a source-operand data value on the execute request.
+
+> **Squashed-issue flag (pyisa ADR 0002, lazy squash):** the IQ performs lazy squash detection at issue time (comparing `inst.seqNum` against the per-thread `squash_boundary[tid]` control signal). A memory instruction whose seqnum is younger than the boundary is issued with a `squashed=true` flag (carried in `flags`, or as a dedicated `squashed` arg alongside the existing tuple). On a squashed issue the LSQ bypasses the actual memory access entirely (§3.11) — it sends `fu_complete`/`execute_resp` to WriteBack with `squashed=true` (so WriteBack skips the PhysRegFile write but still calls `wakeDependents`) and `fu_or_lsq_done_idx` to the IQ (so the instList entry is released). This mirrors the FUPool squashed-bypass path ([FUPool_Block_Spec.md](FUPool_Block_Spec.md) §3.2).
 
 > **Multi-issue buffering (Issue 14):** `pending_exec_load`/`pending_exec_store` are **per-port arrays** indexed `[0..LoadPorts-1]` / `[0..StorePorts-1]` (not single-entry scalars), so the IQ may issue up to `LoadPorts`/`StorePorts` memory ops per cycle. The IQ routes each issue to the first free port slot; `rdy()` deasserts for the cycle after the first accept on each slot (the slot is occupied until consumed by `@update_once` then `@update_ff`). `up_once_load`/`up_once_store` iterate over all non-None slots and process them in parallel, subject to `DTLBPorts` (§7). When more execute requests arrive in the same cycle than `DTLBPorts`, the excess remain in `pending_exec_load[p]`/`pending_exec_store[p]` for the next cycle (per-port "consumed" bit gates re-issue). DTLB port arbitration is round-robin by port index within `@update_once` (issue 4.2). This matches the `LoadPorts=2`/`StorePorts=2` defaults (§7); for `Ports==1` the arrays degenerate to scalars.
 
@@ -139,6 +145,22 @@ Full TLBI controller integration in the baseline CL model (ADR 0013). The LSQ ma
 | `tlbi_sync_comp` | CallerIfcCL (LSQ → TLBI controller) | `(tid)` | asserted in `@update_once` when all stale entries for `tid` have `has_stale_translation=0` (re-translated or invalidated by squash) | — | — |
 
 > A separate TLBI controller block spec (peer) must define the matching `tlbi_inv`/`tlbi_sync_comp` peer interface, receive TLBI instructions from Commit (SFENCE.VMA, etc.), broadcast `tlbi_inv` to all per-thread LSQs, and wait for `tlbi_sync_comp` from all LSQs before signaling completion to Commit (ADR 0013). The TLBI controller is a small control block; its complexity is in the sync barrier logic, not in data paths. `tlbi_inv` is `CalleeIfcCL` (buffered, committed at `@update_ff`); `tlbi_sync_comp` is `CallerIfcCL` (asserted from `@update_once`).
+
+### 1.10 LSQ → IQ: `fu_or_lsq_done_idx` (NEW CallerIfcCL, completion-cycle — pyisa ADR 0002)
+
+**NEW interface** (per [pyisa ADR 0002](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md)). The LSQ calls the IQ's `fu_or_lsq_done_idx` method to signal that a memory instruction has finished the execute path (memory access complete for the normal path, or bypass done for the squashed path — §3.11). The IQ uses this to release the unified instList entry — the Instruction object reference is dropped and Python GC frees it. This is the **LSQ-side caller** of the IQ's CalleeIfcCL `fu_or_lsq_done_idx` (the FUPool-side caller is defined in [FUPool_Block_Spec.md](FUPool_Block_Spec.md) §1.9; the IQ-side CalleeIfcCL is defined in [IQ_Block_Spec.md](IQ_Block_Spec.md) §3.7).
+
+Sent AFTER the memory access completes (load, store, AMO, LR/SC): combinational same-cycle for forwarded loads / store execute / AMO execute / predicated-false / squashed-bypass; the D-Cache response cycle for async load / AMO-old-value completions. This signal is for **instList lifecycle management** — it is NOT for `wakeDependents` (that's still via WriteBack → IQ `wb_wake_seqnum`, ADR 0009). The two signals are distinct: `fu_or_lsq_done_idx` carries an `instList_idx` (direct indexed clear, no seqnum lookup); `wb_wake_seqnum` carries a seqnum (CAM key into the IQ's dependency graph).
+
+| Method (CallerIfcCL) | Args | Description |
+|----------------------|------|-------------|
+| `fu_or_lsq_done_idx` | `instList_idx: InstListIdxWidth` | LSQ signals that the instruction occupying `instList[cluster][instList_idx]` has finished the memory-execute path. The IQ clears the instList entry (drops the Instruction object reference → Python GC frees it) and recycles the IQ entry slot if no longer needed. Carries the **instList entry index** (sourced from the execute request, carried alongside `inst` from the IQ issue path), NOT a seqnum. Sent for BOTH normal completions AND squashed-bypass completions (§3.11) so squashed instructions' instList entries are also released — without this, squashed instructions would leak in instList since Commit no longer walks instList (pyisa ADR 0002). |
+
+> **Timing:** `fu_or_lsq_done_idx` is asserted in the SAME cycle as `execute_resp` (the completion cycle — see §1.4). It is a CallerIfcCL call dispatched in `@update_once` (Layer 4), consistent with the `execute_resp`/`ro_inst_executed` calls to WriteBack. For store writeback (§3.5) the done signal is sent at store-completion (D-Cache response), not at store execute.
+
+> **Identifier is `instList_idx`, not seqnum (pyisa ADR 0002):** no seqnum lookup is needed on the done path — direct indexed clear. This is distinct from `wb_wake_seqnum` (WriteBack → IQ), which carries a seqnum because WriteBack's role is to wake dependents (seqnum-keyed in the dependency graph); `fu_or_lsq_done_idx`'s role is only instList entry release. The LSQ sources `instList_idx` from the execute request (carried alongside `inst` from the IQ issue path).
+
+> **Sent for squashed-bypass completions too:** when a squashed memory instruction bypasses the actual memory access in the LSQ (§3.11, mirroring the FUPool squashed-bypass path of [FUPool_Block_Spec.md](FUPool_Block_Spec.md) §3.2), the LSQ still sends `fu_or_lsq_done_idx` so the instList entry is released. The `squashed=true` flag on the execute request tells the LSQ to skip the memory access but still signal done. This prevents squashed instructions from leaking in instList (Commit no longer walks instList — Commit operates on the ROB).
 
 ---
 
@@ -857,11 +879,91 @@ A second violation detected on the same thread before `violation_ack` is **dropp
 - **AMO dual response:** combinational `execute_resp(is_load=0)` at execute (address computed, issued to D-Cache) **plus** an asynchronous `execute_resp(is_load=1)` carrying the old memory value when the D-Cache completes the atomic.
 - AMOs/SCs are squash-immune (`canWB==1` survives squash); no forwarding from AMO SQ entries.
 
+> **AMO metadata consumption (pyisa ADR 0002):** for AMO instructions the LSQ consumes the effective address from the pyisa FU's `Result.eff_addr` (forwarded via WriteBack's `fu_complete_eff_addr`, §1.2) and reads the following decode-scope fields directly from the pyisa **Instruction object** (NOT as separate Bits wires — ADR 0002 three-way classification):
+> - `inst.amo_op` — the AMO operation (ADD/SWAP/XOR/AND/OR/MIN/MAX/MINU/MAXU from funct5). Decode-scope metadata.
+> - `inst.size` — access size in bytes (from funct3). Decode-scope metadata.
+> - `rs2` — the AMO source operand data value. Already present on `fu_operand` as a source-operand data value (NOT re-read from the Instruction object).
+>
+> The LSQ performs the memory read-modify-write using `eff_addr` + `inst.amo_op` + `inst.size` + `rs2`. The `eff_addr` is operand-dependent (pyisa `compute()` produces it); `amo_op`/`size` are encoding-derivable (decode produces them on the Instruction object); `rs2` is a source-operand data value. This matches the ADR 0002 placement of the AMO RMW side effect in this LSQ CL spec.
+
+> **LR/SC metadata consumption (pyisa ADR 0002):** for LR/SC instructions the LSQ consumes `eff_addr` from the pyisa `Result` (forwarded via WriteBack) and reads the following decode-scope fields from the Instruction object:
+> - `inst.opClass` — distinguishes `LrOp` (LR) from `ScOp` (SC); the LSQ derives `is_lr`/`is_sc` from it. Decode-scope metadata.
+> - `inst.size` — access size in bytes (from funct3). Decode-scope metadata.
+>
+> Behavior:
+> - **LR:** set the LL reservation at `eff_addr` (`reservation_valid[tid]=1`, `reservation_addr[tid]=eff_addr`). The load portion proceeds through the normal load path (§3.3).
+> - **SC:** check the reservation combinationally; if reserved, write `rs2` (source operand data value on `fu_operand`) to `eff_addr` via the normal store writeback path (§3.5) and clear the reservation; if not reserved, fail with a 1-cycle `WritebackEvent` carrying the failure result (existing SC-failure path). The `is_sc` flag (already captured at `insert_store`) drives the §3.5 SC-reservation check.
+>
+> The reservation set/clear is a side effect placed in this LSQ CL spec per ADR 0002; the `eff_addr` it operates on is the pyisa-computed value, not recomputed locally.
+
 ### 3.10 Strictly-Ordered / Predicated-False / Prefetch Loads
 
 - **Predicated-false load** (`memAccPredicate=0`): bypass DTLB/CAM/D-Cache; `execute_resp` combinational same cycle with zero result.
 - **Strictly-ordered load** not at LQ/ROB commit head: `eff_addr_valid` cleared (C++ `lsq_unit.cc:1361`; Issue 9 — staged via `next_lq_eff_addr_valid[lq_idx]=0` in `@update_once`), load rescheduled until it reaches the head. Downstream CAMs/snoops skip `eff_addr_valid=0` entries (§2.1 transition table), so the rescheduled load is invisible to violation/forwarding scans until re-issued.
 - **Data-prefetch load:** skips SQ CAM scan, still accesses D-Cache.
+
+### 3.11 Squashed Bypass (pyisa ADR 0002, lazy squash at issue time)
+
+**Description:** When the IQ issues a memory instruction with the `squashed=true` flag (lazy squash detection at issue time — the IQ compared `inst.seqNum` against the per-thread `squash_boundary[tid]` control signal and found the instruction younger than the boundary), the LSQ **skips the actual memory access entirely** and short-circuits to completion signaling. This mirrors the FUPool squashed-bypass path ([FUPool_Block_Spec.md](FUPool_Block_Spec.md) §3.2): squashed instructions never perform their side effect, but they still propagate completion so the wakeup chain does not deadlock and the instList entry is released.
+
+**Trigger:** `execute_load` / `execute_store` CalleeIfcCL with `squashed=true` in the request flags (§1.2 squashed-issue flag note). Entry FSM == `Idle`.
+
+**Behavior on a squashed issue:**
+- **SKIP** DTLB translation, SQ CAM forward, D-Cache request, AMO RMW, LR reservation set, SC reservation check, violation scan — no memory access of any kind executes.
+- **SKIP** any `state_*` mutation that would mark the entry as having executed memory (`eff_addr_valid` stays 0, `canWB` is NOT set, `data` is NOT captured, no `dcache_req`/`dtlb_req` issued). The LQ/SQ entry is freed by the normal squash walk (§3.8) — the bypass does not keep it alive as an executed entry.
+- **SEND** `execute_resp` (§1.4) to WriteBack with `squashed=true` (carried in `fault`/`flags` or a dedicated `squashed` arg on `execute_resp`, matching the WriteBack `fu_complete_squashed` semantics of [WriteBack_Block_Spec.md](WriteBack_Block_Spec.md) §1.1). WriteBack uses this to skip the PhysRegFile write + Scoreboard set + ROB update while **still** calling `wakeDependents` (propagating wakeup to dependents, who may themselves be squashed and bypassed — the wakeup chain must complete to avoid `wbOutstanding` leak and deadlock, per pyisa ADR 0002).
+- **SEND** `fu_or_lsq_done_idx` (§1.10) to the IQ with the instruction's `instList_idx`, so the IQ releases the instList entry (drops the Instruction object reference → Python GC frees it). Without this, squashed instructions would leak in instList since Commit no longer walks instList (pyisa ADR 0002).
+
+**Pseudo-code** (inserted at the top of `up_once_load` / `up_once_store`, before the predicated-false fast path):
+```
+def up_once_load():
+    if pending_exec_load is None: return
+    (inst, tid, lq_idx, vaddr, size, flags, squashed) = pending_exec_load
+    if squashed:
+        # Squashed bypass: skip all memory access, signal completion.
+        execute_resp(inst.seqnum, tid, is_load=1, fault=NoFault,
+                     result=0, forwarding_valid=0, squashed=True)   # → WriteBack
+        fu_or_lsq_done_idx(inst.instList_idx)                       # → IQ (instList release)
+        next_lq_fsm[lq_idx] = Complete                              # freed by §3.8 squash walk
+        pending_exec_load = None
+        return
+    # ... normal load path (predicated-false check, Stage A/B/C) ...
+
+def up_once_store():
+    if pending_exec_store is None: return
+    (inst, tid, sq_idx, vaddr, size, data, flags, squashed) = pending_exec_store
+    if squashed:
+        # Squashed bypass: skip EA capture / data capture / violation scan / canWB set.
+        execute_resp(inst.seqnum, tid, is_load=0, fault=NoFault,
+                     result=0, forwarding_valid=0, squashed=True)   # → WriteBack
+        fu_or_lsq_done_idx(inst.instList_idx)                       # → IQ (instList release)
+        # NOTE: canWB is NOT set — AMO/SC squash-immunity (§3.9) does NOT apply
+        #   to the squashed-bypass path; a squashed AMO/SC executes no memory
+        #   side effect, so it must NOT survive the squash walk. The entry is
+        #   freed by §3.8 (canWB==0 → invalidated).
+        pending_exec_store = None
+        return
+    # ... normal store path (Stage A/B/C) ...
+```
+
+> **`canWB` invariant on squashed bypass:** the §3.9 statement "AMOs/SCs are squash-immune (`canWB==1` survives squash)" applies only to AMO/SC instructions that **actually executed** (reached Stage B and set `canWB=1` before the squash boundary was established). A squashed-bypass AMO/SC never reaches Stage B, never sets `canWB`, and is therefore invalidated by the §3.8 squash walk like any other uncommitted entry. This prevents a squashed AMO/SC from leaking a phantom D-Cache writeback.
+
+> **Timing:** the squashed bypass is combinational (same cycle as `execute_load`/`execute_store` accept) — `execute_resp` and `fu_or_lsq_done_idx` fire from `@update_once` in the same cycle the request was buffered. This matches the FUPool 1-cycle / squashed-bypass completion timing.
+
+### 3.12 FENCE Ordering (pyisa ADR 0002)
+
+**Description:** FENCE (and FENCE.I) instructions enforce memory ordering. Per [pyisa ADR 0002](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md), the FENCE predecessor/successor sets are encoding-derivable (decode-scope) fields on the pyisa Instruction object — `compute()` does not produce them. The LSQ (or MemDepUnit, depending on where ordering is enforced — see [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md)) reads them directly from the Instruction object.
+
+**Metadata consumed from the Instruction object:**
+- `inst.fence_pred` — predecessor set (which prior memory ops must complete before this FENCE). Decode-scope, from the immediate field.
+- `inst.fence_succ` — successor set (which subsequent memory ops must wait until after this FENCE). Decode-scope, from the immediate field.
+
+**Ordering enforcement (side effect, per ADR 0002 three-way classification):**
+- The FENCE acts as a barrier: prior memory operations in the `fence_pred` set must be drained (stores written back to the D-Cache, loads completed) before the FENCE retires; subsequent memory operations in the `fence_succ` set must not issue past the FENCE until it retires.
+- The `has_stores_to_wb[tid]` commit gate (§1.4 Barrier-LSQ interaction, Issue 12) is the existing mechanism that drains prior stores before a barrier retires — the FENCE reuses it. The IQ/MemDepUnit serializes younger `fence_succ` memory ops behind the FENCE via the dependency graph.
+- FENCE performs no D-Cache access and carries no data; its `execute_resp` is combinational (the FUPool's no-op fallback per ADR 0002 consequences) and `fu_or_lsq_done_idx` (§1.10) is sent to release the instList entry.
+
+> **FENCE vs. AMO/LR/SC metadata source:** all three (AMO, LR/SC, FENCE) read decode-scope metadata from the pyisa Instruction object per ADR 0002 — none of `amo_op`/`opClass`/`size`/`fence_pred`/`fence_succ` are produced by `compute()` or carried as separate Bits wires. Only the operand-dependent `eff_addr` (for AMO/LR/SC) comes from the `Result`. FENCE has no `eff_addr` (no memory access).
 
 ---
 
@@ -876,6 +978,7 @@ A second violation detected on the same thread before `violation_ack` is **dropp
 | Store execute (EA + data capture) | 0 cycles (combinational) | D-Cache not accessed |
 | AMO execute (address compute) | 0 cycles (combinational) + async old-value response | Second `execute_resp` after D-Cache atomic |
 | Predicated-false load | 0 cycles (combinational) | No D-Cache access |
+| Squashed bypass (load/store/AMO/SC) | 0 cycles (combinational) | §3.11 — `squashed=true` issue skips all memory access; `execute_resp`+`fu_or_lsq_done_idx` same cycle. Mirrors FUPool squashed-bypass timing |
 | SC failure → writeback event | 1 cycle | `curTick+1` WritebackEvent |
 
 ### 4.2 Interface Handshake Latencies

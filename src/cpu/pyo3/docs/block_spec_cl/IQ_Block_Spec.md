@@ -7,7 +7,7 @@
 > **Sibling specs (shared resources):** [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md), [Scoreboard_Block_Spec.md](Scoreboard_Block_Spec.md)
 > **Child specs:** [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md)
 > **gem5 reference:** `src/cpu/o3/inst_queue.hh`, `src/cpu/o3/inst_queue.cc`, `src/cpu/o3/dep_graph.hh`
-> **ADRs:** [0002](../changes/o3_execute/adr/0002-fupool-registered-completion.md) (N+opLatency), [0007](../changes/o3_execute/adr/0007-iew-control-datapath-split.md) (IEW control/datapath split), [0008](../changes/o3_execute/adr/0008-separated-iq-fu-clusters.md) (separated IQ+FU clusters), [0009](../changes/o3_execute/adr/0009-fupool-completion-via-writeback.md) (FUPool completion via WriteBack)
+> **ADRs:** [0002](../changes/o3_execute/adr/0002-fupool-registered-completion.md) (N+opLatency), [0007](../changes/o3_execute/adr/0007-iew-control-datapath-split.md) (IEW control/datapath split), [0008](../changes/o3_execute/adr/0008-separated-iq-fu-clusters.md) (separated IQ+FU clusters), [0009](../changes/o3_execute/adr/0009-fupool-completion-via-writeback.md) (FUPool completion via WriteBack), [pyisa 0002](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md) (pyisa scope boundary — unified instList, lazy squash, no CAM, FU/LSQ done signal)
 
 ---
 
@@ -15,9 +15,11 @@
 
 The **IQ (Instruction Queue)** is the scheduling engine of the O3 out-of-order core. It is a **control-plane block**, a child of IEW, and a sibling of Dispatch and IEW Control (per [ADR 0007](../changes/o3_execute/adr/0007-iew-control-datapath-split.md)). It sits between Dispatch and Execute (ReadOperand → FUPool/LSQ → WriteBack). Every renamed instruction enters the IQ, which tracks register and memory dependencies, wakes consumers when producers complete, selects the oldest ready instructions subject to functional-unit availability, and issues them to ReadOperand (Phase A hand-off).
 
-Per [ADR 0008](../changes/o3_execute/adr/0008-separated-iq-fu-clusters.md), the IQ is **no longer a single unified structure**. It is partitioned into **5 separated cluster IQs** — `IntIQ`, `FloatIQ`, `BranchIQ`, `VectorIQ`, `MemIQ` — each with its own dependency graph, ready queues, regScoreboard shadow, per-thread instList, and dedicated FUs. A **cross-queue age arbiter** (§4.4, §5.5) selects the globally-oldest across all 5 cluster IQs up to `IssueWidth` per cycle, replacing gem5's global `listOrder`. The `claimed[NumFUs]` mask (round-1 addition) is **removed** — each cluster independently allocates its own FUs, so there is no same-cycle same-op-class contention across clusters.
+Per [ADR 0008](../changes/o3_execute/adr/0008-separated-iq-fu-clusters.md), the IQ is **no longer a single unified structure**. It is partitioned into **5 separated cluster IQs** — `IntIQ`, `FloatIQ`, `BranchIQ`, `VectorIQ`, `MemIQ` — each with its own dependency graph, ready queues, regScoreboard shadow, **unified per-cluster instList** (pyisa ADR 0002 — shared across threads, not per-thread), and dedicated FUs. A **cross-queue age arbiter** (§4.4, §5.5) selects the globally-oldest across all 5 cluster IQs up to `IssueWidth` per cycle, replacing gem5's global `listOrder`. The `claimed[NumFUs]` mask (round-1 addition) is **removed** — each cluster independently allocates its own FUs, so there is no same-cycle same-op-class contention across clusters.
 
 Per [ADR 0009](../changes/o3_execute/adr/0009-fupool-completion-via-writeback.md), the IQ **no longer receives `fu_complete_*` directly from the FUPool**. FU completion routes FUPool → WriteBack → IQ: WriteBack processes the completion (writes PhysRegFile, sets Scoreboard, updates ROB) and signals the IQ via **`wb_wake_seqnum`** (a seqnum, one per completed producer). The IQ reuses its existing seqnum→entry CAM + dependency-graph consumer-chain walk for `wakeDependents`. **Seqnum is the identifier** — no `iq_idx` is stored in the FUPool (R2-C3 resolution).
+
+Per [pyisa ADR 0002](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md) (pyisa FU integration grilling), the IQ architecture is further refined: (1) the per-cluster `instList` is **unified across threads** (exists only to keep Instruction objects alive for the FU/LSQ execute path — Dispatch → FU/LSQ completion, NOT until Commit); (2) **Commit walks the ROB, not instList** — no `commit_seqnum[tid]` input to the IQ for instList cleanup; (3) a new **`fu_or_lsq_done_idx`** interface (FU/LSQ → IQ) signals completion and releases the instList entry; (4) **lazy squash** — the IQ stores `squash_boundary[tid]` and detects squashed instructions at issue time (no instList walk); (5) per-cluster arbitration uses an **N×N age matrix** (replaces seqnum-based age comparison); (6) the dependency graph is a **direct-indexed forwarding network** (`dependGraph[phys_reg_flatIndex]`), NOT a traditional CAM. See §2.5 for details.
 
 This is a **CL (cycle-level) PyMTL3 model** specification. The model is cycle-accurate but uses Python-level data structures (deques, dicts) for state. It is structured to be **hardware-implementation friendly**: per-cluster dependency graphs map to producer SRAM + consumer CAM/linked-list; per-cluster ready queues map to age-ordered priority encoders; the cross-queue age arbiter is a 5-way age compare (manageable depth).
 
@@ -27,7 +29,7 @@ This is a **CL (cycle-level) PyMTL3 model** specification. The model is cycle-ac
 
 ---
 
-## 2. Architectural Context (ADR 0008 + ADR 0009)
+## 2. Architectural Context (ADR 0008 + ADR 0009 + pyisa ADR 0002)
 
 ### 2.1 Five Separated Cluster IQs (ADR 0008)
 
@@ -81,6 +83,26 @@ FUPool ──(fu_complete_valid + seqnum + result_data[MaxDestRegs])──→ Wr
 
 The round-1 `claimed[NumFUs]` combinational mask (used in the unified IQ to ensure same-cycle same-op-class allocations get distinct FUs) is **removed**. With 5 separated clusters, each cluster allocates from its own dedicated FUPool; there is no same-cycle same-op-class contention across clusters. Within a cluster, multi-issue same-op-class allocations are still possible (e.g., two IntAlu in one cycle) and are handled by that cluster's FUPool via its own internal `claimed[]`-equivalent mechanism (see [FUPool_Block_Spec.md](FUPool_Block_Spec.md)); the IQ parent does not maintain a global mask.
 
+### 2.5 pyisa FU Integration Refinements (pyisa ADR 0002)
+
+The pyisa FU integration grilling (pyisa ADR 0002, "Scope Boundary") refines the IQ architecture in six ways. These are **additive to ADR 0008/0009** (per-cluster + WriteBack-routed completion still hold); they change the instList lifetime, squash mechanism, intra-cluster arbitration, and dependency-graph naming.
+
+**2.5.1 Unified instList (not per-thread).** The per-cluster `instList` is a **single shared list per cluster IQ** (NOT `instList[cluster][MaxThreads]`). It exists ONLY to support FU/LSQ execution — keeping Instruction objects alive while they flow through the execute path. **Object lifetime: Dispatch → FU/LSQ completion** (NOT until Commit). Threads' instructions interleave in insertion order; per-thread separation is the ROB's job, not instList's. The instList entry is released when FU/LSQ signals done via `fu_or_lsq_done_idx` (§3.7).
+
+**2.5.2 No commit walk through instList.** Commit operates on the **ROB** (separate structure), not instList. The IQ **no longer receives `commit_seqnum[tid]`** for instList cleanup. The `commit` signal from Commit to IQ is removed; only `scheduleNonSpec` (releasing non-speculative instructions) and `violation` (StoreSet training) remain on the Commit→IQ interface (§3.6). instList cleanup is now done by `fu_or_lsq_done_idx` (§3.7) when FU/LSQ signals completion.
+
+**2.5.3 FU/LSQ done signal (`fu_or_lsq_done_idx`).** A NEW CalleeIfcCL interface from FU/LSQ → IQ carries `instList_idx` (the instList entry index, NOT a seqnum). FU or LSQ signals completion after compute/memory access → IQ clears the corresponding instList entry → reference dropped → Python GC frees the object. This replaces the instList cleanup previously done by the commit walk. Sent for BOTH normal completions AND squashed-bypass completions (so squashed instructions' instList entries are also released).
+
+**2.5.4 Lazy squash (issue-time detection, no walk).** On a squash signal from ROB (`bc_iew_squash[tid]`, §3.9), the IQ stores `squash_boundary[tid]` (per-thread). It does NOT walk instList or clear entries. At issue time, the IQ reads `inst.tid` + `inst.seqNum` from the Instruction object and compares against `squash_boundary[inst.tid]`. If squashed, it marks the instruction with a `squashed=true` flag on the issued bundle (the `issue_req` to ReadOperand). The `squashed=true` flag tells FUPool to bypass compute (see FUPool spec). This replaces the prior `doSquash(tid)` instList-tail walk.
+
+**2.5.5 N×N age matrix (per-cluster, replaces seqnum-based arbitration).** Per-cluster arbitration uses an **N×N age matrix** updated at allocation (the newest entry sets its row younger than all existing entries). This replaces seqnum-based age comparison for **intra-cluster** arbitration. **Cross-cluster** arbitration still uses the cross-queue age arbiter (5-way compare, §4.4) — unchanged.
+
+**2.5.6 No CAM (direct-indexed dependency graph).** The per-cluster `dependGraph[phys_reg_flatIndex]` is a **direct-indexed forwarding network**, NOT a traditional CAM. Writeback (via `wb_wake_seqnum` → seqnum CAM → cluster routing → `wakeDependents`) directly looks up `dependGraph[dest_reg.flatIndex()]` to wake dependents — O(1) lookup, no associative search. The existing `regScoreboard[phys_reg_flatIndex]` is the per-reg ready bit. (The shared seqnum CAM in §4.8 is for routing `wb_wake_seqnum` to the producing cluster — a different concern from the dependency-graph lookup, which is direct-indexed by phys reg.)
+
+> **seqnum usage in IQ (minimal, per pyisa ADR 0002):** seqnum is read from the Instruction object (NOT a separate seqnum field in the IQ entry). It is used ONLY for: (1) the issue-time squash check (compare `inst.seqNum` against `squash_boundary[inst.tid]`), and (2) the `nonSpecInsts` key. **No commit walk through instList** — Commit operates on the ROB.
+
+> **dispatch_to_iq bundle (per pyisa ADR 0002):** the dispatch bundle carries ONLY the Instruction object reference (no `tid`/`seqnum`/`op_class` Bits wires — the IQ reads these from the object at insert time). The `src_ready[]` snapshot from Rename is still carried alongside (it is a control-plane signal, not instruction metadata). In CL simulation, the Instruction object is a Python reference. In RTL, these decoded fields would be micro-op bits.
+
 ---
 
 ## 3. Interfaces and Signals
@@ -90,6 +112,8 @@ All inter-block interfaces are **method-based CL interfaces** (`CalleeIfcCL` = r
 ### 3.1 IEW Dispatch → IQ (CalleeIfcCL, dispatch-cycle)
 
 Dispatch calls these methods to insert renamed instructions. Up to `MaxWidth` instructions per cycle; each insert is a separate call. The IQ parent routes each insert to the correct cluster IQ by op-class (§5.1). Methods buffer into `pending_insert_*` (Layer 1), committed by `@update_ff`.
+
+> **dispatch_to_iq bundle (pyisa ADR 0002):** the dispatch bundle carries ONLY the Instruction object reference (no `tid`/`seqnum`/`op_class` Bits wires — the IQ reads these from the object at insert time). The `src_ready[]` snapshot from Rename is still carried alongside (it is a control-plane signal, not instruction metadata). In CL simulation, the Instruction object is a Python reference; in RTL, these decoded fields would be micro-op bits.
 
 | Method (CalleeIfcCL) | Args | Description |
 |----------------------|------|-------------|
@@ -135,7 +159,7 @@ Per ADR 0007, the issued bundle now goes to **ReadOperand** (Phase A owner), not
 
 | Method (CallerIfcCL) | Args | Description |
 |----------------------|------|-------------|
-| `issue_req` | `valid[IssueWidth]: bool, insts[IssueWidth]: DynInst, size: log2(IssueWidth+1)` | Issue up to `IssueWidth` instructions this cycle. Each `inst` carries its allocated `fu_idx` (from its cluster's FUPool) and `cluster_id`. |
+| `issue_req` | `valid[IssueWidth]: bool, insts[IssueWidth]: DynInst, squashed[IssueWidth]: bool, size: log2(IssueWidth+1)` | Issue up to `IssueWidth` instructions this cycle. Each `inst` carries its allocated `fu_idx` (from its cluster's FUPool) and `cluster_id`. The `squashed[i]` flag (pyisa ADR 0002) is set when `inst.seqNum > squash_boundary[inst.tid]` — tells ReadOperand/FUPool to bypass compute but still signal `fu_or_lsq_done_idx` (§3.7). |
 | `issue_req.rdy()` | — | ReadOperand-side flow control (typically `True`; ReadOperand accepts full issue width). |
 
 ### 3.5 IQ → FUPool (per-cluster): allocation + free + squash (CallerIfcCL, issue-cycle, combinational)
@@ -156,13 +180,27 @@ FU allocation is **combinational and same-cycle**, and **per-cluster** (ADR 0008
 
 ### 3.6 Commit → IQ (CalleeIfcCL, commit-cycle, delayed by `commitToIEWDelay`)
 
+> **No commit walk through instList (pyisa ADR 0002):** Commit walks the **ROB** (a separate structure), not instList. The IQ **does not receive `commit_seqnum[tid]`** for instList cleanup. The previous `commit(seqnum, tid)` method that freed `instList[tid]` entries is **removed**. instList entries are now released by the FU/LSQ done signal `fu_or_lsq_done_idx` (§3.7) when FU/LSQ signals completion. The Commit→IQ interface carries only `scheduleNonSpec` (releasing non-speculative instructions) and `violation` (StoreSet training).
+
 | Method (CalleeIfcCL) | Args | Description |
 |----------------------|------|-------------|
-| `commit` | `seqnum: SeqNumWidth, tid: ThreadIdWidth` | Free `instList[tid]` entries (per-cluster) with `seqNum ≤ seqnum`. Broadcast to all 5 clusters; each cluster frees its own `instList[tid]` entries, recycles IQ entry slots (C4 fix, §5.9), and clears seqnum CAM entries. Also pops matching `state_instsToExecute` entries. |
 | `scheduleNonSpec` | `seqnum: SeqNumWidth, tid: ThreadIdWidth` | Release the non-speculative instruction at `seqnum`: set `can_issue`, evaluate readiness, enqueue or notify MemDepUnit. CAM seqnum → route to cluster. |
 | `violation` | `store: DynInst, load: DynInst` | Extract `(store.seqNum, store.pc, load.seqNum, load.pc)` and forward to `memDepUnit[tid].violation(store.seqNum, store.pc, load.seqNum, load.pc)` to train StoreSet predictor. (H1/L9: explicit field bundle per MDU spec §1.1 — no `DynInst` pass-through to MDU.) |
 
-### 3.7 Execute/LSQ → IQ: Replay (CalleeIfcCL) — round-2 C5 fix
+### 3.7 FU/LSQ → IQ: `fu_or_lsq_done_idx` (CalleeIfcCL, completion-cycle) — pyisa ADR 0002
+
+NEW interface (pyisa ADR 0002). Replaces the instList cleanup previously done by the Commit→IQ `commit` walk (§3.6). FU or LSQ signals completion after compute/memory access → the IQ clears the corresponding instList entry → the Instruction object reference is dropped → Python GC frees the object. Sent for BOTH normal completions AND squashed-bypass completions (so squashed instructions' instList entries are also released).
+
+| Method (CalleeIfcCL) | Args | Description |
+|----------------------|------|-------------|
+| `fu_or_lsq_done_idx` | `instList_idx: InstListIdxWidth` | FU or LSQ signals that the instruction occupying `instList[cluster][instList_idx]` has finished the execute path (compute done for FU, or memory access done for LSQ). The IQ clears `state_instList[cluster][instList_idx]` (drops the Instruction object reference), recycles the IQ entry slot if `inIQ == 0` (non-mem) and the seqnum CAM entry is no longer needed, and updates `state_clusterFreeEntries[c]` / `state_freeEntries` / `state_count[c][tid]`. Carries the **instList entry index**, NOT a seqnum (the FU/LSQ already holds the index from issue). |
+| `fu_or_lsq_done_idx.rdy()` | — | Always `True` (the IQ always accepts done signals, buffering into `pending_done_idx[]` if needed). |
+
+> **Identifier is `instList_idx`, not seqnum (pyisa ADR 0002):** the FU/LSQ received the instList index at issue time (carried on the `issue_req` bundle / iq_to_exec register). No seqnum lookup is needed on the done path — direct indexed clear. This is distinct from `wb_wake_seqnum` (§3.2), which carries a seqnum because WriteBack's role is to wake dependents (seqnum-keyed in the dep graph); `fu_or_lsq_done_idx`'s role is only instList entry release.
+
+> **Sent for squashed-bypass completions too:** when a squashed instruction bypasses compute in the FUPool (per pyisa ADR 0002's FU-bypass mechanism), the FUPool still sends `fu_or_lsq_done_idx` so the instList entry is released. Without this, squashed instructions would leak in instList until... never (Commit no longer walks instList). The `squashed=true` flag on the issued bundle tells FUPool to skip `compute()` but still signal done.
+
+### 3.8 Execute/LSQ → IQ: Replay (CalleeIfcCL) — round-2 C5 fix
 
 These CalleeIfcCL methods (described behaviorally in §5.8) are invoked by Execute/LSQ for memory replay paths. They buffer into `pending_replay_*` (Layer 1) and are applied in `@update_ff` (Layer 5). `rdy()` is always `True` — the IQ always accepts replay requests, buffering them.
 
@@ -176,15 +214,15 @@ These CalleeIfcCL methods (described behaviorally in §5.8) are invoked by Execu
 | `deferMemInst` | `inst: DynInst` | TLB walk in progress: push to `state_deferredMemInsts[cluster]`. |
 | `translationCompleted` | — | Drain `state_deferredMemInsts[*]` via `addReadyMemInst`. (CL modeling choice: in C++ `translationCompleted` is a DynInst predicate; the CL model exposes it as an IQ CalleeIfcCL — LSQ notifies the IQ that deferred insts' translations are done.) |
 
-### 3.8 Backward Bus → IQ (combinational / delayed)
+### 3.9 Backward Bus → IQ (combinational / delayed)
 
 | Signal | Width | Source | Description |
 |--------|-------|--------|-------------|
-| `bc_iew_squash[tid]` | MaxThreads | Commit | Squash thread; trigger `doSquash(tid)`. Delayed by `commitToIEWDelay`. Broadcast to all clusters. |
-| `bc_done_seqnum[tid]` | SeqNumWidth | Commit | Squash point seqnum. |
+| `bc_iew_squash[tid]` | MaxThreads | Commit | Squash thread. **Lazy squash (pyisa ADR 0002):** the IQ stores `squash_boundary[tid] = bc_done_seqnum[tid]` (per-thread) and does NOT walk instList or clear entries. Squashed instructions are detected at issue time by comparing `inst.seqNum` against `squash_boundary[inst.tid]` (§5.5). Delayed by `commitToIEWDelay`. Broadcast to all clusters. |
+| `bc_done_seqnum[tid]` | SeqNumWidth | Commit | Squash point seqnum — stored into `squash_boundary[tid]` (pyisa ADR 0002). |
 | `bc_serialize_after_active[tid]` | MaxThreads | Commit | Hold younger instructions of `tid` from issuing (gate `can_issue` in select). |
 
-### 3.9 IQ → Backward Bus (registered)
+### 3.10 IQ → Backward Bus (registered)
 
 | Signal | Width | Description |
 |--------|-------|-------------|
@@ -194,7 +232,7 @@ These CalleeIfcCL methods (described behaviorally in §5.8) are invoked by Execu
 | `iq_has_ready` | 1 | Any cluster's ready queue non-empty OR any IQ entry with all `src_ready` set and `can_issue` set (regardless of `broadcast_wakeup_pending`, Issue 12 / round-2 C12 option 1). Not gated by serialize/broadcast. |
 | `iq_fatal_error` | 1 | Asserted on double-produce / consumer-pool exhaustion / qualifier `11`. Latched; cleared only on reset. [Issue 19] |
 
-### 3.10 IQ ↔ Scoreboard (dispatch-time only)
+### 3.11 IQ ↔ Scoreboard (dispatch-time only)
 
 | Signal | Width | Description |
 |--------|-------|-------------|
@@ -212,9 +250,9 @@ All `state_*` variables are committed by `@update_ff` and read by `@update_once`
 
 **Per-cluster scoping (ADR 0008):** unless noted, each data structure below is **replicated per cluster** (`state_*[cluster]`). The IQ parent holds the cross-cluster coordination structures (cross-queue arbiter state §4.4, shared seqnum CAM §4.8, global counters §4.9).
 
-### 4.1 Per-Cluster Dependency Graph (producer SRAM + consumer CAM/linked-list)
+### 4.1 Per-Cluster Dependency Graph (direct-indexed forwarding network, pyisa ADR 0002)
 
-Each cluster has its own dependency graph. The head array is indexed by physical register flat index; only entries for regs touched by that cluster's instructions are populated.
+Each cluster has its own dependency graph. The head array is **direct-indexed by physical register flat index** — this is a **direct-indexed forwarding network, NOT a traditional CAM** (pyisa ADR 0002, §2.5.6). Writeback (via `wb_wake_seqnum` → seqnum CAM → cluster routing → `wakeDependents`) directly looks up `state_dependGraph[c][dest_reg.flatIndex()]` to wake dependents — **O(1) lookup, no associative search**. Only entries for regs touched by that cluster's instructions are populated.
 
 ```
 state_dependGraph[cluster][NumPhysRegs]:     # head array, SRAM-indexed by phys reg flat index
@@ -248,13 +286,17 @@ Initialized to `0` (all busy) at reset. Set `0` at `addToProducers`; set `1` at 
 
 Each cluster has per-op-class ready queues (scoped to that cluster's op-classes) plus a cluster-level age-ordered list (the cluster's "oldest" exposed to the cross-queue arbiter).
 
+> **N×N age matrix for intra-cluster arbitration (pyisa ADR 0002, §2.5.5):** per-cluster arbitration uses an **N×N age matrix** (where N = `ClusterIQSize`), updated at allocation: the newest entry sets its row younger than all existing entries. This **replaces seqnum-based age comparison** for intra-cluster arbitration (the ready queues are still age-ordered, but the ordering is maintained via the age matrix rather than seqnum compares). Cross-cluster arbitration still uses the cross-queue age arbiter (5-way compare, §4.4) — unchanged. In HW, the N×N matrix is feasible for `ClusterIQSize ≤ 64` (4096 bits per cluster); for larger clusters, a comparator tree over the age matrix rows is used.
+
 ```
 state_readyInsts[cluster][Num_OpClasses_In_Cluster] : deque<DynInstPtr>   # age-ordered (oldest front), min seqNum
+state_ageMatrix[cluster][ClusterIQSize][ClusterIQSize] : 1                # N×N age matrix (pyisa ADR 0002);
+                                                                          # ageMatrix[c][i][j]=1 means entry i older than j
 state_listOrder[cluster] : sorted list of {op_class, oldest_seqnum}        # cluster-level age across the cluster's op-classes
 state_queueOnList[cluster][Num_OpClasses_In_Cluster] : 1
 ```
 
-In HW: each `readyInsts[cluster][op_class]` is an age-ordered CAM with a min-comparator tree (depth `log2(ClusterIQSize)`). `listOrder[cluster]` is a comparator tree across that cluster's valid op-class heads (depth `log2(Num_OpClasses_In_Cluster)`). The cross-queue age arbiter (§4.4) compares the 5 clusters' `listOrder` heads.
+In HW: each `readyInsts[cluster][op_class]` is an age-ordered CAM with a min-comparator tree (depth `log2(ClusterIQSize)`), OR — per pyisa ADR 0002 — the per-cluster N×N age matrix directly encodes relative age (no seqnum compare needed intra-cluster). `listOrder[cluster]` is a comparator tree across that cluster's valid op-class heads (depth `log2(Num_OpClasses_In_Cluster)`). The cross-queue age arbiter (§4.4) compares the 5 clusters' `listOrder` heads.
 
 > **`update_listOrder(cluster, op_class, seqnum?)` semantics (round-2 C16):**
 > - On `push_oldest` (new inst to a cluster's ready queue): if the queue was empty, insert `{op_class, seqnum}` into `state_listOrder[cluster]` at the position maintaining oldest-first ordering (by `oldest_seqnum`); set `state_queueOnList[cluster][op_class] = 1`. If non-empty, no change (new inst is younger than existing head).
@@ -293,8 +335,10 @@ def cross_queue_arbitrate():
                 if oc_skip[c][oc]: continue
                 head = peek_cluster_oc_oldest(c, oc, peek_idx[c][oc])  # {seqnum, inst} or None
                 if head is None: oc_skip[c][oc] = True; continue
-                # per-thread squash stall (C14); index by [c][tid] not [c] (round-3 M4 fix)
-                if state_squashInProg[c][head.inst.tid]: continue
+                # pyisa ADR 0002: NO per-thread squash stall here — lazy squash detects
+                # squashed instructions at issue time (§5.5) and issues them with
+                # squashed=true (FUPool bypasses compute). The prior state_squashInProg[c][tid]
+                # stall (round-2 C14) is removed — there is no walk to stall for.
                 candidates.append((c, oc, head))
         if not candidates: break
         # Global age compare across ALL non-skipped (cluster, op_class) candidates.
@@ -318,7 +362,7 @@ def cross_queue_arbitrate():
     return selected
 ```
 
-> `peek_cluster_oc_oldest(c, oc, idx)` reads `state_readyInsts[c][oc]` at index `idx` without mutating state (combinational peek). `op_classes_of(c)` returns the set of op-classes belonging to cluster `c` per §2.1. `head.inst.tid` is used for the per-thread squash-stall check (M4 fix: `state_squashInProg` is indexed `[c][tid]`, not `[c]`).
+> `peek_cluster_oc_oldest(c, oc, idx)` reads `state_readyInsts[c][oc]` at index `idx` without mutating state (combinational peek). `op_classes_of(c)` returns the set of op-classes belonging to cluster `c` per §2.1. (pyisa ADR 0002: the prior `head.inst.tid` per-thread squash-stall check — `state_squashInProg[c][tid]` — is removed; lazy squash detects squashed instructions at issue time in `up_select_issue`, §5.5.)
 
 > The arbiter is a `sum_c(Num_OpClasses_In_Cluster[c])`-way age compare (~18-20 candidates, depth `log2(~20)` ≈ 5), replacing gem5's global `listOrder` comparator tree across `Num_OpClasses` (~80) entries. The per-(cluster, op_class) candidate set (round-3 C1 fix) preserves issue bandwidth that the prior per-cluster skip mask lost. The cluster-level `listOrder[cluster]` is internal to each cluster (depth `log2(Num_OpClasses_In_Cluster)`).
 
@@ -339,14 +383,8 @@ Each cluster's IQ entry (`state_iq_entry[cluster][ClusterIQSize]`) holds:
 | Field | Width | Description |
 |-------|-------|-------------|
 | `valid` | 1 | Entry occupied |
-| `seqNum` | SeqNumWidth | Global sequence number (age key, also the seqnum CAM key) |
-| `tid` | ThreadIdWidth | Thread ID |
-| `op_class` | OpClassWidth | Operation class (FU select key within cluster) |
-| `phys_src_reg[MaxSrcRegs]` | PhysRegIdWidth × MaxSrcRegs | Source physical registers |
-| `phys_dest_reg[MaxDestRegs]` | PhysRegIdWidth × MaxDestRegs | Destination physical registers |
+| `inst` | ref | **Instruction object reference (pyisa ADR 0002).** Carries `seqNum`, `tid`, `op_class`, `phys_src_reg[]`, `phys_dest_reg[]`, `is_mem_ref`, `is_load`/`is_store`, `is_non_spec`/`is_barrier`, etc. — these are read from the object, NOT stored as separate IQ-entry fields. The dispatch bundle carries only this reference (no tid/seqnum/op_class Bits wires). |
 | `src_ready[MaxSrcRegs]` | MaxSrcRegs | Per-source ready bit (set by `wakeDependents`/initial) |
-| `is_mem_ref` / `is_load` / `is_store` | 1 each | Memory type |
-| `is_non_spec` / `is_barrier` | 1 each | Scheduling type |
 | `mem_deps_ready` | 1 | Set by `mdu_wakeup`; checked by select for mem insts |
 | `can_issue` | 1 | Eligible for select (set at insert for normal; at `scheduleNonSpec` for non-spec) |
 | `issued` / `executed` / `can_commit` / `squashed` | 1 each | Lifecycle flags |
@@ -355,31 +393,39 @@ Each cluster's IQ entry (`state_iq_entry[cluster][ClusterIQSize]`) holds:
 | `no_capable_fu` | 1 | Set when FUPool returned `no_capable` (C++ `setNoCapableFU()` at `inst_queue.cc:952-953`). Execute/Commit must check this flag and fault if the instruction reaches commit without being squashed. [round-2 C8] |
 | `broadcast_wakeup_pending[MaxSrcRegs]` | MaxSrcRegs | Set when consumer pool overflowed for that src; gates issue (rare) |
 
+> **seqNum / tid / op_class read from `inst` (pyisa ADR 0002, §2.5):** per pyisa ADR 0002, `seqNum`, `tid`, and `op_class` are NOT stored as separate fields in the IQ entry — they are read from the Instruction object reference (`inst.seqNum`, `inst.tid`, `inst.opClass`) whenever needed. seqnum is used ONLY for: (1) the issue-time squash check (compare `inst.seqNum` against `squash_boundary[inst.tid]`, §5.5), and (2) the `nonSpecInsts` key. The table rows for these fields in earlier revisions are subsumed by the `inst` reference row above. (The previous separate `seqNum`/`tid`/`op_class` rows are retained conceptually for HW realization — in RTL, the micro-op bits would be stored in the entry SRAM — but the CL model reads them from the object.)
+
 > **`wb_outstanding` is global only (Issue 25):** the per-entry `wb_outstanding` field has been removed — it was unused (C++ has only the global `wbOutstanding`, `inst_queue.hh:517`). The global `state_wbOutstanding` (§4.9) is the sole counter.
 >
 > **`broadcast_wakeup_pending` scan cost (Issue 22):** the overflow scan is a parallel compare over `ClusterIQSize × MaxSrcRegs` bits per cluster. Area cost ≈ `ClusterIQSize × MaxSrcRegs` comparators per cluster; feasible for `ClusterIQSize ≤ 64`. For larger clusters, set `IQ_BROADCAST_WAKEUP_SCAN_CYCLES > 1` (multi-cycle sequential scan) or increase `IQ_DEP_GRAPH_CONSUMER_POOL_SIZE` to make overflow rare.
 >
-> **`broadcast_wakeup_pending` enqueue gate (round-2 C12, option 1):** `addIfReady` gates enqueue on `!any(broadcast_wakeup_pending)` (saves a ready-queue entry). To preserve `iq_has_ready` semantics, `iq_has_ready` (§3.9) ORs-in "any IQ entry with all `src_ready` set and `can_issue` set, regardless of `broadcast_wakeup_pending`" so almost-ready insts still signal readiness to IEW.
+> **`broadcast_wakeup_pending` enqueue gate (round-2 C12, option 1):** `addIfReady` gates enqueue on `!any(broadcast_wakeup_pending)` (saves a ready-queue entry). To preserve `iq_has_ready` semantics, `iq_has_ready` (§3.10) ORs-in "any IQ entry with all `src_ready` set and `can_issue` set, regardless of `broadcast_wakeup_pending`" so almost-ready insts still signal readiness to IEW.
 
-### 4.7 Memory Replay Lists (per-cluster, per-thread)
+### 4.7 Memory Replay Lists (per-cluster) + Unified instList
 
 ```
-state_instList[cluster][tid]    : doubly-linked list per thread per cluster, stored as per-IQ-entry
-                                   pointers (NOT a deque — deque cannot O(1)-erase arbitrarily
-                                   nor walk tail→head in HW; C++ uses std::list, inst_queue.hh):
-  state_iq_entry[cluster][iq_idx].prev : log2(ClusterIQSize)   # INVALID if head
-  state_iq_entry[cluster][iq_idx].next : log2(ClusterIQSize)   # INVALID if tail
-  state_instListHead[cluster][tid]     : log2(ClusterIQSize)
-  state_instListTail[cluster][tid]     : log2(ClusterIQSize)
+state_instList[cluster][entry]  : UNIFIED per-cluster list (NOT per-thread — pyisa ADR 0002, §2.5.1).
+                                   Single shared list per cluster IQ; threads' instructions interleave
+                                   in insertion order. Exists ONLY to support FU/LSQ execution —
+                                   keeping Instruction objects alive while they flow through the
+                                   execute path. Object lifetime: Dispatch → FU/LSQ completion
+                                   (NOT until Commit). Stored as per-IQ-entry pointers:
+  state_iq_entry[cluster][iq_idx].prev     : log2(ClusterIQSize)   # INVALID if head
+  state_iq_entry[cluster][iq_idx].next     : log2(ClusterIQSize)   # INVALID if tail
+  state_iq_entry[cluster][iq_idx].instList_valid : 1               # entry holds a live instList ref
+  state_instListHead[cluster]              : log2(ClusterIQSize)   # single head per cluster (not [tid])
+  state_instListTail[cluster]              : log2(ClusterIQSize)   # single tail per cluster (not [tid])
 state_deferredMemInsts[cluster]        : deque<DynInstPtr>     # awaiting TLB translation
 state_blockedMemInsts[cluster]         : deque<DynInstPtr>     # cache-blocked
 state_retryMemInsts[cluster]           : deque<DynInstPtr>     # ready to retry
 state_instsToExecute                   : deque<DynInstPtr>     # IQ-internal drain tracking (see below)
 ```
 
-> **`state_instsToExecute` role in the ADR 0009 model:** with FU completion routed FUPool→WriteBack→IQ, this queue is **no longer the forwarding path to WriteBack** (WriteBack owns in-flight tracking via `ro_inst_issued` from ReadOperand — see [WriteBack_Block_Spec.md](WriteBack_Block_Spec.md) §1.3). It is retained as the IQ's **internal drain-tracking** queue (§7.3 drain detection). Single-cycle ops (`op_latency == 1`) are pushed at issue commit (gated on `op_latency == 1`, Critical C3 fix §5.5); multi-cycle ops are pushed at `wb_wake_seqnum` receipt (§5.6). The queue is drained by commit notification (§5.9 pops entries with `seqNum ≤ commit_seqnum`).
+> **Unified instList (pyisa ADR 0002, §2.5.1):** the `state_instList[cluster]` is a **single shared list per cluster IQ** — it is NOT indexed by `[tid]`. Threads' instructions interleave in insertion order; per-thread separation is the **ROB's** job, not instList's. The instList exists ONLY to keep Instruction objects alive for the FU/LSQ execute path; entries are released by `fu_or_lsq_done_idx` (§3.7) when FU/LSQ signals completion, NOT by a commit walk.
 
-> **`state_instList` HW realization (Issue 11):** commit walks head→tail (`popleft` = advance `state_instListHead`); squash walks tail→head (`erase` = splice `prev`/`next`). O(1) arbitrary erase. A circular buffer with deferred-erase (squash marks entries invalid; commit reclaims) is a lower-area alternative. The replay lists (`deferred`/`blocked`/`retry`) are FIFO and remain deques.
+> **`state_instsToExecute` role in the ADR 0009 model:** with FU completion routed FUPool→WriteBack→IQ, this queue is **no longer the forwarding path to WriteBack** (WriteBack owns in-flight tracking via `ro_inst_issued` from ReadOperand — see [WriteBack_Block_Spec.md](WriteBack_Block_Spec.md) §1.3). It is retained as the IQ's **internal drain-tracking** queue (§7.3 drain detection). Single-cycle ops (`op_latency == 1`) are pushed at issue commit (gated on `op_latency == 1`, Critical C3 fix §5.5); multi-cycle ops are pushed at `wb_wake_seqnum` receipt (§5.6). The queue is drained by `fu_or_lsq_done_idx` (§3.7) as instList entries are released.
+
+> **`state_instList` HW realization (Issue 11, updated for pyisa ADR 0002):** with lazy squash (§5.10) and FU/LSQ-done release (§3.7), the instList is now a **simple insertion-order list** — no commit walk (head→tail popleft) and no squash walk (tail→head erase). Entries are appended at insert (Dispatch) and removed at `fu_or_lsq_done_idx` (FU/LSQ completion, including squashed-bypass completions). O(1) append + O(1) indexed clear (the FU/LSQ carries the `instList_idx`). A circular buffer with direct-indexed clear is the natural HW realization. The replay lists (`deferred`/`blocked`/`retry`) are FIFO and remain deques.
 
 ### 4.8 Shared Seqnum CAM (IQ parent) — ADR 0009
 
@@ -402,11 +448,10 @@ state_seqnum_cam[SeqNumWidth → {cluster_id, cluster_iq_idx}]   # CAM, valid bi
 | `state_freeEntries` | parent | log2(IQSize+1) | Global free entry count (sum across clusters) |
 | `state_count[cluster][tid]` | per-cluster | log2(ClusterIQSize+1) × MaxThreads | Per-cluster per-thread used count |
 | `state_clusterFreeEntries[cluster]` | per-cluster | log2(ClusterIQSize+1) | Per-cluster free count |
-| `state_cluster_free_list[cluster]` | per-cluster | LIFO stack of log2(ClusterIQSize) | Per-cluster IQ entry free list (round-3 C4 fix). `alloc_cluster_iq_entry(c)` pops from this stack at insert (§5.2); commit (§5.9) and squash (§5.10) push recycled `iq_idx` back. Drives `state_clusterFreeEntries[c]` / `state_freeEntries` bookkeeping. |
+| `state_cluster_free_list[cluster]` | per-cluster | LIFO stack of log2(ClusterIQSize) | Per-cluster IQ entry free list (round-3 C4 fix). `alloc_cluster_iq_entry(c)` pops from this stack at insert (§5.2); `fu_or_lsq_done_idx` (§3.7, §5.9) pushes recycled `iq_idx` back when FU/LSQ signals completion. Drives `state_clusterFreeEntries[c]` / `state_freeEntries` bookkeeping. (With pyisa ADR 0002, recycling is driven by FU/LSQ completion, NOT by a commit walk.) |
 | `state_maxEntries[cluster][tid]` | per-cluster | log2(ClusterIQSize+1) × MaxThreads | Per-cluster per-thread cap (SMT policy) |
 | `state_wbOutstanding` | parent | log2(IQSize+1) | Multi-cycle FU ops in flight across all clusters (drain detection) |
-| `state_squashInProg[cluster][tid]` | per-cluster | MaxThreads | Multi-cycle squash walk active in this cluster for this thread |
-| `state_squashedSeqNum[cluster][tid]` | per-cluster | SeqNumWidth × MaxThreads | Current squash point in this cluster |
+| `squash_boundary[tid]` | parent | SeqNumWidth × MaxThreads | **Lazy squash boundary (pyisa ADR 0002, §2.5.4).** Per-thread. Set from `bc_done_seqnum[tid]` when `bc_iew_squash[tid]` fires. At issue time, the IQ compares `inst.seqNum` against `squash_boundary[inst.tid]`; if `inst.seqNum > squash_boundary[inst.tid]`, the instruction is squashed and the issue bundle is marked `squashed=true` (FUPool bypasses compute). Replaces the prior `state_squashInProg[cluster][tid]` / `state_squashedSeqNum[cluster][tid]` walk-driven mechanism — there is no instList walk, so no per-cluster squash-in-progress flag. |
 | `state_deferredWakePregs[cluster]` | per-cluster | small_queue<PhysRegIdWidth> | Deferred-wakeup resume queue (round-2 C7), depth `ClusterIQSize / IQ_MAX_WAKEUP_FANOUT + 1` (typically ≤ 8). Replaces O(NumPhysRegs) scan. |
 
 > **SMT dynamic policy enforcement (round-2 C15):** for the Dynamic policy, `state_maxEntries[cluster][tid]` is recomputed at the start of each `@update_ff` edge based on per-thread demand: threads with higher `state_count[cluster][tid]` and pending dispatch requests receive a larger share, subject to `sum_tid(state_maxEntries[cluster][tid]) ≤ ClusterIQSize`. For Partitioned, fixed at reset (`ClusterIQSize/numThreads`). For Threshold, `ClusterIQSize × smtIQThreshold / 100` (fixed at reset). Matches C++ `IQUnit` policy enforcement.
@@ -431,7 +476,7 @@ def route_to_cluster(inst):
     return c
 ```
 
-All per-cluster operations (`insert`, `addToDependents`, `addToProducers`, `wakeDependents`, `addIfReady`, squash, commit) are dispatched to the cluster returned by `route_to_cluster`. The IQ parent holds no per-entry state itself (only the cross-queue arbiter §4.4, shared seqnum CAM §4.8, and global counters §4.9).
+All per-cluster operations (`insert`, `addToDependents`, `addToProducers`, `wakeDependents`, `addIfReady`, `fu_or_lsq_done_idx` instList release) are dispatched to the cluster returned by `route_to_cluster`. **Squash is lazy (pyisa ADR 0002)** — the IQ parent stores `squash_boundary[tid]` and detects squashed instructions at issue time; there is no per-cluster squash walk. **Commit does not touch the IQ** (Commit walks the ROB; instList release is via `fu_or_lsq_done_idx`). The IQ parent holds no per-entry state itself (only the cross-queue arbiter §4.4, shared seqnum CAM §4.8, `squash_boundary[tid]`, and global counters §4.9).
 
 ### 5.2 Dispatch Insert (normal / non-spec / barrier)
 
@@ -455,12 +500,15 @@ def up_commit_inserts():
         e = pending_insert[slot]
         c = route_to_cluster(e.inst)
         iq_idx = alloc_cluster_iq_entry(c)              # from cluster's free list
-        state_iq_entry[c][iq_idx] = {valid=1, seqNum=e.inst.seqNum, tid=e.inst.tid,
-                                     op_class=e.inst.opClass, ...,
+        # pyisa ADR 0002: entry stores the inst reference; seqNum/tid/op_class read from inst
+        state_iq_entry[c][iq_idx] = {valid=1, inst=e.inst, ...,
                                      src_ready[] = e.src_ready[],    # initial from Rename
                                      can_issue = (e.qualifier == 00),
                                      mem_deps_ready = !e.inst.isMemRef,  # non-mem don't need MDU
                                      ...}
+        # pyisa ADR 0002: append to UNIFIED per-cluster instList (not per-thread).
+        # Object lifetime: Dispatch → FU/LSQ completion (released by fu_or_lsq_done_idx, §3.7).
+        state_instList[c].append_tail(iq_idx)           # single shared list per cluster IQ
         state_count[c][e.inst.tid] += 1
         state_clusterFreeEntries[c] -= 1
         state_freeEntries -= 1
@@ -578,20 +626,27 @@ def up_apply_wakeups():
             pending_wake_valid[w] = False; continue
         c = entry.cluster; iq_idx = entry.cluster_iq_idx
         inst = state_iq_entry[c][iq_idx].inst           # recover DynInstPtr from entry
-        if inst.squashed:                                # H3 defense-in-depth (C++ inst_queue.cc:1091 asserts !squashed)
-            # CAM entry still valid but inst marked squashed (race between squash walk and
-            # wakeup buffering). Skip consumer-chain walk (dest regs cleared at squash §5.10);
-            # still handle wbOutstanding per C3 fix.
+        # pyisa ADR 0002 (lazy squash): if inst.squashed (set at issue time §5.5), STILL walk the
+        # consumer chain — squashed completions must propagate wakeup to dependents (who may also
+        # be squashed and bypassed), per ADR 0002: "still call wakeDependents." This is a change
+        # from the prior squash-walk model, which cleared dest regs at squash time and could skip
+        # the walk. With lazy squash, dest regs are NOT cleared at squash time, so the consumer
+        # chain is intact and MUST be drained to wake squashed dependents (otherwise they'd leak
+        # in the IQ with src_ready=0, never selected, never released by fu_or_lsq_done_idx).
+        # However, skip the mem/barrier MDU side-effects for squashed instructions (a squashed
+        # mem inst does not really complete in the MDU). Still handle wbOutstanding per C3 fix.
+        if inst.squashed:
             if decr: state_wbOutstanding -= 1
-            pending_wake_valid[w] = False; continue
-        # mem/barrier completion side-effects (round-1 if/elif fix, C++ 1097-1109):
-        if inst.isMemRef:
-            memDepUnit[inst.tid].completeInst(inst.seqNum, inst.tid, inst.isStore,    # H1: field bundle
-                inst.isAtomic, inst.isReadBarrier, inst.isWriteBarrier, inst.isHtmCmd)  # C++ 1097-1099
-            inst.inIQ = 0; inst.memOpDone = 1           # clearInIQ/memOpDone (C++ 1103-1104)
-        elif inst.isReadBarrier or inst.isWriteBarrier:
-            memDepUnit[inst.tid].completeInst(inst.seqNum, inst.tid, inst.isStore,    # H1: field bundle
-                inst.isAtomic, inst.isReadBarrier, inst.isWriteBarrier, inst.isHtmCmd)  # C++ 1106-1108
+            # FALL THROUGH to the consumer-chain walk below (skip mem/barrier side-effects).
+        else:
+            # mem/barrier completion side-effects (round-1 if/elif fix, C++ 1097-1109):
+            if inst.isMemRef:
+                memDepUnit[inst.tid].completeInst(inst.seqNum, inst.tid, inst.isStore,    # H1: field bundle
+                    inst.isAtomic, inst.isReadBarrier, inst.isWriteBarrier, inst.isHtmCmd)  # C++ 1097-1099
+                inst.inIQ = 0; inst.memOpDone = 1           # clearInIQ/memOpDone (C++ 1103-1104)
+            elif inst.isReadBarrier or inst.isWriteBarrier:
+                memDepUnit[inst.tid].completeInst(inst.seqNum, inst.tid, inst.isStore,    # H1: field bundle
+                    inst.isAtomic, inst.isReadBarrier, inst.isWriteBarrier, inst.isHtmCmd)  # C++ 1106-1108
         for d in 0..inst.numDestRegs-1:
             preg = inst.phys_dest_reg[d]
             if inst.destIsAlwaysReady[d]: continue
@@ -630,7 +685,11 @@ def up_apply_wakeups():
         # C3 fix: this push and the wbOutstanding decrement are for multi-cycle ops ONLY
         # (decr == 1, i.e. op_latency > 1). Single-cycle ops (decr == 0) are pushed at issue
         # commit (§5.5) gated on op_latency == 1; they do NOT reach this path.
-        if decr:
+        # pyisa ADR 0002: skip for squashed instructions — wbOutstanding was already decremented
+        # in the `if inst.squashed:` branch above (squashed bypass completes in 1 cycle regardless
+        # of op_latency; the decr bit from WriteBack reflects the original op_latency, but the
+        # bypass is instant, so we decrement once in the squashed branch and skip this block).
+        if decr and not inst.squashed:
             state_instsToExecute.push(inst)             # multi-cycle: completed, drain-track
             state_wbOutstanding -= 1                    # multi-cycle op drained
         pending_wake_valid[w] = False
@@ -676,11 +735,16 @@ def up_select_issue():
     selected = cross_queue_arbitrate()             # §4.4 — returns up to IssueWidth selections
     for (c, oc, head, fu_idx, op_latency, pipelined, no_capable) in selected:
         inst = head.inst
-        if inst.squashed:                          # lazy cleanup — buffer pop, no issue
-            pending_issue[pending_issue_count] = {kind: POP_SQUASHED, c, op_class: oc}
-            pending_issue_count += 1
-            continue
-        if bc_serialize_after_active[inst.tid]: continue   # serialization gate
+        # pyisa ADR 0002: LAZY SQUASH — issue-time detection against squash_boundary[tid].
+        # Read inst.tid + inst.seqNum from the Instruction object. If squashed, mark the
+        # issued bundle with squashed=true (FUPool bypasses compute but still signals done).
+        is_squashed = (squash_boundary[inst.tid] is set
+                       and inst.seqNum > squash_boundary[inst.tid])
+        if is_squashed:
+            # Do NOT pop-and-skip — issue with squashed=true so FUPool bypasses compute
+            # and still sends fu_or_lsq_done_idx to release the instList entry (§3.7).
+            inst.squashed = 1                      # set flag on object for downstream blocks
+        if bc_serialize_after_active[inst.tid] and not is_squashed: continue   # serialization gate
         # No_OpClass / NoNeedFU: skip FU allocation entirely
         if inst.op_class == No_OpClass:
             fu_idx = -1; op_latency = 1; pipelined = False      # NoNeedFU
@@ -690,19 +754,22 @@ def up_select_issue():
             inst.no_capable_fu = 1                           # C++ setNoCapableFU() at inst_queue.cc:952-953
         # Buffer issue decision (state mutation deferred to @update_ff)
         pending_issue[pending_issue_count] = {
-            kind: ISSUE, c, inst, op_class: oc, fu_idx, op_latency, pipelined}
+            kind: ISSUE, c, inst, op_class: oc, fu_idx, op_latency, pipelined,
+            squashed: is_squashed}
         pending_issue_count += 1
-        issued_insts.append(inst)                  # bundle for ReadOperand (same payload)
+        issued_insts.append((inst, is_squashed))   # bundle for ReadOperand (inst + squashed flag)
         # CallerIfcCL calls (same-cycle, cluster FUPool / ReadOperand consume immediately):
         # Free FU now (end-of-cycle) unless multi-cycle AND non-pipelined
         # (non-pipelined multi-cycle FU is freed by FUPool on completion; ADR 0009 routes via WriteBack)
+        # Squashed-bypass instructions still occupy an FU slot for the bypass cycle (op_latency=1).
         if fu_idx >= 0 and (op_latency == 1 or pipelined):
             cluster_fupool[c].freeUnitNextCycle(fu_idx)
-        if inst.is_mem_ref:
+        if inst.is_mem_ref and not is_squashed:
             memDepUnit[inst.tid].issue(inst.seqNum, inst.isStore)       # H1: field bundle; notify MDU
     # push issue bundle to ReadOperand (1-cycle registered at ReadOperand side) — ADR 0007
     if issued_insts:
-        s.readoperand.issue_req(valid=1, insts=issued_insts, size=len(issued_insts))
+        s.readoperand.issue_req(valid=1, insts=[i for i,_ in issued_insts],
+                                squashed=[s for _,s in issued_insts], size=len(issued_insts))
     pending_issue_count_valid = pending_issue_count
 ```
 
@@ -713,19 +780,18 @@ The `@update_ff` block (Layer 5) commits `pending_issue[]` — this is where `st
 def up_commit_issue():
     for k in 0..pending_issue_count_valid-1:
         d = pending_issue[k]
-        if d.kind == POP_SQUASHED:
-            state_readyInsts[d.c][d.op_class].pop_oldest()
-            update_listOrder(d.c, d.op_class)
-            continue
+        # pyisa ADR 0002: no POP_SQUASHED branch — lazy squash issues all selected
+        # instructions (squashed ones carry squashed=true; FUPool bypasses compute).
         # ISSUE
         c = d.c; inst = d.inst; iq_idx = state_seqnum_cam[inst.seqNum].cluster_iq_idx
         state_iq_entry[c][iq_idx].issued = 1
         state_iq_entry[c][iq_idx].fu_idx = d.fu_idx
         if not inst.is_mem_ref: state_iq_entry[c][iq_idx].inIQ = 0   # clearInIQ
         # [round-3 C4 fix] inIQ=0 marks the entry as "left the scheduler" but does NOT free
-        # the IQ entry slot. The entry is retained until commit (§5.9 recycles when inIQ==0)
-        # or squash (§5.10 recycles all squashed entries). The seqnum CAM entry is also kept
-        # until commit/squash — it's needed for wb_wake_seqnum routing (§5.4).
+        # the IQ entry slot. The entry is retained until fu_or_lsq_done_idx (§3.7, §5.9)
+        # recycles it when FU/LSQ signals completion (pyisa ADR 0002 — Commit no longer
+        # walks instList). The seqnum CAM entry is also kept until fu_or_lsq_done_idx —
+        # it's needed for wb_wake_seqnum routing (§5.4).
         state_readyInsts[c][d.op_class].pop_oldest()
         update_listOrder(c, d.op_class)
         # CRITICAL C3 FIX: gate the instsToExecute push on op_latency == 1 ONLY.
@@ -733,6 +799,8 @@ def up_commit_issue():
         # NOT here. Previous spec pushed unconditionally → double-push for multi-cycle.
         # C++ evidence: inst_queue.cc:937-939 pushes only inside the op_latency==1 branch;
         # inst_queue.cc:841-842 pushes multi-cycle at completion.
+        # pyisa ADR 0002: squashed-bypass instructions (op_latency=1) are also pushed
+        # here — fu_or_lsq_done_idx will release them from instsToExecute + instList.
         if d.op_latency == 1:
             state_instsToExecute.push(inst)        # single-cycle: completed, drain-track
         else:
@@ -752,7 +820,7 @@ Per ADR 0009, the IQ **no longer receives `fu_complete_*` from the FUPool**. FU 
 
 The `wakeDependents` CalleeIfcCL method buffers into `pending_wake[]`. `@update_ff` processes it inside `up_apply_wakeups` (§5.4) — the per-dest-reg consumer-chain walk, the mem/barrier side-effects (if/elif), the regScoreboard update, the broadcast-wakeup scan, and the multi-cycle `instsToExecute.push()` + `wbOutstanding -= 1` all happen there.
 
-> **Squash-check deviation (Issue 12, updated for ADR 0009):** the `if inst.squashed: drop` check is a **deliberate CL deviation** from gem5 C++ — `processFUCompletion` (`inst_queue.cc:822-843`) does NOT check squash and unconditionally decrements `wbOutstanding` / pushes to `instsToExecute`. In the ADR 0009 model, the IQ's `wakeDependents` checks `inst.squashed` (read from the per-cluster entry via the seqnum CAM): if squashed, skip the consumer-chain walk (the producer's dest regs were already cleared at squash time §5.10) and skip the `instsToExecute.push()`, but still decrement `wbOutstanding` if `decr_wb_outstanding` is set (the FU was real and completed; C3 fix §5.4). This prevents forwarding squashed insts to drain tracking but will produce `wbOutstanding` trace mismatches vs gem5; this is intentional. (Aligning with C++ exactly — dropping the check and letting drain tracking discard squashed insts — is an alternative; the chosen form is safer for the CL model.)
+> **Squash-check deviation (Issue 12, updated for pyisa ADR 0002):** the `if inst.squashed: drop` check is a **deliberate CL deviation** from gem5 C++ — `processFUCompletion` (`inst_queue.cc:822-843`) does NOT check squash and unconditionally decrements `wbOutstanding` / pushes to `instsToExecute`. With pyisa ADR 0002's **lazy squash** model (§2.5.4, §5.10), the IQ's `wakeDependents` STILL walks the consumer chain for squashed completions (per ADR 0002: "still call wakeDependents to propagate wakeup to dependents, who may also be squashed and bypassed") because dest regs are NOT cleared at squash time — there is no instList/dep-graph walk at squash, only `squash_boundary[tid]` is stored (§5.10). Squashed completions (a) skip the mem/barrier MDU side-effects (the `if inst.isMemRef`/`elif` block, §5.4), (b) decrement `wbOutstanding` once in the `if inst.squashed:` branch, and (c) skip the `instsToExecute.push()` and the second `wbOutstanding -= 1` via the `if decr and not inst.squashed:` gate at the end of §5.4 (squashed bypass completes in 1 cycle regardless of `op_latency`, so a single decrement is correct). Walking the chain wakes squashed dependents so they can be issued with `squashed=true` (§5.5) and eventually released via `fu_or_lsq_done_idx` (§3.7) — without this walk, squashed dependents would leak in the IQ with `src_ready=0`, never selected, never released. (Aligning with C++ exactly — dropping the check entirely and letting drain tracking discard squashed insts — is an alternative; the chosen form is safer for the CL model.)
 
 > WriteBack then asserts `wb_sb_set_req` / `wb_rob_update` to Scoreboard / ROB directly (not via the IQ). The IQ is NOT on the writeback datapath; it only consumes `wb_wake_seqnum` for wakeDependents.
 
@@ -780,7 +848,7 @@ def up_apply_nonSpec():
 
 ### 5.8 Memory Replay
 
-Five replay paths, each invoked by Execute/LSQ via CalleeIfcCL (§3.7) into the IQ, routed to the `MemIQ` cluster:
+Five replay paths, each invoked by Execute/LSQ via CalleeIfcCL (§3.8) into the IQ, routed to the `MemIQ` cluster:
 
 | Path | Entry method | Behavior |
 |------|--------------|----------|
@@ -792,106 +860,75 @@ Five replay paths, each invoked by Execute/LSQ via CalleeIfcCL (§3.7) into the 
 
 > **Replay drain ordering (round-2 C10):** `@update_ff` always drains `state_deferredMemInsts[MemIQ]` (checking `translationCompleted`) then `state_retryMemInsts[MemIQ]` (checking `isSquashed`) before the next cycle's select. `state_blockedMemInsts[MemIQ]` is **NOT** drained directly — `cacheUnblocked()` splices it into `state_retryMemInsts[MemIQ]` first (Block path above), matching C++ `inst_queue.cc:1244, 1264-1273`.
 
-### 5.9 Commit Notification
+### 5.9 instList Release (`fu_or_lsq_done_idx`) — pyisa ADR 0002
+
+Replaces the prior "Commit Notification" walk (pyisa ADR 0002). The IQ **does not receive `commit_seqnum[tid]`** — Commit walks the ROB, not instList. Instead, FU or LSQ signals completion via `fu_or_lsq_done_idx` (§3.7), carrying the `instList_idx` (direct index, NOT a seqnum). The IQ clears the instList entry, drops the Instruction object reference (Python GC frees it), and recycles the IQ entry slot.
 
 ```
-def commit(seqnum, tid):                  # CalleeIfcCL, buffered into pending_commit
-    pending_commit = {seqnum, tid}; pending_commit_valid = True
+def fu_or_lsq_done_idx(instList_idx):      # CalleeIfcCL (FU/LSQ → IQ, §3.7), buffered into pending_done_idx[]
+    pending_done_idx = {instList_idx}; pending_done_idx_valid = True
 
-# @update_ff — broadcast to all clusters
-def up_apply_commit():
-    if pending_commit_valid:
-        for c in 0..4:
-            while state_instList[c][pending_commit.tid] and front.seqNum <= pending_commit.seqnum:
-                inst = state_instList[c][pending_commit.tid].popleft()
-                # [round-3 C4 fix] Recycle IQ entry slot if it's no longer needed by the scheduler.
-                # Non-mem: inIQ cleared at issue (§5.5). Mem: inIQ cleared at wb_wake_seqnum (§5.4).
-                # By commit time, inIQ == 0 for all correct-path insts → safe to recycle.
-                if not inst.inIQ:
-                    iq_idx = state_seqnum_cam[inst.seqNum].cluster_iq_idx   # recover before clear
-                    state_iq_entry[c][iq_idx].valid = 0
-                    state_cluster_free_list[c].push(iq_idx)
-                    state_clusterFreeEntries[c] += 1
-                    state_freeEntries += 1
-                    state_count[c][pending_commit.tid] -= 1
-                state_seqnum_cam[inst.seqNum].valid = 0
-        # Pop state_instsToExecute entries with seqNum <= commit_seqnum (drain tracking)
-        state_instsToExecute = [i for i in state_instsToExecute if i.seqNum > pending_commit.seqnum]
-        pending_commit_valid = False
+# @update_ff — route to cluster; clear instList entry; recycle IQ entry slot
+def up_apply_done_idx():
+    if pending_done_idx_valid:
+        # The instList_idx encodes the cluster (the FU/LSQ got it from the issue bundle,
+        # which carried the cluster_id). Decode cluster + cluster-local iq_idx.
+        c = cluster_of(pending_done_idx.instList_idx)
+        iq_idx = local_idx_of(pending_done_idx.instList_idx)
+        inst = state_iq_entry[c][iq_idx].inst
+        # Clear the unified instList entry (pyisa ADR 0002): drop the object reference.
+        state_instList[c].erase(iq_idx)                    # O(1) indexed clear (doubly-linked or circular)
+        state_iq_entry[c][iq_idx].instList_valid = 0
+        # Recycle the IQ entry slot. By fu_or_lsq_done_idx time, inIQ == 0 for non-mem
+        # (cleared at issue §5.5) AND for mem (cleared at wb_wake_seqnum §5.4) → safe to recycle.
+        state_iq_entry[c][iq_idx].valid = 0
+        state_cluster_free_list[c].push(iq_idx)
+        state_clusterFreeEntries[c] += 1
+        state_freeEntries += 1
+        state_count[c][inst.tid] -= 1
+        # Clear seqnum CAM entry (no longer needed for wb_wake_seqnum routing — producer done)
+        state_seqnum_cam[inst.seqNum].valid = 0
+        # Pop matching state_instsToExecute entry (drain tracking — single-cycle ops were pushed at issue;
+        # multi-cycle at wb_wake_seqnum). Match by object identity (inst is the same reference).
+        state_instsToExecute = [i for i in state_instsToExecute if i is not inst]
+        pending_done_idx_valid = False
 ```
 
-The IQ does **not** decide commit eligibility — that is the ROB's job via `can_commit`/`rob_head_ready`. The IQ only frees bookkeeping entries.
+> **Sent for both normal AND squashed-bypass completions (pyisa ADR 0002):** squashed instructions that bypass compute in the FUPool still trigger `fu_or_lsq_done_idx` (the FUPool signals done even when bypassing). This ensures squashed instructions' instList entries are released — without it, they would leak (Commit no longer walks instList). The `squashed=true` flag on the issue bundle tells FUPool to skip `compute()` but still signal done.
 
-### 5.10 Squash
+> **Identifier is `instList_idx`, not seqnum:** the FU/LSQ holds the instList index from the issue bundle (carried on `issue_req` / iq_to_exec register). No seqnum CAM lookup is needed on the done path — direct indexed clear. This is distinct from `wb_wake_seqnum` (§3.2), which is seqnum-keyed because WriteBack's role is to wake dependents.
+
+> **No `commit` method on the IQ (pyisa ADR 0002):** the prior `commit(seqnum, tid)` CalleeIfcCL method that freed `instList[tid]` entries is **removed**. The IQ does not decide commit eligibility — that is the ROB's job. The IQ only frees bookkeeping entries via `fu_or_lsq_done_idx`.
+
+### 5.10 Squash (Lazy — pyisa ADR 0002)
+
+Per pyisa ADR 0002, squash is **lazy**: the IQ stores `squash_boundary[tid]` and detects squashed instructions at issue time (§5.5). It does NOT walk instList or clear entries. Squashed instructions remain in the IQ / dep graph / ready queues; they are detected when selected for issue, marked `squashed=true`, bypass compute in the FUPool, and are released by `fu_or_lsq_done_idx` (§5.9) just like normal completions.
 
 ```
-def squash(tid, squashedSeqNum):          # CalleeIfcCL (from backward bus, §3.8)
+def squash(tid, squashedSeqNum):          # CalleeIfcCL (from backward bus, §3.9)
     pending_squash = {tid, squashedSeqNum}; pending_squash_valid = True
 
-# @update_ff — broadcast to all clusters; each walks its own instList[c][tid]
-# Single-cycle for ClusterIQSize ≤ 64, multi-cycle (SquashWidth entries/cycle) otherwise
+# @update_ff — lazy: just store the boundary. NO instList walk, NO entry clear, NO dep graph cleanup.
 def up_do_squash():
     if pending_squash_valid:
-        for c in 0..4:
-            state_squashInProg[c][pending_squash.tid] = 1
-            state_squashedSeqNum[c][pending_squash.tid] = pending_squash.squashedSeqNum
-            # walk instList[c][tid] from tail (youngest); process up to SquashWidth entries per cycle
-            for inst in tail→head of state_instList[c][pending_squash.tid], until quota exhausted:
-                if inst.seqNum <= squashedSeqNum: break
-                if inst.squashed: continue
-                if not inst.issued or (inst.isMemRef and not inst.memOpDone):
-                    # Path A (acq_rel barrier load/store) or B (normal): remove consumer edges.
-                    # Path B excludes store-conditionals (C++ 1356); SCs route through Path C.
-                    if (inst.isNormalSpec and not inst.isStoreConditional) or inst.isAcqRelBarrier:
-                        for src in non-ready srcs:
-                            state_dependGraph[c][src].remove(inst)
-                            # remove() walks the consumer chain, splices out node(s) matching
-                            # inst.seqNum, sets state_consumerPool[c][node].valid = 0, and pushes
-                            # node to state_consumerFreeList[c] — consumer_iq_idx back-pointer
-                            # invalidated. [Issue 23]
-                    # Path C (non-spec/atomic/barrier non-acq-rel, OR store-conditional not yet
-                    # completed): remove from nonSpecInsts map. C++ 1386-1387: a completed SC
-                    # was already removed when it became ready, so pop is no-op-if-absent.
-                    if inst.isNonSpec or inst.isAtomic or inst.isBarrier or \
-                       (inst.isStoreConditional and not inst.isCompleted):
-                        state_nonSpecInsts[c].pop(inst.seqNum, if_absent=no_op)   # C++ 1386-1387, 1394
-                    # All paths: clear dep graph heads for dest regs (release DynInstPtr)
-                    for d in inst.phys_dest_reg[]:
-                        if inst.phys_dest_reg[d].isAlwaysReady: continue    # C++ 1435 (Issue 9)
-                        # This assert holds because the squash walk is tail→head (youngest first):
-                        # consumers are younger than their producers, so by the time a producer is
-                        # reached, all its consumers have already been processed by Path A/B
-                        # remove() (above), which frees their consumer-pool nodes back to
-                        # state_consumerFreeList[c]. The C++ has the same assert (inst_queue.cc:1438).
-                        # [round-2 C11]
-                        assert state_dependGraph[c][d].consumer_head == INVALID
-                        state_dependGraph[c][d].producer_valid = 0
-                        state_dependGraph[c][d].wakeup_pending = 0    # clear with producer_valid (Issue 5 resume)
-                        state_deferredWakePregs[c].remove(d)          # remove from deferred queue [round-2 C7]
-                    # [round-3 C4 fix] Recycle IQ entry slot for ALL squashed instructions
-                    # (issued or not — the squash walk removes them from the IQ entirely,
-                    # unlike commit which only recycles inIQ==0 entries). Recover iq_idx
-                    # from the CAM before clearing it.
-                    iq_idx = state_seqnum_cam[inst.seqNum].cluster_iq_idx
-                    state_iq_entry[c][iq_idx].valid = 0
-                    state_cluster_free_list[c].push(iq_idx)
-                    state_clusterFreeEntries[c] += 1
-                    state_freeEntries += 1
-                    state_count[c][pending_squash.tid] -= 1
-                    # Clear seqnum CAM entry
-                    state_seqnum_cam[inst.seqNum].valid = 0
-                    inst.squashed = 1; inst.issued = 1; inst.can_commit = 1; inst.inIQ = 0
-                state_instList[c][pending_squash.tid].erase(inst)
-            if walk complete in this cluster: state_squashInProg[c][pending_squash.tid] = 0
+        # pyisa ADR 0002: store the per-thread squash boundary. That's it.
+        # Squashed instructions (seqNum > squashedSeqNum) are detected at issue time (§5.5)
+        # and bypass compute in the FUPool. They still flow through wakeDependents (§5.4,
+        # via wb_wake_seqnum from WriteBack — squashed completions still wake dependents)
+        # and fu_or_lsq_done_idx (§5.9 — squashed-bypass completions still release instList).
+        squash_boundary[pending_squash.tid] = pending_squash.squashedSeqNum
+        # Notify MemDepUnit (per-thread) — MDU still needs to squash its StoreSet state.
         memDepUnit[pending_squash.tid].squash(pending_squash.squashedSeqNum, pending_squash.tid)
-        if all clusters walk complete: pending_squash_valid = False
+        pending_squash_valid = False
 ```
 
-> **`isAcqRelBarrier` definition (Issue 14, C++ 1348-1351):** derived predicate, not a stored flag —
-> `inst.isAcqRelBarrier := inst.isFullMemBarrier and (inst.isLoad or (inst.isStore and not inst.isStoreConditional))`.
-> A store-conditional can therefore never be `isAcqRelBarrier`, which is why Path B excludes SC and Path C handles them.
+> **No instList walk (pyisa ADR 0002):** the prior `up_do_squash()` walk — tail→head traversal of `state_instList[c][tid]`, Path A/B consumer-edge removal, Path C nonSpecInsts pop, dest-reg producer-head clearing, IQ entry recycling — is **removed**. None of that happens at squash time. The dep graph producer heads for squashed instructions' dest regs are cleared by the normal `wakeDependents` path (§5.4): squashed completions still fire `wb_wake_seqnum` via WriteBack (ADR 0002: "squashed completions skip PhysRegFile write + Scoreboard, but still call wakeDependents"), which drains the consumer chain and clears `producer_valid`. The IQ entry slot is recycled by `fu_or_lsq_done_idx` (§5.9) when the squashed-bypass completion arrives.
 
-> **Per-thread squash stall (round-2 C14):** while `state_squashInProg[c][tid]` is set for a cluster+thread, the cross-queue arbiter (§4.4) skips that cluster's instructions for that thread (`if state_squashInProg[c][inst.tid]: continue` inside `cross_queue_arbitrate`). Non-squashed threads continue issuing. `iq_insert_ack[]` is deasserted for the squashed thread only. Wakeup events arriving during the walk are buffered in `pending_wake[]` / `pending_mdu_wake[]` and applied after the walk completes (dependency graph is inconsistent mid-walk). `regScoreboard` needs **no** explicit rollback (Section 4.2).
+> **`nonSpecInsts` cleanup for squashed non-spec instructions:** squashed non-spec/atomic/barrier instructions are removed from `state_nonSpecInsts[c]` lazily — when `scheduleNonSpec` fires for a seqnum that is now squashed, the seqnum CAM lookup fails (entry was cleared by `fu_or_lsq_done_idx`) and the release is a no-op. Alternatively, the IQ may pop squashed nonSpec entries at squash time (cheap — `nonSpecInsts` is a small dict keyed by seqnum); this is a model choice and does not affect correctness.
+
+> **`fuSquash` (full-pipeline-flush only) is separate (Issue 26):** `fuSquash` (§3.5) remains for **full-CPU flush** (all threads) — it frees all FUs in all cluster FUPools whose `completionSeqNum > seqnum`. Per-thread SMT squash does NOT call `fuSquash`; it uses the lazy `squash_boundary[tid]` mechanism above. In-flight FU completions for squashed instructions fire normally (FUPool→WriteBack→wb_wake_seqnum) and are handled by the `inst.squashed` check in `up_apply_wakeups` (§5.6).
+
+> **No per-thread squash stall (was round-2 C14):** the prior `state_squashInProg[c][tid]` per-cluster stall (which blocked the arbiter from issuing the squashed thread's instructions during the walk) is **removed** — there is no walk, so no stall. Squashed instructions issue normally (with `squashed=true`) and bypass compute. `iq_insert_ack[]` is NOT deasserted for the squashed thread. Wakeup events arriving after squash are applied normally; squashed consumers are detected at their issue time. `regScoreboard` needs **no** explicit rollback (Section 4.2).
 
 ---
 
@@ -903,7 +940,7 @@ The IQ uses a **registered-select model** (HW-friendly, recommended). The C++ ge
 
 | Stage | Decorator | Cycle | Function |
 |-------|-----------|-------|----------|
-| **W1: Wakeup Commit** | `@update_ff` | N (edge) | Apply `pending_wake[]` / `pending_mdu_wake[]` / `pending_insert[]` / `pending_commit[]` / `pending_squash[]` to `state_*`: walk per-cluster dep graph consumer chains, set `src_ready[]` / `mem_deps_ready`, update per-cluster `regScoreboard`, insert into per-cluster ready queues, free entries, etc. |
+| **W1: Wakeup Commit** | `@update_ff` | N (edge) | Apply `pending_wake[]` / `pending_mdu_wake[]` / `pending_insert[]` / `pending_done_idx[]` / `pending_squash[]` to `state_*`: walk per-cluster dep graph consumer chains, set `src_ready[]` / `mem_deps_ready`, update per-cluster `regScoreboard`, insert into per-cluster ready queues, store `squash_boundary[tid]` (lazy squash), release instList entries (`fu_or_lsq_done_idx`, pyisa ADR 0002), free entries, etc. |
 | **S1: Select + Issue** | `@update_once` | N+1 (comb) | Cross-queue age arbiter peeks 5 clusters' oldest. Per-cluster `fu_pool.getUnit()` (combinational). Push issue bundle to `readoperand.issue_req()` (ADR 0007). Free pipelined FUs via `cluster_fu_pool.freeUnitNextCycle()`. |
 | **E1: ReadOperand** | (ReadOperand block) | N+2 | ReadOperand consumes the issued bundle from the 1-cycle register (Phase A operand read). |
 
@@ -919,8 +956,8 @@ The IQ uses a **registered-select model** (HW-friendly, recommended). The C++ ge
 Cycle N sim_tick():
   ├─ @update_ff (Layer 5) — runs FIRST
   │   ├─ reset handling
-  │   ├─ apply pending_squash (priority over wakeups; invalidates entries first; broadcast to clusters;
-  │   │   recycle IQ entry slots to per-cluster free list — C4 fix, §5.10)
+  │   ├─ apply pending_squash (pyisa ADR 0002: lazy — store squash_boundary[tid]; notify MemDepUnit;
+  │   │   NO instList walk, NO entry recycle, NO dep graph cleanup — §5.10)
   │   ├─ apply pending_wake[] (wb_wake_seqnum from WriteBack): shared seqnum CAM → route to cluster;
   │   │   walk per-cluster dep graph, set src_ready, update per-cluster regScoreboard,
   │   │   enqueue to readyInsts[c][op_class] via addIfReady; push multi-cycle to instsToExecute;
@@ -929,10 +966,11 @@ Cycle N sim_tick():
   │   ├─ commit pending_issue[] (from prev cycle's up_select_issue): mark issued/inIQ/fu_idx,
   │   │   pop readyInsts, push instsToExecute gated on op_latency==1 (Critical C3),
   │   │   increment wbOutstanding for multi-cycle
-  │   ├─ apply pending_insert[]: route to cluster; addToDependents + addToProducers + addIfReady/nonSpec/barrier
+  │   ├─ apply pending_insert[]: route to cluster; addToDependents + addToProducers + addIfReady/nonSpec/barrier;
+  │   │   append to UNIFIED per-cluster instList (pyisa ADR 0002, §5.2)
   │   ├─ apply pending_nonSpec: scheduleNonSpec release (route to cluster)
-  │   ├─ apply pending_commit: free per-cluster instList entries; recycle IQ entry slots
-  │   │   (C4 fix, §5.9); clear seqnum CAM; pop instsToExecute
+  │   ├─ apply pending_done_idx (fu_or_lsq_done_idx from FU/LSQ — pyisa ADR 0002, §5.9):
+  │   │   clear unified instList entry; recycle IQ entry slot; clear seqnum CAM; pop instsToExecute
   │   ├─ drain deferredMemInsts / retryMemInsts (MemIQ cluster) → addReadyMemInst
   │   └─ clear consumed pending_* (Layer 5 is the last consumer for these)
   │
@@ -940,7 +978,8 @@ Cycle N sim_tick():
   │
   └─ @update_once (Layers 2–4) — runs AFTER @update_ff, reads committed state_*
       ├─ up_select_issue (Layer 4): cross_queue_arbitrate → cluster fu_pool.getUnit (CallerIfcCL),
-      │   readoperand.issue_req (CallerIfcCL), cluster fu_pool.freeUnitNextCycle (CallerIfcCL),
+      │   lazy squash check (inst.seqNum vs squash_boundary[inst.tid] — pyisa ADR 0002, §5.5),
+      │   readoperand.issue_req (CallerIfcCL, with squashed[] flag), cluster fu_pool.freeUnitNextCycle (CallerIfcCL),
       │   write pending_issue[] (state mutation deferred to next cycle's @update_ff)
       ├─ CalleeIfcCL methods invoked by other blocks store into pending_* (Layer 1)
       └─ (no @update_ff calls; no state_* mutation — only pending_* writes)
@@ -953,8 +992,9 @@ M(insert.rdy)        < U(up_select_issue)
 M(wakeDependents)    < U(up_select_issue)     # wb_wake_seqnum from WriteBack
 M(wakeDependents.rdy)< U(up_select_issue)
 M(mdu_wakeup)        < U(up_select_issue)
-M(commit)            < U(up_select_issue)
 M(scheduleNonSpec)   < U(up_select_issue)
+M(fu_or_lsq_done_idx) < U(up_select_issue)    # FU/LSQ done signal (pyisa ADR 0002) — instList release
+M(fu_or_lsq_done_idx.rdy) < U(up_select_issue)
 M(rescheduleMemInst) < U(up_select_issue)     # replay methods (round-2 C5)
 M(replayMemInst)     < U(up_select_issue)
 M(retryMemInst)      < U(up_select_issue)
@@ -962,12 +1002,13 @@ M(blockMemInst)      < U(up_select_issue)
 M(cacheUnblocked)    < U(up_select_issue)
 M(deferMemInst)      < U(up_select_issue)
 M(translationCompleted) < U(up_select_issue)
+# M(commit) removed (pyisa ADR 0002) — Commit walks ROB, not instList; no commit_seqnum to IQ
 U(up_select_issue)   < M(readoperand.issue_req)   # select before issue call (ADR 0007)
 U(up_select_issue)   < M(cluster_fupool[c].getUnit)
 U(up_select_issue)   < M(cluster_fupool[c].freeUnitNextCycle)
 ```
 
-> **Single-edge `@update_ff` workload ceiling (Issue 21):** for `ClusterIQSize ≤ 64` (per cluster) with `MaxWidth ≤ 4` and `IQ_MAX_WAKEUP_FANOUT ≤ IssueWidth`, the `@update_ff` edge (squash + wakeups + MDU wakeups + issue commit + inserts + nonSpec + commit + replay drain) is assumed to fit one clock period. For larger configs, `up_apply_wakeups` and `up_commit_inserts` may be split across 2 edges (wakeups commit in edge N→N+1, inserts in N+1→N+2), adding 1 cycle to the insert→select-eligible latency (§6.3). The single-edge model is the default; the multi-edge split is selected via `IQ_UPDATE_FF_STAGES` (§9, default `1`). Multi-cycle squash (§6.3) is already separate from this split.
+> **Single-edge `@update_ff` workload ceiling (Issue 21, updated for pyisa ADR 0002):** for `ClusterIQSize ≤ 64` (per cluster) with `MaxWidth ≤ 4` and `IQ_MAX_WAKEUP_FANOUT ≤ IssueWidth`, the `@update_ff` edge (lazy squash boundary store + wakeups + MDU wakeups + issue commit + inserts + nonSpec + fu_or_lsq_done_idx release + replay drain) is assumed to fit one clock period. The lazy squash (pyisa ADR 0002) is now O(1) — just storing `squash_boundary[tid]` — so it adds negligible load vs the prior multi-cycle walk. For larger configs, `up_apply_wakeups` and `up_commit_inserts` may be split across 2 edges (wakeups commit in edge N→N+1, inserts in N+1→N+2), adding 1 cycle to the insert→select-eligible latency (§6.3). The single-edge model is the default; the multi-edge split is selected via `IQ_UPDATE_FF_STAGES` (§9, default `1`).
 
 ### 6.3 Latency Components
 
@@ -979,10 +1020,11 @@ U(up_select_issue)   < M(cluster_fupool[c].freeUnitNextCycle)
 | Select → ReadOperand consumes | 1 cycle | `readoperand.issue_req` writes registered bundle in N; ReadOperand consumes in N+1 (ADR 0007) |
 | FU allocation | 0 cycles (comb) | `cluster_fupool[c].getUnit` returns same-cycle within `@update_once` |
 | FU completion (multi-cycle) | `op_latency` cycles | FUPool fires `fu_complete` to WriteBack at `N + opLatency` (registered down-counter; ADR 0002). 1-cycle shift from gem5's `N + opLatency - 1` is a deliberate CL adaptation. WriteBack then signals IQ via `wb_wake_seqnum` (same `@update_once` phase, ADR 0009). |
-| Commit → IQ entry freed | `commitToIEWDelay` cycles | Backward bus latency |
+| FU/LSQ done → instList entry freed | 0–1 cycle (pyisa ADR 0002) | `fu_or_lsq_done_idx` (§3.7) arrives at FU/LSQ completion; IQ clears instList entry + recycles IQ slot in the next `@update_ff` edge. Replaces the prior `commitToIEWDelay` commit-walk path. |
+| Commit → IQ entry freed | N/A (pyisa ADR 0002) | Commit walks the ROB, not instList. The IQ receives no `commit_seqnum[tid]`. IQ entry recycling is driven by `fu_or_lsq_done_idx` (above), NOT by commit. |
 | Non-spec release → select-eligible (non-mem) | 1 cycle | `pending_nonSpec` committed at N's edge; `addIfReady` enqueues; select in N+1 |
 | Non-spec release → select-eligible (mem) | 2 cycles | N edge commits release + calls `MDU.nonSpecInstReady`; N+1 MDU pushes `mdu_wakeup`; N+2 select |
-| Squash walk | 1 cycle (ClusterIQSize ≤ 64) or `ceil(ClusterIQSize/SquashWidth)` cycles | Multi-cycle: per-thread select stalls for squashed thread in affected cluster; wakeups buffered |
+| Squash (lazy) | 0 cycles (pyisa ADR 0002) | `up_do_squash` just stores `squash_boundary[tid]` (O(1)). Squashed instructions are detected at issue time (§5.5) and bypass compute. Replaces the prior 1-cycle / `ceil(ClusterIQSize/SquashWidth)`-cycle walk. |
 
 > **`op_latency` configuration semantics (round-2 C2, ADR 0002 stands):** `op_latency` configuration values are gem5-native (taken directly from the FUPool capability matrix). The CL model applies them via a registered down-counter that fires at `N+opLatency`, producing a uniform +1-cycle-per-producer shift from gem5's `N+opLatency-1` event-schedule semantics. This shift is intentional (ADR 0002) and does not affect functional correctness — only the absolute cycle count of dependent chains. Do NOT subtract 1 from config values; the shift is a property of the registered model, not a configuration error.
 
@@ -1046,23 +1088,32 @@ Mem:     MDU.nonSpecInstReady → MDU.mdu_wakeup (next cycle) → addReadyMemIns
 Issue, ReadOperand, FUPool/LSQ, WriteBack; for barrier: MDU.completeInst releases dependent mem insts
 ```
 
-### 7.4 Squash Flow
+### 7.4 Squash Flow (Lazy — pyisa ADR 0002)
 
 ```
 Commit detects mispredict → backward bus: bc_iew_squash[tid] + bc_done_seqnum[tid]
    ↓ (commitToIEWDelay cycles)
 IQ.squash (CalleeIfcCL) → buffers to pending_squash[]
-   ↓ (@update_ff: doSquash walk, broadcast to all 5 clusters; single- or multi-cycle per cluster)
-For each squashed inst (tail→head per cluster, seqNum > squashedSeqNum):
-  - Path A/B (normal/acq_rel): remove consumer edges from per-cluster dep graph
-  - Path C (non-spec/atomic/barrier): remove from state_nonSpecInsts[c]
-  - All paths: clear per-cluster dep graph producer heads for dest regs; clear seqnum CAM entry;
-    recycle IQ entry slot to per-cluster free list (round-3 C4 fix)
-  - Mark squashed, can_commit=1; erase from state_instList[c][tid]
+   ↓ (@update_ff: LAZY — store squash_boundary[tid] = bc_done_seqnum[tid]; notify MemDepUnit.
+   │   NO instList walk, NO entry clear, NO dep graph cleanup — §5.10)
 MemDepUnit.squash(squashedSeqNum, tid)
    ↓
-Cross-queue arbiter resumes for surviving instructions (per-thread stall, C14);
-    regScoreboard needs no rollback
+Squashed instructions REMAIN in IQ / dep graph / ready queues.
+   ↓ (when selected for issue — §5.5)
+up_select_issue: read inst.tid + inst.seqNum; compare against squash_boundary[inst.tid].
+   If inst.seqNum > squash_boundary[inst.tid]: mark squashed=true on issue bundle.
+   ↓ (issue to ReadOperand with squashed=true flag — ADR 0007)
+FUPool: squashed=true → bypass compute() (skip actual FU work). Still send fu_complete to WriteBack.
+   ↓
+WriteBack: squashed completion skips PhysRegFile write + Scoreboard set, BUT still calls
+   wakeDependents (wb_wake_seqnum) — propagates wakeup to dependents (who may also be squashed
+   and bypassed). Clears dep graph producer head after consumer chain drained (§5.4).
+   ↓
+FUPool/LSQ sends fu_or_lsq_done_idx → IQ clears instList entry, recycles IQ slot,
+   clears seqnum CAM (§5.9). Object reference dropped → Python GC frees.
+   ↓
+Cross-queue arbiter continues normally (no per-thread stall — lazy squash, §5.10);
+    regScoreboard needs no rollback (§4.2)
 ```
 
 ---
@@ -1108,16 +1159,21 @@ Each cluster's IQ entry transitions through these conceptual states. They are en
                 ┌─────────────────────────────┐
                 │  COMPLETED                   │
                 │  executed=1, can_commit=1    │
-                │  awaiting commit notification│
+                │  awaiting fu_or_lsq_done_idx │
                 └──────┬──────────────────────┘
-                       │ commit(seqnum) frees instList entry; recycles IQ entry slot
-                       │ (C4 fix, §5.9); pops instsToExecute
+                       │ fu_or_lsq_done_idx (FU/LSQ → IQ, §3.7/§5.9) clears instList entry,
+                       │ recycles IQ entry slot (pyisa ADR 0002 — Commit does NOT walk instList);
+                       │ pops instsToExecute; clears seqnum CAM
                        ▼
                 ┌─────────────────────────────┐
                 │  FREED (entry recycled)      │
                 └─────────────────────────────┘
 
-    Any state ──squash──> SQUASHED (squashed=1, can_commit=1, removed from queues/maps)
+    Squash (pyisa ADR 0002 — LAZY): does NOT transition the entry immediately.
+    squash_boundary[tid] is stored (§5.10). The entry stays in its current state until
+    selected for issue, at which point it is marked squashed=true (§5.5), bypasses
+    compute in FUPool, and flows through COMPLETED → FREED via fu_or_lsq_done_idx
+    (same path as normal completion). No separate SQUASHED state is needed.
 ```
 
 ### 8.2 Per-Thread Memory-Replay Sub-FSM (MemIQ cluster, mem insts only)
@@ -1125,7 +1181,7 @@ Each cluster's IQ entry transitions through these conceptual states. They are en
 | State | List | `can_issue` | `issued` | Transition out |
 |-------|------|:-----------:|:--------:|----------------|
 | READY | `state_readyInsts[MemIQ][op_class]` | 1 | 0 | Selected by `up_select_issue` (cross-queue arbiter picks MemIQ head) |
-| ISSUED | `state_instList[MemIQ][tid]` (still in IQ) | — | 1 | Execute result determines path |
+| ISSUED | `state_instList[MemIQ]` (unified, pyisa ADR 0002 — still in IQ) | — | 1 | Execute result determines path |
 | RESCHEDULE | (in MDU) | 0 | 0 | MDU re-eval → `mdu_wakeup` → READY |
 | DEFERRED | `state_deferredMemInsts[MemIQ]` | 0 | 0 | `translationCompleted()` → READY |
 | BLOCKED | `state_blockedMemInsts[MemIQ]` | 0 | 0 | `cacheUnblocked()` → splice to retry |
@@ -1133,7 +1189,7 @@ Each cluster's IQ entry transitions through these conceptual states. They are en
 
 ### 8.3 Global IQ Status (drain detection)
 
-The IQ is **drained** when: **all clusters'** `state_dependGraph[c]` all-empty AND `state_instsToExecute` empty (parent) AND `state_wbOutstanding == 0` (parent) AND all `state_deferredMemInsts[c]`/`state_blockedMemInsts[c]`/`state_retryMemInsts[c]` empty AND `∀tid: memDepUnit[tid].isDrained()`. (`state_instList[c][tid]` is **not** checked — committed entries are cleaned up lazily via the commit notification path.)
+The IQ is **drained** when: **all clusters'** `state_dependGraph[c]` all-empty AND `state_instsToExecute` empty (parent) AND `state_wbOutstanding == 0` (parent) AND all `state_deferredMemInsts[c]`/`state_blockedMemInsts[c]`/`state_retryMemInsts[c]` empty AND `∀tid: memDepUnit[tid].isDrained()`. (`state_instList[c]` (unified, pyisa ADR 0002) is **not** checked — entries are cleaned up lazily via the `fu_or_lsq_done_idx` path (§5.9) when FU/LSQ signals completion; in-flight instructions still hold instList entries until their FU/LSQ done signal arrives.)
 
 ### 8.4 Reset
 
@@ -1146,18 +1202,19 @@ The IQ is **drained** when: **all clusters'** `state_dependGraph[c]` all-empty A
 | `state_consumerPool[c][*].valid` | 0 (free list initialized to all indices, per cluster) |
 | `state_deferredWakePregs[c]` | empty (round-2 C7) |
 | `state_seqnum_cam[*].valid` | 0 (shared, §4.8) |
-| `state_instListHead[c][*]` / `state_instListTail[c][*]` | `INVALID` (per-cluster doubly-linked list) |
+| `state_instListHead[c]` / `state_instListTail[c]` | `INVALID` (UNIFIED per-cluster doubly-linked list, pyisa ADR 0002 — NOT `[c][tid]`) |
 | `state_readyInsts[c][*]`, `state_listOrder[c]` | empty (per cluster) |
+| `state_ageMatrix[c][*][*]` | 0 (N×N age matrix, pyisa ADR 0002 — all entries same age; populated at allocation) |
 | `state_nonSpecInsts[c]` | empty (per cluster) |
-| `state_instList[c][*]`, replay lists, `state_instsToExecute` | empty |
+| `state_instList[c]`, replay lists, `state_instsToExecute` | empty (`state_instList[c]` is UNIFIED per-cluster, pyisa ADR 0002) |
 | `state_freeEntries` | `IQSize` (parent, sum across clusters) |
 | `state_clusterFreeEntries[c]` | `ClusterIQSize` (per cluster) |
 | `state_cluster_free_list[c]` | initialized to all indices `0..ClusterIQSize-1` (LIFO, per cluster; round-3 C4 fix) |
 | `state_count[c][tid]` | 0 (per cluster) |
 | `state_maxEntries[c][tid]` | per SMT policy (Dynamic = ClusterIQSize; Partitioned = ClusterIQSize/numThreads; Threshold = `ClusterIQSize × smtIQThreshold / 100`) |
 | `state_wbOutstanding` | 0 (parent) |
-| `state_squashInProg[c][tid]` | 0 (per cluster) |
-| All `pending_*` | cleared |
+| `squash_boundary[tid]` | unset/cleared (parent, per-thread — pyisa ADR 0002; replaces the removed `state_squashInProg[c][tid]` / `state_squashedSeqNum[c][tid]`) |
+| All `pending_*` (incl. `pending_done_idx`) | cleared |
 
 ---
 
@@ -1179,19 +1236,20 @@ The IQ is **drained** when: **all clusters'** `state_dependGraph[c]` all-empty A
 | `IQ_DEP_GRAPH_CONSUMER_POOL_SIZE` | `ClusterIQSize × MaxSrcRegs` | Per-cluster consumer pool entries; smaller pool triggers broadcast-wakeup fallback on overflow |
 | `IQ_MAX_WAKEUP_FANOUT` | `IssueWidth` | Max consumers woken per dest reg per cycle (per cluster); excess deferred via `wakeup_pending` + `state_deferredWakePregs[c]` |
 | `IQ_WAKE_SELECT_CYCLES` | `2` (registered-select, recommended) | `1` = same-cycle wakeup+select (HW-unfriendly CAM+5-way arbiter in one cycle); `2` = registered-select (this spec's default) |
-| `IQ_SELECT_ARCHITECTURE` | `CrossQueue5Way` | `CrossQueue5Way` (5-way age compare across clusters, ADR 0008); within a cluster, `Iterative` (mask + re-evaluate) for small op-class counts, `SortingNetwork` for larger |
+| `IQ_SELECT_ARCHITECTURE` | `CrossQueue5Way` | `CrossQueue5Way` (5-way age compare across clusters, ADR 0008); within a cluster, `Iterative` (mask + re-evaluate) for small op-class counts, `SortingNetwork` for larger, OR `AgeMatrix` (N×N age matrix, pyisa ADR 0002 — replaces seqnum-based intra-cluster age compare) |
 | `IQ_CAM_PARTITION` | `Monolithic` | `Monolithic` / `PartitionedByRegClass` / `PartitionedByIQBank` (per-cluster dep graph CAMs) |
 | `IQ_BROADCAST_WAKEUP_SCAN_CYCLES` | `1` | 1 = combinational parallel compare per cluster (recommended for `ClusterIQSize ≤ 64`); >1 = multi-cycle sequential scan |
 | `IQ_MEMDEPS_ZERO_FAST_PATH` | `true` | Skip MDU insert when inst has no mem deps (saves 1 cycle on the mem-inst dispatch path). [Issue 18] |
 | `IQ_INSERT_ACK_PIPELINED` | `false` | If true, `insert_ack` is registered (1-cycle) rather than combinational. [Issue 18] |
 | `IQ_UPDATE_FF_STAGES` | `1` | 1 = single-edge `@update_ff` (default, `ClusterIQSize ≤ 64`); 2 = split wakeups/inserts across 2 edges (see §6.2). [Issue 21] |
 | `IQ_FU_ALLOC_PIPELINED` | `false` (future) | If true, FU allocation is pipelined (request N, response N+1), adding 1 cycle to Select→ReadOperand latency. [round-2 C17] |
-| `SquashWidth` | `ClusterIQSize` (single-cycle) for `ClusterIQSize ≤ 64`; else `16` | Entries processed per squash-walk cycle (per cluster) |
+| `SquashWidth` | N/A (pyisa ADR 0002) | **Removed** — lazy squash stores `squash_boundary[tid]` (O(1), no walk). The prior per-cluster squash-walk width is no longer applicable. |
 | `MDU_WakeupWidth` | `IssueWidth` | MemDepUnit wakeup ports per cycle |
 | `smtIQPolicy` | `Dynamic` | `Dynamic` / `Partitioned` / `Threshold` (applied per cluster) |
 | `smtIQThreshold` | Configurable | Percent (Threshold policy) |
-| `commitToIEWDelay` | Configurable | Backward bus latency (cycles) from Commit to IEW |
+| `commitToIEWDelay` | Configurable | Backward bus latency (cycles) from Commit to IEW. Still applies to `bc_iew_squash[tid]`/`bc_done_seqnum[tid]` (lazy squash boundary store) and `scheduleNonSpec`. (pyisa ADR 0002: no longer applies to a commit walk — Commit walks the ROB, not instList.) |
 | `FUIdxWidth` | `log2(NumFUs_In_Cluster)` | FU index width (per cluster; FUs are not shared across clusters, ADR 0008) |
+| `InstListIdxWidth` | `log2(ClusterIQSize)` | instList entry index width (pyisa ADR 0002 — carried on `fu_or_lsq_done_idx`, §3.7; encodes cluster + cluster-local iq_idx) |
 | `OpClassWidth` | `log2(Num_OpClasses)` | Op-class encoding width |
 | `SeqNumWidth` | 48–64 (model) / 16–32 (HW with wrap) | Sequence number width (the completion identifier, R2-C3) |
 | `PhysRegIdWidth` | `log2(NumPhysRegs)` | Physical register index width |

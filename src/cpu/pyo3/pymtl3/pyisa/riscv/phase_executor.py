@@ -36,6 +36,8 @@ from .phase_dataclasses import (
     VecAluVVResult, VecAluVXResult, VecMaskResult,
     VecWholeRegMoveResult, VecScalarMoveResult, VecExtractToScalarResult,
     VecLsuUnitStrideLoadResult, VecLsuUnitStrideStoreResult, VecLsuStubResult,
+    # Extracted result for FUPool/fu_complete integration
+    ExtractedResult,
 )
 
 
@@ -340,11 +342,11 @@ def _read_vec_alu_vv(inst, xc):
     vl_val = xc.get_vl()
     vtype_val = xc.get_vtype()
     vm = getattr(inst, 'vm', 1)
-    # Read source vector registers
     vs1_idx = inst.get_src_reg_idx(0) if inst.numSrcRegs > 0 else 0
     vs2_idx = inst.get_src_reg_idx(1) if inst.numSrcRegs > 1 else 0
-    vec_src_0_val = list(xc.get_vec_reg(vs1_idx)) if vs1_idx > 0 else []
-    vec_src_1_val = list(xc.get_vec_reg(vs2_idx)) if vs2_idx > 0 else []
+    from pyisa.riscv.phase_dataclasses import VecBits
+    vec_src_0_val = VecBits.from_bytes(xc.get_vec_reg(vs1_idx)) if vs1_idx > 0 else VecBits()
+    vec_src_1_val = VecBits.from_bytes(xc.get_vec_reg(vs2_idx)) if vs2_idx > 0 else VecBits()
     return VecAluVVOperands(
         vec_src_0=vec_src_0_val,
         vec_src_1=vec_src_1_val,
@@ -360,7 +362,8 @@ def _read_vec_alu_vx(inst, xc):
     vm = getattr(inst, 'vm', 1)
     scalar_val = xc.get_int_reg(inst.get_src_reg_idx(0)) if inst.numSrcRegs > 0 else 0
     vs2_idx = inst.get_src_reg_idx(1) if inst.numSrcRegs > 1 else 0
-    vec_src_val = list(xc.get_vec_reg(vs2_idx)) if vs2_idx > 0 else []
+    from pyisa.riscv.phase_dataclasses import VecBits
+    vec_src_val = VecBits.from_bytes(xc.get_vec_reg(vs2_idx)) if vs2_idx > 0 else VecBits()
     return VecAluVXOperands(
         scalar_val=scalar_val,
         vec_src=vec_src_val,
@@ -374,8 +377,9 @@ def _read_vec_mask(inst, xc):
     vl_val = xc.get_vl()
     vs1_idx = inst.get_src_reg_idx(0) if inst.numSrcRegs > 0 else 0
     vs2_idx = inst.get_src_reg_idx(1) if inst.numSrcRegs > 1 else 0
-    vec_src_0_val = list(xc.get_vec_reg(vs1_idx)) if vs1_idx > 0 else []
-    vec_src_1_val = list(xc.get_vec_reg(vs2_idx)) if vs2_idx > 0 else []
+    from pyisa.riscv.phase_dataclasses import VecBits
+    vec_src_0_val = VecBits.from_bytes(xc.get_vec_reg(vs1_idx)) if vs1_idx > 0 else VecBits()
+    vec_src_1_val = VecBits.from_bytes(xc.get_vec_reg(vs2_idx)) if vs2_idx > 0 else VecBits()
     return VecMaskOperands(
         vec_src_0=vec_src_0_val,
         vec_src_1=vec_src_1_val,
@@ -385,7 +389,8 @@ def _read_vec_mask(inst, xc):
 def _read_vec_whole_reg_move(inst, xc):
     """Phase A: read vector register for whole-register move."""
     vs_idx = inst.get_src_reg_idx(0) if inst.numSrcRegs > 0 else 0
-    vec_src_val = list(xc.get_vec_reg(vs_idx)) if vs_idx > 0 else []
+    from pyisa.riscv.phase_dataclasses import VecBits
+    vec_src_val = VecBits.from_bytes(xc.get_vec_reg(vs_idx)) if vs_idx > 0 else VecBits()
     return VecWholeRegMoveOperands(vec_src=vec_src_val)
 
 def _read_vec_scalar_move(inst, xc):
@@ -403,7 +408,8 @@ def _read_vec_extract(inst, xc):
     """Phase A: read vector register for extract to scalar."""
     vtype_val = xc.get_vtype()
     vs_idx = inst.get_src_reg_idx(0) if inst.numSrcRegs > 0 else 0
-    vec_src_val = list(xc.get_vec_reg(vs_idx)) if vs_idx > 0 else []
+    from pyisa.riscv.phase_dataclasses import VecBits
+    vec_src_val = VecBits.from_bytes(xc.get_vec_reg(vs_idx)) if vs_idx > 0 else VecBits()
     return VecExtractToScalarOperands(
         vec_src=vec_src_val,
         vtype=vtype_val,
@@ -420,7 +426,8 @@ def _read_vec_lsu_store(inst, xc):
     vl_val = xc.get_vl()
     base_val = xc.get_int_reg(inst.get_src_reg_idx(0)) if inst.numSrcRegs > 0 else 0
     vs_idx = inst.get_src_reg_idx(1) if inst.numSrcRegs > 1 else 0
-    vec_src_val = list(xc.get_vec_reg(vs_idx)) if vs_idx > 0 else []
+    from pyisa.riscv.phase_dataclasses import VecBits
+    vec_src_val = VecBits.from_bytes(xc.get_vec_reg(vs_idx)) if vs_idx > 0 else VecBits()
     return VecLsuUnitStrideStoreOperands(
         base=base_val,
         vec_src=vec_src_val,
@@ -606,29 +613,49 @@ def _write_pseudo_op(inst, xc, result):
 def _write_vec_alu_vv(inst, xc, result):
     """Write back vector ALU result."""
     if inst.numDestRegs > 0:
-        xc.set_vec_reg(inst.get_dest_reg_idx(0), bytes(result.vec_result))
+        from pyisa.riscv.phase_dataclasses import VecBits
+        import math
+        vb = result.vec_result
+        byte_len = max(vb._vlen // 8, 16)
+        xc.set_vec_reg(inst.get_dest_reg_idx(0), vb.value.to_bytes(byte_len, 'little'))
 
 def _write_vec_alu_vx(inst, xc, result):
     """Write back vector ALU VX result."""
     if inst.numDestRegs > 0:
-        xc.set_vec_reg(inst.get_dest_reg_idx(0), bytes(result.vec_result))
+        from pyisa.riscv.phase_dataclasses import VecBits
+        import math
+        vb = result.vec_result
+        byte_len = max(vb._vlen // 8, 16)
+        xc.set_vec_reg(inst.get_dest_reg_idx(0), vb.value.to_bytes(byte_len, 'little'))
 
 def _write_vec_mask(inst, xc, result):
     """Write back vector mask result."""
     if result.vec_result and inst.numDestRegs > 0:
-        xc.set_vec_reg(inst.get_dest_reg_idx(0), bytes(result.vec_result))
+        from pyisa.riscv.phase_dataclasses import VecBits
+        import math
+        vb = result.vec_result
+        byte_len = max(vb._vlen // 8, 16)
+        xc.set_vec_reg(inst.get_dest_reg_idx(0), vb.value.to_bytes(byte_len, 'little'))
     if result.int_result != 0 and inst.numDestRegs > 1:
         xc.set_int_reg(inst.get_dest_reg_idx(1), result.int_result)
 
 def _write_vec_whole_reg_move(inst, xc, result):
     """Write back whole-register vector move."""
     if inst.numDestRegs > 0 and result.vec_result:
-        xc.set_vec_reg(inst.get_dest_reg_idx(0), bytes(result.vec_result))
+        from pyisa.riscv.phase_dataclasses import VecBits
+        import math
+        vb = result.vec_result
+        byte_len = max(vb._vlen // 8, 16)
+        xc.set_vec_reg(inst.get_dest_reg_idx(0), vb.value.to_bytes(byte_len, 'little'))
 
 def _write_vec_scalar_move(inst, xc, result):
     """Write back vector scalar move result."""
     if inst.numDestRegs > 0 and result.vec_result:
-        xc.set_vec_reg(inst.get_dest_reg_idx(0), bytes(result.vec_result))
+        from pyisa.riscv.phase_dataclasses import VecBits
+        import math
+        vb = result.vec_result
+        byte_len = max(vb._vlen // 8, 16)
+        xc.set_vec_reg(inst.get_dest_reg_idx(0), vb.value.to_bytes(byte_len, 'little'))
 
 def _write_vec_extract(inst, xc, result):
     """Write back vector extract to scalar."""
@@ -638,7 +665,11 @@ def _write_vec_extract(inst, xc, result):
 def _write_vec_lsu_load(inst, xc, result):
     """Write back vector load result."""
     if inst.numDestRegs > 0 and result.vec_result:
-        xc.set_vec_reg(inst.get_dest_reg_idx(0), bytes(result.vec_result))
+        from pyisa.riscv.phase_dataclasses import VecBits
+        import math
+        vb = result.vec_result
+        byte_len = max(vb._vlen // 8, 16)
+        xc.set_vec_reg(inst.get_dest_reg_idx(0), vb.value.to_bytes(byte_len, 'little'))
 
 def _write_vec_lsu_store(inst, xc, result):
     """Vector stores have no register writeback."""
@@ -814,9 +845,255 @@ _PHASED_COMPATIBLE_CATEGORIES = {
     'CSR',
     'SYSTEM_PRIV',
     'SYSTEM_FENCE', 'SYSTEM_FENCE_I',
+    'SYSTEM_VSETVL',
     'PSEUDO_OP',
     'ZCMP_STACK', 'ZCMP_MV',
+    'VEC_ALU_VV', 'VEC_ALU_VX', 'VEC_MASK',
+    'VEC_WHOLE_REG_MOVE', 'VEC_SCALAR_MOVE', 'VEC_EXTRACT_TO_SCALAR',
+    'VEC_LSU_UNIT_STRIDE_LOAD', 'VEC_LSU_UNIT_STRIDE_STORE', 'VEC_LSU_STUB',
 }
+
+
+# ============================================================
+# Result Extractor Dispatch (for FUPool/fu_complete integration)
+# ============================================================
+
+def _extract_int_alu_rr(result):
+    """Extract INT_ALU_RR result."""
+    return ExtractedResult(
+        dest_vals=[result.result_0],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_int_alu_ri(result):
+    """Extract INT_ALU_RI result."""
+    return ExtractedResult(
+        dest_vals=[result.result_0],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_lui_auipc(result):
+    return ExtractedResult(
+        dest_vals=[result.result_0],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_int_alu_cm_mv(result):
+    return ExtractedResult(
+        dest_vals=[result.result_0, result.result_1],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_lsu_load(result):
+    return ExtractedResult(
+        eff_addr=getattr(result, 'eff_addr', 0),
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_lsu_store(result):
+    return ExtractedResult(
+        eff_addr=getattr(result, 'eff_addr', 0),
+        store_data=getattr(result, 'store_data', 0),
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_lsu_atomic(result):
+    return ExtractedResult(
+        dest_vals=[result.result_0],
+        eff_addr=getattr(result, 'eff_addr', 0),
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_lsu_lr_sc(result):
+    return ExtractedResult(
+        dest_vals=[result.result_0],
+        eff_addr=getattr(result, 'eff_addr', 0),
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_fpu_rr(result):
+    return ExtractedResult(
+        dest_vals=[result.result_0],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_fpu_ri(result):
+    return ExtractedResult(
+        dest_vals=[result.result_0],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_fpu_fma(result):
+    return ExtractedResult(
+        dest_vals=[result.result_0],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_fpu_compare(result):
+    return ExtractedResult(
+        dest_vals=[result.result_0],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_fpu_float_to_int(result):
+    return ExtractedResult(
+        dest_vals=[result.result_0],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_fpu_int_to_float(result):
+    return ExtractedResult(
+        dest_vals=[result.result_0],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_branch(result):
+    return ExtractedResult(
+        branch_taken=result.branch_taken,
+        actual_target=result.new_npc,
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_jump_jal(result):
+    return ExtractedResult(
+        dest_vals=[result.result_0],
+        actual_target=result.new_npc,
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_jump_jalr(result):
+    return ExtractedResult(
+        dest_vals=[result.result_0],
+        actual_target=result.new_npc,
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_jump_cj(result):
+    return ExtractedResult(
+        actual_target=result.new_npc,
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_jump_cjr(result):
+    return ExtractedResult(
+        actual_target=result.new_npc,
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_csr(result):
+    return ExtractedResult(
+        dest_vals=[result.result_0],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_system_priv(result):
+    return ExtractedResult(
+        actual_target=result.new_npc,
+        trap_detect=result.trap_detect,
+        trap_type=result.trap_type,
+        trap_cause=result.trap_cause,
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_system_fence(result):
+    return ExtractedResult(
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_pseudo_op(result):
+    return ExtractedResult()
+
+def _extract_zcmp_stack(result):
+    return ExtractedResult(
+        dest_vals=[result.result_0],
+        actual_target=result.new_npc,
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_zcmp_mv(result):
+    return ExtractedResult(
+        dest_vals=[result.result_0, result.result_1],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_system_vsetvl(result):
+    return ExtractedResult(
+        dest_vals=[result.result_0],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+_RESULT_EXTRACTOR_DISPATCH = {
+    'INT_ALU_RR': _extract_int_alu_rr,
+    'INT_ALU_RI': _extract_int_alu_ri,
+    'INT_ALU_CM_MV': _extract_int_alu_cm_mv,
+    'LUI_AUIPC': _extract_lui_auipc,
+    'LSU_INT_LOAD': _extract_lsu_load,
+    'LSU_INT_STORE': _extract_lsu_store,
+    'LSU_FLOAT_LOAD': _extract_lsu_load,
+    'LSU_FLOAT_STORE': _extract_lsu_store,
+    'LSU_ATOMIC': _extract_lsu_atomic,
+    'LSU_LR_SC': _extract_lsu_lr_sc,
+    'FPU_RR': _extract_fpu_rr,
+    'FPU_RI': _extract_fpu_ri,
+    'FPU_FMA': _extract_fpu_fma,
+    'FPU_COMPARE': _extract_fpu_compare,
+    'FPU_FLOAT_TO_INT': _extract_fpu_float_to_int,
+    'FPU_INT_TO_FLOAT': _extract_fpu_int_to_float,
+    'BRANCH': _extract_branch,
+    'JUMP_JAL': _extract_jump_jal,
+    'JUMP_JALR': _extract_jump_jalr,
+    'JUMP_CJ': _extract_jump_cj,
+    'JUMP_CJR': _extract_jump_cjr,
+    'CSR': _extract_csr,
+    'SYSTEM_PRIV': _extract_system_priv,
+    'SYSTEM_FENCE': _extract_system_fence,
+    'SYSTEM_FENCE_I': _extract_system_fence,
+    'SYSTEM_VSETVL': _extract_system_vsetvl,
+    'PSEUDO_OP': _extract_pseudo_op,
+    'ZCMP_STACK': _extract_zcmp_stack,
+    'ZCMP_MV': _extract_zcmp_mv,
+}
+
+
+def extract_results(category, result):
+    """Extract fu_complete fields from a category-typed result dataclass.
+    
+    Args:
+        category: Category string (e.g., 'INT_ALU_RR')
+        result: Category-typed result dataclass
+        
+    Returns:
+        ExtractedResult with populated fields
+    """
+    extractor = _RESULT_EXTRACTOR_DISPATCH.get(category)
+    if extractor is None:
+        return ExtractedResult()
+    return extractor(result)
 
 
 def execute_phased(inst, xc, trace_data=None):

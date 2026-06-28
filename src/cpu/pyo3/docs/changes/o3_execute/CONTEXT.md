@@ -97,3 +97,33 @@ The LSQ's `dcache_resp` CalleeIfcCL carries a 2-bit `failure_type ∈ {None, Ret
 
 **TLBI controller**:
 A peer block (to be specified) that drives `tlbi_inv` (CalleeIfcCL → LSQ) to invalidate stale translations and consumes `tlbi_sync_comp` (CallerIfcCL from LSQ) as a sync barrier. The LSQ sets `has_stale_translation=1` on entries in the invalidated range and re-translates them. Full integration in the baseline CL model — not deferred. See ADR 0013.
+
+### IQ Architecture (pyisa FU Integration Grilling)
+
+**Unified instList**:
+A single shared `instList[entry]` per cluster IQ (NOT `instList[MaxThreads]`). Threads' instructions interleave in insertion order. The instList exists ONLY to support FU/LSQ execution — keeping instruction objects alive while they flow through the execute path. Commit operates on the ROB (separate structure), not instList. Object lifetime: Dispatch → FU/LSQ completion (signaled back to IQ, then released).
+_Avoid_: "per-thread instList[tid]", "instList held until Commit"
+
+**No commit walk through instList**:
+Commit walks the ROB (per-thread), not the IQ's instList. No `commit_seqnum[tid]` control signal to IQ. The IQ's instList is FU/LSQ-support only — once FU/LSQ signals completion, the entry is released regardless of commit state. seqnum in the Instruction object is used only for (1) issue-time squash check, (2) nonSpecInsts key.
+_Avoid_: "seqnum needed for commit walk in IQ"
+
+**FU/LSQ done signal (`fu_or_lsq_done_idx`)**:
+A control-signal Bits wire from FU/LSQ to IQ carrying the instList entry index of the completed instruction. Sent after FU compute (or memory access for LSQ), including squashed-bypass completions. IQ uses it to release the instList entry — no need to wait for commit.
+_Avoid_: "done signal carries seqnum" (uses instList entry index instead)
+
+**No CAM (direct-indexed dependency graph)**:
+The IQ replaces traditional associative CAM with `dependGraph[phys_reg_flatIndex]` (forwarding network) + `regScoreboard[phys_reg_flatIndex]` (per-reg ready bit). Writeback directly looks up `dependGraph[dest_reg.flatIndex()]` to wake dependents — O(1) lookup, no associative search. Matches gem5's existing implementation (`inst_queue.cc:247-250, 1143-1168`).
+_Avoid_: "IQ CAM", "associative wakeup search"
+
+**N×N age matrix (per-cluster)**:
+Per-cluster N×N age matrix for arbitration. Each cluster IQ has its own matrix (small — per-cluster IQ size). The matrix is updated at allocation (newest entry sets its row younger than all existing). Replaces seqnum-based age comparison. Cross-cluster arbitration uses the cross-queue age arbiter (5-way compare).
+_Avoid_: "seqnum compare for age", "global age matrix"
+
+**Lazy squash (issue-time detection)**:
+On squash from ROB, IQ stores `squash_boundary[tid]` (per-thread). Does NOT walk instList or clear entries. At issue time: IQ reads `inst.tid` + `inst.seqNum` from the Instruction object, compares against `squash_boundary[inst.tid]`. If squashed, marks the instruction with a `bypass` flag on the issued bundle. No CAM cleanup needed — issued entries leave the IQ normally.
+_Avoid_: "squash walks instList", "squash clears IQ entries"
+
+**Squashed bypass (FU + WriteBack behavior)**:
+Squashed instructions (detected at issue time) are issued with `squashed=true` flag. FUPool skips `compute()` but still sends `fu_complete` to WriteBack (with `squashed=true`). WriteBack skips PhysRegFile write + Scoreboard + IEWControl signaling, but still calls wakeDependents (propagates wakeup to dependents, who may also be squashed). FU/LSQ still sends `fu_or_lsq_done_idx` to release the instList entry. Matches the architectural invariant: "squashed instructions still wake dependents to avoid deadlock".
+_Avoid_: "skip wakeDependents for squashed", "don't release instList for squashed"

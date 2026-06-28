@@ -7,6 +7,13 @@
 
 ---
 
+> **Architectural context (pyisa FU integration — [ADR 0002: pyisa Scope Boundary](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md)):**
+>
+> - **Commit operates on the ROB, not the IQ's instList.** The IQ's instList is FU/LSQ-support only (object lifetime: Dispatch → FU/LSQ completion). instList entries are released when FU/LSQ signals done (`fu_or_lsq_done_idx`), not at commit. Commit-related info (seqnum, tid, etc.) lives in the ROB entries. There is no Commit walk of the IQ's instList.
+> - **Trap execution uses `op_class`** (trap_type from decode, unconditional). For SYSTEM_PRIV instructions (ECALL/MRET/SRET/WFI), Commit reads `inst.opClass` to dispatch to the appropriate trap handler. `trap_detect` is removed from the completion interface — replaced by `op_class` for unconditional traps.
+> - **Fault handling uses `fault_detect` / `fault_type`** (operand-dependent, from pyisa `compute()`), propagated FUPool → WriteBack → IEWControl → Commit.
+> - **Sends `squash_boundary[tid]` to IQ for lazy squash.** On any squash (branch mispredict, fault, trap), Commit emits a per-thread `squash_boundary[tid]`; the IQ stores it and checks at issue time (no instList walk).
+
 ## 1. Interfaces and Signals
 
 Notation:
@@ -130,9 +137,10 @@ During squash recovery Rename walks the ROB and pushes squashed instructions' ne
 
 | Signal | Width | Description |
 |--------|-------|-------------|
-| `bc_iew_squash[MaxThreads]` | MaxThreads | Squash signal |
+| `bc_iew_squash[MaxThreads]` | MaxThreads | Squash signal. Drives the IQ to latch `bc_squash_boundary[tid]` for lazy squash (issue-time detection); the IQ does NOT walk instList on squash. |
 | `bc_iew_rob_squashing[MaxThreads]` | MaxThreads | ROB is actively squashing |
-| `bc_non_spec_seqnum[MaxThreads]` | SeqNumWidth | Release non-speculative instruction for issue |
+| `bc_squash_boundary[MaxThreads]` | SeqNumWidth | Per-thread squash boundary seqNum sent to the IQ on any squash (branch mispredict, fault, trap). Control signal only — the IQ stores it and uses it for issue-time squash detection (lazy squash, no walk). Replaces any "IQ squash walk" behavior. |
+| `bc_non_spec_seqnum[MaxThreads]` | SeqNumWidth | Release non-speculative instruction for issue. Carries the `scheduleNonSpec_seqnum` semantics — the ONLY Commit→IQ signal for non-speculative scheduling. The IQ uses it to look up `nonSpecInsts[seqnum]` and mark the entry ready to issue. |
 | `bc_strictly_ordered[MaxThreads]` | MaxThreads | Strictly-ordered instruction commit |
 | `bc_strictly_ordered_load[MaxThreads]` | StrictOrderedLoadWidth | Strictly-ordered load replay info |
 | `bc_serialize_after_active[MaxThreads]` | MaxThreads | `SerializeAfter` instruction is at ROB head. Detection window exists between IQ dispatch and ROB-head arrival; cross-reference the `rob_insert_is_serialize_after[InsertWidth]` mitigation signal defined in the Rename/IQ specs. (CONTEXT.md Known Gap #10: never asserted in impl.) |
@@ -312,12 +320,20 @@ else:
     return false   # break and retry next cycle
 ```
 
+> **Non-spec scheduling signal (ADR 0002):** `bc_non_spec_seqnum[tid]` is the `scheduleNonSpec_seqnum` signal — the ONLY Commit→IQ signal for non-speculative instruction scheduling. The IQ uses it to look up `nonSpecInsts[seqnum]` and mark the entry ready to issue. Commit does NOT walk the IQ's instList to find the non-spec instruction; the lookup is keyed by seqnum inside the IQ's `nonSpecInsts` map.
+
 ### 3.6 Fault and Trap Handling
 
-When the ROB head carries a fault and the guard (`inst_num == 0 && !iew_has_stores_to_wb[tid]`) is met:
+> **Trap vs fault distinction (ADR 0002 — pyisa Scope Boundary):**
+> - **Unconditional traps** are detected at **decode** and dispatched at Commit by reading `inst.opClass` (the `trap_type` from decode). For SYSTEM_PRIV instructions: ECALL → `do_ecall()`, MRET → `do_mret()`, SRET → `do_sret()`, WFI → `do_wfi()`. `trap_detect` is removed from the completion interface — the instruction IS a trap, identified by `op_class`.
+> - **Operand-dependent faults** are detected by pyisa `compute()` via `fault_detect` + `fault_type`, propagated FUPool → WriteBack → IEWControl → Commit (via `wb_rob_update_fault`). Examples: misaligned EA, divide-by-zero, illegal SRET (operand/CSR-dependent). On fault: squash younger instructions, write fault CSR state, redirect PC to the trap vector.
+>
+> Both paths converge on the trap/fault handling sequence below.
+
+When the ROB head carries a fault (operand-dependent, via `fault_detect`/`fault_type`) or is a SYSTEM_PRIV trap (via `op_class`) and the guard (`inst_num == 0 && !iew_has_stores_to_wb[tid]`) is met:
 
 1. Mark head completed.
-2. Execute `cpu_trap(tid, fault)` to update ISA state.
+2. Dispatch the trap/fault: for SYSTEM_PRIV traps (ECALL/MRET/SRET/WFI), read `inst.opClass` and call `do_ecall()` / `do_mret()` / `do_sret()` / `do_wfi()`; for operand-dependent faults, execute `cpu_trap(tid, fault)` to update ISA state (write fault CSR state, redirect PC to the trap vector).
 3. Set `noSquashFromTC[tid]` during the critical section.
 4. Schedule `processTrapEvent` after `trapLatency` cycles (or `syscallRetryLatency` for `SyscallRetryFault`, CPU-sourced — CONTEXT.md Known Gap #9: impl uses single `trapLatency` only); set `trapInFlight[tid]` and `trapPending[tid]`, `trapCount[tid] = trapLatency`. The authoritative end-to-end latency is `trapLatency + 1` cycles (round-1 §4.2): cycle N detects fault, cycle N+`trapLatency` sets `trapSquash`, cycle N+`trapLatency+1` drives the backward bus.
 5. `commitStatus[tid] = TrapPending`.
@@ -371,6 +387,8 @@ In addition to calling `squashAll(tid)` and clearing `fip_fifo[tid]`, `trapSquas
 - `bc_trap_pending[tid] = 0`
 
 (Matches C++ `squashFromTrap` at `commit.cc:544-549`.)
+
+> **Squash boundary to IQ — lazy squash (ADR 0002):** For every squash source above (trap, `squashAfter`, IEW mispredict / memory violation), Commit drives `bc_squash_boundary[tid]` with the per-thread squash boundary seqNum (the same value driven on `rob_squash_seqnum` for IEW squashes; `lastCommitedSeqNum[tid]` / `rob_head_seqnum - 1` for trap / `squashAll`). This is a control signal: the IQ stores `squash_boundary[tid]` and uses it for issue-time squash detection — it does NOT walk `instList` on squash. Squashed instructions are bypassed at issue and still complete through WriteBack with a `squashed` flag (see ADR 0002 §"IQ internal architecture"). This replaces any "Commit walks IQ instList" or "IQ squash walk" behavior — Commit walks the ROB only.
 
 ### 3.8 `squashAfter` Two-Phase Handling
 
