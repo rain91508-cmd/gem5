@@ -552,13 +552,14 @@ def format IOp(code, imm_type='int64_t', imm_code='imm = sext(IMM12, 12)',
 
 def format FenceOp(code, imm_type='int64_t', *opt_flags) {{
     regs = ['destRegIdx(0)','srcRegIdx(0)']
-    enhanced_code = (
-        '        self.fence_pred = bits(self.machInst, 31, 28)\n'
-        '        self.fence_succ = bits(self.machInst, 27, 24)\n'
-        '        self.fm = bits(self.machInst, 23, 20)\n'
-    ) + code
+    fence_imm_code = (
+        'imm = sext(IMM12, 12);\n'
+        'self.fence_pred = bits(self.machInst, 31, 28);\n'
+        'self.fence_succ = bits(self.machInst, 27, 24);\n'
+        'self.fm = bits(self.machInst, 23, 20);\n'
+    )
     iop = InstObjParams(name, Name, 'ImmOp<%s>' % imm_type,
-        {'code': enhanced_code, 'imm_code': 'imm = sext(IMM12, 12);',
+        {'code': code, 'imm_code': fence_imm_code,
          'regs': ','.join(regs)}, opt_flags)
     header_output = ImmPhasedDeclare.subst(iop)
     decoder_output = ImmConstructor.subst(iop)
@@ -644,8 +645,8 @@ def format SystemOp(code, *opt_flags) {{
 
 def format CSROp(code, read_cond, write_cond, *opt_flags) {{
     enhanced_code = (
-        '        self.csr_num = bits(self.machInst, 31, 20)\n'
-        '        self.csr_write_valid = (' + write_cond + ')\n'
+        '                    self.csr_num = bits(self.machInst, 31, 20)\n'
+        '                    self.csr_write_valid = (' + write_cond + ')\n'
     ) + code
     iop = InstObjParams(name, Name, 'CSROp',
         {'code': enhanced_code, 'read_cond': read_cond,
