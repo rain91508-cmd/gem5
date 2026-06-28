@@ -417,6 +417,8 @@ class InstObjParams:
             snippets = {"code": snippets}
         compositeCode = " ".join(list(map(str, snippets.values())))
         self.snippets = snippets
+        # Default post-code for compute() result modification
+        self.phased_post_code = ''
 
         self.operands = OperandList(parser, compositeCode)
 
@@ -585,6 +587,10 @@ class InstObjParams:
         if base_class == 'CSROp':
             return 'CSR'
 
+        # VSETVL instructions (VConfOp format)
+        if base_class == 'VConfOp':
+            return 'SYSTEM_VSETVL'
+
         # Atomic/LR/SC instructions
         if base_class == 'AtomicMemOp':
             return 'LSU_ATOMIC'
@@ -597,18 +603,22 @@ class InstObjParams:
         if base_class == 'PseudoOp':
             return 'PSEUDO_OP'
 
+        # ZCMP multi-register move (cm.mva01s, cm.mvsa01)
+        if base_class == 'CmMvOp':
+            return 'ZCMP_MV'
+
         # ZCMP push/pop multi-register operations (complex, impure)
         if base_class == 'Instruction' and 'IsInteger' in flags_set:
             return 'ZCMP_STACK'
-
-        # ZCMP multi-register move (cm.mva01s, cm.mvsa01) — complex, impure
-        if base_class == 'Instruction':
-            return 'ZCMP_MV'
 
         # Fence instructions — detect by barrier flags or FenceOp format
         # FenceOp uses 'ImmOp<...>' as base_class, so check flags instead
         if 'IsReadBarrier' in flags_set or 'IsWriteBarrier' in flags_set:
             return 'SYSTEM_FENCE'
+
+        # Fence.I instruction — detected by ImmOp base + IsSquashAfter (no IsReturn/IsSyscall)
+        if 'ImmOp' in base_class and 'IsSquashAfter' in flags_set:
+            return 'SYSTEM_FENCE_I'
 
         # Non-speculative system-like instructions (fence_i, sfence, hfence, etc.)
         # These have IsNonSpeculative + IsSerializeAfter and are NOT regular ALU
@@ -687,8 +697,8 @@ class InstObjParams:
             'LSU_INT_STORE': 'LsuStoreComputeResult',
             'LSU_FLOAT_LOAD': 'LsuEaResult',
             'LSU_FLOAT_STORE': 'LsuStoreComputeResult',
-            'LSU_ATOMIC': 'LsuEaResult',
-            'LSU_LR_SC': 'LsuEaResult',
+            'LSU_ATOMIC': 'LsuAtomicResult',
+            'LSU_LR_SC': 'LsuLrScResult',
             'LSU_CBO': 'LsuEaResult',
             'LSU_PREFETCH': 'LsuEaResult',
             'LSU_CM_PUSH_POP_RET': 'LsuEaResult',
@@ -707,6 +717,15 @@ class InstObjParams:
             'SYSTEM_PRIV': 'SystemPrivResult',
             'SYSTEM_FENCE': 'SystemFenceResult',
             'SYSTEM_FENCE_I': 'SystemFenceIResult',
+            'SYSTEM_VSETVL': 'SystemVsetvlResult',
+            'ZCMP_STACK': 'LsuCmPushPopRetResult',
+            'ZCMP_MV': 'IntAluCmMVSAResult',
+            'PSEUDO_OP': 'IntAluRRResult',
+            'VEC_MASK': 'VecMaskResult',
+            'VEC_WHOLE_REG_MOVE': 'VecWholeRegMoveResult',
+            'VEC_SCALAR_MOVE': 'VecScalarMoveResult',
+            'VEC_EXTRACT_TO_SCALAR': 'VecExtractToScalarResult',
+            'VEC_LSU_STUB': 'VecLsuStubResult',
             'VEC_ALU_VV': 'VecAluVVResult',
             'VEC_ALU_VX': 'VecAluVXResult',
             'VEC_LSU_UNIT_STRIDE_LOAD': 'LsuEaResult',

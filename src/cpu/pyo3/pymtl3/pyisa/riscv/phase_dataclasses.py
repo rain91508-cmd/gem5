@@ -6,6 +6,19 @@
 # Phase C (write_results) takes a Result dataclass and writes to ExecContext.
 from dataclasses import dataclass, field
 from typing import Optional, List, Any
+from enum import IntEnum
+
+
+class TrapType(IntEnum):
+    """Type of trap detected by compute() for trap-at-Commit mechanism."""
+    NONE = 0
+    ECALL = 1
+    EBREAK = 2
+    MRET = 3
+    SRET = 4
+    WFI = 5
+    EXCEPTION = 6
+    MNRET = 7
 
 
 # ============================================================
@@ -60,6 +73,7 @@ class LsuAtomicOperands:
 @dataclass
 class LsuLrScOperands:
     src_val_0: int = 0
+    src_val_1: int = 0
 
 @dataclass
 class LsuCboOperands:
@@ -72,6 +86,8 @@ class LsuPrefetchOperands:
 @dataclass
 class LsuCmPushPopRetOperands:
     sp: int = 0
+    num_regs: int = 0
+    stack_op: int = 0  # 0=push, 1=pop, 2=popret, 3=popretz
 
 # --- FPU ---
 @dataclass
@@ -161,7 +177,10 @@ class CsrOperands:
 # --- System ---
 @dataclass
 class SystemPrivOperands:
-    pass
+    priv_mode: int = 0
+    mepc: int = 0
+    sepc: int = 0
+    mstatus: int = 0
 
 @dataclass
 class SystemFenceOperands:
@@ -178,6 +197,7 @@ class SystemVsetvlOperands:
     src_val_0: int = 0
     src_val_1: int = 0
     vtype_val: int = 0
+    csr_vl: int = 0
 
 @dataclass
 class SystemMiscStubOperands:
@@ -304,8 +324,13 @@ class LsuPrefetchResult:
 
 @dataclass
 class LsuCmPushPopRetResult:
-    result_0: int = 0
+    result_0: int = 0  # new SP value
     new_npc: int = 0
+    stack_op: int = 0
+    num_regs: int = 0
+    reg_list: list = field(default_factory=list)  # list of register indices to write
+    reg_values: list = field(default_factory=list)  # values to write to those registers
+    mem_base: int = 0  # base address for memory access
 
 # --- FPU ---
 @dataclass
@@ -384,6 +409,9 @@ class CsrResult:
 @dataclass
 class SystemPrivResult:
     new_npc: int = 0
+    trap_detect: bool = False
+    trap_type: int = 0
+    trap_cause: int = 0
 
 @dataclass
 class SystemFenceResult:
@@ -397,6 +425,7 @@ class SystemFenceIResult:
 class SystemVsetvlResult:
     result_0: int = 0
     new_vtype: int = 0
+    new_vl: int = 0
 
 @dataclass
 class SystemMiscStubResult:

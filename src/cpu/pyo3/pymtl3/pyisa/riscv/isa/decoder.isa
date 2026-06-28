@@ -1104,15 +1104,12 @@ decode QUADRANT default Unknown::unknown() {
         0x03: decode FUNCT3 {
             format FenceOp {
                 0x0: fence({{
-                    # Memory fence - ensures memory ordering
-                    succ = (self.machInst >> 20) & 0xF
-                    pred = (self.machInst >> 24) & 0xF
-                    fm = (self.machInst >> 28) & 0xF
-                    xc.do_fence(succ, pred, fm)
+                    # Memory fence - no-op in functional model (ordering by LSQ/MemDepUnit)
+                    pass
                 }}, uint64_t, IsReadBarrier, IsWriteBarrier, No_OpClass);
                 0x1: fence_i({{
-                    # Instruction fence - synchronizes instruction and data
-                    xc.do_fence_i()
+                    # Instruction fence - no-op in functional model
+                    pass
                 }}, uint64_t, IsNonSpeculative, IsSerializeAfter,
                     IsSquashAfter, No_OpClass);
             }
@@ -8933,25 +8930,37 @@ decode QUADRANT default Unknown::unknown() {
                 0x0: decode FUNCT7 {
                     0x0: decode RS2 {
                         0x0: ecall({{
-                            # Environment call - simplified for Python
-                            new_pc, cause = xc.do_ecall()
-                            NPC = new_pc
+                            # Trap-at-Commit: detect trap in compute(), execute at Commit
+                            trap_detect = True
+                            trap_type = 1  # ECALL
+                            priv_mode = operands.priv_mode
+                            if priv_mode == 3:  # PRV_M
+                                trap_cause = 11
+                            elif priv_mode == 1:  # PRV_S
+                                trap_cause = 9
+                            else:  # PRV_U
+                                trap_cause = 8
                         }}, IsSerializeAfter, IsNonSpeculative, IsSyscall,
                             No_OpClass);
                         0x1: ebreak({{
-                            # Breakpoint - simplified for Python
-                            new_pc, cause = xc.do_ebreak()
-                            NPC = new_pc
+                            # Trap-at-Commit: detect trap
+                            trap_detect = True
+                            trap_type = 2  # EBREAK
+                            trap_cause = 3  # Breakpoint
                         }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
                     }
                     0x8: decode RS2 {
                         0x2: sret({{
-                            # Return from supervisor trap
-                            NPC = xc.do_sret()
+                            # Trap-at-Commit: detect return from supervisor trap
+                            trap_detect = True
+                            trap_type = 4  # SRET
+                            trap_cause = 0
                         }}, IsSerializeAfter, IsNonSpeculative, IsReturn);
                         0x5: wfi({{
-                            # Wait for interrupt - simplified as no-op for Python
-                            xc.do_wfi()
+                            # Trap-at-Commit: detect wait for interrupt
+                            trap_detect = True
+                            trap_type = 5  # WFI
+                            trap_cause = 0
                         }}, IsNonSpeculative, IsQuiesce,
                             IsSerializeAfter, No_OpClass, IsSquashAfter);
                     }
@@ -8989,33 +8998,17 @@ decode QUADRANT default Unknown::unknown() {
 
 
                     0x18: mret({{
-                        # Return from machine trap
-                        NPC = xc.do_mret()
-                    }}, IsSerializeAfter, IsNonSpeculative, IsReturn);
+                            # Trap-at-Commit: detect return from machine trap
+                            trap_detect = True
+                            trap_type = 3  # MRET
+                            trap_cause = 0
+                        }}, IsSerializeAfter, IsNonSpeculative, IsReturn);
                     0x38: mnret({{
-                        # MNRET - Return from Machine Non-Maskable Interrupt
-                        # Simplified for Python backend (smrnmi extension assumed enabled)
-                        if xc.readMiscReg(MISCREG_PRV) != RiscvISA.PRV_M:
-                            raise IllegalInstFault(
-                                        "mnret at lower privilege", self.machInst)
-                        else:
-                            nstatus = xc.readMiscReg(MISCREG_MNSTATUS)
-                            status = xc.readMiscReg(MISCREG_STATUS)
-                            # MNSTATUS fields: mnpp [1:0], mnpv [2], nmie [3]
-                            mnpp = nstatus & 0x3
-                            mnpv = (nstatus >> 2) & 0x1
-                            # Update PRV to mnpp
-                            xc.setMiscReg(MISCREG_PRV, mnpp)
-                            if mnpp != RiscvISA.PRV_M:
-                                # Clear MPRV in STATUS if returning to lower privilege
-                                status = status & ~(1 << 17)
-                            # Set NMIE=1, MNPP=PRV_U (0)
-                            nstatus = (nstatus & ~0x8) | 0x8  # nmie = 1
-                            nstatus = (nstatus & ~0x3) | RiscvISA.PRV_U  # mnpp = PRV_U
-                            xc.setMiscReg(MISCREG_MNSTATUS, nstatus)
-                            xc.setMiscReg(MISCREG_STATUS, status)
-                            NPC = rvSext(xc.readMiscReg(MISCREG_MNEPC))
-                    }}, IsSerializeAfter, IsNonSpeculative, IsReturn);
+                            # Trap-at-Commit: detect return from NMI
+                            trap_detect = True
+                            trap_type = 7  # MNRET
+                            trap_cause = 0
+                        }}, IsSerializeAfter, IsNonSpeculative, IsReturn);
 
                     0x31: decode FUNCT3 {
                         0x0: hfence_gvma({{
@@ -9053,52 +9046,46 @@ decode QUADRANT default Unknown::unknown() {
             format CSROp {
                 0x1: csrrw({{
                     csr_num = bits(self.machInst, 31, 20)
-                    # Read CSR with validation (checks privilege, existence, etc.)
-                    data = xc.read_csr(csr_num)
+                    # CSR value pre-read at Phase A -> csr_val
+                    data = csr_val
                     Rd = rvSext(data)
-                    data = Rs1 & 0xFFFFFFFFFFFFFFFF
-                    # Write CSR with validation
-                    xc.write_csr(csr_num, data)
+                    # New value to write (overwrite csr_val for result)
+                    csr_val = Rs1 & 0xFFFFFFFFFFFFFFFF
                 }}, 'RD != 0', 'true'
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);
                 0x2: csrrs({{
                     csr_num = bits(self.machInst, 31, 20)
-                    data = xc.read_csr(csr_num)
+                    data = csr_val
                     Rd = rvSext(data)
-                    data = data | Rs1 & 0xFFFFFFFFFFFFFFFF
-                    xc.write_csr(csr_num, data)
+                    csr_val = data | Rs1 & 0xFFFFFFFFFFFFFFFF
                 }}, 'true', 'RS1 != 0'
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);
                 0x3: csrrc({{
                     csr_num = bits(self.machInst, 31, 20)
-                    data = xc.read_csr(csr_num)
+                    data = csr_val
                     Rd = rvSext(data)
-                    data = data & ~Rs1 & 0xFFFFFFFFFFFFFFFF
-                    xc.write_csr(csr_num, data)
+                    csr_val = data & ~Rs1 & 0xFFFFFFFFFFFFFFFF
                 }}, 'true', 'RS1 != 0'
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);
                 0x5: csrrwi({{
                     csr_num = bits(self.machInst, 31, 20)
-                    data = xc.read_csr(csr_num)
+                    data = csr_val
                     Rd = rvSext(data)
-                    data = CSRIMMrvSext(self.machInst)
-                    xc.write_csr(csr_num, data)
+                    csr_val = CSRIMMrvSext(self.machInst)
                 }}, 'RD != 0', 'true'
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);
                 0x6: csrrsi({{
                     csr_num = bits(self.machInst, 31, 20)
-                    data = xc.read_csr(csr_num)
+                    data = csr_val
                     Rd = rvSext(data)
-                    data = data | rvSext(CSRIMM(self.machInst))
-                    xc.write_csr(csr_num, data)
+                    csr_val = data | rvSext(CSRIMM(self.machInst))
                 }}, 'true', 'uimm != 0'
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);
                 0x7: csrrci({{
                     csr_num = bits(self.machInst, 31, 20)
-                    data = xc.read_csr(csr_num)
+                    data = csr_val
                     Rd = rvSext(data)
-                    data = data & ~rvSext(CSRIMM(self.machInst))
-                    xc.write_csr(csr_num, data)
+                    csr_val = data & ~rvSext(CSRIMM(self.machInst))
                 }}, 'true', 'uimm != 0'
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);
             }

@@ -9,12 +9,16 @@
 
 // CmPush template - generates Python code for cm.push
 def format CmPush(*flags) {{
+    # phased_post_code captures result fields not handled by phased_op_wb.
+    # StackPointerReg dest operand generates result_0=sp, so we don't
+    # include result_0 here (that would duplicate it).
+    post = '        _result.new_npc = new_npc\n        _result.stack_op = stack_op\n        _result.num_regs = num_regs\n        _result.reg_list = reg_list\n        _result.reg_values = reg_values\n        _result.mem_base = mem_base\n'
     code = '''
         rlist = bits(self.machInst, 7, 4)
         spimm = bits(self.machInst, 3, 0)
         if rlist < 4:
             raise IllegalInstFault("rlist < 4", self.machInst)
-        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        all_regs = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         if rlist == 15:
             num_regs = 12
             start_idx = 0
@@ -26,17 +30,30 @@ def format CmPush(*flags) {{
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        sp = xc.get_int_reg(2)
-        offset = 0
-        for i in range(start_idx, 12):
-            reg_num = reg_list[i]
-            offset -= reg_bytes
-            reg_val = xc.get_int_reg(reg_num)
-            xc.mem_write(sp + offset, reg_bytes, reg_val)
-        sp = sp - stack_adj
-        xc.set_int_reg(2, sp)
+        if 'operands' in dir():
+            # Pure compute() path: no xc access
+            sp = operands.sp
+            reg_list = all_regs[start_idx:12]
+            mem_base = sp - (num_regs * reg_bytes)
+            sp = sp - stack_adj
+            result_0 = sp
+            new_npc = 0
+            stack_op = 0
+            reg_values = [0] * num_regs
+        else:
+            # Monolithic execute() path: xc available
+            sp = xc.get_int_reg(2)
+            offset = 0
+            for i in range(start_idx, 12):
+                reg_num = all_regs[i]
+                offset -= reg_bytes
+                reg_val = xc.get_int_reg(reg_num)
+                xc.mem_write(sp + offset, reg_bytes, reg_val)
+            sp = sp - stack_adj
+            xc.set_int_reg(2, sp)
     '''
-    iop = InstObjParams(name, Name, 'Instruction', {'code': code}, flags)
+    iop = InstObjParams(name, Name, 'Instruction', {'code': code}, ['IsInteger'] + list(flags))
+    iop.phased_post_code = post
     header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
@@ -45,12 +62,13 @@ def format CmPush(*flags) {{
 
 // CmPop template - generates Python code for cm.pop
 def format CmPop(*flags) {{
+    post = '        _result.new_npc = new_npc\n        _result.stack_op = stack_op\n        _result.num_regs = num_regs\n        _result.reg_list = reg_list\n        _result.reg_values = reg_values\n        _result.mem_base = mem_base\n'
     code = '''
         rlist = bits(self.machInst, 7, 4)
         spimm = bits(self.machInst, 3, 0)
         if rlist < 4:
             raise IllegalInstFault("rlist < 4", self.machInst)
-        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        all_regs = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         if rlist == 15:
             num_regs = 12
             start_idx = 0
@@ -62,16 +80,29 @@ def format CmPop(*flags) {{
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        sp = xc.get_int_reg(2)
-        sp = sp + stack_adj
-        for i in range(start_idx, 12):
-            reg_num = reg_list[i]
-            reg_val = xc.mem_read(sp, reg_bytes)
-            xc.set_int_reg(reg_num, reg_val)
-            sp = sp + reg_bytes
-        xc.set_int_reg(2, sp)
+        if 'operands' in dir():
+            # Pure compute() path: no xc access
+            sp = operands.sp
+            reg_list = all_regs[start_idx:12]
+            sp = sp + stack_adj
+            result_0 = sp
+            new_npc = 0
+            stack_op = 1
+            reg_values = [0] * num_regs
+            mem_base = 0
+        else:
+            # Monolithic execute() path: xc available
+            sp = xc.get_int_reg(2)
+            sp = sp + stack_adj
+            for i in range(start_idx, 12):
+                reg_num = all_regs[i]
+                reg_val = xc.mem_read(sp, reg_bytes)
+                xc.set_int_reg(reg_num, reg_val)
+                sp = sp + reg_bytes
+            xc.set_int_reg(2, sp)
     '''
-    iop = InstObjParams(name, Name, 'Instruction', {'code': code}, flags)
+    iop = InstObjParams(name, Name, 'Instruction', {'code': code}, ['IsInteger'] + list(flags))
+    iop.phased_post_code = post
     header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
@@ -79,12 +110,13 @@ def format CmPop(*flags) {{
 
 // CmPopretz template - generates Python code for cm.popretz
 def format CmPopretz(*flags) {{
+    post = '        _result.new_npc = new_npc\n        _result.stack_op = stack_op\n        _result.num_regs = num_regs\n        _result.reg_list = reg_list\n        _result.reg_values = reg_values\n        _result.mem_base = mem_base\n'
     code = '''
         rlist = bits(self.machInst, 7, 4)
         spimm = bits(self.machInst, 3, 0)
         if rlist < 4:
             raise IllegalInstFault("rlist < 4", self.machInst)
-        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        all_regs = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         if rlist == 15:
             num_regs = 12
             start_idx = 0
@@ -96,19 +128,32 @@ def format CmPopretz(*flags) {{
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        sp = xc.get_int_reg(2)
-        sp = sp + stack_adj
-        for i in range(start_idx, 12):
-            reg_num = reg_list[i]
-            reg_val = xc.mem_read(sp, reg_bytes)
-            xc.set_int_reg(reg_num, reg_val)
-            sp = sp + reg_bytes
-        xc.set_int_reg(2, sp)
-        xc.set_int_reg(10, 0)
-        return_addr = xc.get_int_reg(1)
-        NPC = return_addr
+        if 'operands' in dir():
+            # Pure compute() path: no xc access
+            sp = operands.sp
+            reg_list = all_regs[start_idx:12]
+            sp = sp + stack_adj
+            result_0 = sp
+            new_npc = operands.sp + stack_adj  # placeholder
+            stack_op = 2
+            reg_values = [0] * num_regs
+            mem_base = 0
+        else:
+            # Monolithic execute() path: xc available
+            sp = xc.get_int_reg(2)
+            sp = sp + stack_adj
+            for i in range(start_idx, 12):
+                reg_num = all_regs[i]
+                reg_val = xc.mem_read(sp, reg_bytes)
+                xc.set_int_reg(reg_num, reg_val)
+                sp = sp + reg_bytes
+            xc.set_int_reg(2, sp)
+            xc.set_int_reg(10, 0)
+            return_addr = xc.get_int_reg(1)
+            NPC = return_addr
     '''
-    iop = InstObjParams(name, Name, 'Instruction', {'code': code}, flags)
+    iop = InstObjParams(name, Name, 'Instruction', {'code': code}, ['IsInteger'] + list(flags))
+    iop.phased_post_code = post
     header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
@@ -116,12 +161,13 @@ def format CmPopretz(*flags) {{
 
 // CmPopret template - generates Python code for cm.popret
 def format CmPopret(*flags) {{
+    post = '        _result.new_npc = new_npc\n        _result.stack_op = stack_op\n        _result.num_regs = num_regs\n        _result.reg_list = reg_list\n        _result.reg_values = reg_values\n        _result.mem_base = mem_base\n'
     code = '''
         rlist = bits(self.machInst, 7, 4)
         spimm = bits(self.machInst, 3, 0)
         if rlist < 4:
             raise IllegalInstFault("rlist < 4", self.machInst)
-        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        all_regs = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         if rlist == 15:
             num_regs = 12
             start_idx = 0
@@ -133,25 +179,40 @@ def format CmPopret(*flags) {{
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        sp = xc.get_int_reg(2)
-        sp = sp + stack_adj
-        for i in range(start_idx, 12):
-            reg_num = reg_list[i]
-            reg_val = xc.mem_read(sp, reg_bytes)
-            xc.set_int_reg(reg_num, reg_val)
-            sp = sp + reg_bytes
-        xc.set_int_reg(2, sp)
-        return_addr = xc.get_int_reg(1)
-        NPC = return_addr
+        if 'operands' in dir():
+            # Pure compute() path: no xc access
+            sp = operands.sp
+            reg_list = all_regs[start_idx:12]
+            sp = sp + stack_adj
+            result_0 = sp
+            new_npc = operands.sp + stack_adj  # placeholder
+            stack_op = 3
+            reg_values = [0] * num_regs
+            mem_base = 0
+        else:
+            # Monolithic execute() path: xc available
+            sp = xc.get_int_reg(2)
+            sp = sp + stack_adj
+            for i in range(start_idx, 12):
+                reg_num = all_regs[i]
+                reg_val = xc.mem_read(sp, reg_bytes)
+                xc.set_int_reg(reg_num, reg_val)
+                sp = sp + reg_bytes
+            xc.set_int_reg(2, sp)
+            return_addr = xc.get_int_reg(1)
+            NPC = return_addr
     '''
-    iop = InstObjParams(name, Name, 'Instruction', {'code': code}, flags)
+    iop = InstObjParams(name, Name, 'Instruction', {'code': code}, ['IsInteger'] + list(flags))
+    iop.phased_post_code = post
     header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
 }};
 
 // CmMva01s template - generates Python code for cm.mva01s
+// Semantics: move s-registers (specified by rdrs1, rdrs2) to a0/a1
 def format CmMva01s(*flags) {{
+    post = '        _result.result_0 = result_0\n        _result.result_1 = result_1\n'
     code = '''
         rdrs1 = bits(self.machInst, 9, 7)
         rdrs2 = bits(self.machInst, 4, 2)
@@ -159,19 +220,30 @@ def format CmMva01s(*flags) {{
             raise IllegalInstFault("invalid rdrs1", self.machInst)
         if rdrs2 == 0 or rdrs2 == 2:
             raise IllegalInstFault("invalid rdrs2", self.machInst)
-        val_s0 = xc.get_int_reg(rdrs1)
-        val_s1 = xc.get_int_reg(rdrs2 + 8)
-        xc.set_int_reg(10, val_s0)
-        xc.set_int_reg(11, val_s1)
+        if 'operands' in dir():
+            val_s0 = operands.src_val_0
+            val_s1 = operands.src_val_1
+            result_0 = val_s0
+            result_1 = val_s1
+        else:
+            val_s0 = xc.get_int_reg(rdrs1)
+            val_s1 = xc.get_int_reg(rdrs2 + 8)
+            xc.set_int_reg(10, val_s0)
+            xc.set_int_reg(11, val_s1)
+            result_0 = val_s0
+            result_1 = val_s1
     '''
-    iop = InstObjParams(name, Name, 'Instruction', {'code': code}, flags)
+    iop = InstObjParams(name, Name, 'CmMvOp', {'code': code}, flags)
+    iop.phased_post_code = post
     header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
 }};
 
 // CmMvsa01 template - generates Python code for cm.mvsa01
+// Semantics: move a0/a1 to s-registers (specified by rdrs1, rdrs2)
 def format CmMvsa01(*flags) {{
+    post = '        _result.result_0 = result_0\n        _result.result_1 = result_1\n'
     code = '''
         rdrs1 = bits(self.machInst, 9, 7)
         rdrs2 = bits(self.machInst, 4, 2)
@@ -179,12 +251,21 @@ def format CmMvsa01(*flags) {{
             raise IllegalInstFault("invalid rdrs1", self.machInst)
         if rdrs2 == 0 or rdrs2 == 2:
             raise IllegalInstFault("invalid rdrs2", self.machInst)
-        val_a0 = xc.get_int_reg(10)
-        val_a1 = xc.get_int_reg(11)
-        xc.set_int_reg(rdrs1, val_a0)
-        xc.set_int_reg(rdrs2 + 8, val_a1)
+        if 'operands' in dir():
+            val_a0 = operands.src_val_0
+            val_a1 = operands.src_val_1
+            result_0 = val_a0
+            result_1 = val_a1
+        else:
+            val_a0 = xc.get_int_reg(10)
+            val_a1 = xc.get_int_reg(11)
+            xc.set_int_reg(rdrs1, val_a0)
+            xc.set_int_reg(rdrs2 + 8, val_a1)
+            result_0 = val_a0
+            result_1 = val_a1
     '''
-    iop = InstObjParams(name, Name, 'Instruction', {'code': code}, flags)
+    iop = InstObjParams(name, Name, 'CmMvOp', {'code': code}, flags)
+    iop.phased_post_code = post
     header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)

@@ -48,6 +48,8 @@ class %(class_name)s(Instruction):
 %(python_flags)s
     # Operation class
 %(op_class_attr)s
+    # Instruction category
+%(category_attr)s
     # Register operand counts
 %(num_src_regs_attr)s
 %(num_dest_regs_attr)s
@@ -61,6 +63,14 @@ class %(class_name)s(Instruction):
     def execute(self, xc=None, trace_data=None):
 %(code)s
         return None
+
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+%(phased_op_rd)s
+        # Execute computation (pure - no xc access)
+%(phased_code)s
+        # Return result dataclass
+        return %(result_class)s(%(phased_op_wb)s)
 
 }};
 

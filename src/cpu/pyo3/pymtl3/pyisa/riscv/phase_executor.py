@@ -32,8 +32,10 @@ from .phase_dataclasses import (
     BranchResult, JumpJalResult, JumpJalrResult,
     JumpCJResult, JumpCJRResult, JumpCmJaltResult,
     CsrResult, SystemPrivResult, SystemFenceResult,
-    SystemFenceIResult, SystemVsetvlResult,
-    VecAluVVResult, VecAluVXResult,
+    SystemFenceIResult, SystemVsetvlResult, SystemMiscStubResult,
+    VecAluVVResult, VecAluVXResult, VecMaskResult,
+    VecWholeRegMoveResult, VecScalarMoveResult, VecExtractToScalarResult,
+    VecLsuUnitStrideLoadResult, VecLsuUnitStrideStoreResult, VecLsuStubResult,
 )
 
 
@@ -175,6 +177,7 @@ def _read_lsu_atomic(inst, xc):
 def _read_lsu_lr_sc(inst, xc):
     return LsuLrScOperands(
         src_val_0=xc.get_int_reg(inst.get_src_reg_idx(0)),
+        src_val_1=xc.get_int_reg(inst.get_src_reg_idx(1)) if inst.numSrcRegs > 1 else 0,
     )
 
 def _read_fpu_rr(inst, xc):
@@ -260,7 +263,17 @@ def _read_csr(inst, xc):
     return CsrOperands(src_val=src_val, csr_val=csr_val, csr_num=csr_num)
 
 def _read_system_priv(inst, xc):
-    return SystemPrivOperands()
+    from pyisa.riscv.riscv_isa import RiscvISA
+    priv_mode = xc.read_misc_reg(RiscvISA.MISCREG_PRV)
+    mepc = xc.read_misc_reg(RiscvISA.MISCREG_MEPC)
+    sepc = xc.read_misc_reg(RiscvISA.MISCREG_SEPC)
+    mstatus = xc.read_misc_reg(RiscvISA.MISCREG_STATUS)
+    return SystemPrivOperands(
+        priv_mode=priv_mode,
+        mepc=mepc,
+        sepc=sepc,
+        mstatus=mstatus,
+    )
 
 def _read_system_fence(inst, xc):
     from pyisa.riscv.runtime import bits
@@ -273,14 +286,150 @@ def _read_system_fence_i(inst, xc):
     return SystemFenceIOperands()
 
 def _read_system_vsetvl(inst, xc):
+    from pyisa.riscv.riscv_isa import RiscvISA
+    vl_val = xc.read_misc_reg(RiscvISA.MISCREG_VL)
+    vtype_val = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
     return SystemVsetvlOperands(
         src_val_0=xc.get_int_reg(inst.get_src_reg_idx(0)),
         src_val_1=xc.get_int_reg(inst.get_src_reg_idx(1)) if inst.numSrcRegs > 1 else 0,
-        vtype_val=0,  # Will be read from CSR in compute
+        vtype_val=vtype_val,
+        csr_vl=vl_val,
     )
 
 def _read_system_misc_stub(inst, xc):
     return SystemMiscStubOperands()
+
+
+def _read_zcmp_stack(inst, xc):
+    """Phase A: read SP for ZCMP stack ops."""
+    sp_val = xc.get_int_reg(2)  # x2 = sp
+    # Get stack op info from instruction metadata
+    num_regs = getattr(inst, 'num_regs', 0)
+    stack_op = getattr(inst, 'stack_op', 0)
+    return LsuCmPushPopRetOperands(
+        sp=sp_val,
+        num_regs=num_regs,
+        stack_op=stack_op,
+    )
+
+def _read_zcmp_mv(inst, xc):
+    """Phase A: read source registers for ZCMP register move ops."""
+    from pyisa.riscv.runtime import bits
+    # Cm.mvsa01: a0->s0, a1->s1 (source = a0=x10, a1=x11)
+    # Cm.mva01s: s0->a0, s1->a1 (source = s0=x8, s1=x9)
+    # Determine from instruction mnemonic
+    mnemonic = inst.mnemonic.lower() if hasattr(inst, 'mnemonic') else ''
+    if 'mvsa01' in mnemonic or 'mva01s' in mnemonic:
+        src_0 = xc.get_int_reg(10)  # a0
+        src_1 = xc.get_int_reg(11)  # a1
+    else:
+        src_0 = xc.get_int_reg(8)   # s0
+        src_1 = xc.get_int_reg(9)   # s1
+    return IntAluCmMVSAOperands(
+        src_val_0=src_0,
+        src_val_1=src_1,
+    )
+
+def _read_pseudo_op(inst, xc):
+    """Phase A: pseudo-ops (m5ops) have no operands."""
+    return IntAluRROperands()
+
+
+def _read_vec_alu_vv(inst, xc):
+    """Phase A: read vector registers and CSRs for VV ALU ops."""
+    vl_val = xc.get_vl()
+    vtype_val = xc.get_vtype()
+    vm = getattr(inst, 'vm', 1)
+    # Read source vector registers
+    vs1_idx = inst.get_src_reg_idx(0) if inst.numSrcRegs > 0 else 0
+    vs2_idx = inst.get_src_reg_idx(1) if inst.numSrcRegs > 1 else 0
+    vec_src_0_val = list(xc.get_vec_reg(vs1_idx)) if vs1_idx > 0 else []
+    vec_src_1_val = list(xc.get_vec_reg(vs2_idx)) if vs2_idx > 0 else []
+    return VecAluVVOperands(
+        vec_src_0=vec_src_0_val,
+        vec_src_1=vec_src_1_val,
+        vl=vl_val,
+        vtype=vtype_val,
+        vm=vm,
+    )
+
+def _read_vec_alu_vx(inst, xc):
+    """Phase A: read scalar + vector for VX ALU ops."""
+    vl_val = xc.get_vl()
+    vtype_val = xc.get_vtype()
+    vm = getattr(inst, 'vm', 1)
+    scalar_val = xc.get_int_reg(inst.get_src_reg_idx(0)) if inst.numSrcRegs > 0 else 0
+    vs2_idx = inst.get_src_reg_idx(1) if inst.numSrcRegs > 1 else 0
+    vec_src_val = list(xc.get_vec_reg(vs2_idx)) if vs2_idx > 0 else []
+    return VecAluVXOperands(
+        scalar_val=scalar_val,
+        vec_src=vec_src_val,
+        vl=vl_val,
+        vtype=vtype_val,
+        vm=vm,
+    )
+
+def _read_vec_mask(inst, xc):
+    """Phase A: read vector mask operands."""
+    vl_val = xc.get_vl()
+    vs1_idx = inst.get_src_reg_idx(0) if inst.numSrcRegs > 0 else 0
+    vs2_idx = inst.get_src_reg_idx(1) if inst.numSrcRegs > 1 else 0
+    vec_src_0_val = list(xc.get_vec_reg(vs1_idx)) if vs1_idx > 0 else []
+    vec_src_1_val = list(xc.get_vec_reg(vs2_idx)) if vs2_idx > 0 else []
+    return VecMaskOperands(
+        vec_src_0=vec_src_0_val,
+        vec_src_1=vec_src_1_val,
+        vl=vl_val,
+    )
+
+def _read_vec_whole_reg_move(inst, xc):
+    """Phase A: read vector register for whole-register move."""
+    vs_idx = inst.get_src_reg_idx(0) if inst.numSrcRegs > 0 else 0
+    vec_src_val = list(xc.get_vec_reg(vs_idx)) if vs_idx > 0 else []
+    return VecWholeRegMoveOperands(vec_src=vec_src_val)
+
+def _read_vec_scalar_move(inst, xc):
+    """Phase A: read scalar value for vector scalar move."""
+    vl_val = xc.get_vl()
+    vtype_val = xc.get_vtype()
+    scalar_val = xc.get_int_reg(inst.get_src_reg_idx(0)) if inst.numSrcRegs > 0 else 0
+    return VecScalarMoveOperands(
+        scalar_val=scalar_val,
+        vl=vl_val,
+        vtype=vtype_val,
+    )
+
+def _read_vec_extract(inst, xc):
+    """Phase A: read vector register for extract to scalar."""
+    vtype_val = xc.get_vtype()
+    vs_idx = inst.get_src_reg_idx(0) if inst.numSrcRegs > 0 else 0
+    vec_src_val = list(xc.get_vec_reg(vs_idx)) if vs_idx > 0 else []
+    return VecExtractToScalarOperands(
+        vec_src=vec_src_val,
+        vtype=vtype_val,
+    )
+
+def _read_vec_lsu_load(inst, xc):
+    """Phase A: read base address for vector load."""
+    vl_val = xc.get_vl()
+    base_val = xc.get_int_reg(inst.get_src_reg_idx(0)) if inst.numSrcRegs > 0 else 0
+    return VecLsuUnitStrideLoadOperands(base=base_val, vl=vl_val)
+
+def _read_vec_lsu_store(inst, xc):
+    """Phase A: read base address + vector data for vector store."""
+    vl_val = xc.get_vl()
+    base_val = xc.get_int_reg(inst.get_src_reg_idx(0)) if inst.numSrcRegs > 0 else 0
+    vs_idx = inst.get_src_reg_idx(1) if inst.numSrcRegs > 1 else 0
+    vec_src_val = list(xc.get_vec_reg(vs_idx)) if vs_idx > 0 else []
+    return VecLsuUnitStrideStoreOperands(
+        base=base_val,
+        vec_src=vec_src_val,
+        vl=vl_val,
+    )
+
+def _read_vec_lsu_stub(inst, xc):
+    """Phase A: vector LSU stubs have no operands (for now)."""
+    return VecLsuStubOperands()
 
 
 # ============================================================
@@ -313,15 +462,47 @@ def _mem_access_float_store(xc, compute_result, inst):
 
 def _mem_access_atomic(xc, compute_result, inst):
     """Phase B2: perform atomic RMW using EA from compute."""
-    # For atomic ops, fall back to execute() since they need
-    # complex LR/SC reservation handling
-    inst.execute(xc)
-    return LsuAtomicResult()
+    EA = compute_result.eff_addr
+    mnemonic = inst.mnemonic.lower() if hasattr(inst, 'mnemonic') else ''
+    size = 4 if '_w' in mnemonic else 8
+    # Determine AMO operation from mnemonic
+    if 'swap' in mnemonic:
+        op = 'swap'
+    elif 'add' in mnemonic:
+        op = 'add'
+    elif 'xor' in mnemonic:
+        op = 'xor'
+    elif 'or' in mnemonic:
+        op = 'or'
+    elif 'and' in mnemonic:
+        op = 'and'
+    elif 'minu' in mnemonic:
+        op = 'minu'
+    elif 'min' in mnemonic and 'minu' not in mnemonic:
+        op = 'min'
+    elif 'maxu' in mnemonic:
+        op = 'maxu'
+    elif 'max' in mnemonic and 'maxu' not in mnemonic:
+        op = 'max'
+    else:
+        op = 'add'
+    rs2 = xc.get_int_reg(inst.get_src_reg_idx(1))
+    old_val = xc.atomic_rmw(EA, size, rs2, op)
+    return LsuAtomicResult(result_0=old_val)
 
 def _mem_access_lr_sc(xc, compute_result, inst):
     """Phase B2: perform LR/SC using EA from compute."""
-    inst.execute(xc)
-    return LsuLrScResult()
+    EA = compute_result.eff_addr
+    mnemonic = inst.mnemonic.lower() if hasattr(inst, 'mnemonic') else ''
+    if 'lr' in mnemonic:
+        size = 4 if '_w' in mnemonic else 8
+        val = xc.load_reserved(EA, size)
+        return LsuLrScResult(result_0=val)
+    else:  # sc
+        size = 4 if '_w' in mnemonic else 8
+        rs2 = xc.get_int_reg(inst.get_src_reg_idx(1))
+        success = xc.store_conditional(EA, size, rs2)
+        return LsuLrScResult(result_0=0 if success else 1)
 
 
 # ============================================================
@@ -357,8 +538,25 @@ def _write_csr(inst, xc, result):
         xc.write_csr(result.csr_num, result.new_csr_val)
 
 def _write_system_priv(inst, xc, result):
-    """Write NPC for system instructions."""
-    if result.new_npc != 0:
+    """Write NPC for system instructions, or execute trap in functional model."""
+    if result.trap_detect:
+        # In the functional execute_phased() model, execute the trap here
+        # (In O3 pipeline, trap_detect is forwarded to Commit for execution)
+        if result.trap_type == 1:  # TrapType.ECALL
+            xc.do_ecall()
+        elif result.trap_type == 2:  # TrapType.EBREAK
+            xc.do_ebreak()
+        elif result.trap_type == 3:  # TrapType.MRET
+            new_pc = xc.do_mret()
+            xc.set_npc(new_pc)
+        elif result.trap_type == 4:  # TrapType.SRET
+            new_pc = xc.do_sret()
+            xc.set_npc(new_pc)
+        elif result.trap_type == 5:  # TrapType.WFI
+            xc.do_wfi()
+        elif result.trap_type == 7:  # TrapType.MNRET
+            pass  # Simplified
+    elif result.new_npc != 0:
         xc.set_npc(result.new_npc)
 
 def _write_system_fence(inst, xc, result):
@@ -370,14 +568,85 @@ def _write_system_fence_i(inst, xc, result):
     inst.execute(xc)
 
 def _write_system_vsetvl(inst, xc, result):
-    """Write vsetvl result."""
+    """Write vsetvl result including vl and vtype CSRs."""
     xc.set_int_reg(inst.get_dest_reg_idx(0), result.result_0)
     if result.new_vtype != 0:
         xc.setMiscReg(0x0C1, result.new_vtype)  # MISCREG_VTYPE
+    if result.new_vl != 0:
+        xc.setMiscReg(0xC20, result.new_vl)  # MISCREG_VL
 
 def _write_system_misc_stub(inst, xc, result):
     """Execute misc system stub."""
     inst.execute(xc)
+
+def _write_zcmp_stack(inst, xc, result):
+    """Write back ZCMP stack push/pop results."""
+    # Write SP
+    if inst.numDestRegs > 0:
+        xc.set_int_reg(inst.get_dest_reg_idx(0), result.result_0)
+    # Write back additional popped registers
+    for i, reg_idx in enumerate(result.reg_list):
+        if i < len(result.reg_values):
+            xc.set_int_reg(reg_idx, result.reg_values[i])
+    # Set NPC for popret/popretz
+    if result.new_npc != 0:
+        xc.set_npc(result.new_npc)
+
+def _write_zcmp_mv(inst, xc, result):
+    """Write back ZCMP register move results."""
+    if inst.numDestRegs > 0:
+        xc.set_int_reg(inst.get_dest_reg_idx(0), result.result_0)
+    if inst.numDestRegs > 1:
+        xc.set_int_reg(inst.get_dest_reg_idx(1), result.result_1)
+
+def _write_pseudo_op(inst, xc, result):
+    """Pseudo-ops are no-ops."""
+    pass
+
+def _write_vec_alu_vv(inst, xc, result):
+    """Write back vector ALU result."""
+    if inst.numDestRegs > 0:
+        xc.set_vec_reg(inst.get_dest_reg_idx(0), bytes(result.vec_result))
+
+def _write_vec_alu_vx(inst, xc, result):
+    """Write back vector ALU VX result."""
+    if inst.numDestRegs > 0:
+        xc.set_vec_reg(inst.get_dest_reg_idx(0), bytes(result.vec_result))
+
+def _write_vec_mask(inst, xc, result):
+    """Write back vector mask result."""
+    if result.vec_result and inst.numDestRegs > 0:
+        xc.set_vec_reg(inst.get_dest_reg_idx(0), bytes(result.vec_result))
+    if result.int_result != 0 and inst.numDestRegs > 1:
+        xc.set_int_reg(inst.get_dest_reg_idx(1), result.int_result)
+
+def _write_vec_whole_reg_move(inst, xc, result):
+    """Write back whole-register vector move."""
+    if inst.numDestRegs > 0 and result.vec_result:
+        xc.set_vec_reg(inst.get_dest_reg_idx(0), bytes(result.vec_result))
+
+def _write_vec_scalar_move(inst, xc, result):
+    """Write back vector scalar move result."""
+    if inst.numDestRegs > 0 and result.vec_result:
+        xc.set_vec_reg(inst.get_dest_reg_idx(0), bytes(result.vec_result))
+
+def _write_vec_extract(inst, xc, result):
+    """Write back vector extract to scalar."""
+    if inst.numDestRegs > 0:
+        xc.set_int_reg(inst.get_dest_reg_idx(0), result.result_0)
+
+def _write_vec_lsu_load(inst, xc, result):
+    """Write back vector load result."""
+    if inst.numDestRegs > 0 and result.vec_result:
+        xc.set_vec_reg(inst.get_dest_reg_idx(0), bytes(result.vec_result))
+
+def _write_vec_lsu_store(inst, xc, result):
+    """Vector stores have no register writeback."""
+    pass
+
+def _write_vec_lsu_stub(inst, xc, result):
+    """Vector LSU stubs have no register writeback."""
+    pass
 
 def _write_lsu_int_load(inst, xc, result):
     """Write loaded value to int dest register."""
@@ -460,6 +729,18 @@ _PHASE_A_DISPATCH = {
     'SYSTEM_FENCE_I': _read_system_fence_i,
     'SYSTEM_VSETVL': _read_system_vsetvl,
     'SYSTEM_MISC_STUB': _read_system_misc_stub,
+    'ZCMP_STACK': _read_zcmp_stack,
+    'ZCMP_MV': _read_zcmp_mv,
+    'PSEUDO_OP': _read_pseudo_op,
+    'VEC_ALU_VV': _read_vec_alu_vv,
+    'VEC_ALU_VX': _read_vec_alu_vx,
+    'VEC_MASK': _read_vec_mask,
+    'VEC_WHOLE_REG_MOVE': _read_vec_whole_reg_move,
+    'VEC_SCALAR_MOVE': _read_vec_scalar_move,
+    'VEC_EXTRACT_TO_SCALAR': _read_vec_extract,
+    'VEC_LSU_UNIT_STRIDE_LOAD': _read_vec_lsu_load,
+    'VEC_LSU_UNIT_STRIDE_STORE': _read_vec_lsu_store,
+    'VEC_LSU_STUB': _read_vec_lsu_stub,
 }
 
 _PHASE_B2_DISPATCH = {
@@ -499,6 +780,18 @@ _PHASE_C_DISPATCH = {
     'SYSTEM_FENCE_I': _write_system_fence_i,
     'SYSTEM_VSETVL': _write_system_vsetvl,
     'SYSTEM_MISC_STUB': _write_system_misc_stub,
+    'ZCMP_STACK': _write_zcmp_stack,
+    'ZCMP_MV': _write_zcmp_mv,
+    'PSEUDO_OP': _write_pseudo_op,
+    'VEC_ALU_VV': _write_vec_alu_vv,
+    'VEC_ALU_VX': _write_vec_alu_vx,
+    'VEC_MASK': _write_vec_mask,
+    'VEC_WHOLE_REG_MOVE': _write_vec_whole_reg_move,
+    'VEC_SCALAR_MOVE': _write_vec_scalar_move,
+    'VEC_EXTRACT_TO_SCALAR': _write_vec_extract,
+    'VEC_LSU_UNIT_STRIDE_LOAD': _write_vec_lsu_load,
+    'VEC_LSU_UNIT_STRIDE_STORE': _write_vec_lsu_store,
+    'VEC_LSU_STUB': _write_vec_lsu_stub,
 }
 
 
@@ -517,6 +810,12 @@ _PHASED_COMPATIBLE_CATEGORIES = {
     'FPU_COMPARE', 'FPU_FLOAT_TO_INT', 'FPU_INT_TO_FLOAT',
     'LSU_INT_LOAD', 'LSU_INT_STORE',
     'LSU_FLOAT_LOAD', 'LSU_FLOAT_STORE',
+    'LSU_ATOMIC', 'LSU_LR_SC',
+    'CSR',
+    'SYSTEM_PRIV',
+    'SYSTEM_FENCE', 'SYSTEM_FENCE_I',
+    'PSEUDO_OP',
+    'ZCMP_STACK', 'ZCMP_MV',
 }
 
 

@@ -442,8 +442,9 @@ def format LoadReserved(memacc_code, postacc_code={{ }},
     combined_code = ea_str + '\n' + mem_str
     if post_str:
         combined_code += '\n' + post_str
-    iop = InstObjParams(name, Name, 'LoadReserved', combined_code, inst_flags)
-    header_output = BasicPhasedDeclare.subst(iop)
+    iop = InstObjParams(name, Name, 'LoadReserved',
+        {'code': combined_code, 'ea_code': ea_str}, inst_flags)
+    header_output = AtomicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
 }};
@@ -461,8 +462,9 @@ def format StoreCond(memacc_code, postacc_code={{ }},
     combined_code = ea_str + '\n' + mem_str
     if post_str:
         combined_code += '\n' + post_str
-    iop = InstObjParams(name, Name, 'StoreCond', combined_code, inst_flags)
-    header_output = BasicPhasedDeclare.subst(iop)
+    iop = InstObjParams(name, Name, 'StoreCond',
+        {'code': combined_code, 'ea_code': ea_str}, inst_flags)
+    header_output = AtomicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
 }};
@@ -478,8 +480,49 @@ def format AtomicMemOp(code, postacc_code={{ }},
     # Use dedent to remove common leading whitespace from multi-line code
     code_str = textwrap.dedent(code).strip()
     combined_code = ea_str + '\n' + code_str
-    iop = InstObjParams(name, Name, 'AtomicMemOp', combined_code, inst_flags)
-    header_output = BasicPhasedDeclare.subst(iop)
+    iop = InstObjParams(name, Name, 'AtomicMemOp',
+        {'code': combined_code, 'ea_code': ea_str}, inst_flags)
+    header_output = AtomicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
+}};
+
+// Atomic/LR/SC Phased template: full execute, pure EA compute (no xc in compute)
+def template AtomicPhasedDeclare {{
+class %(class_name)s(Instruction):
+    # Instruction flags
+%(python_flags)s
+    # Operation class
+%(op_class_attr)s
+    # Register operand counts
+%(num_src_regs_attr)s
+%(num_dest_regs_attr)s
+    # Register index specifications
+%(src_reg_specs_attr)s
+%(dest_reg_specs_attr)s
+    # Instruction category
+%(category_attr)s
+
+    def __init__(self, machInst):
+        super().__init__('%(mnemonic)s', machInst)
+
+    def execute(self, xc=None, trace_data=None):
+        # Read source operands
+%(op_rd)s
+        # Execute
+%(code)s
+        # Write destination operands
+%(op_wb)s
+        return None
+
+    def compute(self, operands):
+        # Read from operand dataclass
+%(phased_op_rd)s
+        # Execute (pure EA computation, no xc)
+%(ea_code)s
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+%(phased_post_code)s
+        return _result
+
 }};

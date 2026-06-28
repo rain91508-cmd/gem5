@@ -95,7 +95,9 @@ class %(class_name)s(Instruction):
         # Execute (using phased_code with xc refs replaced)
 %(phased_code)s
         # Construct and return result dataclass
-        return %(result_class)s(%(phased_op_wb)s)
+        _result = %(result_class)s(%(phased_op_wb)s)
+%(phased_post_code)s
+        return _result
 
 }};
 

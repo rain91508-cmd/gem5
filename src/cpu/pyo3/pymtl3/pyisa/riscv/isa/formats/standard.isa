@@ -108,7 +108,9 @@ class %(class_name)s(Instruction):
         # Execute (using phased_code with xc refs replaced)
 %(phased_code)s
         # Construct and return result dataclass
-        return %(result_class)s(%(phased_op_wb)s)
+        _result = %(result_class)s(%(phased_op_wb)s)
+%(phased_post_code)s
+        return _result
 
 }};
 
@@ -622,7 +624,13 @@ def format JOp(code, *opt_flags) {{
 }};
 
 def format SystemOp(code, *opt_flags) {{
-    iop = InstObjParams(name, Name, 'SystemOp', code, opt_flags)
+    # Determine if this is a trap instruction (ECALL, EBREAK, MRET, SRET, WFI, MNRET)
+    trap_names = {'ecall', 'ebreak', 'mret', 'sret', 'wfi', 'mnret'}
+    is_trap = name in trap_names
+    post = '        _result.trap_detect = trap_detect\n        _result.trap_type = trap_type\n        _result.trap_cause = trap_cause\n' if is_trap else ''
+    iop = InstObjParams(name, Name, 'SystemOp',
+        {'code': code}, opt_flags)
+    iop.phased_post_code = post
     header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
@@ -630,13 +638,11 @@ def format SystemOp(code, *opt_flags) {{
 }};
 
 def format CSROp(code, read_cond, write_cond, *opt_flags) {{
-    # CSR instructions use BasicDeclare for Python execute method
-    # CSRExecute C++ template is not used in Python backend
     iop = InstObjParams(name, Name, 'CSROp',
         {'code': code, 'read_cond': read_cond,
          'write_cond': write_cond}, opt_flags)
+    iop.phased_post_code = '        _result.csr_num = csr_num\n'
     header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
-    # exec_output intentionally not set - Python backend ignores it
 }};
