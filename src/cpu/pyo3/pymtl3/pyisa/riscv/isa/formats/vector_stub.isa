@@ -43,8 +43,12 @@ class %(class_name)s(Instruction):
 %(phased_op_rd)s
         # Execute computation (pure - no xc access)
 %(phased_code)s
+%(phased_post_code)s
         # Return result dataclass
-        return %(result_class)s(%(phased_op_wb)s)
+        try:
+            return _result
+        except NameError:
+            return %(result_class)s(%(phased_op_wb)s)
 
 }};
 
@@ -91,8 +95,12 @@ class %(class_name)s(Instruction):
 %(phased_op_rd)s
         # Execute computation (pure - no xc access)
 %(phased_code)s
+%(phased_post_code)s
         # Return result dataclass
-        return %(result_class)s(%(phased_op_wb)s)
+        try:
+            return _result
+        except NameError:
+            return %(result_class)s(%(phased_op_wb)s)
 
 }};
 
@@ -489,8 +497,12 @@ class %(class_name)s(Instruction):
 %(phased_op_rd)s
         # Execute computation (pure - no xc access)
 %(phased_code)s
+%(phased_post_code)s
         # Return result dataclass
-        return %(result_class)s(%(phased_op_wb)s)
+        try:
+            return _result
+        except NameError:
+            return %(result_class)s(%(phased_op_wb)s)
 
 }};
 
@@ -588,8 +600,12 @@ class %(class_name)s(Instruction):
 %(phased_op_rd)s
         # Execute computation (pure - no xc access)
 %(phased_code)s
+%(phased_post_code)s
         # Return result dataclass
-        return %(result_class)s(%(phased_op_wb)s)
+        try:
+            return _result
+        except NameError:
+            return %(result_class)s(%(phased_op_wb)s)
 
 }};
 
@@ -663,8 +679,12 @@ class %(class_name)s(Instruction):
 %(phased_op_rd)s
         # Execute computation (pure - no xc access)
 %(phased_code)s
+%(phased_post_code)s
         # Return result dataclass
-        return %(result_class)s(%(phased_op_wb)s)
+        try:
+            return _result
+        except NameError:
+            return %(result_class)s(%(phased_op_wb)s)
 
 }};
 
@@ -729,8 +749,12 @@ class %(class_name)s(Instruction):
 %(phased_op_rd)s
         # Execute computation (pure - no xc access)
 %(phased_code)s
+%(phased_post_code)s
         # Return result dataclass
-        return %(result_class)s(%(phased_op_wb)s)
+        try:
+            return _result
+        except NameError:
+            return %(result_class)s(%(phased_op_wb)s)
 
 }};
 
@@ -789,8 +813,12 @@ class %(class_name)s(Instruction):
 %(phased_op_rd)s
         # Execute computation (pure - no xc access)
 %(phased_code)s
+%(phased_post_code)s
         # Return result dataclass
-        return %(result_class)s(%(phased_op_wb)s)
+        try:
+            return _result
+        except NameError:
+            return %(result_class)s(%(phased_op_wb)s)
 
 }};
 

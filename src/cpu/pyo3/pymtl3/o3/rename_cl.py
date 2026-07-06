@@ -105,7 +105,7 @@ class RenameStatus(IntEnum):
 _MEM_READ_OPS = {10, 12}   # FloatMemReadOp, MemReadOp
 _MEM_WRITE_OPS = {11, 13}  # FloatMemWriteOp, MemWriteOp
 # ADR 0005 Spec §3.9: checkpoint save trigger op classes.
-# Conditional branch: SKIP checkpoint if fe_branch_confidence_high[tid].
+# Conditional branch: SKIP checkpoint if ri_inst_branch_confidence_high.
 # Indirect branch: ALWAYS checkpoint.
 _COND_BRANCH_OPS = {14}     # ConditionalBranchOp
 _INDIRECT_BRANCH_OPS = {15}  # IndirectBranchOp
@@ -196,16 +196,6 @@ class RenameCL(Component):
         # readback with write-bypass; shadow counters unused.
         # When false, Rename maintains shadow counters and cached state.
         s._cfg_comb_occupancy_readback = cfg_comb_occupancy_readback
-
-        # ------------------------------------------------------------------
-        # Public input attribute: fe_branch_confidence_high (Spec §1.10)
-        # ADR 0005: Per-thread 1-bit branch-confidence hint from Frontend.
-        # Asserted when the current bundle's conditional branch is
-        # high-confidence (skip checkpoint save). Point-to-point signal
-        # (NOT on backward bus). Tests/parent set this directly before
-        # sim_tick().
-        # ------------------------------------------------------------------
-        s._pending_fe_branch_confidence_high = [False] * s._cfg_max_threads
 
         if cfg_num_phys_regs_per_class is None:
             cfg_num_phys_regs_per_class = [
@@ -722,6 +712,9 @@ class RenameCL(Component):
                 ri_inst_is_non_speculative=dr_inst.dr_inst_is_non_speculative,
                 ri_inst_is_barrier=dr_inst.dr_inst_is_barrier,
                 ri_inst_is_store_conditional=dr_inst.dr_inst_is_store_conditional,
+                ri_inst_branch_confidence_high=getattr(
+                    dr_inst, "ri_inst_branch_confidence_high", False
+                ),
                 ri_inst_can_issue=dr_inst.dr_inst_can_issue,
                 ri_inst_pred_pc=dr_inst.dr_inst_pred_pc,
                 ri_inst_size=dr_inst.dr_inst_size,
@@ -1048,10 +1041,11 @@ class RenameCL(Component):
                         inst = decode_req.dr_insts[i]
                         tid = inst.dr_inst_tid
                         if tid < s._cfg_max_threads:
-                            # Capture to skid if Blocked or SerializeStall
-                            # (Spec Section 3.10)
+                            # Capture to skid if Blocked, Unblocking, or
+                            # SerializeStall (Spec Section 3.10, Q11 fix)
                             if s._state_rename_status[tid] in (
                                 RenameStatus.Blocked,
+                                RenameStatus.Unblocking,
                                 RenameStatus.SerializeStall,
                             ):
                                 _skid_push(tid, inst)
@@ -1269,7 +1263,7 @@ class RenameCL(Component):
                     )
                     skip_cond_branch = (
                         is_cond_branch
-                        and s._pending_fe_branch_confidence_high[tid]
+                        and ri_inst.ri_inst_branch_confidence_high
                     )
                     needs_ckpt = (
                         (is_cond_branch and not skip_cond_branch)
@@ -1512,9 +1506,6 @@ class RenameCL(Component):
                             ri_inst.ri_inst_phys_dest_reg[d_idx] = (
                                 rename_resp.rename_new_phys_reg[slot]
                             )
-                            ri_inst.ri_inst_prev_phys_reg[d_idx] = (
-                                rename_resp.rename_prev_phys_reg[slot]
-                            )
 
                 # --------------------------------------------------
                 # Build rob_insert request and call (Spec Section 3.7)
@@ -1742,9 +1733,6 @@ class RenameCL(Component):
                 s._pending_bc_valid = False
                 s._pending_walk = None
                 s._pending_walk_valid = False
-                s._pending_fe_branch_confidence_high = (
-                    [False] * s._cfg_max_threads
-                )
                 # ADR 0005: reset checkpoint metadata mirror
                 s._state_ckpt_meta_valid = (
                     [False] * s._cfg_num_checkpoints

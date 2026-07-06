@@ -103,9 +103,9 @@ Notation:
 
 ### 2.3 Checkpoint Save/Restore
 
-These signals mirror `renamemap_checkpoint_ifc.py`. Checkpoint-based squash recovery is MANDATORY for ALL ROB sizes per ADR 0005. The RenameMap checkpoint is always saved/restored atomically with the FreeList checkpoint (`fl_ckpt_*`).
+These signals mirror `renamemap_checkpoint_ifc.py`. Checkpoint-based squash recovery is MANDATORY for ALL ROB sizes per ADR 0005. The RenameMap checkpoint is saved/restored in RenameMap only (FreeList checkpoints removed per ADR 0006).
 
-> **Atomic capture:** Rename asserts `rmap_ckpt_save_valid` (to RenameMap) and `fl_ckpt_save_valid` (to FreeList) in the **same cycle**, with the same slot ID, to ensure atomic capture of both structures. The restore pair (`rmap_ckpt_restore_valid` + `fl_ckpt_restore_valid`) is similarly asserted simultaneously. See gem5 ref §2.9.
+> **[REVIEW 2026-07-05]** FreeList checkpoint signals (`fl_ckpt_save_valid` / `fl_ckpt_restore_valid`) are removed per ADR 0006. RenameMap checkpoint save/restore is no longer atomic with FreeList; Rename asserts only `rmap_ckpt_save_valid` (to RenameMap). The historical atomic-capture design (gem5 ref §2.9) paired RenameMap and FreeList snapshots in the same cycle with the same slot ID.
 
 > Per ADR 0003: checkpoint save is a 1-cycle registered operation in both RenameMap and FreeList; Rename is stalled during the save cycle so both snapshots observe identical state. Restore is 1-cycle registered (N+1); see §5.
 

@@ -602,11 +602,13 @@ class TestADR0005CheckpointState:
         assert rename.get_free_walk_done(0) is False
         assert rename.get_rob_squashing(0) is False
 
-    def test_fe_branch_confidence_high_default_false(self):
-        """_pending_fe_branch_confidence_high defaults to False per thread
+    def test_branch_confidence_high_default_false(self):
+        """ri_inst_branch_confidence_high defaults to False on DynInstRename
         (Spec §1.10, ADR 0005)."""
-        rename = make_rename()
-        assert rename._pending_fe_branch_confidence_high[0] is False
+        from o3.interfaces.rename_types import DynInstRename
+
+        inst = DynInstRename()
+        assert inst.ri_inst_branch_confidence_high is False
 
 
 class TestADR0005CheckpointSaveTrigger:
@@ -636,17 +638,17 @@ class TestADR0005CheckpointSaveTrigger:
         assert rename.get_ckpt_save_pending(0) is True
 
     def test_cond_branch_high_confidence_skips_save(self):
-        """Conditional branch with _pending_fe_branch_confidence_high=True skips
+        """Conditional branch with ri_inst_branch_confidence_high=True skips
         the checkpoint save (Spec §3.9 trigger 1, §1.10, ADR 0005)."""
         from o3.interfaces.types import RegId
 
         rename = make_rename()
-        rename._pending_fe_branch_confidence_high[0] = True
         inst = make_dyn_inst(
             seqnum=1, tid=0, num_dests=1,
             dest_regs=[RegId(reg_class=0, index=0)],
             op_class=14,  # ConditionalBranchOp
         )
+        inst.ri_inst_branch_confidence_high = True
         rename.decode_from(make_decode_req([inst]))
         rename.backward_ctrl(make_backward_ctrl())
         rename.sim_tick()
@@ -655,17 +657,17 @@ class TestADR0005CheckpointSaveTrigger:
 
     def test_indirect_branch_triggers_checkpoint_save(self):
         """Indirect branch (op_class=15) ALWAYS triggers a checkpoint
-        save, regardless of _pending_fe_branch_confidence_high (Spec §3.9 trigger
+        save, regardless of ri_inst_branch_confidence_high (Spec §3.9 trigger
         2, ADR 0005)."""
         from o3.interfaces.types import RegId
 
         rename = make_rename()
-        rename._pending_fe_branch_confidence_high[0] = True  # should not matter
         inst = make_dyn_inst(
             seqnum=1, tid=0, num_dests=1,
             dest_regs=[RegId(reg_class=0, index=0)],
             op_class=15,  # IndirectBranchOp
         )
+        inst.ri_inst_branch_confidence_high = True  # should not matter
         rename.decode_from(make_decode_req([inst]))
         rename.backward_ctrl(make_backward_ctrl())
         rename.sim_tick()

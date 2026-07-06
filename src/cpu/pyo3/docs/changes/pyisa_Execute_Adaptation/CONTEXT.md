@@ -92,3 +92,32 @@
 ### Known Issues
 
 - **Fence.I Category Bug**: `fence_i` is incorrectly categorized as `SYSTEM_PRIV` by `_determine_category()` due to the `IsNonSpeculative + IsSerializeAfter` check, instead of `SYSTEM_FENCE_I`. The `SYSTEM_FENCE_I` category exists in `InstructionCategory` and `_get_result_class()` but no instruction is ever assigned to it.
+
+### Vector compute() Transformation (Round 4)
+
+- **Vector Phase B compute()**: Vector instructions currently fall back to monolithic `execute()` because their `compute()` methods contain `xc.*` calls (`xc.get_vl()`, `xc.read_vec_element()`, `xc.write_vec_element()`, etc.). The ISA parser's `phased_code` generation only replaces `xc.isa.rv_type` — it doesn't handle vector-specific `xc.*` calls.
+
+- **Parser-level mechanical transformation**: The `isa_parser.py`'s `phased_code` generation is extended with `_transform_vector_code()` that mechanically replaces vector `xc.*` calls with VecBits get/set and operand references:
+  - `xc.get_vl()` → `operands.vl`
+  - `xc.get_vtype()` → `operands.vtype`
+  - `xc.get_int_reg(rs1)` → `operands.scalar_val`
+  - `xc.read_vec_element(vs1, i, sew)` → `operands.vec_src_0.get_element(i, sew)`
+  - `xc.read_vec_element(vs2, i, sew)` → `operands.vec_src_1.get_element(i, sew)`
+  - `xc.read_vec_element(vs3, i, sew)` → `operands.vec_src_2.get_element(i, sew)`
+  - `xc.read_vec_element(vd, i, sew)` (read-modify-write) → `operands.vec_src_0.get_element(i, sew)`
+  - `xc.read_vec_element(0, i, 1)` (v0 mask) → `operands.v0.get_element(i, 1)`
+  - `xc.write_vec_element(vd, i, sew, val)` → `result_vec.set_element(i, sew, val)`
+  - `xc.set_int_reg(vd, val)` → `result_0 = val`
+  - `xc.get_vreg(0)` → `operands.v0.value`
+
+- **Vector memory ops (VleOp/VseOp)**: These compute effective addresses for each element in Phase B, while the actual memory access (read/write) happens in Phase C. The transformed compute() collects `eff_addrs`, `elem_sizes`, and `store_data` lists. Phase C writers iterate these lists to perform the actual memory operations.
+
+- **Scalar-result vector ops (vmv.x.s, vcpop.m)**: These write to integer registers. The transformed compute() sets `result_0` instead of calling `xc.set_int_reg()`. Phase C writes `result_0` to the integer register file.
+
+- **v0 mask register**: Added as `v0: VecBits` field to all vector operand dataclasses (VecAluVVOperands, VecAluVXOperands, VecMaskOperands, VecLsuUnitStrideLoadOperands, VecLsuUnitStrideStoreOperands). Phase A reads v0 alongside other vector registers.
+
+- **VecBits in dataclasses**: All vector operand/result dataclasses changed from `list` to `VecBits` type: `vec_src_0`, `vec_src_1`, `vec_src` in Operands; `vec_result` in Results. The `VecBits.from_bytes()` method converts from the raw bytes returned by `xc.get_vec_reg()`. The `VecBits.value.to_bytes()` method converts back for `xc.set_vec_reg()`.
+
+- **Template update**: All 7 vector instruction templates (VectorLoadDeclare, VectorStoreDeclare, VectorIntDeclare, VectorFloatDeclare, VectorReduceIntDeclare, VectorFloatMaskDeclare, VectorConfDeclare) updated to use `_result` + `phased_post_code` pattern with try/except fallback to original result construction.
+
+- **Remaining fallback categories**: ~30 vector memory ops + ~10 scalar-result ops may still have issues if the transformation doesn't cover all edge cases. These fall back gracefully to monolithic `execute()` via the existing exception handler in `execute_phased()`.

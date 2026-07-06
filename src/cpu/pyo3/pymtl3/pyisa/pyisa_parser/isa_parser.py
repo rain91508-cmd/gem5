@@ -406,6 +406,152 @@ instFlagRE = re.compile(r"Is.*")
 opClassRE = re.compile(r".*Op|No_OpClass")
 
 
+def _transform_vector_code(code, category):
+    """Transform vector instruction code block for pure compute().
+    
+    Replaces xc.* calls with VecBits get/set and operand references.
+    The transformed code sets _result to the appropriate result dataclass.
+    """
+    import re
+    
+    # 1. Replace xc.get_vl() -> operands.vl
+    code = re.sub(r'xc\.get_vl\(\)', 'operands.vl', code)
+    
+    # 2. Replace xc.get_vtype() -> operands.vtype
+    code = re.sub(r'xc\.get_vtype\(\)', 'operands.vtype', code)
+    
+    # 3. Replace xc.get_int_reg(rs1) -> operands.scalar_val
+    code = re.sub(r'xc\.get_int_reg\(rs1\)', 'operands.scalar_val', code)
+    
+    # 4. Replace xc.read_vec_element(0, i, 1) -> operands.v0.get_element(i, 1)
+    code = re.sub(
+        r'xc\.read_vec_element\(0\s*,\s*(\w+)\s*,\s*(\w+)\)',
+        r'operands.v0.get_element(\1, \2)',
+        code
+    )
+    
+    # 5. Replace xc.read_vec_element(vs1, i, sew) -> operands.vec_src_0.get_element(i, sew)
+    code = re.sub(
+        r'xc\.read_vec_element\(vs1\s*,\s*(\w+)\s*,\s*(\w+)\)',
+        r'operands.vec_src_0.get_element(\1, \2)',
+        code
+    )
+    
+    # 6. Replace xc.read_vec_element(vs2, i, sew) -> operands.vec_src_1.get_element(i, sew)
+    code = re.sub(
+        r'xc\.read_vec_element\(vs2\s*,\s*(\w+)\s*,\s*(\w+)\)',
+        r'operands.vec_src_1.get_element(\1, \2)',
+        code
+    )
+    
+    # 7. Replace xc.read_vec_element(vs3, i, sew) -> operands.vec_src_2.get_element(i, sew)
+    code = re.sub(
+        r'xc\.read_vec_element\(vs3\s*,\s*(\w+)\s*,\s*(\w+)\)',
+        r'operands.vec_src_2.get_element(\1, \2)',
+        code
+    )
+    
+    # 8. Replace xc.read_vec_element(vd, i, sew) -> operands.vec_src_0.get_element(i, sew)
+    #    (vd as source = read-modify-write, map to first source)
+    code = re.sub(
+        r'xc\.read_vec_element\(vd\s*,\s*(\w+)\s*,\s*(\w+)\)',
+        r'operands.vec_src_0.get_element(\1, \2)',
+        code
+    )
+    
+    # 9. Replace xc.write_vec_element(vd, i, sew, val) -> result_vec.set_element(i, sew, val)
+    code = re.sub(
+        r'xc\.write_vec_element\(vd\s*,\s*(\w+)\s*,\s*(\w+)\s*,\s*(\w+)\)',
+        r'result_vec.set_element(\1, \2, \3)',
+        code
+    )
+    
+    # 10. Replace xc.get_vreg(0) -> operands.v0.value
+    code = re.sub(r'xc\.get_vreg\(0\)', 'operands.v0.value', code)
+    
+    # 11. Replace xc.set_int_reg(vd, val) -> result_0 = val
+    code = re.sub(
+        r'xc\.set_int_reg\(vd\s*,\s*(\w+)\)',
+        r'result_0 = \1',
+        code
+    )
+    
+    # 12. Replace xc.set_float_reg(vd, val) -> result_0 = val
+    code = re.sub(
+        r'xc\.set_float_reg\(vd\s*,\s*(\w+)\)',
+        r'result_0 = \1',
+        code
+    )
+    
+    # 13. Handle vector memory operations
+    is_memory = category in ('VEC_LSU_UNIT_STRIDE_LOAD', 'VEC_LSU_UNIT_STRIDE_STORE', 'VEC_LSU_STUB')
+    
+    if is_memory:
+        # For loads: replace xc.read_memory(addr, size) -> just compute addr
+        # The actual memory access happens in Phase C
+        code = re.sub(
+            r'\w+\s*=\s*xc\.read_memory\((\w+)\s*,\s*(\w+)\)',
+            r'eff_addrs.append(\1); elem_sizes.append(\2)',
+            code
+        )
+        
+        # For stores: replace xc.write_memory(addr, size, val) -> store EA + data
+        code = re.sub(
+            r'xc\.write_memory\((\w+)\s*,\s*(\w+)\s*,\s*(\w+)\)',
+            r'eff_addrs.append(\1); elem_sizes.append(\2); store_data.append(\3)',
+            code
+        )
+        
+        # For stores: replace xc.read_vec_element(vs3, i, eew) -> operands.vec_src_0.get_element(i, eew)
+        code = re.sub(
+            r'xc\.read_vec_element\(vs3\s*,\s*(\w+)\s*,\s*(\w+)\)',
+            r'operands.vec_src_0.get_element(\1, \2)',
+            code
+        )
+        
+        # Remove xc.write_vec_element for loads (Phase C does the memory access)
+        code = re.sub(
+            r'xc\.write_vec_element\(vd\s*,\s*(\w+)\s*,\s*(\w+)\s*,\s*(\w+)\)',
+            r'',  # Remove - Phase C handles this
+            code
+        )
+    
+    # 14. Inject result_vec initialization before loops that use it
+    # Find for loops that use result_vec.set_element
+    if re.search(r'result_vec\.set_element', code):
+        code = re.sub(
+            r'for\s+(\w+)\s+in\s+range\((\w+)\):',
+            r'result_vec = VecBits(0, 128, sew)\nfor \1 in range(\2):',
+            code,
+            count=1  # Only first loop
+        )
+    
+    # 15. Inject _result construction at the end
+    # Determine the result class based on category
+    if category == 'VEC_ALU_VV':
+        code += '\n_result = VecAluVVResult(vec_result=result_vec)'
+    elif category == 'VEC_ALU_VX':
+        code += '\n_result = VecAluVXResult(vec_result=result_vec)'
+    elif category == 'VEC_MASK':
+        code += '\n_result = VecMaskResult(vec_result=result_vec, int_result=result_0)'
+    elif category == 'VEC_WHOLE_REG_MOVE':
+        code += '\n_result = VecWholeRegMoveResult(vec_result=result_vec)'
+    elif category == 'VEC_SCALAR_MOVE':
+        code += '\n_result = VecScalarMoveResult(vec_result=result_vec)'
+    elif category == 'VEC_EXTRACT_TO_SCALAR':
+        code += '\n_result = VecExtractToScalarResult(result_0=result_0)'
+    elif category == 'VEC_LSU_UNIT_STRIDE_LOAD':
+        code += '\n_result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)'
+    elif category == 'VEC_LSU_UNIT_STRIDE_STORE':
+        code += '\n_result = VecLsuUnitStrideStoreResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes, store_data=store_data)'
+    elif category == 'VEC_LSU_STUB':
+        code += '\n_result = VecLsuStubResult()'
+    else:
+        code += '\n_result = VecAluVVResult(vec_result=result_vec)'
+    
+    return code
+
+
 class InstObjParams:
     def __init__(
         self, parser, mnem, class_name, base_class="", snippets={}, opt_args=[]
@@ -540,6 +686,14 @@ class InstObjParams:
             # so rvSelect() works without xc in compute()
             import re
             phased_code = re.sub(r'xc\.isa\.rv_type', 'self.machInst.rv_type', phased_code)
+
+            # Vector instruction transformation: replace xc.* calls with
+            # VecBits get/set and operand references for pure compute()
+            if self.category and self.category.startswith('VEC_'):
+                phased_code = _transform_vector_code(phased_code, self.category)
+                # Set phased_post_code to return _result (set by transformed code)
+                self.phased_post_code = '\n        return _result\n'
+
             self.snippets['phased_code'] = phased_code
 
         # Store metadata in parser for per-field decoder generation

@@ -92,7 +92,6 @@ def make_free_list(**kwargs):
         "num_phys_regs_per_class": "cfg_num_phys_regs_per_class",
         "max_threads": "cfg_max_threads",
         "alloc_width": "cfg_alloc_width",
-        "num_checkpoints": "cfg_num_checkpoints",
     }
     translated = {}
     for k, v in kwargs.items():
@@ -102,7 +101,6 @@ def make_free_list(**kwargs):
         "cfg_num_phys_regs_per_class": [16, 16, 8, 8, 4, 2, 0],
         "cfg_max_threads": 1,
         "cfg_alloc_width": 16,
-        "cfg_num_checkpoints": 8,
     }
     defaults.update(translated)
     fl = FreeListCL(**defaults)
@@ -200,18 +198,6 @@ def make_free_req(valid_list, phys_reg_list):
         req.cmt_fl_free_req_valid[i] = valid_list[i]
         req.cmt_fl_free_phys_reg[i] = phys_reg_list[i]
     return req
-
-
-def make_ckpt_save_req(slot_id):
-    """Create a FreeListCheckpointSaveReq."""
-    from o3.interfaces.free_list_checkpoint_ifc import FreeListCheckpointSaveReq
-    return FreeListCheckpointSaveReq(fl_ckpt_save_valid=True, fl_ckpt_save_id=slot_id)
-
-
-def make_ckpt_restore_req(slot_id):
-    """Create a FreeListCheckpointRestoreReq."""
-    from o3.interfaces.free_list_checkpoint_ifc import FreeListCheckpointRestoreReq
-    return FreeListCheckpointRestoreReq(fl_ckpt_restore_valid=True, fl_ckpt_restore_id=slot_id)
 
 
 def make_phys_reg(reg_class, index):

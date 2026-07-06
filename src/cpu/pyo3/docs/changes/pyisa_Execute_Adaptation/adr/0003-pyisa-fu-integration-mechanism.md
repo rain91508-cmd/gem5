@@ -1,16 +1,16 @@
 # ADR 0003: pyisa-FU Integration Mechanism — extract_results + Decode Metadata
 
-> **Status:** Accepted (partially superseded by ADR 0002 on trap_detect — see §5)
+> **Status:** Accepted
 > **Date:** 2026-06-28
 > **Relationship:** Integration layer between pyisa `compute()` and the O3 FUPool/WriteBack/CL blocks
-> **Related:** [ADR 0012 — Pure compute, trap at Commit](../o3_execute/adr/0012-pure-compute-trap-at-commit.md), [ADR 0001 — Per-category dataclass extension](0001-per-category-dataclass-extension.md), [ADR 0002 — pyisa Scope Boundary](0002-pyisa-scope-boundary.md)
+> **Related:** [ADR 0012 — Pure compute, trap at Commit](../o3_execute/adr/0012-pure-compute-trap-at-commit.md), [ADR 0001 — Per-category dataclass extension](0001-per-category-dataclass-extension.md)
 
 ## Context
 
 pyisa generates per-category operand and result dataclasses (e.g., `IntAluRROperands` → `IntAluRRResult`). The O3 pipeline's FUPool needs to:
 
 1. Call `inst.compute(operands)` — already works (method on the Instruction object).
-2. Extract the result into an arrayed format (`fu_complete_result_data[MaxDestRegs]`) plus side-effect signal bits (`fu_complete_eff_addr`, `fu_complete_branch_taken`, `fu_complete_fault_detect`, `fu_complete_fault_type`).
+2. Extract the result into an arrayed format (`fu_complete_result_data[MaxDestRegs]`) plus side-effect signal bits (`fu_complete_eff_addr`, `fu_complete_branch_taken`, `fu_complete_fault_detect`, `fu_complete_trap_detect`).
 3. Read decode-scope metadata from the instruction (e.g., `amo_op`, `csr_num`, `fence_pred/succ`, `csr_write_valid`) for blocks that need it (LSQ for AMO, WriteBack for CSR, MemDepUnit for fences).
 
 These are two separate integration concerns:
@@ -37,9 +37,9 @@ class ExtractedResult:
     actual_target: int = 0
     fault_detect: bool = False
     fault_type: int = 0
-    # NOTE: trap_detect/trap_type/trap_cause REMOVED per ADR 0002.
-    # Unconditional traps (ECALL/MRET/SRET/WFI) use inst.opClass at Commit.
-    # Operand-dependent illegal SRET is a fault (fault_detect + fault_type).
+    trap_detect: bool = False
+    trap_type: int = 0
+    trap_cause: int = 0
 
 _RESULT_EXTRACTOR_DISPATCH = {
     'INT_ALU_RR': _extract_int_alu_rr,
@@ -101,19 +101,16 @@ class BranchResult:
 
 **Rationale:** The FUPool needs the actual branch direction (from `compute()`) to compare against the branch predictor's prediction. This is an operand-dependent value (compares rs1 vs rs2), so it belongs in the result dataclass alongside `new_npc`.
 
-### 5. Trap Detection — Superseded by ADR 0002 (fault vs trap distinction)
+### 5. Trap Detection Retained in `SystemPrivResult`
 
-**Original decision (superseded):** `SystemPrivResult` retained `trap_detect`/`trap_type`/`trap_cause` for operand-dependent trap checks (illegal SRET from U-mode).
+The updated requirements proposed moving trap detection to decode (traps from `op_class`). This is **rejected**. `SystemPrivResult` retains:
+```python
+trap_detect: bool = False
+trap_type: int = 0
+trap_cause: int = 0
+```
 
-**Superseded by ADR 0002:** ADR 0002 (pyisa Scope Boundary) reclassifies illegal SRET as a **FAULT** (operand-dependent — depends on `priv_mode` CSR value), NOT a trap. Traps (ECALL/MRET/SRET/WFI) are unconditional, from decode (`op_class`).
-
-**New model (per ADR 0002):**
-- `SystemPrivResult` does NOT have `trap_detect`/`trap_type`/`trap_cause`.
-- Illegal SRET is detected by `compute()` and returned as `fault_detect=True` + `fault_type=IllegalInstruction` (a fault, not a trap).
-- Unconditional traps (ECALL/MRET/SRET/WFI) are identified by `inst.opClass` at Commit — `compute()` does NOT detect them.
-- The extractor maps `fault_detect`/`fault_type` to `fu_complete_fault_detect`/`fu_complete_fault_type`. Commit reads `op_class` for unconditional trap type.
-
-**Why the reclassification:** "Trap" implies unconditional control flow change from decode. Illegal SRET is conditional on a CSR value (operand-dependent), so it's a fault — same category as misaligned EA or divide by zero. Keeping it as `fault_detect` unifies the handling path (FUPool → WriteBack → IEWControl → Commit) and removes the redundant `trap_detect` bit.
+**Rationale:** Trap type alone (ECALL vs MRET vs SRET) is derivable from opcode, but trap detection also involves operand-dependent checks (e.g., illegal SRET from U-mode depends on `priv_mode` CSR). Keeping trap detection in `compute()` handles this uniformly. The extractor maps `trap_detect` to `fu_complete_trap_detect`; Commit reads `trap_type`/`trap_cause` from the result.
 
 ## Alternatives Considered
 
@@ -129,13 +126,11 @@ Each CL block reads `inst.machInst` bits directly to extract decode fields.
 
 **Rejected because:** Each block would duplicate the bit extraction logic, creating maintenance risk when encodings change. Putting decode fields on the Instruction object during generation ensures a single source of truth.
 
-### Remove trap_detect entirely (fault-only model) — ADOPTED (supersedes original §5 decision)
+### Remove trap_detect entirely (fault-only model)
 
-Rely on `op_class` for all unconditional trap detection; treat SYSTEM_PRIV instructions as unconditional traps. Illegal SRET (operand-dependent) is reclassified as a `fault_detect`.
+Rely on `op_class` for all trap detection; treat SYSTEM_PRIV instructions as unconditional traps.
 
-**Originally rejected because:** Illegal SRET from U-mode depends on a CSR value (`priv_mode`), which is an operand-dependent check. The `op_class` alone cannot distinguish legal from illegal SRET.
-
-**Now adopted (per ADR 0002):** The operand-dependent check (illegal SRET) is a FAULT, handled by `fault_detect` in `compute()` — not a trap. Unconditional traps (ECALL/MRET/SRET/WFI) use `op_class` at Commit. This unifies the fault handling path and removes the redundant `trap_detect` bit. See §5 above.
+**Rejected because:** Illegal SRET from U-mode depends on a CSR value (`priv_mode`), which is an operand-dependent check. The `op_class` alone cannot distinguish legal from illegal SRET. `trap_detect` in compute() handles this case naturally.
 
 ## Consequences
 

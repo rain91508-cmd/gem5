@@ -69,10 +69,6 @@ from .interfaces.renamemap_checkpoint_ifc import (
     RenameMapCheckpointRestoreResp,
 )
 from .interfaces.rename_freelist_ifc import RenameFreeListReq, RenameFreeListResp
-from .interfaces.free_list_checkpoint_ifc import (
-    FreeListCheckpointSaveReq,
-    FreeListCheckpointRestoreReq,
-)
 from .interfaces.types import PhysRegId, RegId, REG_CLASS_MISC
 from .params import O3Params as P
 from .free_list_cl import FreeListCL
@@ -331,7 +327,6 @@ class RenameMapCL(Component):
             cfg_num_phys_regs_per_class=s._cfg_num_phys_regs_per_class,
             cfg_max_threads=cfg_max_threads,
             cfg_alloc_width=N_RENAME,
-            cfg_num_checkpoints=cfg_num_checkpoints,
             cfg_init_consumed_per_class=s._cfg_num_arch_regs_per_class,
         )
 
@@ -426,8 +421,6 @@ class RenameMapCL(Component):
         s._pre_set_resp = RenameMapSetResp()
         s._pre_commit_resp = CommitRenameMapResp()
         s._pre_fl_alloc_req = RenameFreeListReq()
-        s._pre_fl_ckpt_save_req = FreeListCheckpointSaveReq()
-        s._pre_fl_ckpt_restore_req = FreeListCheckpointRestoreReq()
 
         # ------------------------------------------------------------------
         # Internal CallerIfcCL ports (connected to FreeListCL sub-component
@@ -438,14 +431,6 @@ class RenameMapCL(Component):
         # free_list_alloc -> free_list.alloc_req
         s.call_free_list_alloc = CallerIfcCL(Type=RenameFreeListResp)
         s.call_free_list_alloc //= s.free_list.alloc_req
-
-        # free_list_ckpt_save -> free_list.checkpoint_save
-        s.call_free_list_ckpt_save = CallerIfcCL(Type=None)
-        s.call_free_list_ckpt_save //= s.free_list.checkpoint_save
-
-        # free_list_ckpt_restore -> free_list.checkpoint_restore
-        s.call_free_list_ckpt_restore = CallerIfcCL(Type=None)
-        s.call_free_list_ckpt_restore //= s.free_list.checkpoint_restore
 
         # ==================================================================
         # Layer 1: CalleeIfcCL methods
@@ -813,11 +798,7 @@ class RenameMapCL(Component):
             s._pending_ckpt_save = (
                 req.rmap_ckpt_id, req.rmap_ckpt_tid, req.rmap_ckpt_seqnum
             )
-            # Forward to FreeList for atomic checkpoint (Spec Section 8.5)
-            fl_req = s._pre_fl_ckpt_save_req
-            fl_req.fl_ckpt_save_valid = True
-            fl_req.fl_ckpt_save_id = req.rmap_ckpt_id
-            s.call_free_list_ckpt_save(fl_req)
+            # FreeList checkpoint forwarding removed per ADR 0006.
 
         s.checkpoint_save = CalleeIfcCL(
             method=_checkpoint_save_method,
@@ -826,8 +807,8 @@ class RenameMapCL(Component):
 
         # ------------------------------------------------------------------
         # CalleeIfcCL -- checkpoint_restore (Spec Section 4.6, 5)
-        # Restores speculative map from checkpoint storage.  Forwards to
-        # FreeList for atomic checkpoint (Spec Section 8.5).
+        # Restores speculative map from checkpoint storage (RenameMap only;
+        # FreeList reconstructed by Phase 3 addReg per ADR 0006).
         # ------------------------------------------------------------------
 
         def _checkpoint_restore_method(req):
@@ -870,12 +851,7 @@ class RenameMapCL(Component):
                 # @update_ff copies ckpt_map[found_slot] → spec_map[tid],
                 # invalidates younger checkpoints, sets restore_done.
                 s._pending_ckpt_restore = (found_slot, restore_tid, restore_sq)
-                # Forward to FreeList for atomic checkpoint restore
-                # (Spec Section 8.5) using the CAM-found slot ID.
-                fl_req = s._pre_fl_ckpt_restore_req
-                fl_req.fl_ckpt_restore_valid = True
-                fl_req.fl_ckpt_restore_id = found_slot
-                s.call_free_list_ckpt_restore(fl_req)
+                # FreeList checkpoint forwarding removed per ADR 0006.
             # else: CAM miss (architectural impossibility per ADR 0005).
             # Do not buffer; restore_done stays False.
 

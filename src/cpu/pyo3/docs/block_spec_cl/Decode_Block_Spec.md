@@ -35,6 +35,8 @@ Internal Frontend interface. Fetch exposes per-thread instruction availability; 
 
 ### 1.2 Decode → Rename: `decode_to_rename` Buffer Interface
 
+> **[REVIEW 2026-07-05]** This section is pending rewrite to a flat single-tid push interface (`dr_push_valid`/`dr_push_tid`/`dr_push_insts[decodeWidth]`/`dr_push_count`) to align with Rename §1.1 (flat registered pipeline register, 1-cycle). The StorageManager per-thread linked-list buffer is replaced by Rename's `insts[tid]` queue. The per-thread status signals (`dr_tid_count`/`dr_tid_not_empty`/`dr_tid_not_full`) are eliminated; backpressure collapses to `bc_rename_block[tid]` only.
+
 Frontend→Control boundary. A shared StorageManager-based buffer with per-thread linked lists (same pattern as fetchQueue). Decode pushes to the selected thread's tail; Rename pops from its thread's head.
 
 **Data write port (from Decode):**
@@ -84,6 +86,7 @@ Per-instruction field bundle. Fields marked (F) are set by Fetch; fields marked 
 | `dr_inst_num_srcs` | log2(MaxSrcRegs+1) | Number of source registers | (D) |
 | `dr_inst_num_dests` | log2(MaxDestRegs+1) | Number of destination registers | (D) |
 | `dr_inst_flat_dest_reg[MaxDestRegs]` | RegIdWidth | Flattened architectural dest register indices | (D) |
+| `dr_inst_flat_src_reg[MaxSrcRegs]` | RegIdWidth | Flattened architectural source register indices | (D) |
 | `dr_inst_is_nop` | 1 | Instruction is a NOP | (D) |
 | `dr_inst_is_branch` | 1 | Instruction is a branch | (D) |
 | `dr_inst_is_call` | 1 | Call instruction | (F) |
@@ -91,6 +94,8 @@ Per-instruction field bundle. Fields marked (F) are set by Fetch; fields marked 
 | `dr_inst_is_uncond` | 1 | Unconditional branch | (F) |
 | `dr_inst_branch_type` | BranchTypeWidth (3) | Branch type encoding | (F) |
 | `dr_inst_can_issue` | 1 | Can issue immediately (numSrcRegs == 0) | (D) |
+
+> **[REVIEW 2026-07-05]** The following fields are carried through as (F)-fields from the pyisa `staticInst` (not re-derived at Decode): `dr_inst_is_load`, `dr_inst_is_store`, `dr_inst_is_atomic`, `dr_inst_serialize_before`, `dr_inst_serialize_after`, `dr_inst_is_non_speculative`, `dr_inst_is_barrier`, `dr_inst_is_store_conditional`, `dr_inst_branch_confidence_high` (per-instruction, valid when `dr_inst_is_branch` and the branch is conditional). These are consumed by Rename but not listed individually in the (D)-field table above because Decode does not populate them.
 
 > **Note:** `decodeTick` (gem5's `inst->decodeTick = curTick - inst->fetchTick`) is a software-only profiling field with no hardware equivalent. Omit in hardware.
 
@@ -129,8 +134,8 @@ Signals from Rename and Commit that affect Decode behavior. These arrive via the
 
 | Signal | Width | Source | Timing | Description |
 |--------|-------|--------|--------|-------------|
-| `renameInfo[tid].block` | 1 | Rename | Combinational (same-cycle) | Rename stall — Decode should not select this thread |
-| `renameInfo[tid].unblock` | 1 | Rename | Combinational (same-cycle) | Rename unstall — Decode may resume selecting this thread |
+| `renameInfo[tid].block` | 1 | Rename | Combinational (same-cycle) | Rename stall — Decode should not select this thread (**1-cycle pulse** on block transition) |
+| `renameInfo[tid].unblock` | 1 | Rename | Combinational (same-cycle) | Rename unstall — Decode may resume selecting this thread (**1-cycle pulse** on unblock transition) |
 | `commitInfo[tid].squash` | 1 | Commit | Combinational (same-cycle) | Pipeline squash from Commit |
 
 > **Note:** Decode does NOT consume `robSquashing` — only Rename and IEW read it. Backpressure is no longer signaled via `dec_block_fetch`/`dec_unblock_fetch` — the preload buffer and decode-to-rename buffer handle backpressure through their natural capacity management.
@@ -378,7 +383,7 @@ squashFromCommit(tid):
 | Path | Latency | Notes |
 |------|---------|-------|
 | Fetch → Decode (preload buffer) | 0 cycles (bypass) or 1 cycle (staged) | Preload buffer can be bypassed or used as staging register |
-| Decode → Rename (decode-to-rename buffer) | 0 cycles (combinational read) | Rename reads directly from buffer head |
+| Decode → Rename (decode-to-rename buffer) | 1 cycle (registered pipeline register, per Rename §1.1) | Rename reads directly from buffer head |
 | Rename → Decode (block/unblock) | Combinational (same-cycle) | Per top-level spec timing recommendation |
 | Commit → Decode (squash) | Combinational (same-cycle) | Per top-level spec timing recommendation |
 | Decode → Fetch (squash/redirect) | Combinational (same-cycle) | Internal Frontend signal via `decode_squash_to_fetch` |

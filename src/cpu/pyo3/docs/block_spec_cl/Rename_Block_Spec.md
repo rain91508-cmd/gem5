@@ -27,6 +27,8 @@ The Frontend→Control boundary. Decoded instructions arrive from the Decode sta
 | `dr_insts[MaxWidth]` | DynInstWidth | Decoded instruction data |
 | `dr_size` | log2(MaxWidth+1) | Number of valid instructions (optional; derivable from `dr_valid[]`) |
 
+> **Single-tid-per-beat invariant:** All instructions in a `decode_to_rename` beat share the same tid. Decode selects one thread per cycle ([Decode §1.1/§3.1](Decode_Block_Spec.md)). The per-instruction `dr_inst_tid` field is redundant at the bundle level but kept for DynInst self-description and uniform `insts[tid]` distribution.
+
 Key `dr_insts` fields consumed by Rename:
 
 | Field | Description |
@@ -55,13 +57,14 @@ Renamed instructions forwarded to the execution subsystem (IEW).
 
 Fields added or updated by Rename:
 
-| Field | Description |
-|-------|-------------|
-| `ri_inst_phys_src_reg[MaxSrcRegs]` | Physical source register IDs |
-| `ri_inst_src_ready[MaxSrcRegs]` | Per-source ready flag from Scoreboard |
-| `ri_inst_phys_dest_reg[MaxDestRegs]` | New physical destination register IDs |
-| `ri_inst_prev_phys_reg[MaxDestRegs]` | Previous physical mapping for each dest |
-| `ri_inst_flat_dest_reg[MaxDestRegs]` | Flattened architectural dest register IDs |
+| Field | Width | Description |
+|-------|-------|-------------|
+| `ri_inst_phys_src_reg[MaxSrcRegs]` | PhysRegIdWidth × MaxSrcRegs | Physical source register IDs |
+| `ri_inst_src_ready[MaxSrcRegs]` | MaxSrcRegs | Per-source ready flag from Scoreboard |
+| `ri_inst_phys_dest_reg[MaxDestRegs]` | PhysRegIdWidth × MaxDestRegs | New physical destination register IDs |
+| `ri_inst_flat_dest_reg[MaxDestRegs]` | RegIdWidth × MaxDestRegs | Flattened architectural dest register IDs |
+
+> **`prev_phys_reg` removed from `rename_to_iew` (ADR 0005 + review 2026-07-05):** `prev_phys_reg` is no longer forwarded to IEW. ADR 0005 removed it from the ROB entry (replaced by `allocated_new` flag); Commit derives `prevPhysReg` from `arch_map[arch]` via write-with-acknowledgment (M6 Option B). Rename still computes `(newPhys, prevPhys)` internally to derive `allocated_new = (newPhys != prevPhys)`, but discards `prevPhys` after the comparison.
 
 ### 1.3 Rename ↔ RenameMap (Combinational)
 
@@ -108,7 +111,7 @@ FreeList allocation is normally encapsulated inside the RenameMap `rename()` ope
 | `fl_alloc_resp_phys_reg[N_rename]` | PhysRegIdWidth × N_rename | FreeList → RenameMap | Allocated physical register |
 | `fl_alloc_empty[NumRegClasses]` | NumRegClasses | FreeList → RenameMap | Per-class empty flag (always false for MiscRegClass) |
 
-> **Checkpoint interface (optional):** The `fl_ckpt_save_valid` / `fl_ckpt_save_id` / `fl_ckpt_restore_valid` / `fl_ckpt_restore_id` / `fl_ckpt_restore_done` signals are defined in FreeList spec §2.4 and used by §3.9 of this spec. They are omitted from the table above (which covers only the allocation sub-interface) for brevity; see FreeList spec §2.4 for full definitions and §3.9 here for the save/restore protocol.
+> **Checkpoint interface removed (ADR 0006):** The FreeList no longer has checkpoint save/restore signals. The FreeList state is reconstructed by Phase 3 (freeing squashed registers via `addReg`), not by checkpoint restore. See ADR 0006.
 
 ### 1.5 Rename ↔ Scoreboard (Combinational)
 
@@ -169,6 +172,8 @@ Walk direction: Phase 2 (forward replay of survivors) walks `ckpt_seqNum+1 → S
 
 During squash recovery, Rename writes squashed physical registers into Commit's `freeingInProgress` buffer. Commit drains the buffer to the FreeList after the squash completes.
 
+> **Why FIP goes through Commit (not directly to FreeList):** Squashed instructions may still be executing in IEW when the squash is initiated. Their `newPhysReg` cannot be safely recycled until those instructions have drained from the execution pipeline — otherwise a subsequent allocation could hand out a register still being written by an in-flight squashed instruction (use-after-free hazard, FreeList §8 constraint #9). The FIP buffer stages registers until the ROB confirms squash completion (`robSquashing == false`), at which point IQ/LSQ have flushed squashed entries. Additionally, Commit owns the `cmt_fl_free_req_*` interface and arbitrates commit-time frees vs FIP drain (strict priority per ADR 0002).
+
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `cmt_fip_write_valid[N_squash]` | N_squash | Per-slot valid for FIP write |
@@ -204,9 +209,9 @@ During squash recovery, Rename writes squashed physical registers into Commit's 
 
 | Signal | Width | Destination | Description |
 |--------|-------|-------------|-------------|
-| `bc_rename_block[MaxThreads]` | MaxThreads | Decode | Rename is blocking Decode |
-| `bc_rename_unblock[MaxThreads]` | MaxThreads | Decode | Rename unblocked Decode |
-| `bc_rename_serialize_stall[MaxThreads]` (optional) | MaxThreads | Decode | Rename is in `SerializeStall` for this thread (implies `bc_rename_block`) |
+| `bc_rename_block[MaxThreads]` | MaxThreads | Decode | Rename is blocking Decode (**1-cycle pulse** on Blocked state transition) |
+| `bc_rename_unblock[MaxThreads]` | MaxThreads | Decode | Rename unblocked Decode (**1-cycle pulse** on Unblocking→Running transition) |
+| `bc_rename_serialize_stall[MaxThreads]` (optional) | MaxThreads | Decode | Rename is in `SerializeStall` for this thread (implies `bc_rename_block`) (**1-cycle pulse**) |
 
 > **`bc_rename_block`/`bc_rename_unblock` mutual exclusion:** The two signals must never be asserted simultaneously for the same thread. A single encoded rename-state signal is sufficient.
 >
@@ -216,9 +221,11 @@ During squash recovery, Rename writes squashed physical registers into Commit's 
 
 ### 1.10 Frontend → Rename: Branch Confidence
 
-| Signal | Width | Description |
-|--------|-------|-------------|
-| `fe_branch_confidence_high[MaxThreads]` | MaxThreads | Per-thread 1-bit branch-confidence hint. Asserted when the current bundle's conditional branch is high-confidence (skip checkpoint save). Valid in Phase 1 when a conditional branch is in the bundle. Registered Frontend→Rename input. Point-to-point (NOT on backward bus). |
+Branch confidence is now a **per-instruction** field `dr_inst_branch_confidence_high` carried in the `decode_to_rename` bundle (Decode §1.3), valid when the instruction is a conditional branch. This replaces the previous per-thread `fe_branch_confidence_high[MaxThreads]` signal.
+
+> **Multi-branch-per-bundle resolution (ADR 0005 review 2026-07-05):** The per-thread signal was ambiguous when a bundle contained multiple conditional branches. The per-instruction field resolves this by tagging each branch individually, so the checkpoint-save decision (skip when high-confidence) is made per-branch.
+
+> **Timing note:** The field is a registered Frontend→Rename input (carried through the `decode_to_rename` registered 1-cycle bundle). The previous "NOT on backward bus" note is now moot, since the hint rides inside the decode bundle rather than on a separate point-to-point wire.
 
 ---
 
@@ -270,7 +277,11 @@ During squash recovery, Rename writes squashed physical registers into Commit's 
 Cycle N:
   Phase 1 (first half-cycle):
     - Read decode_to_rename pipeline register
-    - Distribute instructions into insts[tid] queues
+    - Distribute instructions from decode_to_rename beat:
+        if renameStatus[inst.tid] ∈ {Blocked, Unblocking}:
+            skidBuffer[inst.tid].push_back(inst)   // capture in-flight
+        else:
+            insts[inst.tid].push_back(inst)         // normal path
     - Read backward bus signals and occupancy counts
     - Handle squashes and state transitions
 
@@ -475,12 +486,11 @@ While `renameStatus[tid] == Squashing`, the rename loop (§3.2) is skipped for t
 During the walk (3-phase forward replay, ADR 0005):
 
 ```
-// Phase 1: Checkpoint restore (atomic with FreeList, same slot ID)
+// Phase 1: Checkpoint restore (RenameMap only; FreeList reconstructed by Phase 3 addReg per ADR 0006)
 ckpt_slot = CAM_lookup(tid, squash_seq_num)  // §3.9
 // Interval-counter safety net guarantees ckpt_slot is found (SquashCheckpointInterval ≤ ROBSize)
 rmap_ckpt_restore_valid = 1; rmap_ckpt_restore_id = ckpt_slot
-fl_ckpt_restore_valid = 1; fl_ckpt_restore_id = ckpt_slot
-stall until rmap_ckpt_restore_done && fl_ckpt_restore_done
+stall until rmap_ckpt_restore_done
 invalidate_younger_checkpoints(tid, ckpt_slot)  // §3.9
 
 // Phase 2: Forward replay of SURVIVING entries (ckpt_seqNum < seqNum <= SQ)
@@ -532,7 +542,7 @@ Checkpoints are **mandatory for all ROB sizes** (ADR 0005). Forward replay is th
 3. Interval counter reaches `SquashCheckpointInterval` — ALWAYS save (overrides confidence; safety net).
 4. Serialization point — ALWAYS save.
 
-**Pre-rename capture timing:** Save sequence: detect trigger → stall Rename → save (atomic with FreeList, same slot ID) → resume → rename trigger instruction. `ckpt_seqNum` = trigger seqNum, state captured BEFORE trigger's dest regs renamed. Phase 2 walk range is `(ckpt_seqNum, SQ]` (includes the trigger's rename).
+**Pre-rename capture timing:** Save sequence: detect trigger → stall Rename → save (RenameMap only) → resume → rename trigger instruction. `ckpt_seqNum` = trigger seqNum, state captured BEFORE trigger's dest regs renamed. Phase 2 walk range is `(ckpt_seqNum, SQ]` (includes the trigger's rename).
 
 **RTL note:** 1-cycle registered save is the CL model (ADR 0003). RTL derivation must size checkpoint SRAM write ports or adopt multi-cycle save with `CkptSaveWidth`/`CkptRestoreWidth` (see gem5 ref §2.11). SRAM port-width budget is an RTL detail, not specified at CL level (CL uses Pure Pending-Process Pattern, not behavioral SRAM).
 

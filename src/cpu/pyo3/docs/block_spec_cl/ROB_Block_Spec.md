@@ -236,7 +236,7 @@ A single physical entry layout. Fields written by Rename are stable from allocat
 | `Partitioned` | `ROBSize / numThreads` | `maxEntries[tid] - count[tid]` |
 | `Threshold` | `smtROBThreshold` | `maxEntries[tid] - count[tid]` |
 
-Under `Dynamic`, inserts from multiple threads in the same cycle are arbitrated round-robin; an empty thread requesting insertion takes priority over non-empty threads to prevent starvation.
+Under `Dynamic`, multiple threads **requesting** insertion in the same cycle are arbitrated round-robin (one thread selected per cycle — the `rob_insert_thread` interface is single-tid per request, see §1.1); an empty thread requesting insertion takes priority over non-empty threads to prevent starvation.
 
 **Round-robin pointer rotation.** Under `Dynamic` policy, the round-robin priority pointer must rotate *every cycle*, not only on insert cycles. Rotating only on insert cycles allows a thread that is consistently blocked (e.g., waiting for a squash to complete) to be starved by another thread that always inserts when the pointer happens to favor it. Unconditional rotation gives each thread a fair turn at the highest priority over a `numThreads`-cycle window, even during cycles when no inserts are possible. (CONTEXT.md item 1: this arbitration is not implemented in the current CL model; masked by `MaxThreads = 1`.)
 

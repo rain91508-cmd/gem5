@@ -285,7 +285,7 @@ Stage 1 implements 3-phase forward replay per ADR 0005. `SQ` denotes the squash 
 
 **Phase 1 — Checkpoint Restore (1 cycle, atomic with FreeList, same slot ID, per ADR 0003):**
 1. CAM lookup: parallel search across all `NumCheckpoints` slots for the largest `ckpt_seqNum` where `ckpt_valid[slot]==1` AND `ckpt_tid[slot]==tid` AND `ckpt_seqNum[slot]<=SQ`. The interval-counter safety net guarantees a match (`SquashCheckpointInterval <= ROBSize`).
-2. Restore `spec_map` from `ckpt_map[slot]`. Restore FreeList state (head/tail/count) atomically.
+2. Restore `spec_map` from `ckpt_map[slot]` (RenameMap only; FreeList reconstructed by Phase 3 addReg per ADR 0006).
 3. Invalidate bypass write buffer.
 4. Invalidate younger checkpoints: for all slots `m` where `ckpt_valid[m]==1` AND `ckpt_tid[m]==tid` AND `ckpt_seqNum[m]>ckpt_seqNum[slot]`, set `ckpt_valid[m]=0` (LIFO for nested mispredict recovery).
 5. Record `ckpt_seqNum` of the restored checkpoint for Phase 2 range.

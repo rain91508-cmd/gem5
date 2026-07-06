@@ -51,9 +51,6 @@ class DynInstRename:
     ri_inst_phys_dest_reg: List[PhysRegId] = field(
         default_factory=lambda: [PhysRegId()] * P.MaxDestRegs
     )  # New physical dest register IDs
-    ri_inst_prev_phys_reg: List[PhysRegId] = field(
-        default_factory=lambda: [PhysRegId()] * P.MaxDestRegs
-    )  # Previous physical mapping for each dest
 
     # --- Op class / classification ---
     ri_inst_op_class: int = 0  # Operation class
@@ -74,6 +71,7 @@ class DynInstRename:
     ri_inst_is_non_speculative: bool = False  # Non-speculative instruction
     ri_inst_is_barrier: bool = False  # Barrier instruction
     ri_inst_is_store_conditional: bool = False  # Store conditional instruction
+    ri_inst_branch_confidence_high: bool = False  # Per-instruction branch confidence (review Q10)
     ri_inst_is_squashed: bool = False  # Squashed instruction flag
 
     # --- Misc / issue / control ---
@@ -103,9 +101,6 @@ class DynInstRename:
             "ri_inst_phys_dest_reg": [
                 r.to_dict() for r in self.ri_inst_phys_dest_reg
             ],
-            "ri_inst_prev_phys_reg": [
-                r.to_dict() for r in self.ri_inst_prev_phys_reg
-            ],
             "ri_inst_op_class": self.ri_inst_op_class & 0xF,
             "ri_inst_is_nop": bool(self.ri_inst_is_nop),
             "ri_inst_is_load": bool(self.ri_inst_is_load),
@@ -123,6 +118,9 @@ class DynInstRename:
             "ri_inst_is_barrier": bool(self.ri_inst_is_barrier),
             "ri_inst_is_store_conditional": bool(
                 self.ri_inst_is_store_conditional
+            ),
+            "ri_inst_branch_confidence_high": bool(
+                self.ri_inst_branch_confidence_high
             ),
             "ri_inst_is_squashed": bool(self.ri_inst_is_squashed),
             "ri_inst_has_misc_dest": bool(self.ri_inst_has_misc_dest),
@@ -171,13 +169,6 @@ class DynInstRename:
                     [PhysRegId().to_dict()] * P.MaxDestRegs,
                 )
             ],
-            ri_inst_prev_phys_reg=[
-                PhysRegId.from_dict(r)
-                for r in d.get(
-                    "ri_inst_prev_phys_reg",
-                    [PhysRegId().to_dict()] * P.MaxDestRegs,
-                )
-            ],
             ri_inst_op_class=d.get("ri_inst_op_class", 0),
             ri_inst_is_nop=d.get("ri_inst_is_nop", False),
             ri_inst_is_load=d.get("ri_inst_is_load", False),
@@ -197,6 +188,9 @@ class DynInstRename:
             ri_inst_is_barrier=d.get("ri_inst_is_barrier", False),
             ri_inst_is_store_conditional=d.get(
                 "ri_inst_is_store_conditional", False
+            ),
+            ri_inst_branch_confidence_high=d.get(
+                "ri_inst_branch_confidence_high", False
             ),
             ri_inst_is_squashed=d.get("ri_inst_is_squashed", False),
             ri_inst_has_misc_dest=d.get("ri_inst_has_misc_dest", False),

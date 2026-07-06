@@ -270,29 +270,32 @@ class SystemMiscStubOperands:
 # --- Vector ---
 @dataclass
 class VecAluVVOperands:
-    vec_src_0: list = field(default_factory=list)
-    vec_src_1: list = field(default_factory=list)
+    vec_src_0: 'VecBits' = field(default_factory=lambda: VecBits())
+    vec_src_1: 'VecBits' = field(default_factory=lambda: VecBits())
     vl: int = 0
     vtype: int = 0
     vm: int = 0
+    v0: 'VecBits' = field(default_factory=lambda: VecBits())
 
 @dataclass
 class VecAluVXOperands:
     scalar_val: int = 0
-    vec_src: list = field(default_factory=list)
+    vec_src: 'VecBits' = field(default_factory=lambda: VecBits())
     vl: int = 0
     vtype: int = 0
     vm: int = 0
+    v0: 'VecBits' = field(default_factory=lambda: VecBits())
 
 @dataclass
 class VecMaskOperands:
-    vec_src_0: list = field(default_factory=list)
-    vec_src_1: list = field(default_factory=list)
+    vec_src_0: 'VecBits' = field(default_factory=lambda: VecBits())
+    vec_src_1: 'VecBits' = field(default_factory=lambda: VecBits())
     vl: int = 0
+    v0: 'VecBits' = field(default_factory=lambda: VecBits())
 
 @dataclass
 class VecWholeRegMoveOperands:
-    vec_src: list = field(default_factory=list)
+    vec_src: 'VecBits' = field(default_factory=lambda: VecBits())
 
 @dataclass
 class VecScalarMoveOperands:
@@ -302,19 +305,21 @@ class VecScalarMoveOperands:
 
 @dataclass
 class VecExtractToScalarOperands:
-    vec_src: list = field(default_factory=list)
+    vec_src: 'VecBits' = field(default_factory=lambda: VecBits())
     vtype: int = 0
 
 @dataclass
 class VecLsuUnitStrideLoadOperands:
     base: int = 0
     vl: int = 0
+    v0: 'VecBits' = field(default_factory=lambda: VecBits())
 
 @dataclass
 class VecLsuUnitStrideStoreOperands:
     base: int = 0
-    vec_src: list = field(default_factory=list)
+    vec_src: 'VecBits' = field(default_factory=lambda: VecBits())
     vl: int = 0
+    v0: 'VecBits' = field(default_factory=lambda: VecBits())
 
 @dataclass
 class VecLsuStubOperands:
@@ -561,32 +566,32 @@ class SystemMiscStubResult:
 # --- Vector ---
 @dataclass
 class VecAluVVResult:
-    vec_result: list = field(default_factory=list)
+    vec_result: 'VecBits' = field(default_factory=lambda: VecBits())
     fault_detect: bool = False
     fault_type: int = 0
 
 @dataclass
 class VecAluVXResult:
-    vec_result: list = field(default_factory=list)
+    vec_result: 'VecBits' = field(default_factory=lambda: VecBits())
     fault_detect: bool = False
     fault_type: int = 0
 
 @dataclass
 class VecMaskResult:
-    vec_result: list = field(default_factory=list)
+    vec_result: 'VecBits' = field(default_factory=lambda: VecBits())
     int_result: int = 0
     fault_detect: bool = False
     fault_type: int = 0
 
 @dataclass
 class VecWholeRegMoveResult:
-    vec_result: list = field(default_factory=list)
+    vec_result: 'VecBits' = field(default_factory=lambda: VecBits())
     fault_detect: bool = False
     fault_type: int = 0
 
 @dataclass
 class VecScalarMoveResult:
-    vec_result: list = field(default_factory=list)
+    vec_result: 'VecBits' = field(default_factory=lambda: VecBits())
     fault_detect: bool = False
     fault_type: int = 0
 
@@ -598,12 +603,16 @@ class VecExtractToScalarResult:
 
 @dataclass
 class VecLsuUnitStrideLoadResult:
-    vec_result: list = field(default_factory=list)
+    eff_addrs: list = field(default_factory=list)
+    elem_sizes: list = field(default_factory=list)
     fault_detect: bool = False
     fault_type: int = 0
 
 @dataclass
 class VecLsuUnitStrideStoreResult:
+    eff_addrs: list = field(default_factory=list)
+    elem_sizes: list = field(default_factory=list)
+    store_data: list = field(default_factory=list)
     fault_detect: bool = False
     fault_type: int = 0
 
