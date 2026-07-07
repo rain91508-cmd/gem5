@@ -421,8 +421,8 @@ class TestSplitFragmentCompletion:
         dut.execute_load(seqnum=1, vaddr=0xFFE, size=4, tid=0)
         dut.sim_tick()
         dut.sim_tick()
-        # Send frag1 translate_result first (tag = 0 + lq_size + sq_size = 64)
-        frag1_tag = dut.cfg_lq_size + dut.cfg_sq_size
+        # Send frag1 translate_result first (ADR 0022: LQ frag1 tag = (1<<N))
+        frag1_tag = (1 << dut.cfg_tag_n)
         dut.translate_result(frag1_tag, 0x1000, 0, False, 0)
         dut.sim_tick()
         dut.sim_tick()
@@ -442,8 +442,8 @@ class TestSplitFragmentCompletion:
         dut.translate_result(0, 0xFFE, 0, False, 0)
         dut.sim_tick()
         dut.sim_tick()
-        # frag1 second
-        frag1_tag = dut.cfg_lq_size + dut.cfg_sq_size
+        # frag1 second (ADR 0022: LQ frag1 tag = (1<<N))
+        frag1_tag = (1 << dut.cfg_tag_n)
         dut.translate_result(frag1_tag, 0x1000, 0, False, 0)
         dut.sim_tick()
         dut.sim_tick()
@@ -458,8 +458,8 @@ class TestSplitFragmentCompletion:
         dut.execute_load(seqnum=1, vaddr=0xFFE, size=4, tid=0)
         dut.sim_tick()
         dut.sim_tick()
-        # frag1 first
-        frag1_tag = dut.cfg_lq_size + dut.cfg_sq_size
+        # frag1 first (ADR 0022: LQ frag1 tag = (1<<N))
+        frag1_tag = (1 << dut.cfg_tag_n)
         dut.translate_result(frag1_tag, 0x1000, 0, False, 0)
         dut.sim_tick()
         dut.sim_tick()
@@ -520,15 +520,16 @@ class TestSplitStore:
         dut.execute_store(seqnum=1, vaddr=0xFFE, size=4, data=0xDEAD, tid=0)
         dut.sim_tick()
         dut.sim_tick()
-        # frag0
-        dut.translate_result(0, 0xFFE, 0, False, 0)
+        # frag0 (ADR 0022: SQ frag0 tag = (1<<(N+1)))
+        sq_frag0_tag = (1 << (dut.cfg_tag_n + 1))
+        dut.translate_result(sq_frag0_tag, 0xFFE, 0, False, 0)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.sq_store.state_sq[0]["split"]["frag0_valid"] is True
         assert dut.sq_store.state_sq[0]["eff_addr_valid"] is False
-        # frag1
-        frag1_tag = dut.cfg_lq_size + dut.cfg_sq_size
-        dut.translate_result(frag1_tag, 0x1000, 0, False, 0)
+        # frag1 (ADR 0022: SQ frag1 tag = (1<<(N+1))|(1<<N))
+        sq_frag1_tag = (1 << (dut.cfg_tag_n + 1)) | (1 << dut.cfg_tag_n)
+        dut.translate_result(sq_frag1_tag, 0x1000, 0, False, 0)
         dut.sim_tick()
         dut.sim_tick()
         entry = dut.sq_store.state_sq[0]
@@ -630,9 +631,10 @@ class TestWiringIntegration:
         dut.execute_store(seqnum=1, vaddr=0x2000, size=4, data=0xDEAD, tid=0)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.dtlb_probe.state_in_flight[0]["active"] is True
-        assert dut.dtlb_probe.state_in_flight[0]["vaddr"] == 0x2000
-        assert dut.dtlb_probe.state_in_flight[0]["is_load"] is False
+        sq_tag = (1 << (dut.cfg_tag_n + 1))  # ADR 0022: SQ frag0 tag
+        assert dut.dtlb_probe.state_in_flight[sq_tag]["active"] is True
+        assert dut.dtlb_probe.state_in_flight[sq_tag]["vaddr"] == 0x2000
+        assert dut.dtlb_probe.state_in_flight[sq_tag]["is_load"] is False
 
     def test_execute_load_inserts_into_lq_via_wiring(self):
         """execute_load + tick must insert entry into LQ via parent_lq_insert
@@ -814,7 +816,8 @@ class TestTranslationFault:
         dut.dcache_store_pa_req.method = lambda *a, **k: dcache_store_fired.append(a)
         dut.execute_store(seqnum=5, vaddr=0x2000, size=4, data=0xDEAD, tid=0)
         dut.sim_tick()  # parent processes execute_store, issues translate_req
-        dut.translate_result(0, 0, fault=1, l1_hit=False, l1_data=0)
+        sq_tag = (1 << (dut.cfg_tag_n + 1))  # ADR 0022: SQ frag0 tag
+        dut.translate_result(sq_tag, 0, fault=1, l1_hit=False, l1_data=0)
         dut.sim_tick()  # parent processes translate_result (fault path)
         dut.sim_tick()  # allow sub-block update blocks to run
         # Store entry must be completed (faulted translation = store complete)
@@ -868,7 +871,8 @@ class TestTwoStageStoreWriteback:
         """Helper: execute_store + DTLB translation → SQ entry ready for commit."""
         dut.execute_store(seqnum=seqnum, vaddr=vaddr, size=4, data=data, tid=0)
         dut.sim_tick(); dut.sim_tick()  # insert + DTLB translate_req
-        dut.translate_result(0, vaddr, 0, False, 0)  # DTLB hit, paddr=vaddr
+        sq_tag = (1 << (dut.cfg_tag_n + 1))  # ADR 0022: SQ frag0 tag
+        dut.translate_result(sq_tag, vaddr, 0, False, 0)  # DTLB hit, paddr=vaddr
         dut.sim_tick(); dut.sim_tick()  # set phys_addr + up_once_store_translated
 
     def test_parent_sq_commit_wired_to_commit_stores(self):
@@ -1072,3 +1076,118 @@ class TestLLSCWiring:
         assert dut.sq_store.state_reservation_valid[0] is False, (
             "LL/SC reservation not cleared on snoop (wiring missing)"
         )
+
+
+class TestParentDcacheResp:
+    """G6: ADR 0023 — parent-level dcache_resp CalleeIfcCL routes D-Cache
+    responses to LQ (loads) or SQ (stores) by decoding the bit-field tag
+    [is_sq:1][is_frag1:1][idx:N] (ADR 0022).
+
+    For LQ tags (is_sq=0): forward (tag, data, fault) to lq_core.dcache_resp.
+    For SQ tags (is_sq=1): call sq_store.store_complete(tid, sq_idx=idx,
+    is_frag1) — tid is read from sq_store.state_sq[idx]["tid"].  Data/fault
+    are ignored for stores (stores don't return data).
+    """
+
+    def test_parent_dcache_resp_callee_ifc_exists(self):
+        """LSQParentCL exposes dcache_resp CalleeIfcCL."""
+        dut = make_lsq_parent()
+        assert hasattr(dut, "dcache_resp"), (
+            "LSQParentCL must expose dcache_resp CalleeIfcCL for D-Cache "
+            "response routing (ADR 0023)"
+        )
+
+    def test_dcache_resp_lq_tag_forwards_to_lq_core(self):
+        """dcache_resp with LQ tag (is_sq=0) forwards (tag, data, fault)
+        to lq_core.dcache_resp unchanged."""
+        dut = make_lsq_parent()
+        received = []
+        dut.lq_core.dcache_resp.method = lambda tag, data, fault: received.append(
+            (tag, data, fault)
+        )
+        # LQ frag0 tag: is_sq=0, is_frag1=0, idx=0 → tag=0
+        dut.dcache_resp(0, 0xCAFE, 0)
+        assert len(received) == 1, (
+            "LQ-tagged dcache_resp must forward to lq_core.dcache_resp"
+        )
+        assert received[0] == (0, 0xCAFE, 0)
+
+    def test_dcache_resp_sq_frag0_tag_calls_store_complete(self):
+        """dcache_resp with SQ frag0 tag (is_sq=1, is_frag1=0) calls
+        sq_store.store_complete(tid, sq_idx, is_frag1=False)."""
+        dut = make_lsq_parent()
+        # Set up a store at SQ index 0 so store_complete has a valid entry
+        # to act on.  tid=0 by default.
+        dut.execute_store(seqnum=1, vaddr=0x2000, size=4, data=0xDEAD, tid=0)
+        dut.sim_tick(); dut.sim_tick()
+        sq_tag = (1 << (dut.cfg_tag_n + 1))  # ADR 0022: SQ frag0 tag, idx=0
+        dut.translate_result(sq_tag, 0x2000, 0, False, 0)
+        dut.sim_tick(); dut.sim_tick()
+        # SQ entry at idx=0 is valid with tid=0
+        assert dut.sq_store.state_sq[0]["valid"] is True
+        assert dut.sq_store.state_sq[0]["tid"] == 0
+        # Issue dcache_resp with SQ frag0 tag — must route to store_complete
+        # (completed flag set in store_complete handler, ADR 0023).
+        assert dut.sq_store.state_sq[0]["completed"] is False
+        dut.dcache_resp(sq_tag, 0, 0)  # data/fault ignored for stores
+        assert dut.sq_store.state_sq[0]["completed"] is True, (
+            "SQ-tagged dcache_resp must route to store_complete, which sets "
+            "completed=True (ADR 0023)"
+        )
+
+    def test_dcache_resp_sq_frag1_tag_calls_store_complete_is_frag1(self):
+        """dcache_resp with SQ frag1 tag (is_sq=1, is_frag1=1) calls
+        sq_store.store_complete(tid, sq_idx, is_frag1=True)."""
+        dut = make_lsq_parent()
+        # Set up a split store at SQ index 0 (crosses page boundary)
+        dut.execute_store(seqnum=1, vaddr=0xFFE, size=4, data=0xDEAD, tid=0)
+        dut.sim_tick(); dut.sim_tick()
+        # Both fragments translated
+        sq_frag0_tag = (1 << (dut.cfg_tag_n + 1))
+        sq_frag1_tag = sq_frag0_tag | (1 << dut.cfg_tag_n)
+        dut.translate_result(sq_frag0_tag, 0xFFE, 0, False, 0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.translate_result(sq_frag1_tag, 0x1000, 0, False, 0)
+        dut.sim_tick(); dut.sim_tick()
+        assert dut.sq_store.state_sq[0]["split"] is not None
+        # Frag0 ack first — completed must NOT be set (split needs both)
+        dut.dcache_resp(sq_frag0_tag, 0, 0)
+        assert dut.sq_store.state_sq[0]["completed"] is False, (
+            "split store must not complete after only frag0 ack"
+        )
+        assert dut.sq_store.state_sq[0]["split"]["frag0_done"] is True
+        # Frag1 ack — completed must now be True
+        dut.dcache_resp(sq_frag1_tag, 0, 0)
+        assert dut.sq_store.state_sq[0]["completed"] is True, (
+            "split store must complete after BOTH frag acks (ADR 0023)"
+        )
+        assert dut.sq_store.state_sq[0]["split"]["frag1_done"] is True
+
+    def test_dcache_resp_sq_tag_reads_tid_from_sq_entry(self):
+        """dcache_resp with SQ tag reads tid from sq_store.state_sq[idx]["tid"]
+        when calling store_complete (so multi-threaded routing works)."""
+        dut = make_lsq_parent(cfg_max_threads=2)
+        # Insert a store on tid=1 (partition starts at index cfg_sq_per_thread)
+        dut.execute_store(seqnum=1, vaddr=0x2000, size=4, data=0xDEAD, tid=1)
+        dut.sim_tick(); dut.sim_tick()
+        # SQ entry for tid=1 is at global index cfg_sq_per_thread
+        sq_idx = dut.cfg_sq_per_thread
+        assert dut.sq_store.state_sq[sq_idx]["valid"] is True
+        assert dut.sq_store.state_sq[sq_idx]["tid"] == 1
+        # Build the SQ frag0 tag for this index (ADR 0022)
+        sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
+        dut.translate_result(sq_tag, 0x2000, 0, False, 0)
+        dut.sim_tick(); dut.sim_tick()
+        # Issue dcache_resp — must route to store_complete with tid=1
+        # (read from state_sq[sq_idx]["tid"]).
+        dut.dcache_resp(sq_tag, 0, 0)
+        assert dut.sq_store.state_sq[sq_idx]["completed"] is True, (
+            "dcache_resp must route to store_complete with correct sq_idx "
+            "decoded from the bit-field tag"
+        )
+        # The pending_store_complete_tid must be 1 (read from entry's tid)
+        assert dut.sq_store.pending_store_complete_tid == 1, (
+            "store_complete tid must be read from state_sq[idx][\"tid\"] "
+            "(multi-threaded routing)"
+        )
+

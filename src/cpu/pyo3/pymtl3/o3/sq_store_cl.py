@@ -37,6 +37,11 @@ class SQStoreCL(Component):
         # WritebackWidth — max SQ head entries batch-popped per cycle by
         # up_ff_store_complete (Spec §3.11, ADR 0021 C7).
         s.cfg_writeback_width = cfg_writeback_width
+        # ADR 0022 (G5): bit-field tag encoding [is_sq:1][is_frag1:1][idx:N].
+        # N = ceil(log2(cfg_sq_size)).  For non-split stores, the tag is
+        # (1 << (N+1)) | idx (is_sq=1, is_frag1=0).  Decoded by the parent's
+        # dcache_resp handler to route D-Cache acknowledgments back to SQ.
+        s.cfg_tag_n = max(1, (cfg_sq_size - 1).bit_length())
 
         # cl_check: const_func
         def _make_sq_entries():
@@ -173,7 +178,9 @@ class SQStoreCL(Component):
         s.pending_forward_result_stalling_seq = 0  # C1: stalling store seqnum
 
         # CallerIfcCL outputs
-        s.dcache_store_pa_req = CallerIfcCL()  # @export  (phys_addr, size, data, cbo_type) — ADR 0019
+        # ADR 0022 (G5): dcache_store_pa_req now carries a 5th `tag` arg
+        # encoding the SQ entry index for D-Cache response routing.
+        s.dcache_store_pa_req = CallerIfcCL()  # @export  (phys_addr, size, data, cbo_type, tag) — ADR 0019, ADR 0022
         s.violation_check = CallerIfcCL()  # @export  (store_phys_addr, store_size, store_lq_head)
         # C1: store_complete_notify CallerIfcCL — fires (seqnum,) to LQCoreCL
         # when a store's D-Cache writeback is ack'd, so LQCoreCL can un-stall
@@ -353,28 +360,62 @@ class SQStoreCL(Component):
         s.commit_stores = CalleeIfcCL(method=_commit_stores_method(), rdy=lambda: True)
 
         # Layer 1: store_complete CalleeIfcCL — D-Cache signals store completion
-        # (Spec §3.5).  Sets THREE pending flags: one for up_clear to clear
-        # storeInFlight (TSO), one for up_ff_store_complete to batch-pop,
+        # (Spec §3.5, ADR 0023).  Sets THREE pending flags: one for up_clear to
+        # clear storeInFlight (TSO), one for up_ff_store_complete to batch-pop,
         # and one for up_once_store_complete_notify to fire store_complete_notify
         # to LQCoreCL (C1: partial-forwarding stall wakeup, Spec §3.6).
         # Three flags avoid ordering dependency between the consumers.
         # C1: captures the SQ head's seqnum BEFORE batch-pop advances the head.
+        #
+        # ADR 0023 (G6): signature is now (tid, sq_idx, is_frag1).  The
+        # `completed` flag is set HERE (D-Cache ack time), not at send time.
+        # For non-split stores, completed=True is set immediately.  For split
+        # stores, frag0_done/frag1_done are tracked and completed=True is set
+        # only when BOTH fragment acks have arrived.  The pending flags are
+        # set only when completed transitions to True (store fully complete).
         def _store_complete_method():
-            def method(tid=0):
-                s.pending_store_complete = True
-                s.pending_store_complete_tid = tid
-                s.pending_store_inflight_clear = True
-                s.pending_store_inflight_clear_tid = tid
-                # C1: capture SQ head's seqnum for store_complete_notify.
-                # Layer 1 may read state_* (combinational read of committed
-                # state).  The head is the completing store (TSO: one in
-                # flight, at head).  up_ff_store_complete will pop it next
-                # cycle; up_once_store_complete_notify fires the notify
-                # THIS cycle (before the pop).
-                if s.state_store_count[tid] > 0:
-                    head_idx = s.state_store_head[tid]
-                    s.pending_store_complete_notify_seqnum = s.state_sq[head_idx]["seqnum"]
-                    s.pending_store_complete_notify = True
+            def method(tid, sq_idx, is_frag1):
+                if sq_idx >= s.cfg_sq_size:
+                    return
+                entry = s.state_sq[sq_idx]
+                if not entry["valid"]:
+                    return
+                completed_now = False
+                if entry["split"] is not None:
+                    # Split store: track per-fragment completion (ADR 0023).
+                    sp = entry["split"]
+                    if is_frag1:
+                        sp["frag1_done"] = True
+                    else:
+                        sp["frag0_done"] = True
+                    # completed=True only when BOTH fragments acked
+                    if sp["frag0_done"] and sp["frag1_done"]:
+                        entry["completed"] = True
+                        # C3: clear stale flag on D-Cache response
+                        entry["has_stale_translation"] = False
+                        completed_now = True
+                else:
+                    # Non-split store: completed immediately on single ack
+                    entry["completed"] = True
+                    # C3: clear stale flag on D-Cache response
+                    entry["has_stale_translation"] = False
+                    completed_now = True
+                # Only set pending flags when the store is fully complete
+                if completed_now:
+                    s.pending_store_complete = True
+                    s.pending_store_complete_tid = tid
+                    s.pending_store_inflight_clear = True
+                    s.pending_store_inflight_clear_tid = tid
+                    # C1: capture SQ head's seqnum for store_complete_notify.
+                    # Layer 1 may read state_* (combinational read of committed
+                    # state).  Under TSO, the completing store is at the SQ
+                    # head (single store in flight).  up_ff_store_complete will
+                    # pop it next cycle; up_once_store_complete_notify fires
+                    # the notify THIS cycle (before the pop).
+                    if s.state_store_count[tid] > 0:
+                        head_idx = s.state_store_head[tid]
+                        s.pending_store_complete_notify_seqnum = s.state_sq[head_idx]["seqnum"]
+                        s.pending_store_complete_notify = True
             return method
         s.store_complete = CalleeIfcCL(method=_store_complete_method(), rdy=lambda: True)
 
@@ -567,11 +608,16 @@ class SQStoreCL(Component):
                             pa_val = entry["phys_addr"]
                             sz_val = entry["size"]
                             sd_val = entry["store_data"]
+                            # ADR 0022 (G5): tag = (1<<(N+1))|idx for
+                            # non-split SQ frag0 (is_sq=1, is_frag1=0).
+                            tag_val = (1 << (s.cfg_tag_n + 1)) | idx
                             s.dcache_store_pa_req(
-                                pa_val, sz_val, sd_val, cbo_type_val
+                                pa_val, sz_val, sd_val, cbo_type_val, tag_val
                             )
                         entry["committed"] = True
-                        entry["completed"] = True
+                        # ADR 0023 (G6): completed is now set by the
+                        # store_complete handler (D-Cache ack time), not
+                        # here at send time.
                         entry["fsm"] = "committed"
                 s.pending_writeback_processed = True
 
@@ -658,6 +704,36 @@ class SQStoreCL(Component):
                 # retire_store (Commit).  Normal stores bypass this check.
                 if (entry["is_sc"] or entry["is_release"]) and local_wb_it != s.state_store_head[tid]:
                     continue  # release/SC must wait until at SQ head
+                # G8 (ADR 0023): Split-store writeback — issue TWO
+                # dcache_store_pa_req calls (one per fragment) with the
+                # bit-field fragment tags (ADR 0022).  Both fragments fire
+                # in the same cycle as a single logical store (TSO).
+                # frag0_tag = (1<<(N+1))|idx          (is_sq=1, is_frag1=0)
+                # frag1_tag = frag0_tag | (1<<N)      (is_sq=1, is_frag1=1)
+                # completed=True is deferred to store_complete (ADR 0023):
+                # the handler tracks frag0_done/frag1_done and sets
+                # completed=True only when BOTH acks arrive.
+                if entry["split"] is not None:
+                    sp = entry["split"]
+                    frag0_tag = (1 << (s.cfg_tag_n + 1)) | idx
+                    frag1_tag = frag0_tag | (1 << s.cfg_tag_n)
+                    if not entry["is_all_zeros"]:
+                        s.dcache_store_pa_req(
+                            sp["frag0_paddr"], sp["frag0_size"],
+                            entry["store_data"], entry["cbo_type"],
+                            frag0_tag,
+                        )
+                        s.dcache_store_pa_req(
+                            sp["frag1_paddr"], sp["frag1_size"],
+                            entry["store_data"], entry["cbo_type"],
+                            frag1_tag,
+                        )
+                    entry["committed"] = True
+                    entry["fsm"] = "committed"
+                    s.next_storeInFlight[tid] = True
+                    s.next_storeWBIt[tid] = (local_wb_it + 1) % s.cfg_sq_per_thread
+                    s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
+                    break  # TSO: one store per cycle globally
                 # Fire: send store to D-Cache.
                 # CBOs write to D-Cache with cbo_type (ADR 0018);
                 # zero-fill stores skip D-Cache write.
@@ -666,11 +742,16 @@ class SQStoreCL(Component):
                     pa_val = entry["phys_addr"]
                     sz_val = entry["size"]
                     sd_val = entry["store_data"]
+                    # ADR 0022 (G5): tag = (1<<(N+1))|idx for non-split
+                    # SQ frag0 (is_sq=1, is_frag1=0).
+                    tag_val = (1 << (s.cfg_tag_n + 1)) | idx
                     s.dcache_store_pa_req(
-                        pa_val, sz_val, sd_val, cbo_type_val
+                        pa_val, sz_val, sd_val, cbo_type_val, tag_val
                     )
                 entry["committed"] = True
-                entry["completed"] = True
+                # ADR 0023 (G6): completed is now set by the
+                # store_complete handler (D-Cache ack time), not here
+                # at send time.
                 entry["fsm"] = "committed"
                 s.next_storeInFlight[tid] = True
                 s.next_storeWBIt[tid] = (local_wb_it + 1) % s.cfg_sq_per_thread

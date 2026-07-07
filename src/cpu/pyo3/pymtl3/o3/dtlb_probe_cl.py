@@ -36,10 +36,14 @@ class DTLBProbeCL(Component):
         # Tag space is global (cfg_lq_size + cfg_sq_size) — already accommodates
         # MaxThreads since LQ/SQ arrays are per-thread partitioned shared arrays
         # (Spec §2.1). Tags encode global indices; tid stored per in-flight entry.
-        # ADR 0005: tag space doubled to accommodate split/unaligned fragment-1
-        # translations. Frag0 uses tag in [0, cfg_lq_size + cfg_sq_size);
-        # Frag1 uses tag in [cfg_lq_size + cfg_sq_size, 2*(cfg_lq_size + cfg_sq_size)).
-        s.cfg_max_tags = 2 * (cfg_lq_size + cfg_sq_size)
+        # ADR 0022: bit-field tag encoding [is_sq:1][is_frag1:1][idx:N].
+        # LQ frag0: idx, LQ frag1: (1<<N)|idx,
+        # SQ frag0: (1<<(N+1))|idx, SQ frag1: (1<<(N+1))|(1<<N)|idx.
+        # N = ceil(log2(max(cfg_lq_size, cfg_sq_size))), so each of the 4
+        # quadrants has max(cfg_lq_size, cfg_sq_size) possible indices.
+        # Total tag space = 4 * max(cfg_lq_size, cfg_sq_size) = 128 for
+        # default LQSize=SQSize=32.
+        s.cfg_max_tags = 4 * max(cfg_lq_size, cfg_sq_size)
 
         # cl_check: const_func
         def _make_in_flight():

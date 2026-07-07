@@ -214,10 +214,24 @@ class TestMultiThread:
         assert dut.cfg_max_threads == 1
 
     def test_tag_space_accommodates_total_entries(self):
-        """cfg_max_tags = 2 * (cfg_lq_size + cfg_sq_size) — doubled for ADR 0005 split frag1."""
+        """cfg_max_tags = 4 * max(cfg_lq_size, cfg_sq_size) — ADR 0022 bit-field
+        tag scheme with 4 quadrants (LQ frag0, LQ frag1, SQ frag0, SQ frag1),
+        each with max(LQSize, SQSize) indices (N = ceil(log2(max)))."""
         dut = make_dtlb_probe(cfg_lq_size=8, cfg_sq_size=8, cfg_max_threads=2)
-        # Tag space is 32 = 2 * (8 LQ + 8 SQ): lower half for frag0, upper half for split frag1
+        # Tag space is 32 = 4 * max(8, 8): 4 quadrants x 8 indices each
         assert dut.cfg_max_tags == 32
+
+    def test_tag_space_asymmetric_sizes_uses_max(self):
+        """ADR 0022: cfg_max_tags = 4 * max(cfg_lq_size, cfg_sq_size) for
+        asymmetric LQ/SQ sizes.  N = ceil(log2(max(LQ, SQ))) means each
+        quadrant has max(LQ, SQ) possible indices, even if one queue is
+        smaller.  Total = 4 * max(LQ, SQ)."""
+        dut = make_dtlb_probe(cfg_lq_size=32, cfg_sq_size=16)
+        # 4 * max(32, 16) = 4 * 32 = 128 (NOT 2*(32+16)=96)
+        assert dut.cfg_max_tags == 128, (
+            "cfg_max_tags must be 4 * max(lq, sq) for asymmetric sizes "
+            "(ADR 0022 bit-field tag scheme)"
+        )
 
     def test_translate_req_tid0_uses_tag_in_lq_partition(self):
         """tid=0 LQ entries use tags [0, lq_per_thread)."""

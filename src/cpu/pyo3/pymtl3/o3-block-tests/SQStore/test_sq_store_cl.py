@@ -321,7 +321,7 @@ class TestWritebackEngine:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick(); dut.sim_tick()
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type):
+        def capture_write(phys_addr, size, store_data, cbo_type, tag):
             write_calls.append((phys_addr, size, store_data, cbo_type))
         dut.dcache_store_pa_req.method = capture_write
         dut.commit_stores(youngest_seqnum=1)
@@ -338,7 +338,7 @@ class TestWritebackEngine:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick(); dut.sim_tick()
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type):
+        def capture_write(phys_addr, size, store_data, cbo_type, tag):
             write_calls.append((phys_addr, size, store_data, cbo_type))
         dut.dcache_store_pa_req.method = capture_write
         # Don't call commit_stores — canWB stays False
@@ -362,7 +362,7 @@ class TestWritebackEngine:
         dut.sim_tick()  # writeback_stores sends first store
         assert dut.state_storeInFlight[0] is True
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type):
+        def capture_write(phys_addr, size, store_data, cbo_type, tag):
             write_calls.append((phys_addr, size, store_data, cbo_type))
         dut.dcache_store_pa_req.method = capture_write
         dut.sim_tick()  # writeback_stores should skip (storeInFlight)
@@ -379,7 +379,7 @@ class TestWritebackEngine:
         dut.sim_tick(); dut.sim_tick()
         assert dut.state_storeInFlight[0] is True
         # Signal store completion
-        dut.store_complete(tid=0)
+        dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
         dut.sim_tick(); dut.sim_tick()
         assert dut.state_storeInFlight[0] is False
 
@@ -401,12 +401,12 @@ class TestWritebackEngine:
         # write is caught.  writeback_stores fires autonomously the moment
         # store_complete clears storeInFlight.
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type):
+        def capture_write(phys_addr, size, store_data, cbo_type, tag):
             write_calls.append((phys_addr, size, store_data, cbo_type))
         dut.dcache_store_pa_req.method = capture_write
         # Complete first store — clears storeInFlight, allowing the second
         # store to fire on the same cycle's @update_once.
-        dut.store_complete(tid=0)
+        dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
         dut.sim_tick(); dut.sim_tick()
         # Second store should have been sent to D-Cache.
         assert len(write_calls) == 1
@@ -485,7 +485,7 @@ class TestCBOType:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick(); dut.sim_tick()
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type):
+        def capture_write(phys_addr, size, store_data, cbo_type, tag):
             write_calls.append((phys_addr, size, store_data, cbo_type))
         dut.dcache_store_pa_req.method = capture_write
         dut.commit_stores(youngest_seqnum=1)
@@ -507,7 +507,7 @@ class TestCBOType:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick(); dut.sim_tick()
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type):
+        def capture_write(phys_addr, size, store_data, cbo_type, tag):
             write_calls.append((phys_addr, size, store_data, cbo_type))
         dut.dcache_store_pa_req.method = capture_write
         dut.commit_stores(youngest_seqnum=1)
@@ -524,7 +524,7 @@ class TestCBOType:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick(); dut.sim_tick()
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type):
+        def capture_write(phys_addr, size, store_data, cbo_type, tag):
             write_calls.append((phys_addr, size, store_data, cbo_type))
         dut.dcache_store_pa_req.method = capture_write
         dut.commit_stores(youngest_seqnum=1)
@@ -541,7 +541,7 @@ class TestCBOType:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick(); dut.sim_tick()
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type):
+        def capture_write(phys_addr, size, store_data, cbo_type, tag):
             write_calls.append((phys_addr, size, store_data, cbo_type))
         dut.dcache_store_pa_req.method = capture_write
         dut.commit_stores(youngest_seqnum=1)
@@ -634,7 +634,7 @@ class TestCBOType:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick(); dut.sim_tick()
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type):
+        def capture_write(phys_addr, size, store_data, cbo_type, tag):
             write_calls.append((phys_addr, size, store_data, cbo_type))
         dut.dcache_store_pa_req.method = capture_write
         dut.store_writeback(idx=0)
@@ -713,7 +713,7 @@ class TestFenceOrdering:
         dut.sim_tick(); dut.sim_tick()  # A fires (storeInFlight=True)
         # B must be blocked: TSO (storeInFlight) AND SQ-head (head=0, B at 1).
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type):
+        def capture_write(phys_addr, size, store_data, cbo_type, tag):
             write_calls.append((phys_addr, size, store_data, cbo_type))
         dut.dcache_store_pa_req.method = capture_write
         dut.sim_tick(); dut.sim_tick()  # no store_complete yet → B blocked
@@ -739,11 +739,11 @@ class TestFenceOrdering:
         dut.sim_tick(); dut.sim_tick()
         dut.commit_stores(youngest_seqnum=2)
         dut.sim_tick(); dut.sim_tick()  # A fires
-        dut.store_complete(tid=0)
+        dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
         dut.sim_tick(); dut.sim_tick()  # batch-pop A → head=1, B can fire
         # B should have fired on the cycle after store_complete
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type):
+        def capture_write(phys_addr, size, store_data, cbo_type, tag):
             write_calls.append((phys_addr, size, store_data, cbo_type))
         dut.dcache_store_pa_req.method = capture_write
         dut.sim_tick(); dut.sim_tick()  # B fires (store_head=1==WBIt=1)
@@ -773,10 +773,10 @@ class TestFenceOrdering:
         dut.sim_tick(); dut.sim_tick()  # A fires
         # Set up capture BEFORE store_complete triggers batch-pop
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type):
+        def capture_write(phys_addr, size, store_data, cbo_type, tag):
             write_calls.append((phys_addr, size, store_data, cbo_type))
         dut.dcache_store_pa_req.method = capture_write
-        dut.store_complete(tid=0)
+        dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
         dut.sim_tick(); dut.sim_tick()  # batch-pop A → head=1, B fires
         assert dut.state_store_head[0] == 1  # A was batch-popped
         # B (SC) fired its D-Cache write since head==WBIt==1 + reservation
@@ -804,10 +804,10 @@ class TestFenceOrdering:
         dut.sim_tick(); dut.sim_tick()  # A fires
         # Set up capture BEFORE store_complete triggers batch-pop
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type):
+        def capture_write(phys_addr, size, store_data, cbo_type, tag):
             write_calls.append((phys_addr, size, store_data, cbo_type))
         dut.dcache_store_pa_req.method = capture_write
-        dut.store_complete(tid=0)
+        dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
         dut.sim_tick(); dut.sim_tick()  # batch-pop A → head=1, B fires
         assert dut.state_store_head[0] == 1  # A was batch-popped
         assert len(write_calls) == 1
@@ -838,7 +838,7 @@ class TestADR0019Ports:
         (phys_addr, size, data, cbo_type) (ADR 0019 + ADR 0018)."""
         dut = make_sq_store()
         fired = []
-        def capture(phys_addr, size, store_data, cbo_type):
+        def capture(phys_addr, size, store_data, cbo_type, tag):
             fired.append((phys_addr, size, store_data, cbo_type))
         dut.dcache_store_pa_req.method = capture
         dut.insert(seqnum=1, size=4, sq_head=0)
@@ -1058,7 +1058,7 @@ class TestStoreCompleteNotify:
         dut.sim_tick(); dut.sim_tick()  # store fires, storeInFlight=True
         # Mark completed so batch-pop can proceed
         dut.state_sq[0]["completed"] = True
-        dut.store_complete(tid=0)
+        dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
         dut.sim_tick()  # @update_once fires store_complete_notify
         assert len(notified) == 1
         assert notified[0] == 99  # SQ head's seqnum
@@ -1211,3 +1211,327 @@ class TestSQStoreClearReservation:
         dut.clear_reservation(tid=0)
         dut.sim_tick(); dut.sim_tick()
         assert dut.state_reservation_valid[0] is False
+
+
+class TestBitFieldTagScheme:
+    """G5: ADR 0022 — dcache_store_pa_req must carry a 5th `tag` argument
+    encoding the SQ entry index using the bit-field scheme
+    [is_sq:1][is_frag1:1][idx:N] where N = ceil(log2(cfg_sq_size)).
+
+    For a non-split store at SQ index `idx`, the tag is:
+        tag = (1 << (N+1)) | idx   (is_sq=1, is_frag1=0)
+    For default cfg_sq_size=32: N=5, so SQ frag0 tags are in [64, 95].
+    """
+
+    def test_cfg_tag_n_field_exists(self):
+        """SQStoreCL exposes cfg_tag_n (bit-field tag width)."""
+        dut = make_sq_store()
+        assert hasattr(dut, "cfg_tag_n")
+        # Default cfg_sq_size=32 -> N=5
+        assert dut.cfg_tag_n == 5
+
+    def test_dcache_store_pa_req_includes_tag(self):
+        """dcache_store_pa_req is called with 5 args: (pa, size, data,
+        cbo_type, tag).  Tag must be (1 << (N+1)) | idx for a non-split
+        store at index idx."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        captured = []
+        def capture_write(pa, size, store_data, cbo_type, tag):
+            captured.append((pa, size, store_data, cbo_type, tag))
+        dut.dcache_store_pa_req.method = capture_write
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick(); dut.sim_tick()  # autonomous writeback fires
+        assert len(captured) == 1
+        # 5-tuple, last element is the tag
+        assert len(captured[0]) == 5
+        N = dut.cfg_tag_n
+        expected_tag = (1 << (N + 1)) | 0  # is_sq=1, is_frag1=0, idx=0
+        assert captured[0][4] == expected_tag
+
+    def test_dcache_store_pa_req_tag_value_idx0(self):
+        """For SQ index 0 (default cfg_sq_size=32, N=5), tag = 0b1000000 = 64."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        captured = []
+        def capture_write(pa, size, store_data, cbo_type, tag):
+            captured.append(tag)
+        dut.dcache_store_pa_req.method = capture_write
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick(); dut.sim_tick()
+        assert captured == [64]  # (1<<6) | 0
+
+    def test_dcache_store_pa_req_tag_value_idx1(self):
+        """For SQ index 1 (default cfg_sq_size=32, N=5), tag = 0b1000001 = 65."""
+        dut = make_sq_store()
+        # Insert two stores so the second lands at idx=1
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.insert(seqnum=2, size=4, sq_head=1)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=1, phys_addr=0x2000)
+        dut.sim_tick(); dut.sim_tick()
+        # The autonomous writeback engine is serialized by storeInFlight;
+        # the first store fires immediately when canWB is set.  Capture
+        # only the second store by installing the mock after one tick.
+        dut.commit_stores(youngest_seqnum=2)
+        dut.sim_tick(); dut.sim_tick()  # first store fires (idx=0, tag=64)
+        captured = []
+        def capture_write(pa, size, store_data, cbo_type, tag):
+            captured.append(tag)
+        dut.dcache_store_pa_req.method = capture_write
+        # Mark first store complete so the second can fire (TSO gate)
+        dut.state_sq[0]["completed"] = True
+        dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
+        dut.sim_tick(); dut.sim_tick()  # second store fires (idx=1, tag=65)
+        assert 65 in captured, f"expected tag 65 for idx=1, got {captured}"
+
+
+class TestStoreCompleteSignature:
+    """G6: ADR 0023 — store_complete signature changes from (tid) to
+    (tid, sq_idx, is_frag1), and the `completed` flag moves from send time
+    (up_once_writeback_stores) to the store_complete handler (D-Cache ack
+    time).
+
+    For non-split stores, store_complete(tid, sq_idx, is_frag1=False) sets
+    entry["completed"]=True immediately.  For split stores, the handler
+    tracks frag0_done/frag1_done and sets completed=True only when BOTH
+    fragment acks arrive.
+    """
+
+    def test_store_complete_accepts_sq_idx_and_is_frag1(self):
+        """store_complete(tid, sq_idx, is_frag1) signature is accepted."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick(); dut.sim_tick()  # writeback fires
+        # Must not raise
+        dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
+        dut.sim_tick()
+
+    def test_completed_not_set_at_send_time(self):
+        """ADR 0023: completed=True must NOT be set when the writeback
+        engine fires dcache_store_pa_req (send time).  It is set later by
+        the store_complete handler when the D-Cache acknowledges."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick(); dut.sim_tick()  # writeback fires (storeInFlight=True)
+        assert dut.state_storeInFlight[0] is True  # writeback fired
+        # completed must NOT be set at send time (ADR 0023)
+        assert dut.state_sq[0]["completed"] is False, (
+            "completed must not be set at send time (ADR 0023); "
+            "it is set by the store_complete handler"
+        )
+
+    def test_store_complete_sets_completed(self):
+        """store_complete(tid, sq_idx, is_frag1=False) sets
+        entry["completed"]=True for a non-split store."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick(); dut.sim_tick()  # writeback fires
+        assert dut.state_sq[0]["completed"] is False  # not yet
+        dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
+        # Check completed BEFORE tick — the batch-pop (up_ff_store_complete)
+        # runs on the next tick and resets completed=False after popping.
+        assert dut.state_sq[0]["completed"] is True
+
+    def test_store_complete_sets_pending_flags_only_on_completion(self):
+        """The pending_store_complete / pending_store_inflight_clear /
+        pending_store_complete_notify flags are set only when completed
+        transitions to True (i.e., the store is fully complete)."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick(); dut.sim_tick()  # writeback fires
+        # Clear any stale pending flags from prior cycles
+        dut.pending_store_complete = False
+        dut.pending_store_inflight_clear = False
+        dut.pending_store_complete_notify = False
+        dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
+        # Non-split store: completed transitions to True immediately,
+        # so all three pending flags must be set.
+        assert dut.pending_store_complete is True
+        assert dut.pending_store_inflight_clear is True
+        assert dut.pending_store_complete_notify is True
+
+    def test_split_store_complete_requires_both_acks(self):
+        """For a split store, completed=True only after BOTH frag0 and
+        frag1 store_complete acks arrive (ADR 0023).  A single fragment
+        ack must NOT set completed or the pending flags."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=8, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
+        dut.sim_tick(); dut.sim_tick()
+        # Mark as split store with frag0_done/frag1_done both False
+        dut.state_sq[0]["split"] = {
+            "frag0_paddr": 0x0FFC, "frag0_size": 4,
+            "frag1_paddr": 0x2000, "frag1_size": 4,
+            "frag0_done": False,
+            "frag1_done": False,
+        }
+        # Frag0 ack arrives first — completed must NOT be set yet
+        dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
+        dut.sim_tick()
+        assert dut.state_sq[0]["completed"] is False, (
+            "split store must not be completed after only frag0 ack"
+        )
+        assert dut.state_sq[0]["split"]["frag0_done"] is True
+        assert dut.state_sq[0]["split"]["frag1_done"] is False
+        # Frag1 ack arrives — now completed must be True.
+        # Check completed BEFORE tick — the batch-pop (up_ff_store_complete)
+        # runs on the next tick and resets completed=False after popping.
+        dut.store_complete(tid=0, sq_idx=0, is_frag1=True)
+        assert dut.state_sq[0]["completed"] is True
+        assert dut.state_sq[0]["split"]["frag0_done"] is True
+        assert dut.state_sq[0]["split"]["frag1_done"] is True
+
+    def test_split_store_pending_flags_only_after_both_acks(self):
+        """For a split store, the pending_store_complete flag is set only
+        when the SECOND fragment ack arrives (completed transitions True)."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=8, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
+        dut.sim_tick(); dut.sim_tick()
+        dut.state_sq[0]["split"] = {
+            "frag0_paddr": 0x0FFC, "frag0_size": 4,
+            "frag1_paddr": 0x2000, "frag1_size": 4,
+            "frag0_done": False,
+            "frag1_done": False,
+        }
+        # Frag0 ack — pending_store_complete must NOT be set
+        dut.pending_store_complete = False
+        dut.pending_store_inflight_clear = False
+        dut.pending_store_complete_notify = False
+        dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
+        assert dut.pending_store_complete is False, (
+            "pending_store_complete must not fire after only frag0 ack"
+        )
+        # Frag1 ack — pending_store_complete must now be set
+        dut.store_complete(tid=0, sq_idx=0, is_frag1=True)
+        assert dut.pending_store_complete is True
+        assert dut.pending_store_inflight_clear is True
+        assert dut.pending_store_complete_notify is True
+
+
+class TestSplitStoreWriteback:
+    """G8: ADR 0023 — split-store writeback must issue TWO
+    dcache_store_pa_req calls (one per fragment) with appropriate fragment
+    tags, then completed=True only when BOTH fragment acks arrive via
+    store_complete.
+
+    For a split store at SQ index `idx`:
+      frag0_tag = (1 << (N+1)) | idx          (is_sq=1, is_frag1=0)
+      frag1_tag = frag0_tag | (1 << N)        (is_sq=1, is_frag1=1)
+    """
+
+    def _setup_split_store(self, dut):
+        """Helper: insert a split store at idx=0, set phys_addr, mark as split
+        with frag0_paddr=0x0FFC/size=4 and frag1_paddr=0x2000/size=4."""
+        dut.insert(seqnum=1, size=8, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
+        dut.sim_tick(); dut.sim_tick()
+        dut.state_sq[0]["split"] = {
+            "frag0_paddr": 0x0FFC, "frag0_size": 4,
+            "frag1_paddr": 0x2000, "frag1_size": 4,
+            "frag0_done": False,
+            "frag1_done": False,
+        }
+
+    def test_split_store_issues_two_dcache_reqs(self):
+        """up_once_writeback_stores issues TWO dcache_store_pa_req calls for
+        a split store: one for frag0 (with frag0_tag) and one for frag1
+        (with frag1_tag).  Both fire in the same cycle."""
+        dut = make_sq_store()
+        self._setup_split_store(dut)
+        captured = []
+        def capture_write(pa, size, store_data, cbo_type, tag):
+            captured.append((pa, size, store_data, cbo_type, tag))
+        dut.dcache_store_pa_req.method = capture_write
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick(); dut.sim_tick()  # writeback fires
+        assert len(captured) == 2, (
+            f"split store must issue 2 dcache_store_pa_req calls, got {len(captured)}"
+        )
+        N = dut.cfg_tag_n
+        frag0_tag = (1 << (N + 1)) | 0  # idx=0
+        frag1_tag = frag0_tag | (1 << N)
+        # First call: frag0 (pa=0x0FFC, size=4, frag0_tag)
+        assert captured[0][0] == 0x0FFC  # frag0_paddr
+        assert captured[0][1] == 4       # frag0_size
+        assert captured[0][4] == frag0_tag, (
+            f"frag0 tag mismatch: expected {frag0_tag}, got {captured[0][4]}"
+        )
+        # Second call: frag1 (pa=0x2000, size=4, frag1_tag)
+        assert captured[1][0] == 0x2000  # frag1_paddr
+        assert captured[1][1] == 4       # frag1_size
+        assert captured[1][4] == frag1_tag, (
+            f"frag1 tag mismatch: expected {frag1_tag}, got {captured[1][4]}"
+        )
+
+    def test_split_store_completion_requires_both_acks(self):
+        """After both D-Cache reqs fire, completed is False until BOTH
+        fragment acks arrive via store_complete (ADR 0023)."""
+        dut = make_sq_store()
+        self._setup_split_store(dut)
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick(); dut.sim_tick()  # writeback fires (2 reqs sent)
+        # completed must NOT be set at send time (ADR 0023)
+        assert dut.state_sq[0]["completed"] is False
+        # Frag0 ack — completed still False (split needs both)
+        dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
+        assert dut.state_sq[0]["completed"] is False, (
+            "split store must not complete after only frag0 ack"
+        )
+        # Frag1 ack — completed now True
+        dut.store_complete(tid=0, sq_idx=0, is_frag1=True)
+        assert dut.state_sq[0]["completed"] is True, (
+            "split store must complete after BOTH frag acks (ADR 0023)"
+        )
+
+    def test_split_store_sets_storeInFlight_on_writeback(self):
+        """Split-store writeback sets storeInFlight=True (TSO single store
+        in flight — both fragments count as one logical store)."""
+        dut = make_sq_store()
+        self._setup_split_store(dut)
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick(); dut.sim_tick()  # writeback fires
+        assert dut.state_storeInFlight[0] is True, (
+            "split store writeback must set storeInFlight (TSO)"
+        )
+
+    def test_split_store_marks_committed_on_writeback(self):
+        """Split-store writeback marks entry committed=True (so the
+        writeback engine doesn't re-fire it)."""
+        dut = make_sq_store()
+        self._setup_split_store(dut)
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick(); dut.sim_tick()  # writeback fires
+        assert dut.state_sq[0]["committed"] is True, (
+            "split store writeback must mark committed=True"
+        )
+

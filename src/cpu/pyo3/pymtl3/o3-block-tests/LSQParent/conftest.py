@@ -48,4 +48,12 @@ def make_lsq_parent(**kwargs):
     dut.squash_complete.method = lambda *a, **k: None
     if hasattr(dut.lq_core, "reschedule_to_iq"):
         dut.lq_core.reschedule_to_iq.method = lambda *a, **k: None
+    # G6: dcache_resp is now a parent-level CalleeIfcCL (ADR 0023).  Its
+    # method dispatches to lq_core.dcache_resp or sq_store.store_complete,
+    # both of which are real sub-block methods (no mock needed here).
+    # Mock the sub-block CallerIfcCLs that dcache_resp routing may trigger:
+    # store_complete_notify (fired by sq_store on completion) and
+    # lsq_execute_resp (fired by lq_core on load completion).
+    if hasattr(dut.sq_store, "store_complete_notify"):
+        dut.sq_store.store_complete_notify.method = lambda *a, **k: None
     return dut

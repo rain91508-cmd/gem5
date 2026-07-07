@@ -30,7 +30,10 @@ class LQCoreCL(Component):
         s.cfg_lq_size = cfg_lq_size
         s.cfg_max_threads = cfg_max_threads
         s.cfg_cache_block_size = cfg_cache_block_size
-        s.cfg_sq_size = cfg_sq_size  # C10: frag1 tag = idx + (lq_size + sq_size)
+        s.cfg_sq_size = cfg_sq_size
+        # ADR 0022: bit-field tag encoding [is_sq:1][is_frag1:1][idx:N].
+        # N = ceil(log2(max(LQSize, SQSize))) — 5 for size=32.
+        s.cfg_tag_n = max(1, (max(cfg_lq_size, cfg_sq_size) - 1).bit_length())
         # Per-thread partition size (Spec §2.1)
         if cfg_max_threads > 0:
             s.cfg_lq_per_thread = cfg_lq_size // cfg_max_threads
@@ -424,12 +427,18 @@ class LQCoreCL(Component):
             # Process dcache_resp — load data returned
             if s.pending_dcache_resp and not s.pending_dcache_resp_processed:
                 tag = s.pending_dcache_resp_tag
-                # C10: Split response routing (Spec §3.11, ADR 0021 C10).
-                # frag1 tag = lq_idx + (LQSize + SQSize); route to merge path.
-                split_tag_base = s.cfg_lq_size + s.cfg_sq_size
-                if tag >= split_tag_base:
-                    # Frag1 response for a split load.
-                    frag1_idx = tag - split_tag_base
+                # ADR 0022: bit-field tag decode [is_sq:1][is_frag1:1][idx:N].
+                # LQCoreCL only handles LQ (is_sq=0) responses.
+                N = s.cfg_tag_n
+                idx_mask = (1 << N) - 1
+                is_frag1 = (tag >> N) & 1
+                is_sq = (tag >> (N + 1)) & 1
+                if is_sq:
+                    # SQ tag — not an LQ response, drop.
+                    s.pending_dcache_resp_processed = True
+                elif is_frag1:
+                    # Frag1 response for a split load (is_sq=0, is_frag1=1).
+                    frag1_idx = tag & idx_mask
                     if frag1_idx < s.cfg_lq_size and s.state_lq[frag1_idx]["valid"]:
                         entry = s.state_lq[frag1_idx]
                         entry["frag1_data"] = s.pending_dcache_resp_data
@@ -454,8 +463,9 @@ class LQCoreCL(Component):
                                 entry["seqnum"], merged_data, merged_fault
                             )
                     s.pending_dcache_resp_processed = True
-                elif tag < s.cfg_lq_size and s.state_lq[tag]["valid"]:
-                    entry = s.state_lq[tag]
+                elif (tag & idx_mask) < s.cfg_lq_size and s.state_lq[tag & idx_mask]["valid"]:
+                    lq_idx = tag & idx_mask
+                    entry = s.state_lq[lq_idx]
                     # C10: If this is a split load in waiting_split_resp,
                     # route frag0 response to the merge path.
                     if entry["split"] is not None and entry["fsm"] == "waiting_split_resp":
@@ -502,7 +512,7 @@ class LQCoreCL(Component):
                         if not s.state_violation_valid[entry["tid"]]:
                             ltid = entry["tid"]
                             lbase = ltid * s.cfg_lq_per_thread
-                            local_tag = tag - lbase
+                            local_tag = lq_idx - lbase
                             local_head = s.state_lq_head[ltid]
                             cb_ss = entry["phys_addr"]
                             cb_se2 = entry["phys_addr"] + entry["size"] - 1
@@ -565,9 +575,21 @@ class LQCoreCL(Component):
                         continue
                     if sn_entry["completed"]:
                         continue  # committed/in-flight completed NOT re-executed
-                    sn_ls = sn_entry["phys_addr"]
-                    sn_le2 = sn_entry["phys_addr"] + sn_entry["size"] - 1
-                    hit = (sn_ls <= block_end and block_addr <= sn_le2)
+                    # G9: Split-load snoop scan — check BOTH frag0 and frag1 PAs
+                    # (Spec §3.7, ADR 0021 C10).  For non-split loads, check
+                    # phys_addr+size as before.
+                    if sn_entry["split"] is not None:
+                        sp = sn_entry["split"]
+                        f0_s = sp["frag0_paddr"]
+                        f0_e = f0_s + sp["frag0_size"] - 1
+                        f1_s = sp["frag1_paddr"]
+                        f1_e = f1_s + sp["frag1_size"] - 1
+                        hit = ((f0_s <= block_end and block_addr <= f0_e) or
+                               (f1_s <= block_end and block_addr <= f1_e))
+                    else:
+                        sn_ls = sn_entry["phys_addr"]
+                        sn_le2 = sn_entry["phys_addr"] + sn_entry["size"] - 1
+                        hit = (sn_ls <= block_end and block_addr <= sn_le2)
                     # TSO force-squash: if a hit was found for this thread,
                     # all younger same-tid loads get ReExec'd even if their
                     # PA doesn't overlap (preserve TSO memory ordering).
@@ -579,10 +601,28 @@ class LQCoreCL(Component):
                     # PA (NO DTLB re-trigger).
                     sn_entry["completed"] = False
                     sn_entry["possible_load_violation"] = True
-                    s.dcache_load_pa_req(
-                        sn_entry["phys_addr"], sn_entry["size"], sn_entry["seqnum"]
-                    )
-                    sn_entry["fsm"] = "waiting_resp"
+                    # G9: Split-load ReExec — re-issue BOTH fragments and
+                    # reset frag_received flags (Spec §3.7, ADR 0021 C10).
+                    if sn_entry["split"] is not None:
+                        sp = sn_entry["split"]
+                        frag1_tag = (1 << s.cfg_tag_n) | sn_idx
+                        s.dcache_load_pa_req(
+                            sp["frag0_paddr"], sp["frag0_size"],
+                            sn_entry["seqnum"], sn_idx
+                        )
+                        s.dcache_load_pa_req(
+                            sp["frag1_paddr"], sp["frag1_size"],
+                            sn_entry["seqnum"], frag1_tag
+                        )
+                        sn_entry["frag0_received"] = False
+                        sn_entry["frag1_received"] = False
+                        sn_entry["fsm"] = "waiting_split_resp"
+                    else:
+                        s.dcache_load_pa_req(
+                            sn_entry["phys_addr"], sn_entry["size"],
+                            sn_entry["seqnum"], sn_idx
+                        )
+                        sn_entry["fsm"] = "waiting_resp"
                     # TSO force-squash latch: set once first hit found in this
                     # thread so subsequent younger same-tid loads are ReExec'd.
                     force_squash_per_tid[sn_entry["tid"]] = True
@@ -699,7 +739,7 @@ class LQCoreCL(Component):
                 # C10: Split/unaligned D-Cache access (Spec §3.10, ADR 0021 C10).
                 # If split is not None, skip Stage B (forward — split loads
                 # never forward) and issue TWO dcache_load_pa_req calls:
-                # frag0 with tag=idx, frag1 with tag=idx+(LQSize+SQSize).
+                # frag0 with tag=idx, frag1 with tag=(1<<N)|idx (ADR 0022).
                 # Transition to 'waiting_split_resp'; merge on both responses.
                 if entry["split"] is not None:
                     split_info = entry["split"]
@@ -707,7 +747,7 @@ class LQCoreCL(Component):
                     frag0_sz = split_info["frag0_size"]
                     frag1_pa = split_info["frag1_paddr"]
                     frag1_sz = split_info["frag1_size"]
-                    frag1_tag = idx + (s.cfg_lq_size + s.cfg_sq_size)
+                    frag1_tag = (1 << s.cfg_tag_n) | idx
                     s.dcache_load_pa_req(frag0_pa, frag0_sz, seqnum, idx)
                     s.dcache_load_pa_req(frag1_pa, frag1_sz, seqnum, frag1_tag)
                     entry["fsm"] = "waiting_split_resp"

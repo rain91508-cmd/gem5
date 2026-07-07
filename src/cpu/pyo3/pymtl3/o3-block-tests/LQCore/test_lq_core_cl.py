@@ -1233,10 +1233,10 @@ class TestSplitUnalignedDCacheAccess:
     up_once_load_translated must:
     - Skip Stage B (forward CAM) — split loads never forward (ADR 0021 C10)
     - Issue TWO dcache_load_pa_req calls: frag0 with tag=idx, frag1 with
-      tag=idx + (LQSize + SQSize)
+      tag=(1<<N)|idx (ADR 0022)
     - Set fsm='waiting_split_resp'
 
-    The dcache_resp handler routes frag1 (tag >= LQSize+SQSize) to the merge
+    The dcache_resp handler routes frag1 (is_frag1 and not is_sq (ADR 0022)) to the merge
     path.  When BOTH frag0 and frag1 responses arrive, merge:
         data = frag0_data | (frag1_data << (frag0_size * 8))
     Partial fault: frag0_fault has priority (lower address).
@@ -1288,8 +1288,8 @@ class TestSplitUnalignedDCacheAccess:
         dut.sim_tick()  # fsm -> translated -> split path fires
         assert len(fwd_calls) == 0  # NO forward for split
         assert len(dcache_calls) == 2  # TWO D-Cache requests
-        # frag0: tag=0, frag1: tag=0+(LQSize+SQSize)
-        frag1_tag = dut.cfg_lq_size + dut.cfg_sq_size
+        # frag0: tag=0, frag1: tag=(1<<N) (ADR 0022)
+        frag1_tag = (1 << dut.cfg_tag_n)
         # Calls should be (paddr, size, seqnum, tag)
         tags = {c[3] for c in dcache_calls}
         assert 0 in tags
@@ -1346,7 +1346,7 @@ class TestSplitUnalignedDCacheAccess:
         assert dut.state_lq[0]["completed"] is False  # still waiting frag1
 
     def test_frag1_response_stored_separately(self):
-        """Frag1 D-Cache response (tag >= LQSize+SQSize) stores frag1_data/
+        """Frag1 D-Cache response (is_frag1 and not is_sq (ADR 0022)) stores frag1_data/
         fault and sets frag1_received; does NOT complete the load."""
         dut = make_lq_core()
         dut.dcache_load_pa_req.method = lambda *a, **k: None
@@ -1358,7 +1358,7 @@ class TestSplitUnalignedDCacheAccess:
         }
         dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
         dut.sim_tick()  # -> waiting_split_resp
-        frag1_tag = dut.cfg_lq_size + dut.cfg_sq_size  # LQSize + SQSize
+        frag1_tag = (1 << dut.cfg_tag_n)  # ADR 0022: LQ frag1 for idx=0
         dut.dcache_resp(tag=frag1_tag, data=0xCCDD, fault=0)
         dut.sim_tick()
         assert dut.state_lq[0]["frag1_received"] is True
@@ -1381,7 +1381,7 @@ class TestSplitUnalignedDCacheAccess:
         }
         dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
         dut.sim_tick()  # -> waiting_split_resp
-        frag1_tag = dut.cfg_lq_size + dut.cfg_sq_size
+        frag1_tag = (1 << dut.cfg_tag_n)
         # Frag0 arrives first
         dut.dcache_resp(tag=0, data=0xAABB, fault=0)
         dut.sim_tick()
@@ -1408,7 +1408,7 @@ class TestSplitUnalignedDCacheAccess:
         }
         dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
         dut.sim_tick()
-        frag1_tag = dut.cfg_lq_size + dut.cfg_sq_size
+        frag1_tag = (1 << dut.cfg_tag_n)
         # Frag1 arrives FIRST this time
         dut.dcache_resp(tag=frag1_tag, data=0xCCDD, fault=0)
         dut.sim_tick()
@@ -1435,7 +1435,7 @@ class TestSplitUnalignedDCacheAccess:
         }
         dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
         dut.sim_tick()
-        frag1_tag = dut.cfg_lq_size + dut.cfg_sq_size
+        frag1_tag = (1 << dut.cfg_tag_n)
         # Frag0 faults, frag1 succeeds
         dut.dcache_resp(tag=0, data=0, fault=0x10)
         dut.sim_tick()
@@ -1460,7 +1460,7 @@ class TestSplitUnalignedDCacheAccess:
         }
         dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
         dut.sim_tick()
-        frag1_tag = dut.cfg_lq_size + dut.cfg_sq_size
+        frag1_tag = (1 << dut.cfg_tag_n)
         dut.dcache_resp(tag=0, data=0xAABB, fault=0)
         dut.sim_tick()
         dut.dcache_resp(tag=frag1_tag, data=0, fault=0x20)
@@ -1482,13 +1482,90 @@ class TestSplitUnalignedDCacheAccess:
         }
         dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
         dut.sim_tick()
-        frag1_tag = dut.cfg_lq_size + dut.cfg_sq_size
+        frag1_tag = (1 << dut.cfg_tag_n)
         dut.dcache_resp(tag=0, data=0xAABB, fault=0)
         dut.sim_tick()
         dut.dcache_resp(tag=frag1_tag, data=0xCCDD, fault=0)
         dut.sim_tick()
         assert dut.state_lq[0]["frag0_received"] is False
         assert dut.state_lq[0]["frag1_received"] is False
+
+
+class TestSplitSnoopScan:
+    """G9: Snoop scan for split loads must check BOTH frag0 and frag1 PAs.
+
+    A snoop hitting only frag1's cache block must trigger ReExec.  The current
+    implementation only checks phys_addr+size, missing frag1 overlap.
+    """
+
+    def _setup_split_load_inflight(self, dut, frag0_paddr=0x0FC0,
+                                   frag1_paddr=0x2000):
+        """Helper: insert a split load and get it to waiting_split_resp."""
+        dut.insert(seqnum=1, size=8, sq_head=0, vaddr=0x0FFC)
+        dut.sim_tick(); dut.sim_tick()
+        dut.state_lq[0]["split"] = {
+            "frag0_paddr": frag0_paddr, "frag0_size": 4,
+            "frag1_paddr": frag1_paddr, "frag1_size": 4,
+        }
+        dut.set_phys_addr(idx=0, phys_addr=frag0_paddr)
+        dut.sim_tick()  # -> waiting_split_resp
+
+    def test_snoop_hit_frag1_only_triggers_reexec(self):
+        """Snoop at frag1's PA (not frag0's) triggers ReExec for a split load."""
+        dut = make_lq_core()
+        fired = []
+        dut.dcache_load_pa_req.method = lambda *a, **k: fired.append(a)
+        self._setup_split_load_inflight(dut, frag0_paddr=0x0FC0,
+                                        frag1_paddr=0x2000)
+        fired.clear()
+        # Snoop at frag1's cache block (0x2000) — frag0 is at 0x0FC0 (no overlap)
+        dut.snoop_inv(addr=0x2000)
+        dut.sim_tick()
+        assert len(fired) >= 1, "snoop hit on frag1 must trigger ReExec"
+
+    def test_snoop_hit_frag0_only_triggers_reexec(self):
+        """Snoop at frag0's PA (not frag1's) triggers ReExec for a split load."""
+        dut = make_lq_core()
+        fired = []
+        dut.dcache_load_pa_req.method = lambda *a, **k: fired.append(a)
+        self._setup_split_load_inflight(dut, frag0_paddr=0x0FC0,
+                                        frag1_paddr=0x2000)
+        fired.clear()
+        dut.snoop_inv(addr=0x0FC0)
+        dut.sim_tick()
+        assert len(fired) >= 1, "snoop hit on frag0 must trigger ReExec"
+
+    def test_snoop_no_hit_no_reexec(self):
+        """Snoop at a non-overlapping address does NOT trigger ReExec."""
+        dut = make_lq_core()
+        fired = []
+        dut.dcache_load_pa_req.method = lambda *a, **k: fired.append(a)
+        self._setup_split_load_inflight(dut, frag0_paddr=0x0FC0,
+                                        frag1_paddr=0x2000)
+        fired.clear()
+        dut.snoop_inv(addr=0x9000)  # no overlap with either fragment
+        dut.sim_tick()
+        assert len(fired) == 0, "snoop with no overlap must not trigger ReExec"
+
+    def test_split_snoop_reexec_reissues_both_fragments(self):
+        """Snoop ReExec for a split load re-issues BOTH frag0 and frag1
+        D-Cache requests and resets frag_received flags."""
+        dut = make_lq_core()
+        fired = []
+        dut.dcache_load_pa_req.method = lambda *a, **k: fired.append(a)
+        self._setup_split_load_inflight(dut, frag0_paddr=0x0FC0,
+                                        frag1_paddr=0x2000)
+        fired.clear()
+        dut.snoop_inv(addr=0x0FC0)
+        dut.sim_tick()
+        # Should re-issue both fragments
+        assert len(fired) == 2, (
+            f"split snoop ReExec must re-issue both fragments, got {len(fired)}"
+        )
+        # frag_received flags should be reset
+        assert dut.state_lq[0]["frag0_received"] is False
+        assert dut.state_lq[0]["frag1_received"] is False
+        assert dut.state_lq[0]["fsm"] == "waiting_split_resp"
 
 
 

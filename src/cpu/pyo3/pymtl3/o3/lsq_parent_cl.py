@@ -42,6 +42,9 @@ class LSQParentCL(Component):
         s.cfg_lq_size = cfg_lq_size
         s.cfg_sq_size = cfg_sq_size
         s.cfg_max_threads = cfg_max_threads
+        # ADR 0022: bit-field tag encoding [is_sq:1][is_frag1:1][idx:N].
+        # N = ceil(log2(max(LQSize, SQSize))) — 5 for size=32.
+        s.cfg_tag_n = max(1, (max(cfg_lq_size, cfg_sq_size) - 1).bit_length())
         # Per-thread partition sizes (Spec §2.1)
         if cfg_max_threads > 0:
             s.cfg_lq_per_thread = cfg_lq_size // cfg_max_threads
@@ -276,6 +279,46 @@ class LSQParentCL(Component):
         )
         s.dtlb_probe.translate_result //= s.translate_result
 
+        # --- Layer 1: dcache_resp CalleeIfcCL (ADR 0022, ADR 0023 G6) ---
+        # D-Cache response routing: decodes the bit-field tag
+        # [is_sq:1][is_frag1:1][idx:N] (ADR 0022) and forwards to the
+        # appropriate sub-block.
+        #   - is_sq=0 (LQ): forward (tag, data, fault) to lq_core.dcache_resp
+        #     so LQCoreCL can complete the load (data fill + violation scan).
+        #   - is_sq=1 (SQ): call sq_store.store_complete(tid, sq_idx, is_frag1)
+        #     — tid is read from sq_store.state_sq[idx]["tid"] so multi-threaded
+        #     routing works.  data/fault are ignored for stores (ADR 0023).
+        #     The store_complete handler sets completed=True and the pending
+        #     flags for batch-pop + storeInFlight clear + store_complete_notify.
+        # Direct-forward pattern (no pending state): each sub-block's
+        # CalleeIfcCL method buffers to its own pending_*; this router just
+        # decodes the tag and dispatches.
+        def _dcache_resp_method():
+            def method(tag, data, fault):
+                N = s.cfg_tag_n
+                idx_mask = (1 << N) - 1
+                actual_idx = tag & idx_mask
+                is_frag1 = (tag >> N) & 1
+                is_sq = (tag >> (N + 1)) & 1
+                if is_sq:
+                    # SQ store response — route to store_complete (ADR 0023).
+                    # tid is read from the SQ entry itself (multi-thread safe).
+                    if actual_idx < s.cfg_sq_size:
+                        entry = s.sq_store.state_sq[actual_idx]
+                        if entry["valid"]:
+                            s.sq_store.store_complete(
+                                entry["tid"], actual_idx, is_frag1
+                            )
+                else:
+                    # LQ load response — forward to lq_core.dcache_resp
+                    # unchanged (tag, data, fault).  LQCoreCL decodes the
+                    # tag itself for split-load fragment merging.
+                    s.lq_core.dcache_resp(tag, data, fault)
+            return method
+        s.dcache_resp = CalleeIfcCL(
+            method=_dcache_resp_method(), rdy=lambda: True,
+        )
+
         # --- Layer 2-4: @update_once — forward to sub-blocks ---
         @update_once
         def up_process():
@@ -321,10 +364,11 @@ class LSQParentCL(Component):
                         "frag0_vaddr": vaddr,
                         "frag1_vaddr": frag1_vaddr,
                     }
-                    # Issue two DTLB translate_reqs (ADR 0005):
-                    # frag0 uses normal tag; frag1 uses tag + (lq_size + sq_size)
+                    # Issue two DTLB translate_reqs (ADR 0005, ADR 0022):
+                    # frag0 uses tag=idx (is_sq=0, is_frag1=0);
+                    # frag1 uses tag=(1<<N)|idx (is_sq=0, is_frag1=1).
                     s.parent_translate_req(tag, vaddr, tid, True)
-                    frag1_tag = tag + (s.cfg_lq_size + s.cfg_sq_size)
+                    frag1_tag = (1 << s.cfg_tag_n) | tag
                     s.parent_translate_req(frag1_tag, frag1_vaddr, tid, True)
                 else:
                     # Non-split: clear split field (entry may be reused)
@@ -374,17 +418,26 @@ class LSQParentCL(Component):
                         "frag1_size": frag1_size,
                         "frag0_vaddr": vaddr,
                         "frag1_vaddr": frag1_vaddr,
+                        # ADR 0023 (G6): per-fragment completion tracking.
+                        # Set to True by store_complete handler when each
+                        # fragment's D-Cache ack arrives; completed=True
+                        # only when both are True.
+                        "frag0_done": False,
+                        "frag1_done": False,
                     }
-                    # Issue two DTLB translate_reqs (ADR 0005):
-                    # frag0 uses normal tag; frag1 uses tag + (lq_size + sq_size)
-                    s.parent_translate_req(tag, vaddr, tid, False)
-                    frag1_tag = tag + (s.cfg_lq_size + s.cfg_sq_size)
+                    # Issue two DTLB translate_reqs (ADR 0005, ADR 0022):
+                    # frag0 uses tag=(1<<(N+1))|idx (is_sq=1, is_frag1=0);
+                    # frag1 uses tag=(1<<(N+1))|(1<<N)|idx (is_sq=1, is_frag1=1).
+                    sq_tag = (1 << (s.cfg_tag_n + 1)) | tag
+                    s.parent_translate_req(sq_tag, vaddr, tid, False)
+                    frag1_tag = sq_tag | (1 << s.cfg_tag_n)
                     s.parent_translate_req(frag1_tag, frag1_vaddr, tid, False)
                 else:
                     # Non-split: clear split field (entry may be reused)
                     s.sq_store.state_sq[idx]["split"] = None
-                    # Single DTLB translate_req
-                    s.parent_translate_req(tag, vaddr, tid, False)
+                    # Single DTLB translate_req (ADR 0022: is_sq=1, is_frag1=0)
+                    sq_tag = (1 << (s.cfg_tag_n + 1)) | tag
+                    s.parent_translate_req(sq_tag, vaddr, tid, False)
                 s.pending_sq_alloc_next = (s.state_sq_alloc[tid] + 1) % s.cfg_sq_per_thread
                 s.pending_exec_store_processed = True
 
@@ -396,21 +449,75 @@ class LSQParentCL(Component):
 
             # Process translate_result: set phys_addr on LQ and/or SQ entry
             # ADR 0005: handle split fragment translations separately.
+            # ADR 0022: bit-field tag decode [is_sq:1][is_frag1:1][idx:N].
             if s.pending_translate_result and not s.pending_translate_result_processed:
                 tag = s.pending_translate_result_tag
                 paddr = s.pending_translate_result_paddr
                 fault = s.pending_translate_result_fault
-                split_tag_base = s.cfg_lq_size + s.cfg_sq_size
-                is_frag1 = tag >= split_tag_base
+                N = s.cfg_tag_n
+                idx_mask = (1 << N) - 1
+                actual_idx = tag & idx_mask
+                is_frag1 = (tag >> N) & 1
+                is_sq = (tag >> (N + 1)) & 1
 
-                if is_frag1:
-                    # Frag1 translation for a split access (ADR 0005).
-                    # Actual index = tag - (lq_size + sq_size).
-                    actual_idx = tag - split_tag_base
-                    lq_claimed = False
-                    # Check LQ first (loads)
-                    if actual_idx < s.cfg_lq_size:
-                        entry = s.lq_core.state_lq[actual_idx]
+                if is_sq:
+                    # SQ entry (is_sq=1)
+                    sq_entry = s.sq_store.state_sq[actual_idx]
+                    if is_frag1:
+                        # SQ frag1 translation for a split store.
+                        if sq_entry["valid"] and sq_entry["split"] is not None:
+                            sq_entry["split"]["frag1_valid"] = True
+                            sq_entry["split"]["frag1_paddr"] = paddr
+                            sq_entry["split"]["frag1_fault"] = fault
+                            if sq_entry["split"]["frag0_valid"]:
+                                # C5: Both fragments translated — check fault
+                                f0_fault = sq_entry["split"]["frag0_fault"]
+                                f1_fault = sq_entry["split"]["frag1_fault"]
+                                if f0_fault != 0 or f1_fault != 0:
+                                    sq_entry["completed"] = True
+                                    sq_entry["committed"] = True
+                                    sq_entry["fsm"] = "complete"
+                                else:
+                                    sq_entry["eff_addr_valid"] = True
+                                    sq_entry["phys_addr"] = sq_entry["split"]["frag0_paddr"]
+                                    if sq_entry["fsm"] == "idle":
+                                        sq_entry["fsm"] = "translated"
+                    else:
+                        # SQ frag0 or non-split translation.
+                        if sq_entry["valid"] and sq_entry["split"] is not None:
+                            # Split store frag0
+                            sq_entry["split"]["frag0_valid"] = True
+                            sq_entry["split"]["frag0_paddr"] = paddr
+                            sq_entry["split"]["frag0_fault"] = fault
+                            if sq_entry["split"]["frag1_valid"]:
+                                # C5: Both fragments translated — check fault
+                                f0_fault = sq_entry["split"]["frag0_fault"]
+                                f1_fault = sq_entry["split"]["frag1_fault"]
+                                if f0_fault != 0 or f1_fault != 0:
+                                    sq_entry["completed"] = True
+                                    sq_entry["committed"] = True
+                                    sq_entry["fsm"] = "complete"
+                                else:
+                                    sq_entry["eff_addr_valid"] = True
+                                    sq_entry["phys_addr"] = paddr  # frag0_paddr
+                                    if sq_entry["fsm"] == "idle":
+                                        sq_entry["fsm"] = "translated"
+                        else:
+                            # Non-split SQ entry
+                            if fault != 0:
+                                # C5: Translation fault — complete the store,
+                                # skip D-Cache writeback. Set committed so
+                                # the writeback engine skips this entry.
+                                sq_entry["completed"] = True
+                                sq_entry["committed"] = True
+                                sq_entry["fsm"] = "complete"
+                            else:
+                                s.parent_sq_set_phys_addr(actual_idx, paddr)
+                else:
+                    # LQ entry (is_sq=0)
+                    entry = s.lq_core.state_lq[actual_idx]
+                    if is_frag1:
+                        # LQ frag1 translation for a split load.
                         if entry["valid"] and entry["split"] is not None:
                             entry["split"]["frag1_valid"] = True
                             entry["split"]["frag1_paddr"] = paddr
@@ -429,32 +536,8 @@ class LSQParentCL(Component):
                                     entry["phys_addr"] = entry["split"]["frag0_paddr"]
                                     if entry["fsm"] == "idle":
                                         entry["fsm"] = "translated"
-                            lq_claimed = True
-                    # Check SQ (stores) — only if LQ didn't claim it
-                    if not lq_claimed and actual_idx < s.cfg_sq_size:
-                        sq_entry = s.sq_store.state_sq[actual_idx]
-                        if sq_entry["valid"] and sq_entry["split"] is not None:
-                            sq_entry["split"]["frag1_valid"] = True
-                            sq_entry["split"]["frag1_paddr"] = paddr
-                            sq_entry["split"]["frag1_fault"] = fault
-                            if sq_entry["split"]["frag0_valid"]:
-                                # C5: Both fragments translated — check fault
-                                f0_fault = sq_entry["split"]["frag0_fault"]
-                                f1_fault = sq_entry["split"]["frag1_fault"]
-                                if f0_fault != 0 or f1_fault != 0:
-                                    sq_entry["completed"] = True
-                                    sq_entry["committed"] = True
-                                    sq_entry["fsm"] = "complete"
-                                else:
-                                    sq_entry["eff_addr_valid"] = True
-                                    sq_entry["phys_addr"] = sq_entry["split"]["frag0_paddr"]
-                                    if sq_entry["fsm"] == "idle":
-                                        sq_entry["fsm"] = "translated"
-                else:
-                    # Frag0 or non-split translation.
-                    lq_split_handled = False
-                    if tag < s.cfg_lq_size:
-                        entry = s.lq_core.state_lq[tag]
+                    else:
+                        # LQ frag0 or non-split translation.
                         if entry["valid"] and entry["split"] is not None:
                             # Split frag0: update split state, don't call set_phys_addr
                             entry["split"]["frag0_valid"] = True
@@ -474,10 +557,8 @@ class LSQParentCL(Component):
                                     entry["phys_addr"] = paddr  # frag0_paddr
                                     if entry["fsm"] == "idle":
                                         entry["fsm"] = "translated"
-                            lq_split_handled = True
                         else:
-                            # Non-split LQ entry (may be invalid if tag is
-                            # actually a store — set_phys_addr checks validity)
+                            # Non-split LQ entry
                             if fault != 0 and entry["valid"]:
                                 # C5: Translation fault — complete the load
                                 # with fault, skip D-Cache access.
@@ -485,39 +566,7 @@ class LSQParentCL(Component):
                                 entry["fsm"] = "complete"
                                 s.lq_core.lsq_execute_resp(entry["seqnum"], 0, fault)
                             else:
-                                s.parent_lq_set_phys_addr(tag, paddr)
-                    # Check SQ for split stores
-                    if tag < s.cfg_sq_size:
-                        sq_entry = s.sq_store.state_sq[tag]
-                        if sq_entry["valid"] and sq_entry["split"] is not None:
-                            # Split store frag0
-                            sq_entry["split"]["frag0_valid"] = True
-                            sq_entry["split"]["frag0_paddr"] = paddr
-                            sq_entry["split"]["frag0_fault"] = fault
-                            if sq_entry["split"]["frag1_valid"]:
-                                # C5: Both fragments translated — check fault
-                                f0_fault = sq_entry["split"]["frag0_fault"]
-                                f1_fault = sq_entry["split"]["frag1_fault"]
-                                if f0_fault != 0 or f1_fault != 0:
-                                    sq_entry["completed"] = True
-                                    sq_entry["committed"] = True
-                                    sq_entry["fsm"] = "complete"
-                                else:
-                                    sq_entry["eff_addr_valid"] = True
-                                    sq_entry["phys_addr"] = paddr  # frag0_paddr
-                                    if sq_entry["fsm"] == "idle":
-                                        sq_entry["fsm"] = "translated"
-                        elif not lq_split_handled:
-                            # Non-split SQ entry
-                            if fault != 0:
-                                # C5: Translation fault — complete the store,
-                                # skip D-Cache writeback. Set committed so
-                                # the writeback engine skips this entry.
-                                sq_entry["completed"] = True
-                                sq_entry["committed"] = True
-                                sq_entry["fsm"] = "complete"
-                            else:
-                                s.parent_sq_set_phys_addr(tag, paddr)
+                                s.parent_lq_set_phys_addr(actual_idx, paddr)
                 s.pending_translate_result_processed = True
 
             # Fire squash_complete pulse (Spec §3.8)
