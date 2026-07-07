@@ -1,0 +1,377 @@
+# LSQParentCL — Top-Level LSQ Wiring Sub-Block Spec
+
+> **Parent spec:** [LSQ_Block_Spec.md](LSQ_Block_Spec.md) (§1, §3, §6)
+> **ADRs:** [ADR 0015 — VIPT speculative L1 load](../changes/o3_execute/adr/0015-vipt-speculative-l1-load.md), [ADR 0013 — TLBI controller](../changes/o3_execute/adr/0013-full-tlbi-controller.md), [ADR 0021 — LSQ gap resolution: TLBI, snoop ReExec, split](../changes/o3_execute/adr/0021-lsq-gap-resolution-tlbi-snoop-split.md)
+> **CONTEXT.md:** [Physical-address dependency checking](../changes/o3_execute/CONTEXT.md), [VIPT speculative L1 load](../changes/o3_execute/CONTEXT.md), [LSQ 3-component decomposition](../changes/o3_execute/CONTEXT.md)
+
+The LSQParentCL is the top-level LSQ component that instantiates and wires the three LSQ sub-blocks (DTLBProbeCL, SQStoreCL, LQCoreCL) and exposes external interfaces to ReadOperand, WriteBack, IEWControl, D-Cache, and DTLB. It owns LQ/SQ allocation, squash/drain handling, TLBI integration, and status signal computation.
+
+---
+
+## 1. Interfaces
+
+### 1.1 ReadOperand → LSQParent: Execute Load (CalleeIfcCL)
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `execute_load` | `seqnum: int, vaddr: int, size: int, tid: int` | Issue a load. Allocates LQ entry, sends DTLB translation request. |
+
+### 1.2 ReadOperand → LSQParent: Execute Store (CalleeIfcCL)
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `execute_store` | `seqnum: int, vaddr: int, size: int, data: int, tid: int` | Issue a store. Allocates SQ entry, sends DTLB translation request. |
+
+### 1.3 Commit → LSQParent: Store Commit (CalleeIfcCL)
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `store_commit` | `idx: int` | Commit a store for D-Cache writeback. Forwards to SQStoreCL `store_writeback`. |
+
+### 1.4 IEWControl → LSQParent: Squash (CalleeIfcCL)
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `ic_squash` | `squashed_num: int, tid=0` | Squash all entries younger than `squashed_num`. Walks LQ and SQ. |
+
+### 1.5 IEWControl → LSQParent: Drain (CalleeIfcCL)
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `ic_drain` | `tid=0` | Drain request. Stops accepting new requests. |
+
+### 1.6 TLBI Controller → LSQParent: TLBI Invalidate (CalleeIfcCL)
+
+> **ADR 0021 update (2026-07-06) — C3 (TLBI):** TLBI scope is **full flush only** — `tlbi_inv(tid)` marks all in-flight entries for `tid` as stale (no addr-range filtering), matching gem5's `startStaleTranslationFlush` ([lsq_unit.cc:1264-1276](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L1264)). RISC-V SFENCE.VMA ranged flush is handled by the TLBI controller, which broadcasts full-flush `tlbi_inv` regardless of range. The parent does NOT scan LQ/SQ entries directly — per ADR 0021 decision 3 ("Sub-block owned"), it forwards `tlbi_inv(tid)` to **both** `lq_core.tlbi_inv(tid)` and `sq_store.tlbi_inv(tid)` via `up_once_tlbi_forward` (§3.6). Sub-blocks own the `has_stale_translation` flag, stale-scan logic, and eager re-translation (ADR 0021 decision 2 — actively scan each cycle, not lazy). The parent aggregates `tlbi_sync_comp` from both sub-blocks' `has_stale(tid)` methods (§1.15, §3.7). See LSQ_Block_Spec.md §1.9 for the authoritative interface definition.
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `tlbi_inv` | `tid: int` | Full-flush TLBI invalidation. Buffers to `pending_tlbi_inv[tid]`; `up_once_tlbi_forward` (§3.6) forwards to both `lq_core.tlbi_inv(tid)` and `sq_store.tlbi_inv(tid)`. Each sub-block's `@update_ff` sets `has_stale_translation=1` on entries for `tid` where `eff_addr_valid && !completed` (stale filter — ADR 0021 decision 5, matching gem5's `markAsStaleTranslation` filter at [lsq.cc:1142-1145](file:///home/cp/gem5/src/cpu/o3/lsq.cc#L1142)). |
+
+### 1.7 DTLBProbe → LSQParent: Translate Result (CalleeIfcCL)
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `translate_result` | `tag: int, paddr: int, fault: int, l1_hit: bool, l1_data: int` | DTLB translation + L1 probe result. Sets phys_addr on LQ/SQ entry via `set_phys_addr`. |
+
+### 1.8 LSQParent → WriteBack: Execute Response (CallerIfcCL)
+
+| Signal | Args | Description |
+|--------|------|-------------|
+| `lsq_execute_resp` | `(seqnum, data, fault)` | Load/store completion to WriteBack. |
+
+### 1.9 LSQParent → IEWControl: Violation Signal (CallerIfcCL)
+
+| Signal | Args | Description |
+|--------|------|-------------|
+| `violation_signal` | `(store_seq, store_pc, load_seq, load_pc)` | Memory-ordering violation detected. |
+
+### 1.10 LSQParent → IQ: Done Index (CallerIfcCL)
+
+| Signal | Args | Description |
+|--------|------|-------------|
+| `fu_or_lsq_done_idx` | `inst_list_idx: int` | instList entry release to IQ (§1.10). |
+
+### 1.11 LSQParent → IQ: Load Retry (CallerIfcCL)
+
+| Signal | Args | Description |
+|--------|------|-------------|
+| `load_retry` | `(seqnum,)` | D-Cache NAK — retry load (cache not blocked). |
+
+### 1.12 LSQParent → IQ: Load Block (CallerIfcCL)
+
+| Signal | Args | Description |
+|--------|------|-------------|
+| `load_block` | `(seqnum,)` | D-Cache NAK — cache blocked, stall until `cache_unblocked`. |
+
+### 1.13 LSQParent → IQ: Cache Unblocked (CallerIfcCL)
+
+| Signal | Args | Description |
+|--------|------|-------------|
+| `cache_unblocked` | `(tid,)` | Cache unblocked notification. |
+
+### 1.14 LSQParent → IEWControl: Squash Complete (CallerIfcCL)
+
+| Signal | Args | Description |
+|--------|------|-------------|
+| `squash_complete` | `tid: int` | Squash walk finished. |
+
+### 1.15 LSQParent → TLBI Controller: Sync Complete (CallerIfcCL)
+
+> **ADR 0021 update (2026-07-06) — C3 (TLBI):** the parent **aggregates** `tlbi_sync_comp` from both sub-blocks per ADR 0021 decision 6. It asserts `tlbi_sync_comp(tid)` in `up_once_tlbi_sync_aggregate` (§3.7) when **both** `lq_core.has_stale(tid)==False` AND `sq_store.has_stale(tid)==False` — i.e., neither sub-block has any remaining stale entries for `tid`. The `has_stale(tid)` method is a combinational query on each sub-block (returns True if any entry for `tid` has `has_stale_translation=1`). Until both report False, the TLBI controller holds the TLBI operation pending. See LSQ_Block_Spec.md §1.9.
+
+| Signal | Args | Description |
+|--------|------|-------------|
+| `tlbi_sync_comp` | `tid: int` | TLBI sync barrier completed. Asserted by `up_once_tlbi_sync_aggregate` (§3.7) when both sub-blocks report no stale entries for `tid` (aggregation of `lq_core.has_stale(tid)` AND `sq_store.has_stale(tid)`). |
+
+### 1.16 IEW Dispatch → LSQParent: Insert Load / Insert Store (CalleeIfcCL)
+
+> **ADR 0020 update (2026-07-06):** these dispatch-time insert interfaces were defined in the top-level spec (LSQ_Block_Spec.md §1.1) but missing from this sub-block spec. They are now added here. Per ADR 0020 decision 1, LQ/SQ entries are allocated at **instruction dispatch** (NOT at execute time). The execute-time `execute_load`/`execute_store` (§1.1/§1.2 above) receive the dispatch-allocated `lq_idx`/`sq_idx` echoed back from the DynInst and only trigger DTLB/D-Cache access — they do NOT allocate. The dispatch-time insert also performs StoreSet prediction (queries StoreSetCL sub-block, §2) and sets the `dependents` bit vector on the predicted-producer SQ entry (LSQ_Block_Spec.md §1.12).
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `insert_load` | `inst: DynInst, tid: int` | Allocate LQ entry at dispatch. Captures PC + seqnum + tid. Queries StoreSetCL `check_inst(pc)` for predicted producer; if predicted, sets `dependents[lq_idx]` on producer SQ entry + increments LQ `pending_producers`. Forwards to LQCoreCL `insert`. |
+| `insert_store` | `inst: DynInst, tid: int, is_atomic: bool, is_sc: bool` | Allocate SQ entry at dispatch. Captures PC + seqnum + tid + flags. Queries StoreSetCL `check_inst(pc)` for predicted producer. Forwards to SQStoreCL `insert`. Sets `non_spec=True` for atomics/load-acquire/store-release (§1.17). |
+
+### 1.17 Commit → LSQParent: Non-Speculative / Fence / Commit-Loads (CalleeIfcCL)
+
+> **ADR 0020 update (2026-07-06):** these Commit→LSQ direct CalleeIfcCL methods replace the prior IQ→MDU paths for non-speculative instruction readiness, barrier completion, and load commit. Per ADR 0020 decision 4, the LSQ owns non-speculative handling entirely — no IQ→MDU path. See LSQ_Block_Spec.md §1.3 and §1.13.
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `nonSpecInstReady` | `seqnum: int` | Commit signals that a non-speculative instruction (atomic / load-acquire / store-release) is ready to execute. Clears the `non_spec` stall on the matching SQ entry. Replaces IQ→MDU `nonSpecInstReady`. |
+| `fence_complete` | `seqnum: int` | Commit signals that a FENCE has reached commit. Removes `seqnum` from `loadBarrierSNs`/`storeBarrierSNs`, unblocking younger memory ops of matching type. FENCE does NOT allocate an LQ/SQ entry. Replaces MDU barrier SN set handling. |
+| `commit_loads` | `tid: int, youngest_seqnum: int` | Commit signals load retirement. Frees LQ head entries with `seqnum ≤ youngest_seqnum`. (Was already in the top-level spec §1.3; added here for completeness of the sub-block interface list.) |
+
+### 1.18 D-Cache → LSQParent: D-Cache Response (CalleeIfcCL)
+
+> **ADR 0021 update (2026-07-06) — C10 (Split/Unaligned):** the parent's `dcache_resp` CalleeIfcCL must route frag1 D-Cache responses (split/unaligned accesses) to the correct sub-block. Per ADR 0021 decision 4, the D-Cache response tag **reuses the DTLB tag scheme**: frag0 tag = `lq_idx` (loads) or `sq_idx + lq_size` (stores); frag1 tag = `lq_idx + (lq_size + sq_size)` (loads) or `sq_idx + lq_size + (lq_size + sq_size)` (stores). The parent's `up_once_dcache_resp_route` (§3.9) checks `tag >= (lq_size + sq_size)` to identify frag1 and routes accordingly. Sub-blocks handle response merging for split accesses — `completed=True` is set only when BOTH frag0 and frag1 responses are received; data is merged as `frag0_data | (frag1_data << (frag0_size * 8))` (ADR 0021 decision 5). Partial fault: one fragment may fault while the other succeeds (track `frag0_fault` / `frag1_fault` separately). See LSQ_Block_Spec.md §1.5 and §3.3 (split D-Cache response merging).
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `dcache_resp` | `tag: int, data: int, fault: int` | D-Cache load/store completion. Buffers to `pending_dcache_resp`; `up_once_dcache_resp_route` (§3.9) routes by tag: frag0 (`tag < lq_size + sq_size`) → `lq_core.dcache_resp` (load) or `sq_store.dcache_resp` (store) based on `tag < lq_size`; frag1 (`tag >= lq_size + sq_size`) → sub-block that owns the split entry (strip the frag1 offset `lq_size + sq_size` to recover the base tag, then route as frag0). Sub-blocks perform response merging for split accesses. |
+
+### 1.19 D-Cache Snoop → LSQParent: Snoop Invalidate (CalleeIfcCL)
+
+> **ADR 0021 update (2026-07-06) — C4 (Snoop ReExec):** the parent's `snoop_inv` CalleeIfcCL forwards to **`lq_core.snoop_inv(addr, is_resp)` only** — snoop ReExec is handled entirely inside LQCoreCL per ADR 0021 C4 decisions (clear `completed`, re-issue D-Cache with **existing** PA, **NO DTLB re-trigger** — snoop invalidates the cache line, not the translation; TSO force-squash all younger same-tid loads; LL/SC clear `state_reservation_valid[tid]` on `is_lr` match). SQStoreCL is NOT snooped (stores are not speculatively executed — they write back only at commit, so a snoop cannot stale a store's data). `is_resp` is informational only (distinguishes standalone snoop from ReadRespWithInvalidate piggyback; LQ scan logic is identical — ADR 0021 C4 decision 6). Committed loads are NOT scanned (already popped from LQ by `commit_loads` — ADR 0021 C4 decision 3). See LSQ_Block_Spec.md §1.7 for the authoritative interface definition.
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `snoop_inv` | `addr: int, is_resp: bool` | D-Cache snoop invalidation. Buffers to `pending_snoop`; `up_once_snoop_forward` (§3.8) forwards to `lq_core.snoop_inv(addr, is_resp)`. LQCoreCL handles ReExec internally (clear `completed`, re-issue D-Cache with existing PA, TSO force-squash, LL/SC clear). `snoop_resp` asserted same cycle. |
+
+---
+
+## 2. Internal State
+
+| Variable | Type | Description |
+|----------|------|-------------|
+| `state_lq_alloc` | int | Next LQ slot to allocate (round-robin) |
+| `state_sq_alloc` | int | Next SQ slot to allocate (round-robin) |
+| `state_squash_complete` | bool | Squash walk completed flag |
+| `state_draining` | bool | Drain in progress |
+| `state_drain_done` | bool | All entries drained |
+| `state_free_lq_entries` | int | Free LQ slot count |
+| `state_free_sq_entries` | int | Free SQ slot count |
+| `state_has_stores_to_wb` | bool | Stores pending writeback |
+
+### Pending Buffers (Layer 1 staging)
+
+> **ADR 0021 update (2026-07-06):** the parent buffers TLBI invalidation, snoop, and D-Cache response requests in `pending_*` buffers (Layer 1) before forwarding/routing to sub-blocks in `@update_once` (Layers 2–4). This follows the CL 5-layer pattern — CalleeIfcCL methods only buffer; sub-block calls happen in `@update_once`. See LSQ_Block_Spec.md §2.6 for the full pending-buffer list.
+
+| Buffer | Writer | Consumer/clearer | Purpose |
+|--------|--------|------------------|---------|
+| `pending_tlbi_inv[tid]` | `tlbi_inv` CalleeIfcCL (§1.6) | `up_once_tlbi_forward` (§3.6) | TLBI invalidation — forwarded to both `lq_core.tlbi_inv(tid)` and `sq_store.tlbi_inv(tid)` (ADR 0021 C3). |
+| `pending_snoop` | `snoop_inv` CalleeIfcCL (§1.19) | `up_once_snoop_forward` (§3.8) | D-Cache snoop — forwarded to `lq_core.snoop_inv(addr, is_resp)` (ADR 0021 C4). |
+| `pending_dcache_resp` | `dcache_resp` CalleeIfcCL (§1.18) | `up_once_dcache_resp_route` (§3.9) | D-Cache response — routed by tag to `lq_core.dcache_resp` / `sq_store.dcache_resp`; frag1 split responses identified by `tag >= (lq_size + sq_size)` (ADR 0021 C10). |
+
+### Sub-Block Instances
+
+| Instance | Type | Description |
+|----------|------|-------------|
+| `s.dtlb_probe` | DTLBProbeCL | DTLB translation + VIPT L1 probe |
+| `s.sq_store` | SQStoreCL | SQ entries + forwarding CAM + store buffer |
+| `s.lq_core` | LQCoreCL | LQ entries + violation detector |
+| `s.store_set` | StoreSetCL | StoreSet predictor (SSIT/LFST/storeList/clear-counter) |
+
+> **ADR 0020 update (2026-07-06):** `s.store_set` (StoreSetCL) is a **NEW 4th sub-block** added by ADR 0020 decision 2. It is LSQ-private (no external consumers). The prior 3-component decomposition (DTLBProbeCL/SQStoreCL/LQCoreCL) is superseded by the 4-component decomposition — see "LSQ 4-component decomposition" in CONTEXT.md (LSQ Round 8) and LSQ_Block_Spec.md §1.11. Full sub-block spec: [StoreSetCL_SubBlock_Spec.md](StoreSetCL_SubBlock_Spec.md).
+
+### Cross-Component Wiring
+
+| Connection | Direction | Purpose |
+|------------|-----------|---------|
+| `lq_core.forward_query //= sq_store.forward_query` | LQ → SQ | Load queries store forwarding |
+| `sq_store.violation_check //= lq_core.violation_check` | SQ → LQ | Store triggers violation scan |
+| `dtlb_probe.translate_result //= translate_result` | DTLB → Parent | Translation completion to parent |
+| `store_set.check_inst //= parent.storeset_query` | Parent → StoreSet | Dispatch-time StoreSet prediction (called from `insert_load`/`insert_store`, §1.16). Combinational SSIT+LFST lookup returning `(valid, producer_seqnum)`. |
+| `lq_core.storeset_violation //= store_set.violation` | LQ → StoreSet | LQCoreCL trains StoreSet on violation detection (ADR 0017 — direct LSQ→predictor training; the prior `mdu_violation` port is renamed/repurposed as `storeset_violation` internal to the LSQ). Called with `(store_pc, load_pc)`. |
+| `store_set.squash //= parent.storeset_squash` | Parent → StoreSet | On LSQ squash, parent calls `squash(squashed_num, tid)` to invalidate LFST entries for squashed stores. |
+| `lq_core.translate_req //= dtlb_probe.translate_req` | LQ → DTLB | **NEW (ADR 0021 C3):** LQCoreCL re-translation CallerIfcCL for stale entries. Sub-block's `@update_once` scans for `has_stale_translation=1` entries and calls `translate_req(tag, vaddr, tid)` with the entry's stored `vaddr`. Wired directly to `dtlb_probe.translate_req` (bypasses parent). |
+| `sq_store.translate_req //= dtlb_probe.translate_req` | SQ → DTLB | **NEW (ADR 0021 C3):** SQStoreCL re-translation CallerIfcCL for stale entries. Same pattern as `lq_core.translate_req` above. |
+| `parent → lq_core.tlbi_inv(tid)` / `sq_store.tlbi_inv(tid)` | Parent → LQ/SQ | **NEW (ADR 0021 C3):** Parent forwards `tlbi_inv(tid)` to both sub-blocks via `up_once_tlbi_forward` (§3.6). Sub-blocks own `has_stale_translation` flag + stale-scan + re-translation. |
+| `parent → lq_core.snoop_inv(addr, is_resp)` | Parent → LQ | **NEW (ADR 0021 C4):** Parent forwards `snoop_inv(addr, is_resp)` to LQCoreCL only via `up_once_snoop_forward` (§3.8). LQCoreCL handles ReExec internally (NO DTLB re-trigger). SQStoreCL is NOT snooped. |
+| `parent → lq_core.dcache_resp` / `sq_store.dcache_resp` | Parent → LQ/SQ | **NEW (ADR 0021 C10):** Parent routes `dcache_resp(tag, data, fault)` by tag via `up_once_dcache_resp_route` (§3.9). frag1 split responses (`tag >= lq_size + sq_size`) routed to the sub-block owning the split entry. |
+
+> **ADR 0020 update (2026-07-06):** the last 3 wiring rows above (`store_set.check_inst`, `lq_core.storeset_violation`, `store_set.squash`) are **NEW** wiring added by ADR 0020. StoreSetCL is queried at `insert_load`/`insert_store` (combinational `check_inst(pc)`), trained by LQCoreCL on violation (ADR 0017, direct — no IQ→MemDepUnit hop), and squashed internally on LSQ squash. The bidirectional `forward_query`/`violation_check` between SQStoreCL and LQCoreCL is unchanged (ADR 0020 "Preserved").
+
+> **ADR 0021 update (2026-07-06):** the 5 wiring rows above (`lq_core.translate_req`, `sq_store.translate_req`, `parent → lq_core/sq_store.tlbi_inv`, `parent → lq_core.snoop_inv`, `parent → lq_core/sq_store.dcache_resp`) are **NEW** wiring added by ADR 0021. Per ADR 0021 decision 4 ("Sub-block drives re-translation"), each sub-block gets its own `translate_req` CallerIfcCL for re-translation (TLBI stale), wired directly to `dtlb_probe.translate_req`. The parent keeps `parent_translate_req` for **initial** translation only (called from `execute_load`/`execute_store`, §3.1/§3.2) — this avoids re-translation going through the parent's `up_process` and keeps the sub-block's stale-entry lifecycle self-contained. The parent's role for TLBI/snoop/dcache_resp is purely forwarding/routing (no LQ/SQ array access).
+
+---
+
+## 3. Functionalities
+
+### 3.1 `execute_load(seqnum, vaddr, size, tid)` — Load Issue
+
+1. Allocate LQ slot: `tag = state_lq_alloc`
+2. Insert into LQ: `parent_lq_insert(seqnum, size, sq_head=state_sq_alloc)`
+3. Request DTLB translation: `parent_translate_req(tag, vaddr, tid, is_load=True)`
+4. Advance LQ alloc pointer
+
+> **ADR 0021 update (2026-07-06):** `parent_translate_req` is for **initial translation only** (when the VA is first issued to the LSQ at execute time). Sub-blocks have their own `translate_req` CallerIfcCL for **re-translation** (TLBI stale entries, ADR 0021 C3), wired directly to `dtlb_probe.translate_req` (§2 Cross-Component Wiring). This avoids re-translation going through the parent's `up_process` and keeps the sub-block's stale-entry lifecycle self-contained.
+
+### 3.2 `execute_store(seqnum, vaddr, size, data, tid)` — Store Issue
+
+1. Allocate SQ slot: `tag = state_sq_alloc`
+2. Insert into SQ: `parent_sq_insert(seqnum, size, sq_head=0)`
+3. Request DTLB translation: `parent_translate_req(tag, vaddr, tid, is_load=False)`
+4. Advance SQ alloc pointer
+
+### 3.3 `translate_result(tag, paddr, fault, l1_hit, l1_data)` — DTLB Completion
+
+1. If `tag < LQSize`: call `parent_lq_set_phys_addr(tag, paddr)` (load)
+2. Else: call `parent_sq_set_phys_addr(tag - LQSize, paddr)` (store)
+3. If `fault != 0`: handle translation fault
+
+### 3.4 `ic_squash(squashed_num, tid)` — Squash
+
+1. Walk LQ tail→head: mark entries with `seqnum > squashed_num` as invalid
+2. Walk SQ tail→head: mark entries with `seqnum > squashed_num` as invalid (only if `canWB==0`)
+3. Clear LR/SC reservation
+4. Assert `squash_complete` for one cycle
+
+### 3.5 `ic_drain(tid)` — Drain
+
+1. Set `state_draining = True`
+2. Stop accepting new `execute_load`/`execute_store`
+3. When all LQ/SQ entries empty: set `state_drain_done = True`
+
+### 3.6 `tlbi_inv(tid)` — TLBI Invalidate (forward via `up_once_tlbi_forward`)
+
+> **ADR 0021 update (2026-07-06) — C3 (TLBI):** the parent does NOT scan LQ/SQ entries directly. Per ADR 0021 decision 3 ("Sub-block owned"), the parent's role is purely forwarding — it forwards `tlbi_inv(tid)` to **both** sub-blocks. Sub-blocks own the `has_stale_translation` flag, stale-scan logic, and eager re-translation (decision 2 — actively scan each cycle, not lazy/on-next-access). The stale flag is cleared only after the D-Cache response arrives (full re-execution: DTLB → D-Cache → clear), matching gem5's `_hasStaleTranslation = false` in `recvTimingResp` ([lsq.cc:1174](file:///home/cp/gem5/src/cpu/o3/lsq.cc#L1174)).
+
+**Trigger:** `tlbi_inv(tid)` CalleeIfcCL from TLBI controller (§1.6); buffers to `pending_tlbi_inv[tid]`.
+
+**Pseudo-code:**
+```
+# Layer 1 — CalleeIfcCL method (buffers only)
+def tlbi_inv(tid):
+    pending_tlbi_inv[tid] = tid
+
+# Layer 2-4 — @update_once (forward to both sub-blocks)
+def up_once_tlbi_forward():
+    for tid in range(num_threads):
+        if pending_tlbi_inv[tid] is not None:
+            lq_core.tlbi_inv(tid)        # CalleeIfcCL → LQCoreCL
+            sq_store.tlbi_inv(tid)       # CalleeIfcCL → SQStoreCL
+            pending_tlbi_inv[tid] = None
+```
+
+**Sub-block behavior (LQCoreCL/SQStoreCL):** each sub-block's `@update_ff` sets `has_stale_translation=1` on entries for `tid` where `eff_addr_valid=1 && !completed=1` (stale filter — ADR 0021 decision 5). Each sub-block's `@update_once` scans for stale entries and calls `translate_req(tag, vaddr, tid)` (wired directly to `dtlb_probe.translate_req`, §2 Cross-Component Wiring) for eager re-translation. The stale flag is cleared only after the D-Cache response arrives.
+
+> **Prerequisite (ADR 0021):** LQ/SQ entries must store `vaddr` (currently missing — `vaddr` was only used at execute time, not persisted). Re-translation requires the original `vaddr` to re-issue DTLB. See LSQ_Block_Spec.md §2.1/§2.2.
+
+### 3.7 `up_once_tlbi_sync_aggregate` — TLBI Sync Barrier Aggregation
+
+> **ADR 0021 update (2026-07-06) — C3 (TLBI):** the parent aggregates `tlbi_sync_comp` from both sub-blocks per ADR 0021 decision 6. It polls each sub-block's `has_stale(tid)` method (combinational query) and asserts `tlbi_sync_comp(tid)` when both report False — i.e., no stale entries remain for `tid` (all re-translated and D-Cache-responded, or invalidated by squash). Until then, the TLBI controller holds the TLBI operation pending.
+
+**Pseudo-code:**
+```
+# Layer 2-4 — @update_once (aggregate + assert CallerIfcCL)
+def up_once_tlbi_sync_aggregate():
+    for tid in range(num_threads):
+        if not lq_core.has_stale(tid) and not sq_store.has_stale(tid):
+            tlbi_sync_comp(tid)         # CallerIfcCL → TLBI controller
+```
+
+**`has_stale(tid)` method (sub-block):** combinational query returning True if any entry for `tid` has `has_stale_translation=1`. Polled by the parent each cycle.
+
+### 3.8 `snoop_inv(addr, is_resp)` — Snoop Forward (via `up_once_snoop_forward`)
+
+> **ADR 0021 update (2026-07-06) — C4 (Snoop ReExec):** the parent forwards `snoop_inv(addr, is_resp)` to **`lq_core.snoop_inv(addr, is_resp)` only**. LQCoreCL handles ReExec internally per ADR 0021 C4 decisions: clear `completed`, re-issue `dcache_load_pa_req` with the **existing** PA (NO DTLB re-trigger — snoop invalidates the cache line, not the translation; exception: DVM/TLBI operations that invalidate translations DO require DTLB re-trigger — that's C3, not normal snoop). Under TSO: force-squash all younger same-tid loads (clear `completed`, re-issue D-Cache). LL/SC: clear `state_reservation_valid[tid]` on `is_lr` match. Committed loads are NOT scanned (already popped from LQ by `commit_loads` — ADR 0021 C4 decision 3). SQStoreCL is NOT snooped (stores write back only at commit). `is_resp` is informational only (ADR 0021 C4 decision 6). See LSQ_Block_Spec.md §1.7.
+
+**Trigger:** `snoop_inv(addr, is_resp)` CalleeIfcCL from D-Cache (§1.19); buffers to `pending_snoop`.
+
+**Pseudo-code:**
+```
+# Layer 1 — CalleeIfcCL method (buffers only)
+def snoop_inv(addr, is_resp):
+    pending_snoop = (addr, is_resp)
+
+# Layer 2-4 — @update_once (forward to LQCoreCL only)
+def up_once_snoop_forward():
+    if pending_snoop is not None:
+        (addr, is_resp) = pending_snoop
+        lq_core.snoop_inv(addr, is_resp)   # CalleeIfcCL → LQCoreCL
+        snoop_resp()                        # CallerIfcCL → D-Cache (same cycle)
+        pending_snoop = None
+```
+
+**Sub-block behavior (LQCoreCL):** scans in-flight LQ entries (combinational) against the cache-block-aligned address. On match: clear `completed`, re-issue D-Cache with existing PA, set `possible_load_violation`. Under TSO: `force_squash=True` for the rest of the iteration — all younger same-tid loads get ReExec'd. LL/SC: clear `state_reservation_valid[tid]` on `is_lr` match.
+
+### 3.9 `up_once_dcache_resp_route` — D-Cache Response Routing
+
+> **ADR 0021 update (2026-07-06) — C10 (Split/Unaligned):** the parent routes `dcache_resp(tag, data, fault)` to the correct sub-block based on the tag. Per ADR 0021 decision 4, the D-Cache response tag **reuses the DTLB tag scheme**: frag0 tag = `lq_idx` (loads) or `sq_idx + lq_size` (stores); frag1 tag = `lq_idx + (lq_size + sq_size)` (loads) or `sq_idx + lq_size + (lq_size + sq_size)` (stores). The parent checks `tag >= (lq_size + sq_size)` to identify frag1 (split/unaligned) responses and routes accordingly. Sub-blocks handle response merging — `completed=True` is set only when BOTH frag0 and frag1 responses are received; data merged as `frag0_data | (frag1_data << (frag0_size * 8))` (ADR 0021 decision 5). See LSQ_Block_Spec.md §1.5 and §3.3.
+
+**Trigger:** `dcache_resp(tag, data, fault)` CalleeIfcCL from D-Cache (§1.18); buffers to `pending_dcache_resp`.
+
+**Pseudo-code:**
+```
+# Layer 1 — CalleeIfcCL method (buffers only)
+def dcache_resp(tag, data, fault):
+    pending_dcache_resp.push((tag, data, fault))
+
+# Layer 2-4 — @update_once (route by tag)
+def up_once_dcache_resp_route():
+    for (tag, data, fault) in pending_dcache_resp.drain():
+        if tag >= (lq_size + sq_size):
+            # frag1 split response — strip frag1 offset to recover base tag
+            base_tag = tag - (lq_size + sq_size)
+        else:
+            # frag0 (normal or frag0 of split)
+            base_tag = tag
+
+        if base_tag < lq_size:
+            # Load response → LQCoreCL
+            lq_core.dcache_resp(tag, data, fault)   # pass original tag (sub-block
+                                                    # uses frag1 bit for merge logic)
+        else:
+            # Store response → SQStoreCL
+            sq_store.dcache_resp(tag, data, fault)
+```
+
+**Sub-block behavior (LQCoreCL/SQStoreCL):** for split accesses, the sub-block tracks `frag0_valid`/`frag1_valid`/`frag0_data`/`frag1_data`/`frag0_fault`/`frag1_fault` on the entry's `split` field (LSQ_Block_Spec.md §2.1/§2.2). When both fragments received: merge data, set `completed=True`, send `execute_resp`. Partial fault: if either fragment faulted, report the fault (frag0_fault has priority — lower address).
+
+### 3.10 Status Computation
+
+- `state_drain_done`: all LQ/SQ entries empty AND no stores in flight
+- `state_free_lq_entries`: `LQSize - state_lq_count`
+- `state_free_sq_entries`: `SQSize - state_sq_count`
+- `state_has_stores_to_wb`: any SQ entry with `canWB=True` and `committed=False`
+
+---
+
+## 4. Timing
+
+| Operation | Latency |
+|-----------|---------|
+| `execute_load` | 1 cycle (dispatch + DTLB req) |
+| `execute_store` | 1 cycle (dispatch + DTLB req) |
+| `translate_result` | 1 cycle (DTLB response → set_phys_addr) |
+| `ic_squash` | 1 cycle per SquashWidth entries |
+| `ic_drain` | Variable (until all entries drained) |
+| `tlbi_inv` → `up_once_tlbi_forward` | 1 cycle (buffer) + 1 cycle (forward to both sub-blocks) — ADR 0021 C3 |
+| `up_once_tlbi_sync_aggregate` | 1 cycle (poll `has_stale` on both sub-blocks, assert `tlbi_sync_comp`) — ADR 0021 C3 |
+| `snoop_inv` → `up_once_snoop_forward` | 1 cycle (buffer) + 0 cycles (forward combinational, `snoop_resp` same cycle) — ADR 0021 C4 |
+| `dcache_resp` → `up_once_dcache_resp_route` | 1 cycle (buffer) + 1 cycle (route by tag to sub-block) — ADR 0021 C10 |
+
+---
+
+## 5. Simplifications (TODO)
+
+> **ADR 0020 update (2026-07-06):** the simplifications below are **superseded** where noted — these areas are now in-scope per the ADR 0020 hard constraints. The original notes are retained for history.
+>
+> - **"Single-thread (MaxThreads=1)" — SUPERSEDED.** Multi-thread support is now in-scope per the ADR 0020 hard constraints (the LSQ must support `MaxThreads` threads with per-thread LQ/SQ, barrier SN sets, and squash boundaries). The `tid` argument on `insert_load`/`insert_store`/`commit_loads`/`nonSpecInstReady`/`fence_complete`/`ic_squash`/`ic_drain` (§1.16/§1.17/§1.3/§1.4/§1.5) reflects this.
+> - **"No store-set training forwarding to MemDepUnit" — SUPERSEDED.** ADR 0020 adds StoreSetCL as a 4th LSQ sub-block (§2 Sub-Block Instances); StoreSet training is now direct LSQ→StoreSetCL (ADR 0017), with no MemDepUnit hop and no forwarding to an external MDU.
+> - **Split/unaligned, SC, barrier, TLBI — IN SCOPE.** These are now in-scope per the hard constraints (split/unaligned per ADR 0005, SC/AMO per LSQ_Block_Spec.md §3.9, FENCE barrier per §1.13/§3.12, TLBI per ADR 0013/§1.6). Any prior "skip" notes for these features (present in the SQStoreCL/LQCoreCL sub-block specs) are likewise superseded.
+> - The remaining notes ("No per-thread LQ/SQ partitioning", "No per-port arrays") remain as TODO simplifications.
+
+> **ADR 0021 update (2026-07-06):** the three CRITICAL gaps resolved by ADR 0021 are now fully specified in this sub-block spec:
+> - **C3 (TLBI)** — `tlbi_inv(tid)` CalleeIfcCL (§1.6) + `up_once_tlbi_forward` (§3.6) + `up_once_tlbi_sync_aggregate` (§3.7) + `tlbi_sync_comp` CallerIfcCL aggregation (§1.15). Full-flush, eager re-translation, sub-block owned.
+> - **C4 (Snoop ReExec)** — `snoop_inv(addr, is_resp)` CalleeIfcCL (§1.19) + `up_once_snoop_forward` (§3.8). LQCoreCL handles ReExec internally (NO DTLB re-trigger, TSO force-squash, LL/SC clear).
+> - **C10 (Split/Unaligned)** — `dcache_resp(tag, data, fault)` CalleeIfcCL (§1.18) + `up_once_dcache_resp_route` (§3.9). Frag1 routing via `tag >= (lq_size + sq_size)`, response merging in sub-blocks.
+>
+> The prior "Split/unaligned, SC, barrier, TLBI — IN SCOPE" note above is now **fully resolved** — the parent-side wiring, forwarding, and routing logic is defined here; the sub-block-side handling (stale scan, ReExec, response merging) is defined in [LQCoreCL_SubBlock_Spec.md](LQCoreCL_SubBlock_Spec.md) and [SQStoreCL_SubBlock_Spec.md](SQStoreCL_SubBlock_Spec.md) per ADR 0021.
+
+- Single-thread (MaxThreads=1)
+- No per-thread LQ/SQ partitioning
+- No store-set training forwarding to MemDepUnit
+- No per-port arrays (LoadPorts/StorePorts — single-entry pending)

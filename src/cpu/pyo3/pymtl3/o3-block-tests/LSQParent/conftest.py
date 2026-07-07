@@ -1,0 +1,51 @@
+import os, sys, types
+import pymtl3
+_o3_dir = os.path.join(os.path.dirname(__file__), "..", "..")
+_o3_dir = os.path.abspath(_o3_dir)
+if _o3_dir not in sys.path: sys.path.insert(0, _o3_dir)
+_o3_module = types.ModuleType("o3")
+_o3_module.__path__ = [os.path.join(_o3_dir, "o3")]
+_o3_module.__package__ = "o3"
+sys.modules["o3"] = _o3_module
+_o3_interfaces = types.ModuleType("o3.interfaces")
+_o3_interfaces.__path__ = [os.path.join(_o3_dir, "o3", "interfaces")]
+_o3_interfaces.__package__ = "o3.interfaces"
+sys.modules["o3.interfaces"] = _o3_interfaces
+import pytest
+from pymtl3 import DefaultPassGroup
+@pytest.fixture(autouse=True)
+def reset_pymtl3_test_state():
+    from pymtl3.dsl.Component import Component
+    Component.reset_test_state()
+def make_lsq_parent(**kwargs):
+    from o3.lsq_parent_cl import LSQParentCL
+    defaults = {}
+    defaults.update(kwargs)
+    dut = LSQParentCL(**defaults)
+    dut.apply(DefaultPassGroup())
+    dut.sim_reset()
+    # C8: Default no-op mocks for external CallerIfcCLs that are not yet
+    # wired to the parent's external ports. These are sub-block outputs
+    # going to external DTLB/D-Cache/IEWControl. Tests that verify specific
+    # outputs override these mocks.
+    dut.dcache_load_pa_req.method = lambda *a, **k: None
+    dut.dcache_store_pa_req.method = lambda *a, **k: None
+    dut.dtlb_probe.dtlb_req.method = lambda *a, **k: None
+    dut.dtlb_probe.dcache_va_probe_req.method = lambda *a, **k: None
+    dut.dtlb_probe.dcache_va_probe_pa.method = lambda *a, **k: None
+    dut.lq_core.violation_signal.method = lambda *a, **k: None
+    # G4/G7: Mock sub-block CallerIfcCLs that tests may need
+    dut.lq_core.forward_query.method = lambda *a, **k: (False, False, 0, 0)
+    if hasattr(dut.lq_core, "translate_req"):
+        dut.lq_core.translate_req.method = lambda *a, **k: None
+    if hasattr(dut.sq_store, "translate_req"):
+        dut.sq_store.translate_req.method = lambda *a, **k: None
+    if hasattr(dut.sq_store, "violation_check"):
+        dut.sq_store.violation_check.method = lambda *a, **k: None
+    # Parent-driven external CallerIfcCLs (fired by parent's up_process)
+    dut.violation_signal.method = lambda *a, **k: None
+    dut.mdu_violation.method = lambda *a, **k: None
+    dut.squash_complete.method = lambda *a, **k: None
+    if hasattr(dut.lq_core, "reschedule_to_iq"):
+        dut.lq_core.reschedule_to_iq.method = lambda *a, **k: None
+    return dut

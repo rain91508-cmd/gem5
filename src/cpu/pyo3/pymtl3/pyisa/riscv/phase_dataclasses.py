@@ -536,7 +536,22 @@ class CsrResult:
 # --- System ---
 @dataclass
 class SystemPrivResult:
+    """Result for SYSTEM_PRIV instructions (ECALL/MRET/SRET/WFI).
+
+    pyisa ADR 0002 refinement (2026-07-05):
+      trap_detect/trap_type/trap_cause are DEPRECATED — kept as fields so
+      the generated decoder code (isa_header.py) does not break, but
+      _extract_system_priv IGNORES them. Unconditional trap TYPE comes from
+      op_class (read by Commit directly from the Instruction object).
+      Operand-dependent faults (illegal SRET from U-mode) are returned as
+      fault_detect/fault_type.
+
+      TODO (future pyisa round): update standard.isa template to stop
+      generating trap_* assignments, then regenerate isa_header.py, then
+      remove these deprecated fields entirely.
+    """
     new_npc: int = 0
+    # DEPRECATED — kept for generated-code compatibility; extractors ignore.
     trap_detect: bool = False
     trap_type: int = 0
     trap_cause: int = 0
@@ -625,16 +640,23 @@ class VecLsuStubResult:
 @dataclass
 class ExtractedResult:
     """Flat, arrayed format consumed by FUPool/fu_complete.
-    
+
     Each category's extractor populates the relevant fields.
     Unused fields remain at their defaults.
+
+    pyisa ADR 0002 refinement (2026-07-05):
+      - trap_detect/trap_type/trap_cause REMOVED (replaced by fault_detect +
+        op_class for unconditional trap TYPE read by Commit).
+      - branch_mispredict ADDED (FUPool Branch cluster compares actual vs.
+        predicted target from Instruction object metadata).
+      - store_data ADDED (LSU store compute produces store_data alongside
+        eff_addr; LSQ consumes it for the actual mem_write).
     """
-    dest_vals: list = field(default_factory=lambda: [0] * 4)  # MaxDestRegs
+    dest_vals: list = field(default_factory=lambda: [0] * 2)  # MaxDestRegs
     eff_addr: int = 0
+    store_data: int = 0
     branch_taken: bool = False
+    branch_mispredict: bool = False
     actual_target: int = 0
     fault_detect: bool = False
     fault_type: int = 0
-    trap_detect: bool = False
-    trap_type: int = 0
-    trap_cause: int = 0

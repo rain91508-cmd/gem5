@@ -1,0 +1,223 @@
+"""DTLBProbeCL — DTLB translation + VIPT speculative L1 probe sub-block.
+
+Spec reference: DTLBProbeCL_SubBlock_Spec.md
+ADR 0015: VIPT speculative L1 load with parallel DTLB translation.
+
+Manages in-flight DTLB translations and speculative L1 D-Cache probes.
+Sends VA to DTLB and L1 in parallel; routes PA for L1 tag comparison
+when DTLB responds. Returns translation + L1 hit/miss result to parent.
+
+5-Layer Design Pattern:
+  Layer 1: translate_req/dtlb_resp/dcache_va_probe_resp CalleeIfcCL → pending_*
+  Layer 2-4: @update_once processes pending, fires CallerIfcCL outputs
+  Layer 5: @update_ff commits state, clears pending
+"""
+
+import os, sys
+
+_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
+if _pymtl3_dir not in sys.path:
+    sys.path.insert(0, _pymtl3_dir)
+
+from pymtl3 import (
+    CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
+)
+from .params import O3Params as P
+
+
+class DTLBProbeCL(Component):
+    """DTLB + VIPT L1 probe sub-block (Spec: DTLBProbeCL_SubBlock_Spec.md)."""
+
+    def construct(s, cfg_lq_size=P.LQSize, cfg_sq_size=P.SQSize,
+                  cfg_max_threads=P.MaxThreads):
+        s.cfg_lq_size = cfg_lq_size
+        s.cfg_sq_size = cfg_sq_size
+        s.cfg_max_threads = cfg_max_threads
+        # Tag space is global (cfg_lq_size + cfg_sq_size) — already accommodates
+        # MaxThreads since LQ/SQ arrays are per-thread partitioned shared arrays
+        # (Spec §2.1). Tags encode global indices; tid stored per in-flight entry.
+        # ADR 0005: tag space doubled to accommodate split/unaligned fragment-1
+        # translations. Frag0 uses tag in [0, cfg_lq_size + cfg_sq_size);
+        # Frag1 uses tag in [cfg_lq_size + cfg_sq_size, 2*(cfg_lq_size + cfg_sq_size)).
+        s.cfg_max_tags = 2 * (cfg_lq_size + cfg_sq_size)
+
+        # cl_check: const_func
+        def _make_in_flight():
+            result = [None] * s.cfg_max_tags
+            for i in range(s.cfg_max_tags):
+                result[i] = {"active": False, "vaddr": 0, "tid": 0,
+                             "is_load": True, "l1_probed": False,
+                             "l1_hit": False, "l1_data": 0,
+                             "paddr": 0, "fault": 0, "dtlb_done": False,
+                             "result_sent": False, "l1_cancelled": False}
+            return result
+
+        s.state_in_flight = _make_in_flight()
+
+        # Pending request flags (Layer 1 → @update_once)
+        s.pending_translate_req = False
+        s.pending_translate_tag = 0
+        s.pending_translate_vaddr = 0
+        s.pending_translate_tid = 0
+        s.pending_translate_is_load = True
+
+        s.pending_dtlb_resp = False
+        s.pending_dtlb_tag = 0
+        s.pending_dtlb_paddr = 0
+        s.pending_dtlb_fault = 0
+        s.pending_dtlb_miss = False
+
+        s.pending_l1_resp = False
+        s.pending_l1_tag = 0
+        s.pending_l1_hit = False
+        s.pending_l1_data = 0
+
+        # CallerIfcCL outputs
+        s.dtlb_req = CallerIfcCL()
+        s.dcache_va_probe_req = CallerIfcCL()
+        s.dcache_va_probe_pa = CallerIfcCL()
+        s.translate_result = CallerIfcCL()
+
+        # Layer 1: translate_req CalleeIfcCL
+        def _translate_req_method():
+            def method(tag, vaddr, tid, is_load):
+                s.pending_translate_req = True
+                s.pending_translate_tag = tag
+                s.pending_translate_vaddr = vaddr
+                s.pending_translate_tid = tid
+                s.pending_translate_is_load = is_load
+            return method
+
+        s.translate_req = CalleeIfcCL(method=_translate_req_method(), rdy=lambda: True)
+
+        # Layer 1: dtlb_resp CalleeIfcCL
+        def _dtlb_resp_method():
+            def method(tag, paddr, fault, miss):
+                s.pending_dtlb_resp = True
+                s.pending_dtlb_tag = tag
+                s.pending_dtlb_paddr = paddr
+                s.pending_dtlb_fault = fault
+                s.pending_dtlb_miss = miss
+            return method
+
+        s.dtlb_resp = CalleeIfcCL(method=_dtlb_resp_method(), rdy=lambda: True)
+
+        # Layer 1: dcache_va_probe_resp CalleeIfcCL
+        def _l1_resp_method():
+            def method(tag, hit, data):
+                s.pending_l1_resp = True
+                s.pending_l1_tag = tag
+                s.pending_l1_hit = hit
+                s.pending_l1_data = data
+            return method
+
+        s.dcache_va_probe_resp = CalleeIfcCL(method=_l1_resp_method(), rdy=lambda: True)
+
+        # Layer 2-4: @update_once — process pending requests
+        @update_once
+        def up_process():
+            # Process translate_req: send DTLB + L1 probe
+            if s.pending_translate_req:
+                tag = s.pending_translate_tag
+                entry = s.state_in_flight[tag]
+                entry["active"] = True
+                entry["vaddr"] = s.pending_translate_vaddr
+                entry["tid"] = s.pending_translate_tid
+                entry["is_load"] = s.pending_translate_is_load
+                entry["l1_probed"] = False
+                entry["l1_hit"] = False
+                entry["dtlb_done"] = False
+                entry["result_sent"] = False
+                entry["l1_cancelled"] = False  # reset for tag reuse (ADR 0015)
+
+                # Send DTLB request
+                s.dtlb_req(tag, s.pending_translate_vaddr, s.pending_translate_tid, s.pending_translate_is_load)
+                # Send speculative L1 probe
+                s.dcache_va_probe_req(tag, s.pending_translate_vaddr)
+                entry["l1_probed"] = True
+                s.pending_translate_req = False
+
+            # Process DTLB response
+            if s.pending_dtlb_resp:
+                tag = s.pending_dtlb_tag
+                entry = s.state_in_flight[tag]
+                if not entry["active"]:
+                    s.pending_dtlb_resp = False
+                else:
+                    entry["paddr"] = s.pending_dtlb_paddr
+                    entry["fault"] = s.pending_dtlb_fault
+                    if not s.pending_dtlb_miss:
+                        entry["dtlb_done"] = True
+                        # If fault, send result immediately
+                        if s.pending_dtlb_fault != 0:
+                            entry["l1_cancelled"] = True
+                            s.translate_result(tag, 0, s.pending_dtlb_fault, False, 0)
+                            entry["result_sent"] = True
+                        elif entry["l1_cancelled"]:
+                            # DTLB miss recovery (spec §3.4): speculative L1
+                            # probe was cancelled — send translate_result
+                            # with l1_hit=False immediately; parent re-issues
+                            # via dcache_load_pa_req.  Do NOT send
+                            # dcache_va_probe_pa (probe no longer valid).
+                            s.translate_result(tag, s.pending_dtlb_paddr,
+                                               0, False, 0)
+                            entry["result_sent"] = True
+                        else:
+                            # Normal DTLB hit: send PA for L1 tag comparison
+                            s.dcache_va_probe_pa(tag, s.pending_dtlb_paddr)
+                    else:
+                        # DTLB miss: cancel L1 probe (ADR 0015)
+                        entry["l1_cancelled"] = True
+                s.pending_dtlb_resp = False
+
+            # Process L1 probe response
+            if s.pending_l1_resp:
+                tag = s.pending_l1_tag
+                entry = s.state_in_flight[tag]
+                if not entry["active"]:
+                    s.pending_l1_resp = False
+                elif entry["l1_cancelled"]:
+                    # Speculative probe was cancelled (DTLB miss/fault) —
+                    # ignore the late L1 response (ADR 0015, spec §3.4).
+                    s.pending_l1_resp = False
+                else:
+                    entry["l1_hit"] = s.pending_l1_hit
+                    entry["l1_data"] = s.pending_l1_data
+                    # If DTLB done and result not sent, send result
+                    if entry["dtlb_done"] and not entry["result_sent"]:
+                        s.translate_result(tag, entry["paddr"], entry["fault"],
+                                           s.pending_l1_hit, s.pending_l1_data)
+                        entry["result_sent"] = True
+                s.pending_l1_resp = False
+
+        s.up_process = up_process
+
+        # Layer 5: @update_ff — clear completed entries
+        @update_ff
+        def up_clear():
+            if s.reset:
+                s.state_in_flight = _make_in_flight()
+                s.pending_translate_req = False
+                s.pending_translate_tag = 0
+                s.pending_translate_vaddr = 0
+                s.pending_translate_tid = 0
+                s.pending_translate_is_load = True
+                s.pending_dtlb_resp = False
+                s.pending_dtlb_tag = 0
+                s.pending_dtlb_paddr = 0
+                s.pending_dtlb_fault = 0
+                s.pending_dtlb_miss = False
+                s.pending_l1_resp = False
+                s.pending_l1_tag = 0
+                s.pending_l1_hit = False
+                s.pending_l1_data = 0
+            else:
+                for i in range(s.cfg_max_tags):
+                    if s.state_in_flight[i]["result_sent"]:
+                        s.state_in_flight[i]["active"] = False
+                        s.state_in_flight[i]["result_sent"] = False
+
+        s.up_clear = up_clear
+
+    def line_trace(s):
+        return "DTLBProbeCL"

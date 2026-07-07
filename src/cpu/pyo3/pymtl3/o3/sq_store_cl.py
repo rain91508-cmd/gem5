@@ -1,0 +1,946 @@
+"""SQStoreCL — Store Queue + forwarding CAM + store buffer sub-block.
+
+Spec reference: LSQ_Block_Spec.md §2.2 (SQ entries), §2.4 (forwarding CAM),
+§3.4 (store execute + violation), §3.5 (store commit-writeback)
+
+Owns: SQ entry array, forwarding CAM (forward_query CalleeIfcCL called by LQ),
+store buffer, commit-writeback, violation trigger (violation_check CallerIfcCL
+calls LQ).
+
+Physical addresses only for forwarding CAM (CONTEXT.md mandate).
+"""
+
+import os, sys
+
+_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
+if _pymtl3_dir not in sys.path:
+    sys.path.insert(0, _pymtl3_dir)
+
+from pymtl3 import (
+    CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
+)
+from .params import O3Params as P
+
+
+class SQStoreCL(Component):
+    """SQ Store sub-block: SQ entries + forwarding CAM + store buffer."""
+
+    def construct(s, cfg_sq_size=P.SQSize, cfg_max_threads=P.MaxThreads,
+                  cfg_writeback_width=P.WritebackWidth):
+        s.cfg_sq_size = cfg_sq_size
+        s.cfg_max_threads = cfg_max_threads
+        # Per-thread partition size (Spec §2.1 — per-thread circular SRAM buffer)
+        if cfg_max_threads > 0:
+            s.cfg_sq_per_thread = cfg_sq_size // cfg_max_threads
+        else:
+            s.cfg_sq_per_thread = cfg_sq_size
+        # WritebackWidth — max SQ head entries batch-popped per cycle by
+        # up_ff_store_complete (Spec §3.11, ADR 0021 C7).
+        s.cfg_writeback_width = cfg_writeback_width
+
+        # cl_check: const_func
+        def _make_sq_entries():
+            result = [None] * s.cfg_sq_size
+            for i in range(s.cfg_sq_size):
+                result[i] = {
+                    "valid": False, "seqnum": 0, "phys_addr": 0, "size": 0,
+                    "store_data": 0, "eff_addr_valid": False,
+                    "committed": False, "is_atomic": False,
+                    "canWB": False, "pc": 0,
+                    "is_sc": False, "is_release": False,
+                    "is_all_zeros": False, "cache_maintenance": False,
+                    "cbo_type": 0,
+                    "completed": False, "split": None,
+                    "fsm": "idle", "tid": 0,
+                    # C3: TLBI stale re-translation (Spec §1.10-§1.12, ADR 0021 C3)
+                    "has_stale_translation": False,
+                    "vaddr": 0,
+                    "stale_retranslate_in_flight": False,
+                }
+            return result
+
+        s.state_sq = _make_sq_entries()
+        # Per-thread head/tail/count (Spec §2.1)
+        s.state_store_head = [0] * s.cfg_max_threads  # local head index
+        s.state_store_tail = [0] * s.cfg_max_threads  # local tail index
+        s.state_store_count = [0] * s.cfg_max_threads
+
+        # SC/LR reservation registers (Spec §3.9) — per-thread
+        s.state_reservation_valid = [False] * s.cfg_max_threads
+        s.state_reservation_addr = [0] * s.cfg_max_threads
+
+        # Two-stage store commit-writeback (Spec §3.5) — per-thread
+        s.state_storeInFlight = [False] * s.cfg_max_threads
+        s.state_storesToWB = [0] * s.cfg_max_threads
+        s.state_storeWBIt = [0] * s.cfg_max_threads
+
+        # next_* staging for writeback_stores (committed in @update_ff next cycle).
+        # At each @update_ff, next_* is reset to state_*; writeback_stores
+        # @update_once modifies next_* only when it fires or advances WBIt.
+        s.next_storeInFlight = [False] * s.cfg_max_threads
+        s.next_storeWBIt = [0] * s.cfg_max_threads
+        s.next_storesToWB = [0] * s.cfg_max_threads
+
+        # store_complete (Spec §3.5) — D-Cache signals store completion,
+        # clearing storeInFlight to allow the next store to fire.
+        # Two separate pending flags avoid ordering dependency between
+        # up_clear (clears storeInFlight) and up_ff_store_complete (batch-pop),
+        # since @update_ff block ordering within a component is undefined.
+        s.pending_store_complete = False       # consumed by up_ff_store_complete
+        s.pending_store_complete_tid = 0
+        s.pending_store_inflight_clear = False  # consumed by up_clear
+        s.pending_store_inflight_clear_tid = 0
+        # C1: store_complete_notify pending — consumed by
+        # up_once_store_complete_notify (Layer 4).  Captures the SQ head's
+        # seqnum BEFORE batch-pop advances the head, so LQCoreCL can un-stall
+        # loads waiting on that store (Spec §3.6).
+        s.pending_store_complete_notify = False
+        s.pending_store_complete_notify_seqnum = 0
+
+        # C3: TLBI stale re-translation pending (Spec §1.10, ADR 0021 C3)
+        # pending_tlbi_inv[tid] is set by tlbi_inv CalleeIfcCL (Layer 1),
+        # consumed by up_once_tlbi_stale_mark (Layer 2).
+        s.pending_tlbi_inv = [False] * s.cfg_max_threads
+        # C3: 2-stage shift register to delay scan enable by 2 ticks.
+        # The mark (@update_once) sets pending_stale_scan, @update_ff shifts
+        # it through stale_scan_stage1 → stale_scan_enable.  The scan
+        # (@update_once) only fires when stale_scan_enable[tid] is True,
+        # ensuring the mark's has_stale_translation write is visible for a
+        # full tick before the scan reads it.
+        s.pending_stale_scan = [False] * s.cfg_max_threads
+        s.stale_scan_stage1 = [False] * s.cfg_max_threads
+        s.stale_scan_enable = [False] * s.cfg_max_threads
+
+        # G4: clear_reservation pending (Spec §3.7, ADR 0021 C4)
+        s.pending_clear_reservation = False
+        s.pending_clear_reservation_tid = 0
+
+        # Pending requests (Layer 1)
+        s.pending_insert = False
+        s.pending_insert_seqnum = 0
+        s.pending_insert_size = 0
+        s.pending_insert_data = 0
+        s.pending_insert_sq_head = 0
+        s.pending_insert_is_atomic = False
+        s.pending_insert_is_sc = False
+        s.pending_insert_is_release = False
+        s.pending_insert_is_all_zeros = False
+        s.pending_insert_cache_maintenance = False
+        s.pending_insert_cbo_type = 0
+        s.pending_insert_tid = 0
+        s.pending_insert_vaddr = 0  # C3: original vaddr for TLBI re-translation
+
+        s.pending_set_phys_addr = False
+        s.pending_set_phys_addr_idx = 0
+        s.pending_set_phys_addr_paddr = 0
+
+        s.pending_forward = False
+        s.pending_forward_tag = 0
+        s.pending_forward_phys_addr = 0
+        s.pending_forward_size = 0
+        s.pending_forward_sq_head = 0
+        s.pending_forward_tid = 0
+
+        s.pending_execute = False
+        s.pending_execute_idx = 0
+
+        s.pending_writeback = False
+        s.pending_writeback_idx = 0
+
+        s.pending_set_reservation = False
+        s.pending_set_reservation_addr = 0
+        s.pending_set_reservation_tid = 0
+        s.pending_commit_stores = False
+        s.pending_commit_stores_youngest = 0
+        s.pending_commit_stores_tid = 0
+
+        # Processed flags
+        s.pending_insert_processed = False
+        s.pending_set_phys_addr_processed = False
+        s.pending_forward_processed = False
+        s.pending_execute_processed = False
+        s.pending_writeback_processed = False
+
+        # Pending commit values (for @update_ff)
+        s.pending_insert_tail = 0
+        s.pending_insert_count = 0
+
+        # Forwarding result (for LQ to read)
+        s.pending_forward_result_valid = False
+        s.pending_forward_result_hit = False
+        s.pending_forward_result_data = 0
+        s.pending_forward_result_partial = False
+        s.pending_forward_result_stalling_seq = 0  # C1: stalling store seqnum
+
+        # CallerIfcCL outputs
+        s.dcache_store_pa_req = CallerIfcCL()  # @export  (phys_addr, size, data, cbo_type) — ADR 0019
+        s.violation_check = CallerIfcCL()  # @export  (store_phys_addr, store_size, store_lq_head)
+        # C1: store_complete_notify CallerIfcCL — fires (seqnum,) to LQCoreCL
+        # when a store's D-Cache writeback is ack'd, so LQCoreCL can un-stall
+        # loads waiting on that store (partial-forwarding stall wakeup,
+        # Spec §3.6).  The seqnum is captured from the SQ head BEFORE the
+        # batch-pop advances the head.
+        s.store_complete_notify = CallerIfcCL()  # @export  (seqnum,)
+
+        # C3: translate_req CallerIfcCL — eager re-translation of stale SQ entries
+        # after TLBI invalidation (Spec §1.11, ADR 0021 C3).
+        # Called as (tag, vaddr, tid) by up_once_tlbi_stale_scan.
+        s.translate_req = CallerIfcCL()  # @export  (tag, vaddr, tid)
+
+        # Layer 1: insert CalleeIfcCL — dispatch insert (no phys_addr)
+        def _insert_method():
+            def method(seqnum, size, sq_head, is_atomic=False, is_sc=False,
+                       is_release=False, is_all_zeros=False, cache_maintenance=False,
+                       cbo_type=0, tid=0, vaddr=0):
+                s.pending_insert = True
+                s.pending_insert_seqnum = seqnum
+                s.pending_insert_size = size
+                s.pending_insert_data = 0
+                s.pending_insert_sq_head = sq_head
+                s.pending_insert_is_atomic = is_atomic
+                s.pending_insert_is_sc = is_sc
+                s.pending_insert_is_release = is_release
+                s.pending_insert_is_all_zeros = is_all_zeros
+                s.pending_insert_cache_maintenance = cache_maintenance
+                s.pending_insert_cbo_type = cbo_type
+                s.pending_insert_tid = tid
+                s.pending_insert_vaddr = vaddr
+                s.pending_insert_processed = False
+            return method
+        s.insert = CalleeIfcCL(method=_insert_method(), rdy=lambda: True)
+
+        # Layer 1: set_phys_addr CalleeIfcCL — called when DTLB translation completes
+        def _set_phys_addr_method():
+            def method(idx, phys_addr):
+                s.pending_set_phys_addr = True
+                s.pending_set_phys_addr_idx = idx
+                s.pending_set_phys_addr_paddr = phys_addr
+                s.pending_set_phys_addr_processed = False
+            return method
+        s.set_phys_addr = CalleeIfcCL(method=_set_phys_addr_method(), rdy=lambda: True)
+
+        # Layer 1: forward_query CalleeIfcCL (called by LQ)
+        # Performs synchronous CAM scan and returns (hit, partial, data, stalling_seq)
+        # C1: stalling_seq is the seqnum of the youngest partial-overlapping
+        # store (0 if no partial). LQCoreCL uses this to match against
+        # store_complete_notify events for un-stall (Spec §3.6).
+        # Scans within the load's thread partition only (Spec §2.1, §2.4)
+        def _forward_method():
+            def method(tag, phys_addr, size, sq_head, tid=0):
+                # Synchronous CAM scan (Spec §2.4 — combinational read of state_sq)
+                req_s = phys_addr
+                req_e = phys_addr + size
+                found_hit = False
+                found_partial = False
+                found_data = 0
+                found_stalling_seq = 0
+
+                # Per-thread partition scan (Spec §2.1)
+                base = tid * s.cfg_sq_per_thread
+                local_tail = s.state_store_tail[tid]
+                local_sq_head = sq_head - base  # convert global sq_head to local
+                for offset in range(s.cfg_sq_per_thread):
+                    local_idx = (local_tail - 1 - offset) % s.cfg_sq_per_thread
+                    if local_idx == (local_sq_head - 1) % s.cfg_sq_per_thread:
+                        break
+                    idx = base + local_idx
+                    entry = s.state_sq[idx]
+                    if not entry["valid"] or not entry["eff_addr_valid"]:
+                        continue
+                    # Skip cache_maintenance stores (Spec §3.3 decision matrix)
+                    if entry["cache_maintenance"]:
+                        continue
+                    # G2: split stores are non-forwardable (ADR 0021 C10)
+                    if entry["split"] is not None:
+                        continue
+                    st_s = entry["phys_addr"]
+                    st_e = entry["phys_addr"] + entry["size"]
+                    if req_s < st_e and req_e > st_s:
+                        # Atomic stores: no forward, stall + replay (Spec §3.3)
+                        if entry["is_atomic"]:
+                            # C1: capture youngest partial stalling seqnum
+                            if not found_partial:
+                                found_stalling_seq = entry["seqnum"]
+                            found_partial = True
+                            continue
+                        # Zero-fill stores: forward 0 (Spec §3.3)
+                        if entry["is_all_zeros"]:
+                            if req_s >= st_s and req_e <= st_e:
+                                found_hit = True
+                                found_data = 0
+                                break
+                            else:
+                                # C1: capture youngest partial stalling seqnum
+                                if not found_partial:
+                                    found_stalling_seq = entry["seqnum"]
+                                found_partial = True
+                                continue
+                        # Normal store: full coverage -> forward
+                        if req_s >= st_s and req_e <= st_e:
+                            found_hit = True
+                            found_data = entry["store_data"]
+                            break
+                        else:
+                            # C1: capture youngest partial stalling seqnum
+                            if not found_partial:
+                                found_stalling_seq = entry["seqnum"]
+                            found_partial = True
+
+                # Keep pending for backward compat
+                s.pending_forward = True
+                s.pending_forward_tag = tag
+                s.pending_forward_phys_addr = phys_addr
+                s.pending_forward_size = size
+                s.pending_forward_sq_head = sq_head
+                s.pending_forward_tid = tid
+                s.pending_forward_processed = False
+
+                return (found_hit, found_partial, found_data, found_stalling_seq)
+            return method
+        s.forward_query = CalleeIfcCL(method=_forward_method(), rdy=lambda: True)
+
+        # Layer 1: store_execute CalleeIfcCL — triggered at store EXECUTE time.
+        # Triggers violation_check on LQ (CallerIfcCL) and marks the store
+        # as "executed" in the FSM.  Per Spec §3.4, violation detection happens
+        # at execute, not commit.
+        def _store_execute_method():
+            def method(idx):
+                s.pending_execute = True
+                s.pending_execute_idx = idx
+                s.pending_execute_processed = False
+            return method
+        s.store_execute = CalleeIfcCL(method=_store_execute_method(), rdy=lambda: True)
+
+        # Layer 1: store_writeback CalleeIfcCL — D-Cache writeback at commit.
+        # TODO: full two-stage commit pipeline (canWB check + storeInFlight
+        # tracking) per Spec §3.5.  Currently a single-stage writeback that
+        # writes the store data to the D-Cache and marks the entry committed.
+        def _store_writeback_method():
+            def method(idx):
+                s.pending_writeback = True
+                s.pending_writeback_idx = idx
+                s.pending_writeback_processed = False
+            return method
+        s.store_writeback = CalleeIfcCL(
+            method=_store_writeback_method(), rdy=lambda: True,
+        )
+
+        # Backward-compat alias: commit -> store_writeback (via pending buffer)
+        def _commit_method():
+            def method(idx):
+                s.pending_writeback = True
+                s.pending_writeback_idx = idx
+                s.pending_writeback_processed = False
+            return method
+        s.commit = CalleeIfcCL(method=_commit_method(), rdy=lambda: True)
+
+        # Layer 1: set_reservation CalleeIfcCL — LR sets reservation (Spec §3.9)
+        def _set_reservation_method():
+            def method(addr, tid=0):
+                s.pending_set_reservation = True
+                s.pending_set_reservation_addr = addr
+                s.pending_set_reservation_tid = tid
+            return method
+        s.set_reservation = CalleeIfcCL(method=_set_reservation_method(), rdy=lambda: True)
+
+        # Layer 1: commit_stores CalleeIfcCL — sets canWB (Spec §3.5)
+        def _commit_stores_method():
+            def method(youngest_seqnum=0, tid=0):
+                s.pending_commit_stores = True
+                s.pending_commit_stores_youngest = youngest_seqnum
+                s.pending_commit_stores_tid = tid
+            return method
+        s.commit_stores = CalleeIfcCL(method=_commit_stores_method(), rdy=lambda: True)
+
+        # Layer 1: store_complete CalleeIfcCL — D-Cache signals store completion
+        # (Spec §3.5).  Sets THREE pending flags: one for up_clear to clear
+        # storeInFlight (TSO), one for up_ff_store_complete to batch-pop,
+        # and one for up_once_store_complete_notify to fire store_complete_notify
+        # to LQCoreCL (C1: partial-forwarding stall wakeup, Spec §3.6).
+        # Three flags avoid ordering dependency between the consumers.
+        # C1: captures the SQ head's seqnum BEFORE batch-pop advances the head.
+        def _store_complete_method():
+            def method(tid=0):
+                s.pending_store_complete = True
+                s.pending_store_complete_tid = tid
+                s.pending_store_inflight_clear = True
+                s.pending_store_inflight_clear_tid = tid
+                # C1: capture SQ head's seqnum for store_complete_notify.
+                # Layer 1 may read state_* (combinational read of committed
+                # state).  The head is the completing store (TSO: one in
+                # flight, at head).  up_ff_store_complete will pop it next
+                # cycle; up_once_store_complete_notify fires the notify
+                # THIS cycle (before the pop).
+                if s.state_store_count[tid] > 0:
+                    head_idx = s.state_store_head[tid]
+                    s.pending_store_complete_notify_seqnum = s.state_sq[head_idx]["seqnum"]
+                    s.pending_store_complete_notify = True
+            return method
+        s.store_complete = CalleeIfcCL(method=_store_complete_method(), rdy=lambda: True)
+
+        # Layer 1: has_stores_to_wb CalleeIfcCL — combinational read (Spec §1.4)
+        # FENCE predecessor draining gate: returns True when storesToWB > 0.
+        # Read-only — no pending buffer needed (combinational state_* read).
+        def _has_stores_to_wb_method():
+            def method(tid=0):
+                return s.state_storesToWB[tid] > 0
+            return method
+        s.has_stores_to_wb = CalleeIfcCL(method=_has_stores_to_wb_method(), rdy=lambda: True)
+
+        # C3: tlbi_inv CalleeIfcCL — TLB invalidation notification (Spec §1.10,
+        # ADR 0021 C3).  Sets pending_tlbi_inv[tid] for up_once_tlbi_stale_mark
+        # to consume.
+        def _tlbi_inv_method():
+            def method(tid=0):
+                s.pending_tlbi_inv[tid] = True
+            return method
+        s.tlbi_inv = CalleeIfcCL(method=_tlbi_inv_method(), rdy=lambda: True)
+
+        # C3: has_stale(tid) — combinational read (Spec §1.12, ADR 0021 C3).
+        # Returns True if any SQ entry for the given tid has
+        # has_stale_translation=True.  Read-only — no pending buffer needed.
+        def _has_stale(tid=0):
+            for idx in range(s.cfg_sq_size):
+                entry = s.state_sq[idx]
+                if entry["valid"] and entry["tid"] == tid:
+                    if entry["has_stale_translation"]:
+                        return True
+            return False
+        s.has_stale = _has_stale
+
+        # G4: clear_reservation CalleeIfcCL (Spec §3.7, ADR 0021 C4).
+        # Clears state_reservation_valid[tid] via pending buffer processed
+        # in up_clear (@update_ff).
+        def _clear_reservation_method():
+            def method(tid=0):
+                s.pending_clear_reservation = True
+                s.pending_clear_reservation_tid = tid
+            return method
+        s.clear_reservation = CalleeIfcCL(
+            method=_clear_reservation_method(), rdy=lambda: True,
+        )
+
+        # Note: retire_store CalleeIfcCL was ELIMINATED by ADR 0021 C7.
+        # state_store_head is now advanced by up_ff_store_complete batch-pop
+        # (Spec §3.11) when consecutive completed=1 entries are at the SQ head.
+
+        # Layer 2-4: @update_once
+        @update_once
+        def up_process():
+            # Process insert — dispatch insert (phys_addr set later by set_phys_addr)
+            if s.pending_insert and not s.pending_insert_processed:
+                tid = s.pending_insert_tid
+                base = tid * s.cfg_sq_per_thread
+                idx = base + s.state_store_tail[tid]
+                entry = s.state_sq[idx]
+                entry["valid"] = True
+                entry["seqnum"] = s.pending_insert_seqnum
+                entry["phys_addr"] = 0
+                entry["size"] = s.pending_insert_size
+                entry["store_data"] = s.pending_insert_data
+                entry["eff_addr_valid"] = False
+                entry["committed"] = False
+                entry["is_atomic"] = s.pending_insert_is_atomic
+                entry["is_sc"] = s.pending_insert_is_sc
+                entry["is_release"] = s.pending_insert_is_release
+                entry["is_all_zeros"] = s.pending_insert_is_all_zeros
+                entry["cache_maintenance"] = s.pending_insert_cache_maintenance
+                entry["cbo_type"] = s.pending_insert_cbo_type
+                entry["canWB"] = False
+                entry["completed"] = False
+                entry["fsm"] = "idle"
+                entry["tid"] = tid
+                # C3: store vaddr for TLBI re-translation, reset stale flags
+                entry["vaddr"] = s.pending_insert_vaddr
+                entry["has_stale_translation"] = False
+                entry["stale_retranslate_in_flight"] = False
+                s.pending_insert_tail = (s.state_store_tail[tid] + 1) % s.cfg_sq_per_thread
+                s.pending_insert_count = s.state_store_count[tid] + 1
+                s.pending_insert_processed = True
+
+            # Process set_phys_addr — DTLB translation completed
+            if s.pending_set_phys_addr and not s.pending_set_phys_addr_processed:
+                idx = s.pending_set_phys_addr_idx
+                if idx < s.cfg_sq_size and s.state_sq[idx]["valid"]:
+                    entry = s.state_sq[idx]
+                    entry["phys_addr"] = s.pending_set_phys_addr_paddr
+                    entry["eff_addr_valid"] = True
+                    if entry["fsm"] == "idle":
+                        entry["fsm"] = "translated"
+                    # C3: clear re-translation in-flight when DTLB completes
+                    if entry["has_stale_translation"]:
+                        entry["stale_retranslate_in_flight"] = False
+                s.pending_set_phys_addr_processed = True
+
+            # Process forward_query — scan SQ for matching store (PA-based)
+            # Per-thread partition scan (Spec §2.1, §2.4)
+            if s.pending_forward and not s.pending_forward_processed:
+                tid = s.pending_forward_tid
+                req_s = s.pending_forward_phys_addr
+                req_e = s.pending_forward_phys_addr + s.pending_forward_size
+                found_hit = False
+                found_partial = False
+                found_data = 0
+                found_stalling_seq = 0  # C1: stalling store seqnum
+
+                base = tid * s.cfg_sq_per_thread
+                local_tail = s.state_store_tail[tid]
+                local_sq_head = s.pending_forward_sq_head - base
+                for offset in range(s.cfg_sq_size // s.cfg_max_threads):
+                    local_idx = (local_tail - 1 - offset) % s.cfg_sq_per_thread
+                    if local_idx == (local_sq_head - 1) % s.cfg_sq_per_thread:
+                        break  # reached load's sqIt — stop
+                    idx = base + local_idx
+                    entry = s.state_sq[idx]
+                    if not entry["valid"] or not entry["eff_addr_valid"]:
+                        continue
+                    # G2: split stores are non-forwardable (ADR 0021 C10)
+                    if entry["split"] is not None:
+                        continue
+                    st_s = entry["phys_addr"]
+                    st_e = entry["phys_addr"] + entry["size"]
+                    # Check overlap
+                    if req_s < st_e and req_e > st_s:
+                        # Full coverage?
+                        if req_s >= st_s and req_e <= st_e:
+                            found_hit = True
+                            found_data = entry["store_data"]
+                            break
+                        else:
+                            # C1: capture youngest partial stalling seqnum
+                            if not found_partial:
+                                found_stalling_seq = entry["seqnum"]
+                            found_partial = True
+
+                s.pending_forward_result_valid = True
+                s.pending_forward_result_hit = found_hit
+                s.pending_forward_result_data = found_data
+                s.pending_forward_result_partial = found_partial
+                s.pending_forward_result_stalling_seq = found_stalling_seq
+                s.pending_forward_processed = True
+
+            # Process store_execute — trigger violation check + mark executed.
+            # Per Spec §3.4, violation detection happens at store EXECUTE time.
+            # CBOs are excluded from violation scan (ADR 0018).
+            if s.pending_execute and not s.pending_execute_processed:
+                idx = s.pending_execute_idx
+                if idx < s.cfg_sq_size and s.state_sq[idx]["valid"]:
+                    entry = s.state_sq[idx]
+                    # Trigger violation check on LQ (only if PA known + not CBO)
+                    if entry["eff_addr_valid"] and not entry["cache_maintenance"]:
+                        # G3: per-fragment violation_check for split stores
+                        if entry["split"] is not None:
+                            s.violation_check(
+                                entry["split"]["frag0_paddr"],
+                                entry["split"]["frag0_size"], idx
+                            )
+                            s.violation_check(
+                                entry["split"]["frag1_paddr"],
+                                entry["split"]["frag1_size"], idx
+                            )
+                        else:
+                            s.violation_check(
+                                entry["phys_addr"], entry["size"], idx
+                            )
+                    entry["fsm"] = "executed"
+                s.pending_execute_processed = True
+
+            # Process store_writeback — write store data to D-Cache + mark committed.
+            # Per Spec §3.5; SC reservation check (Spec §3.9).
+            if s.pending_writeback and not s.pending_writeback_processed:
+                idx = s.pending_writeback_idx
+                entry = s.state_sq[idx]
+                if entry["valid"] and not entry["committed"]:
+                    wtid = entry["tid"]
+                    # SC reservation check (Spec §3.9) — per-thread
+                    if entry["is_sc"] and not s.state_reservation_valid[wtid]:
+                        # SC failure: fast-complete, no D-Cache write
+                        entry["completed"] = True
+                        entry["committed"] = True
+                        entry["fsm"] = "committed"
+                    else:
+                        # Normal writeback or SC success.
+                        # CBOs write to D-Cache with cbo_type (ADR 0018);
+                        # zero-fill stores skip D-Cache write.
+                        if not entry["is_all_zeros"]:
+                            cbo_type_val = entry["cbo_type"]
+                            pa_val = entry["phys_addr"]
+                            sz_val = entry["size"]
+                            sd_val = entry["store_data"]
+                            s.dcache_store_pa_req(
+                                pa_val, sz_val, sd_val, cbo_type_val
+                            )
+                        entry["committed"] = True
+                        entry["completed"] = True
+                        entry["fsm"] = "committed"
+                s.pending_writeback_processed = True
+
+        s.up_process = up_process
+
+        # Layer 2-4: @update_once — store translated continuation (Spec §6.2, §3.4)
+        # When fsm=='translated', resume Stage B (EA + canWB) / Stage C (violation scan)
+        # CBOs are excluded from violation scan (ADR 0018).
+        @update_once
+        def up_once_store_translated():
+            for idx in range(s.cfg_sq_size):
+                if s.state_sq[idx]["fsm"] != "translated":
+                    continue
+                if not s.state_sq[idx]["valid"]:
+                    continue
+                entry = s.state_sq[idx]
+                # Stage B: EA capture (eff_addr_valid already set by set_phys_addr)
+                # Stage C: violation scan — trigger violation_check on LQ (skip CBOs)
+                if entry["eff_addr_valid"] and not entry["cache_maintenance"]:
+                    # G3: per-fragment violation_check for split stores
+                    if entry["split"] is not None:
+                        s.violation_check(
+                            entry["split"]["frag0_paddr"],
+                            entry["split"]["frag0_size"], idx
+                        )
+                        s.violation_check(
+                            entry["split"]["frag1_paddr"],
+                            entry["split"]["frag1_size"], idx
+                        )
+                    else:
+                        s.violation_check(
+                            entry["phys_addr"], entry["size"], idx
+                        )
+                entry["fsm"] = "executed"
+
+        s.up_once_store_translated = up_once_store_translated
+
+        # Layer 4: @update_once — autonomous writeback engine (Spec §3.5)
+        # Scans per-thread SQ in program order starting at storeWBIt; when an
+        # entry with canWB=True and !committed is found and storeInFlight is
+        # False, issues dcache_store_pa_req and stages next_storeInFlight=True.
+        # TSO serialization: one D-Cache store in flight globally per cycle.
+        @update_once
+        def up_once_writeback_stores():
+            # Refresh next_* from state_* (state_* was committed in @update_ff
+            # this cycle).  writeback_stores modifies next_* only when it
+            # fires or advances WBIt; @update_ff commits next_* next cycle.
+            for tid in range(s.cfg_max_threads):
+                s.next_storeInFlight[tid] = s.state_storeInFlight[tid]
+                s.next_storeWBIt[tid] = s.state_storeWBIt[tid]
+                s.next_storesToWB[tid] = s.state_storesToWB[tid]
+            for tid in range(s.cfg_max_threads):
+                if s.state_storesToWB[tid] == 0:
+                    continue
+                if s.state_storeInFlight[tid]:
+                    break  # TSO: wait for store_complete
+                base = tid * s.cfg_sq_per_thread
+                local_wb_it = s.state_storeWBIt[tid]
+                local_tail = s.state_store_tail[tid]
+                if local_wb_it == local_tail:
+                    continue  # no entries to write back
+                idx = base + local_wb_it
+                entry = s.state_sq[idx]
+                # Skip invalid or already-committed entries (e.g., committed
+                # via direct store_writeback path).  Advance WBIt + decrement
+                # storesToWB without firing a D-Cache write.
+                if not entry["valid"] or entry["committed"]:
+                    s.next_storeWBIt[tid] = (local_wb_it + 1) % s.cfg_sq_per_thread
+                    s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
+                    continue
+                if not entry["canWB"]:
+                    continue  # wait for commit_stores to grant canWB
+                # SC reservation check (Spec §3.9) — per-thread
+                if entry["is_sc"] and not s.state_reservation_valid[tid]:
+                    # SC failure: fast-complete, no D-Cache write
+                    entry["completed"] = True
+                    entry["committed"] = True
+                    entry["fsm"] = "committed"
+                    s.next_storeWBIt[tid] = (local_wb_it + 1) % s.cfg_sq_per_thread
+                    s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
+                    continue  # no storeInFlight — keep scanning threads
+                # Release/SC SQ-head ordering (Spec §1.4, §3.5) — must be at
+                # SQ head before firing.  state_store_head is advanced by
+                # retire_store (Commit).  Normal stores bypass this check.
+                if (entry["is_sc"] or entry["is_release"]) and local_wb_it != s.state_store_head[tid]:
+                    continue  # release/SC must wait until at SQ head
+                # Fire: send store to D-Cache.
+                # CBOs write to D-Cache with cbo_type (ADR 0018);
+                # zero-fill stores skip D-Cache write.
+                if not entry["is_all_zeros"]:
+                    cbo_type_val = entry["cbo_type"]
+                    pa_val = entry["phys_addr"]
+                    sz_val = entry["size"]
+                    sd_val = entry["store_data"]
+                    s.dcache_store_pa_req(
+                        pa_val, sz_val, sd_val, cbo_type_val
+                    )
+                entry["committed"] = True
+                entry["completed"] = True
+                entry["fsm"] = "committed"
+                s.next_storeInFlight[tid] = True
+                s.next_storeWBIt[tid] = (local_wb_it + 1) % s.cfg_sq_per_thread
+                s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
+                break  # TSO: one store per cycle globally
+
+        s.up_once_writeback_stores = up_once_writeback_stores
+
+        # Layer 4: @update_once — fire store_complete_notify to LQCoreCL (C1)
+        # When store_complete(tid) is called by D-Cache, the Layer 1 method
+        # captures the SQ head's seqnum into pending_store_complete_notify_*.
+        # This @update_once block fires store_complete_notify(seqnum) to
+        # LQCoreCL, so LQCoreCL can un-stall loads waiting on that store
+        # (partial-forwarding stall wakeup, Spec §3.6).
+        # Must run AFTER store_complete (Layer 1) sets the pending flag.
+        # The seqnum is captured BEFORE up_ff_store_complete batch-pops the
+        # head (up_ff_store_complete runs next cycle; this block runs THIS
+        # cycle in the @update_once phase).
+        @update_once
+        def up_once_store_complete_notify():
+            if s.pending_store_complete_notify:
+                s.store_complete_notify(s.pending_store_complete_notify_seqnum)
+                s.pending_store_complete_notify = False
+                s.pending_store_complete_notify_seqnum = 0
+
+        s.up_once_store_complete_notify = up_once_store_complete_notify
+
+        # C3: up_once_tlbi_stale_mark — consume pending_tlbi_inv[tid] and mark
+        # in-flight SQ entries (eff_addr_valid && !completed) as stale
+        # (Spec §1.10, ADR 0021 C3).  Sets has_stale_translation=True and
+        # clears eff_addr_valid + completed so the forwarding CAM won't use
+        # the stale PA.
+        @update_once
+        def up_once_tlbi_stale_mark():
+            for tid in range(s.cfg_max_threads):
+                if s.pending_tlbi_inv[tid]:
+                    for idx in range(s.cfg_sq_size):
+                        entry = s.state_sq[idx]
+                        if (entry["valid"] and entry["tid"] == tid
+                                and entry["eff_addr_valid"]
+                                and not entry["completed"]):
+                            entry["has_stale_translation"] = True
+                            entry["eff_addr_valid"] = False
+                            entry["completed"] = False
+                    s.pending_tlbi_inv[tid] = False
+                    # Trigger scan enable through 2-stage shift register
+                    s.pending_stale_scan[tid] = True
+
+        s.up_once_tlbi_stale_mark = up_once_tlbi_stale_mark
+
+        # C3: up_once_tlbi_stale_scan — eager re-translation (Spec §1.11,
+        # ADR 0021 C3).  Scans SQ for entries with has_stale_translation=True
+        # and stale_retranslate_in_flight=False, issues translate_req and
+        # sets stale_retranslate_in_flight=True to prevent duplicate requests.
+        @update_once
+        def up_once_tlbi_stale_scan():
+            for idx in range(s.cfg_sq_size):
+                entry = s.state_sq[idx]
+                if (entry["valid"] and entry["has_stale_translation"]
+                        and not entry["stale_retranslate_in_flight"]
+                        and s.stale_scan_enable[entry["tid"]]):
+                    s.translate_req(idx, entry["vaddr"], entry["tid"])
+                    entry["stale_retranslate_in_flight"] = True
+
+        s.up_once_tlbi_stale_scan = up_once_tlbi_stale_scan
+
+        s.add_constraints(
+            U(up_process) < U(up_once_store_translated),
+            U(up_process) < U(up_once_writeback_stores),
+            M(s.store_complete) < U(up_once_store_complete_notify),
+            # C3: tlbi_inv stores before stale_mark reads
+            M(s.tlbi_inv) < U(up_once_tlbi_stale_mark),
+            # C3: stale_mark before stale_scan (mark then scan)
+            U(up_once_tlbi_stale_mark) < U(up_once_tlbi_stale_scan),
+        )
+
+        # Layer 5: @update_ff
+        @update_ff
+        def up_clear():
+            if s.reset:
+                s.state_sq = _make_sq_entries()
+                s.state_store_head = [0] * s.cfg_max_threads
+                s.state_store_tail = [0] * s.cfg_max_threads
+                s.state_store_count = [0] * s.cfg_max_threads
+                s.pending_insert = False
+                s.pending_insert_seqnum = 0
+                s.pending_insert_size = 0
+                s.pending_insert_data = 0
+                s.pending_insert_sq_head = 0
+                s.pending_insert_is_atomic = False
+                s.pending_insert_tid = 0
+                s.pending_set_phys_addr = False
+                s.pending_set_phys_addr_idx = 0
+                s.pending_set_phys_addr_paddr = 0
+                s.pending_forward = False
+                s.pending_forward_tag = 0
+                s.pending_forward_phys_addr = 0
+                s.pending_forward_size = 0
+                s.pending_forward_sq_head = 0
+                s.pending_forward_tid = 0
+                s.pending_execute = False
+                s.pending_execute_idx = 0
+                s.pending_writeback = False
+                s.pending_writeback_idx = 0
+                s.pending_set_reservation = False
+                s.pending_set_reservation_addr = 0
+                s.pending_set_reservation_tid = 0
+                s.pending_commit_stores = False
+                s.pending_commit_stores_youngest = 0
+                s.pending_commit_stores_tid = 0
+                s.pending_insert_is_sc = False
+                s.pending_insert_is_release = False
+                s.pending_insert_is_all_zeros = False
+                s.pending_insert_cache_maintenance = False
+                s.pending_insert_cbo_type = 0
+                s.state_reservation_valid = [False] * s.cfg_max_threads
+                s.state_reservation_addr = [0] * s.cfg_max_threads
+                s.state_storeInFlight = [False] * s.cfg_max_threads
+                s.state_storesToWB = [0] * s.cfg_max_threads
+                s.state_storeWBIt = [0] * s.cfg_max_threads
+                s.next_storeInFlight = [False] * s.cfg_max_threads
+                s.next_storeWBIt = [0] * s.cfg_max_threads
+                s.next_storesToWB = [0] * s.cfg_max_threads
+                s.pending_store_complete = False
+                s.pending_store_complete_tid = 0
+                s.pending_store_inflight_clear = False
+                s.pending_store_inflight_clear_tid = 0
+                # C1: reset store_complete_notify pending state
+                s.pending_store_complete_notify = False
+                s.pending_store_complete_notify_seqnum = 0
+                # C3: reset TLBI stale re-translation pending state
+                s.pending_tlbi_inv = [False] * s.cfg_max_threads
+                s.pending_stale_scan = [False] * s.cfg_max_threads
+                s.stale_scan_stage1 = [False] * s.cfg_max_threads
+                s.stale_scan_enable = [False] * s.cfg_max_threads
+                # G4: reset clear_reservation pending state
+                s.pending_clear_reservation = False
+                s.pending_clear_reservation_tid = 0
+                # C3: reset insert vaddr
+                s.pending_insert_vaddr = 0
+                s.pending_insert_processed = False
+                s.pending_set_phys_addr_processed = False
+                s.pending_forward_processed = False
+                s.pending_execute_processed = False
+                s.pending_writeback_processed = False
+                s.pending_insert_tail = 0
+                s.pending_insert_count = 0
+                s.pending_forward_result_valid = False
+                s.pending_forward_result_hit = False
+                s.pending_forward_result_data = 0
+                s.pending_forward_result_partial = False
+                s.pending_forward_result_stalling_seq = 0
+            else:
+                # Step 1: Commit next_* from previous cycle's writeback_stores
+                # (Spec §3.5 — next_* staging committed at clock edge).
+                for tid in range(s.cfg_max_threads):
+                    s.state_storeInFlight[tid] = s.next_storeInFlight[tid]
+                    s.state_storeWBIt[tid] = s.next_storeWBIt[tid]
+                    s.state_storesToWB[tid] = s.next_storesToWB[tid]
+                # C3: shift scan-enable register (2-tick delay from mark to scan)
+                for tid in range(s.cfg_max_threads):
+                    s.stale_scan_enable[tid] = s.stale_scan_stage1[tid]
+                    s.stale_scan_stage1[tid] = s.pending_stale_scan[tid]
+                    s.pending_stale_scan[tid] = False
+                if s.pending_insert_processed:
+                    tid = s.pending_insert_tid
+                    s.state_store_tail[tid] = s.pending_insert_tail
+                    s.state_store_count[tid] = s.pending_insert_count
+                    s.pending_insert = False
+                    s.pending_insert_processed = False
+                if s.pending_set_phys_addr_processed:
+                    s.pending_set_phys_addr = False
+                    s.pending_set_phys_addr_processed = False
+                if s.pending_forward_processed:
+                    s.pending_forward = False
+                    s.pending_forward_processed = False
+                    s.pending_forward_result_valid = False
+                if s.pending_execute_processed:
+                    s.pending_execute = False
+                    s.pending_execute_processed = False
+                if s.pending_writeback_processed:
+                    s.pending_writeback = False
+                    s.pending_writeback_processed = False
+                # Process set_reservation (Spec §3.9) — LR sets reservation per-thread
+                if s.pending_set_reservation:
+                    tid = s.pending_set_reservation_tid
+                    s.state_reservation_valid[tid] = True
+                    s.state_reservation_addr[tid] = s.pending_set_reservation_addr
+                    s.pending_set_reservation = False
+                # Process commit_stores (Spec §3.5) — set canWB for entries with seqnum <= youngest
+                # Per-thread partition walk (Spec §2.1)
+                if s.pending_commit_stores:
+                    tid = s.pending_commit_stores_tid
+                    youngest = s.pending_commit_stores_youngest
+                    base = tid * s.cfg_sq_per_thread
+                    for offset in range(s.cfg_sq_size // s.cfg_max_threads):
+                        local_idx = (s.state_store_head[tid] + offset) % s.cfg_sq_per_thread
+                        if local_idx == s.state_store_tail[tid]:
+                            break
+                        idx = base + local_idx
+                        sq_entry = s.state_sq[idx]
+                        if sq_entry["valid"] and sq_entry["seqnum"] <= youngest and not sq_entry["canWB"]:
+                            sq_entry["canWB"] = True
+                            s.state_storesToWB[tid] += 1
+                    s.pending_commit_stores = False
+                # Process pending_store_inflight_clear — clear storeInFlight (TSO).
+                # Uses a SEPARATE flag from pending_store_complete to avoid
+                # ordering dependency with up_ff_store_complete (which consumes
+                # pending_store_complete for batch-pop).  @update_ff block
+                # ordering within a component is undefined, so each block must
+                # have its own pending flag.
+                if s.pending_store_inflight_clear:
+                    s.state_storeInFlight[s.pending_store_inflight_clear_tid] = False
+                    s.pending_store_inflight_clear = False
+                # G4: Process clear_reservation (Spec §3.7, ADR 0021 C4)
+                if s.pending_clear_reservation:
+                    s.state_reservation_valid[s.pending_clear_reservation_tid] = False
+                    s.pending_clear_reservation = False
+
+        s.up_clear = up_clear
+
+        # Layer 5: @update_ff — batch-pop completed SQ head (Spec §3.11, ADR 0021 C7)
+        # Triggered by pending_store_complete (set by store_complete CalleeIfcCL when
+        # D-Cache acknowledges a store).  Pops up to WritebackWidth consecutive
+        # completed=1 entries from SQ head per cycle.
+        # storeInFlight is cleared separately by up_clear (via
+        # pending_store_inflight_clear) to avoid two @update_ff blocks racing
+        # on state_storeInFlight.
+        # Replaces the prior retire_store CalleeIfcCL single-step advance.
+        @update_ff
+        def up_ff_store_complete():
+            if s.reset:
+                s.pending_store_complete = False
+                s.pending_store_complete_tid = 0
+            else:
+                if s.pending_store_complete:
+                    tid = s.pending_store_complete_tid
+                    # Batch-pop consecutive completed SQ head entries
+                    # (WritebackWidth/cycle).  This replaces the prior
+                    # retire_store CalleeIfcCL single-step advance
+                    # (ADR 0021 C7 — retire_store is ELIMINATED).
+                    popped = 0
+                    while (s.state_store_count[tid] > 0
+                           and popped < s.cfg_writeback_width
+                           and s.state_sq[s.state_store_head[tid]]["completed"]):
+                        head_idx = s.state_store_head[tid]
+                        s.state_sq[head_idx]["valid"]     = False
+                        s.state_sq[head_idx]["completed"] = False
+                        # C3: clear stale translation flags on store complete
+                        s.state_sq[head_idx]["has_stale_translation"] = False
+                        s.state_sq[head_idx]["stale_retranslate_in_flight"] = False
+                        s.state_store_head[tid]  = (head_idx + 1) % s.cfg_sq_per_thread
+                        s.state_store_count[tid] -= 1
+                        popped += 1
+                        # storeWBIt wraps to "end()" when the SQ empties
+                        # (C++ lsq_unit.cc:910)
+                        if s.state_store_count[tid] == 0:
+                            s.state_storeWBIt[tid] = s.state_store_tail[tid]
+                    s.pending_store_complete = False
+
+        s.up_ff_store_complete = up_ff_store_complete
+
+        # Constraint note: up_clear and up_ff_store_complete are both
+        # @update_ff blocks.  Their order within a component is undefined,
+        # but they are DECOUPLED via separate pending flags
+        # (pending_store_inflight_clear for up_clear, pending_store_complete
+        # for up_ff_store_complete), so no ordering constraint is needed.
+        # PyMTL3's add_constraints does not reliably order @update_ff blocks
+        # within a single component, so the two-flag decoupling is the
+        # correct design.
+
+    def line_trace(s):
+        return "SQStoreCL"

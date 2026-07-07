@@ -7,6 +7,10 @@
 
 ---
 
+> **DEPRECATED by ADR 0020 (2026-07-06):** The MemDepUnit is superseded by StoreSetCL (LSQ sub-block) for the StoreSet predictor (SSIT/LFST/storeList/clear-counter), and by the LSQ itself for per-instruction memory-dependency tracking. The per-instruction tracking layer (memDeps, dependInsts, instsToReplay, pendingWakeups, iq_wakeup, memDepHash, instList, regsReady, stallCounter, squashed) is ELIMINATED — the LQ/SQ entries own this state directly. The CalleeIfcCL methods (insert, insertNonSpec, insertBarrier, regsReady, nonSpecInstReady, issue, completeInst, reschedule, replay) are eliminated — the LSQ handles these directly. The CallerIfcCL outputs (iq_wakeup, mdu_squash_done, mdu_drain_done, mdu_insert_full) are eliminated. See [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md). This spec is retained for historical reference and for the StoreSet predictor algorithm documentation (§2.1-2.4, §3.1, §3.5, §3.6, §3.7) which is reused by StoreSetCL.
+
+---
+
 ## 1. Interfaces and Signals
 
 The MemDepUnit (MDU) is a **per-thread** block contained inside the IQ. It uses a **proactive push model**: the IQ notifies the MDU of dispatch / register-readiness / completion events via `CalleeIfcCL` methods, and the MDU proactively pushes wakeups to the IQ via `CallerIfcCL`. The IQ keeps a per-entry `mem_deps_ready` scoreboard bit, set only by MDU wakeups and checked during the IQ select phase. There is no combinational query path on the IQ scheduling critical path.

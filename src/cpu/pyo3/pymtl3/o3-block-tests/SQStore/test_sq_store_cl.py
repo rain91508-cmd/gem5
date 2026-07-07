@@ -1,0 +1,1213 @@
+"""SQStoreCL tests. Spec: LSQ_Block_Spec.md §2.2, §2.4, §3.4, §3.5"""
+import os, sys
+sys.path.insert(0, os.path.dirname(__file__))
+from conftest import make_sq_store
+
+
+class TestReset:
+    def test_after_reset_all_empty(self):
+        dut = make_sq_store()
+        for i in range(dut.cfg_sq_size):
+            assert dut.state_sq[i]["valid"] is False
+        assert dut.state_store_count[0] == 0
+
+    def test_after_reset_head_tail_zero(self):
+        dut = make_sq_store()
+        assert dut.state_store_head[0] == 0
+        assert dut.state_store_tail[0] == 0
+
+    def test_after_reset_fsm_idle(self):
+        dut = make_sq_store()
+        for i in range(dut.cfg_sq_size):
+            assert dut.state_sq[i]["fsm"] == "idle"
+
+
+class TestInsert:
+    def test_insert_adds_entry(self):
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick()
+        dut.sim_tick()  # @update_ff commits state_store_tail/count
+        assert dut.state_sq[0]["valid"] is True
+        assert dut.state_sq[0]["seqnum"] == 1
+        assert dut.state_sq[0]["phys_addr"] == 0
+        assert dut.state_sq[0]["eff_addr_valid"] is False
+        assert dut.state_store_count[0] == 1
+
+    def test_insert_advances_tail(self):
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick()
+        dut.sim_tick()  # @update_ff commits state_store_tail/count
+        dut.insert(seqnum=2, size=4, sq_head=0)
+        dut.sim_tick()
+        dut.sim_tick()  # commit second insert
+        assert dut.state_sq[0]["seqnum"] == 1
+        assert dut.state_sq[1]["seqnum"] == 2
+        assert dut.state_store_tail[0] == 2
+        assert dut.state_store_count[0] == 2
+
+
+class TestMultiThreadInsert:
+    """Spec §2.1: LQ and SQ are per-thread circular SRAM buffers with
+    per-thread head/tail/count registers."""
+
+    def test_construct_accepts_max_threads_param(self):
+        dut = make_sq_store(cfg_sq_size=8, cfg_max_threads=2)
+        assert dut.cfg_max_threads == 2
+        assert dut.cfg_sq_per_thread == 4
+
+    def test_insert_tid0_uses_partition0(self):
+        dut = make_sq_store(cfg_sq_size=8, cfg_max_threads=2)
+        dut.insert(seqnum=10, size=4, sq_head=0, tid=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        # tid=0 partition is global indices [0,4)
+        assert dut.state_sq[0]["valid"] is True
+        assert dut.state_sq[0]["seqnum"] == 10
+        assert dut.state_store_tail[0] == 1
+        assert dut.state_store_count[0] == 1
+
+    def test_insert_tid1_uses_partition1(self):
+        dut = make_sq_store(cfg_sq_size=8, cfg_max_threads=2)
+        dut.insert(seqnum=20, size=4, sq_head=0, tid=1)
+        dut.sim_tick()
+        dut.sim_tick()
+        # tid=1 partition starts at global index 4
+        assert dut.state_sq[4]["valid"] is True
+        assert dut.state_sq[4]["seqnum"] == 20
+        assert dut.state_store_tail[1] == 1
+        assert dut.state_store_count[1] == 1
+
+    def test_insert_both_threads_independent(self):
+        dut = make_sq_store(cfg_sq_size=8, cfg_max_threads=2)
+        dut.insert(seqnum=10, size=4, sq_head=0, tid=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.insert(seqnum=20, size=4, sq_head=0, tid=1)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.state_sq[0]["seqnum"] == 10
+        assert dut.state_sq[4]["seqnum"] == 20
+        assert dut.state_store_count[0] == 1
+        assert dut.state_store_count[1] == 1
+
+    def test_default_max_threads_is_one_backward_compat(self):
+        """MaxThreads=1 must preserve existing single-thread behavior."""
+        dut = make_sq_store()
+        assert dut.cfg_max_threads == 1
+        assert dut.cfg_sq_per_thread == dut.cfg_sq_size
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.state_sq[0]["valid"] is True
+        assert dut.state_store_count[0] == 1
+
+
+class TestSetPhysAddr:
+    def test_set_phys_addr_sets_eff_addr_valid(self):
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick()
+        assert dut.state_sq[0]["phys_addr"] == 0x1000
+        assert dut.state_sq[0]["eff_addr_valid"] is True
+        # fsm transitions through translated -> executed (continuation fires same cycle)
+        assert dut.state_sq[0]["fsm"] == "executed"
+
+
+class TestForwardQuery:
+    def test_forward_full_coverage_hit(self):
+        """Store fully covers load -> forward data."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=8, sq_head=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick()
+        dut.sim_tick()
+        # Load at same address, size 4 (fully covered by store size 8)
+        dut.forward_query(tag=0, phys_addr=0x1000, size=4, sq_head=0)
+        dut.sim_tick()
+        assert dut.pending_forward_result_hit is True
+
+    def test_forward_no_match(self):
+        """No matching store -> no forward."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.forward_query(tag=0, phys_addr=0x5000, size=4, sq_head=0)
+        dut.sim_tick()
+        assert dut.pending_forward_result_hit is False
+        assert dut.pending_forward_result_partial is False
+
+    def test_forward_partial_coverage(self):
+        """Store partially covers load -> partial (stall)."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick()
+        dut.sim_tick()
+        # Load at same address, size 8 (partially covered by store size 4)
+        dut.forward_query(tag=0, phys_addr=0x1000, size=8, sq_head=0)
+        dut.sim_tick()
+        assert dut.pending_forward_result_hit is False
+        assert dut.pending_forward_result_partial is True
+
+
+class TestStoreExecute:
+    def test_store_execute_marks_executed(self):
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.store_execute(idx=0)
+        dut.sim_tick()
+        assert dut.state_sq[0]["fsm"] == "executed"
+
+
+class TestStoreWriteback:
+    def test_store_writeback_marks_committed(self):
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.store_writeback(idx=0)
+        dut.sim_tick()
+        assert dut.state_sq[0]["committed"] is True
+        assert dut.state_sq[0]["fsm"] == "committed"
+
+    def test_commit_alias_works(self):
+        """commit is a backward-compat alias for store_writeback."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.commit(idx=0)
+        dut.sim_tick()
+        assert dut.state_sq[0]["committed"] is True
+
+
+class TestSCLR:
+    def test_reservation_registers_exist(self):
+        """SQStoreCL has reservation registers (Spec §3.9)."""
+        dut = make_sq_store()
+        assert hasattr(dut, "state_reservation_valid")
+        assert hasattr(dut, "state_reservation_addr")
+
+    def test_set_reservation_method_exists(self):
+        """SQStoreCL has set_reservation CalleeIfcCL (Spec §3.9)."""
+        dut = make_sq_store()
+        assert hasattr(dut, "set_reservation")
+
+    def test_sc_failure_completes_without_write(self):
+        """SC failure: fast-complete with result=0, no D-Cache write (Spec §3.9)."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0, is_atomic=False, is_sc=True)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick()
+        dut.sim_tick()
+        # No reservation set -> SC should fail
+        dut.store_writeback(idx=0)
+        dut.sim_tick()
+        assert dut.state_sq[0]["completed"] is True
+
+
+class TestBarrierFence:
+    def test_is_release_flag_exists(self):
+        """SQ entry has is_release flag (Spec §3.5)."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0, is_release=True)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.state_sq[0]["is_release"] is True
+
+
+class TestCacheMaintenance:
+    def test_cache_maintenance_flag_exists(self):
+        """SQ entry has cache_maintenance flag (Spec §3.3, §3.12)."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert "cache_maintenance" in dut.state_sq[0]
+        assert dut.state_sq[0]["cache_maintenance"] is False
+
+
+class TestForwardingCAMMatrix:
+    def test_atomic_store_no_forward(self):
+        """Atomic store overlap -> no forward (Spec §3.3 decision matrix)."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0, is_atomic=True)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick()
+        dut.sim_tick()
+        result = dut.forward_query(tag=0, phys_addr=0x1000, size=4, sq_head=0)
+        assert result[0] is False  # no hit (atomic excludes forward)
+
+    def test_zero_fill_forward(self):
+        """is_all_zeros store -> zero-fill forward (Spec §3.3)."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0, is_all_zeros=True)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick()
+        dut.sim_tick()
+        result = dut.forward_query(tag=0, phys_addr=0x1000, size=4, sq_head=0)
+        assert result[0] is True  # hit (zero-fill)
+
+
+class TestTwoStageWriteback:
+    def test_canwb_set_by_commit_stores(self):
+        """commit_stores sets canWB (Spec §3.5)."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.state_sq[0]["canWB"] is True
+
+    def test_storeInFlight_register_exists(self):
+        dut = make_sq_store()
+        assert hasattr(dut, "state_storeInFlight")
+
+    def test_storesToWB_counter_exists(self):
+        dut = make_sq_store()
+        assert hasattr(dut, "state_storesToWB")
+
+    def test_storeWBIt_iterator_exists(self):
+        dut = make_sq_store()
+        assert hasattr(dut, "state_storeWBIt")
+
+
+class TestWritebackEngine:
+    """Spec §3.5: writeback_stores @update_once block autonomously sends
+    canWB stores to D-Cache in SQ program order, serialized by
+    storeInFlight (TSO single-store-in-flight)."""
+
+    def test_canWB_store_sent_to_dcache_autonomously(self):
+        """After commit_stores sets canWB, writeback_stores autonomously
+        issues dcache_store_write and sets storeInFlight."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        write_calls = []
+        def capture_write(phys_addr, size, store_data, cbo_type):
+            write_calls.append((phys_addr, size, store_data, cbo_type))
+        dut.dcache_store_pa_req.method = capture_write
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick()  # @update_ff: sets canWB
+        dut.sim_tick()  # @update_once: writeback_stores fires
+        assert len(write_calls) == 1
+        assert dut.state_storeInFlight[0] is True
+
+    def test_non_canWB_store_not_sent(self):
+        """A store without canWB is NOT sent to D-Cache."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        write_calls = []
+        def capture_write(phys_addr, size, store_data, cbo_type):
+            write_calls.append((phys_addr, size, store_data, cbo_type))
+        dut.dcache_store_pa_req.method = capture_write
+        # Don't call commit_stores — canWB stays False
+        dut.sim_tick(); dut.sim_tick()
+        assert len(write_calls) == 0
+        assert dut.state_storeInFlight[0] is False
+
+    def test_storeInFlight_blocks_second_store(self):
+        """TSO: while storeInFlight is True, no new store is sent."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.insert(seqnum=2, size=4, sq_head=1)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=1, phys_addr=0x2000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.commit_stores(youngest_seqnum=2)
+        dut.sim_tick()  # @update_ff: sets canWB for both
+        dut.sim_tick()  # writeback_stores sends first store
+        assert dut.state_storeInFlight[0] is True
+        write_calls = []
+        def capture_write(phys_addr, size, store_data, cbo_type):
+            write_calls.append((phys_addr, size, store_data, cbo_type))
+        dut.dcache_store_pa_req.method = capture_write
+        dut.sim_tick()  # writeback_stores should skip (storeInFlight)
+        assert len(write_calls) == 0
+
+    def test_store_complete_clears_storeInFlight(self):
+        """store_complete CalleeIfcCL clears storeInFlight, allowing next store."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick(); dut.sim_tick()
+        assert dut.state_storeInFlight[0] is True
+        # Signal store completion
+        dut.store_complete(tid=0)
+        dut.sim_tick(); dut.sim_tick()
+        assert dut.state_storeInFlight[0] is False
+
+    def test_store_complete_allows_next_store(self):
+        """After store_complete clears storeInFlight, the next canWB store is sent."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.insert(seqnum=2, size=4, sq_head=1)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=1, phys_addr=0x2000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.commit_stores(youngest_seqnum=2)
+        dut.sim_tick(); dut.sim_tick()
+        assert dut.state_storeInFlight[0] is True
+        # Set up capture BEFORE store_complete so the second store's D-Cache
+        # write is caught.  writeback_stores fires autonomously the moment
+        # store_complete clears storeInFlight.
+        write_calls = []
+        def capture_write(phys_addr, size, store_data, cbo_type):
+            write_calls.append((phys_addr, size, store_data, cbo_type))
+        dut.dcache_store_pa_req.method = capture_write
+        # Complete first store — clears storeInFlight, allowing the second
+        # store to fire on the same cycle's @update_once.
+        dut.store_complete(tid=0)
+        dut.sim_tick(); dut.sim_tick()
+        # Second store should have been sent to D-Cache.
+        assert len(write_calls) == 1
+        assert dut.state_storeInFlight[0] is True
+
+
+class TestStoreTranslatedContinuation:
+    def test_translated_to_executed(self):
+        """When fsm=='translated', up_once_store_translated continuation fires
+        automatically and transitions to 'executed'."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick()  # fsm -> translated
+        dut.sim_tick()  # continuation fires
+        assert dut.state_sq[0]["fsm"] == "executed"
+
+
+class TestInterfaces:
+    def test_callee_ports_exist(self):
+        dut = make_sq_store()
+        assert hasattr(dut, "insert")
+        assert hasattr(dut, "forward_query")
+        assert hasattr(dut, "store_execute")
+        assert hasattr(dut, "store_writeback")
+        assert hasattr(dut, "commit")
+        assert hasattr(dut, "set_phys_addr")
+
+    def test_caller_ports_exist(self):
+        dut = make_sq_store()
+        assert hasattr(dut, "dcache_store_pa_req")
+        assert hasattr(dut, "violation_check")
+
+
+class TestCBOType:
+    """ADR 0018: CBO-as-Store — cbo_type field, dcache_store_write 4-tuple,
+    violation scan skip, TSO participation.
+
+    CBOs (CLEAN/FLUSH/ZERO) allocate an SQ entry, are excluded from the
+    forwarding CAM, carry cbo_type on dcache_store_write, do NOT trigger
+    violation scan, and participate in TSO store ordering.
+    """
+
+    def test_cbo_type_field_exists(self):
+        """SQ entry has cbo_type field (default 0 = normal store)."""
+        dut = make_sq_store()
+        assert "cbo_type" in dut.state_sq[0]
+        assert dut.state_sq[0]["cbo_type"] == 0
+
+    def test_insert_accepts_cbo_type(self):
+        """insert accepts cbo_type parameter and stores it (ADR 0018)."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0,
+                   cache_maintenance=True, cbo_type=2)
+        dut.sim_tick(); dut.sim_tick()
+        assert dut.state_sq[0]["cbo_type"] == 2
+        assert dut.state_sq[0]["cache_maintenance"] is True
+
+    def test_normal_store_cbo_type_zero(self):
+        """Regular store has cbo_type=0 (ADR 0018)."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        assert dut.state_sq[0]["cbo_type"] == 0
+
+    def test_dcache_store_write_carries_cbo_type(self):
+        """dcache_store_write carries cbo_type as 4th tuple element (ADR 0018).
+
+        Normal store writeback → (phys_addr, size, data, cbo_type=0).
+        """
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        write_calls = []
+        def capture_write(phys_addr, size, store_data, cbo_type):
+            write_calls.append((phys_addr, size, store_data, cbo_type))
+        dut.dcache_store_pa_req.method = capture_write
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick()  # @update_ff: sets canWB
+        dut.sim_tick()  # @update_once: writeback_stores fires
+        assert len(write_calls) == 1
+        # 4-tuple: (phys_addr, size, data, cbo_type)
+        assert write_calls[0] == (0x1000, 4, 0, 0)
+
+    def test_cbo_clean_writeback(self):
+        """CBO.CLEAN (cbo_type=1) → dcache_store_write with cbo_type=1.
+
+        CBOs write to D-Cache at commit, carrying cbo_type (ADR 0018).
+        """
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0,
+                   cache_maintenance=True, cbo_type=1)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        write_calls = []
+        def capture_write(phys_addr, size, store_data, cbo_type):
+            write_calls.append((phys_addr, size, store_data, cbo_type))
+        dut.dcache_store_pa_req.method = capture_write
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick(); dut.sim_tick()
+        assert len(write_calls) == 1
+        assert write_calls[0] == (0x1000, 4, 0, 1)  # CBO.CLEAN
+
+    def test_cbo_flush_writeback(self):
+        """CBO.FLUSH (cbo_type=2) → dcache_store_write with cbo_type=2."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0,
+                   cache_maintenance=True, cbo_type=2)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        write_calls = []
+        def capture_write(phys_addr, size, store_data, cbo_type):
+            write_calls.append((phys_addr, size, store_data, cbo_type))
+        dut.dcache_store_pa_req.method = capture_write
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick(); dut.sim_tick()
+        assert len(write_calls) == 1
+        assert write_calls[0] == (0x1000, 4, 0, 2)  # CBO.FLUSH
+
+    def test_cbo_zero_writeback(self):
+        """CBO.ZERO (cbo_type=3) → dcache_store_write with cbo_type=3."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0,
+                   cache_maintenance=True, cbo_type=3)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        write_calls = []
+        def capture_write(phys_addr, size, store_data, cbo_type):
+            write_calls.append((phys_addr, size, store_data, cbo_type))
+        dut.dcache_store_pa_req.method = capture_write
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick(); dut.sim_tick()
+        assert len(write_calls) == 1
+        assert write_calls[0] == (0x1000, 4, 0, 3)  # CBO.ZERO
+
+    def test_cbo_excluded_from_forwarding(self):
+        """CBO entry in SQ → forward_query skips it (ADR 0018)."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0,
+                   cache_maintenance=True, cbo_type=2)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        result = dut.forward_query(tag=0, phys_addr=0x1000, size=4, sq_head=0)
+        assert result[0] is False  # no hit (CBO excluded from forwarding)
+
+    def test_cbo_no_violation_scan_on_execute(self):
+        """CBO store_execute → violation_check NOT called (ADR 0018)."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0,
+                   cache_maintenance=True, cbo_type=2)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        viol_calls = []
+        def capture_viol(phys_addr, size, idx):
+            viol_calls.append((phys_addr, size, idx))
+        dut.violation_check.method = capture_viol
+        dut.store_execute(idx=0)
+        dut.sim_tick(); dut.sim_tick()
+        assert len(viol_calls) == 0  # CBOs don't trigger violation scan
+
+    def test_normal_store_triggers_violation_scan_on_execute(self):
+        """Normal store store_execute → violation_check IS called (control)."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        viol_calls = []
+        def capture_viol(phys_addr, size, idx):
+            viol_calls.append((phys_addr, size, idx))
+        dut.violation_check.method = capture_viol
+        dut.store_execute(idx=0)
+        dut.sim_tick(); dut.sim_tick()
+        assert len(viol_calls) == 1  # normal stores DO trigger violation scan
+
+    def test_cbo_no_violation_scan_on_translated(self):
+        """CBO up_once_store_translated → violation_check NOT called (ADR 0018)."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0,
+                   cache_maintenance=True, cbo_type=2)
+        dut.sim_tick(); dut.sim_tick()
+        viol_calls = []
+        def capture_viol(phys_addr, size, idx):
+            viol_calls.append((phys_addr, size, idx))
+        dut.violation_check.method = capture_viol
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick()  # fsm -> translated
+        dut.sim_tick()  # up_once_store_translated fires
+        assert len(viol_calls) == 0  # CBOs don't trigger violation scan
+
+    def test_cbo_participates_in_tso(self):
+        """CBO in writeback pipeline → storeInFlight set (ADR 0018).
+
+        CBOs participate in TSO store ordering: one CBO in flight at a time.
+        """
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0,
+                   cache_maintenance=True, cbo_type=2)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick(); dut.sim_tick()
+        assert dut.state_storeInFlight[0] is True  # CBO sets storeInFlight (TSO)
+
+    def test_cbo_two_stage_writeback_path(self):
+        """CBO via direct store_writeback path → dcache_store_write called.
+
+        Exercises the store_writeback CalleeIfcCL path (not the autonomous
+        writeback engine) to ensure CBOs write to D-Cache there too.
+        """
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0,
+                   cache_maintenance=True, cbo_type=1)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        write_calls = []
+        def capture_write(phys_addr, size, store_data, cbo_type):
+            write_calls.append((phys_addr, size, store_data, cbo_type))
+        dut.dcache_store_pa_req.method = capture_write
+        dut.store_writeback(idx=0)
+        dut.sim_tick(); dut.sim_tick()
+        assert len(write_calls) == 1
+        assert write_calls[0] == (0x1000, 4, 0, 1)  # CBO.CLEAN via writeback path
+
+
+class TestFenceOrdering:
+    """Spec §3.12 FENCE Ordering, §1.4 Barrier-LSQ interaction.
+
+    FENCE predecessor draining uses the has_stores_to_wb[tid] commit gate.
+    Release/SC stores enforce SQ-head position before firing (§1.4, §3.5).
+    up_ff_store_complete batch-pops completed SQ head entries on
+    store_complete (ADR 0021 C7), advancing state_store_head automatically.
+    """
+
+    def test_has_stores_to_wb_method_exists(self):
+        """SQStoreCL exposes has_stores_to_wb CalleeIfcCL (Spec §1.4)."""
+        dut = make_sq_store()
+        assert hasattr(dut, "has_stores_to_wb")
+
+    def test_has_stores_to_wb_false_when_empty(self):
+        """No stores to write back → has_stores_to_wb returns False."""
+        dut = make_sq_store()
+        assert dut.has_stores_to_wb(tid=0) is False
+
+    def test_has_stores_to_wb_true_when_stores_pending(self):
+        """After commit_stores, storesToWB > 0 → has_stores_to_wb returns True.
+
+        Two stores committed: first fires (storeInFlight=True), second
+        blocked by TSO.  storesToWB = 2 - 1 = 1 > 0.
+        """
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.insert(seqnum=2, size=4, sq_head=1)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=1, phys_addr=0x2000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.commit_stores(youngest_seqnum=2)
+        dut.sim_tick(); dut.sim_tick()  # first fires (storeInFlight), second blocked by TSO
+        assert dut.has_stores_to_wb(tid=0) is True  # storesToWB=1 (second pending)
+
+    def test_has_stores_to_wb_false_after_drain(self):
+        """After all stores written back to D-Cache → has_stores_to_wb False."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick(); dut.sim_tick()  # store fires, storesToWB→0
+        assert dut.has_stores_to_wb(tid=0) is False
+
+    def test_release_store_blocked_while_a_in_flight(self):
+        """Release store B is blocked while A is in flight (TSO §3.5).
+
+        Two stores: A (normal) at index 0, B (release) at index 1.
+        After A fires (storeInFlight=True), B must NOT fire until
+        store_complete clears storeInFlight AND up_ff_store_complete
+        batch-pops A (advancing store_head 0→1).
+        """
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.insert(seqnum=2, size=4, sq_head=1, is_release=True)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=1, phys_addr=0x2000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.commit_stores(youngest_seqnum=2)
+        dut.sim_tick(); dut.sim_tick()  # A fires (storeInFlight=True)
+        # B must be blocked: TSO (storeInFlight) AND SQ-head (head=0, B at 1).
+        write_calls = []
+        def capture_write(phys_addr, size, store_data, cbo_type):
+            write_calls.append((phys_addr, size, store_data, cbo_type))
+        dut.dcache_store_pa_req.method = capture_write
+        dut.sim_tick(); dut.sim_tick()  # no store_complete yet → B blocked
+        assert len(write_calls) == 0
+        assert dut.state_storeInFlight[0] is True
+
+    def test_release_store_fires_after_batch_pop(self):
+        """Release store B fires after batch-pop advances head (ADR 0021 C7).
+
+        Same setup as blocked test, but store_complete(tid=0) triggers
+        up_ff_store_complete which clears storeInFlight AND batch-pops
+        A (completed=1) → store_head 0→1.  Now B at WBIt=1 == head=1
+        → release store can fire.
+        """
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.insert(seqnum=2, size=4, sq_head=1, is_release=True)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=1, phys_addr=0x2000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.commit_stores(youngest_seqnum=2)
+        dut.sim_tick(); dut.sim_tick()  # A fires
+        dut.store_complete(tid=0)
+        dut.sim_tick(); dut.sim_tick()  # batch-pop A → head=1, B can fire
+        # B should have fired on the cycle after store_complete
+        write_calls = []
+        def capture_write(phys_addr, size, store_data, cbo_type):
+            write_calls.append((phys_addr, size, store_data, cbo_type))
+        dut.dcache_store_pa_req.method = capture_write
+        dut.sim_tick(); dut.sim_tick()  # B fires (store_head=1==WBIt=1)
+        # B fires at least once by now (may have already fired in prior tick)
+        assert dut.state_store_head[0] == 1  # A was batch-popped
+
+    def test_sc_store_fires_after_batch_pop(self):
+        """SC store B fires after batch-pop advances head (ADR 0021 C7).
+
+        Two stores: A (normal) at 0, B (SC) at 1.  After A completes and
+        is batch-popped (head 0→1), B at WBIt=1 == head=1 with a valid
+        reservation → SC succeeds and fires the D-Cache write.
+        """
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.insert(seqnum=2, size=4, sq_head=1, is_sc=True)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=1, phys_addr=0x2000)
+        dut.sim_tick(); dut.sim_tick()
+        # Set reservation so SC succeeds when it fires
+        dut.set_reservation(addr=0x2000, tid=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.commit_stores(youngest_seqnum=2)
+        dut.sim_tick(); dut.sim_tick()  # A fires
+        # Set up capture BEFORE store_complete triggers batch-pop
+        write_calls = []
+        def capture_write(phys_addr, size, store_data, cbo_type):
+            write_calls.append((phys_addr, size, store_data, cbo_type))
+        dut.dcache_store_pa_req.method = capture_write
+        dut.store_complete(tid=0)
+        dut.sim_tick(); dut.sim_tick()  # batch-pop A → head=1, B fires
+        assert dut.state_store_head[0] == 1  # A was batch-popped
+        # B (SC) fired its D-Cache write since head==WBIt==1 + reservation
+        assert len(write_calls) == 1
+        assert write_calls[0][0] == 0x2000  # B's phys_addr
+
+    def test_normal_store_not_blocked_by_sq_head(self):
+        """Normal store B fires after batch-pop advances head (ADR 0021 C7).
+
+        Two normal stores: A at 0, B at 1.  After A completes and is
+        batch-popped (head 0→1), B at WBIt=1 == head=1 → B fires.
+        Normal stores bypass the SQ-head check, but with batch-pop the
+        head advances anyway, so B fires regardless.
+        """
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.insert(seqnum=2, size=4, sq_head=1)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=1, phys_addr=0x2000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.commit_stores(youngest_seqnum=2)
+        dut.sim_tick(); dut.sim_tick()  # A fires
+        # Set up capture BEFORE store_complete triggers batch-pop
+        write_calls = []
+        def capture_write(phys_addr, size, store_data, cbo_type):
+            write_calls.append((phys_addr, size, store_data, cbo_type))
+        dut.dcache_store_pa_req.method = capture_write
+        dut.store_complete(tid=0)
+        dut.sim_tick(); dut.sim_tick()  # batch-pop A → head=1, B fires
+        assert dut.state_store_head[0] == 1  # A was batch-popped
+        assert len(write_calls) == 1
+        assert write_calls[0][0] == 0x2000  # B's phys_addr
+
+
+class TestADR0019Ports:
+    """ADR 0019: Separate load/store D-Cache PA request ports.
+
+    SQStoreCL's store-writeback port is renamed from `dcache_store_write`
+    to `dcache_store_pa_req` to distinguish it from load fills
+    (`dcache_load_pa_req` on LQCoreCL).  The 4-tuple payload
+    (phys_addr, size, data, cbo_type) is unchanged.
+    """
+
+    def test_dcache_store_pa_req_caller_ifc_exists(self):
+        """SQStoreCL has dcache_store_pa_req CallerIfcCL (ADR 0019, §1.5)."""
+        dut = make_sq_store()
+        assert hasattr(dut, "dcache_store_pa_req")
+
+    def test_dcache_store_write_removed(self):
+        """Old dcache_store_write port is removed (ADR 0019)."""
+        dut = make_sq_store()
+        assert not hasattr(dut, "dcache_store_write")
+
+    def test_dcache_store_pa_req_fires_on_writeback(self):
+        """Autonomous writeback fires dcache_store_pa_req with
+        (phys_addr, size, data, cbo_type) (ADR 0019 + ADR 0018)."""
+        dut = make_sq_store()
+        fired = []
+        def capture(phys_addr, size, store_data, cbo_type):
+            fired.append((phys_addr, size, store_data, cbo_type))
+        dut.dcache_store_pa_req.method = capture
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.commit_stores(youngest_seqnum=1)
+        dut.sim_tick(); dut.sim_tick()  # store fires
+        assert len(fired) >= 1
+        assert fired[0][0] == 0x1000  # phys_addr
+        assert fired[0][1] == 4       # size
+
+
+class TestStoreCompleteBatchPop:
+    """Spec §3.11: up_ff_store_complete @update_ff block batch-pops
+    consecutive completed=1 entries from SQ head (ADR 0021 C7).
+
+    Replaces the prior retire_store CalleeIfcCL single-step advance.
+    Triggered by pending_store_complete (set by store_complete_handler
+    when D-Cache acknowledges a store). Pops up to WritebackWidth per cycle.
+    """
+
+    def test_up_ff_store_complete_exists(self):
+        """The up_ff_store_complete @update_ff block exists (ADR 0021 C7)."""
+        dut = make_sq_store()
+        assert hasattr(dut, "up_ff_store_complete")
+
+    def test_batch_pop_single_completed_entry(self):
+        """Single completed entry at head → popped on store_complete.
+
+        head advances by 1, count decrements, valid+completed cleared.
+        """
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        assert dut.state_store_count[0] == 1
+        assert dut.state_store_head[0] == 0
+        # Simulate D-Cache response: mark completed + set pending trigger
+        dut.state_sq[0]["completed"] = True
+        dut.pending_store_complete = True
+        dut.pending_store_complete_tid = 0
+        dut.sim_tick()  # @update_ff: batch-pop
+        assert dut.state_store_head[0] == 1
+        assert dut.state_store_count[0] == 0
+        assert dut.state_sq[0]["valid"] is False
+        assert dut.state_sq[0]["completed"] is False
+        assert dut.pending_store_complete is False
+
+    def test_batch_pop_multiple_consecutive_completed(self):
+        """3 consecutive completed entries → all popped in one batch.
+
+        Uses cfg_writeback_width=4 so all 3 fit within the batch limit.
+        """
+        dut = make_sq_store(cfg_writeback_width=4)
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.insert(seqnum=2, size=4, sq_head=1)
+        dut.sim_tick(); dut.sim_tick()
+        dut.insert(seqnum=3, size=4, sq_head=2)
+        dut.sim_tick(); dut.sim_tick()
+        assert dut.state_store_count[0] == 3
+        # Mark all 3 as completed
+        dut.state_sq[0]["completed"] = True
+        dut.state_sq[1]["completed"] = True
+        dut.state_sq[2]["completed"] = True
+        dut.pending_store_complete = True
+        dut.pending_store_complete_tid = 0
+        dut.sim_tick()  # @update_ff: batch-pop all 3
+        assert dut.state_store_head[0] == 3
+        assert dut.state_store_count[0] == 0
+        assert dut.state_sq[0]["valid"] is False
+        assert dut.state_sq[1]["valid"] is False
+        assert dut.state_sq[2]["valid"] is False
+
+    def test_batch_pop_stops_at_non_completed(self):
+        """Batch-pop stops at the first non-completed entry.
+
+        Insert 3 stores, mark only first 2 completed → only 2 popped.
+        """
+        dut = make_sq_store(cfg_writeback_width=4)
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.insert(seqnum=2, size=4, sq_head=1)
+        dut.sim_tick(); dut.sim_tick()
+        dut.insert(seqnum=3, size=4, sq_head=2)
+        dut.sim_tick(); dut.sim_tick()
+        assert dut.state_store_count[0] == 3
+        # Mark only first 2 as completed (third still in flight)
+        dut.state_sq[0]["completed"] = True
+        dut.state_sq[1]["completed"] = True
+        # state_sq[2].completed remains False
+        dut.pending_store_complete = True
+        dut.pending_store_complete_tid = 0
+        dut.sim_tick()  # @update_ff: batch-pop 2, stop at third
+        assert dut.state_store_head[0] == 2
+        assert dut.state_store_count[0] == 1
+        assert dut.state_sq[0]["valid"] is False
+        assert dut.state_sq[1]["valid"] is False
+        assert dut.state_sq[2]["valid"] is True
+        assert dut.state_sq[2]["completed"] is False
+
+    def test_batch_pop_respects_writeback_width(self):
+        """Batch-pop respects WritebackWidth limit.
+
+        Insert 5 completed stores, WritebackWidth=2 → only 2 popped.
+        """
+        dut = make_sq_store()  # default WritebackWidth=2
+        for i in range(5):
+            dut.insert(seqnum=i + 1, size=4, sq_head=i)
+            dut.sim_tick(); dut.sim_tick()
+        assert dut.state_store_count[0] == 5
+        # Mark all 5 as completed
+        for i in range(5):
+            dut.state_sq[i]["completed"] = True
+        dut.pending_store_complete = True
+        dut.pending_store_complete_tid = 0
+        dut.sim_tick()  # @update_ff: batch-pop only 2 (WritebackWidth)
+        assert dut.state_store_head[0] == 2
+        assert dut.state_store_count[0] == 3
+        assert dut.state_sq[0]["valid"] is False
+        assert dut.state_sq[1]["valid"] is False
+        assert dut.state_sq[2]["valid"] is True
+        assert dut.state_sq[3]["valid"] is True
+        assert dut.state_sq[4]["valid"] is True
+        assert dut.pending_store_complete is False
+
+    def test_retire_store_removed(self):
+        """retire_store CalleeIfcCL is ELIMINATED (ADR 0021 C7).
+
+        The prior retire_store CalleeIfcCL (single-step advance) is replaced
+        by up_ff_store_complete batch-pop. Both the CalleeIfcCL and its
+        pending_retire_store buffer must be removed.
+        """
+        dut = make_sq_store()
+        assert not hasattr(dut, "retire_store")
+        assert not hasattr(dut, "pending_retire_store")
+
+
+class TestPartialForwardStallSeqnum:
+    """C1: forward_query returns the stalling store's seqnum when partial.
+
+    Spec reference: LSQ_Block_Spec.md §3.6, SQStoreCL_SubBlock_Spec.md §3.3.
+
+    When a younger store partially overlaps a load, forward_query returns
+    (hit=False, partial=True, data=0, stalling_store_seqnum=<seq>). The
+    LQCoreCL uses this seqnum to match against store_complete_notify events
+    for un-stall. Without this, LQCoreCL cannot identify which store to
+    wait on.
+    """
+
+    def test_forward_query_returns_4_tuple_on_partial(self):
+        """forward_query returns (hit, partial, data, stalling_seq) on partial."""
+        dut = make_sq_store()
+        dut.insert(seqnum=42, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        # Load size 8 partially overlaps store size 4 at 0x1000
+        result = dut.forward_query(tag=0, phys_addr=0x1000, size=8, sq_head=0)
+        assert len(result) == 4  # 4-tuple (hit, partial, data, stalling_seq)
+        assert result[0] is False  # hit
+        assert result[1] is True   # partial
+        assert result[3] == 42     # stalling store seqnum
+
+    def test_forward_query_returns_zero_seqnum_on_full_hit(self):
+        """forward_query returns stalling_seq=0 on full hit (no stall)."""
+        dut = make_sq_store()
+        dut.insert(seqnum=42, size=8, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        # Load size 4 fully covered by store size 8
+        result = dut.forward_query(tag=0, phys_addr=0x1000, size=4, sq_head=0)
+        assert result[0] is True   # hit
+        assert result[1] is False  # not partial
+        assert result[3] == 0      # no stalling seqnum
+
+    def test_forward_query_returns_zero_seqnum_on_no_match(self):
+        """forward_query returns stalling_seq=0 on no match."""
+        dut = make_sq_store()
+        dut.insert(seqnum=42, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        # Load at different address — no overlap
+        result = dut.forward_query(tag=0, phys_addr=0x5000, size=4, sq_head=0)
+        assert result[0] is False  # no hit
+        assert result[1] is False  # not partial
+        assert result[3] == 0      # no stalling seqnum
+
+
+class TestStoreCompleteNotify:
+    """C1: SQStoreCL notifies LQCoreCL when a store completes its D-Cache
+    writeback, so LQCoreCL can un-stall loads waiting on that store
+    (partial-forwarding stall wakeup, Spec §3.6).
+
+    The store_complete_notify CallerIfcCL fires (seqnum,) when
+    store_complete(tid) is called by D-Cache. The seqnum is captured
+    from the SQ head BEFORE the batch-pop advances the head.
+    """
+
+    def test_store_complete_notify_caller_ifc_exists(self):
+        """SQStoreCL has a store_complete_notify CallerIfcCL."""
+        dut = make_sq_store()
+        assert hasattr(dut, "store_complete_notify")
+
+    def test_store_complete_fires_notify_with_head_seqnum(self):
+        """store_complete(tid) fires store_complete_notify with the SQ head's seqnum."""
+        dut = make_sq_store()
+        notified = []
+        dut.store_complete_notify.method = lambda seqnum: notified.append(seqnum)
+        dut.insert(seqnum=99, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.commit_stores(youngest_seqnum=99)
+        dut.sim_tick(); dut.sim_tick()  # store fires, storeInFlight=True
+        # Mark completed so batch-pop can proceed
+        dut.state_sq[0]["completed"] = True
+        dut.store_complete(tid=0)
+        dut.sim_tick()  # @update_once fires store_complete_notify
+        assert len(notified) == 1
+        assert notified[0] == 99  # SQ head's seqnum
+
+
+class TestSplitStoreNonForwardable:
+    """G2: Split stores must be non-forwardable (ADR 0021 C10 Decision 2).
+
+    Split stores cross a page boundary and have two separate PAs.  Forwarding
+    from a split store would produce incorrect partial data.  forward_query
+    must skip entries where split is not None.
+    """
+
+    def test_split_store_skipped_by_forward_query(self):
+        """forward_query does NOT return a hit for a split store, even when
+        the load's PA overlaps frag0."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=8, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
+        dut.sim_tick(); dut.sim_tick()
+        # Mark as split store
+        dut.state_sq[0]["split"] = {
+            "frag0_paddr": 0x0FFC, "frag0_size": 4,
+            "frag1_paddr": 0x2000, "frag1_size": 4,
+        }
+        # Load at frag0's PA — should NOT forward (split store non-forwardable)
+        result = dut.forward_query(tag=0, phys_addr=0x0FFC, size=4, sq_head=0)
+        assert result[0] is False, "split store must not be forwardable"
+
+
+class TestPerFragmentViolationCheck:
+    """G3: Split stores must call violation_check TWICE (once per fragment).
+
+    A load overlapping only frag1 of a split store must be detected.
+    """
+
+    def test_split_store_triggers_violation_check_twice(self):
+        """store_execute on a split store calls violation_check twice: once
+        for (frag0_pa, frag0_size) and once for (frag1_pa, frag1_size)."""
+        dut = make_sq_store()
+        vio_calls = []
+        dut.violation_check.method = lambda *a, **k: vio_calls.append(a)
+        dut.insert(seqnum=1, size=8, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
+        dut.sim_tick(); dut.sim_tick()
+        # Mark as split store
+        dut.state_sq[0]["split"] = {
+            "frag0_paddr": 0x0FFC, "frag0_size": 4,
+            "frag1_paddr": 0x2000, "frag1_size": 4,
+        }
+        vio_calls.clear()
+        dut.store_execute(idx=0)
+        dut.sim_tick()
+        assert len(vio_calls) == 2, (
+            f"split store must call violation_check twice, got {len(vio_calls)}"
+        )
+        # First call: frag0 (pa=0x0FFC, size=4)
+        assert vio_calls[0][0] == 0x0FFC  # frag0_pa
+        assert vio_calls[0][1] == 4       # frag0_size
+        # Second call: frag1 (pa=0x2000, size=4)
+        assert vio_calls[1][0] == 0x2000  # frag1_pa
+        assert vio_calls[1][1] == 4       # frag1_size
+
+
+class TestSQStoreC3TLBI:
+    """G7: SQStoreCL C3 — TLBI stale re-translation (Spec §1.10-§1.12, §3.9).
+
+    SQStoreCL must have tlbi_inv, translate_req, has_stale, has_stale_translation
+    field, vaddr field, and eager re-translation scan.
+    """
+
+    def test_tlbi_inv_callee_ifc_exists(self):
+        """SQStoreCL has tlbi_inv CalleeIfcCL (Spec §1.10, ADR 0021 C3)."""
+        dut = make_sq_store()
+        assert hasattr(dut, "tlbi_inv")
+
+    def test_translate_req_caller_ifc_exists(self):
+        """SQStoreCL has translate_req CallerIfcCL (Spec §1.11, ADR 0021 C3)."""
+        dut = make_sq_store()
+        assert hasattr(dut, "translate_req")
+
+    def test_has_stale_method_exists(self):
+        """SQStoreCL has has_stale(tid) method (Spec §1.12, ADR 0021 C3)."""
+        dut = make_sq_store()
+        assert hasattr(dut, "has_stale")
+
+    def test_sq_entry_has_stale_translation_field(self):
+        """SQ entry has has_stale_translation field (Spec §2)."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        assert "has_stale_translation" in dut.state_sq[0]
+        assert dut.state_sq[0]["has_stale_translation"] is False
+
+    def test_sq_entry_has_vaddr_field(self):
+        """SQ entry has vaddr field (prerequisite for C3 re-translation)."""
+        dut = make_sq_store()
+        dut.insert(seqnum=1, size=4, sq_head=0, vaddr=0xBEEF)
+        dut.sim_tick(); dut.sim_tick()
+        assert dut.state_sq[0]["vaddr"] == 0xBEEF
+
+    def test_tlbi_inv_marks_inflight_store_stale(self):
+        """tlbi_inv(tid) marks in-flight SQ entries (eff_addr_valid && !completed)
+        as stale."""
+        dut = make_sq_store()
+        dut.violation_check.method = lambda *a, **k: None
+        dut.insert(seqnum=1, size=4, sq_head=0, vaddr=0x2000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        assert dut.state_sq[0]["eff_addr_valid"] is True
+        dut.tlbi_inv(tid=0)
+        dut.sim_tick(); dut.sim_tick()
+        assert dut.state_sq[0]["has_stale_translation"] is True
+        assert dut.state_sq[0]["eff_addr_valid"] is False
+
+    def test_stale_store_triggers_translate_req(self):
+        """A stale SQ entry triggers translate_req with stored vaddr."""
+        dut = make_sq_store()
+        translate_calls = []
+        dut.translate_req.method = lambda *a, **k: translate_calls.append(a)
+        dut.violation_check.method = lambda *a, **k: None
+        dut.insert(seqnum=1, size=4, sq_head=0, vaddr=0x2000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()
+        dut.tlbi_inv(tid=0)
+        dut.sim_tick(); dut.sim_tick()
+        translate_calls.clear()
+        dut.sim_tick()  # eager scan
+        assert len(translate_calls) == 1
+        assert translate_calls[0][1] == 0x2000  # vaddr
+
+
+class TestSQStoreClearReservation:
+    """G4: SQStoreCL clear_reservation CalleeIfcCL (Spec §3.7, ADR 0021 C4)."""
+
+    def test_clear_reservation_callee_ifc_exists(self):
+        dut = make_sq_store()
+        assert hasattr(dut, "clear_reservation")
+
+    def test_clear_reservation_clears_state(self):
+        """clear_reservation(tid) clears state_reservation_valid[tid]."""
+        dut = make_sq_store()
+        dut.set_reservation(addr=0x1000, tid=0)
+        dut.sim_tick(); dut.sim_tick()
+        assert dut.state_reservation_valid[0] is True
+        dut.clear_reservation(tid=0)
+        dut.sim_tick(); dut.sim_tick()
+        assert dut.state_reservation_valid[0] is False

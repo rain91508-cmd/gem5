@@ -48,9 +48,20 @@ class O3Params:
     FreeInProgressBufDepth = 384
     LoadPorts = 4
     StorePorts = 2
+    DTLBPorts = 1  # ADR 0019: va_probe port count (matches DTLB; spec §7 default)
     MaxBPUHistoryDepth = 64
     MaxCheckpoints = 64
     MDU_WakeupWidth = 4
+
+    # --- MemDepUnit parameters (MemDepUnit_Block_Spec §7) ---
+    SSITSize = 1024  # SSIT entries (power of 2)
+    SSITAssoc = 1    # direct-mapped (default)
+    LFSTSize = 1024  # LFST entries; determines SSID space
+    store_set_clear_period = 250000  # memory ops before global predictor clear
+    MDU_EntryPoolSize = 64  # MemDepEntry pool slots (>= IQSize)
+    MaxMemDependents = 8    # max dependents per producer
+    MDU_SquashWidth = 8     # entries squashed per cycle
+    StallTimeout = 0        # 0 = disable force-wake (rely on LSQ)
 
     # --- BPU Configuration (Spec Section 8.1) ---
     # ISA: RISC-V 64-bit, fixed 4-byte instructions
@@ -128,3 +139,257 @@ class O3Params:
 
     # Additional physical register counts (O3_Control_Spec Section 2.3)
     NumPhysVecElemRegs = 32
+
+    # --- O3 Execution Subsystem Parameters (PhysRegFile_Block_Spec Section 7) ---
+    # Per-class data widths (Spec §7, §3.1)
+    IntDataWidth = 64  # Integer register data width (RegVal)
+    FltDataWidth = 64  # Float register data width (RegVal)
+    VecDataWidth = 128  # Vector register data width (CL-abstracted single-cycle wide)
+    VecElemDataWidth = 64  # Vector-element data width (RegVal)
+    VecPredDataWidth = 64  # Predicate register data width (CL-abstracted)
+    MatDataWidth = 128  # Matrix register data width (CL-abstracted)
+    CCDataWidth = 64  # Condition-code data width (RegVal)
+    MaxDataWidth = max(
+        IntDataWidth,
+        FltDataWidth,
+        VecDataWidth,
+        VecElemDataWidth,
+        VecPredDataWidth,
+        MatDataWidth,
+        CCDataWidth,
+    )  # Widest class; sizes wide return/buffer widths (Spec §7)
+    RegClassWidth = 3  # classValue() field width (8 classes)
+
+    # Per-cluster issue widths (ADR 0008 — 5 IQ+FU clusters: Int, Float, Branch, Vector, Mem)
+    IssueWidth_Int = 4
+    IssueWidth_Float = 2
+    IssueWidth_Branch = 1
+    IssueWidth_Vector = 1
+    IssueWidth_Mem = 2
+
+    # Writeback stage width (per-cycle completion bandwidth cap)
+    WritebackWidth = 2
+
+    # ADR 0010: per-class WritePorts derivation
+    # WritePorts[class] = min(WritebackWidth, sum(IssueWidth_c for clusters writing to class))
+    # Spec §7, PhysRegFile_Block_Spec §2.2, §3.5, ADR 0010 cluster→class mapping.
+    WritePorts_Int = min(
+        WritebackWidth, IssueWidth_Int + IssueWidth_Branch + IssueWidth_Mem
+    )  # written by Int/Branch/Mem clusters
+    WritePorts_Float = min(
+        WritebackWidth, IssueWidth_Float + IssueWidth_Mem
+    )  # written by Float/Mem clusters
+    WritePorts_Vec = min(
+        WritebackWidth, IssueWidth_Vector + IssueWidth_Mem
+    )  # written by Vector/Mem clusters
+    WritePorts_VecElem = min(
+        WritebackWidth, IssueWidth_Vector
+    )  # written by Vector cluster only
+    WritePorts_VecPred = min(
+        WritebackWidth, IssueWidth_Vector
+    )  # written by Vector cluster only
+    WritePorts_Mat = min(
+        WritebackWidth, IssueWidth_Vector
+    )  # written by Vector cluster only
+    WritePorts_CC = min(
+        WritebackWidth, IssueWidth_Int + IssueWidth_Float
+    )  # written by Int/Float clusters; 0 for RISC-V (NumPhysCCRegs=0)
+
+    # Per-class read ports (Spec §7 — ReadPorts[class])
+    # Driver: IQ select logic must limit per-cycle reads to ReadPorts[class] per class.
+    ReadPorts_Int = IssueWidth * MaxSrcRegs
+    ReadPorts_Float = IssueWidth * MaxSrcRegs
+    ReadPorts_Vec = IssueWidth
+    ReadPorts_VecElem = IssueWidth
+    ReadPorts_VecPred = IssueWidth
+    ReadPorts_Mat = IssueWidth
+    ReadPorts_CC = IssueWidth
+
+    # --- Scoreboard parameters (Scoreboard_Block_Spec §2.1, §7) ---
+    # Flat-index layout (Spec §2.1): [Int][Float][Vec][VecElem][VecPred][Mat][CC][Misc]
+    # Per-class flat-index bases (contiguous, in class-enum order: Int=0..Misc=7).
+    FlatIndexBase_Int = 0
+    FlatIndexBase_Float = FlatIndexBase_Int + NumPhysIntRegs
+    FlatIndexBase_Vec = FlatIndexBase_Float + NumPhysFloatRegs
+    FlatIndexBase_VecElem = FlatIndexBase_Vec + NumPhysVecRegs
+    FlatIndexBase_VecPred = FlatIndexBase_VecElem + NumPhysVecElemRegs
+    FlatIndexBase_Mat = FlatIndexBase_VecPred + NumPhysVecPredRegs
+    FlatIndexBase_CC = FlatIndexBase_Mat + NumPhysMatRegs
+    FlatIndexBase_Misc = FlatIndexBase_CC + NumPhysCCRegs
+
+    # Total renameable physical registers (excludes Misc — Misc has no SRAM
+    # but DOES have a Scoreboard bit per spec §2.1/§2.3).
+    NumRenameablePhysRegs = (
+        NumPhysIntRegs
+        + NumPhysFloatRegs
+        + NumPhysVecRegs
+        + NumPhysVecElemRegs
+        + NumPhysVecPredRegs
+        + NumPhysMatRegs
+        + NumPhysCCRegs
+    )
+    # Total Scoreboard entries (renameable + misc).
+    NumPhysRegs = NumRenameablePhysRegs + MaxMiscRegs
+
+    # Scoreboard pending-slot dimensions (Spec §2.2, §7).
+    # pending_unset:  MaxRenameWidth × MaxDestRegs slots
+    # pending_wb_set: WritebackWidth × MaxDestRegs slots
+    # pending_sq_set: SquashWidth × MaxDestRegs slots
+    # getReg ports:   MaxRenameWidth × MaxSrcRegs slots
+    SbPendingUnsetSize = MaxWidth * MaxDestRegs
+    SbPendingWbSetSize = WritebackWidth * MaxDestRegs
+    SbPendingSqSetSize = SquashWidth * MaxDestRegs
+    SbGetRegPorts = MaxWidth * MaxSrcRegs
+
+    # ===================================================================
+    # FUPool parameters (FUPool_Block_Spec §2.1, §6, §7)
+    # 5 separated clusters per ADR 0008. Each cluster has dedicated FUs.
+    # FU config matches gem5 defaults (fu_pool.cc) adapted to the actual
+    # opClass values produced by the pyisa decoder.
+    # ===================================================================
+
+    # --- Cluster IDs (Spec §2.1, §6) ---
+    Cluster_Int = 0
+    Cluster_Float = 1
+    Cluster_Branch = 2
+    Cluster_Vector = 3
+    Cluster_Mem = 4
+    NumClusters = 5
+
+    # --- OpClass constants (matching pyisa decoder output) ---
+    # These are the opClass strings set on generated Instruction subclasses.
+    OpClass_NoOp = "No_OpClass"           # NOPs, system instructions
+    OpClass_IntAlu = "IntAluOp"           # Int ALU + branches + jumps (decoder)
+    OpClass_IntMult = "IntMultOp"
+    OpClass_IntDiv = "IntDivOp"
+    OpClass_FloatAdd = "FloatAddOp"
+    OpClass_FloatCmp = "FloatCmpOp"
+    OpClass_FloatCvt = "FloatCvtOp"
+    OpClass_FloatDiv = "FloatDivOp"
+    OpClass_FloatMult = "FloatMultOp"
+    OpClass_FloatMultAcc = "FloatMultAccOp"
+    OpClass_FloatSqrt = "FloatSqrtOp"
+    OpClass_FloatMisc = "FloatMiscOp"
+    OpClass_MemRead = "MemReadOp"
+    OpClass_MemWrite = "MemWriteOp"
+    OpClass_FloatMemRead = "FloatMemReadOp"
+    OpClass_FloatMemWrite = "FloatMemWriteOp"
+    OpClass_SimdAdd = "SimdAddOp"         # Vector ops (decoder uses SimdAddOp)
+
+    # --- opClass → cluster mapping (Spec §6) ---
+    # Returns the cluster ID for a given opClass string.
+    # No_OpClass → no cluster (NOPs skip FU allocation).
+    @classmethod
+    def get_cluster_for_opclass(cls, op_class):
+        """Map an opClass string to its cluster ID (Spec §6).
+
+        Returns -1 for No_OpClass (no FU needed).
+        """
+        if op_class in (
+            cls.OpClass_IntAlu, cls.OpClass_IntMult, cls.OpClass_IntDiv,
+        ):
+            # Branches and jumps use IntAluOp in the pyisa decoder, so they
+            # route to the Int cluster. The spec §6 separates Branch, but
+            # the decoder doesn't — we follow the decoder.
+            # TODO: if Branch cluster separation is needed, update decoder
+            # to emit 'BranchOp' for branch/jump instructions.
+            return cls.Cluster_Int
+        if op_class in (
+            cls.OpClass_FloatAdd, cls.OpClass_FloatCmp, cls.OpClass_FloatCvt,
+            cls.OpClass_FloatDiv, cls.OpClass_FloatMult,
+            cls.OpClass_FloatMultAcc, cls.OpClass_FloatSqrt,
+            cls.OpClass_FloatMisc,
+        ):
+            return cls.Cluster_Float
+        if op_class in (
+            cls.OpClass_SimdAdd,
+        ):
+            return cls.Cluster_Vector
+        if op_class in (
+            cls.OpClass_MemRead, cls.OpClass_MemWrite,
+            cls.OpClass_FloatMemRead, cls.OpClass_FloatMemWrite,
+        ):
+            return cls.Cluster_Mem
+        # No_OpClass or unknown → no FU
+        return -1
+
+    # --- Per-cluster FU configuration (Spec §6, §7, gem5 defaults) ---
+    # Each FU: (name, supported_opClasses, op_latency, pipelined, count)
+    # All FUs are modeled as fully pipelined shift-registers per the
+    # grilling session decision (CONTEXT.md "Fully pipelined FUs").
+    # The 'pipelined' flag is kept for documentation but does not affect
+    # the CL model (all FUs accept a new op every cycle).
+
+    # Int cluster FUs (Spec §6: IntALU, IntMult, IntDiv)
+    FU_Int = [
+        # (name, opClasses, opLatency, pipelined, count)
+        ("IntALU",   [OpClass_IntAlu],                         1, True,  4),  # 4 IntALUs
+        ("IntMult",  [OpClass_IntMult],                        3, True,  1),  # 1 IntMult
+        ("IntDiv",   [OpClass_IntDiv],                        20, False, 1),  # 1 IntDiv (non-pipelined in real HW)
+    ]
+    NumFUs_Int = sum(fu[4] for fu in FU_Int)  # 6
+
+    # Float cluster FUs (Spec §6: FPMult, FPAdd, FPDiv)
+    FU_Float = [
+        ("FPAdd",    [OpClass_FloatAdd, OpClass_FloatCmp,
+                      OpClass_FloatCvt, OpClass_FloatMisc],    4, True,  2),
+        ("FPMult",   [OpClass_FloatMult, OpClass_FloatMultAcc], 4, True,  1),
+        ("FPDiv",    [OpClass_FloatDiv, OpClass_FloatSqrt],   12, False, 1),
+    ]
+    NumFUs_Float = sum(fu[4] for fu in FU_Float)  # 4
+
+    # Branch cluster FUs (Spec §6: BranchFU)
+    # NOTE: In the current pyisa decoder, branches use IntAluOp and route to
+    # the Int cluster. This Branch cluster is defined for spec completeness
+    # but has no FUs by default (IssueWidth_Branch=1 but branches use IntALU).
+    # To activate: update decoder to emit 'BranchOp' and add it to the mapping.
+    FU_Branch = [
+        ("BranchFU", [OpClass_IntAlu], 1, True, 0),  # 0 FUs (branches use Int cluster)
+    ]
+    NumFUs_Branch = sum(fu[4] for fu in FU_Branch)  # 0
+
+    # Vector cluster FUs (Spec §6: VecALU, VecMult)
+    FU_Vector = [
+        ("VecALU",   [OpClass_SimdAdd], 1, True, 2),
+        ("VecMult",  [OpClass_SimdAdd], 4, True, 1),  # placeholder opClass
+    ]
+    NumFUs_Vector = sum(fu[4] for fu in FU_Vector)  # 3
+
+    # Mem cluster FUs (Spec §6: AddressCalcFU — address calc only, access via LSQ)
+    FU_Mem = [
+        ("AddressCalcFU", [OpClass_MemRead, OpClass_MemWrite,
+                           OpClass_FloatMemRead, OpClass_FloatMemWrite], 1, True, 2),
+    ]
+    NumFUs_Mem = sum(fu[4] for fu in FU_Mem)  # 2
+
+    # Per-cluster FU count list (indexed by cluster ID)
+    NumFUs_PerCluster = [NumFUs_Int, NumFUs_Float, NumFUs_Branch,
+                         NumFUs_Vector, NumFUs_Mem]
+
+    # --- Width parameters (Spec §7) ---
+    import math
+    MaxNumFUs_PerCluster = max(NumFUs_PerCluster) if NumFUs_PerCluster else 1
+    FUIdxWidth = max(1, math.ceil(math.log2(MaxNumFUs_PerCluster + 1)))
+    MaxOpLatency = max(
+        max(fu[2] for fu in FU_Int),
+        max(fu[2] for fu in FU_Float),
+        max(fu[2] for fu in FU_Branch) if FU_Branch else 1,
+        max(fu[2] for fu in FU_Vector),
+        max(fu[2] for fu in FU_Mem),
+    )
+    LatencyWidth = max(1, math.ceil(math.log2(MaxOpLatency + 1)))
+    SeqNumWidth = 48  # already defined above as SeqNumWidth=48
+    InstListIdxWidth = 16  # IQ instList entry index width
+    FaultTypeWidth = 4  # fault type enum width
+
+    # --- Completion width per cluster (Spec §1.2, ADR 0014) ---
+    # FUPool fires all completions per cycle (no internal FIFO per ADR 0014).
+    # CompletionWidth_c is advisory (max completions per cycle per cluster).
+    CompletionWidth_Int = min(IssueWidth_Int, NumFUs_Int)
+    CompletionWidth_Float = min(IssueWidth_Float, NumFUs_Float)
+    CompletionWidth_Branch = min(IssueWidth_Branch, NumFUs_Branch) if NumFUs_Branch > 0 else 0
+    CompletionWidth_Vector = min(IssueWidth_Vector, NumFUs_Vector)
+    CompletionWidth_Mem = min(IssueWidth_Mem, NumFUs_Mem)
+
+    # --- issueToExecuteDelay (Spec §4.1, §7) ---
+    issueToExecuteDelay = 1  # IQ writes at N, ReadOperand consumes at N+1

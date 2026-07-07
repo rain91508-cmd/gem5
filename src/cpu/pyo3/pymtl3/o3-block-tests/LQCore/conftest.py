@@ -1,0 +1,44 @@
+"""Shared test infrastructure for LQCoreCL tests."""
+import os, sys, types
+import pymtl3
+_o3_dir = os.path.join(os.path.dirname(__file__), "..", "..")
+_o3_dir = os.path.abspath(_o3_dir)
+if _o3_dir not in sys.path: sys.path.insert(0, _o3_dir)
+_o3_module = types.ModuleType("o3")
+_o3_module.__path__ = [os.path.join(_o3_dir, "o3")]
+_o3_module.__package__ = "o3"
+sys.modules["o3"] = _o3_module
+_o3_interfaces = types.ModuleType("o3.interfaces")
+_o3_interfaces.__path__ = [os.path.join(_o3_dir, "o3", "interfaces")]
+_o3_interfaces.__package__ = "o3.interfaces"
+sys.modules["o3.interfaces"] = _o3_interfaces
+import pytest
+from pymtl3 import DefaultPassGroup
+@pytest.fixture(autouse=True)
+def reset_pymtl3_test_state():
+    from pymtl3.dsl.Component import Component
+    Component.reset_test_state()
+def make_lq_core(**kwargs):
+    from o3.lq_core_cl import LQCoreCL
+    defaults = {}
+    defaults.update(kwargs)
+    dut = LQCoreCL(**defaults)
+    dut.apply(DefaultPassGroup())
+    dut.sim_reset()
+    # C9: unconnected CallerIfcCLs raise TypeError when called.
+    # Install default no-op mocks so standalone sub-block tests run without
+    # wiring up the full o3 pipeline.  Tests that need to inspect calls
+    # override these .method attributes after make_lq_core() returns.
+    dut.lsq_execute_resp.method = lambda *a, **k: None
+    dut.dcache_load_pa_req.method = lambda *a, **k: None
+    dut.violation_signal.method = lambda *a, **k: None
+    dut.forward_query.method = lambda *a, **k: None
+    if hasattr(dut, "reschedule_to_iq"):
+        dut.reschedule_to_iq.method = lambda *a, **k: None
+    # ADR 0021 (C4): LL/SC reservation clear CallerIfcCL mock (Spec §3.7).
+    if hasattr(dut, "ll_sc_clear_reservation"):
+        dut.ll_sc_clear_reservation.method = lambda *a, **k: None
+    # C3: translate_req CallerIfcCL mock (Spec §1.11, ADR 0021 C3).
+    if hasattr(dut, "translate_req"):
+        dut.translate_req.method = lambda *a, **k: None
+    return dut

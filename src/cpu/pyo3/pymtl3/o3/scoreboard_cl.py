@@ -1,53 +1,490 @@
+"""ScoreboardCL — Centralized readiness tracker CL component.
+
+Spec reference: Scoreboard_Block_Spec.md (all sections)
+
+Holds one ready-bit per physical register (flat bit-vector state_regScoreBoard).
+Thread-agnostic shared structure (Spec §2.1). Three write methods buffer to
+pending_* (Layer 1); one read method is pure combinational with same-cycle
+squash + intra-group RAW bypass (Spec §3.4, §4.4).
+
+5-Layer Design Pattern (pymtl3-modeling skill):
+  Layer 1: CalleeIfcCL methods (unsetReg/setReg/setRegSquash/getReg) → pending_*
+           getReg reads state_* + pending_sq_set/pending_unset bypass
+  Layer 5: @update_ff up_commit — commits pending_* → state_* via priority
+           arbitration (squash > unset > wb), clears pending_*.valid
+
+Per-slot CalleeIfcCL methods (Spec §2.2 positional indexing):
+  - unsetReg_<i>_<d>:    i ∈ [0,MaxRenameWidth), d ∈ [0,MaxDestRegs)
+  - setReg_<w>_<d>:      w ∈ [0,WritebackWidth),  d ∈ [0,MaxDestRegs)
+  - setRegSquash_<s>_<d>:s ∈ [0,SquashWidth),     d ∈ [0,MaxDestRegs)
+  - getReg_<i>_<s>:      i ∈ [0,MaxRenameWidth), s ∈ [0,MaxSrcRegs)
+
+cl_checker --fv-strict compliance:
+  - All @update_ff loops use `for i in range(N)` with compile-time N (R_FV02)
+  - No getattr() inside @update_ff (R_FV08) — explicit per-priority-tier loops
+  - const_func helpers for state/pending init (R_FV12)
+  - R17 reset values match construct init via same const_func calls
+"""
+
 import os
 import sys
-_pymtl3_dir = os.path.join(os.path.dirname(__file__), '..')
+
+_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
-from pymtl3 import *
+from pymtl3 import (
+    CalleeIfcCL,
+    Component,
+    M,
+    U,
+    update_ff,
+)
+
+from .interfaces.rename_scoreboard_ifc import (
+    SBQueryResp,
+    SBSetSquashReq,
+    SBUnsetReq,
+)
+from .interfaces.types import (
+    REG_CLASS_MISC,
+    PhysRegId,
+)
+from .interfaces.wb_scoreboard_ifc import SBSetReq
 from .params import O3Params as P
 
 
 class ScoreboardCL(Component):
-    """Scoreboard Cycle-Level component.
+    """Scoreboard CL (Spec: Scoreboard_Block_Spec.md).
 
-    Tracks readiness of physical registers. Supports set (mark busy)
-    from Rename/Writeback, unset (mark ready) from Writeback, and
-    queries from Rename/Issue Queue to determine operand readiness.
+    Flat bit-vector state_regScoreBoard[NumPhysRegs]. Three write sources
+    (unset/wb/squash) with priority arbitration in @update_ff. Combinational
+    getReg with same-cycle squash + unset bypass.
+
+    Layer 1: unsetReg/setReg/setRegSquash/getReg CalleeIfcCL methods
+    Layer 5: up_commit @update_ff — priority commit + clear pending
     """
 
-    def construct(s, cfg_num_phys_regs=P.NumPhysIntRegs + P.NumPhysFloatRegs):
-        s.num_phys_regs = cfg_num_phys_regs
+    def construct(
+        s,
+        cfg_num_int=P.NumPhysIntRegs,
+        cfg_num_float=P.NumPhysFloatRegs,
+        cfg_num_vec=P.NumPhysVecRegs,
+        cfg_num_vecelem=P.NumPhysVecElemRegs,
+        cfg_num_vecpred=P.NumPhysVecPredRegs,
+        cfg_num_mat=P.NumPhysMatRegs,
+        cfg_num_cc=P.NumPhysCCRegs,
+        cfg_num_misc=P.MaxMiscRegs,
+        cfg_max_rename_width=P.MaxWidth,
+        cfg_wb_width=P.WritebackWidth,
+        cfg_squash_width=P.SquashWidth,
+        cfg_max_dest_regs=P.MaxDestRegs,
+        cfg_max_src_regs=P.MaxSrcRegs,
+    ):
+        # -------------------------------------------------------------------
+        # Configuration parameters (Spec §7). Stored as cfg_* (only
+        # assigned in construct, never modified in @update_ff/@update_once).
+        # -------------------------------------------------------------------
+        s.cfg_num_int = cfg_num_int
+        s.cfg_num_float = cfg_num_float
+        s.cfg_num_vec = cfg_num_vec
+        s.cfg_num_vecelem = cfg_num_vecelem
+        s.cfg_num_vecpred = cfg_num_vecpred
+        s.cfg_num_mat = cfg_num_mat
+        s.cfg_num_cc = cfg_num_cc
+        s.cfg_num_misc = cfg_num_misc
+        s.cfg_max_rename_width = cfg_max_rename_width
+        s.cfg_wb_width = cfg_wb_width
+        s.cfg_squash_width = cfg_squash_width
+        s.cfg_max_dest_regs = cfg_max_dest_regs
+        s.cfg_max_src_regs = cfg_max_src_regs
 
-        def unset_req_method(req):
-            pass
+        # Total renameable + misc count (Spec §2.1, §7)
+        s.cfg_num_renameable = (
+            cfg_num_int
+            + cfg_num_float
+            + cfg_num_vec
+            + cfg_num_vecelem
+            + cfg_num_vecpred
+            + cfg_num_mat
+            + cfg_num_cc
+        )
+        s.cfg_num_phys_regs = s.cfg_num_renameable + cfg_num_misc
+        # Misc flat-index base (Spec §2.1)
+        s.cfg_misc_base = s.cfg_num_renameable
 
-        def unset_req_rdy():
+        # Pending-slot dimensions (Spec §2.2)
+        s.cfg_pending_unset_size = cfg_max_rename_width * cfg_max_dest_regs
+        s.cfg_pending_wb_set_size = cfg_wb_width * cfg_max_dest_regs
+        s.cfg_pending_sq_set_size = cfg_squash_width * cfg_max_dest_regs
+
+        # -------------------------------------------------------------------
+        # Layer 5: state_reg_scoreboard (Spec §2.1, §3.5)
+        # Flat bit-vector of NumPhysRegs entries; 1=ready, 0=busy.
+        # Init all-1 (Spec §2.1 invariant: free regs always 1).
+        #
+        # R_FV12: const_func helper for init (no comprehensions in construct).
+        # R17: same const_func call in @update_ff reset branch.
+        # -------------------------------------------------------------------
+
+        # cl_check: const_func
+        def _make_state_all_ones():
+            """Init state_reg_scoreboard to all-1 (Spec §2.1, §3.6).
+
+            R_FV12: const_func — pure (no s.* writes, no ifc calls).
+            R_FV02: no range() here, only [1] * s.cfg_num_phys_regs.
+            """
+            return [1] * s.cfg_num_phys_regs
+
+        # cl_check: const_func
+        def _make_is_always_ready():
+            """Init is_always_ready LUT (Spec §2.3).
+
+            True for misc-class flat indices (serializing registers);
+            False for all renameable classes. Default: all misc regs are
+            serializing (RISC-V); ISA overrides may clear specific misc regs
+            (ARM non-serializable misc — not exercised in default CL model).
+
+            R_FV12: const_func — pure.
+            """
+            lut = [False] * s.cfg_num_phys_regs
+            for i in range(s.cfg_misc_base, s.cfg_num_phys_regs):
+                lut[i] = True
+            return lut
+
+        s.state_reg_scoreboard = _make_state_all_ones()
+        # cfg_ prefix: static LUT, never modified after construct (Spec §2.3).
+        # R_VAR: cfg_ prefix recognized for construct-time constants.
+        s.cfg_is_always_ready = _make_is_always_ready()
+
+        # -------------------------------------------------------------------
+        # Layer 1: pending_* buffers (Spec §2.2)
+        # Fixed-size per-slot buffers; positional indexing per §2.2.
+        # Each entry is a SBUnsetReq / SBSetReq / SBSetSquashReq record.
+        # Layer 1 (CalleeIfcCL) writes; Layer 5 (@update_ff) commits & clears.
+        #
+        # R_FV02: per-priority-tier const_funcs read s.cfg_* directly as
+        # range() bound (s.<cfg_var> accepted by R_FV02 _is_constant_bound).
+        # -------------------------------------------------------------------
+
+        # cl_check: const_func
+        def _make_pending_unset():
+            """Init pending_unset (Spec §2.2).
+
+            R_FV12: const_func — pure.
+            """
+            result = [None] * s.cfg_pending_unset_size
+            for i in range(s.cfg_pending_unset_size):
+                result[i] = SBUnsetReq()
+            return result
+
+        # cl_check: const_func
+        def _make_pending_wb_set():
+            """Init pending_wb_set (Spec §2.2).
+
+            R_FV12: const_func — pure.
+            """
+            result = [None] * s.cfg_pending_wb_set_size
+            for i in range(s.cfg_pending_wb_set_size):
+                result[i] = SBSetReq()
+            return result
+
+        # cl_check: const_func
+        def _make_pending_sq_set():
+            """Init pending_sq_set (Spec §2.2).
+
+            R_FV12: const_func — pure.
+            """
+            result = [None] * s.cfg_pending_sq_set_size
+            for i in range(s.cfg_pending_sq_set_size):
+                result[i] = SBSetSquashReq()
+            return result
+
+        s.pending_unset = _make_pending_unset()
+        s.pending_wb_set = _make_pending_wb_set()
+        s.pending_sq_set = _make_pending_sq_set()
+
+        # -------------------------------------------------------------------
+        # Explicit reset signal sb_reset_valid (Spec §1.3, §3.6)
+        # CPU control pulse; combines with s.reset in @update_ff.
+        # Wire (input from caller); caller pulses 1 for one cycle.
+        # R_VAR: named with state_ prefix because @update_ff reads it
+        #        (R_VAR requires recognized prefix for any @update_ff-read var).
+        # -------------------------------------------------------------------
+        s.state_sb_reset_valid = 0  # default deasserted; caller pulses 1
+
+        # -------------------------------------------------------------------
+        # Layer 1: getReg_<i>_<s> combinational CalleeIfcCL (Spec §1.2, §3.4)
+        # Returns (state[idx] | sq_bypass) & ~unset_bypass.
+        # Same-cycle bypass consults pending_sq_set (squash) and
+        # pending_unset (intra-group RAW); NOT pending_wb_set (Spec §3.4).
+        #
+        # Constraint (Spec §4.4): M(unsetReg_*) < M(getReg_*) and
+        # M(setRegSquash_*) < M(getReg_*) — ensures bypass sources are
+        # written before getReg reads them.
+        # -------------------------------------------------------------------
+
+        # cl_check: const_func
+        def _make_sb_query_resp():
+            """Init SBQueryResp default (Spec §1.2).
+
+            R_FV12: const_func — pure.
+            """
+            return SBQueryResp()
+
+        def _make_getReg_method(slot_idx):
+            def method(phys_reg):
+                idx = phys_reg.flat_index
+                # Spec §2.3 short-circuit
+                if s.cfg_is_always_ready[idx]:
+                    return 1
+                # Spec §3.4: sq_bypass = OR over pending_sq_set
+                sq_bypass = 0
+                for j in range(s.cfg_pending_sq_set_size):
+                    if s.pending_sq_set[j].valid and s.pending_sq_set[j].phys_reg.flat_index == idx:
+                        sq_bypass = 1
+                        break
+                # Spec §3.4, §4.4: unset_bypass = OR over pending_unset
+                unset_bypass = 0
+                for j in range(s.cfg_pending_unset_size):
+                    if s.pending_unset[j].valid and s.pending_unset[j].phys_reg.flat_index == idx:
+                        unset_bypass = 1
+                        break
+                return (s.state_reg_scoreboard[idx] | sq_bypass) & ~unset_bypass
+
+            return method
+
+        def _getReg_rdy():
+            # Permanently asserted — Scoreboard is always queryable.
             return True
 
-        s.unset_req = CalleeIfcCL(method=unset_req_method, rdy=unset_req_rdy)
+        # Pre-allocate per-slot SBQueryResp (for CalleeIfcCL Type=R28)
+        _query_resp_template = _make_sb_query_resp()
 
-        def set_req_method(req):
-            pass
+        # Create getReg_<i>_<s> methods
+        for i in range(cfg_max_rename_width):
+            for src in range(cfg_max_src_regs):
+                slot = i * cfg_max_src_regs + src
+                setattr(
+                    s,
+                    f"getReg_{i}_{src}",
+                    CalleeIfcCL(
+                        method=_make_getReg_method(slot),
+                        rdy=_getReg_rdy,
+                    ),
+                )
 
-        def set_req_rdy():
+        # -------------------------------------------------------------------
+        # Layer 1: unsetReg_<i>_<d> CalleeIfcCL (Spec §1.1, §3.1)
+        # Buffers to pending_unset[i*MaxDestRegs + d].
+        # Short-circuits when is_always_ready[idx] (Spec §2.3).
+        # -------------------------------------------------------------------
+
+        def _make_unsetReg_method(slot_idx):
+            def method(phys_reg):
+                idx = phys_reg.flat_index
+                if s.cfg_is_always_ready[idx]:
+                    return  # short-circuit: serializing register
+                buf = s.pending_unset[slot_idx]
+                buf.valid = True
+                buf.phys_reg = phys_reg
+
+            return method
+
+        def _unsetReg_rdy():
             return True
 
-        s.set_req = CalleeIfcCL(method=set_req_method, rdy=set_req_rdy)
+        for i in range(cfg_max_rename_width):
+            for d in range(cfg_max_dest_regs):
+                slot = i * cfg_max_dest_regs + d
+                setattr(
+                    s,
+                    f"unsetReg_{i}_{d}",
+                    CalleeIfcCL(
+                        method=_make_unsetReg_method(slot),
+                        rdy=_unsetReg_rdy,
+                    ),
+                )
 
-        def query_req_method(req):
-            pass
+        # -------------------------------------------------------------------
+        # Layer 1: setReg_<w>_<d> CalleeIfcCL (Spec §1.1, §3.2)
+        # Buffers to pending_wb_set[w*MaxDestRegs + d].
+        # Short-circuits when is_always_ready[idx].
+        # -------------------------------------------------------------------
 
-        def query_req_rdy():
+        def _make_setReg_method(slot_idx):
+            def method(phys_reg):
+                idx = phys_reg.flat_index
+                if s.cfg_is_always_ready[idx]:
+                    return
+                buf = s.pending_wb_set[slot_idx]
+                buf.valid = True
+                buf.phys_reg = phys_reg
+
+            return method
+
+        def _setReg_rdy():
             return True
 
-        s.query_req = CalleeIfcCL(method=query_req_method, rdy=query_req_rdy)
+        for w in range(cfg_wb_width):
+            for d in range(cfg_max_dest_regs):
+                slot = w * cfg_max_dest_regs + d
+                setattr(
+                    s,
+                    f"setReg_{w}_{d}",
+                    CalleeIfcCL(
+                        method=_make_setReg_method(slot),
+                        rdy=_setReg_rdy,
+                    ),
+                )
 
-        s.query_resp = CallerIfcCL(Type=None)  # @export
+        # -------------------------------------------------------------------
+        # Layer 1: setRegSquash_<s>_<d> CalleeIfcCL (Spec §1.1, §3.3)
+        # Buffers to pending_sq_set[s*MaxDestRegs + d].
+        # Short-circuits when is_always_ready[idx].
+        # -------------------------------------------------------------------
 
+        def _make_setRegSquash_method(slot_idx):
+            def method(phys_reg):
+                idx = phys_reg.flat_index
+                if s.cfg_is_always_ready[idx]:
+                    return
+                buf = s.pending_sq_set[slot_idx]
+                buf.valid = True
+                buf.phys_reg = phys_reg
+
+            return method
+
+        def _setRegSquash_rdy():
+            return True
+
+        for sq in range(cfg_squash_width):
+            for d in range(cfg_max_dest_regs):
+                slot = sq * cfg_max_dest_regs + d
+                setattr(
+                    s,
+                    f"setRegSquash_{sq}_{d}",
+                    CalleeIfcCL(
+                        method=_make_setRegSquash_method(slot),
+                        rdy=_setRegSquash_rdy,
+                    ),
+                )
+
+        # -------------------------------------------------------------------
+        # Constraints (Spec §4.4)
+        # M(unsetReg_*) < M(getReg_*) — intra-group RAW bypass visibility
+        # M(setRegSquash_*) < M(getReg_*) — squash bypass visibility
+        # -------------------------------------------------------------------
+        constraints_list = []
+        for i in range(cfg_max_rename_width):
+            for d in range(cfg_max_dest_regs):
+                unset_port = getattr(s, f"unsetReg_{i}_{d}")
+                for gi in range(cfg_max_rename_width):
+                    for gs in range(cfg_max_src_regs):
+                        get_port = getattr(s, f"getReg_{gi}_{gs}")
+                        constraints_list.append(M(unset_port) < M(get_port))
+                        constraints_list.append(M(unset_port.rdy) < M(get_port))
+        for sq in range(cfg_squash_width):
+            for d in range(cfg_max_dest_regs):
+                sq_port = getattr(s, f"setRegSquash_{sq}_{d}")
+                for gi in range(cfg_max_rename_width):
+                    for gs in range(cfg_max_src_regs):
+                        get_port = getattr(s, f"getReg_{gi}_{gs}")
+                        constraints_list.append(M(sq_port) < M(get_port))
+                        constraints_list.append(M(sq_port.rdy) < M(get_port))
+        if constraints_list:
+            s.add_constraints(*constraints_list)
+
+        # -------------------------------------------------------------------
+        # Layer 5: @update_ff up_commit (Spec §3.5, §3.6, §4.5)
+        # Reset (s.reset OR sb_reset_valid): state all-1, clear all pending.
+        # Normal: priority commit per entry (squash > unset > wb), clear pending.
+        #
+        # R16: no interface calls inside @update_ff.
+        # R23/R_FV02: all loops use range(s.cfg_*).
+        # R_FV08: no getattr() — direct attribute access.
+        # R17: reset values match construct init via same const_func calls.
+        # -------------------------------------------------------------------
         @update_ff
-        def up_scoreboard():
+        def up_commit():
             if s.reset:
-                pass
+                # Spec §3.6: state all-1, all pending cleared.
+                # R17: reset values must match construct init — use the
+                # same const_func calls (_make_state_all_ones / _make_pending_*).
+                s.state_reg_scoreboard = _make_state_all_ones()
+                s.pending_unset = _make_pending_unset()
+                s.pending_wb_set = _make_pending_wb_set()
+                s.pending_sq_set = _make_pending_sq_set()
+                # Reset the explicit sb_reset_valid pulse signal to deasserted.
+                s.state_sb_reset_valid <<= 0
+            elif s.state_sb_reset_valid:
+                # Spec §1.3, §3.6: explicit reset pulse from CPU control.
+                # Same all-1 reset behavior as s.reset.
+                s.state_reg_scoreboard = _make_state_all_ones()
+                s.pending_unset = _make_pending_unset()
+                s.pending_wb_set = _make_pending_wb_set()
+                s.pending_sq_set = _make_pending_sq_set()
+                # Deassert sb_reset_valid after pulse (Spec §1.3).
+                s.state_sb_reset_valid <<= 0
             else:
-                pass
+                # Spec §3.5, §4.5: priority squash > unset > wb
+                # For each entry e, compute the winning write.
+                #
+                # state_reg_scoreboard is a Python list (not a PyMTL3 Wire),
+                # so we use direct assignment (not <<=). This matches the
+                # PhysRegFile CL pattern (state_int[idx] = value).
+                for e in range(s.cfg_num_phys_regs):
+                    # Spec §2.3: serializing registers never updated
+                    if s.cfg_is_always_ready[e]:
+                        continue
+                    # Tier 1: squash-set (state=1)
+                    sq_hit = 0
+                    for j in range(s.cfg_pending_sq_set_size):
+                        if (
+                            s.pending_sq_set[j].valid
+                            and s.pending_sq_set[j].phys_reg.flat_index == e
+                        ):
+                            sq_hit = 1
+                            break
+                    if sq_hit:
+                        s.state_reg_scoreboard[e] = 1
+                        continue
+                    # Tier 2: unset (state=0)
+                    unset_hit = 0
+                    for j in range(s.cfg_pending_unset_size):
+                        if (
+                            s.pending_unset[j].valid
+                            and s.pending_unset[j].phys_reg.flat_index == e
+                        ):
+                            unset_hit = 1
+                            break
+                    if unset_hit:
+                        s.state_reg_scoreboard[e] = 0
+                        continue
+                    # Tier 3: wb-set (state=1)
+                    wb_hit = 0
+                    for j in range(s.cfg_pending_wb_set_size):
+                        if (
+                            s.pending_wb_set[j].valid
+                            and s.pending_wb_set[j].phys_reg.flat_index == e
+                        ):
+                            wb_hit = 1
+                            break
+                    if wb_hit:
+                        s.state_reg_scoreboard[e] = 1
+                        # else: retain current value (no assignment)
+                # Clear all consumed pending_* slots (Layer 5 clears)
+                for j in range(s.cfg_pending_unset_size):
+                    s.pending_unset[j].valid = False
+                for j in range(s.cfg_pending_wb_set_size):
+                    s.pending_wb_set[j].valid = False
+                for j in range(s.cfg_pending_sq_set_size):
+                    s.pending_sq_set[j].valid = False
+
+        s.up_commit = up_commit
+
+    # ------------------------------------------------------------------
+    # line_trace (debug aid — not part of spec)
+    # ------------------------------------------------------------------
+    def line_trace(s):
+        return "ScoreboardCL"

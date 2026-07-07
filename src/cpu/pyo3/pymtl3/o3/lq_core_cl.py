@@ -1,0 +1,899 @@
+"""LQCoreCL — Load Queue + violation detector + forwarding trigger sub-block.
+
+Spec reference: LSQ_Block_Spec.md §2.1 (LQ entries), §2.5 (violation CAM),
+§3.3 (load execute), §3.7 (violation detection)
+
+Owns: LQ entry array, violation detector (violation_check CalleeIfcCL called
+by SQ), forwarding trigger (forward_query CallerIfcCL calls SQ), D-Cache
+response handling, execute response to WriteBack.
+
+Physical addresses only for violation CAM (CONTEXT.md mandate).
+"""
+
+import os, sys
+
+_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
+if _pymtl3_dir not in sys.path:
+    sys.path.insert(0, _pymtl3_dir)
+
+from pymtl3 import (
+    CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
+)
+from .params import O3Params as P
+
+
+class LQCoreCL(Component):
+    """LQ Core sub-block: LQ entries + violation detector + forwarding trigger."""
+
+    def construct(s, cfg_lq_size=P.LQSize, cfg_max_threads=P.MaxThreads,
+                  cfg_cache_block_size=64, cfg_sq_size=P.SQSize):
+        s.cfg_lq_size = cfg_lq_size
+        s.cfg_max_threads = cfg_max_threads
+        s.cfg_cache_block_size = cfg_cache_block_size
+        s.cfg_sq_size = cfg_sq_size  # C10: frag1 tag = idx + (lq_size + sq_size)
+        # Per-thread partition size (Spec §2.1)
+        if cfg_max_threads > 0:
+            s.cfg_lq_per_thread = cfg_lq_size // cfg_max_threads
+        else:
+            s.cfg_lq_per_thread = cfg_lq_size
+
+        # cl_check: const_func
+        def _make_lq_entries():
+            result = [None] * s.cfg_lq_size
+            for i in range(s.cfg_lq_size):
+                result[i] = {
+                    "valid": False, "seqnum": 0, "phys_addr": 0, "size": 0,
+                    "eff_addr_valid": False, "completed": False,
+                    "sq_head": 0, "data": 0, "pc": 0,
+                    "strictly_ordered": False, "possible_load_violation": False,
+                    "split": None,
+                    "fsm": "idle", "tid": 0,
+                    # ADR 0021 (C4): is_lr flag for LL/SC reservation clear on
+                    # snoop ReExec (Spec §3.7).  Set by insert when the load is
+                    # a load-reserved (LR) instruction.
+                    "is_lr": False,
+                    # C1: Partial-forwarding stall (Spec §3.6,
+                    # LQCoreCL_SubBlock_Spec.md §3.2).  When forward_query
+                    # returns partial=True (a younger store partially overlaps
+                    # the load), the load stalls internally in the LSQ
+                    # (ADR 0020: LSQ-owns-re-execution — no IQ re-issue).
+                    # stalled=True makes the entry invisible to CAMs/snoops
+                    # (eff_addr_valid also cleared).  Un-stalled by
+                    # store_complete_notify(stalling_store_seq).
+                    "stalled": False,
+                    "stalling_store_seq": 0,
+                    # C3: TLBI stale re-translation (Spec §3.8, §3.9,
+                    # LQCoreCL_SubBlock_Spec.md §1.10-§1.12, §3.8, §3.9).
+                    # has_stale_translation is set by tlbi_inv @update_ff on
+                    # in-flight entries (eff_addr_valid=1 && !completed=1) for
+                    # the invalidated tid.  An eager @update_once scan
+                    # re-issues DTLB translate_req with the entry's stored
+                    # vaddr.  Cleared only when the D-Cache response arrives
+                    # (full re-execution: DTLB -> D-Cache -> clear, §3.11).
+                    "has_stale_translation": False,
+                    # C3 prerequisite: persist vaddr for re-translation.
+                    # vaddr is the original virtual address from execute_load;
+                    # re-translation requires it to re-issue DTLB.
+                    "vaddr": 0,
+                    # C10: Split/unaligned D-Cache access fragment fields
+                    # (Spec §2, §3.10, §3.11, ADR 0021 C10).  When a load
+                    # crosses a 4KB page boundary, the parent splits it into
+                    # two fragments.  frag0_received/frag1_received track
+                    # D-Cache response arrival; when BOTH received, merge:
+                    #   data = frag0_data | (frag1_data << (frag0_size*8))
+                    # Partial fault: frag0_fault has priority (lower addr).
+                    # Reset to 0/False after merge so a subsequent snoop
+                    # ReExec can re-issue and re-merge cleanly.
+                    "frag0_data": 0,
+                    "frag0_fault": 0,
+                    "frag0_received": False,
+                    "frag1_data": 0,
+                    "frag1_fault": 0,
+                    "frag1_received": False,
+                }
+            return result
+
+        s.state_lq = _make_lq_entries()
+        # Per-thread head/tail/count (Spec §2.1)
+        s.state_lq_head = [0] * s.cfg_max_threads
+        s.state_lq_tail = [0] * s.cfg_max_threads
+        s.state_lq_count = [0] * s.cfg_max_threads
+
+        # Sticky violation state (Spec §3.7, ADR 0003) — per-thread
+        s.state_violation_valid = [False] * s.cfg_max_threads
+        s.state_violator_store_seq = [0] * s.cfg_max_threads
+        s.state_violator_store_pc = [0] * s.cfg_max_threads
+        s.state_violator_load_seq = [0] * s.cfg_max_threads
+        s.state_violator_load_pc = [0] * s.cfg_max_threads
+
+        # Pending requests (Layer 1)
+        s.pending_insert = False
+        s.pending_insert_seqnum = 0
+        s.pending_insert_size = 0
+        s.pending_insert_sq_head = 0
+        s.pending_insert_pc = 0
+        s.pending_insert_strictly_ordered = False
+        s.pending_insert_vaddr = 0  # C3: persist vaddr for re-translation
+        s.pending_insert_is_lr = False  # G4: LL/SC load-reserved flag
+        s.pending_insert_tid = 0
+
+        s.pending_set_phys_addr = False
+        s.pending_set_phys_addr_idx = 0
+        s.pending_set_phys_addr_paddr = 0
+
+        s.pending_violation = False
+        s.pending_violation_store_pa = 0
+        s.pending_violation_store_size = 0
+        s.pending_violation_lq_head = 0
+        s.pending_violation_store_seq = 0
+        s.pending_violation_store_pc = 0
+        s.pending_violation_tid = 0
+
+        s.pending_violation_ack = False
+        s.pending_violation_ack_tid = 0
+
+        # Sticky violation commit staging (set by @update_once, committed by @update_ff)
+        s.pending_violation_commit = False
+        s.pending_violation_commit_tid = 0
+        s.pending_violation_commit_store_seq = 0
+        s.pending_violation_commit_store_pc = 0
+        s.pending_violation_commit_load_seq = 0
+        s.pending_violation_commit_load_pc = 0
+
+        s.pending_dcache_resp = False
+        s.pending_dcache_resp_tag = 0
+        s.pending_dcache_resp_data = 0
+        s.pending_dcache_resp_fault = 0
+
+        # Pending snoop invalidation (Spec §1.7, ADR 0016) — D-Cache snoop
+        # marks in-flight loads with possible_load_violation flag.
+        s.pending_snoop = False
+        s.pending_snoop_addr = 0
+        s.pending_snoop_is_resp = False
+        s.pending_snoop_processed = False
+
+        # Pending commit_loads (Spec §1.3, C2) — pop LQ head entries at commit
+        s.pending_commit_load = [False] * s.cfg_max_threads
+        s.pending_commit_load_seqnum = [0] * s.cfg_max_threads
+
+        # Pending store_complete_notify (Spec §3.6, C1) — un-stall loads
+        # waiting on a partially-forwarding store that has now completed.
+        s.pending_store_complete_notify = False
+        s.pending_store_complete_notify_seqnum = 0
+
+        # Processed flags
+        s.pending_insert_processed = False
+        s.pending_set_phys_addr_processed = False
+        s.pending_violation_processed = False
+        s.pending_dcache_resp_processed = False
+
+        # Pending commit values (for @update_ff)
+        s.pending_insert_tail = 0
+        s.pending_insert_count = 0
+
+        # Violation result
+        s.pending_violation_detected = False
+        s.pending_violation_seqnum = 0
+
+        # C3: pending TLBI invalidation (Spec §1.10, §3.8) — per-thread.
+        # Buffered by tlbi_inv CalleeIfcCL; consumed by @update_ff which
+        # marks in-flight entries for tid as stale.
+        s.pending_tlbi_inv = [False] * s.cfg_max_threads
+
+        # CallerIfcCL outputs
+        s.forward_query = CallerIfcCL()  # @export  (tag, phys_addr, size, sq_head)
+        s.lsq_execute_resp = CallerIfcCL()  # @export  (seqnum, data, fault)
+        s.violation_signal = CallerIfcCL()  # @export  (store_seqnum, load_seqnum)
+        s.dcache_load_pa_req = CallerIfcCL()  # @export  (phys_addr, size, seqnum) — ADR 0019
+        s.reschedule_to_iq = CallerIfcCL()  # @export  (seqnum,) — Spec §3.10
+        # ADR 0021 (C4): LL/SC reservation clear on snoop ReExec (Spec §3.7).
+        # When a snoop invalidates a cache block containing an in-flight LR
+        # (load-reserved), the reservation must be cleared.  The reservation
+        # lives on SQStoreCL; LQCoreCL signals via this CallerIfcCL.
+        # Wiring to SQStoreCL/parent is done later.
+        s.ll_sc_clear_reservation = CallerIfcCL()  # @export  (tid,)
+        # C3: Re-translation request for stale entries (Spec §1.11, §3.9).
+        # up_once_tlbi_stale_scan calls translate_req(tag, vaddr, tid) for
+        # entries with has_stale_translation=1.  Parent wires
+        # lq_core.translate_req //= dtlb_probe.translate_req.
+        s.translate_req = CallerIfcCL()  # @export  (tag, vaddr, tid)
+
+        # Layer 1: insert CalleeIfcCL — dispatch insert (no phys_addr)
+        def _insert_method():
+            def method(seqnum, size, sq_head, pc=0, strictly_ordered=False, tid=0,
+                       vaddr=0, is_lr=False):
+                s.pending_insert = True
+                s.pending_insert_seqnum = seqnum
+                s.pending_insert_size = size
+                s.pending_insert_sq_head = sq_head
+                s.pending_insert_pc = pc
+                s.pending_insert_strictly_ordered = strictly_ordered
+                s.pending_insert_tid = tid
+                s.pending_insert_vaddr = vaddr  # C3: persist vaddr
+                s.pending_insert_is_lr = is_lr  # G4: LL/SC
+                s.pending_insert_processed = False
+            return method
+        s.insert = CalleeIfcCL(method=_insert_method(), rdy=lambda: True)
+
+        # Layer 1: set_phys_addr CalleeIfcCL — called when DTLB translation completes
+        def _set_phys_addr_method():
+            def method(idx, phys_addr):
+                s.pending_set_phys_addr = True
+                s.pending_set_phys_addr_idx = idx
+                s.pending_set_phys_addr_paddr = phys_addr
+                s.pending_set_phys_addr_processed = False
+            return method
+        s.set_phys_addr = CalleeIfcCL(method=_set_phys_addr_method(), rdy=lambda: True)
+
+        # Layer 1: violation_check CalleeIfcCL (called by SQ)
+        def _violation_method():
+            def method(store_pa, store_size, lq_head, store_seqnum=0, store_pc=0, tid=0):
+                s.pending_violation = True
+                s.pending_violation_store_pa = store_pa
+                s.pending_violation_store_size = store_size
+                s.pending_violation_lq_head = lq_head
+                s.pending_violation_store_seq = store_seqnum
+                s.pending_violation_store_pc = store_pc
+                s.pending_violation_tid = tid
+                s.pending_violation_processed = False
+            return method
+        s.violation_check = CalleeIfcCL(method=_violation_method(), rdy=lambda: True)
+
+        # Layer 1: violation_ack CalleeIfcCL — clears sticky violation state (Spec §1.1, §3.7)
+        def _violation_ack_method():
+            def method(tid=0):
+                s.pending_violation_ack = True
+                s.pending_violation_ack_tid = tid
+            return method
+        s.violation_ack = CalleeIfcCL(method=_violation_ack_method(), rdy=lambda: True)
+
+        # Layer 1: dcache_resp CalleeIfcCL
+        def _dcache_resp_method():
+            def method(tag, data, fault):
+                s.pending_dcache_resp = True
+                s.pending_dcache_resp_tag = tag
+                s.pending_dcache_resp_data = data
+                s.pending_dcache_resp_fault = fault
+                s.pending_dcache_resp_processed = False
+            return method
+        s.dcache_resp = CalleeIfcCL(method=_dcache_resp_method(), rdy=lambda: True)
+
+        # Layer 1: snoop_inv CalleeIfcCL — D-Cache snoop invalidation
+        # (Spec §1.7, ADR 0016).  Sets possible_load_violation flag on
+        # in-flight loads whose PA overlaps the snooped cache block.
+        # The ReExec/force-squash path (§1.7) is a separate concern; this
+        # method only handles the load-on-load violation prep (ADR 0016).
+        def _snoop_inv_method():
+            def method(addr, is_resp=False):
+                s.pending_snoop = True
+                s.pending_snoop_addr = addr
+                s.pending_snoop_is_resp = is_resp
+                s.pending_snoop_processed = False
+            return method
+        s.snoop_inv = CalleeIfcCL(method=_snoop_inv_method(), rdy=lambda: True)
+
+        # Layer 1: commit_loads CalleeIfcCL (Spec §1.3, C2)
+        # Called by Commit to retire loads. Buffers to pending_commit_load[tid];
+        # @update_ff pops LQ head entries with seqnum <= youngest_seqnum.
+        def _commit_loads_method():
+            def method(tid=0, youngest_seqnum=0):
+                s.pending_commit_load[tid] = True
+                s.pending_commit_load_seqnum[tid] = youngest_seqnum
+            return method
+        s.commit_loads = CalleeIfcCL(method=_commit_loads_method(), rdy=lambda: True)
+
+        # Layer 1: store_complete_notify CalleeIfcCL (Spec §3.6, C1)
+        # Called by SQStoreCL when a store completes its D-Cache writeback.
+        # Buffers the completing store's seqnum to pending state; the
+        # up_once_unstall_partial_forward @update_once block scans LQ for
+        # stalled loads waiting on that seqnum and un-stalls them.
+        def _store_complete_notify_method():
+            def method(seqnum=0):
+                s.pending_store_complete_notify = True
+                s.pending_store_complete_notify_seqnum = seqnum
+            return method
+        s.store_complete_notify = CalleeIfcCL(
+            method=_store_complete_notify_method(), rdy=lambda: True
+        )
+
+        # Layer 1: tlbi_inv CalleeIfcCL (Spec §1.10, §3.8, ADR 0021 C3)
+        # Called by parent (TLBI controller) to invalidate translations for a
+        # tid.  Buffers to pending_tlbi_inv[tid]; @update_ff marks all
+        # in-flight entries for tid (eff_addr_valid=1 && !completed=1) as
+        # stale: has_stale_translation=1, eff_addr_valid=0, completed=0.
+        # Full flush only (no addr-range filtering).
+        def _tlbi_inv_method():
+            def method(tid=0):
+                s.pending_tlbi_inv[tid] = True
+            return method
+        s.tlbi_inv = CalleeIfcCL(method=_tlbi_inv_method(), rdy=lambda: True)
+
+        # C3: has_stale(tid) — combinational read for sync barrier polling
+        # (Spec §1.12).  Parent polls both lq_core.has_stale(tid) and
+        # sq_store.has_stale(tid); asserts tlbi_sync_comp(tid) when both
+        # return False.  Returns True if any entry for tid has
+        # has_stale_translation=1.
+        def _has_stale(tid=0):
+            for idx in range(s.cfg_lq_size):
+                entry = s.state_lq[idx]
+                if entry["valid"] and entry["tid"] == tid:
+                    if entry["has_stale_translation"]:
+                        return True
+            return False
+        s.has_stale = _has_stale
+
+        # Layer 2-4: @update_once
+        @update_once
+        def up_process():
+            # Process insert — dispatch insert (phys_addr set later by set_phys_addr)
+            # Per-thread partition (Spec §2.1)
+            if s.pending_insert and not s.pending_insert_processed:
+                tid = s.pending_insert_tid
+                base = tid * s.cfg_lq_per_thread
+                idx = base + s.state_lq_tail[tid]
+                entry = s.state_lq[idx]
+                entry["valid"] = True
+                entry["seqnum"] = s.pending_insert_seqnum
+                entry["phys_addr"] = 0
+                entry["size"] = s.pending_insert_size
+                entry["eff_addr_valid"] = False
+                entry["completed"] = False
+                entry["sq_head"] = s.pending_insert_sq_head
+                entry["data"] = 0
+                entry["pc"] = s.pending_insert_pc
+                entry["strictly_ordered"] = s.pending_insert_strictly_ordered
+                entry["fsm"] = "idle"
+                entry["tid"] = tid
+                # C1: reset stall state on insert (entry may be reused after
+                # commit_loads frees it; clear any stale stall from prior load)
+                entry["stalled"] = False
+                entry["stalling_store_seq"] = 0
+                # C3: reset stale-translation state on insert; persist vaddr
+                # for potential re-translation after TLBI invalidation.
+                entry["has_stale_translation"] = False
+                entry["vaddr"] = s.pending_insert_vaddr
+                entry["is_lr"] = s.pending_insert_is_lr  # G4: LL/SC
+                s.pending_insert_tail = (s.state_lq_tail[tid] + 1) % s.cfg_lq_per_thread
+                s.pending_insert_count = s.state_lq_count[tid] + 1
+                s.pending_insert_processed = True
+
+            # Process set_phys_addr — DTLB translation completed
+            if s.pending_set_phys_addr and not s.pending_set_phys_addr_processed:
+                idx = s.pending_set_phys_addr_idx
+                if idx < s.cfg_lq_size and s.state_lq[idx]["valid"]:
+                    entry = s.state_lq[idx]
+                    entry["phys_addr"] = s.pending_set_phys_addr_paddr
+                    entry["eff_addr_valid"] = True
+                    if entry["fsm"] == "idle":
+                        entry["fsm"] = "translated"
+                s.pending_set_phys_addr_processed = True
+
+            # Process violation_check — scan LQ for address overlap (PA-based)
+            # Sticky+ack: drop if violation already valid (oldest-store-wins, Spec §3.7)
+            # Per-thread partition scan + per-thread sticky state (Spec §2.1, §3.7)
+            if s.pending_violation and not s.pending_violation_processed:
+                vtid = s.pending_violation_tid
+                if not s.state_violation_valid[vtid]:
+                    ss = s.pending_violation_store_pa
+                    se2 = s.pending_violation_store_pa + s.pending_violation_store_size - 1
+                    violation_found = False
+                    violator_seqnum = 0
+                    violator_pc = 0
+
+                    base = vtid * s.cfg_lq_per_thread
+                    local_tail = s.state_lq_tail[vtid]
+                    local_lq_head = s.pending_violation_lq_head - base
+                    for offset in range(s.cfg_lq_size // s.cfg_max_threads):
+                        local_idx = (local_lq_head + offset) % s.cfg_lq_per_thread
+                        if local_idx == local_tail:
+                            break
+                        idx = base + local_idx
+                        entry = s.state_lq[idx]
+                        if not entry["valid"] or not entry["eff_addr_valid"]:
+                            continue
+                        if entry["completed"]:
+                            continue
+                        ls = entry["phys_addr"]
+                        le2 = entry["phys_addr"] + entry["size"] - 1
+                        if ls <= se2 and ss <= le2:
+                            violation_found = True
+                            violator_seqnum = entry["seqnum"]
+                            violator_pc = entry["pc"]
+                            break
+
+                    s.pending_violation_detected = violation_found
+                    s.pending_violation_seqnum = violator_seqnum
+                    if violation_found:
+                        # Stage sticky state for @update_ff commit (per-thread)
+                        s.pending_violation_commit = True
+                        s.pending_violation_commit_tid = vtid
+                        s.pending_violation_commit_store_seq = s.pending_violation_store_seq
+                        s.pending_violation_commit_store_pc = s.pending_violation_store_pc
+                        s.pending_violation_commit_load_seq = violator_seqnum
+                        s.pending_violation_commit_load_pc = violator_pc
+                        s.violation_signal(
+                            s.pending_violation_store_seq,
+                            s.pending_violation_store_pc,
+                            violator_seqnum,
+                            violator_pc,
+                        )
+                else:
+                    s.pending_violation_detected = False
+                s.pending_violation_processed = True
+
+            # Process dcache_resp — load data returned
+            if s.pending_dcache_resp and not s.pending_dcache_resp_processed:
+                tag = s.pending_dcache_resp_tag
+                # C10: Split response routing (Spec §3.11, ADR 0021 C10).
+                # frag1 tag = lq_idx + (LQSize + SQSize); route to merge path.
+                split_tag_base = s.cfg_lq_size + s.cfg_sq_size
+                if tag >= split_tag_base:
+                    # Frag1 response for a split load.
+                    frag1_idx = tag - split_tag_base
+                    if frag1_idx < s.cfg_lq_size and s.state_lq[frag1_idx]["valid"]:
+                        entry = s.state_lq[frag1_idx]
+                        entry["frag1_data"] = s.pending_dcache_resp_data
+                        entry["frag1_fault"] = s.pending_dcache_resp_fault
+                        entry["frag1_received"] = True
+                        # Merge if both fragments received.
+                        if entry["frag0_received"]:
+                            f0_data = entry["frag0_data"]
+                            f0_fault = entry["frag0_fault"]
+                            f1_data = entry["frag1_data"]
+                            f1_fault = entry["frag1_fault"]
+                            f0_size = entry["split"]["frag0_size"]
+                            merged_data = f0_data | (f1_data << (f0_size * 8))
+                            merged_fault = f0_fault if f0_fault != 0 else f1_fault
+                            entry["data"] = merged_data
+                            entry["completed"] = True
+                            entry["fsm"] = "complete"
+                            entry["has_stale_translation"] = False
+                            entry["frag0_received"] = False
+                            entry["frag1_received"] = False
+                            s.lsq_execute_resp(
+                                entry["seqnum"], merged_data, merged_fault
+                            )
+                    s.pending_dcache_resp_processed = True
+                elif tag < s.cfg_lq_size and s.state_lq[tag]["valid"]:
+                    entry = s.state_lq[tag]
+                    # C10: If this is a split load in waiting_split_resp,
+                    # route frag0 response to the merge path.
+                    if entry["split"] is not None and entry["fsm"] == "waiting_split_resp":
+                        entry["frag0_data"] = s.pending_dcache_resp_data
+                        entry["frag0_fault"] = s.pending_dcache_resp_fault
+                        entry["frag0_received"] = True
+                        # Merge if both fragments received.
+                        if entry["frag1_received"]:
+                            f0_data = entry["frag0_data"]
+                            f0_fault = entry["frag0_fault"]
+                            f1_data = entry["frag1_data"]
+                            f1_fault = entry["frag1_fault"]
+                            f0_size = entry["split"]["frag0_size"]
+                            merged_data = f0_data | (f1_data << (f0_size * 8))
+                            merged_fault = f0_fault if f0_fault != 0 else f1_fault
+                            entry["data"] = merged_data
+                            entry["completed"] = True
+                            entry["fsm"] = "complete"
+                            entry["has_stale_translation"] = False
+                            entry["frag0_received"] = False
+                            entry["frag1_received"] = False
+                            s.lsq_execute_resp(
+                                entry["seqnum"], merged_data, merged_fault
+                            )
+                        s.pending_dcache_resp_processed = True
+                    else:
+                        # Non-split load response (existing path).
+                        entry["data"] = s.pending_dcache_resp_data
+                        entry["completed"] = True
+                        entry["fsm"] = "complete"
+                        # C3: clear stale-translation flag on D-Cache response
+                        # (full re-execution complete: DTLB -> D-Cache -> clear,
+                        # Spec §3.11).  This is the ONLY site that clears
+                        # has_stale_translation.
+                        entry["has_stale_translation"] = False
+                        # Send execute response to WriteBack (C9: separate args, no try/except)
+                        s.lsq_execute_resp(entry["seqnum"], s.pending_dcache_resp_data, s.pending_dcache_resp_fault)
+                        # Load-on-load violation scan (ADR 0016) — when a younger
+                        # load completes, scan OLDER LQ entries (same thread, from
+                        # lq_head to this tag exclusive) for possible_load_violation
+                        # flag + PA overlap.  If found, signal violation via the
+                        # existing sticky+ack path (ADR 0003); squash from older load.
+                        # Oldest-wins: drop if violation already valid for this thread.
+                        if not s.state_violation_valid[entry["tid"]]:
+                            ltid = entry["tid"]
+                            lbase = ltid * s.cfg_lq_per_thread
+                            local_tag = tag - lbase
+                            local_head = s.state_lq_head[ltid]
+                            cb_ss = entry["phys_addr"]
+                            cb_se2 = entry["phys_addr"] + entry["size"] - 1
+                            for loli_offset in range(s.cfg_lq_size // s.cfg_max_threads):
+                                loli_local = (local_head + loli_offset) % s.cfg_lq_per_thread
+                                if loli_local == local_tag:
+                                    break  # reached the completing load — stop
+                                loli_idx = lbase + loli_local
+                                older = s.state_lq[loli_idx]
+                                if not older["valid"] or not older["eff_addr_valid"]:
+                                    continue
+                                if not older["possible_load_violation"]:
+                                    continue
+                                os_ = older["phys_addr"]
+                                oe2 = older["phys_addr"] + older["size"] - 1
+                                if os_ <= cb_se2 and cb_ss <= oe2:
+                                    # Violation: stage sticky state for @update_ff.
+                                    # Payload semantics (reusing store-on-load state):
+                                    #   violator_store_* = trigger (younger completing load)
+                                    #   violator_load_*  = squash-from (older snoop-marked load)
+                                    trigger_seq = entry["seqnum"]
+                                    trigger_pc = entry["pc"]
+                                    older_seq = older["seqnum"]
+                                    older_pc = older["pc"]
+                                    s.pending_violation_commit = True
+                                    s.pending_violation_commit_tid = ltid
+                                    s.pending_violation_commit_store_seq = trigger_seq
+                                    s.pending_violation_commit_store_pc = trigger_pc
+                                    s.pending_violation_commit_load_seq = older_seq
+                                    s.pending_violation_commit_load_pc = older_pc
+                                    s.violation_signal(
+                                        trigger_seq,
+                                        trigger_pc,
+                                        older_seq,
+                                        older_pc,
+                                    )
+                                    break
+                        s.pending_dcache_resp_processed = True
+                else:
+                    s.pending_dcache_resp_processed = True
+
+            # Process snoop_inv — ADR 0021 (C4) Snoop ReExec (Spec §3.7).
+            # Scan in-flight LQ entries for PA overlap with the snooped cache
+            # block.  On match: clear completed, re-issue dcache_load_pa_req
+            # with EXISTING PA (NO DTLB re-trigger — snoop invalidates the
+            # cache line, not the translation), set possible_load_violation,
+            # set fsm=waiting_resp.  TSO force-squash: once one hit is found
+            # in a thread, all younger same-tid loads get ReExec'd (preserve
+            # TSO memory ordering).  LL/SC: if matching load has is_lr flag,
+            # clear reservation via ll_sc_clear_reservation CallerIfcCL.
+            # Committed/completed loads NOT scanned (already popped by
+            # commit_loads or have final data).
+            if s.pending_snoop and not s.pending_snoop_processed:
+                block_addr = s.pending_snoop_addr & ~(s.cfg_cache_block_size - 1)
+                block_end = block_addr + s.cfg_cache_block_size - 1
+                force_squash_per_tid = [False] * s.cfg_max_threads
+                for sn_idx in range(s.cfg_lq_size):
+                    sn_entry = s.state_lq[sn_idx]
+                    if not sn_entry["valid"] or not sn_entry["eff_addr_valid"]:
+                        continue
+                    if sn_entry["completed"]:
+                        continue  # committed/in-flight completed NOT re-executed
+                    sn_ls = sn_entry["phys_addr"]
+                    sn_le2 = sn_entry["phys_addr"] + sn_entry["size"] - 1
+                    hit = (sn_ls <= block_end and block_addr <= sn_le2)
+                    # TSO force-squash: if a hit was found for this thread,
+                    # all younger same-tid loads get ReExec'd even if their
+                    # PA doesn't overlap (preserve TSO memory ordering).
+                    if not hit and force_squash_per_tid[sn_entry["tid"]]:
+                        hit = True
+                    if not hit:
+                        continue
+                    # ReExec: clear completed, re-issue D-Cache with existing
+                    # PA (NO DTLB re-trigger).
+                    sn_entry["completed"] = False
+                    sn_entry["possible_load_violation"] = True
+                    s.dcache_load_pa_req(
+                        sn_entry["phys_addr"], sn_entry["size"], sn_entry["seqnum"]
+                    )
+                    sn_entry["fsm"] = "waiting_resp"
+                    # TSO force-squash latch: set once first hit found in this
+                    # thread so subsequent younger same-tid loads are ReExec'd.
+                    force_squash_per_tid[sn_entry["tid"]] = True
+                    # LL/SC: if is_lr, clear reservation.  Reservation lives on
+                    # SQStoreCL — signal via CallerIfcCL (Spec §3.7).
+                    if sn_entry.get("is_lr", False):
+                        s.ll_sc_clear_reservation(sn_entry["tid"])
+                s.pending_snoop_processed = True
+
+        s.up_process = up_process
+
+        # Layer 2-4: @update_once — un-stall partial-forward (Spec §3.6, C1)
+        # When store_complete_notify(seqnum) fires (a store completed its
+        # D-Cache writeback), scan LQ for stalled loads waiting on that
+        # seqnum and un-stall them: restore eff_addr_valid, set fsm='translated'
+        # so up_once_load_translated re-runs Stage B (forward CAM) / Stage C.
+        # Runs BEFORE up_once_load_translated so un-stalled entries are picked
+        # up in the SAME cycle (constraint below).
+        @update_once
+        def up_once_unstall_partial_forward():
+            if s.pending_store_complete_notify:
+                notify_seq = s.pending_store_complete_notify_seqnum
+                for idx in range(s.cfg_lq_size):
+                    entry = s.state_lq[idx]
+                    if not entry["valid"] or not entry.get("stalled", False):
+                        continue
+                    if entry["stalling_store_seq"] == notify_seq:
+                        entry["stalled"] = False
+                        entry["stalling_store_seq"] = 0
+                        entry["eff_addr_valid"] = True
+                        entry["fsm"] = "translated"  # re-trigger Stage B
+                s.pending_store_complete_notify = False
+                s.pending_store_complete_notify_seqnum = 0
+
+        s.up_once_unstall_partial_forward = up_once_unstall_partial_forward
+
+        # C3: TLBI stale mark (Spec §3.8, ADR 0021 C3)
+        # Consume pending_tlbi_inv[tid] and mark in-flight entries for tid
+        # as stale.  Stale filter: eff_addr_valid=1 && !completed=1 (matches
+        # gem5 markAsStaleTranslation, lsq.cc:1142-1145).  Sets
+        # has_stale_translation=1, clears eff_addr_valid (force re-translation)
+        # and completed (force re-execution).  Full flush only — no
+        # addr-range filtering.
+        @update_once
+        def up_once_tlbi_stale_mark():
+            for tid in range(s.cfg_max_threads):
+                if not s.pending_tlbi_inv[tid]:
+                    continue
+                for idx in range(s.cfg_lq_size):
+                    entry = s.state_lq[idx]
+                    if not entry["valid"]:
+                        continue
+                    if entry["tid"] != tid:
+                        continue
+                    if entry["eff_addr_valid"] and not entry["completed"]:
+                        entry["has_stale_translation"] = True
+                        entry["eff_addr_valid"] = False
+                        entry["completed"] = False
+                s.pending_tlbi_inv[tid] = False
+
+        s.up_once_tlbi_stale_mark = up_once_tlbi_stale_mark
+
+        # C3: TLBI stale re-translation scan (Spec §3.9, ADR 0021 C3)
+        # Eager re-translation: each cycle, scan LQ for entries with
+        # has_stale_translation=1 and re-issue DTLB translate_req with the
+        # entry's stored vaddr.  The DTLB response will arrive asynchronously
+        # via set_phys_addr (which sets eff_addr_valid=1, fsm='translated'),
+        # then up_once_load_translated re-runs Stage B/C with the NEW PA.
+        # When the D-Cache response arrives, has_stale_translation is cleared
+        # (full re-execution: DTLB -> D-Cache -> clear, §3.11).
+        @update_once
+        def up_once_tlbi_stale_scan():
+            for idx in range(s.cfg_lq_size):
+                entry = s.state_lq[idx]
+                if not entry["valid"]:
+                    continue
+                if not entry["has_stale_translation"]:
+                    continue
+                # Eager re-translation: re-issue DTLB with stored vaddr.
+                s.translate_req(idx, entry["vaddr"], entry["tid"])
+
+        s.up_once_tlbi_stale_scan = up_once_tlbi_stale_scan
+
+        # Layer 2-4: @update_once — load translated continuation (Spec §6.1, §3.3)
+        # When fsm=='translated', resume Stage B (forward CAM) / Stage C (D-Cache req)
+        # Spec §3.10: strictly-ordered load not at LQ commit head is rescheduled.
+        # C1: If forward_query returns partial=True, stall the load internally
+        # (ADR 0020: LSQ-owns-re-execution — no IQ re-issue).
+        @update_once
+        def up_once_load_translated():
+            for idx in range(s.cfg_lq_size):
+                if s.state_lq[idx]["fsm"] != "translated":
+                    continue
+                if not s.state_lq[idx]["valid"]:
+                    continue
+                entry = s.state_lq[idx]
+
+                # Spec §3.10: Strictly-ordered load not at LQ commit head → reschedule.
+                # Clear eff_addr_valid (invisible to CAMs/snoops), set fsm back to idle,
+                # notify IQ to re-issue when the load reaches commit head.
+                if entry["strictly_ordered"]:
+                    tid = entry["tid"]
+                    base = tid * s.cfg_lq_per_thread
+                    local_idx = idx - base
+                    if local_idx != s.state_lq_head[tid]:
+                        entry["eff_addr_valid"] = False
+                        entry["fsm"] = "idle"
+                        resch_seq = entry["seqnum"]
+                        s.reschedule_to_iq(resch_seq)
+                        continue
+
+                seqnum = entry["seqnum"]
+
+                # C10: Split/unaligned D-Cache access (Spec §3.10, ADR 0021 C10).
+                # If split is not None, skip Stage B (forward — split loads
+                # never forward) and issue TWO dcache_load_pa_req calls:
+                # frag0 with tag=idx, frag1 with tag=idx+(LQSize+SQSize).
+                # Transition to 'waiting_split_resp'; merge on both responses.
+                if entry["split"] is not None:
+                    split_info = entry["split"]
+                    frag0_pa = split_info["frag0_paddr"]
+                    frag0_sz = split_info["frag0_size"]
+                    frag1_pa = split_info["frag1_paddr"]
+                    frag1_sz = split_info["frag1_size"]
+                    frag1_tag = idx + (s.cfg_lq_size + s.cfg_sq_size)
+                    s.dcache_load_pa_req(frag0_pa, frag0_sz, seqnum, idx)
+                    s.dcache_load_pa_req(frag1_pa, frag1_sz, seqnum, frag1_tag)
+                    entry["fsm"] = "waiting_split_resp"
+                    continue
+
+                phys_addr = entry["phys_addr"]
+                size = entry["size"]
+                sq_head = entry["sq_head"]
+
+                # Stage B: SQ CAM forward search (combinational)
+                # C1: forward_query returns 4-tuple (hit, partial, data, stalling_seq)
+                fwd_hit = False
+                fwd_partial = False
+                fwd_data = 0
+                fwd_stalling_seq = 0
+                result = s.forward_query(idx, phys_addr, size, sq_head)
+                if result is not None:
+                    fwd_hit = result[0] if len(result) > 0 else False
+                    fwd_partial = result[1] if len(result) > 1 else False
+                    fwd_data = result[2] if len(result) > 2 else 0
+                    fwd_stalling_seq = result[3] if len(result) > 3 else 0
+
+                if fwd_hit:
+                    entry["data"] = fwd_data
+                    entry["completed"] = True
+                    entry["fsm"] = "complete"
+                    # C9: separate args, no try/except
+                    s.lsq_execute_resp(seqnum, fwd_data, 0)
+                elif fwd_partial:
+                    # C1: Partial overlap from a younger store → stall internally
+                    # (ADR 0020: LSQ-owns-re-execution).  Clear eff_addr_valid
+                    # so downstream CAMs/snoops skip this entry.  No D-Cache req.
+                    entry["stalled"] = True
+                    entry["stalling_store_seq"] = fwd_stalling_seq
+                    entry["eff_addr_valid"] = False
+                    entry["fsm"] = "stalled"
+                else:
+                    # Stage C: no forward -> D-Cache load request
+                    s.dcache_load_pa_req(phys_addr, size, seqnum, idx)
+                    entry["fsm"] = "waiting_resp"
+
+        s.up_once_load_translated = up_once_load_translated
+
+        s.add_constraints(
+            U(up_process) < U(up_once_load_translated),
+            M(s.commit_loads) < U(up_process),
+            # C1: store_complete_notify stores before un-stall block reads
+            M(s.store_complete_notify) < U(up_once_unstall_partial_forward),
+            # C1: un-stall runs before load_translated so un-stalled entries
+            # (fsm set to 'translated') are picked up in the SAME cycle.
+            U(up_once_unstall_partial_forward) < U(up_once_load_translated),
+            # C3: tlbi_inv stores before stale_mark reads
+            M(s.tlbi_inv) < U(up_once_tlbi_stale_mark),
+            # C3: stale_mark runs before stale_scan so newly-stale entries are
+            # picked up in the SAME cycle.
+            U(up_once_tlbi_stale_mark) < U(up_once_tlbi_stale_scan),
+            # C3: stale_scan runs before load_translated so re-translated
+            # entries (set by set_phys_addr in a prior cycle) proceed without
+            # being re-scanned.
+            U(up_once_tlbi_stale_scan) < U(up_once_load_translated),
+        )
+
+        # Layer 5: @update_ff
+        @update_ff
+        def up_clear():
+            if s.reset:
+                s.state_lq = _make_lq_entries()
+                s.state_lq_head = [0] * s.cfg_max_threads
+                s.state_lq_tail = [0] * s.cfg_max_threads
+                s.state_lq_count = [0] * s.cfg_max_threads
+                s.pending_insert = False
+                s.pending_insert_seqnum = 0
+                s.pending_insert_size = 0
+                s.pending_insert_sq_head = 0
+                s.pending_insert_tid = 0
+                s.pending_set_phys_addr = False
+                s.pending_set_phys_addr_idx = 0
+                s.pending_set_phys_addr_paddr = 0
+                s.pending_violation = False
+                s.pending_violation_store_pa = 0
+                s.pending_violation_store_size = 0
+                s.pending_violation_lq_head = 0
+                s.pending_violation_store_seq = 0
+                s.pending_violation_store_pc = 0
+                s.pending_violation_tid = 0
+                s.pending_violation_ack = False
+                s.pending_violation_ack_tid = 0
+                s.pending_violation_commit = False
+                s.pending_violation_commit_tid = 0
+                s.pending_violation_commit_store_seq = 0
+                s.pending_violation_commit_store_pc = 0
+                s.pending_violation_commit_load_seq = 0
+                s.pending_violation_commit_load_pc = 0
+                s.state_violation_valid = [False] * s.cfg_max_threads
+                s.state_violator_store_seq = [0] * s.cfg_max_threads
+                s.state_violator_store_pc = [0] * s.cfg_max_threads
+                s.state_violator_load_seq = [0] * s.cfg_max_threads
+                s.state_violator_load_pc = [0] * s.cfg_max_threads
+                s.pending_insert_pc = 0
+                s.pending_insert_strictly_ordered = False
+                s.pending_insert_vaddr = 0  # C3: reset vaddr
+                s.pending_insert_is_lr = False  # G4: reset LL/SC flag
+                s.pending_dcache_resp = False
+                s.pending_dcache_resp_tag = 0
+                s.pending_dcache_resp_data = 0
+                s.pending_dcache_resp_fault = 0
+                s.pending_snoop = False
+                s.pending_snoop_addr = 0
+                s.pending_snoop_is_resp = False
+                s.pending_snoop_processed = False
+                # C2: reset commit_loads pending state
+                s.pending_commit_load = [False] * s.cfg_max_threads
+                s.pending_commit_load_seqnum = [0] * s.cfg_max_threads
+                # C1: reset store_complete_notify pending state
+                s.pending_store_complete_notify = False
+                s.pending_store_complete_notify_seqnum = 0
+                # C3: reset tlbi_inv pending state
+                s.pending_tlbi_inv = [False] * s.cfg_max_threads
+                s.pending_insert_processed = False
+                s.pending_set_phys_addr_processed = False
+                s.pending_violation_processed = False
+                s.pending_dcache_resp_processed = False
+                s.pending_insert_tail = 0
+                s.pending_insert_count = 0
+                s.pending_violation_detected = False
+                s.pending_violation_seqnum = 0
+            else:
+                if s.pending_insert_processed:
+                    tid = s.pending_insert_tid
+                    s.state_lq_tail[tid] = s.pending_insert_tail
+                    s.state_lq_count[tid] = s.pending_insert_count
+                    s.pending_insert = False
+                    s.pending_insert_processed = False
+                if s.pending_set_phys_addr_processed:
+                    s.pending_set_phys_addr = False
+                    s.pending_set_phys_addr_processed = False
+                if s.pending_violation_processed:
+                    s.pending_violation = False
+                    s.pending_violation_processed = False
+                    s.pending_violation_detected = False
+                if s.pending_violation_commit:
+                    vtid = s.pending_violation_commit_tid
+                    s.state_violation_valid[vtid] = True
+                    s.state_violator_store_seq[vtid] = s.pending_violation_commit_store_seq
+                    s.state_violator_store_pc[vtid] = s.pending_violation_commit_store_pc
+                    s.state_violator_load_seq[vtid] = s.pending_violation_commit_load_seq
+                    s.state_violator_load_pc[vtid] = s.pending_violation_commit_load_pc
+                    s.pending_violation_commit = False
+                if s.pending_violation_ack:
+                    atid = s.pending_violation_ack_tid
+                    s.state_violation_valid[atid] = False
+                    s.state_violator_store_seq[atid] = 0
+                    s.state_violator_store_pc[atid] = 0
+                    s.state_violator_load_seq[atid] = 0
+                    s.state_violator_load_pc[atid] = 0
+                    s.pending_violation_ack = False
+                if s.pending_dcache_resp_processed:
+                    s.pending_dcache_resp = False
+                    s.pending_dcache_resp_processed = False
+                if s.pending_snoop_processed:
+                    s.pending_snoop = False
+                    s.pending_snoop_processed = False
+                # C2: commit_loads — pop LQ head entries with seqnum <= youngest
+                for cl_tid in range(s.cfg_max_threads):
+                    if s.pending_commit_load[cl_tid]:
+                        cl_seq = s.pending_commit_load_seqnum[cl_tid]
+                        cl_base = cl_tid * s.cfg_lq_per_thread
+                        cl_popped = 0
+                        while s.state_lq_count[cl_tid] > 0:
+                            cl_idx = cl_base + s.state_lq_head[cl_tid]
+                            entry = s.state_lq[cl_idx]
+                            if not entry["valid"] or entry["seqnum"] > cl_seq:
+                                break
+                            # Free the entry
+                            entry["valid"] = False
+                            entry["completed"] = False
+                            entry["fsm"] = "idle"
+                            s.state_lq_head[cl_tid] = (
+                                (s.state_lq_head[cl_tid] + 1) % s.cfg_lq_per_thread
+                            )
+                            s.state_lq_count[cl_tid] -= 1
+                            cl_popped += 1
+                        s.pending_commit_load[cl_tid] = False
+                        s.pending_commit_load_seqnum[cl_tid] = 0
+
+        s.up_clear = up_clear
+
+    def line_trace(s):
+        return "LQCoreCL"

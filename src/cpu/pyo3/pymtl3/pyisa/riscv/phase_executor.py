@@ -1007,11 +1007,17 @@ def _extract_csr(result):
     )
 
 def _extract_system_priv(result):
+    """Extract SYSTEM_PRIV result.
+
+    pyisa ADR 0002 refinement (2026-07-05):
+      trap_detect/trap_type/trap_cause are DEPRECATED and IGNORED here.
+      Unconditional trap TYPE (ECALL/MRET/SRET/WFI) comes from op_class,
+      read by Commit directly from the Instruction object — NOT a Bits
+      wire on fu_complete. Operand-dependent faults (illegal SRET from
+      U-mode) are forwarded via fault_detect/fault_type.
+    """
     return ExtractedResult(
         actual_target=result.new_npc,
-        trap_detect=result.trap_detect,
-        trap_type=result.trap_type,
-        trap_cause=result.trap_cause,
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
@@ -1047,6 +1053,112 @@ def _extract_system_vsetvl(result):
         fault_type=result.fault_type,
     )
 
+
+# ---------------------------------------------------------------------------
+# VEC_* extractors (pyisa ADR 0003 — added 2026-07-05)
+#
+# Single VecBits per dest (no LMUL>1) — see CONTEXT.md "Single VecBits per
+# dest" and VECTOR_LMUL_UOP_SPLITTING_REQUIREMENTS.md for the deferred LMUL>1
+# support plan. Each vector instruction produces one VLEN-wide VecBits written
+# to a single physical vector register (dest_vals[0] = vec_result.value).
+# ---------------------------------------------------------------------------
+
+def _extract_vec_alu_vv(result):
+    """Extract VEC_ALU_VV result: vec_result → dest_vals[0]."""
+    return ExtractedResult(
+        dest_vals=[result.vec_result.value],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_vec_alu_vx(result):
+    """Extract VEC_ALU_VX result: vec_result → dest_vals[0]."""
+    return ExtractedResult(
+        dest_vals=[result.vec_result.value],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_vec_mask(result):
+    """Extract VEC_MASK result: vec_result → dest_vals[0].
+
+    VecMaskResult also carries int_result (scalar mask reduction result),
+    but the primary dest is the vector mask register (vec_result).
+    """
+    return ExtractedResult(
+        dest_vals=[result.vec_result.value],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_vec_whole_reg_move(result):
+    """Extract VEC_WHOLE_REG_MOVE result: vec_result → dest_vals[0]."""
+    return ExtractedResult(
+        dest_vals=[result.vec_result.value],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_vec_scalar_move(result):
+    """Extract VEC_SCALAR_MOVE result: vec_result → dest_vals[0]."""
+    return ExtractedResult(
+        dest_vals=[result.vec_result.value],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_vec_extract_to_scalar(result):
+    """Extract VEC_EXTRACT_TO_SCALAR result: result_0 → dest_vals[0].
+
+    This category writes to an integer register (result_0), not a vector
+    register.
+    """
+    return ExtractedResult(
+        dest_vals=[result.result_0],
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_vec_lsu_unit_stride_load(result):
+    """Extract VEC_LSU_UNIT_STRIDE_LOAD result.
+
+    Vector loads produce a list of eff_addrs (one per element). The primary
+    eff_addr for the LSQ is the first element's address (base + 0). The full
+    eff_addrs list is carried on the Result dataclass (the LSQ reads it via
+    the Instruction object reference for multi-element memory access).
+    """
+    eff_addr = result.eff_addrs[0] if result.eff_addrs else 0
+    return ExtractedResult(
+        eff_addr=eff_addr,
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_vec_lsu_unit_stride_store(result):
+    """Extract VEC_LSU_UNIT_STRIDE_STORE result.
+
+    Vector stores produce eff_addrs + store_data lists. The primary eff_addr
+    is the first element's address; store_data[0] is the first element's
+    store data. The full lists are carried on the Result dataclass for the
+    LSQ's multi-element memory access.
+    """
+    eff_addr = result.eff_addrs[0] if result.eff_addrs else 0
+    store_data = result.store_data[0] if result.store_data else 0
+    return ExtractedResult(
+        eff_addr=eff_addr,
+        store_data=store_data,
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+def _extract_vec_lsu_stub(result):
+    """Extract VEC_LSU_STUB result: no dest data, just fault flags."""
+    return ExtractedResult(
+        fault_detect=result.fault_detect,
+        fault_type=result.fault_type,
+    )
+
+
 _RESULT_EXTRACTOR_DISPATCH = {
     'INT_ALU_RR': _extract_int_alu_rr,
     'INT_ALU_RI': _extract_int_alu_ri,
@@ -1077,6 +1189,16 @@ _RESULT_EXTRACTOR_DISPATCH = {
     'PSEUDO_OP': _extract_pseudo_op,
     'ZCMP_STACK': _extract_zcmp_stack,
     'ZCMP_MV': _extract_zcmp_mv,
+    # VEC_* extractors (added 2026-07-05, pyisa ADR 0003)
+    'VEC_ALU_VV': _extract_vec_alu_vv,
+    'VEC_ALU_VX': _extract_vec_alu_vx,
+    'VEC_MASK': _extract_vec_mask,
+    'VEC_WHOLE_REG_MOVE': _extract_vec_whole_reg_move,
+    'VEC_SCALAR_MOVE': _extract_vec_scalar_move,
+    'VEC_EXTRACT_TO_SCALAR': _extract_vec_extract_to_scalar,
+    'VEC_LSU_UNIT_STRIDE_LOAD': _extract_vec_lsu_unit_stride_load,
+    'VEC_LSU_UNIT_STRIDE_STORE': _extract_vec_lsu_unit_stride_store,
+    'VEC_LSU_STUB': _extract_vec_lsu_stub,
 }
 
 

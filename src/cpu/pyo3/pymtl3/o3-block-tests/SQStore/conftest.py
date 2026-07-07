@@ -1,0 +1,46 @@
+"""Shared test infrastructure for SQStoreCL tests."""
+import os, sys, types
+import pymtl3
+
+_o3_dir = os.path.join(os.path.dirname(__file__), "..", "..")
+_o3_dir = os.path.abspath(_o3_dir)
+if _o3_dir not in sys.path:
+    sys.path.insert(0, _o3_dir)
+
+_o3_module = types.ModuleType("o3")
+_o3_module.__path__ = [os.path.join(_o3_dir, "o3")]
+_o3_module.__package__ = "o3"
+sys.modules["o3"] = _o3_module
+
+_o3_interfaces = types.ModuleType("o3.interfaces")
+_o3_interfaces.__path__ = [os.path.join(_o3_dir, "o3", "interfaces")]
+_o3_interfaces.__package__ = "o3.interfaces"
+sys.modules["o3.interfaces"] = _o3_interfaces
+
+import pytest
+from pymtl3 import DefaultPassGroup
+
+@pytest.fixture(autouse=True)
+def reset_pymtl3_test_state():
+    from pymtl3.dsl.Component import Component
+    Component.reset_test_state()
+
+def make_sq_store(**kwargs):
+    from o3.sq_store_cl import SQStoreCL
+    defaults = {}
+    defaults.update(kwargs)
+    dut = SQStoreCL(**defaults)
+    dut.apply(DefaultPassGroup())
+    dut.sim_reset()
+    # C9 fix: unconnected CallerIfcCLs raise TypeError when called.
+    # Install default no-op mocks so tests that don't care about these
+    # outputs still run; tests that DO care override `.method` themselves.
+    dut.violation_check.method = lambda *a, **k: None
+    dut.dcache_store_pa_req.method = lambda *a, **k: None
+    # C1: store_complete_notify CallerIfcCL mock (Spec §3.6).
+    if hasattr(dut, "store_complete_notify"):
+        dut.store_complete_notify.method = lambda *a, **k: None
+    # C3: translate_req CallerIfcCL mock (Spec §1.11, ADR 0021 C3).
+    if hasattr(dut, "translate_req"):
+        dut.translate_req.method = lambda *a, **k: None
+    return dut

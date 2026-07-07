@@ -127,3 +127,103 @@ _Avoid_: "squash walks instList", "squash clears IQ entries"
 **Squashed bypass (FU + WriteBack behavior)**:
 Squashed instructions (detected at issue time) are issued with `squashed=true` flag. FUPool skips `compute()` but still sends `fu_complete` to WriteBack (with `squashed=true`). WriteBack skips PhysRegFile write + Scoreboard + IEWControl signaling, but still calls wakeDependents (propagates wakeup to dependents, who may also be squashed). FU/LSQ still sends `fu_or_lsq_done_idx` to release the instList entry. Matches the architectural invariant: "squashed instructions still wake dependents to avoid deadlock".
 _Avoid_: "skip wakeDependents for squashed", "don't release instList for squashed"
+
+### FUPool Round 3 (Grilling Session 2026-07-05)
+
+**Fault vs Trap (refined)**:
+Operand-dependent faults (misaligned EA, divide-by-zero, illegal SRET from U-mode) are detected by pyisa `compute()` and returned as `fault_detect: bool` + `fault_type: int` in the Result dataclass. Unconditional traps (ECALL/MRET/SRET/WFI) are NOT detected by `compute()` — the trap TYPE comes from `op_class` (read by Commit directly from the Instruction object, NOT a Bits wire on `fu_complete`). The prior ADR 0012 `trap_detect`/`trap_type`/`trap_cause` fields are REMOVED from `ExtractedResult` and `SystemPrivResult` (pyisa ADR 0002 refinement). Illegal SRET from U-mode is classified as a `fault_detect` with a new `fault_type` value (FAULT_ILLEGAL_SRET), NOT a trap.
+_Avoid_: "trap_detect on fu_complete", "trap_detect in ExtractedResult", "SystemPrivResult.trap_detect"
+
+**FUPool computes mispredict**:
+pyisa `compute()` returns `branch_taken: bool` and `new_npc: int` in `BranchResult` (pure compute, no prediction access). FUPool's Branch cluster reads the predicted target/taken from the Instruction object metadata (set by BPU at Fetch/Decode) and compares actual vs. predicted to set `branch_mispredict`. This keeps `compute()` pure (no prediction metadata in Operands) and puts the comparison in the FU (spec §3.2).
+_Avoid_: "compute() returns branch_mispredict", "prediction in Operands dataclass"
+
+**Single VecBits per dest (no LMUL>1)**:
+Each vector instruction produces a single `vec_result: VecBits` (VLEN-wide) written to a single physical vector register (`dest_vals[0] = vec_result.value`). LMUL > 1 (architectural vector register group spanning multiple physical registers) is NOT supported in the CL model — it would require either decoder-level micro-op splitting or a list-of-VecBits Result type. Documented as a known limitation. Sufficient for the default VLEN=128 config where most ops are LMUL=1. A separate requirements file for LMUL uop splitting is deferred to a future round.
+_Avoid_: "LMUL>1 in FUPool CL", "list-of-VecBits Result"
+
+**Fully pipelined FUs (no busy gate)**:
+All FUs are modeled as fully pipelined: every FU is a shift-register of depth `opLatency`, can accept a new op every cycle, and completes `opLatency` cycles after compute-latch. There is no `unitBusy` gate on the FU datapath — a non-pipelined FU (like IntDiv) is treated as pipelined (can accept a new divide every cycle). This is a CL modeling simplification; real hardware would gate non-pipelined FUs. The `getUnit` allocator uses `in_flight < pipeline_depth` as the free condition (allows up to `opLatency` ops in flight per FU, one per stage).
+_Avoid_: "non-pipelined down-counter", "unitBusy gate on FU datapath", "one op per FU"
+
+**Completion overflow FIFO in WriteBack (not FUPool)**:
+FUPool fires all completions per cycle (up to NumFUs_c per cluster) without internal buffering. WriteBack owns the completion overflow buffer (absorbs burst completions exceeding `WritebackWidth` per cycle, drains at `WritebackWidth` per cycle). This keeps FUPool focused on computation and pushes bandwidth management to WriteBack. The IQ's `wbOutstanding` counter prevents WriteBack buffer overflow by limiting in-flight multi-cycle completions. This decision supersedes the spec §1.2 note "overflow completions are buffered internally" — the buffer is in WriteBack, not FUPool.
+_Avoid_: "completion FIFO in FUPool", "FUPool stalls shift-register on overflow"
+
+**Instruction object via ReadOperand dereference**:
+The IQ has a unified instList (per-cluster) storing Instruction objects. The `instList_idx` is carried as a Bits wire on `fu_operand`. ReadOperand dereferences the instList_idx (via `IQ.get_inst(instList_idx)` CalleeIfcCL or shared list access) and passes the Instruction object itself to FUPool via the `fu_operand` CalleeIfcCL method argument (Python object reference). FUPool stores the object reference and calls `inst.compute(operands)` directly. This keeps FUPool decoupled from the IQ (no back-reference needed). The Instruction object carries decode-scope metadata + the `compute()` method.
+_Avoid_: "FUPool calls IQ.get_inst()", "instList_idx serialized to Bits in FUPool"
+
+**Lazy squash in FUPool (no eager-free)**:
+FUPool does NOT implement eager-free squash (no `squash_match`, no `squash()` CalleeIfcCL, no `ic_squash` input, no per-stage seqnum comparison in @update_ff). Squashed instructions carry the `squashed=true` flag from compute-latch through the shift-register to `fu_complete_squashed`. WriteBack filters squashed completions (skips PhysRegFile write, still calls wakeDependents). This is the lazy squash approach — simpler FUPool but wasted computation and WriteBack traffic for squashed instructions. The IQ's lazy squash check (issue-time) already set `squashed=true` at compute-latch.
+_Avoid_: "ic_squash input to FUPool", "eager-free FU pipeline", "squash_match"
+
+### LSQ Round 7 (Grilling Session 2026-07-05)
+
+**Physical-address dependency checking**:
+The LSQ performs ALL load-store dependency checking (store-to-load forwarding CAM and memory-ordering violation CAM) using PHYSICAL addresses, obtained AFTER DTLB translation completes. The `eff_addr_valid` bit gates participation — no entry enters any CAM/violation scan until `phys_addr` is valid. This is a deliberate deviation from gem5's C++ which uses virtual addresses (`effAddr = getVaddr()`) — a simulation simplification that works only because gem5 does not model virtual-address aliasing. A hardware implementation using virtual addresses for forwarding would produce incorrect results under aliasing (two different VAs mapping to the same PA).
+_Avoid_: "virtual-address forwarding", "effAddr for CAM comparison", "pre-translation dependency check"
+
+**VIPT speculative L1 load (parallel DTLB + L1 probe)**:
+The LSQ sends a speculative L1 D-Cache probe using the VIRTUAL address (virtually-indexed) IN PARALLEL with the DTLB translation request. The L1 is physically-tagged (VIPT): the L1 tag comparison needs the PA, which arrives from the DTLB the next cycle (on hit) or after a page walk (on miss). If the DTLB hits in 1 cycle: PA is sent to the L1 for tag comparison → L1 hit returns data (load latency = DTLB_CYCLES, L1 access overlapped with translation); L1 miss → second PA-based request to L2 (can refill L1). If the DTLB misses: the speculative L1 probe fails (no PA for tag comparison), and the LSQ re-issues the load to L1 with PA after the TLB returns. Two separate D-Cache interfaces: `dcache_va_probe` (VA + late PA for tag, no refill) and `dcache_pa_req` (PA, can refill, can bypass L1 if va_probe already returned miss).
+_Avoid_: "sequential DTLB then L1", "virtual-address tag check", "single D-Cache interface for speculative + normal"
+
+**LSQ 3-component decomposition**:
+The LSQ is decomposed into 3 PyMTL3 Components with bidirectional CalleeIfcCL for cross-component scans: (1) **DTLBProbeCL** — DTLB translation + VIPT speculative L1 probe (self-contained, manages in-flight translations and L1 va_probe/pa_req); (2) **SQStoreCL** — SQ entries + forwarding CAM (CalleeIfcCL `forward_query` called by LQ) + store buffer + commit-writeback + violation trigger (CallerIfcCL `violation_check` calls LQ); (3) **LQCoreCL** — LQ entries + D-Cache response + violation detector (CalleeIfcCL `violation_check` called by SQ) + forwarding trigger (CallerIfcCL `forward_query` calls SQ). Internal arbitration in LQ/SQ selects which entry gets to call the cross-component interface when multiple entries contend. The bidirectional CalleeIfcCL calls are combinational (same cycle). Parent LSQ wires the 3 components + manages LQ/SQ allocation.
+_Avoid_: "single LSQ component", "forwarding CAM in LQ", "violation detector in SQ"
+
+**Load-on-load violation**:
+A memory-ordering violation where an older load completes AFTER a younger load to the same address, and a snoop/invalidation from another hart modified the cache line between the two loads. The older load returns stale data while the younger load returns fresh data. Detected by scanning younger LQ entries when a load completes: if a younger load to the same address already completed and the cache line was snoop-marked, a violation is signaled. Gated by `LSQCheckLoads` parameter (default True). Relevant for RVWMO (RISC-V Weak Memory Ordering).
+_Avoid_: "store-load violation for loads", "load ordering by program order"
+
+**CBO-as-store (cache maintenance operation)**:
+Cache maintenance operations (CBO.ZERO, CBO.CLEAN, CBO.FLUSH) are treated as stores in the LSQ: they allocate an SQ entry, write to the D-Cache at commit, and participate in the store writeback pipeline. They differ from regular stores in that they (1) are excluded from the forwarding CAM (no data to forward), (2) carry a `cbo_type` flag on the `dcache_store_write` interface so the D-Cache can distinguish CLEAN/FLUSH/ZERO, (3) do not trigger violation scans. The SQ entry carries a `cache_maintenance` flag to distinguish them from regular stores.
+_Avoid_: "CBO as load", "CBO bypasses SQ"
+
+**FENCE predecessor/successor ordering**:
+FENCE instructions in the LSQ are treated as barriers that must wait for all older loads/stores of matching types (predecessor set) to complete before allowing younger loads/stores of matching types (successor set) to execute. The FENCE predecessor/successor sets are decoded from the instruction's `fence_pred`/`fence_succ` fields (from the pyisa Instruction object). The LSQ tracks in-flight loads/stores by type and gates younger memory ops behind the FENCE until all matching older ops complete. FENCE does not allocate an LQ/SQ entry — it is tracked separately via the MemDepUnit barrier SN sets.
+_Avoid_: "FENCE as LQ/SQ entry", "FENCE ignored in LSQ"
+
+**Strictly-ordered load reschedule**:
+A strictly-ordered load (MMIO, device memory, `_io` flag) must not execute until it reaches the commit head. When DTLB translation completes, a strictly-ordered load checks if it is at the commit head (via a `commit_head_seqnum` signal from Commit). If not at the head, it clears `eff_addr_valid` and reschedules (retries next cycle). This prevents speculative execution of I/O loads that may have side effects. The `strictly_ordered` flag on the LQ entry gates this behavior.
+_Avoid_: "speculative I/O load", "MMIO load without commit check"
+
+### LSQ Round 8 (Grilling Session 2026-07-06)
+
+**Dispatch-time LSQ allocation**:
+LQ/SQ entries are allocated at INSTRUCTION DISPATCH (per spec §1.1, gem5 `iew.cc:1015`), NOT at execute time. The dispatch-time `insert_load`/`insert_store` CalleeIfcCL interfaces reserve the entry, capture PC + seqnum + tid, and perform StoreSet prediction (SSIT/LFST lookup). The execute-time `execute_load`/`execute_store` interfaces (spec §1.2) receive the dispatch-allocated `lq_idx`/`sq_idx` echoed back from the DynInst and only trigger DTLB/D-Cache access — they do NOT allocate. The current CL implementation deviates by skipping the dispatch-time insert (conflating dispatch+execute into `execute_load`); this is a spec violation to be fixed.
+_Avoid_: "allocate LQ at execute time", "execute_load allocates the entry", "LSQ sees the instruction first at execute"
+
+**LSQ-owns-re-execution**:
+Architectural model where the LSQ detects ALL memory-instruction stall/retry/block/unblock conditions and re-triggers load execution directly within the LSQ — the IQ is NOT in the re-execution loop. The IQ's role for memory instructions is narrowed to: (1) source-operand readiness tracking (issue decision), (2) first-issue trigger via `execute_load`/`execute_store`. Once first-issue happens, the IQ releases the entry; the LSQ owns all subsequent re-execution state. Eliminates MDU's per-instruction tracking (memDeps, dependInsts, instsToReplay, pendingWakeups, iq_wakeup) and the 5 LSQ→IQ feedback paths (reschedule/replay/retry/block/defer — see `0017-lsq-iq-reschedule-conditions-report.md`). Supersedes "Unified retry" (ADR 0004) — there is no retry feedback to the IQ at all. The LQ entry itself is the replay slot (fields: `stalled`, `stalling_store_seq`, `pending_resp`, `resp_data`, `eff_addr_valid` transitions per spec §2.1).
+_Avoid_: "LSQ reschedules to IQ", "IQ re-issues memory inst on cache miss", "MemDepUnit per-inst tracking"
+
+**LSQ 4-component decomposition** (supersedes "LSQ 3-component decomposition"):
+The LSQ is decomposed into 4 PyMTL3 Components: (1) **DTLBProbeCL** — DTLB translation + VIPT speculative L1 probe; (2) **SQStoreCL** — SQ entries + forwarding CAM + store buffer + commit-writeback + violation trigger; (3) **LQCoreCL** — LQ entries + D-Cache response + violation detector + forwarding trigger; (4) **StoreSetCL** — StoreSet predictor (SSIT/LFST/storeList/clear-counter), queried at dispatch-time `insert_load`/`insert_store`, trained directly by LQCoreCL on violation (ADR 0017), squashed internally on LSQ squash. StoreSetCL is LSQ-private (no external consumers). Bidirectional CalleeIfcCL for cross-component scans (forward_query, violation_check) unchanged.
+_Avoid_: "MDU as separate block", "IQ queries StoreSet", "predictor outside LSQ"
+
+**Dependent-loads bit vector**:
+Each SQ entry carries a `dependents` bit vector of width `LQSize` — bit `i` set means LQ entry `i` is predicted to depend on this store (predicted at dispatch via StoreSetCL). At dispatch-time `insert_load`, if StoreSetCL predicts a producer store, the LSQ sets bit `lq_idx` in the producer's SQ entry's `dependents` vector. When the store's data + PA become valid (SQ FSM reaches `executed` state — ready to forward), SQ broadcasts its `dependents` bit vector; each LQ entry with its bit set clears the bit and decrements its `pending_producers` counter. When `pending_producers` reaches 0 (and `regs_ready` from first-issue), the LQ entry un-stalls and executes. Replaces MDU's `dependInsts[idx][]` list-of-`{seqnum, slot_idx}` pairs. Advantages: no list management (append/iterate/free), O(1) broadcast (AND-match), natural LQ-indexed addressing. Sizing: `LQSize` bits per SQ entry (e.g., 32 bits = 4 bytes per SQ entry × `SQSize=32` = 128 bytes total — modest). Multiple producers: LQ entry's bit set in multiple SQ entries; `pending_producers` counter tracks how many are still in-flight.
+_Avoid_: "dependents list", "dependInsts array", "LQ polls SQ", "seqnum-based dependent lookup"
+
+**LSQ-owned non-speculative handling**:
+Non-speculative memory instructions (atomics, load-acquire, store-release, FENCE) are owned entirely by the LSQ — no IQ→MDU path. (1) **FENCE**: LSQ holds `loadBarrierSNs`/`storeBarrierSNs` CAMs (moved from MDU). At dispatch-time `insert_load`/`insert_store`, if inst is a barrier, LSQ adds its seqnum to the appropriate set; younger memory ops of matching type gate on the set. FENCE does NOT allocate an LQ/SQ entry. When FENCE reaches commit, Commit sends `fence_complete(seqnum)` to LSQ → LSQ removes from set → younger ops unblock. (2) **Atomics / load-acquire / store-release**: SQ entry carries `non_spec=True` flag; LSQ does NOT execute until Commit sends `nonSpecInstReady(seqnum)` (new Commit→LSQ direct CalleeIfcCL, replaces IQ→MDU path). (3) **Strictly-ordered loads (MMIO)**: unchanged — LQ entry `strictly_ordered` flag, reschedules until at commit head. Eliminates MDU's `insertNonSpec`/`insertBarrier`/`nonSpecInstReady`/`loadBarrierSNs`/`storeBarrierSNs` entirely.
+_Avoid_: "IQ→MDU nonSpecInstReady", "MDU barrier SN sets", "non-spec inst tracked in IQ"
+
+### LSQ Round 9 (Grilling Session 2026-07-06 — Gap Resolution)
+
+**TLBI stale re-translation**:
+On TLBI invalidation (`tlbi_inv(tid)`), the LSQ marks all in-flight LQ/SQ entries for `tid` as stale (full flush — no addr-range filtering, matching gem5's `startStaleTranslationFlush`). Re-translation is **eager** — sub-blocks actively scan for `has_stale_translation=1` entries each cycle and re-issue DTLB immediately. The stale flag is cleared only after the D-Cache response arrives (full re-execution: DTLB → D-Cache → clear), matching gem5's `_hasStaleTranslation = false` in `recvTimingResp`. Only entries with `eff_addr_valid && !completed` are marked stale (translation started, not yet D-Cache-responded). Sub-blocks (LQCoreCL/SQStoreCL) own the stale flag, scan logic, and re-translation requests via their own `translate_req` CallerIfcCL. Parent keeps `parent_translate_req` for initial translation only. Sync barrier (`tlbi_sync_comp`) asserts when both LQ and SQ report no stale entries for `tid`.
+_Avoid_: "lazy TLBI re-translation", "parent scans for stale entries", "TLBI addr-range filter"
+
+**Snoop ReExec (LSQ-owns)**:
+On D-Cache snoop invalidation, the LSQ re-executes matching in-flight loads by clearing `completed` and re-issuing `dcache_load_pa_req` with the **existing** PA — NO DTLB re-trigger (snoop invalidates the cache line, not the translation). Under TSO, all younger same-tid loads are force-squashed (clear `completed`, re-issue). LL/SC reservation cleared on `is_lr` match. **Committed loads are NOT snooped** — they have already been popped from the LQ by `commit_loads`; a snoop arriving after commit is a normal coherence event, not a violation (the load globally ordered before the snoop-triggering store). Differs from gem5's pipeline-level `ReExec` fault which re-executes the entire instruction including DTLB — the LSQ-owns-re-execution model is more efficient.
+_Avoid_: "re-trigger DTLB on snoop", "squash committed load on snoop", "pipeline-level ReExec fault"
+
+**Split D-Cache access (page-boundary)**:
+A memory access crossing a 4KB page boundary is split into two fragments, each with a separate PA and separate D-Cache request. Split granularity is **page boundary only** — within a page, the D-Cache handles cache-line splits internally (not an LSQ concern). D-Cache response routing reuses the DTLB tag scheme — see "Bit-field tag scheme" below. **No forwarding for split** — split loads skip the SQ CAM forward_query entirely (both fragments go to D-Cache); split stores are marked non-forwardable (subsequent loads skip them in SQ CAM). Violation/snoop CAM scans are **per-fragment**: split stores call `violation_check` twice (once per fragment); split loads are checked against both frag0 and frag1 PAs in the snoop scan. Multi-cycle scan is an RTL optimization hint (1 cycle aligned-only, 2 cycles split, 4 cycles split-vs-split).
+_Avoid_: "cache-line split in LSQ", "per-fragment forwarding", "split load forward_query"
+
+**Bit-field tag scheme**:
+LSQ D-Cache and DTLB response tags use a bit-field encoding (supersedes the prior additive offset scheme). Tag layout: `[is_sq:1][is_frag1:1][idx:N]` where `N = ceil(log2(max(LQSize, SQSize)))`. For the default config (LQSize=SQSize=32, N=5): LQ frag0 = `0b00_XXXXX` (0-31), LQ frag1 = `0b01_XXXXX` (32-63), SQ frag0 = `0b10_XXXXX` (64-95), SQ frag1 = `0b11_XXXXX` (96-127). Total tag space = `4 * max(LQSize, SQSize)` = 128. Decoding: `idx = tag & ((1<<N)-1)`, `is_frag1 = (tag >> N) & 1`, `is_sq = (tag >> (N+1)) & 1`. Applied uniformly to DTLB `translate_req`/`translate_result` and D-Cache `dcache_load_pa_req`/`dcache_store_pa_req`/`dcache_resp`. Cleaner than the prior additive scheme (`frag0 = idx`, `frag1 = idx + LQSize + SQSize`, `SQ frag0 = idx + LQSize`, `SQ frag1 = idx + LQSize + LQSize + SQSize`) because routing is pure bit extraction, no arithmetic. Requires LQSize and SQSize to be powers of two (already true: both are 32).
+_Avoid_: "additive tag offset", "frag1_tag = idx + LQSize + SQSize"

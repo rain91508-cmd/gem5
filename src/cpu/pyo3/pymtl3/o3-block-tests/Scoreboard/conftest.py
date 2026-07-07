@@ -1,0 +1,83 @@
+"""Shared test infrastructure for ScoreboardCL component tests.
+
+Uses real PyMTL3 (v3.1+) for simulation with DefaultPassGroup(),
+sim_reset(), and sim_tick().
+
+Spec reference: Scoreboard_Block_Spec.md
+"""
+
+import os
+import sys
+import types
+
+# ---------------------------------------------------------------------------
+# Step 1: Import real pymtl3 FIRST
+# ---------------------------------------------------------------------------
+import pymtl3
+
+# ---------------------------------------------------------------------------
+# Step 2: Add local pymtl3/ directory to sys.path for o3.* imports
+# ---------------------------------------------------------------------------
+_o3_dir = os.path.join(os.path.dirname(__file__), "..", "..")
+_o3_dir = os.path.abspath(_o3_dir)
+if _o3_dir not in sys.path:
+    sys.path.insert(0, _o3_dir)
+
+# ---------------------------------------------------------------------------
+# Step 3: Create dummy 'o3' and 'o3.interfaces' package modules so that
+#         o3/__init__.py (which imports the full pipeline) is bypassed,
+#         while still allowing `from o3.scoreboard_cl import ScoreboardCL`
+#         and `from o3.interfaces.types import ...`.
+# ---------------------------------------------------------------------------
+_o3_module = types.ModuleType("o3")
+_o3_module.__path__ = [os.path.join(_o3_dir, "o3")]
+_o3_module.__package__ = "o3"
+sys.modules["o3"] = _o3_module
+
+_o3_interfaces = types.ModuleType("o3.interfaces")
+_o3_interfaces.__path__ = [os.path.join(_o3_dir, "o3", "interfaces")]
+_o3_interfaces.__package__ = "o3.interfaces"
+sys.modules["o3.interfaces"] = _o3_interfaces
+
+import pytest
+from pymtl3 import DefaultPassGroup
+
+# ---------------------------------------------------------------------------
+# Inter-test state cleanup
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def reset_pymtl3_test_state():
+    """Reset PyMTL3 global state between tests.
+
+    Prevents global state leakage (linecache, random seed, greenlet refs)
+    from causing non-deterministic failures when tests run in a suite.
+    See Pitfall 5 in CL_TEST_DEBUG_PITFALLS.md.
+    """
+    from pymtl3.dsl.Component import Component
+
+    Component.reset_test_state()
+
+
+# ---------------------------------------------------------------------------
+# Test helpers
+# ---------------------------------------------------------------------------
+
+
+def make_scoreboard(**kwargs):
+    """Construct a ScoreboardCL instance with default parameters using real pymtl3.
+
+    Applies DefaultPassGroup(), then calls sim_reset().
+    Returns the ScoreboardCL object ready for testing.
+
+    Spec reference: Scoreboard_Block_Spec.md §1, §7.
+    """
+    from o3.scoreboard_cl import ScoreboardCL
+
+    defaults = {}
+    defaults.update(kwargs)
+    dut = ScoreboardCL(**defaults)
+    dut.apply(DefaultPassGroup())
+    dut.sim_reset()
+    return dut

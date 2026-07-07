@@ -7,7 +7,11 @@
 > **Sibling specs (shared resources):** [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md), [Scoreboard_Block_Spec.md](Scoreboard_Block_Spec.md)
 > **Child specs:** [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md)
 > **gem5 reference:** `src/cpu/o3/inst_queue.hh`, `src/cpu/o3/inst_queue.cc`, `src/cpu/o3/dep_graph.hh`
-> **ADRs:** [0002](../changes/o3_execute/adr/0002-fupool-registered-completion.md) (N+opLatency), [0007](../changes/o3_execute/adr/0007-iew-control-datapath-split.md) (IEW control/datapath split), [0008](../changes/o3_execute/adr/0008-separated-iq-fu-clusters.md) (separated IQ+FU clusters), [0009](../changes/o3_execute/adr/0009-fupool-completion-via-writeback.md) (FUPool completion via WriteBack), [pyisa 0002](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md) (pyisa scope boundary — unified instList, lazy squash, no CAM, FU/LSQ done signal)
+> **ADRs:** [0002](../changes/o3_execute/adr/0002-fupool-registered-completion.md) (N+opLatency), [0007](../changes/o3_execute/adr/0007-iew-control-datapath-split.md) (IEW control/datapath split), [0008](../changes/o3_execute/adr/0008-separated-iq-fu-clusters.md) (separated IQ+FU clusters), [0009](../changes/o3_execute/adr/0009-fupool-completion-via-writeback.md) (FUPool completion via WriteBack), [pyisa 0002](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md) (pyisa scope boundary — unified instList, lazy squash, no CAM, FU/LSQ done signal), [0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) (LSQ owns re-execution)
+
+---
+
+> **ADR 0020 update (2026-07-06):** The MemDepUnit (MDU) per-instruction tracking layer is ELIMINATED. The IQ's role for memory instructions is narrowed to source-operand readiness tracking + first-issue trigger. Once first-issue happens, the IQ releases the instList entry; the LSQ owns all subsequent re-execution state. The IQ's `mem_deps_ready` scoreboard bit for memory instructions is eliminated (always 1). The 5 LSQ→IQ feedback paths (reschedule/replay/retry/block/defer) are eliminated. See [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md).
 
 ---
 
@@ -109,6 +113,8 @@ The pyisa FU integration grilling (pyisa ADR 0002, "Scope Boundary") refines the
 
 All inter-block interfaces are **method-based CL interfaces** (`CalleeIfcCL` = receives calls; `CallerIfcCL` = makes calls). Internal request/response widths are symbolic. The IQ parent has one `MemDepUnit` sub-component per thread, instantiated and connected internally (ADR 0007: MemDepUnit remains a child of IQ).
 
+> **ADR 0020 update (2026-07-06):** The `MemDepUnit` sub-component is DEPRECATED. The StoreSet predictor (SSIT/LFST/storeList/clear-counter) moves to the `StoreSetCL` sub-block of the LSQ. The per-instruction tracking layer (`memDeps`, `dependInsts`, `instsToReplay`, `pendingWakeups`, `iq_wakeup`) is eliminated — the LQ/SQ entries own this state directly. The IQ no longer has a `MemDepUnit` child; references to `memDepUnit[tid].*` in the pseudo-code below are retained as historical reference for the pre-ADR-0020 model. See [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) and [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md) (deprecated).
+
 ### 3.1 IEW Dispatch → IQ (CalleeIfcCL, dispatch-cycle)
 
 Dispatch calls these methods to insert renamed instructions. Up to `MaxWidth` instructions per cycle; each insert is a separate call. The IQ parent routes each insert to the correct cluster IQ by op-class (§5.1). Methods buffer into `pending_insert_*` (Layer 1), committed by `@update_ff`.
@@ -147,6 +153,8 @@ Replaces the round-1 `fu_complete_*` interface from the FUPool. Per ADR 0009, FU
 ### 3.3 MemDepUnit → IQ: `mdu_wakeup` (CalleeIfcCL, next-cycle after MDU event)
 
 The MemDepUnit (a child of the IQ, one per thread) pushes memory-dependency-resolved wakeups. Up to `MDU_WakeupWidth` per cycle.
+
+> **ADR 0020 update (2026-07-06):** The `mdu_wakeup` interface (and the underlying MDU→IQ `iq_wakeup` CallerIfcCL output) is ELIMINATED for memory-instruction dependencies. The IQ no longer receives memory-dependency wakeups — the `mem_deps_ready` scoreboard bit for memory instructions is always 1 (see §4.6), so memory instructions become select-eligible as soon as their source registers are ready (via the standard `wb_wake_seqnum`/`addIfReady` path). The LSQ's `StoreSetCL` sub-block performs StoreSet prediction at dispatch-time `insert_load`/`insert_store` and stalls the LQ entry directly (via the `dependents` bit vector + `pending_producers` counter) — no IQ involvement. The `mdu_wakeup` CalleeIfcCL method and `pending_mdu_wake[]` buffer are removed. See [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md).
 
 | Method (CalleeIfcCL) | Args | Description |
 |----------------------|------|-------------|
@@ -191,6 +199,8 @@ FU allocation is **combinational and same-cycle**, and **per-cluster** (ADR 0008
 
 NEW interface (pyisa ADR 0002). Replaces the instList cleanup previously done by the Commit→IQ `commit` walk (§3.6). FU or LSQ signals completion after compute/memory access → the IQ clears the corresponding instList entry → the Instruction object reference is dropped → Python GC frees the object. Sent for BOTH normal completions AND squashed-bypass completions (so squashed instructions' instList entries are also released).
 
+> **ADR 0020 update (2026-07-06):** For MEMORY instructions, the IQ releases the instList entry at FIRST-ISSUE time (not at completion). Per ADR 0020 §5: "Once first-issue happens, the IQ releases the instList entry. The LSQ owns all subsequent re-execution state." The `fu_or_lsq_done_idx` signal from the LSQ to the IQ therefore fires at first-issue for memory instructions (triggering instList entry release + IQ entry slot recycling + seqnum CAM clear), NOT at memory-access completion. The LSQ owns all subsequent re-execution, completion, and WriteBack in-flight tracking for memory instructions — the IQ is no longer on the memory-instruction completion path. For NON-MEMORY instructions (FU compute), `fu_or_lsq_done_idx` still fires at completion (after FU compute), unchanged. The exact mechanism for `wb_wake_seqnum` routing of memory-instruction completions (previously via the IQ's seqnum CAM) is resolved in the LSQ spec update — the LSQ signals WriteBack directly for memory instruction completion. See [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) §"Spec updates required".
+
 | Method (CalleeIfcCL) | Args | Description |
 |----------------------|------|-------------|
 | `fu_or_lsq_done_idx` | `instList_idx: InstListIdxWidth` | FU or LSQ signals that the instruction occupying `instList[cluster][instList_idx]` has finished the execute path (compute done for FU, or memory access done for LSQ). The IQ clears `state_instList[cluster][instList_idx]` (drops the Instruction object reference), recycles the IQ entry slot if `inIQ == 0` (non-mem) and the seqnum CAM entry is no longer needed, and updates `state_clusterFreeEntries[c]` / `state_freeEntries` / `state_count[c][tid]`. Carries the **instList entry index**, NOT a seqnum (the FU/LSQ already holds the index from issue). |
@@ -203,6 +213,8 @@ NEW interface (pyisa ADR 0002). Replaces the instList cleanup previously done by
 ### 3.8 Execute/LSQ → IQ: Replay (CalleeIfcCL) — round-2 C5 fix
 
 These CalleeIfcCL methods (described behaviorally in §5.8) are invoked by Execute/LSQ for memory replay paths. They buffer into `pending_replay_*` (Layer 1) and are applied in `@update_ff` (Layer 5). `rdy()` is always `True` — the IQ always accepts replay requests, buffering them.
+
+> **ADR 0020 update (2026-07-06):** The 5 LSQ→IQ feedback paths (`rescheduleMemInst`, `replayMemInst`, `retryMemInst`, `blockMemInst`, `deferMemInst`) are ELIMINATED. The LSQ now owns all re-execution — it detects stall/retry/block/unblock conditions and re-triggers load execution directly within the LSQ (via the LQ entry's `stalled`/`stalling_store_seq`/`pending_resp`/`resp_data` fields and `eff_addr_valid` transitions). The IQ is NOT in the re-execution loop. The `cacheUnblocked` and `translationCompleted` methods are also eliminated (the LSQ handles cache-unblock and translation-completion internally). The `state_deferredMemInsts`/`state_blockedMemInsts`/`state_retryMemInsts` replay lists (§4.7) and the `addReadyMemInst` helper are removed. See [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md).
 
 | Method (CalleeIfcCL) | Args | Description |
 |----------------------|------|-------------|
@@ -393,6 +405,8 @@ Each cluster's IQ entry (`state_iq_entry[cluster][ClusterIQSize]`) holds:
 | `no_capable_fu` | 1 | Set when FUPool returned `no_capable` (C++ `setNoCapableFU()` at `inst_queue.cc:952-953`). Execute/Commit must check this flag and fault if the instruction reaches commit without being squashed. [round-2 C8] |
 | `broadcast_wakeup_pending[MaxSrcRegs]` | MaxSrcRegs | Set when consumer pool overflowed for that src; gates issue (rare) |
 
+> **ADR 0020 update (2026-07-06):** The `mem_deps_ready` field is ELIMINATED for memory instructions (always 1). Memory instructions become select-eligible as soon as `src_ready[]` is all set — no memory-dependency gate. The `mdu_wakeup` CalleeIfcCL that set this bit is removed (§3.3). StoreSet prediction and memory-dependency stalling move to the LSQ's `StoreSetCL` sub-block + LQ entry `stalled`/`pending_producers` fields. The `mem_deps_ready` bit remains only for non-memory dependencies (if any) — in the current model, non-memory instructions always set `mem_deps_ready = 1` at insert (see §5.2: `mem_deps_ready = !e.inst.isMemRef`), so the field is effectively always 1 for all instructions post-ADR-0020 and may be removed entirely in a future spec revision. See [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md).
+
 > **seqNum / tid / op_class read from `inst` (pyisa ADR 0002, §2.5):** per pyisa ADR 0002, `seqNum`, `tid`, and `op_class` are NOT stored as separate fields in the IQ entry — they are read from the Instruction object reference (`inst.seqNum`, `inst.tid`, `inst.opClass`) whenever needed. seqnum is used ONLY for: (1) the issue-time squash check (compare `inst.seqNum` against `squash_boundary[inst.tid]`, §5.5), and (2) the `nonSpecInsts` key. The table rows for these fields in earlier revisions are subsumed by the `inst` reference row above. (The previous separate `seqNum`/`tid`/`op_class` rows are retained conceptually for HW realization — in RTL, the micro-op bits would be stored in the entry SRAM — but the CL model reads them from the object.)
 
 > **`wb_outstanding` is global only (Issue 25):** the per-entry `wb_outstanding` field has been removed — it was unused (C++ has only the global `wbOutstanding`, `inst_queue.hh:517`). The global `state_wbOutstanding` (§4.9) is the sole counter.
@@ -459,6 +473,8 @@ state_seqnum_cam[SeqNumWidth → {cluster_id, cluster_iq_idx}]   # CAM, valid bi
 ### 4.10 MemDepUnit Sub-Components
 
 One `MemDepUnitCL` instance per thread, instantiated and connected internally by the IQ parent. The IQ routes memory-instruction dispatch, completion, and violation events to the correct `memDepUnit[tid]` (and to the correct cluster — memory ops go to `MemIQ`). See [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md). The IQ exposes the MemDepUnit's `mdu_wakeup` output to its own `mdu_wakeup` CalleeIfcCL (Section 3.3).
+
+> **ADR 0020 update (2026-07-06):** The MemDepUnit sub-component is DEPRECATED. The StoreSet predictor (SSIT/LFST/storeList/clear-counter) moves to the `StoreSetCL` sub-block of the LSQ. The per-instruction tracking layer (`memDeps`, `dependInsts`, `instsToReplay`, `pendingWakeups`, `iq_wakeup`, `memDepHash`, `instList`, `regsReady`, `stallCounter`, `squashed`) is ELIMINATED — the LQ/SQ entries own this state directly. The MDU CalleeIfcCL methods (`insert`, `insertNonSpec`, `insertBarrier`, `regsReady`, `nonSpecInstReady`, `issue`, `completeInst`, `reschedule`, `replay`) are eliminated — the LSQ handles these directly. The MDU CallerIfcCL outputs (`iq_wakeup[]`, `mdu_squash_done`, `mdu_drain_done`, `mdu_insert_full`) are eliminated. The `MemDepUnitCL` instance is no longer instantiated by the IQ parent. See [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) and [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md) (deprecated — retained for historical reference and StoreSet predictor algorithm documentation).
 
 ---
 
@@ -850,6 +866,8 @@ def up_apply_nonSpec():
 
 Five replay paths, each invoked by Execute/LSQ via CalleeIfcCL (§3.8) into the IQ, routed to the `MemIQ` cluster:
 
+> **ADR 0020 update (2026-07-06):** This entire section (§5.8) is ELIMINATED by ADR 0020. The 5 LSQ→IQ feedback paths (`rescheduleMemInst`, `replayMemInst`, `retryMemInst`, `blockMemInst`, `deferMemInst`) and the `cacheUnblocked`/`translationCompleted` methods are removed. The LSQ now owns all re-execution — it detects stall/retry/block/unblock conditions and re-triggers load execution directly within the LSQ (via the LQ entry's `stalled`/`stalling_store_seq`/`pending_resp`/`resp_data`/`eff_addr_valid` fields and the `dependents` bit-vector broadcast from SQ entries). The `state_deferredMemInsts`/`state_blockedMemInsts`/`state_retryMemInsts` replay lists (§4.7) and the `addReadyMemInst` helper are removed. The table below is retained as historical reference for the pre-ADR-0020 model. See [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md).
+
 | Path | Entry method | Behavior |
 |------|--------------|----------|
 | **Reschedule** | `rescheduleMemInst(inst)` | TLB miss/fault: reset translation state, `can_issue=0`, `memDepUnit[tid].reschedule(inst.seqNum)` (H1: field bundle). MDU re-evaluates → `mdu_wakeup` re-enqueues. |
@@ -863,6 +881,8 @@ Five replay paths, each invoked by Execute/LSQ via CalleeIfcCL (§3.8) into the 
 ### 5.9 instList Release (`fu_or_lsq_done_idx`) — pyisa ADR 0002
 
 Replaces the prior "Commit Notification" walk (pyisa ADR 0002). The IQ **does not receive `commit_seqnum[tid]`** — Commit walks the ROB, not instList. Instead, FU or LSQ signals completion via `fu_or_lsq_done_idx` (§3.7), carrying the `instList_idx` (direct index, NOT a seqnum). The IQ clears the instList entry, drops the Instruction object reference (Python GC frees it), and recycles the IQ entry slot.
+
+> **ADR 0020 update (2026-07-06):** For MEMORY instructions, the IQ releases the instList entry at FIRST-ISSUE time (not at completion). Per ADR 0020 §5: "Once first-issue happens, the IQ releases the instList entry. The LSQ owns all subsequent re-execution state." The `fu_or_lsq_done_idx` signal from the LSQ fires at first-issue for memory instructions — triggering instList entry release + IQ entry slot recycling + seqnum CAM clear — NOT at memory-access completion. The LSQ owns all subsequent re-execution, completion, and WriteBack in-flight tracking. For NON-MEMORY instructions (FU compute), `fu_or_lsq_done_idx` still fires at completion (after FU compute), unchanged — the pseudo-code below describes the pre-ADR-0020 model where fu_or_lsq_done_idx fires at completion for both FU and LSQ; under ADR 0020, the LSQ path fires at first-issue instead. See [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) and §3.7 callout for the timing nuance.
 
 ```
 def fu_or_lsq_done_idx(instList_idx):      # CalleeIfcCL (FU/LSQ → IQ, §3.7), buffered into pending_done_idx[]

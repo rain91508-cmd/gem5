@@ -1,0 +1,551 @@
+# LQCoreCL — Load Queue + Violation Detector + Forwarding Trigger Sub-Block Spec
+
+> **Parent spec:** [LSQ_Block_Spec.md](LSQ_Block_Spec.md) (§2.1, §2.5, §3.3, §3.7)
+> **CONTEXT.md:** [Physical-address dependency checking](../changes/o3_execute/CONTEXT.md)
+
+The LQCoreCL is a sub-block of the LSQ responsible for load queue management, memory-ordering violation detection (called by SQStoreCL at store execute time), forwarding trigger (calls SQStoreCL for store-to-load forwarding), D-Cache response handling, and execute response to WriteBack. It owns LQ entries and the sticky violation state.
+
+---
+
+## 1. Interfaces
+
+### 1.1 LSQ Parent → LQCore: Dispatch Insert (CalleeIfcCL)
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `insert` | `seqnum: int, size: int, sq_head: int, pc=0, strictly_ordered=False` | Insert load at dispatch. No phys_addr (set to 0, `eff_addr_valid=False`). |
+
+### 1.2 LSQ Parent → LQCore: Set Physical Address (CalleeIfcCL)
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `set_phys_addr` | `idx: int, phys_addr: int` | Set PA after DTLB translation completes. Sets `eff_addr_valid=True`. |
+
+### 1.3 SQStoreCL → LQCore: Violation Check (CalleeIfcCL)
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `violation_check` | `store_pa: int, store_size: int, lq_head: int, store_seq=0, store_pc=0` | Scan LQ for address overlap with executing store. Sets sticky violation state on match. |
+
+### 1.4 IEWControl → LQCore: Violation Ack (CalleeIfcCL)
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `violation_ack` | `tid: int` | Acknowledge sticky violation. Clears `state_violation_valid`. |
+
+### 1.5 D-Cache → LQCore: D-Cache Response (CalleeIfcCL)
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `dcache_resp` | `tag: int, data: int, fault: int` | Load data returned from D-Cache. Marks entry completed, sends `lsq_execute_resp`. |
+
+### 1.6 LQCore → SQStoreCL: Forwarding Query (CallerIfcCL)
+
+| Signal | Args | Returns | Description |
+|--------|------|---------|-------------|
+| `forward_query` | `(tag, phys_addr, size, sq_head)` | `(hit, data, partial)` | Query SQStoreCL for store-to-load forwarding. |
+
+### 1.7 LQCore → WriteBack: Execute Response (CallerIfcCL)
+
+| Signal | Args | Description |
+|--------|------|-------------|
+| `lsq_execute_resp` | `(seqnum, data, fault)` | Load completion to WriteBack. |
+
+### 1.8 LQCore → IEWControl: Violation Signal (CallerIfcCL)
+
+| Signal | Args | Description |
+|--------|------|-------------|
+| `violation_signal` | `(store_seq, store_pc, load_seq, load_pc)` | Sticky violation signal to IEWControl. |
+
+### 1.9 D-Cache → LQCore: Snoop Invalidation (CalleeIfcCL)
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `snoop_inv` | `addr: int, is_resp=False` | D-Cache coherence snoop invalidation. Buffers to `pending_snoop`; `@update_once` scans in-flight LQ entries for PA overlap with the cache-block-aligned `addr`. Triggers ReExec (clear `completed`, re-issue D-Cache) on match — see §3.7. `is_resp` is informational only (distinguishes standalone snoop from ReadRespWithInvalidate piggyback; LQ scan logic is identical for both). |
+
+> **ADR 0021 update (2026-07-06, C4):** the existing `snoop_inv` CalleeIfcCL only set `possible_load_violation=True` (ADR 0016 load-on-load violation prep). NEW behavior under ADR 0021: on match, the LQ re-executes the load by clearing `completed` and re-issuing `dcache_load_pa_req` with the **existing** PA (NO DTLB re-trigger — snoop invalidates the cache line, not the translation). Under TSO, force-squash all younger same-tid loads (clear `completed`, re-issue D-Cache). LL/SC: clear `state_reservation_valid[tid]` on `is_lr` match (signal via CallerIfcCL to SQStoreCL or parent). Committed loads are NOT scanned — already popped from LQ by `commit_loads`. See §3.7.
+
+### 1.10 LSQ Parent / TLBI Controller → LQCore: TLBI Invalidation (CalleeIfcCL)
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `tlbi_inv` | `tid: int` | TLBI shootdown for `tid`. Buffers to `pending_tlbi_inv[tid]`; `@update_ff` marks all in-flight entries for `tid` as stale (sets `has_stale_translation=1`, clears `eff_addr_valid` and `completed`) where the stale filter passes (`eff_addr_valid=1 && !completed=1`). Full-flush only — no addr-range filtering. See §3.8. |
+
+> **ADR 0021 update (2026-07-06, C3):** NEW CalleeIfcCL. The parent forwards TLBI controller `tlbi_inv(tid)` to both `lq_core.tlbi_inv(tid)` and `sq_store.tlbi_inv(tid)`. Sub-blocks own the stale flag, scan logic, and re-translation requests. Stale filter matches gem5's `markAsStaleTranslation` (`!Complete && !Discarded && TranslationStarted`, [lsq.cc:1142-1145](file:///home/cp/gem5/src/cpu/o3/lsq.cc#L1142)) — only entries with `eff_addr_valid=1 && !completed=1` are marked stale. Re-translation is **eager** — sub-blocks actively scan each cycle (§3.9) and re-issue DTLB immediately. Stale flag cleared only after D-Cache response arrives (full re-execution: DTLB → D-Cache → clear). Matches gem5's `startStaleTranslationFlush` ([lsq_unit.cc:1264-1276](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L1264)).
+
+### 1.11 LQCore → DTLB Probe: Re-translation Request (CallerIfcCL)
+
+| Signal | Args | Description |
+|--------|------|-------------|
+| `translate_req` | `(tag, vaddr, tid)` | Re-translation request for stale entries. The `@update_once` `up_once_tlbi_stale_scan` (§3.9) scans for `has_stale_translation=1` entries and calls `translate_req` with the entry's stored `vaddr`. Parent wires `lq_core.translate_req //= dtlb_probe.translate_req`. |
+
+> **ADR 0021 update (2026-07-06, C3):** NEW CallerIfcCL. Distinct from the parent's `parent_translate_req` (used for **initial** translation when execute_load first issues the VA). Both wire to `dtlb_probe.translate_req`. Re-translation is sub-block-owned (avoids routing through the parent's `up_process`); the sub-block's stale-entry lifecycle is self-contained. **Prerequisite:** LQ entries must persist `vaddr` (see §2 — `vaddr` field added per ADR 0021).
+
+### 1.12 LQCore → Parent (Status): `has_stale(tid)` Method
+
+| Method | Args | Returns | Description |
+|--------|------|---------|-------------|
+| `has_stale` | `tid: int` | `bool` | Returns True if any entry for `tid` has `has_stale_translation=1`. Parent polls this to aggregate `tlbi_sync_comp(tid)` — asserted when both `lq_core.has_stale(tid)==False` AND `sq_store.has_stale(tid)==False`. |
+
+> **ADR 0021 update (2026-07-06, C3):** NEW method (combinational read of `state_*`). Drives the TLBI sync barrier — parent's `@update_once` asserts `tlbi_sync_comp(tid)` CallerIfcCL to the TLBI controller when both sub-blocks report no stale entries. Until then, the TLBI controller holds the TLBI operation pending.
+
+---
+
+## 2. Internal State
+
+| Variable | Type | Description |
+|----------|------|-------------|
+| `state_lq[idx]` | dict | LQ entry: `{valid, seqnum, vaddr, phys_addr, size, eff_addr_valid, completed, sq_head, data, pc, strictly_ordered, possible_load_violation, split, fsm, predicted_producer_seqnum, pending_producers, stalled, stalling_store_seq, pending_resp, resp_data, has_stale_translation, frag0_data, frag0_fault, frag0_received, frag1_data, frag1_fault, frag1_received, sqIt}` |
+| `state_lq_head` | int | Oldest load (commit pointer) |
+| `state_lq_tail` | int | Next free slot (insert pointer) |
+| `state_lq_count` | int | Number of valid entries |
+| `state_violation_valid` | bool | Sticky violation flag (set by violation_check, cleared by violation_ack) |
+| `state_violator_store_seq` | int | Store seqnum of the violating store |
+| `state_violator_store_pc` | int | Store PC of the violating store |
+| `state_violator_load_seq` | int | Load seqnum of the violating load |
+| `state_violator_load_pc` | int | Load PC of the violating load |
+| `pending_tlbi_inv[tid]` | bool | TLBI invalidation pending for `tid` (buffered by `tlbi_inv` CalleeIfcCL §1.10; consumed by `@update_ff` to mark entries stale — §3.8). Mirrors top-level spec §2.6. |
+| `pending_snoop` | tuple/None | Snoop invalidation pending (buffered by `snoop_inv` CalleeIfcCL §1.9; consumed by `up_once_snoop_reexec` §3.7). Carries `(addr, is_resp)`. |
+
+> **ADR 0020 update (2026-07-06):** the following new fields are added to the LQ entry struct (the LQ entry itself is now the replay slot — see "LSQ-owns-re-execution" in CONTEXT.md, LSQ Round 8):
+>
+> | Field | Width | Description |
+> |-------|-------|-------------|
+> | `predicted_producer_seqnum` | SeqNumWidth | The producer store seqnum predicted by StoreSetCL at dispatch-time `insert_load` (LSQ_Block_Spec.md §1.1/§1.12). 0 if no producer was predicted. Used to set the `dependents` bit on the producer SQ entry. |
+> | `pending_producers` | log2(MaxMemDependents+1) | Counter of in-flight predicted producer stores this load is waiting on. Incremented at `insert_load` for each predicted producer; decremented on each `dependents` broadcast from an SQ entry whose bit `lq_idx` is set. When it reaches 0 (and `regs_ready` from first-issue), the LQ entry un-stalls and executes. See §3.6 "Un-stall logic". |
+> | `stalled` | 1 | Load is stalled waiting for predicted producer(s) to complete (ADR 0020 dependent-loads mechanism) **OR** waiting on a partial-forwarding stall (LSQ_Block_Spec.md §3.6). Dual-use flag — see note below. |
+> | `stalling_store_seq` | SeqNumWidth | Store seqnum the load is waiting on. For dependent-loads stall: the predicted producer seqnum. For partial-forwarding stall: the stalling store seqnum (LSQ_Block_Spec.md §3.6). Dual-use field. |
+> | `pending_resp` | 1 | D-Cache response buffered, awaiting edge commit (mirrors the top-level spec §2.1 field). Set when `dcache_resp` arrives; consumed by `@update_ff`. |
+> | `resp_data` | DataWidth | Buffered D-Cache/forwarded load data (mirrors the top-level spec §2.1 field). Written by `dcache_resp`; read by `execute_resp` issue. |
+> | `has_stale_translation` | 1 | TLBI invalidated this entry's translation; re-translate before re-issue (ADR 0013, Issue 6; mirrors top-level spec §2.1). Set by `tlbi_inv`; cleared on re-translation. |
+> | `sqIt` | SQIdxW | Iterator into sibling SQ — youngest store at load dispatch (`= state_sq_tail` at insert). Mirrors the top-level spec §2.1 `sqIt` field; corresponds to the existing `sq_head` field above (renamed/aliased for consistency with the top-level spec). |
+>
+> **Dual-use of `stalled`/`stalling_store_seq`:** these fields serve both the ADR 0020 dependent-loads stall (predicted producer not yet executed) and the partial-forwarding stall (LSQ_Block_Spec.md §3.6 — partial overlap with an executing store). In both cases the load is re-triggered internally by the LSQ (no IQ re-issue): the dependent-loads path via the `dependents` broadcast decrement (§3.6); the partial-forwarding path via the stalling store's completion (`storePostSend`/`completeStore` matching `stalling_store_seq`). This consolidates all replay logic inside the LSQ per ADR 0020 decision 5.
+
+> **ADR 0021 update (2026-07-06):** the following new fields are added to the LQ entry struct to support TLBI stale-translation re-translation (C3) and split/unaligned D-Cache access (C10):
+>
+> | Field | Width | Description |
+> |-------|-------|-------------|
+> | `vaddr` | AddrWidth | Original virtual address from `execute_load` (the pyisa FU `Result.eff_addr` forwarded via WriteBack). **Prerequisite for C3** — re-translation requires the original `vaddr` to re-issue DTLB. Currently `vaddr` is only used at execute time and NOT persisted; ADR 0021 adds it to the entry schema. Mirrors top-level spec §2.1 `eff_vaddr`. |
+> | `frag0_data` | DataWidth | Buffered D-Cache response data for fragment 0 of a split load. Written when frag0 D-Cache response arrives (tag < `LQSize`); read by the response merge logic (§3.11). |
+> | `frag0_fault` | FaultWidth | Fault from frag0 D-Cache response. Tracked separately from `frag1_fault` for partial-fault handling (gem5 `PartialFault`). `frag0_fault` has priority when both fragments fault (lower address). |
+> | `frag0_received` | 1 | Set when frag0 D-Cache response has arrived. Reset to 0 after merge (so a subsequent snoop ReExec can re-issue and re-merge cleanly). |
+> | `frag1_data` | DataWidth | Buffered D-Cache response data for fragment 1 of a split load. Written when frag1 D-Cache response arrives (tag ≥ `LQSize + SQSize`). |
+> | `frag1_fault` | FaultWidth | Fault from frag1 D-Cache response. |
+> | `frag1_received` | 1 | Set when frag1 D-Cache response has arrived. Reset to 0 after merge. |
+>
+> **Split response merging (C10):** when both `frag0_received=1` AND `frag1_received=1`, the merge logic in `up_once_dcache_resp_merge` (§3.11) computes `data = frag0_data | (frag1_data << (frag0_size * 8))`, sets `completed=True`, and sends `execute_resp`. Until both are received, the entry stays in `WaitingSplitResp` FSM state. Partial fault: if either fragment faulted, report the fault (`frag0_fault` has priority — lower address).
+>
+> **`has_stale_translation` lifecycle (C3):** set by `tlbi_inv` `@update_ff` (§3.8) on entries where the stale filter passes (`eff_addr_valid=1 && !completed=1`); cleared by the D-Cache response handler (§3.11) when the full re-execution completes (DTLB → D-Cache → clear). Matches gem5's `_hasStaleTranslation = false` in `recvTimingResp` ([lsq.cc:1174](file:///home/cp/gem5/src/cpu/o3/lsq.cc#L1174)). The `has_stale(tid)` method (§1.12) reads this field combinationally to drive the parent's `tlbi_sync_comp` aggregation.
+
+### LQ Entry FSM
+
+`idle → translated → waiting_resp → complete` (single-fragment)
+`idle → translated → waiting_split_resp → complete` (split, ADR 0021 C10)
+
+| State | Description |
+|-------|-------------|
+| `idle` | Entry allocated, awaiting DTLB translation |
+| `translated` | PA available (`eff_addr_valid=True`). Continuation triggers forwarding CAM + D-Cache request |
+| `waiting_resp` | D-Cache load in flight (no forward); waiting on `dcache_resp` |
+| `waiting_split_resp` | **ADR 0021 (C10):** split D-Cache load in flight — both frag0 and frag1 D-Cache requests issued, waiting for BOTH responses before merge (§3.11). Transitions to `complete` when `frag0_received && frag1_received`. |
+| `complete` | Load data received (forwarded or D-Cache). Entry can be freed |
+
+> **ADR 0021 update (2026-07-06, C10):** NEW `waiting_split_resp` FSM state. Entered from `translated` when the entry has a `split` field (crosses 4KB page boundary) and Stage C issues two D-Cache requests (§3.10). Exits to `complete` when both fragment responses are received and merged (§3.11). A snoop ReExec (§3.7) on a split load re-enters `waiting_split_resp` after re-issuing both fragment D-Cache requests.
+
+---
+
+## 3. Functionalities
+
+### 3.1 `insert(seqnum, size, sq_head, pc, strictly_ordered)` — Dispatch Insert
+
+1. Allocate entry at `state_lq_tail`
+2. Set `valid=True, seqnum, size, sq_head, pc, strictly_ordered`. `phys_addr=0, eff_addr_valid=False, fsm=idle`
+3. Advance `state_lq_tail`
+
+### 3.2 `set_phys_addr(idx, phys_addr)` — DTLB Translation Complete
+
+1. Set `state_lq[idx].phys_addr = phys_addr, eff_addr_valid=True, fsm=translated`
+2. Continuation: call `forward_query` to SQStoreCL
+3. If forward hit: set `data, completed=True`, send `lsq_execute_resp`
+4. If forward miss: send `dcache_req` to D-Cache
+5. If forward partial: stall (retry next cycle)
+
+### 3.3 `violation_check(store_pa, store_size, lq_head, store_seq, store_pc)` — Violation Detection
+
+1. Scan LQ from `lq_head` to tail (younger loads)
+2. Skip entries with `eff_addr_valid=False`, `completed=True`, `strictly_ordered=True`
+3. Compare PA ranges for overlap
+4. On match: set `state_violation_valid=True`, store `{store_seq, store_pc, load_seq, load_pc}`, send `violation_signal`
+5. Oldest matching load wins
+
+### 3.4 `violation_ack(tid)` — Violation Ack
+
+1. Clear `state_violation_valid = False`
+
+### 3.5 `dcache_resp(tag, data, fault)` — D-Cache Response
+
+1. Set `state_lq[tag].data = data, completed = True`
+2. Send `lsq_execute_resp(seqnum, data, fault)` to WriteBack
+
+### 3.6 Un-stall logic (ADR 0020 — dependent-loads)
+
+> **ADR 0020 update (2026-07-06):** NEW functionality. On receiving a `dependents` bit-vector broadcast from SQStoreCL (when an SQ entry reaches the `executed` state — data + PA valid), LQCoreCL un-stalls predicted-dependent loads. This is the LQ-side counterpart of [SQStoreCL_SubBlock_Spec.md](SQStoreCL_SubBlock_Spec.md) §3.8 "Dependent-loads broadcast". See LSQ_Block_Spec.md §1.12 and "Dependent-loads bit vector" in CONTEXT.md (LSQ Round 8).
+
+**Trigger:** `dependents` broadcast from SQStoreCL (CalleeIfcCL or internal cross-component call), carrying `(sq_idx, dependents_bitvector)`.
+
+**Pseudo-code:**
+```
+# Layer 2-4 — @update_once (combinational; reads committed state_*)
+def up_once_dependents_unstall(sq_idx, dependents_bv):
+    # AND-match each LQ index against the broadcast bit vector.
+    for lq_idx in range(LQSize):
+        if dependents_bv & (1 << lq_idx):
+            # This LQ entry was predicted dependent on this store.
+            # Clear the bit in the SQ entry's dependents vector (so the
+            # store doesn't re-wake it), and decrement the LQ entry's
+            # pending_producers counter.
+            next_sq_dependents[sq_idx] = state_sq[sq_idx].dependents & ~(1 << lq_idx)
+            if state_lq[lq_idx].pending_producers > 0:
+                next_lq_pending_producers[lq_idx] = state_lq[lq_idx].pending_producers - 1
+            # When pending_producers reaches 0 (and regs_ready from first-issue),
+            # un-stall the LQ entry and execute.
+            if next_lq_pending_producers[lq_idx] == 0 and state_lq[lq_idx].stalled:
+                next_lq_stalled[lq_idx] = 0
+                next_lq_stalling_store_seq[lq_idx] = 0
+                # Re-trigger load execution: re-run Stage B (forward CAM, since
+                # the producer store is now executed and may forward) / Stage C
+                # (D-Cache req) from saved entry state. This is the LSQ-owned
+                # re-execution — no IQ re-issue (ADR 0020 decision 5).
+                trigger_load_reexec(lq_idx)
+```
+
+**Notes:**
+- **Multiple producers:** an LQ entry's bit may be set in multiple SQ entries' `dependents` vectors; `pending_producers` tracks how many are still in-flight. Each broadcast decrements the counter; the LQ entry un-stalls only when the counter reaches 0.
+- **Un-stall re-executes the forward CAM:** once the predicted producer has reached `executed` (data + PA valid), the load re-runs Stage B (SQ CAM forward search). If the producer fully covers the load, it forwards (no D-Cache port consumed); otherwise the load proceeds to Stage C (D-Cache req). This matches the normal `set_phys_addr` continuation (§3.2) but is triggered by the dependent-loads broadcast instead of DTLB completion.
+- **Dual-use with partial-forwarding stall (LSQ_Block_Spec.md §3.6):** the `stalled`/`stalling_store_seq` fields are also used for the partial-forwarding stall (when a younger store partially overlaps and the load must wait for the stalling store to complete). Both stall types are un-stalled internally by the LSQ — the dependent-loads path via the broadcast decrement (above); the partial-forwarding path via `storePostSend`/`completeStore` matching `stalling_store_seq`. No IQ re-issue in either case (ADR 0020 decision 5).
+- **`regs_ready` gating:** the LQ entry un-stalls only when `pending_producers == 0` AND the source operands are ready (the first-issue from the IQ captured `regs_ready`). If `regs_ready` is not yet set (rare — the IQ issued before the operands were ready, which shouldn't happen since the IQ gates on scoreboard), the entry waits in `stalled` until the operands arrive.
+
+### 3.7 `snoop_inv(addr, is_resp)` — Snoop ReExec (ADR 0021 C4)
+
+> **ADR 0021 update (2026-07-06, C4):** NEW functionality. The existing `snoop_inv` CalleeIfcCL only set `possible_load_violation=True` (ADR 0016 load-on-load violation prep). ADR 0021 adds the ReExec path: on match, the LQ re-executes the load by clearing `completed` and re-issuing `dcache_load_pa_req` with the **existing** PA (NO DTLB re-trigger). This is the LQ-side counterpart of [LSQ_Block_Spec.md](LSQ_Block_Spec.md) §1.7 and §5.4. Builds on ADR 0020 (LSQ-owns-re-execution).
+
+**Trigger:** `snoop_inv` CalleeIfcCL called by D-Cache; buffers to `pending_snoop`.
+
+**Pseudo-code:**
+```
+# Layer 1 — CalleeIfcCL method (buffers only)
+def snoop_inv(addr, is_resp=False):
+    pending_snoop = (addr, is_resp)
+
+# Layer 2-4 — @update_once (combinational; reads committed state_*)
+def up_once_snoop_reexec():
+    if pending_snoop is None: return
+    (addr, is_resp) = pending_snoop
+    block_addr = addr & ~(CacheBlockSize - 1)
+    block_end  = block_addr + CacheBlockSize - 1
+    force_squash_per_tid = [False] * MaxThreads   # TSO force-squash latch
+    for sn_idx in range(LQSize):
+        sn_entry = state_lq[sn_idx]
+        if not sn_entry.valid or not sn_entry.eff_addr_valid:
+            continue
+        if sn_entry.completed:
+            continue   # committed loads NOT scanned (already popped by commit_loads)
+        # ADR 0021 (C10) Snoop scan fix for split loads: check BOTH
+        # frag0_paddr and frag1_paddr ranges against the snoop address.
+        # (Previously only checked phys_addr + size which is WRONG for split.)
+        hit = False
+        if sn_entry.split is not None:
+            f0_s = sn_entry.split.frag0_paddr
+            f0_e = sn_entry.split.frag0_paddr + sn_entry.split.frag0_size - 1
+            f1_s = sn_entry.split.frag1_paddr
+            f1_e = sn_entry.split.frag1_paddr + sn_entry.split.frag1_size - 1
+            if (f0_s <= block_end and block_addr <= f0_e) or \
+               (f1_s <= block_end and block_addr <= f1_e):
+                hit = True
+        else:
+            sn_ls = sn_entry.phys_addr
+            sn_le2 = sn_entry.phys_addr + sn_entry.size - 1
+            if sn_ls <= block_end and block_addr <= sn_le2:
+                hit = True
+        if not hit:
+            # TSO force-squash: once one hit is found in a thread, all
+            # younger same-tid loads get ReExec'd even if their PA doesn't
+            # overlap (TSO memory ordering — younger loads must re-execute
+            # to preserve global ordering).
+            if force_squash_per_tid[sn_entry.tid]:
+                hit = True
+            else:
+                continue
+        # ReExec: clear completed, re-issue D-Cache with existing PA (NO DTLB).
+        next_lq_completed[sn_idx] = 0
+        # Re-issue D-Cache request with existing PA — for split loads, both
+        # fragments are re-issued (see §3.10 split access path).
+        if sn_entry.split is not None:
+            dcache_load_pa_req(sn_entry.split.frag0_paddr,
+                               sn_entry.split.frag0_size, sn_entry.seqnum,
+                               tag=sn_idx)
+            dcache_load_pa_req(sn_entry.split.frag1_paddr,
+                               sn_entry.split.frag1_size, sn_entry.seqnum,
+                               tag=sn_idx + LQSize + SQSize)
+            next_lq_fsm[sn_idx] = WaitingSplitResp
+            # Reset fragment-received flags for the re-merge
+            next_lq_frag0_received[sn_idx] = 0
+            next_lq_frag1_received[sn_idx] = 0
+        else:
+            dcache_load_pa_req(sn_entry.phys_addr, sn_entry.size,
+                               sn_entry.seqnum, tag=sn_idx)
+            next_lq_fsm[sn_idx] = WaitingResp
+        next_lq_possible_load_violation[sn_idx] = 1
+        # TSO force-squash latch: set once first hit found in this thread.
+        if needsTSO:
+            force_squash_per_tid[sn_entry.tid] = True
+        # LL/SC: if matching load has is_lr flag, clear reservation. The
+        # reservation lives on SQStoreCL — signal via CallerIfcCL or parent.
+        # (state_reservation_valid[tid] = 0 — equivalent of gem5
+        # handleLockedSnoopHit.)
+        if sn_entry.is_lr:
+            ll_sc_clear_reservation(sn_entry.tid)   # CallerIfcCL → SQStoreCL/parent
+    pending_snoop = None
+```
+
+**Notes:**
+- **NO DTLB re-trigger** — snoop only invalidates the cache line, not the translation. The LQ entry already holds `phys_addr` from the prior DTLB translation. (Exception: DVM/TLBI operations that invalidate translations DO require DTLB re-trigger — that's C3, §3.8/§3.9.)
+- **Committed loads NOT scanned** — committed loads are already popped from the LQ by `commit_loads`. A snoop arriving after commit is a normal coherence event, not a violation (the load globally ordered before the snoop-triggering store). Verified against gem5 `checkSnoop` ([lsq_unit.cc:458-478](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L458)).
+- **TSO force-squash** — once one hit is found in a thread, set `force_squash=True` for the rest of the iteration — all younger same-tid loads get ReExec (clear `completed`, re-issue D-Cache). This preserves TSO memory ordering.
+- **`is_resp` informational only** — distinguishes standalone snoop from ReadRespWithInvalidate piggyback; LQ scan logic is identical for both. No functional branching on `is_resp`.
+- **LL/SC clear** — if matching load has `is_lr` flag, clear `state_reservation_valid[tid]` (handles gem5 `handleLockedSnoopHit` equivalent). Reservation lives on SQStoreCL — signal via CallerIfcCL or parent.
+- **Difference from gem5** — gem5 sets a `ReExec` fault on the snooped load ([lsq_unit.cc:501](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L501)), which re-executes the entire instruction including DTLB because gem5's pipeline cannot distinguish "PA still valid" from "need full re-exec". The LSQ-owns-re-execution model is more efficient — it skips DTLB and only re-issues the D-Cache request.
+
+### 3.8 `tlbi_inv(tid)` — TLBI Stale Mark (ADR 0021 C3)
+
+> **ADR 0021 update (2026-07-06, C3):** NEW functionality. On TLBI shootdown, the parent forwards `tlbi_inv(tid)` to LQCoreCL; `@update_ff` marks all in-flight entries for `tid` as stale. This is the LQ-side counterpart of [LSQ_Block_Spec.md](LSQ_Block_Spec.md) §1.9. Partially supersedes ADR 0013 (clarifies full-flush scope, eager re-translation, sub-block ownership).
+
+**Trigger:** `tlbi_inv` CalleeIfcCL called by parent (forwarded from TLBI controller); buffers to `pending_tlbi_inv[tid]`.
+
+**Pseudo-code:**
+```
+# Layer 1 — CalleeIfcCL method (buffers only)
+def tlbi_inv(tid):
+    pending_tlbi_inv[tid] = True
+
+# Layer 5 — @update_ff (only site that mutates state_lq.has_stale_translation)
+def up_ff_tlbi_stale_mark():
+    for tid in range(MaxThreads):
+        if not pending_tlbi_inv[tid]: continue
+        for idx in range(LQSize):
+            entry = state_lq[idx]
+            if not entry.valid: continue
+            if entry.tid != tid: continue
+            # Stale filter (matches gem5 markAsStaleTranslation):
+            #   !Complete && !Discarded && TranslationStarted
+            #   → eff_addr_valid=1 && !completed=1
+            if entry.eff_addr_valid and not entry.completed:
+                next_lq_has_stale_translation[idx] = 1
+                next_lq_eff_addr_valid[idx]        = 0   # force re-translation
+                next_lq_completed[idx]             = 0   # force re-execution
+        pending_tlbi_inv[tid] = False
+```
+
+**Notes:**
+- **Full flush only** — `tlbi_inv(tid)` marks all in-flight entries for `tid` as stale, matching gem5's `startStaleTranslationFlush` ([lsq_unit.cc:1264-1276](file:///home/cp/gem5/src/cpu/o3/lsq_unit.cc#L1264)). No addr-range filtering. RISC-V SFENCE.VMA ranged flush is handled by the TLBI controller (future spec) — it broadcasts full-flush `tlbi_inv` regardless of range.
+- **Stale filter** — only entries with `eff_addr_valid=1 && !completed=1` (translation started, not yet D-Cache-responded) are marked stale. Matches gem5's `markAsStaleTranslation` filter (`!Complete && !Discarded && TranslationStarted`, [lsq.cc:1142-1145](file:///home/cp/gem5/src/cpu/o3/lsq.cc#L1142)). Entries that have already completed (`completed=1`) are not marked stale — their data is final.
+- **Clear `eff_addr_valid` and `completed`** — when marked stale, the entry's `eff_addr_valid` is cleared (so downstream CAMs/snoops skip it) and `completed` is cleared (so the entry is re-executable). The stale flag drives the eager re-translation scan (§3.9).
+
+### 3.9 `up_once_tlbi_stale_scan` — Stale Re-translation (ADR 0021 C3)
+
+> **ADR 0021 update (2026-07-06, C3):** NEW `@update_once` block. Each cycle, scans the LQ for entries with `has_stale_translation=1` and re-issues DTLB translation via the sub-block's `translate_req` CallerIfcCL (§1.11). Eager re-translation — not lazy/on-next-access. Stale flag is cleared only after the D-Cache response arrives (full re-execution: DTLB → D-Cache → clear), matching gem5's `_hasStaleTranslation = false` in `recvTimingResp` ([lsq.cc:1174](file:///home/cp/gem5/src/cpu/o3/lsq.cc#L1174)).
+
+**Trigger:** `@update_once` (combinational; runs each cycle).
+
+**Pseudo-code:**
+```
+# Layer 2-4 — @update_once (combinational; reads committed state_*)
+def up_once_tlbi_stale_scan():
+    for idx in range(LQSize):
+        entry = state_lq[idx]
+        if not entry.valid: continue
+        if not entry.has_stale_translation: continue
+        # Eager re-translation: re-issue DTLB with the entry's stored vaddr.
+        # The translate_req CallerIfcCL wires to dtlb_probe.translate_req.
+        # Tag = lq_idx (reuse DTLB tag scheme — same as initial translation).
+        translate_req(idx, entry.vaddr, entry.tid)   # CallerIfcCL → DTLB probe
+        # The DTLB response will arrive asynchronously; @update_ff will set
+        # eff_addr_valid=1, fsm=Translated. The up_once_load_translated
+        # continuation then re-runs Stage B/C (forward CAM + D-Cache req)
+        # using the NEW PA. When the D-Cache response arrives, the dcache_resp
+        # handler clears has_stale_translation=0 (full re-execution complete).
+```
+
+**Stale flag clearance (in `dcache_resp` handler — §3.11):**
+```
+# Inside up_once_dcache_resp_merge (or the equivalent @update_once handler):
+# When a D-Cache response arrives for an entry with has_stale_translation=1,
+# the full re-execution is complete (DTLB → D-Cache → clear). Clear the flag.
+if state_lq[tag].has_stale_translation:
+    next_lq_has_stale_translation[tag] = 0
+    next_lq_completed[tag]             = 1
+```
+
+**Notes:**
+- **Eager re-translation** — sub-blocks actively scan for stale entries each cycle and re-issue DTLB immediately (not lazy/on-next-access). Lazy re-translation was rejected because the sync barrier may stall forever if no one re-accesses the stale entry.
+- **Sub-block owned** — LQCoreCL owns the `has_stale_translation` flag, scan logic, and re-translation requests. Parent only forwards `tlbi_inv` to both sub-blocks and aggregates `tlbi_sync_comp`.
+- **Sync barrier** — parent asserts `tlbi_sync_comp(tid)` (CallerIfcCL → TLBI controller) when both `lq_core.has_stale(tid)==False` AND `sq_store.has_stale(tid)==False`. The `has_stale(tid)` method (§1.12) is a combinational read of `state_*`.
+- **Prerequisite** — LQ entries must persist `vaddr` (the original virtual address from execute_load). See §2 — `vaddr` field added per ADR 0021.
+
+### 3.10 `up_once_load_translated` — Split D-Cache Access (ADR 0021 C10)
+
+> **ADR 0021 update (2026-07-06, C10):** NEW split D-Cache access path. The existing `up_once_load_translated` issued a SINGLE `dcache_load_pa_req(phys_addr, size, seqnum)` — WRONG for split (should be two requests, one per fragment). ADR 0021 adds the split path: if entry has `split` field (crosses 4KB page boundary), issue TWO D-Cache requests and transition to `WaitingSplitResp` (new FSM state, §2). No forwarding for split (skip Stage B entirely). This is the LQ-side counterpart of [LSQ_Block_Spec.md](LSQ_Block_Spec.md) §3.3 split access.
+
+**Trigger:** `@update_once` (combinational); entry FSM == `Translated`.
+
+**Pseudo-code (split path added to `up_once_load_translated`):**
+```
+# Layer 2-4 — @update_once (combinational; reads committed state_*)
+def up_once_load_translated():
+    for idx in range(LQSize):
+        if state_lq[idx].fsm != Translated: continue
+        inst  = state_lq[idx].inst
+        tid   = inst.tid
+        size  = state_lq[idx].size
+        paddr = state_lq[idx].phys_addr
+
+        # ADR 0021 (C10): No forwarding for split loads — skip Stage B
+        # entirely if entry has split. Both fragments go to D-Cache via
+        # the split Stage C path below. Split loads are rare; D-Cache has
+        # committed store data.
+        if state_lq[idx].split is None:
+            # --- Stage B: SQ CAM forward search (existing logic) ---
+            # ... (existing forward_query call + forward hit / stall handling) ...
+            if forward_hit:
+                # ... (existing forward hit path: complete + execute_resp) ...
+                continue
+
+        # --- Stage C: D-Cache load request ---
+        if load_ports_free > 0 and not cacheBlocked:
+            # ADR 0021 (C10): Split D-Cache access for page-boundary splits.
+            if state_lq[idx].split is not None:
+                # Issue TWO D-Cache requests — one per fragment.
+                # Tag scheme: frag0 tag = lq_idx; frag1 tag = lq_idx + (LQSize + SQSize).
+                # (Reuses DTLB tag scheme — parent's dcache_resp handler checks
+                # tag >= (LQSize + SQSize) to identify frag1.)
+                frag0_pa = state_lq[idx].split.frag0_paddr
+                frag0_sz = state_lq[idx].split.frag0_size
+                frag1_pa = state_lq[idx].split.frag1_paddr
+                frag1_sz = state_lq[idx].split.frag1_size
+                frag1_tag = idx + LQSize + SQSize
+                dcache_load_pa_req(frag0_pa, frag0_sz, inst.seqnum, tag=idx)
+                dcache_load_pa_req(frag1_pa, frag1_sz, inst.seqnum, tag=frag1_tag)
+                # Wait for BOTH responses before complete (response merging
+                # in up_once_dcache_resp_merge — §3.11).
+                next_lq_fsm[idx] = WaitingSplitResp
+            else:
+                # Existing single-fragment path
+                dcache_load_pa_req(paddr, size, inst.seqnum, tag=idx)
+                next_lq_fsm[idx] = WaitingResp
+        else:
+            next_lq_fsm[idx] = Translated   # port unavailable: retry next cycle
+```
+
+**Notes:**
+- **Page boundary only** — LSQ splits at 4KB page boundaries. Within a page, the D-Cache handles cache-line splits internally (cache controller detail, not LSQ concern). Sufficient for correctness (page-boundary split is the only case where different PAs are needed).
+- **No forwarding for split** — split loads skip the SQ CAM `forward_query` entirely (both fragments go to D-Cache). Split loads are rare; forwarding optimization loss is minimal; D-Cache has committed store data.
+- **Tag scheme** — reuse DTLB tag scheme: frag0 D-Cache tag = `lq_idx`; frag1 D-Cache tag = `lq_idx + (LQSize + SQSize)`. Parent's `dcache_resp` handler checks `tag >= (LQSize + SQSize)` to identify frag1. Same routing logic as DTLB `translate_result`.
+- **`WaitingSplitResp` FSM state** — new state (§2 LQ Entry FSM). The entry stays in `WaitingSplitResp` until BOTH frag0 and frag1 D-Cache responses arrive (response merging in §3.11).
+
+### 3.11 `up_once_dcache_resp_merge` — Split Response Merging (ADR 0021 C10)
+
+> **ADR 0021 update (2026-07-06, C10):** NEW `@update_once` block. When split D-Cache responses arrive (frag0 and frag1 separately), merge the data and fault fields. Set `completed=True` only when BOTH received. Partial fault: one fragment may fault while the other succeeds (track `frag0_fault` / `frag1_fault` separately). Also clears `has_stale_translation` (C3) when the merged response is delivered — this is the only site that clears the stale flag (full re-execution complete).
+
+**Trigger:** `@update_once` (combinational); runs each cycle to drain pending D-Cache responses.
+
+**Pseudo-code:**
+```
+# Layer 2-4 — @update_once (combinational; reads committed state_*)
+def up_once_dcache_resp_merge():
+    for (tag, data, fault) in pending_dcache_resp.drain():
+        if tag >= (LQSize + SQSize):
+            # frag1 response arrived
+            lq_idx = tag - (LQSize + SQSize)
+            next_lq_frag1_data[lq_idx]      = data
+            next_lq_frag1_fault[lq_idx]     = fault
+            next_lq_frag1_received[lq_idx]  = 1
+        elif tag < LQSize:
+            # frag0 response arrived (or non-split load response)
+            lq_idx = tag
+            if state_lq[lq_idx].split is None:
+                # Non-split load: existing single-fragment path
+                next_lq_data[lq_idx]      = data
+                next_lq_completed[lq_idx] = 1
+                next_lq_fsm[lq_idx]       = Complete
+                execute_resp(state_lq[lq_idx].seqnum, tid, is_load=1,
+                             fault, result=data, forwarding_valid=0)
+                # ADR 0021 (C3): clear stale flag if set (full re-execution complete)
+                if state_lq[lq_idx].has_stale_translation:
+                    next_lq_has_stale_translation[lq_idx] = 0
+                continue
+            # Split frag0 response
+            next_lq_frag0_data[lq_idx]      = data
+            next_lq_frag0_fault[lq_idx]     = fault
+            next_lq_frag0_received[lq_idx]  = 1
+        # Check if both fragments received (split load completion)
+        if state_lq[lq_idx].split is not None and \
+           next_lq_frag0_received[lq_idx] and next_lq_frag1_received[lq_idx]:
+            # Merge data: frag0_data | (frag1_data << (frag0_size * 8))
+            frag0_sz = state_lq[lq_idx].split.frag0_size
+            merged_data = next_lq_frag0_data[lq_idx] | \
+                          (next_lq_frag1_data[lq_idx] << (frag0_sz * 8))
+            # Partial fault: if either fragment faulted, report the fault.
+            # frag0_fault has priority (lower address).
+            if next_lq_frag0_fault[lq_idx] != NoFault:
+                merged_fault = next_lq_frag0_fault[lq_idx]
+            else:
+                merged_fault = next_lq_frag1_fault[lq_idx]
+            next_lq_data[lq_idx]      = merged_data
+            next_lq_completed[lq_idx] = 1
+            next_lq_fsm[lq_idx]       = Complete
+            # Reset fragment-received flags for next re-execution (snoop ReExec)
+            next_lq_frag0_received[lq_idx] = 0
+            next_lq_frag1_received[lq_idx] = 0
+            execute_resp(state_lq[lq_idx].seqnum, tid, is_load=1,
+                         merged_fault, result=merged_data, forwarding_valid=0)
+            # ADR 0021 (C3): clear stale flag if set (full re-execution complete)
+            if state_lq[lq_idx].has_stale_translation:
+                next_lq_has_stale_translation[lq_idx] = 0
+```
+
+**Notes:**
+- **Response tag routing** — frag0 tag < `LQSize`; frag1 tag ≥ `LQSize + SQSize`. Parent's `dcache_resp` handler routes based on tag (same as DTLB `translate_result` routing).
+- **Partial fault** — one fragment may fault while the other succeeds (gem5 `PartialFault`). Track `frag0_fault` / `frag1_fault` separately. `frag0_fault` has priority (lower address) when both fault.
+- **Merge formula** — `data = frag0_data | (frag1_data << (frag0_size * 8))`. The shift aligns frag1 to the high bytes.
+- **Stale flag clearance** — when the merged response is delivered, clear `has_stale_translation` if set (the full re-execution: DTLB → D-Cache → clear is complete). This is the only site that clears the stale flag (matches gem5's `_hasStaleTranslation = false` in `recvTimingResp`, [lsq.cc:1174](file:///home/cp/gem5/src/cpu/o3/lsq.cc#L1174)).
+- **Reset fragment flags** — after merge, reset `frag0_received` / `frag1_received` to 0 so a subsequent snoop ReExec (§3.7) can re-issue and re-merge cleanly.
+
+---
+
+## 4. Timing
+
+| Operation | Latency |
+|-----------|---------|
+| `insert` | 1 cycle (dispatch) |
+| `set_phys_addr` | 1 cycle (DTLB response) + forwarding CAM (combinational) |
+| `violation_check` | Combinational (same cycle as store execute) |
+| `dcache_resp` | 1 cycle (D-Cache response) |
+| `dependents_unstall` | Combinational (same cycle as SQ `executed` broadcast) |
+| `tlbi_inv` (stale mark) | 1 cycle (`@update_ff` consumes `pending_tlbi_inv[tid]`) — ADR 0021 C3 |
+| `up_once_tlbi_stale_scan` (re-translation issue) | Combinational (same cycle as scan; DTLB resp async) — ADR 0021 C3 |
+| `has_stale(tid)` (sync barrier poll) | Combinational (read of `state_*`) — ADR 0021 C3 |
+| `snoop_inv` (ReExec) | Combinational (same cycle as snoop; D-Cache resp async) — ADR 0021 C4 |
+| Split D-Cache access (frag0+frag1 issue) | Combinational (2 `dcache_load_pa_req` same cycle); merged response when both arrive (max of fragment latencies) — ADR 0021 C10 |
+| Split response merge | Combinational (when 2nd fragment response arrives) — ADR 0021 C10 |
+
+---
+
+## 5. Simplifications (TODO)
+
+- Single-thread (MaxThreads=1)
+- ~~No split/unaligned load handling~~ **In scope per ADR 0021 C10** — page-boundary split (two-fragment D-Cache access, response merging, no-forward-for-split, per-fragment snoop scan). See §3.10/§3.11. Within-page cache-line splits handled by D-Cache internally.
+- ~~No TLBI / stale-translation handling~~ **In scope per ADR 0021 C3** — full-flush `tlbi_inv`, eager re-translation, sub-block-owned stale scan, `has_stale(tid)` sync barrier. See §3.8/§3.9.
+- ~~No snoop ReExec~~ **In scope per ADR 0021 C4** — LSQ-owns-re-execution (clear `completed`, re-issue D-Cache, NO DTLB re-trigger), TSO force-squash, LL/SC clear. See §3.7.
+- No load-on-load violation scanning (LSQCheckLoads default True, but simplified)
+- No strictly-ordered load reschedule (reschedule-until-commit-head)

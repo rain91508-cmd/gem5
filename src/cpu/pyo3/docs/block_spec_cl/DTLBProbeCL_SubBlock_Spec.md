@@ -1,0 +1,107 @@
+# DTLBProbeCL — DTLB Translation + VIPT Speculative L1 Probe Sub-Block Spec
+
+> **Parent spec:** [LSQ_Block_Spec.md](LSQ_Block_Spec.md)
+> **ADRs:** [ADR 0015 — VIPT speculative L1 load](../changes/o3_execute/adr/0015-vipt-speculative-l1-load.md)
+> **CONTEXT.md:** [VIPT speculative L1 load](../changes/o3_execute/CONTEXT.md), [Physical-address dependency checking](../changes/o3_execute/CONTEXT.md)
+
+The DTLBProbeCL is a sub-block of the LSQ responsible for DTLB translation and VIPT speculative L1 D-Cache probing. It manages in-flight translation state, sends DTLB requests with virtual addresses, sends speculative L1 probes (VA-indexed), and routes physical addresses back for tag comparison and re-issue.
+
+---
+
+## 1. Interfaces
+
+### 1.1 LSQ Parent → DTLBProbe: Translation Request (CalleeIfcCL)
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `translate_req` | `tag: int, vaddr: int, tid: int, is_load: bool` | Request DTLB translation + speculative L1 probe. `tag` = LQ index (loads) or LQSize+SQ index (stores). |
+
+### 1.2 DTLBProbe → DTLB: DTLB Request (CallerIfcCL)
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `dtlb_req(tag, vaddr, tid, is_load)` | — | DTLB translation request (VA → PA) |
+
+### 1.3 DTLB → DTLBProbe: DTLB Response (CalleeIfcCL)
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `dtlb_resp` | `tag: int, paddr: int, fault: int, miss: bool` | DTLB response. `miss=True` → page walk in progress; `fault!=0` → translation fault. |
+
+### 1.4 DTLBProbe → D-Cache: Speculative L1 Probe (CallerIfcCL)
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `dcache_va_probe_req(tag, vaddr)` | — | Speculative L1 probe with VA (cycle N, no refill) |
+| `dcache_va_probe_pa(tag, paddr)` | — | PA for L1 tag comparison (cycle N+1, if DTLB hit) |
+
+### 1.5 D-Cache → DTLBProbe: L1 Probe Response (CalleeIfcCL)
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `dcache_va_probe_resp` | `tag: int, hit: bool, data: int` | L1 probe result. `hit=True` → data available; `hit=False` → L1 miss (no data). |
+
+### 1.6 DTLBProbe → LSQ Parent: Translation Result (CallerIfcCL)
+
+| Signal | Width | Description |
+|--------|-------|-------------|
+| `translate_result(tag, paddr, fault, l1_hit, l1_data)` | — | Translation + L1 probe result. If `l1_hit=True` → load data available (bypass L2). If `l1_hit=False` → parent sends `dcache_pa_req`. If `fault!=0` → translation fault. |
+
+---
+
+## 2. Internal State
+
+| Variable | Type | Description |
+|----------|------|-------------|
+| `state_in_flight[tag]` | dict | In-flight translations: `{vaddr, tid, is_load, l1_probed, l1_hit, l1_data}` per tag |
+| `state_pending_pa[tag]` | dict | PA awaiting L1 tag comparison: `{paddr, fault, miss}` per tag |
+| `state_next_tag` | int | Round-robin tag allocation (if needed) |
+
+---
+
+## 3. Functionalities
+
+### 3.1 `translate_req(tag, vaddr, tid, is_load)` — Translation + Speculative L1 Probe
+
+1. Save in-flight entry: `state_in_flight[tag] = {vaddr, tid, is_load}`
+2. Send DTLB request: `dtlb_req(tag, vaddr, tid, is_load)`
+3. Send speculative L1 probe: `dcache_va_probe_req(tag, vaddr)`
+
+### 3.2 `dtlb_resp(tag, paddr, fault, miss)` — DTLB Response
+
+1. If `miss=True`: page walk in progress — keep entry in-flight, wait for re-response
+2. If `fault!=0`: translation fault — send `translate_result(tag, paddr=0, fault, l1_hit=False, l1_data=0)` to parent
+3. If `miss=False, fault=0`: translation complete
+   - If L1 probe was sent (cycle N): send PA for tag comparison: `dcache_va_probe_pa(tag, paddr)`
+   - Save PA: `state_pending_pa[tag] = {paddr}`
+
+### 3.3 `dcache_va_probe_resp(tag, hit, data)` — L1 Probe Response
+
+1. If `hit=True`: L1 hit! Send `translate_result(tag, paddr, fault=0, l1_hit=True, l1_data=data)` to parent
+2. If `hit=False`: L1 miss. Send `translate_result(tag, paddr, fault=0, l1_hit=False, l1_data=0)` to parent (parent will send `dcache_pa_req`)
+
+### 3.4 DTLB Miss Recovery
+
+If DTLB misses (multi-cycle page walk):
+1. L1 probe fails (no PA at cycle N+1 for tag comparison)
+2. D-Cache returns `hit=False` (or no response — needs timeout)
+3. When DTLB finally returns PA: send `translate_result(tag, paddr, fault=0, l1_hit=False, l1_data=0)` — parent re-issues via `dcache_pa_req`
+
+---
+
+## 4. Timing
+
+| Scenario | Latency |
+|----------|---------|
+| DTLB hit + L1 hit | 1 cycle (DTLB_CYCLES, parallel access) |
+| DTLB hit + L1 miss | 1 cycle + L2 latency (parent sends dcache_pa_req) |
+| DTLB miss | DTLB_miss_latency + 1 cycle (re-issue) |
+
+---
+
+## 5. Simplifications (TODO)
+
+- Single DTLB port (DTLBPorts=1)
+- No split/unaligned translation
+- No TLBI invalidation handling
+- DTLB miss modeled as multi-cycle latency (no page walk FSM)

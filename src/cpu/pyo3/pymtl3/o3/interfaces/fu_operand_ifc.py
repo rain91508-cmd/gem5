@@ -1,0 +1,80 @@
+"""ReadOperand → FUPool fu_operand interface.
+
+Spec reference: FUPool_Block_Spec.md §1.1 (fu_operand).
+ADR 0006: FUPool owns Phase B compute.
+ADR 0012: Pure compute() — no DynInst/ExecContext on the interface.
+pyisa ADR 0002: Instruction object reference carried on fu_operand.
+
+The fu_operand CalleeIfcCL method takes a FUOperandReq dataclass. FUPool
+latches the request, calls inst.compute(operands), calls extract_results(),
+and tracks the op through the shift-register pipeline to completion.
+
+Grilling session decision (2026-07-05): ReadOperand dereferences the
+instList_idx (via IQ.get_inst() or shared list) and passes the Instruction
+object itself to FUPool. FUPool stores the reference and calls
+inst.compute(operands) directly. This keeps FUPool decoupled from the IQ.
+"""
+
+from dataclasses import (
+    dataclass,
+    field,
+)
+from typing import (
+    Any,
+    Dict,
+    List,
+)
+
+
+@dataclass
+class FUOperandReq:
+    """ReadOperand → FUPool Phase B compute request (Spec §1.1).
+
+    One request per Execute-slot. FUPool latches the request into the
+    allocated FU's shift-register, calls inst.compute(operands_data),
+    then calls extract_results(result) to populate the completion bundle.
+
+    Fields:
+        valid:        request valid (non-squashed, non-faulted, predicate-true).
+        inst:         pyisa Instruction object reference (Python object, NOT
+                      a Bits wire). Carries decode-scope metadata + compute()
+                      method. ReadOperand dereferences instList_idx to obtain
+                      this reference (grilling session decision).
+        operands_data: packaged source operand values (MaxSrcRegs entries).
+                      FUPool indexes by the op's actual source count.
+        op_class:     instruction opClass (convenience mirror of inst.op_class;
+                      used for cluster tagging, NOT for dispatch table indexing).
+        seqnum:       instruction SeqNum (stored in completionSeqNum for
+                      completion routing and squash matching).
+        dest_count:   number of valid destination registers.
+        fu_idx:       allocated FU index (from IQ's getUnit allocation).
+        squashed:     squashed-bypass flag (pyisa ADR 0002). When True,
+                      FUPool SKIPS inst.compute() but still sends fu_complete
+                      with squashed=True.
+        inst_list_idx: instList entry index (carried to fu_or_lsq_done_idx
+                      for IQ instList release).
+    """
+    valid: bool = False
+    inst: object = None  # pyisa Instruction object (Python reference)
+    operands_data: List[int] = field(
+        default_factory=lambda: [0] * 4  # MaxSrcRegs
+    )
+    op_class: str = "No_OpClass"
+    seqnum: int = 0
+    dest_count: int = 0
+    fu_idx: int = 0
+    squashed: bool = False
+    inst_list_idx: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "valid": bool(self.valid),
+            "inst": "<Instruction object>",  # not serializable
+            "operands_data": [int(x) for x in self.operands_data],
+            "op_class": str(self.op_class),
+            "seqnum": int(self.seqnum),
+            "dest_count": int(self.dest_count),
+            "fu_idx": int(self.fu_idx),
+            "squashed": bool(self.squashed),
+            "inst_list_idx": int(self.inst_list_idx),
+        }
