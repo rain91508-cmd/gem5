@@ -39,19 +39,52 @@ def make_read_operand(**kwargs):
     dut = ReadOperandCL(**defaults)
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
+    # Mock CallerIfcCL outputs (no downstream connected in unit tests).
+    # Per Pitfall 4: CallerIfcCL uses .method = mock (replaces CallerPort).
+    dut.fu_operand_int.method = lambda req: None
+    dut.fu_operand_float.method = lambda req: None
+    dut.fu_operand_branch.method = lambda req: None
+    dut.fu_operand_vector.method = lambda req: None
+    dut.fu_operand_mem.method = lambda req: None
+    dut.ro_inst_issued.method = lambda *args: None
+    dut.direct_complete.method = lambda bundle: None
+    dut.lsq_execute_req.method = lambda req: None
+    dut.csr_read.method = lambda *args: 0
+    dut.rf_read.method = lambda *args: 0
     return dut
 
 
 class MockInstruction:
     """Mock pyisa Instruction object for testing."""
     def __init__(self, seqnum=1, op_class="IntAluOp", num_src_regs=2,
-                 num_dest_regs=1, category="INT_ALU_RR"):
+                 num_dest_regs=1, category="INT_ALU_RR", tid=0,
+                 dest_phys_reg=None, flags=0, csr_num=0, csr_write_valid=False,
+                 predicate=True, fault=None, is_memref=False):
         self.seqNum = seqnum
         self.opClass = op_class
         self.numSrcRegs = num_src_regs
         self.numDestRegs = num_dest_regs
         self.category = category
         self.pc = 0x1000
+        self.tid = tid
+        self._dest_phys_reg = dest_phys_reg if dest_phys_reg is not None else [0] * num_dest_regs
+        self.flags = flags
+        self.csr_num = csr_num
+        self.csr_write_valid = csr_write_valid
+        self._predicate = predicate
+        self.fault = fault
+        self._is_memref = is_memref
 
     def get_src_reg_idx(self, i):
         return i
+
+    def get_dest_phys_reg(self, i):
+        if i < len(self._dest_phys_reg):
+            return self._dest_phys_reg[i]
+        return 0
+
+    def readPredicate(self):
+        return self._predicate
+
+    def isMemRef(self):
+        return self._is_memref

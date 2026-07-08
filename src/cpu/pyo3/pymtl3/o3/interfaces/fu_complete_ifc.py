@@ -50,6 +50,50 @@ class FUDestResult:
 
 
 @dataclass
+class WBInfo:
+    """WriteBack info bundle (ADR 0025 — minimal).
+
+    Carries fields needed by WriteBack that are NOT on FUCompleteBundle.
+    Populated by ReadOperand at dispatch time and forwarded through FUPool.
+
+    ADR 0025 rationale: instead of holding an instruction object reference
+    (which may be removed), ReadOperand reads necessary info and passes it
+    to FU/LSQ. WBInfo travels with the completion bundle.
+
+    Fields:
+        dest_phys_reg:   array of physical register flat indices
+                         (MaxDestRegs entries). Valid entries determined by
+                         FUCompleteBundle.dest_count.
+        flags:           instruction flags (is_atomic, is_store, etc.)
+        csr_num:         CSR address (valid when csr_write_valid=True)
+        csr_write_valid: True if this instruction writes a CSR
+    """
+    dest_phys_reg: List[int] = field(
+        default_factory=lambda: [0, 0]  # MaxDestRegs
+    )
+    flags: int = 0
+    csr_num: int = 0
+    csr_write_valid: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "dest_phys_reg": list(self.dest_phys_reg),
+            "flags": int(self.flags),
+            "csr_num": int(self.csr_num),
+            "csr_write_valid": bool(self.csr_write_valid),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "WBInfo":
+        return cls(
+            dest_phys_reg=list(d.get("dest_phys_reg", [0, 0])),
+            flags=d.get("flags", 0),
+            csr_num=d.get("csr_num", 0),
+            csr_write_valid=d.get("csr_write_valid", False),
+        )
+
+
+@dataclass
 class FUCompleteBundle:
     """FUPool → WriteBack completion bundle (Spec §1.2, ADR 0009/0014).
 
@@ -60,7 +104,8 @@ class FUCompleteBundle:
 
     Fields:
         valid:            completion valid (FU finished compute).
-        seqnum:           SeqNum of completing instruction (CAM key).
+        seqnum:           SeqNum of completing instruction.
+        tid:              Thread ID (ADR 0025 — for per-thread counter decrement).
         squashed:         squashed-bypass flag (pyisa ADR 0002). When True,
                           WriteBack skips PhysRegFile write but still calls
                           wakeDependents.
@@ -73,12 +118,19 @@ class FUCompleteBundle:
         branch_mispredict: FUPool computed mispredict (actual vs. predicted).
         actual_target:    resolved branch/jump target PC (= Result.new_npc).
         inst_list_idx:    instList entry index (for fu_or_lsq_done_idx to IQ).
+        decr_wb_outstanding: ADR 0025 — bit to decrement IQ wbOutstanding counter.
+                          Set by FUPool at completion (op_latency > 1); LSQ and
+                          direct_complete always set 0.
+        wbinfo:           ADR 0025 — WBInfo sub-bundle carrying dest_phys_reg,
+                          flags, csr_num, csr_write_valid. Populated by
+                          ReadOperand at dispatch, forwarded through FUPool.
 
     Don't-care when squashed=True: result_data, eff_addr, fault_*, branch_*,
     actual_target (WriteBack skips these for squashed completions).
     """
     valid: bool = False
     seqnum: int = 0
+    tid: int = 0
     squashed: bool = False
     result_data: List[FUDestResult] = field(
         default_factory=lambda: [FUDestResult() for _ in range(2)]  # MaxDestRegs
@@ -91,11 +143,14 @@ class FUCompleteBundle:
     branch_mispredict: bool = False
     actual_target: int = 0
     inst_list_idx: int = 0
+    decr_wb_outstanding: bool = False
+    wbinfo: "WBInfo" = field(default_factory=WBInfo)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "valid": bool(self.valid),
             "seqnum": int(self.seqnum),
+            "tid": int(self.tid),
             "squashed": bool(self.squashed),
             "result_data": [r.to_dict() for r in self.result_data],
             "dest_count": int(self.dest_count),
@@ -106,6 +161,8 @@ class FUCompleteBundle:
             "branch_mispredict": bool(self.branch_mispredict),
             "actual_target": int(self.actual_target),
             "inst_list_idx": int(self.inst_list_idx),
+            "decr_wb_outstanding": bool(self.decr_wb_outstanding),
+            "wbinfo": self.wbinfo.to_dict(),
         }
 
     @classmethod
@@ -113,6 +170,7 @@ class FUCompleteBundle:
         return cls(
             valid=d.get("valid", False),
             seqnum=d.get("seqnum", 0),
+            tid=d.get("tid", 0),
             squashed=d.get("squashed", False),
             result_data=[
                 FUDestResult.from_dict(r)
@@ -126,7 +184,92 @@ class FUCompleteBundle:
             branch_mispredict=d.get("branch_mispredict", False),
             actual_target=d.get("actual_target", 0),
             inst_list_idx=d.get("inst_list_idx", 0),
+            decr_wb_outstanding=d.get("decr_wb_outstanding", False),
+            wbinfo=WBInfo.from_dict(d.get("wbinfo", {})),
         )
+
+
+@dataclass
+class LSQExecuteRespBundle:
+    """LSQ → WriteBack execution response (Spec §1.2, ADR 0007/0025).
+
+    Carries load/store/AMO/SC execution results from the LSQ. Loads are
+    async (D-Cache response latency); stores/AMO are combinational at
+    execute; SC failure schedules a deferred WritebackEvent.
+
+    WriteBack converts this to FUCompleteBundle format and processes it
+    through the same up_process path. The result field maps to
+    result_data[0] for loads/AMOs/SCs (dest_count=1); stores have
+    dest_count=0 (no register write).
+
+    Fields:
+        valid:      execute response valid
+        seqnum:     SeqNum of completing memory instruction
+        tid:        Thread ID (ADR 0025 — for per-thread counter decrement)
+        result:     Load data / AMO old value / SC result bit (1=success)
+        fault:      Fault encountered (0 = NoFault)
+        is_sc:      1 = store-conditional result (routes to SC datapath)
+        is_async:   1 = async (load D-Cache resp / SC failure)
+        squashed:   squashed-bypass flag
+        dest_count: 1 for load/AMO/SC, 0 for store
+        wbinfo:     ADR 0025 — WBInfo sub-bundle (dest_phys_reg, flags, etc.)
+    """
+    valid: bool = False
+    seqnum: int = 0
+    tid: int = 0
+    result: int = 0
+    fault: int = 0
+    is_sc: bool = False
+    is_async: bool = False
+    squashed: bool = False
+    dest_count: int = 0
+    wbinfo: "WBInfo" = field(default_factory=WBInfo)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "valid": bool(self.valid),
+            "seqnum": int(self.seqnum),
+            "tid": int(self.tid),
+            "result": int(self.result),
+            "fault": int(self.fault),
+            "is_sc": bool(self.is_sc),
+            "is_async": bool(self.is_async),
+            "squashed": bool(self.squashed),
+            "dest_count": int(self.dest_count),
+            "wbinfo": self.wbinfo.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "LSQExecuteRespBundle":
+        return cls(
+            valid=d.get("valid", False),
+            seqnum=d.get("seqnum", 0),
+            tid=d.get("tid", 0),
+            result=d.get("result", 0),
+            fault=d.get("fault", 0),
+            is_sc=d.get("is_sc", False),
+            is_async=d.get("is_async", False),
+            squashed=d.get("squashed", False),
+            dest_count=d.get("dest_count", 0),
+            wbinfo=WBInfo.from_dict(d.get("wbinfo", {})),
+        )
+
+    def to_fu_complete_bundle(self) -> "FUCompleteBundle":
+        """Convert to FUCompleteBundle for unified processing in up_process."""
+        bundle = FUCompleteBundle(
+            valid=self.valid,
+            seqnum=self.seqnum,
+            tid=self.tid,
+            squashed=self.squashed,
+            dest_count=self.dest_count,
+            fault_detect=(self.fault != 0),
+            fault_type=self.fault,
+            wbinfo=self.wbinfo,
+            decr_wb_outstanding=False,  # LSQ always sets 0 per spec
+        )
+        if self.dest_count > 0:
+            bundle.result_data[0] = FUDestResult(valid=True, data=self.result)
+        return bundle
 
 
 @dataclass

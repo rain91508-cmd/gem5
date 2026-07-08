@@ -23,7 +23,11 @@ from typing import (
     Any,
     Dict,
     List,
+    TYPE_CHECKING,
 )
+
+if TYPE_CHECKING:
+    from .fu_complete_ifc import WBInfo
 
 
 @dataclass
@@ -65,6 +69,16 @@ class FUOperandReq:
     fu_idx: int = 0
     squashed: bool = False
     inst_list_idx: int = 0
+    # ADR 0025 — WBInfo sub-bundle populated by ReadOperand at dispatch time.
+    # Forwarded through FUPool to WriteBack on the completion bundle.
+    wbinfo: "WBInfo" = None  # set by ReadOperand at dispatch (lazy import below)
+
+    def __post_init__(self):
+        # Lazy import to avoid circular dependency (fu_complete_ifc imports
+        # nothing from this module; this module references WBInfo).
+        if self.wbinfo is None:
+            from .fu_complete_ifc import WBInfo
+            self.wbinfo = WBInfo()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -77,4 +91,5 @@ class FUOperandReq:
             "fu_idx": int(self.fu_idx),
             "squashed": bool(self.squashed),
             "inst_list_idx": int(self.inst_list_idx),
+            "wbinfo": self.wbinfo.to_dict() if self.wbinfo is not None else {},
         }

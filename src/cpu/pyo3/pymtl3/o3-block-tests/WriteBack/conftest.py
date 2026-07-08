@@ -33,4 +33,29 @@ def make_write_back(**kwargs):
     dut = WriteBackCL(**defaults)
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
+    # Mock CallerIfcCL outputs (no downstream connected in unit tests).
+    # Per Pitfall 4: CallerIfcCL uses .method = mock (replaces CallerPort).
+    dut.wb_wake_seqnum.method = lambda seqnum: None
+    # ADR 0010: rf_write is per-class per-port 2D list.
+    for cls_ports in dut.rf_write:
+        for port in cls_ports:
+            port.method = lambda payload: None
+    dut.sb_setReg.method = lambda idx: None
+    dut.wb_mispredict.method = lambda info: None
+    dut.wb_fault.method = lambda info: None
+    dut.wb_rob_update.method = lambda info: None
     return dut
+
+
+def capture_rf_write(dut):
+    """Capture all rf_write calls (all classes, all ports) into a list.
+
+    ADR 0010: rf_write is a 2D list rf_write[cls][w]. This helper mocks
+    every port to append its payload to a single list, preserving FIFO
+    order within each cycle (crossbar processes slots in order).
+    """
+    calls = []
+    for cls_ports in dut.rf_write:
+        for p in cls_ports:
+            p.method = lambda payload: calls.append(payload)
+    return calls

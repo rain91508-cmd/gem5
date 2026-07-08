@@ -71,8 +71,23 @@ _Avoid_: "fu_complete goes to IQ directly" (gem5 model — rejected for CL)
 **Arrayed result interface**:
 FUPool's result output is arrayed: `fu_complete_result_data[MaxDestRegs]`, each with valid+data. Single-cycle writeback for all dests. Resolves multi-dest instructions (AMO, branch-with-link). pyisa execute returns a tuple/list of results.
 
-**In-flight tracking**:
-Per-instruction state (issued / executed / completed) owned by WriteBack (the sink/completion point). Producers (ReadOperand, FUPool, LSQ) signal issued/executed to WriteBack. IEW Control queries WriteBack for drain/squash status.
+**In-flight tracking (no-CAM)**:
+WriteBack is the sink/completion point for in-flight instructions, but does NOT own a per-instruction CAM table. Per-instruction metadata (dest_phys_reg, op_latency, branch info, fault info) is carried on the completion interface via the WBInfo bundle — extracted from the Instruction object by ReadOperand at Phase A, forwarded by FUPool/LSQ on fu_complete/lsq_execute_resp. WriteBack tracks only a per-thread in-flight count (state_in_flight_count[tid]) for drain detection; squash is detected at completion time by comparing seqnum against state_squash_boundary[tid]. Producers signal completion (with WBInfo) and issued (ro_inst_issued — counter increment only, carries {seqnum, tid}); short-circuit cases (pre-exec fault / predicate-false) use a separate direct_complete signal from ReadOperand. IEW Control queries WriteBack for drain status (counter == 0 && pending_wb_queue.empty()). Eliminates the 80-entry CAM described in WriteBack spec §2.1 — all 9 CAM purposes (match-to-dest, lifecycle, op_latency carry, branch metadata, fault forwarding, pinned_writes_remaining, squash handling, drain detection, writeback filter) are avoidable via interface enrichment + counter.
+_Avoid_: "in-flight CAM table", "per-instruction state in WriteBack", "CAM walk for drain detection", "CAM key = seqnum"
+
+### WriteBack/ReadOperand Debt Pay-Down (Grilling Session 2026-07-08)
+
+**WBInfo bundle (minimal)**:
+A structured data bundle carrying ONLY the decode-scope fields WriteBack needs that are NOT already on FUCompleteBundle: {tid, dest_phys_reg[MaxDestRegs], flags, csr_num, csr_write_valid}. Extracted from the Instruction object by ReadOperand at Phase A. Carried alongside the Instruction object on fu_operand/lsq_execute_req. FUPool latches WBInfo at compute-latch and forwards it on fu_complete alongside result_data; LSQ forwards WBInfo on lsq_execute_resp. WriteBack receives WBInfo on completions — no Instruction object dependency, no CAM lookup needed to recover dest_phys_reg. Fields NOT in WBInfo (already on FUCompleteBundle or eliminated): seqnum, dest_count, inst_list_idx (on FUCompleteBundle); op_latency (replaced by decr_wb_outstanding bit on each completion — computed by FUPool at completion as `op_latency > 1`; LSQ and direct_complete always set it to 0); initial_pinned (eliminated per ADR 0006 D6 single-cycle multi-dest writeback). direct_complete bundle carries WBInfo + {seqnum, dest_count, inst_list_idx, result_data, decr_wb_outstanding=0} since it bypasses FUCompleteBundle.
+_Avoid_: "Instruction object in WriteBack", "CAM lookup for dest_phys_reg", "re-read decode info at completion", "op_latency in WBInfo"
+
+**direct_complete (short-circuit completion)**:
+A CallerIfcCL from ReadOperand to WriteBack for instructions that short-circuit before Phase B compute: pre-execution faults (detected at operand read) and predicate-false instructions. Carries {seqnum, tid, result_data, WBInfo}. WriteBack processes it identically to fu_complete (writes PhysRegFile, sets Scoreboard, wakes IQ). Avoids sending these instructions through FUPool's compute pipeline. ro_inst_issued is still called (counter increment) so drain detection stays accurate.
+_Avoid_: "short-circuit goes through FUPool", "skip ro_inst_issued for short-circuit"
+
+**Pending WB queue (no-CAM, pop-time squash)**:
+Bounded FIFO queue (depth `WritebackWidth × 2`) decoupling completion arrival (write side) from Phase C processing (read side). Queue element = completion bundle (FUCompleteBundle/lsq_execute_resp/direct_complete + WBInfo + decr_wb_outstanding bit). Unified queue (all completion types in one FIFO). Squash handling: push ALL completions (including squashed); on `ic_squash` arrival, just update `state_squash_boundary[tid]` (O(1), NO queue walk); at pop time (Phase C), check `seqnum > state_squash_boundary[tid]` — if squashed, skip rf_write/sb_setReg but STILL call `wb_wake_seqnum` (wakeup chain). Deviates from spec §2.2/§3.7 which stores `isSquashed`/`squashed_from_fu` per entry and "clears entries" on ic_squash — the no-CAM design filters at pop, not clears at push. Conservative queue sizing absorbs squashed entries occupying slots until popped. Full → backpressure via `rdy()` deassert on CalleeIfcCL inputs.
+_Avoid_: "queue walk on ic_squash", "isSquashed field in queue element", "squashed_from_fu field", "clear entries at push time"
 
 ### Round-3 Terms
 

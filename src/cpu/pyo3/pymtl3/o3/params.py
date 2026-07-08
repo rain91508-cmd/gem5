@@ -40,6 +40,11 @@ class O3Params:
     FetchQueueDepth = 16
     DCACHE_HIT_CYCLES = 1
     IQ_WAKE_SELECT_CYCLES = 1
+    # Spec §6: RF_READ_LATENCY — PhysRegFile read latency: 0 (combinational)
+    # or 1 (registered). 0 = rf_read_data and handoff both in Execute cycle;
+    # 1 = rf_read_data at Execute+1, handoff at Execute+1 (operand_buf latches
+    # fromIQ[] at Execute via @update_ff).
+    RF_READ_LATENCY = 0
     FTQEntries = 8
     maxFTPerCycle = 4
     maxTakenPredPerCycle = 1
@@ -265,6 +270,11 @@ class O3Params:
     Cluster_Vector = 3
     Cluster_Mem = 4
     NumClusters = 5
+
+    # Spec §3.7: NoNeedFU sentinel — IQ allocates fu_idx = NoNeedFU (-1) for
+    # instructions that need no FU (No_OpClass / NOPs). ReadOperand
+    # short-circuits these directly to WriteBack's pending-WB path.
+    NoNeedFU = -1
 
     # --- OpClass constants (matching pyisa decoder output) ---
     # These are the opClass strings set on generated Instruction subclasses.
