@@ -9,23 +9,30 @@ from pymtl3 import *
 
 from .fu_pool_cl import FUPoolCL
 from .interfaces.iq_memdep_ifc import MemDepToIQResp
-from .mem_dep_unit_cl import MemDepUnitCL
 from .params import O3Params as P
+# ADR 0024 D2: MemDepUnitCL was deleted; StoreSet predictor logic moved to
+# StoreSetCL (LSQ-private).  IQ↔StoreSet wiring will be added in C3.
+# from .mem_dep_unit_cl import MemDepUnitCL  # deleted (ADR 0024 D2)
 
 
 class IQCL(Component):
     """Issue Queue Cycle-Level component.
 
     Buffers dispatched instructions, tracks operand readiness via the
-    scoreboard, manages memory dependencies through MemDepUnit, and
-    issues ready instructions to the functional units via FUPool.
+    scoreboard, and issues ready instructions to the functional units via
+    FUPool.  ADR 0024 D2: memory-dependency prediction (StoreSet) moved
+    from IQ-local MemDepUnitCL to LSQ-private StoreSetCL; IQ↔StoreSet
+    wiring is deferred to C3.
     """
 
     def construct(s, cfg_iq_size=P.IQSize, cfg_max_threads=P.MaxThreads):
         s.iq_size = cfg_iq_size
         s.max_threads = cfg_max_threads
 
-        s.mem_dep = MemDepUnitCL()
+        # ADR 0024 D2: MemDepUnitCL deleted; s.mem_dep removed.
+        # StoreSetCL (in LSQ) now owns the predictor.  C3 will wire
+        # IQ dispatch to LSQ.store_set.check_inst for predictions.
+        # s.mem_dep = MemDepUnitCL()  # deleted (ADR 0024 D2)
         s.fu_pool = FUPoolCL()
 
         def iq_dispatch_method(req):
@@ -80,7 +87,9 @@ class IQCL(Component):
         s.fu_req_out = CallerIfcCL(Type=None)  # @export
         s.mdu_req_out = CallerIfcCL(Type=None)  # @export
 
-        s.mem_dep.mdu_req //= s.mdu_req_out
+        # ADR 0024 D2: MemDepUnitCL deleted; s.mem_dep.mdu_req wiring removed.
+        # C3 will re-wire IQ to LSQ.store_set for StoreSet predictions.
+        # s.mem_dep.mdu_req //= s.mdu_req_out  # deleted (ADR 0024 D2)
         s.fu_pool.fu_req //= s.fu_req_out
 
         @update_ff

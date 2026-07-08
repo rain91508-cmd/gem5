@@ -11,9 +11,23 @@ The LQCoreCL is a sub-block of the LSQ responsible for load queue management, me
 
 ### 1.1 LSQ Parent → LQCore: Dispatch Insert (CalleeIfcCL)
 
+<!-- ADR 0024 — Decision 1: dispatch-time insert with combinational return -->
+
+| Method | Args | Returns | Description |
+|--------|------|---------|-------------|
+| `insert` | `seqnum: int, pc: int, tid: int, strictly_ordered=False` | `lq_idx: int` | Insert load at dispatch. Returns the allocated `lq_idx` COMBINATIONALLY (computed from current `state_lq_alloc[tid]` tail pointer); the actual tail increment is committed by `@update_ff` next cycle. No `phys_addr` (set to 0, `eff_addr_valid=False`). No `size`/`vaddr` (those arrive at execute time — see `execute` below). The returned `lq_idx` is stored in the DynInst by IEW and passed to `execute_load` at execute time. |
+
+> **ADR 0024 (Decision 1 — Dispatch-time LSQ allocation refined, 2026-07-07):** the prior execute-time signature `insert(seqnum, size, sq_head, pc=0, strictly_ordered=False)` is **superseded**. Allocation now happens at dispatch; the execute-time entry point is renamed to `execute` (below). The CL 5-Layer violation (CalleeIfcCL reads `state_lq_alloc[tid]`) is acceptable because `insert` only READS the tail pointer (does not write it) — the write still happens in `@update_ff`. Same-cycle double-insert is not a concern because dispatch is single-issue per thread. Matches gem5's DynInst.lqIdx pattern (the index is `tail` before increment). See "Dispatch-time LSQ allocation (refined)" in CONTEXT.md (LSQ Round 10).
+
+### 1.1a LSQ Parent → LQCore: Load Execute (CalleeIfcCL)
+
+<!-- ADR 0024 — Decision 1: execute-time method takes dispatch-allocated lq_idx -->
+
 | Method | Args | Description |
 |--------|------|-------------|
-| `insert` | `seqnum: int, size: int, sq_head: int, pc=0, strictly_ordered=False` | Insert load at dispatch. No phys_addr (set to 0, `eff_addr_valid=False`). |
+| `execute` | `lq_idx: int, vaddr: int, size: int, tid: int, is_lr=False, inst_list_idx: int=0, squashed: bool=False` | Trigger DTLB/D-Cache access for the load at dispatch-allocated `lq_idx`. Captures `vaddr`, `size`, `inst_list_idx`, `is_lr` into the entry. Does NOT allocate (allocation happened at dispatch `insert`). `squashed=True` short-circuits to completion (see §3.12). Renamed from the prior execute-time `insert(seqnum, size, ...)` per ADR 0024 Decision 1. |
+
+> **ADR 0024 (Decision 1):** the execute-time signature is `execute_load(lq_idx, vaddr, size, tid, is_lr=False, inst_list_idx=0, squashed=False)` at the parent level; the LQCoreCL sub-block method is `execute` (above). `inst_list_idx` is persisted on the LQ entry (§2) so `fu_or_lsq_done_idx` can be fired at every load completion (gap C5). `squashed` carries the lazy-squash flag from the IQ issue path (gap C6).
 
 ### 1.2 LSQ Parent → LQCore: Set Physical Address (CalleeIfcCL)
 
@@ -89,13 +103,23 @@ The LQCoreCL is a sub-block of the LSQ responsible for load queue management, me
 
 > **ADR 0021 update (2026-07-06, C3):** NEW method (combinational read of `state_*`). Drives the TLBI sync barrier — parent's `@update_once` asserts `tlbi_sync_comp(tid)` CallerIfcCL to the TLBI controller when both sub-blocks report no stale entries. Until then, the TLBI controller holds the TLBI operation pending.
 
+### 1.13 SQStoreCL → LQCore: Dependent-loads Update (CalleeIfcCL)
+
+<!-- ADR 0024 — Decision 3 / Round 10 refined: dependent-loads un-stall -->
+
+| Method | Args | Description |
+|--------|------|-------------|
+| `dependents_update` | `sq_idx: int, dependents: Bits[LQSize]` | Receive the `dependents` bit-vector broadcast from SQStoreCL (§1.13 of [SQStoreCL_SubBlock_Spec.md](SQStoreCL_SubBlock_Spec.md)) when an SQ entry's FSM reaches `executed` (data + PA valid). LQCoreCL AND-matches each LQ index against the `dependents` vector; each LQ entry with its bit set decrements its `pending_producers` counter. When `pending_producers` reaches 0 (and `regs_ready` from first-issue), the LQ entry un-stalls and triggers DTLB. The LQ entry reuses the existing `stalled` field (shared with partial-forwarding stall). See §3.6. |
+
+> **ADR 0024 (Decision 3 — Dependent-loads broadcast refined, 2026-07-07):** this CalleeIfcCL is the LQ-side half of the dependent-loads mechanism (the SQ-side half is SQStoreCL `dependents_broadcast` CallerIfcCL). The AND-match is O(1) per LQ entry (parallel bit test, no sequential list iteration). Replaces the deprecated MDU `dependInsts[idx][]` list. Multi-producer: an LQ entry's bit may be set in multiple SQ entries' `dependents`; `pending_producers` tracks how many are still in-flight. See "Dependent-loads broadcast (refined)" in CONTEXT.md (LSQ Round 10).
+
 ---
 
 ## 2. Internal State
 
 | Variable | Type | Description |
 |----------|------|-------------|
-| `state_lq[idx]` | dict | LQ entry: `{valid, seqnum, vaddr, phys_addr, size, eff_addr_valid, completed, sq_head, data, pc, strictly_ordered, possible_load_violation, split, fsm, predicted_producer_seqnum, pending_producers, stalled, stalling_store_seq, pending_resp, resp_data, has_stale_translation, frag0_data, frag0_fault, frag0_received, frag1_data, frag1_fault, frag1_received, sqIt}` |
+| `state_lq[idx]` | dict | LQ entry: `{valid, seqnum, vaddr, phys_addr, size, eff_addr_valid, completed, sq_head, data, pc, strictly_ordered, possible_load_violation, split, fsm, predicted_producer_seqnum, pending_producers, stalled, stalling_store_seq, pending_resp, resp_data, has_stale_translation, frag0_data, frag0_fault, frag0_received, frag1_data, frag1_fault, frag1_received, sqIt, is_atomic, inst_list_idx, squashed}` |
 | `state_lq_head` | int | Oldest load (commit pointer) |
 | `state_lq_tail` | int | Next free slot (insert pointer) |
 | `state_lq_count` | int | Number of valid entries |
@@ -138,6 +162,14 @@ The LQCoreCL is a sub-block of the LSQ responsible for load queue management, me
 >
 > **`has_stale_translation` lifecycle (C3):** set by `tlbi_inv` `@update_ff` (§3.8) on entries where the stale filter passes (`eff_addr_valid=1 && !completed=1`); cleared by the D-Cache response handler (§3.11) when the full re-execution completes (DTLB → D-Cache → clear). Matches gem5's `_hasStaleTranslation = false` in `recvTimingResp` ([lsq.cc:1174](file:///home/cp/gem5/src/cpu/o3/lsq.cc#L1174)). The `has_stale(tid)` method (§1.12) reads this field combinationally to drive the parent's `tlbi_sync_comp` aggregation.
 
+> **ADR 0024 update (2026-07-07):** the following new fields are added to the LQ entry struct (gap report resolution — Decisions 1, 3 + gaps C5, C6):
+>
+> | Field | Width | Description |
+> |-------|-------|-------------|
+> | `is_atomic` | 1 | <!-- ADR 0024 --> AMO/atomic flag (Decision 3 — AMO as LQ+SQ pair). Set at dispatch `insert` for AMO loads (AMOADD, AMOSWAP, LR/SC, etc.). An LQ entry with `is_atomic=True` SKIPS the SQ forwarding CAM (§3.2) — the AMO load must read the OLD value from the D-Cache, NOT the new value forwarded from its own paired SQ entry. The paired SQ entry's `non_spec` flag gates execution until commit (atomicity). See "AMO as LQ+SQ pair" in CONTEXT.md (LSQ Round 10). |
+> | `inst_list_idx` | InstListIdxWidth | <!-- ADR 0024 --> instList entry index of this load (gap C5). Carried from the execute-time `execute(lq_idx, ..., inst_list_idx)` call (§1.1a) and persisted on the entry so `fu_or_lsq_done_idx(inst_list_idx)` can be fired at EVERY load completion (forwarded, D-Cache-responded, split-merge, squashed-bypass). Without this, the IQ's instList leaks memory-instruction entries. See "fu_or_lsq_done_idx at every completion" in CONTEXT.md (LSQ Round 10). |
+> | `squashed` | 1 | <!-- ADR 0024 --> Lazy-squash flag (gap C6). Carried from the execute-time `execute(..., squashed=True)` call. When set, the load short-circuits to completion: skip DTLB/CAM/D-Cache, send `lsq_execute_resp(squashed=True)` + `fu_or_lsq_done_idx(inst_list_idx)`. See §3.12. |
+
 ### LQ Entry FSM
 
 `idle → translated → waiting_resp → complete` (single-fragment)
@@ -157,19 +189,39 @@ The LQCoreCL is a sub-block of the LSQ responsible for load queue management, me
 
 ## 3. Functionalities
 
-### 3.1 `insert(seqnum, size, sq_head, pc, strictly_ordered)` — Dispatch Insert
+### 3.1 `insert(seqnum, pc, tid, strictly_ordered)` — Dispatch Insert
 
-1. Allocate entry at `state_lq_tail`
-2. Set `valid=True, seqnum, size, sq_head, pc, strictly_ordered`. `phys_addr=0, eff_addr_valid=False, fsm=idle`
-3. Advance `state_lq_tail`
+<!-- ADR 0024 — Decision 1: dispatch-time insert with combinational return -->
+
+1. Compute `lq_idx` combinationally from the current `state_lq_alloc[tid]` tail pointer (the index is `tail` before increment — matches gem5's DynInst.lqIdx pattern).
+2. Return `lq_idx` to the caller (IEW stores it in the DynInst for use at execute time).
+3. `@update_ff` commits the allocation next cycle: set `valid=True, seqnum, pc, tid, strictly_ordered`. `phys_addr=0, eff_addr_valid=False, fsm=idle`, `size=0, vaddr=0` (filled at execute). Advance `state_lq_alloc[tid]` tail.
+4. StoreSet prediction happens in the parent (LSQParentCL queries StoreSetCL `check_inst(pc)`); if a producer store is predicted, the parent sets bit `lq_idx` in the producer SQ entry's `dependents` vector and increments this entry's `pending_producers` (§3.6). For AMO loads, the parent sets `is_atomic=True` (§3.2).
+
+> **ADR 0024 (Decision 1):** `insert` does NOT take `size`/`vaddr`/`sq_head` — those arrive at execute time via `execute` (below). The prior signature `insert(seqnum, size, sq_head, pc, strictly_ordered)` is superseded. See "Dispatch-time LSQ allocation (refined)" in CONTEXT.md (LSQ Round 10).
+
+### 3.1a `execute(lq_idx, vaddr, size, tid, is_lr, inst_list_idx, squashed)` — Load Execute (ADR 0024 Decision 1)
+
+<!-- ADR 0024 — Decision 1: execute-time method takes dispatch-allocated lq_idx -->
+
+1. Look up the entry at the dispatch-allocated `lq_idx` (no allocation — happened at `insert`).
+2. Capture `vaddr, size, inst_list_idx, is_lr` into the entry (§2 schema). Set `squashed` flag if passed.
+3. If `squashed=True`: short-circuit to completion (§3.12) — skip DTLB/CAM/D-Cache, send `lsq_execute_resp(squashed=True)` + `fu_or_lsq_done_idx(inst_list_idx)`.
+4. Otherwise: trigger DTLB translation request (via parent `parent_translate_req` or sub-block `translate_req` on TLBI re-translation). On DTLB response, `set_phys_addr` (§3.2) runs the forward/violation/D-Cache continuation.
+
+> **ADR 0024 (Decision 1):** the execute-time method is renamed from the prior `insert(seqnum, size, ...)` to `execute`. It takes the dispatch-allocated `lq_idx` (echoed from the DynInst) and skips allocation. `inst_list_idx` is persisted (§2) so `fu_or_lsq_done_idx` can fire at every completion (gap C5). `squashed` carries the lazy-squash flag (gap C6).
 
 ### 3.2 `set_phys_addr(idx, phys_addr)` — DTLB Translation Complete
 
 1. Set `state_lq[idx].phys_addr = phys_addr, eff_addr_valid=True, fsm=translated`
-2. Continuation: call `forward_query` to SQStoreCL
+2. Continuation: call `forward_query` to SQStoreCL — **EXCEPT** when `state_lq[idx].is_atomic=True` (see ADR 0024 note below)
 3. If forward hit: set `data, completed=True`, send `lsq_execute_resp`
 4. If forward miss: send `dcache_req` to D-Cache
 5. If forward partial: stall (retry next cycle)
+
+> **ADR 0024 (Decision 3 — AMO as LQ+SQ pair, 2026-07-07):** LQ entries with `is_atomic=True` SKIP the SQ forwarding CAM (`forward_query` is not called in step 2). An AMO instruction allocates BOTH an LQ entry (for the read/old value) AND an SQ entry (for the write/new value) at dispatch. The AMO load must read the OLD value from the D-Cache — if it forwarded from its own paired SQ entry, it would read the NEW value (correctness violation). The `is_atomic` flag is checked in the `set_phys_addr` continuation (and in `up_once_load_translated` Stage B, §3.10) before issuing `forward_query`; when set, the load proceeds directly to Stage C (D-Cache request) with the PA. The paired SQ entry's `non_spec` flag gates the store write until commit (atomicity). No dual-response mechanism needed — two separate entries, two separate responses. See "AMO as LQ+SQ pair" in CONTEXT.md (LSQ Round 10).
+>
+> <!-- ADR 0024 --> Multi-core atomicity is a known limitation (requires D-Cache AMO support for true atomicity; the LSQ TSO ordering provides single-core correctness).
 
 ### 3.3 `violation_check(store_pa, store_size, lq_head, store_seq, store_pc)` — Violation Detection
 
@@ -187,12 +239,19 @@ The LQCoreCL is a sub-block of the LSQ responsible for load queue management, me
 
 1. Set `state_lq[tag].data = data, completed = True`
 2. Send `lsq_execute_resp(seqnum, data, fault)` to WriteBack
+3. <!-- ADR 0024 --> Send `fu_or_lsq_done_idx(inst_list_idx)` to IQ (gap C5) — releases the instList entry. `inst_list_idx` is read from `state_lq[tag].inst_list_idx` (§2), persisted at execute time (§1.1a).
 
-### 3.6 Un-stall logic (ADR 0020 — dependent-loads)
+> **ADR 0024 (gap C5 — fu_or_lsq_done_idx at every completion, 2026-07-07):** the LSQ MUST call `fu_or_lsq_done_idx(inst_list_idx)` after EVERY memory access completion — forwarded loads, D-Cache responses, store execute, AMO execute, split-load merges, predicated-false, and squashed-bypass. The `inst_list_idx` is carried from the execute-time request (stored on the LQ entry, §2). Without this, the IQ's instList leaks memory-instruction entries (Commit no longer walks instList). See "fu_or_lsq_done_idx at every completion" in CONTEXT.md (LSQ Round 10).
+
+### 3.6 Un-stall logic (ADR 0020 — dependent-loads, refined ADR 0024)
+
+<!-- ADR 0024 — Decision 3 / Round 10 refined: dependent-loads un-stall via dependents_update CalleeIfcCL -->
 
 > **ADR 0020 update (2026-07-06):** NEW functionality. On receiving a `dependents` bit-vector broadcast from SQStoreCL (when an SQ entry reaches the `executed` state — data + PA valid), LQCoreCL un-stalls predicted-dependent loads. This is the LQ-side counterpart of [SQStoreCL_SubBlock_Spec.md](SQStoreCL_SubBlock_Spec.md) §3.8 "Dependent-loads broadcast". See LSQ_Block_Spec.md §1.12 and "Dependent-loads bit vector" in CONTEXT.md (LSQ Round 8).
 
-**Trigger:** `dependents` broadcast from SQStoreCL (CalleeIfcCL or internal cross-component call), carrying `(sq_idx, dependents_bitvector)`.
+> **ADR 0024 update (2026-07-07 — Decision 3, Round 10 refined):** the broadcast is received via the `dependents_update(sq_idx, dependents)` CalleeIfcCL (§1.13) — the LQ-side counterpart of SQStoreCL's `dependents_broadcast` CallerIfcCL (SQStoreCL §1.13). The `dependents` argument is a `Bits[LQSize]` vector in the **global LQ index space**. LQCoreCL AND-matches each LQ index against the vector; each LQ entry with its bit set decrements its `pending_producers` counter. When `pending_producers` reaches 0 (and `regs_ready` from first-issue), the LQ entry un-stalls and **triggers DTLB**. The LQ entry reuses the existing `stalled` field (shared with partial-forwarding stall). See "Dependent-loads broadcast (refined)" in CONTEXT.md (LSQ Round 10).
+
+**Trigger:** `dependents_update(sq_idx, dependents)` CalleeIfcCL called by SQStoreCL (§1.13), carrying `(sq_idx, dependents_bitvector)`.
 
 **Pseudo-code:**
 ```
@@ -480,6 +539,8 @@ def up_once_dcache_resp_merge():
                 next_lq_fsm[lq_idx]       = Complete
                 execute_resp(state_lq[lq_idx].seqnum, tid, is_load=1,
                              fault, result=data, forwarding_valid=0)
+                # <!-- ADR 0024 (gap C5) --> release instList entry alongside execute_resp
+                fu_or_lsq_done_idx(state_lq[lq_idx].inst_list_idx)
                 # ADR 0021 (C3): clear stale flag if set (full re-execution complete)
                 if state_lq[lq_idx].has_stale_translation:
                     next_lq_has_stale_translation[lq_idx] = 0
@@ -509,6 +570,8 @@ def up_once_dcache_resp_merge():
             next_lq_frag1_received[lq_idx] = 0
             execute_resp(state_lq[lq_idx].seqnum, tid, is_load=1,
                          merged_fault, result=merged_data, forwarding_valid=0)
+            # <!-- ADR 0024 (gap C5) --> release instList entry alongside execute_resp
+            fu_or_lsq_done_idx(state_lq[lq_idx].inst_list_idx)
             # ADR 0021 (C3): clear stale flag if set (full re-execution complete)
             if state_lq[lq_idx].has_stale_translation:
                 next_lq_has_stale_translation[lq_idx] = 0
@@ -521,17 +584,37 @@ def up_once_dcache_resp_merge():
 - **Stale flag clearance** — when the merged response is delivered, clear `has_stale_translation` if set (the full re-execution: DTLB → D-Cache → clear is complete). This is the only site that clears the stale flag (matches gem5's `_hasStaleTranslation = false` in `recvTimingResp`, [lsq.cc:1174](file:///home/cp/gem5/src/cpu/o3/lsq.cc#L1174)).
 - **Reset fragment flags** — after merge, reset `frag0_received` / `frag1_received` to 0 so a subsequent snoop ReExec (§3.7) can re-issue and re-merge cleanly.
 
+### 3.12 Squashed-bypass path (ADR 0024 — gap C6)
+
+<!-- ADR 0024 — gap C6: squashed-bypass for loads -->
+
+> **ADR 0024 (gap C6 — Squashed-bypass path, 2026-07-07):** when the IQ issues a load with `squashed=True` (detected at issue time per lazy squash — pyisa ADR 0002), the LSQ skips ALL memory access (DTLB, CAM, D-Cache, AMO RMW, LR/SC) and short-circuits to completion. The `squashed` flag is carried on the execute-time `execute(lq_idx, ..., squashed=True)` interface (§1.1a) and persisted on the LQ entry (§2). See "Squashed-bypass path" in CONTEXT.md (LSQ Round 10).
+
+**Trigger:** `execute(lq_idx, ..., squashed=True)` — the `squashed` arg is True.
+
+**Flow:**
+1. Set `state_lq[lq_idx].squashed = True` (§2).
+2. Skip DTLB translation, SQ CAM `forward_query`, D-Cache request.
+3. Send `lsq_execute_resp(seqnum, data=0, fault=0, squashed=True)` to WriteBack (WriteBack skips PhysRegFile write + Scoreboard + IEWControl signaling, but still calls `wakeDependents` to propagate wakeup — matches the architectural invariant "squashed instructions still wake dependents to avoid deadlock").
+4. Send `fu_or_lsq_done_idx(inst_list_idx)` to IQ (releases the instList entry — without this the instList leaks; gap C5).
+5. Mark the LQ entry for early release (it does not go through the normal commit path).
+
+> **Note:** the LQ entry allocated at dispatch is NOT walked back on squash — the lazy-squash model leaves it in place; the squashed-bypass path simply completes it without side effects. `fu_or_lsq_done_idx` MUST be called (gap C5) so the IQ releases the instList entry — squashed completions are not exempt. See "fu_or_lsq_done_idx at every completion" in CONTEXT.md (LSQ Round 10).
+
 ---
 
 ## 4. Timing
 
 | Operation | Latency |
 |-----------|---------|
-| `insert` | 1 cycle (dispatch) |
-| `set_phys_addr` | 1 cycle (DTLB response) + forwarding CAM (combinational) |
+| `insert` | 1 cycle (dispatch) — <!-- ADR 0024 --> returns `lq_idx` combinationally; tail increment committed `@update_ff` |
+| `execute` | 1 cycle (execute-time; <!-- ADR 0024 --> captures vaddr/size/inst_list_idx, triggers DTLB) |
+| `set_phys_addr` | 1 cycle (DTLB response) + forwarding CAM (combinational; <!-- ADR 0024 --> skipped when `is_atomic=True`) |
 | `violation_check` | Combinational (same cycle as store execute) |
 | `dcache_resp` | 1 cycle (D-Cache response) |
 | `dependents_unstall` | Combinational (same cycle as SQ `executed` broadcast) |
+| `dependents_update` (ADR 0024 D3) | Combinational (`dependents_update` CalleeIfcCL AND-match + `pending_producers` decrement; un-stall triggers DTLB) |
+| squashed-bypass load completion (ADR 0024 C6) | Combinational (short-circuit `execute_resp` + `fu_or_lsq_done_idx`; no DTLB/D-Cache) |
 | `tlbi_inv` (stale mark) | 1 cycle (`@update_ff` consumes `pending_tlbi_inv[tid]`) — ADR 0021 C3 |
 | `up_once_tlbi_stale_scan` (re-translation issue) | Combinational (same cycle as scan; DTLB resp async) — ADR 0021 C3 |
 | `has_stale(tid)` (sync barrier poll) | Combinational (read of `state_*`) — ADR 0021 C3 |

@@ -227,3 +227,41 @@ _Avoid_: "cache-line split in LSQ", "per-fragment forwarding", "split load forwa
 **Bit-field tag scheme**:
 LSQ D-Cache and DTLB response tags use a bit-field encoding (supersedes the prior additive offset scheme). Tag layout: `[is_sq:1][is_frag1:1][idx:N]` where `N = ceil(log2(max(LQSize, SQSize)))`. For the default config (LQSize=SQSize=32, N=5): LQ frag0 = `0b00_XXXXX` (0-31), LQ frag1 = `0b01_XXXXX` (32-63), SQ frag0 = `0b10_XXXXX` (64-95), SQ frag1 = `0b11_XXXXX` (96-127). Total tag space = `4 * max(LQSize, SQSize)` = 128. Decoding: `idx = tag & ((1<<N)-1)`, `is_frag1 = (tag >> N) & 1`, `is_sq = (tag >> (N+1)) & 1`. Applied uniformly to DTLB `translate_req`/`translate_result` and D-Cache `dcache_load_pa_req`/`dcache_store_pa_req`/`dcache_resp`. Cleaner than the prior additive scheme (`frag0 = idx`, `frag1 = idx + LQSize + SQSize`, `SQ frag0 = idx + LQSize`, `SQ frag1 = idx + LQSize + LQSize + SQSize`) because routing is pure bit extraction, no arithmetic. Requires LQSize and SQSize to be powers of two (already true: both are 32).
 _Avoid_: "additive tag offset", "frag1_tag = idx + LQSize + SQSize"
+
+### LSQ Round 10 (Grilling Session 2026-07-07 — Gap Report Resolution)
+
+**Dispatch-time LSQ allocation (refined)**:
+LQ/SQ entries are allocated at dispatch via `insert_load(seqnum, tid, pc, strictly_ordered=False)` / `insert_store(seqnum, tid, pc, is_atomic=False, is_sc=False, mem_size=0)` CalleeIfcCL methods on LSQParentCL. These methods return the allocated `lq_idx`/`sq_idx` COMBINATIONALLY (computed from current `state_lq_alloc[tid]`/`state_sq_alloc[tid]` tail pointer); the actual tail increment is committed by `@update_ff`. The returned index is stored in the DynInst by IEW and passed to `execute_load`/`execute_store` at execute time. Execute-time methods take `lq_idx`/`sq_idx` and skip allocation — they only trigger DTLB/D-Cache access. The execute-time signature is `execute_load(lq_idx, vaddr, size, tid, is_lr=False, inst_list_idx=0, squashed=False)` and `execute_store(sq_idx, vaddr, size, data, tid, inst_list_idx=0, squashed=False)`.
+_Avoid_: "execute_load allocates the entry", "insert_load returns void", "inst_list_idx at dispatch time"
+
+**StoreSetCL (4th LSQ sub-block)**:
+StoreSetCL is created as a new file `store_set_cl.py` containing ONLY the SSIT/LFST/storeList/clear-counter predictor logic (extracted from the deprecated MemDepUnitCL). The old `mem_dep_unit_cl.py` is deleted entirely — its memDeps/dependInsts/instsToReplay/pendingWakeups/iq_wakeup logic is removed (ADR 0020: LSQ owns re-execution), and its non-spec/barrier logic moves to LSQParentCL. StoreSetCL is LSQ-private (no external consumers), queried at dispatch-time `insert_load`/`insert_store` via combinational `check_inst(pc) → (valid, producer_seqnum)`, trained directly by LQCoreCL on violation, squashed internally on LSQ squash.
+_Avoid_: "MDU as separate block", "StoreSetCL outside LSQ", "keep mem_dep_unit_cl.py"
+
+**Dependent-loads broadcast (refined)**:
+Each SQ entry carries a `dependents` bit vector of width `LQSize` (global LQ index space). At dispatch-time `insert_load`, if StoreSetCL predicts a producer store, the LSQ sets bit `lq_idx` in the producer SQ entry's `dependents`. When the SQ entry's FSM reaches `executed` (data+PA valid), SQStoreCL broadcasts its `dependents` bit vector via a CallerIfcCL to LQCoreCL. Each LQ entry with its bit set decrements its `pending_producers` counter; when `pending_producers` reaches 0, the LQ entry un-stalls and triggers DTLB. The LQ entry reuses the existing `stalled` field (shared with partial-forwarding stall). Multi-producer: LQ entry's bit set in multiple SQ entries; `pending_producers` counter tracks how many are still in-flight.
+_Avoid_: "LQ polls SQ", "dependents list", "seqnum-based dependent lookup"
+
+**LSQ-owned non-speculative handling (refined)**:
+Full non-speculative handling in LSQParentCL: (1) `nonSpecInstReady(seqnum)` CalleeIfcCL — Commit signals an atomic/acquire/release is ready; LSQ clears `non_spec` stall on SQ entry. (2) `fence_complete(seqnum)` CalleeIfcCL — Commit signals a FENCE has reached commit; LSQ removes seqnum from `loadBarrierSNs`/`storeBarrierSNs` CAMs. (3) FENCE does NOT allocate an LQ/SQ entry — tracked only in barrier SN sets. (4) SQ entry carries `non_spec=True` flag for atomics/acquire/release. (5) Barrier SN sets gate younger memory ops behind FENCE. FENCE predecessor/successor sets decoded from `fence_pred`/`fence_succ` fields.
+_Avoid_: "IQ→MDU nonSpecInstReady", "FENCE as LQ/SQ entry", "non-spec tracked in IQ"
+
+**Squashed-bypass path**:
+When the IQ issues a memory instruction with `squashed=True` (detected at issue time per lazy squash), the LSQ skips ALL memory access (DTLB, CAM, D-Cache, AMO RMW, LR/SC) and short-circuits to completion: sends `execute_resp(squashed=True)` to WriteBack and `fu_or_lsq_done_idx(inst_list_idx)` to IQ. The `squashed` flag is carried on the execute-time interface. This keeps the wakeup chain alive and prevents instList leaks (pyisa ADR 0002).
+_Avoid_: "squashed memory inst goes through DTLB", "skip fu_or_lsq_done_idx for squashed"
+
+**fu_or_lsq_done_idx at every completion**:
+The LSQ calls `fu_or_lsq_done_idx(inst_list_idx)` after EVERY memory access completion: forwarded loads, D-Cache responses, store execute, AMO execute, split-load merges, predicated-false, and squashed-bypass. The `inst_list_idx` is carried from the execute-time request (stored on the LQ/SQ entry). Without this, the IQ's instList leaks memory instruction entries.
+_Avoid_: "fu_or_lsq_done_idx only for loads", "skip done_idx for squashed"
+
+**AMO as LQ+SQ pair**:
+AMO instructions (AMOADD, AMOSWAP, LR/SC, etc.) allocate BOTH an LQ entry (for the read/old value) AND an SQ entry (for the write/new value) at dispatch. The LQ entry reads the old value via the normal load path (`dcache_resp` → `lsq_execute_resp`). The SQ entry writes the new value via the normal store path. The LQ entry is marked `is_atomic` to prevent forwarding from its own SQ entry (it needs the OLD value, not the new value). The SQ entry's `non_spec` flag gates execution until commit (atomicity). No dual-response needed — two separate entries, two separate responses. Simplification: atomicity is enforced by LSQ TSO ordering (SQ doesn't commit until LQ completes); multi-core atomicity requires D-Cache AMO support (future work).
+_Avoid_: "AMO dual response", "AMO as store-only with old value", "AMO forwards from own SQ"
+
+**Per-port execute pending arrays**:
+`pending_exec_load` and `pending_exec_store` are per-port arrays indexed `[0..LoadPorts-1]` / `[0..StorePorts-1]` (LoadPorts=4, StorePorts=2). The IQ may issue up to `LoadPorts`/`StorePorts` memory ops per cycle. The `rdy()` guard checks all slots; the first free slot accepts. `up_process` iterates all non-None slots. Enables full multi-issue throughput.
+_Avoid_: "single-entry execute pending", "1 load + 1 store per cycle"
+
+**Store backpressure via rdy() (no NACK)**:
+The LSQ handles D-Cache backpressure via the CL `rdy()` guard — NOT via NACK responses. Before sending a store to the D-Cache, the LSQ checks `dcache_store_pa_req.rdy()`. If not ready, the LSQ sets `state_isStoreBlocked[tid]=True` and retries next cycle (does NOT advance WBIt). When `rdy()` returns True, the store is sent and WBIt advances. No `dcache_req_retry` CallerIfcCL is needed (CL interfaces use rdy, not NACK). The `state_isStoreBlocked` register tracks the blocked state per thread.
+_Avoid_: "dcache_req_retry", "NAK from D-Cache", "store lost on backpressure"

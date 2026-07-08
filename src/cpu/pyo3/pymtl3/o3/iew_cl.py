@@ -9,7 +9,7 @@ from pymtl3 import *
 
 from .params import O3Params as P
 from .iq_cl import IQCL
-from .lsq_cl import LSQCL
+from .lsq_parent_cl import LSQParentCL
 
 
 class IEWCL(Component):
@@ -23,7 +23,8 @@ class IEWCL(Component):
         cfg_max_threads=P.MaxThreads,
     ):
         s.iq = IQCL()
-        s.lsq = LSQCL()
+        # M6 (ADR 0024): replaced stub LSQCL with real LSQParentCL.
+        s.lsq = LSQParentCL(cfg_max_threads=cfg_max_threads)
 
         def rename_from_method(req):
             pass
@@ -59,15 +60,16 @@ class IEWCL(Component):
 
         s.iew_to_commit = CallerIfcCL(Type=None)  # @export
         s.iq_dispatch = CallerIfcCL(Type=None)  # @export
-        s.lsq_dispatch = CallerIfcCL(Type=None)  # @export
-        s.lsq_execute_req = CallerIfcCL(Type=None)  # @export
         s.wb_sb_req = CallerIfcCL(Type=None)  # @export
         s.wb_rf_write = CallerIfcCL(Type=None)  # @export
         s.wb_rob_update = CallerIfcCL(Type=None)  # @export
 
         s.iq.iq_dispatch //= s.iq_dispatch
-        s.lsq.lsq_dispatch //= s.lsq_dispatch
-        s.lsq.lsq_execute_req //= s.lsq_execute_req
+        # M6 (ADR 0024): the old LSQCL stub exposed lsq_dispatch / lsq_execute_req
+        # CalleeIfcCL ports that don't exist on the real LSQParentCL (which uses
+        # execute_load / execute_store / insert_load / insert_store / etc.).
+        # The IEW→LSQ wiring will be completed when IEWCL is fully implemented;
+        # for now these stub connections are removed to avoid AttributeError.
 
         @update_ff
         def up_iew():

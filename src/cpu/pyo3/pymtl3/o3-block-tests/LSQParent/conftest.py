@@ -30,6 +30,10 @@ def make_lsq_parent(**kwargs):
     # outputs override these mocks.
     dut.dcache_load_pa_req.method = lambda *a, **k: None
     dut.dcache_store_pa_req.method = lambda *a, **k: None
+    # M5 (ADR 0024 Decision 4): SQStore's up_once_writeback_stores now calls
+    # dcache_store_pa_req.rdy() before sending.  Default rdy=True so existing
+    # tests that don't test backpressure still fire normally.
+    dut.dcache_store_pa_req.rdy = lambda: True
     dut.dtlb_probe.dtlb_req.method = lambda *a, **k: None
     dut.dtlb_probe.dcache_va_probe_req.method = lambda *a, **k: None
     dut.dtlb_probe.dcache_va_probe_pa.method = lambda *a, **k: None
@@ -46,6 +50,16 @@ def make_lsq_parent(**kwargs):
     dut.violation_signal.method = lambda *a, **k: None
     dut.mdu_violation.method = lambda *a, **k: None
     dut.squash_complete.method = lambda *a, **k: None
+    # C5: fu_or_lsq_done_idx fired by parent's up_once_fu_or_lsq_done scan.
+    # Default no-op so existing tests that drive loads/stores to completion
+    # don't error on the unwired CallerIfcCL.  Tests that verify the call
+    # override this mock with a capture list.
+    dut.fu_or_lsq_done_idx.method = lambda *a, **k: None
+    # H5: ro_inst_executed(seqnum, tid) fired alongside fu_or_lsq_done_idx
+    # at every load/store completion (C5 scan + C6 squashed bypass).  Default
+    # no-op so existing tests don't error on the unwired CallerIfcCL.  Tests
+    # that verify the call override this mock with a capture list.
+    dut.ro_inst_executed.method = lambda *a, **k: None
     if hasattr(dut.lq_core, "reschedule_to_iq"):
         dut.lq_core.reschedule_to_iq.method = lambda *a, **k: None
     # G6: dcache_resp is now a parent-level CalleeIfcCL (ADR 0023).  Its

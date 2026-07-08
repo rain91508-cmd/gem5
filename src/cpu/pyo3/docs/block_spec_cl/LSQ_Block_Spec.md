@@ -35,6 +35,16 @@ Dispatch-allocated fields captured per entry (Section 2.1). `is_atomic`/`is_sc` 
 
 > **ADR 0020 update (2026-07-06):** `insert_load`/`insert_store` additionally perform **StoreSet prediction** at dispatch time. The LSQ queries the StoreSetCL sub-block (§1.11) via `check_inst(pc)` to obtain a predicted producer store seqnum. If a producer is predicted, the LSQ sets bit `lq_idx` in the producer SQ entry's `dependents` bit vector (width `LQSize`, §1.12) and increments the LQ entry's `pending_producers` counter. This replaces the prior IQ→MemDepUnit `insert` path — the LSQ owns prediction directly. See ADR 0020 decisions 1 & 3 and the "LSQ-owns-re-execution" / "Dependent-loads bit vector" glossary terms in CONTEXT.md (LSQ Round 8).
 
+<!-- ADR 0024 -->
+> **ADR 0024 update (2026-07-07) — Decision 1 (dispatch-time insert with combinational return):** the `insert_load`/`insert_store` signatures are refined to return the allocated index **combinationally** (the index is the current `state_lq_alloc[tid]`/`state_sq_alloc[tid]` tail pointer; the tail increment itself is still committed by `@update_ff` next cycle). The CL 5-Layer violation is acceptable because the CalleeIfcCL only READS `state_lq_alloc[tid]` (doesn't write it) — the write still happens in `@update_ff`. Same-cycle double-insert is not a concern because dispatch is single-issue per thread. The refined signatures are:
+>
+> | Method | Refined signature | Returns | `rdy()` |
+> |--------|-------------------|---------|---------|
+> | `insert_load` | `(seqnum, tid, pc, strictly_ordered=False) → lq_idx` | allocated `lq_idx` (combinational read of `state_lq_alloc[tid]`) | `state_lq_count[tid] < LQSize` |
+> | `insert_store` | `(seqnum, tid, pc, is_atomic=False, is_sc=False, mem_size=0) → sq_idx` | allocated `sq_idx` (combinational read of `state_sq_alloc[tid]`) | `state_sq_count[tid] < SQSize` |
+>
+> IEW stores the returned `lq_idx`/`sq_idx` in the DynInst and passes it to `execute_load`/`execute_store` at execute time. The `inst` DynInst argument on the legacy table above is superseded — the LSQ no longer takes the DynInst at insert; the per-entry `inst`/DynInstPtr is captured at execute via the `inst_list_idx` carried on the execute-time request (§1.2). See "Dispatch-time LSQ allocation (refined)" in CONTEXT.md (LSQ Round 10).
+
 ### 1.2 IQ Issue → LSQ: `execute_load` / `execute_store` (CalleeIfcCL)
 
 Called by the IQ when a memory instruction is issued (all register dependencies resolved (MemDepUnit eliminated per ADR 0020 — LSQ owns memory-dep re-execution)). For LSU instructions the effective address is computed in Phase B by the FU and is passed in; the LSQ performs DTLB translation (Phase B2) and the D-Cache/forwarding access.
@@ -47,6 +57,16 @@ Called by the IQ when a memory instruction is issued (all register dependencies 
 | `execute_store` | `(inst, tid, sq_idx, eff_vaddr, size, store_data, flags)` | entry FSM == `Idle` && **any** `pending_exec_store[p] is None` | `pending_exec_store[StorePorts]` (per-port slot) | `@update_once`: DTLB req → (on paddr) write `state_sq_data`/`state_sq_eff_addr` at edge; run violation scan; AMO/SC set `canWB` |
 
 `lq_idx`/`sq_idx` are the dispatch-allocated entry indices (echoed back from the DynInst). `eff_vaddr` is the Phase-B effective (virtual) address. The LSQ does **not** compute the EA.
+
+<!-- ADR 0024 -->
+> **ADR 0024 update (2026-07-07) — Decision 1 (refined execute-time signatures):** the `execute_load`/`execute_store` signatures are refined to take the dispatch-allocated `lq_idx`/`sq_idx` (NOT `seqnum` for allocation — allocation already happened at `insert_load`/`insert_store`), plus an `inst_list_idx` (carried from the IQ issue path, stored on the LQ/SQ entry for `fu_or_lsq_done_idx` release, §1.10) and a `squashed` flag (lazy-squash bypass, §3.11). The refined signatures are:
+>
+> | Method | Refined signature | `rdy()` |
+> |--------|-------------------|---------|
+> | `execute_load` | `(lq_idx, vaddr, size, tid, is_lr=False, inst_list_idx=0, squashed=False)` | entry FSM == `Idle` && `!stalled[lq_idx]` && any `pending_exec_load[p] is None` |
+> | `execute_store` | `(sq_idx, vaddr, size, data, tid, inst_list_idx=0, squashed=False)` | entry FSM == `Idle` && any `pending_exec_store[p] is None` |
+>
+> The `inst` DynInst argument on the legacy table above is superseded — the LSQ sources `seqnum`/`is_llsc`/`mem_acc_predicate`/AMO metadata from the dispatch-allocated entry (populated at `insert_load`/`insert_store`), and `inst_list_idx` is carried explicitly so the IQ can release the instList entry on completion (§1.10). The `flags` argument is folded into the explicit keyword args (`is_lr`, `squashed`) plus the entry's stored flags. See "Dispatch-time LSQ allocation (refined)" in CONTEXT.md (LSQ Round 10).
 
 > **`eff_vaddr` source — pyisa ADR 0002:** the effective address carried on `execute_load`/`execute_store` is the pyisa FU's `Result.eff_addr`, computed by the Mem cluster's `AddressCalcFU.compute()` in Phase B and forwarded to the LSQ via WriteBack's `fu_complete_eff_addr` (see [FUPool_Block_Spec.md](FUPool_Block_Spec.md) §1.2). Decode-scope metadata needed by the LSQ for AMO/LR/SC/FENCE (`inst.amo_op`, `inst.opClass`, `inst.size`, `inst.fence_pred`/`inst.fence_succ`) is read directly from the pyisa Instruction object carried on the `inst` argument (NOT as separate Bits wires — per ADR 0002's three-way classification). See §3.9 (AMO/SC), §3.12 (FENCE). `rs2` for AMO/SC is already present as a source-operand data value on the execute request.
 
@@ -83,6 +103,9 @@ Called by the IQ when a memory instruction is issued (all register dependencies 
 
 > **ADR 0020 update (2026-07-06):** the `load_retry`, `load_block`, and `cache_unblocked` rows above are **superseded** and will be removed in the implementation. These were LSQ→IQ feedback paths (replay/block/unblock signaling) that are eliminated by ADR 0020 decision 5 — the LSQ now owns all memory-instruction re-execution state directly (the LQ entry itself is the replay slot, with `stalled`/`stalling_store_seq`/`pending_resp`/`resp_data` fields, §2.1). The IQ's `mem_deps_ready` scoreboard bit for memory instructions is always 1; the 5 LSQ→IQ feedback paths (reschedule/replay/retry/block/defer) are eliminated. The `dcache_resp` `failure_type ∈ {Retry, Block}` classification (§1.5) is now consumed internally by the LSQ to re-trigger load execution (set `stalled=1` / re-issue `dtlb_req`+`dcache_req` from LQ entry state) instead of signaling the IQ.
 
+<!-- ADR 0024 -->
+> **ADR 0024 update (2026-07-07) — confirms CallerIfcCL + status signals:** the `ro_inst_executed(seqnum, tid)` CallerIfcCL → WriteBack (row above) is confirmed — it fires alongside every `execute_resp` call so WriteBack's in-flight tracking state machine (issued/executed/completed per ADR 0007) receives execution-complete events from the LSQ (gap H5). The status signals `ldstq_count[tid]` (total LSQ occupancy for the Fetch SMT `LSQCount` policy) and `update_next_cycle` (SQ head popped this cycle; IEW must refresh LSQ state next cycle) in the table below are confirmed as required outputs (gap M2). The `dcache_req_retry` interface (formerly in §1.5) is removed per ADR 0024 Decision 4 — store backpressure is via `rdy()` only.
+
 Status outputs (combinational reads of `state_*`, exposed as OutPorts/queries):
 
 | Signal | Width | Description |
@@ -108,6 +131,9 @@ Request is issued from `@update_once` (Layer 4); the asynchronous response arriv
 | DCache→LSQ | `cache_blocked` | 1 | D-Cache globally blocked (no new requests) |
 | DCache→LSQ | `load_ports_free` / `store_ports_free` | log2(Ports+1) | Available ports this cycle |
 | LSQ→DCache | `dcache_resp_stall` | 1 | LSQ response buffer full — D-Cache must hold response |
+
+<!-- ADR 0024 -->
+> **ADR 0024 update (2026-07-07) — Decision 4 (store backpressure via rdy(), no NACK):** the `dcache_req_retry` row above is **superseded** and removed from the implementation. The LSQ handles D-Cache store backpressure via the CL `rdy()` guard — NOT via NACK responses. Before sending a store, the LSQ checks `dcache_store_pa_req.rdy()`; if not ready, it sets `state_isStoreBlocked[tid]=True` (§2.3) and retries the same store next cycle (does NOT advance `state_storeWBIt`). When `rdy()` returns True, the store is sent and `state_storeWBIt` advances. No `dcache_req_retry` CallerIfcCL is needed (CL interfaces use `rdy()`, not NACK). The `state_isStoreBlocked` register still exists for status reporting and retry-loop tracking, but the trigger is `rdy()==False` rather than a NACK response. The blocked-store retry path in §3.5 (`up_once_writeback_stores`) is correspondingly updated: the retry trigger is `dcache_store_pa_req.rdy()==False` (not a `dcache_req_retry` event). See "Store backpressure via rdy() (no NACK)" in CONTEXT.md (LSQ Round 10).
 
 > **TSO serialization:** the `state_storeInFlight[tid]` register (Layer 5 state) gates store writeback: a store `dcache_req` with `is_load=0` may only issue when `!storeInFlight` (TSO) or always (relaxed). It is set when a store packet is sent and cleared when the D-Cache response completes the store (Section 3.4, 4.4).
 
@@ -186,6 +212,9 @@ Sent AFTER the memory access completes (load, store, AMO, LR/SC): combinational 
 
 > **Sent for squashed-bypass completions too:** when a squashed memory instruction bypasses the actual memory access in the LSQ (§3.11, mirroring the FUPool squashed-bypass path of [FUPool_Block_Spec.md](FUPool_Block_Spec.md) §3.2), the LSQ still sends `fu_or_lsq_done_idx` so the instList entry is released. The `squashed=true` flag on the execute request tells the LSQ to skip the memory access but still signal done. This prevents squashed instructions from leaking in instList (Commit no longer walks instList — Commit operates on the ROB).
 
+<!-- ADR 0024 -->
+> **ADR 0024 update (2026-07-07) — `fu_or_lsq_done_idx` at EVERY completion (gap C5):** the LSQ MUST call `fu_or_lsq_done_idx(inst_list_idx)` after EVERY memory access completion — no exceptions. The complete list of completion sites where the call is mandatory: (1) forwarded loads (SQ CAM full hit), (2) D-Cache load responses (async), (3) store execute (Stage B completion), (4) AMO execute (LQ+SQ pair completion, §3.9), (5) split-load fragment merges (both frag0+frag1 received), (6) predicated-false loads (fast bypass), (7) squashed-bypass (§3.11). The `inst_list_idx` is carried from the execute-time request (stored on the LQ/SQ entry at `execute_load`/`execute_store` per §1.2 refined signature). Without this call at every site, the IQ's instList leaks memory-instruction entries progressively (gap C5). The call is dispatched in `@update_once` (Layer 4) in the SAME cycle as the corresponding `execute_resp`/`ro_inst_executed` calls. See "fu_or_lsq_done_idx at every completion" in CONTEXT.md (LSQ Round 10).
+
 ### 1.11 LSQ Sub-blocks (ADR 0020 — 4-component decomposition)
 
 > **ADR 0020 update (2026-07-06):** the LSQ is decomposed into **4 PyMTL3 Components** (supersedes the prior 3-component decomposition — "LSQ 3-component decomposition" in CONTEXT.md LSQ Round 7 — by adding StoreSetCL). The parent LSQParentCL instantiates and wires the 4 sub-blocks; bidirectional CalleeIfcCL for cross-component scans (`forward_query`, `violation_check`) is unchanged. See "LSQ 4-component decomposition" in CONTEXT.md (LSQ Round 8).
@@ -198,6 +227,9 @@ Sent AFTER the memory access completes (load, store, AMO, LR/SC): combinational 
 | 4 | **StoreSetCL** | StoreSet predictor (SSIT/LFST/storeList/clear-counter) | **NEW sub-block.** Queried at dispatch-time `insert_load`/`insert_store` (§1.1), trained directly by LQCoreCL on violation (ADR 0017), squashed internally on LSQ squash. LSQ-private (no external consumers). See [StoreSetCL_SubBlock_Spec.md](StoreSetCL_SubBlock_Spec.md). |
 
 > **Wiring (parent LSQParentCL):** StoreSetCL is queried combinationally at `insert_load`/`insert_store` (via `check_inst(pc)` → `(valid, producer_seqnum)`). On violation detection, LQCoreCL calls StoreSetCL's `violation(store_pc, load_pc)` directly (ADR 0017 — the `mdu_violation` port is renamed/repurposed as `storeset_violation` internal to the LSQ). On LSQ squash, the parent calls StoreSetCL's `squash(squashed_num, tid)` to invalidate LFST entries for squashed stores. The bidirectional `forward_query`/`violation_check` CalleeIfcCL between SQStoreCL and LQCoreCL is unchanged (ADR 0020 "Preserved"). Internal arbitration in LQ/SQ selects which entry gets to call the cross-component interface when multiple entries contend. All bidirectional CalleeIfcCL calls are combinational (same cycle).
+
+<!-- ADR 0024 -->
+> **ADR 0024 update (2026-07-07) — Decision 2 (StoreSetCL as new file + MDU deletion):** StoreSetCL is confirmed as the 4th LSQ sub-block, instantiated INSIDE LSQParentCL (NOT a separate MDU block). The old `mem_dep_unit_cl.py` is deleted entirely — its memDeps/dependInsts/instsToReplay/pendingWakeups/iq_wakeup logic is removed (ADR 0020: LSQ owns re-execution), and its non-spec/barrier logic moves to LSQParentCL (§1.13). `store_set_cl.py` is a NEW file containing ONLY the SSIT/LFST/storeList/clear-counter predictor logic (~300 lines vs MDU's 600+). StoreSetCL interface: `check_inst(pc) → (valid, producer_seqnum)` (combinational, called from `insert_load`/`insert_store`), `violation(store_pc, load_pc)` (training, called by LQCoreCL), `issue_store(seqnum)`, `squash(squashed_num, tid)`. LSQ-private (no external consumers). See "StoreSetCL (4th LSQ sub-block)" in CONTEXT.md (LSQ Round 10).
 
 ### 1.12 Dependent-loads bit vector (ADR 0020 — replaces MDU `dependInsts`)
 
@@ -213,6 +245,9 @@ Sent AFTER the memory access completes (load, store, AMO, LR/SC): combinational 
 **Advantages over MDU `dependInsts`:** no list management (append/iterate/free), O(1) broadcast (AND-match), natural LQ-indexed addressing.
 
 **Sizing:** `LQSize` bits per SQ entry (e.g., 32 bits = 4 bytes per SQ entry × `SQSize=32` = 128 bytes total — modest).
+
+<!-- ADR 0024 -->
+> **ADR 0024 update (2026-07-07) — Dependent-loads broadcast (refined, gap C3):** the broadcast mechanism is refined: when an SQ entry's FSM reaches `executed` (data+PA valid), SQStoreCL broadcasts its `dependents` bit vector via a **CallerIfcCL** to LQCoreCL (not a polled query). Each LQ entry with its bit set in the broadcast decrements its `pending_producers` counter; when `pending_producers` reaches 0, the LQ entry un-stalls and triggers DTLB. The LQ entry reuses the existing `stalled` field (shared with partial-forwarding stall). The `dependents` bit vector width is `LQSize` (global LQ index space), addressing LQ entries directly by index — no seqnum-based dependent lookup. Multi-producer: an LQ entry's bit may be set in multiple SQ entries; `pending_producers` counter tracks how many are still in-flight. See "Dependent-loads broadcast (refined)" in CONTEXT.md (LSQ Round 10).
 
 ### 1.13 LSQ-owned non-speculative handling (ADR 0020 — eliminates MDU non-spec paths)
 
@@ -234,6 +269,9 @@ Sent AFTER the memory access completes (load, store, AMO, LR/SC): combinational 
 - LQ entry `strictly_ordered` flag, reschedules until at commit head (§3.10). Not affected by ADR 0020.
 
 **Eliminated MDU state/methods (per ADR 0020 "Eliminated"):** `insertNonSpec`, `insertBarrier`, `nonSpecInstReady` (MDU-side), `loadBarrierSNs`/`storeBarrierSNs` (MDU-side). All relocated to the LSQ or replaced by the Commit→LSQ direct CalleeIfcCL paths above.
+
+<!-- ADR 0024 -->
+> **ADR 0024 update (2026-07-07) — LSQ-owned non-speculative handling (refined, gap C4):** full non-speculative handling is confirmed as LSQ-owned (NOT MDU-owned — the MDU is deleted per ADR 0024 Decision 2). The complete non-speculative path: (1) `nonSpecInstReady(seqnum)` CalleeIfcCL — Commit signals an atomic/acquire/release is ready; LSQ clears `non_spec` stall on SQ entry. (2) `fence_complete(seqnum)` CalleeIfcCL — Commit signals a FENCE has reached commit; LSQ removes seqnum from `loadBarrierSNs`/`storeBarrierSNs` CAMs. (3) FENCE does NOT allocate an LQ/SQ entry — tracked only in barrier SN sets. (4) SQ entry carries `non_spec=True` flag for atomics/acquire/release. (5) Barrier SN sets gate younger memory ops behind FENCE. FENCE predecessor/successor sets decoded from `inst.fence_pred`/`inst.fence_succ` fields. See "LSQ-owned non-speculative handling (refined)" in CONTEXT.md (LSQ Round 10).
 
 ---
 
@@ -264,6 +302,10 @@ LQ and SQ are **per-thread circular SRAM buffers** with head/tail/count register
 | `has_stale_translation` | 1 | TLBI invalidated this entry's translation; re-translate before re-issue (Issue 6, gem5 §2.13). |
 | `sqIt` | SQIdxW | Iterator into sibling SQ — youngest store at load dispatch (`= state_sq_tail[tid]` at insert). Stored on the DynInst in gem5; may be an auxiliary per-entry field in CL. |
 | `split` | SplitState | Two-fragment split/unaligned tracking (ADR 0005): `{frag0_valid, frag1_valid, frag0_fault, frag1_fault, frag0_paddr, frag1_paddr}`. Load completes only when both fragments return. |
+| `pending_producers` | log2(SQSize+1) | <!-- ADR 0024 --> Counter of predicted producer stores still in-flight (StoreSetCL prediction at dispatch, §1.12). Incremented at `insert_load` when StoreSetCL predicts a producer; decremented when a producer SQ entry broadcasts its `dependents` bit vector (FSM reaches `executed`). LQ entry un-stalls when counter reaches 0. |
+| `inst_list_idx` | InstListIdxWidth | <!-- ADR 0024 --> IQ instList entry index (carried from `execute_load` per §1.2 refined signature). Stored on the LQ entry so `fu_or_lsq_done_idx(inst_list_idx)` can be called at every completion (§1.10) without re-reading the DynInst. |
+| `is_atomic` | 1 | <!-- ADR 0024 --> AMO LQ+SQ pair flag (ADR 0024 Decision 3, §3.9). Set at `insert_load` for AMO instructions. Causes the SQ forwarding CAM to SKIP this LQ entry's own SQ entry (the AMO LQ needs the OLD value, not the new value written by the SQ). |
+| `squashed` | 1 | <!-- ADR 0024 --> Squashed-bypass flag (§3.11). Set when `execute_load` is called with `squashed=True` (lazy squash detection at IQ issue time). The LSQ skips all memory access and short-circuits to `execute_resp(squashed=True)` + `fu_or_lsq_done_idx`. |
 
 **`eff_addr_valid` transition table (Issue 9; mirrors gem5 §2.2.1):**
 
@@ -298,6 +340,9 @@ Downstream consumers (forwarding CAM §2.4, violation CAM §2.5, snoop scan §1.
 | `lqIt` | LQIdxW | Iterator into sibling LQ — youngest load at store dispatch (`= state_lq_tail[tid]` at insert). Stored on the DynInst in gem5. |
 | `split` | SplitState | Two-fragment split/unaligned tracking (ADR 0005); each fragment translated separately, partial-fault reported with the faulting fragment's info. |
 | `fsm` | 3 | Per-entry FSM state (Section 6; 3 bits to accommodate the `Translated` resume state — issue 1.1/2.4) |
+| `dependents` | LQSize | <!-- ADR 0024 --> Bit vector (width `LQSize`) — bit `i` set means LQ entry `i` is predicted to depend on this store (predicted at dispatch via StoreSetCL, §1.12). Set at `insert_load` when StoreSetCL predicts this store as a producer. Broadcast to LQCoreCL via CallerIfcCL when FSM reaches `executed` (data+PA valid); each LQ entry with its bit set decrements `pending_producers`. Replaces MDU `dependInsts[idx][]`. |
+| `non_spec` | 1 | <!-- ADR 0024 --> Non-speculative flag for atomics/load-acquire/store-release (§1.13). Set at `insert_store`. Gates execution: the LSQ does NOT execute the store until Commit sends `nonSpecInstReady(seqnum)` (§1.3). Once cleared, the normal execute/writeback path proceeds. |
+| `is_data_prefetch` | 1 | <!-- ADR 0024 --> Data-prefetch store flag (§3.5, §3.10). Set at `insert_store` for data-prefetch stores. In `up_once_writeback_stores`: skip D-Cache send, just advance `state_storeWBIt` + decrement `state_storesToWB` (gem5 `:842-845`). Promoted from a `flags` decode (see CAM flag decode note below) to a dedicated field for clarity. |
 
 > **CAM flag decode:** `is_masked`, `strictly_ordered`, `cache_maintenance`, `is_release`, `is_data_prefetch`, `is_llsc` are combinational decodes of the entry's `flags` field (per-entry 1-bit signals read by the forwarding CAM §2.4 and the writeback path §3.5). `cache_maintenance` writeback consumes a store port and sets `storeInFlight` under TSO (§3.5; gem5 §2.11).
 
@@ -977,8 +1022,20 @@ A second violation detected on the same thread before `violation_ack` is **dropp
 - **AMO/SC:** dispatched to SQ via `insert_store` (identical to regular stores); `is_atomic`/`is_sc` captured at insert.
 - At **execute**, AMO/SC set `canWB=1` immediately (writeback need not wait for commit); AMO data is **not** copied to `state_sq.data` (read-modify-write occurs at the D-Cache).
 - **SC writeback** checks the LL reservation combinationally (`reservation_valid`/`reservation_addr`). On success → normal D-Cache store path. On failure → `completeStore` immediately with a 1-cycle `WritebackEvent` carrying the failure result.
-- **AMO dual response:** combinational `execute_resp(is_load=0)` at execute (address computed, issued to D-Cache) **plus** an asynchronous `execute_resp(is_load=1)` carrying the old memory value when the D-Cache completes the atomic.
+- **AMO dual response (LEGACY — superseded by ADR 0024 Decision 3 below):** ~~combinational `execute_resp(is_load=0)` at execute (address computed, issued to D-Cache) **plus** an asynchronous `execute_resp(is_load=1)` carrying the old memory value when the D-Cache completes the atomic.~~ Superseded by the LQ+SQ pair model.
 - AMOs/SCs are squash-immune (`canWB==1` survives squash); no forwarding from AMO SQ entries.
+
+<!-- ADR 0024 -->
+> **ADR 0024 update (2026-07-07) — Decision 3 (AMO as LQ+SQ pair, no dual response):** AMO instructions (AMOADD, AMOSWAP, LR/SC, etc.) allocate **BOTH an LQ entry (for the read/old value) AND an SQ entry (for the write/new value)** at dispatch. The legacy "AMO dual response" bullet above is **superseded** — no dual-response mechanism is needed.
+>
+> **Mechanism:**
+> - At dispatch: `insert_load(seqnum, tid, pc, strictly_ordered=False) → lq_idx` allocates the LQ entry; `insert_store(seqnum, tid, pc, is_atomic=True, is_sc=False, mem_size=...) → sq_idx` allocates the SQ entry. The LQ entry is marked `is_atomic=True` (§2.1); the SQ entry is marked `is_atomic=True` and `non_spec=True` (§2.2).
+> - At execute: the LQ entry reads the old value via the normal load path (`dcache_resp` → `lsq_execute_resp`). The SQ entry writes the new value via the normal store path (`store_complete`).
+> - **Forwarding CAM skip:** the LQ entry's `is_atomic` flag is checked in the SQ forwarding CAM (§2.4) to SKIP the AMO's own SQ entry — the LQ needs the OLD value, not the new value written by the SQ.
+> - **Atomicity:** the SQ entry's `non_spec` flag gates execution until Commit sends `nonSpecInstReady(seqnum)` (§1.13). Atomicity is enforced by LSQ TSO ordering (the SQ doesn't commit until the LQ completes).
+> - **No `store_complete` signature change** needed for AMO old value — two separate entries, two separate responses.
+>
+> **Consequences:** AMOs consume 2 LSQ entries (1 LQ + 1 SQ) instead of 1. Multi-core atomicity is a known limitation (requires D-Cache AMO support for true atomicity; the LSQ TSO ordering provides single-core correctness). See "AMO as LQ+SQ pair" in CONTEXT.md (LSQ Round 10).
 
 > **AMO metadata consumption (pyisa ADR 0002):** for AMO instructions the LSQ consumes the effective address from the pyisa FU's `Result.eff_addr` (forwarded via WriteBack's `fu_complete_eff_addr`, §1.2) and reads the following decode-scope fields directly from the pyisa **Instruction object** (NOT as separate Bits wires — ADR 0002 three-way classification):
 > - `inst.amo_op` — the AMO operation (ADD/SWAP/XOR/AND/OR/MIN/MAX/MINU/MAXU from funct5). Decode-scope metadata.
@@ -1051,9 +1108,15 @@ def up_once_store():
 
 > **Timing:** the squashed bypass is combinational (same cycle as `execute_load`/`execute_store` accept) — `execute_resp` and `fu_or_lsq_done_idx` fire from `@update_once` in the same cycle the request was buffered. This matches the FUPool 1-cycle / squashed-bypass completion timing.
 
+<!-- ADR 0024 -->
+> **ADR 0024 update (2026-07-07) — Squashed-bypass path (refined, gap C6):** the squashed-bypass path is confirmed as a mandatory LSQ behavior. When the IQ issues a memory instruction with `squashed=True` (detected at issue time per lazy squash — the `squashed` arg on the refined `execute_load`/`execute_store` signatures in §1.2), the LSQ skips ALL memory access (DTLB, CAM, D-Cache, AMO RMW, LR/SC) and short-circuits to completion: sends `execute_resp(squashed=True)` to WriteBack AND `fu_or_lsq_done_idx(inst_list_idx)` to IQ immediately. The `squashed` flag is carried on the execute-time interface (§1.2). This keeps the wakeup chain alive (WriteBack still calls `wakeDependents`) and prevents instList leaks (pyisa ADR 0002). The pseudo-code above is the authoritative implementation. See "Squashed-bypass path" in CONTEXT.md (LSQ Round 10).
+
 ### 3.12 FENCE Ordering (pyisa ADR 0002)
 
 **Description:** FENCE (and FENCE.I) instructions enforce memory ordering. Per [pyisa ADR 0002](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md), the FENCE predecessor/successor sets are encoding-derivable (decode-scope) fields on the pyisa Instruction object — `compute()` does not produce them. The LSQ (or MemDepUnit, depending on where ordering is enforced — see [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md)) reads them directly from the Instruction object.
+
+<!-- ADR 0024 -->
+> **ADR 0024 update (2026-07-07) — LSQ-owned FENCE barrier SN sets (gap M1, refines §1.13):** the "or MemDepUnit" wording above is **superseded** — the MemDepUnit is deleted per ADR 0024 Decision 2, and FENCE ordering is owned entirely by the LSQ. The LSQ holds `loadBarrierSNs`/`storeBarrierSNs` CAMs (moved from MDU per ADR 0020 decision 4, confirmed by ADR 0024). At dispatch-time `insert_load`/`insert_store`, if the inst is a FENCE, the LSQ adds its seqnum to the appropriate barrier set (decoded from `inst.fence_pred`/`inst.fence_succ`). FENCE does NOT allocate an LQ/SQ entry — it is tracked only in the barrier SN sets. Younger memory ops of matching type gate on the set (predecessor set must drain before successor set issues). When FENCE reaches commit, Commit sends `fence_complete(seqnum)` (§1.3) to the LSQ → the LSQ removes `seqnum` from the set → younger ops unblock. See "LSQ-owned non-speculative handling (refined)" in CONTEXT.md (LSQ Round 10).
 
 **Metadata consumed from the Instruction object:**
 - `inst.fence_pred` — predecessor set (which prior memory ops must complete before this FENCE). Decode-scope, from the immediate field.
@@ -1061,7 +1124,7 @@ def up_once_store():
 
 **Ordering enforcement (side effect, per ADR 0002 three-way classification):**
 - The FENCE acts as a barrier: prior memory operations in the `fence_pred` set must be drained (stores written back to the D-Cache, loads completed) before the FENCE retires; subsequent memory operations in the `fence_succ` set must not issue past the FENCE until it retires.
-- The `has_stores_to_wb[tid]` commit gate (§1.4 Barrier-LSQ interaction, Issue 12) is the existing mechanism that drains prior stores before a barrier retires — the FENCE reuses it. The IQ/MemDepUnit serializes younger `fence_succ` memory ops behind the FENCE via the dependency graph.
+- The `has_stores_to_wb[tid]` commit gate (§1.4 Barrier-LSQ interaction, Issue 12) is the existing mechanism that drains prior stores before a barrier retires — the FENCE reuses it. ~~The IQ/MemDepUnit serializes younger `fence_succ` memory ops behind the FENCE via the dependency graph.~~ <!-- ADR 0024 --> Per ADR 0024, the LSQ serializes younger `fence_succ` memory ops behind the FENCE via the `loadBarrierSNs`/`storeBarrierSNs` CAMs (LSQ-owned, not IQ/MemDepUnit-owned — the MDU is deleted).
 - FENCE performs no D-Cache access and carries no data; its `execute_resp` is combinational (the FUPool's no-op fallback per ADR 0002 consequences) and `fu_or_lsq_done_idx` (§1.10) is sent to release the instList entry.
 
 > **FENCE vs. AMO/LR/SC metadata source:** all three (AMO, LR/SC, FENCE) read decode-scope metadata from the pyisa Instruction object per ADR 0002 — none of `amo_op`/`opClass`/`size`/`fence_pred`/`fence_succ` are produced by `compute()` or carried as separate Bits wires. Only the operand-dependent `eff_addr` (for AMO/LR/SC) comes from the `Result`. FENCE has no `eff_addr` (no memory access).

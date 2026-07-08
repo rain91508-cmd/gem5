@@ -26,9 +26,18 @@ class SQStoreCL(Component):
     """SQ Store sub-block: SQ entries + forwarding CAM + store buffer."""
 
     def construct(s, cfg_sq_size=P.SQSize, cfg_max_threads=P.MaxThreads,
-                  cfg_writeback_width=P.WritebackWidth):
+                  cfg_writeback_width=P.WritebackWidth,
+                  cfg_lq_size=P.LQSize,
+                  cfg_done_notify_gate=False):
         s.cfg_sq_size = cfg_sq_size
         s.cfg_max_threads = cfg_max_threads
+        s.cfg_lq_size = cfg_lq_size
+        # C5: When True (set by LSQParentCL), up_ff_store_complete defers
+        # popping a completed SQ head entry until done_notified=True (set by
+        # the parent's up_once_fu_or_lsq_done scan).  This ensures the scan
+        # fires fu_or_lsq_done_idx before the entry is popped.  Default False
+        # so sub-block tests (no parent scan) pop immediately as before.
+        s.cfg_done_notify_gate = cfg_done_notify_gate
         # Per-thread partition size (Spec §2.1 — per-thread circular SRAM buffer)
         if cfg_max_threads > 0:
             s.cfg_sq_per_thread = cfg_sq_size // cfg_max_threads
@@ -55,12 +64,54 @@ class SQStoreCL(Component):
                     "is_sc": False, "is_release": False,
                     "is_all_zeros": False, "cache_maintenance": False,
                     "cbo_type": 0,
+                    # M4 (ADR 0024, Spec §3.5, §3.10): Data-prefetch store
+                    # flag.  In up_once_writeback_stores: skip D-Cache send,
+                    # just advance storeWBIt + dec storesToWB.
+                    "is_data_prefetch": False,
                     "completed": False, "split": None,
                     "fsm": "idle", "tid": 0,
                     # C3: TLBI stale re-translation (Spec §1.10-§1.12, ADR 0021 C3)
                     "has_stale_translation": False,
                     "vaddr": 0,
                     "stale_retranslate_in_flight": False,
+                    # ADR 0024 Decision 2 (C2): StoreSet predicted producer
+                    # seqnum for THIS store (the SSID it belongs to). Set by
+                    # parent.insert_store via s.store_set.check_inst(pc) at
+                    # dispatch time. Used by issue_store(seqnum, ssid) to
+                    # update the LFST when this store issues. 0 means no
+                    # StoreSet prediction for this store's PC.
+                    "predicted_producer_seq": 0,
+                    # ADR 0024 D3 (C3): dependents bit vector (width LQSize).
+                    # Bit i is set when LQ entry i is predicted dependent on
+                    # this store (by parent.insert_load via StoreSet). When
+                    # this store reaches fsm='executed', up_once_dependents_broadcast
+                    # fires (sq_idx, dependents) to LQCoreCL so dependent loads
+                    # decrement pending_producers and un-stall.
+                    "dependents": [False] * s.cfg_lq_size,
+                    # One-shot gate: prevents re-broadcasting on subsequent cycles.
+                    # Set when the broadcast fires (has bits) OR after a 2-cycle
+                    # grace window with no bits (executed_seen_2 path in up_clear).
+                    "dependents_broadcast": False,
+                    # 2-cycle shift register: executed_seen_1 = fsm was 'executed'
+                    # at start of last cycle; executed_seen_2 = the cycle before.
+                    # Gives the parent a 2-cycle window after set_phys_addr to set
+                    # dependents bits before SQ gives up (sets dependents_broadcast
+                    # without firing). Updated in up_clear @update_ff.
+                    "executed_seen_1": False,
+                    "executed_seen_2": False,
+                    # C4: non_spec flag (Spec §1.13, §2.2). Set at insert_store
+                    # for atomics/load-acquire/store-release. Gates store_execute:
+                    # the LSQ does NOT execute the store until Commit sends
+                    # nonSpecInstReady(seqnum), which clears this flag.
+                    "non_spec": False,
+                    # C5: inst_list_idx carried from execute_store (Spec §1.10).
+                    # Stored on the entry so fu_or_lsq_done_idx can fire at
+                    # completion without re-reading the DynInst.
+                    "inst_list_idx": 0,
+                    # C5: one-shot gate for fu_or_lsq_done_idx (parent scan).
+                    # Set True when up_once_fu_or_lsq_done fires for this
+                    # entry. Reset to False on insert (entry reuse).
+                    "done_notified": False,
                 }
             return result
 
@@ -78,6 +129,12 @@ class SQStoreCL(Component):
         s.state_storeInFlight = [False] * s.cfg_max_threads
         s.state_storesToWB = [0] * s.cfg_max_threads
         s.state_storeWBIt = [0] * s.cfg_max_threads
+        # M5 (ADR 0024 Decision 4): per-thread blocked-store status register.
+        # Set True when dcache_store_pa_req.rdy()==False (D-Cache backpressure).
+        # The retry trigger is the rdy() guard, not a NACK response.  This
+        # register is for status reporting and retry-loop tracking only — it
+        # does NOT gate the writeback engine (the rdy() check is the gate).
+        s.state_isStoreBlocked = [False] * s.cfg_max_threads
 
         # next_* staging for writeback_stores (committed in @update_ff next cycle).
         # At each @update_ff, next_* is reset to state_*; writeback_stores
@@ -122,6 +179,7 @@ class SQStoreCL(Component):
 
         # Pending requests (Layer 1)
         s.pending_insert = False
+        s.pending_insert_sq_idx = 0  # ADR 0024 D1: passed in from parent (dispatch-time alloc)
         s.pending_insert_seqnum = 0
         s.pending_insert_size = 0
         s.pending_insert_data = 0
@@ -134,6 +192,12 @@ class SQStoreCL(Component):
         s.pending_insert_cbo_type = 0
         s.pending_insert_tid = 0
         s.pending_insert_vaddr = 0  # C3: original vaddr for TLBI re-translation
+        s.pending_insert_pc = 0  # ADR 0024 D1: dispatch-time field
+        # C4: non_spec flag buffered at insert (Spec §1.13, §2.2).
+        s.pending_insert_non_spec = False
+        # M4 (ADR 0024, Spec §3.5, §3.10): data-prefetch flag buffered at
+        # insert.  Default False; the parent may set it via insert_store.
+        s.pending_insert_is_data_prefetch = False
 
         s.pending_set_phys_addr = False
         s.pending_set_phys_addr_idx = 0
@@ -194,12 +258,27 @@ class SQStoreCL(Component):
         # Called as (tag, vaddr, tid) by up_once_tlbi_stale_scan.
         s.translate_req = CallerIfcCL()  # @export  (tag, vaddr, tid)
 
+        # ADR 0024 D3 (C3): dependents_broadcast CallerIfcCL — fires
+        # (sq_idx, dependents_bitvector) to LQCoreCL when an SQ entry reaches
+        # fsm='executed' with at least one dependent bit set, so LQCoreCL can
+        # decrement pending_producers on dependent loads and un-stall them.
+        # One-shot per entry (gated by dependents_broadcast flag).
+        s.dependents_broadcast = CallerIfcCL()  # @export  (sq_idx, dependents)
+
         # Layer 1: insert CalleeIfcCL — dispatch insert (no phys_addr)
+        # ADR 0024 D1: sq_idx is passed in from the parent (dispatch-time
+        # allocation with combinational return).  size/vaddr are EXECUTE-time
+        # fields owned by execute_store; they default to None so the insert
+        # handler skips setting them (parent's insert_store doesn't pass them).
+        # Sub-block tests that pass them directly get the legacy populate
+        # behavior for backward compatibility.
         def _insert_method():
-            def method(seqnum, size, sq_head, is_atomic=False, is_sc=False,
+            def method(sq_idx, seqnum, size=None, sq_head=0, is_atomic=False, is_sc=False,
                        is_release=False, is_all_zeros=False, cache_maintenance=False,
-                       cbo_type=0, tid=0, vaddr=0):
+                       cbo_type=0, tid=0, vaddr=None, pc=0, non_spec=False,
+                       is_data_prefetch=False):
                 s.pending_insert = True
+                s.pending_insert_sq_idx = sq_idx  # ADR 0024 D1
                 s.pending_insert_seqnum = seqnum
                 s.pending_insert_size = size
                 s.pending_insert_data = 0
@@ -212,6 +291,9 @@ class SQStoreCL(Component):
                 s.pending_insert_cbo_type = cbo_type
                 s.pending_insert_tid = tid
                 s.pending_insert_vaddr = vaddr
+                s.pending_insert_pc = pc  # ADR 0024 D1
+                s.pending_insert_non_spec = non_spec  # C4
+                s.pending_insert_is_data_prefetch = is_data_prefetch  # M4
                 s.pending_insert_processed = False
             return method
         s.insert = CalleeIfcCL(method=_insert_method(), rdy=lambda: True)
@@ -233,7 +315,8 @@ class SQStoreCL(Component):
         # store_complete_notify events for un-stall (Spec §3.6).
         # Scans within the load's thread partition only (Spec §2.1, §2.4)
         def _forward_method():
-            def method(tag, phys_addr, size, sq_head, tid=0):
+            def method(tag, phys_addr, size, sq_head, tid=0,
+                       load_is_atomic=False, load_seqnum=0):
                 # Synchronous CAM scan (Spec §2.4 — combinational read of state_sq)
                 req_s = phys_addr
                 req_e = phys_addr + size
@@ -253,6 +336,12 @@ class SQStoreCL(Component):
                     idx = base + local_idx
                     entry = s.state_sq[idx]
                     if not entry["valid"] or not entry["eff_addr_valid"]:
+                        continue
+                    # H4 (ADR 0024 D3): AMO LQ skips its OWN SQ entry — the AMO
+                    # needs the OLD value from D-Cache, not the new value from
+                    # its paired SQ.  Identified by matching seqnum (the LQ and
+                    # SQ of an AMO share the same seqnum at dispatch).
+                    if load_is_atomic and entry["seqnum"] == load_seqnum:
                         continue
                     # Skip cache_maintenance stores (Spec §3.3 decision matrix)
                     if entry["cache_maintenance"]:
@@ -469,16 +558,27 @@ class SQStoreCL(Component):
         @update_once
         def up_process():
             # Process insert — dispatch insert (phys_addr set later by set_phys_addr)
+            # ADR 0024 D1: sq_idx is passed in from the parent (dispatch-time
+            # allocation).  state_store_tail is kept as a mirror (advanced in
+            # up_clear) for forward_query / writeback partition walks.
             if s.pending_insert and not s.pending_insert_processed:
                 tid = s.pending_insert_tid
-                base = tid * s.cfg_sq_per_thread
-                idx = base + s.state_store_tail[tid]
+                idx = s.pending_insert_sq_idx  # ADR 0024 D1: use passed-in idx
                 entry = s.state_sq[idx]
                 entry["valid"] = True
                 entry["seqnum"] = s.pending_insert_seqnum
                 entry["phys_addr"] = 0
-                entry["size"] = s.pending_insert_size
-                entry["store_data"] = s.pending_insert_data
+                # ADR 0024 D1: size/vaddr are EXECUTE-time fields owned by
+                # execute_store (written directly to the entry by parent's
+                # up_process).  Insert sets them ONLY when explicitly passed
+                # (not None) — sub-block tests pass them directly for backward
+                # compatibility; parent's insert_store omits them so
+                # execute_store owns them (prevents tick-N+1 overwrite in
+                # combined-call pattern).
+                if s.pending_insert_size is not None:
+                    entry["size"] = s.pending_insert_size
+                if s.pending_insert_vaddr is not None:
+                    entry["vaddr"] = s.pending_insert_vaddr
                 entry["eff_addr_valid"] = False
                 entry["committed"] = False
                 entry["is_atomic"] = s.pending_insert_is_atomic
@@ -491,10 +591,32 @@ class SQStoreCL(Component):
                 entry["completed"] = False
                 entry["fsm"] = "idle"
                 entry["tid"] = tid
-                # C3: store vaddr for TLBI re-translation, reset stale flags
-                entry["vaddr"] = s.pending_insert_vaddr
+                entry["pc"] = s.pending_insert_pc  # ADR 0024 D1
+                # C3: reset stale-translation flags.  vaddr is an execute-time
+                # field (set by execute_store) and persisted for TLBI
+                # re-translation — NOT set here.
                 entry["has_stale_translation"] = False
                 entry["stale_retranslate_in_flight"] = False
+                # ADR 0024 D3 (C3): clear dependents bit vector and one-shot
+                # gate on insert (entry reuse safety).
+                entry["dependents"] = [False] * s.cfg_lq_size
+                entry["dependents_broadcast"] = False
+                entry["executed_seen_1"] = False
+                entry["executed_seen_2"] = False
+                # C4: set non_spec flag from insert arg (Spec §1.13, §2.2).
+                entry["non_spec"] = s.pending_insert_non_spec
+                # M4: set is_data_prefetch flag from insert arg (Spec §3.5, §3.10).
+                entry["is_data_prefetch"] = s.pending_insert_is_data_prefetch
+                # C5: reset done_notified (one-shot gate) on entry reuse.
+                # inst_list_idx is NOT reset here — it is set by execute_store
+                # (parent.up_process), which may run in the SAME cycle as the
+                # insert forward.  Since SQStoreCL.up_process runs BEFORE
+                # parent.up_process (constraint U(sq_store.up_process) <
+                # U(up_process)), resetting inst_list_idx here would overwrite
+                # the value set by execute_store in the prior cycle.  This is
+                # safe because completed=False after insert (set above), so the
+                # scan won't fire until execute_store sets the new inst_list_idx.
+                entry["done_notified"] = False
                 s.pending_insert_tail = (s.state_store_tail[tid] + 1) % s.cfg_sq_per_thread
                 s.pending_insert_count = s.state_store_count[tid] + 1
                 s.pending_insert_processed = True
@@ -563,27 +685,34 @@ class SQStoreCL(Component):
             # Process store_execute — trigger violation check + mark executed.
             # Per Spec §3.4, violation detection happens at store EXECUTE time.
             # CBOs are excluded from violation scan (ADR 0018).
+            # C4: if non_spec=True, do NOT transition fsm — the store waits
+            # until Commit sends nonSpecInstReady(seqnum) to clear the flag.
             if s.pending_execute and not s.pending_execute_processed:
                 idx = s.pending_execute_idx
                 if idx < s.cfg_sq_size and s.state_sq[idx]["valid"]:
                     entry = s.state_sq[idx]
-                    # Trigger violation check on LQ (only if PA known + not CBO)
-                    if entry["eff_addr_valid"] and not entry["cache_maintenance"]:
-                        # G3: per-fragment violation_check for split stores
-                        if entry["split"] is not None:
-                            s.violation_check(
-                                entry["split"]["frag0_paddr"],
-                                entry["split"]["frag0_size"], idx
-                            )
-                            s.violation_check(
-                                entry["split"]["frag1_paddr"],
-                                entry["split"]["frag1_size"], idx
-                            )
-                        else:
-                            s.violation_check(
-                                entry["phys_addr"], entry["size"], idx
-                            )
-                    entry["fsm"] = "executed"
+                    if entry["non_spec"]:
+                        # Non-speculative store: stall until non_spec is cleared.
+                        # Do NOT transition fsm; leave pending_execute for retry.
+                        pass
+                    else:
+                        # Trigger violation check on LQ (only if PA known + not CBO)
+                        if entry["eff_addr_valid"] and not entry["cache_maintenance"]:
+                            # G3: per-fragment violation_check for split stores
+                            if entry["split"] is not None:
+                                s.violation_check(
+                                    entry["split"]["frag0_paddr"],
+                                    entry["split"]["frag0_size"], idx
+                                )
+                                s.violation_check(
+                                    entry["split"]["frag1_paddr"],
+                                    entry["split"]["frag1_size"], idx
+                                )
+                            else:
+                                s.violation_check(
+                                    entry["phys_addr"], entry["size"], idx
+                                )
+                        entry["fsm"] = "executed"
                 s.pending_execute_processed = True
 
             # Process store_writeback — write store data to D-Cache + mark committed.
@@ -626,6 +755,8 @@ class SQStoreCL(Component):
         # Layer 2-4: @update_once — store translated continuation (Spec §6.2, §3.4)
         # When fsm=='translated', resume Stage B (EA + canWB) / Stage C (violation scan)
         # CBOs are excluded from violation scan (ADR 0018).
+        # C4: non_spec=True gates execution — do NOT transition fsm to 'executed'
+        # until Commit sends nonSpecInstReady(seqnum) to clear the flag.
         @update_once
         def up_once_store_translated():
             for idx in range(s.cfg_sq_size):
@@ -634,6 +765,8 @@ class SQStoreCL(Component):
                 if not s.state_sq[idx]["valid"]:
                     continue
                 entry = s.state_sq[idx]
+                if entry["non_spec"]:
+                    continue
                 # Stage B: EA capture (eff_addr_valid already set by set_phys_addr)
                 # Stage C: violation scan — trigger violation_check on LQ (skip CBOs)
                 if entry["eff_addr_valid"] and not entry["cache_maintenance"]:
@@ -654,6 +787,26 @@ class SQStoreCL(Component):
                 entry["fsm"] = "executed"
 
         s.up_once_store_translated = up_once_store_translated
+
+        # ADR 0024 D3 (C3): up_once_dependents_broadcast — broadcast the SQ
+        # entry's dependents bit vector to LQCoreCL when the store reaches
+        # fsm='executed' (data + PA valid) with at least one dependent bit set
+        # (Spec §1.13, §3.8).  One-shot per entry (gated by dependents_broadcast
+        # flag).  The 2-cycle grace window (executed_seen_2 in up_clear) gives
+        # the parent time to set dependents bits after set_phys_addr before SQ
+        # gives up and sets the flag without firing (no spurious wakeups).
+        # Must run AFTER up_once_store_translated (which sets fsm='executed').
+        @update_once
+        def up_once_dependents_broadcast():
+            for idx in range(s.cfg_sq_size):
+                entry = s.state_sq[idx]
+                if (entry["fsm"] == "executed"
+                        and not entry["dependents_broadcast"]
+                        and any(entry["dependents"])):
+                    s.dependents_broadcast(idx, entry["dependents"])
+                    entry["dependents_broadcast"] = True
+
+        s.up_once_dependents_broadcast = up_once_dependents_broadcast
 
         # Layer 4: @update_once — autonomous writeback engine (Spec §3.5)
         # Scans per-thread SQ in program order starting at storeWBIt; when an
@@ -704,6 +857,28 @@ class SQStoreCL(Component):
                 # retire_store (Commit).  Normal stores bypass this check.
                 if (entry["is_sc"] or entry["is_release"]) and local_wb_it != s.state_store_head[tid]:
                     continue  # release/SC must wait until at SQ head
+                # M4 (ADR 0024, Spec §3.5, §3.10): Data-prefetch store — skip
+                # D-Cache send, just advance storeWBIt + dec storesToWB.  The
+                # store is a prefetch hint, not a real write.  No storeInFlight
+                # is set (no D-Cache access to wait for).  Uses `continue` to
+                # keep scanning other threads (does not consume TSO slot).
+                if entry["is_data_prefetch"]:
+                    entry["committed"] = True
+                    entry["fsm"] = "committed"
+                    s.next_storeWBIt[tid] = (local_wb_it + 1) % s.cfg_sq_per_thread
+                    s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
+                    continue  # no storeInFlight — keep scanning threads
+                # M4 (Spec §3.5): Zero-size store — complete immediately, no
+                # D-Cache send (no bytes to write).  Sets completed=True so
+                # up_ff_store_complete can batch-pop it (no D-Cache ack is
+                # coming).  No storeInFlight (no D-Cache access to wait for).
+                if entry["size"] == 0:
+                    entry["committed"] = True
+                    entry["completed"] = True
+                    entry["fsm"] = "committed"
+                    s.next_storeWBIt[tid] = (local_wb_it + 1) % s.cfg_sq_per_thread
+                    s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
+                    continue  # no storeInFlight — keep scanning threads
                 # G8 (ADR 0023): Split-store writeback — issue TWO
                 # dcache_store_pa_req calls (one per fragment) with the
                 # bit-field fragment tags (ADR 0022).  Both fragments fire
@@ -734,10 +909,16 @@ class SQStoreCL(Component):
                     s.next_storeWBIt[tid] = (local_wb_it + 1) % s.cfg_sq_per_thread
                     s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
                     break  # TSO: one store per cycle globally
-                # Fire: send store to D-Cache.
-                # CBOs write to D-Cache with cbo_type (ADR 0018);
-                # zero-fill stores skip D-Cache write.
+                # M5 (ADR 0024 Decision 4): rdy() backpressure check.
+                # If D-Cache not ready, set state_isStoreBlocked[tid]=True
+                # and retry next cycle (don't advance WBIt).  is_all_zeros
+                # stores skip the D-Cache write, so rdy() doesn't apply.
+                # CBOs write to D-Cache with cbo_type (ADR 0018).
                 if not entry["is_all_zeros"]:
+                    if not s.dcache_store_pa_req.rdy():
+                        s.state_isStoreBlocked[tid] = True
+                        break  # retry next cycle, don't advance WBIt
+                    s.state_isStoreBlocked[tid] = False
                     cbo_type_val = entry["cbo_type"]
                     pa_val = entry["phys_addr"]
                     sz_val = entry["size"]
@@ -748,6 +929,8 @@ class SQStoreCL(Component):
                     s.dcache_store_pa_req(
                         pa_val, sz_val, sd_val, cbo_type_val, tag_val
                     )
+                else:
+                    s.state_isStoreBlocked[tid] = False
                 entry["committed"] = True
                 # ADR 0023 (G6): completed is now set by the
                 # store_complete handler (D-Cache ack time), not here
@@ -826,6 +1009,9 @@ class SQStoreCL(Component):
             M(s.tlbi_inv) < U(up_once_tlbi_stale_mark),
             # C3: stale_mark before stale_scan (mark then scan)
             U(up_once_tlbi_stale_mark) < U(up_once_tlbi_stale_scan),
+            # ADR 0024 D3 (C3): store_translated sets fsm='executed' before
+            # dependents_broadcast checks it.
+            U(up_once_store_translated) < U(up_once_dependents_broadcast),
         )
 
         # Layer 5: @update_ff
@@ -837,6 +1023,7 @@ class SQStoreCL(Component):
                 s.state_store_tail = [0] * s.cfg_max_threads
                 s.state_store_count = [0] * s.cfg_max_threads
                 s.pending_insert = False
+                s.pending_insert_sq_idx = 0  # ADR 0024 D1
                 s.pending_insert_seqnum = 0
                 s.pending_insert_size = 0
                 s.pending_insert_data = 0
@@ -872,6 +1059,8 @@ class SQStoreCL(Component):
                 s.state_storeInFlight = [False] * s.cfg_max_threads
                 s.state_storesToWB = [0] * s.cfg_max_threads
                 s.state_storeWBIt = [0] * s.cfg_max_threads
+                # M5 (ADR 0024 Decision 4): reset blocked-store status
+                s.state_isStoreBlocked = [False] * s.cfg_max_threads
                 s.next_storeInFlight = [False] * s.cfg_max_threads
                 s.next_storeWBIt = [0] * s.cfg_max_threads
                 s.next_storesToWB = [0] * s.cfg_max_threads
@@ -892,6 +1081,11 @@ class SQStoreCL(Component):
                 s.pending_clear_reservation_tid = 0
                 # C3: reset insert vaddr
                 s.pending_insert_vaddr = 0
+                s.pending_insert_pc = 0  # ADR 0024 D1
+                # C4: reset non_spec pending flag
+                s.pending_insert_non_spec = False
+                # M4: reset is_data_prefetch pending flag
+                s.pending_insert_is_data_prefetch = False
                 s.pending_insert_processed = False
                 s.pending_set_phys_addr_processed = False
                 s.pending_forward_processed = False
@@ -916,6 +1110,25 @@ class SQStoreCL(Component):
                     s.stale_scan_enable[tid] = s.stale_scan_stage1[tid]
                     s.stale_scan_stage1[tid] = s.pending_stale_scan[tid]
                     s.pending_stale_scan[tid] = False
+                # ADR 0024 D3 (C3): shift executed_seen_1/2 register (2-cycle
+                # grace window for dependents_broadcast).  After an SQ entry has
+                # been in fsm='executed' for 2 consecutive committed cycles
+                # (new_seen_1 and old_seen_1 both True) with no dependents bits
+                # and no broadcast yet, set dependents_broadcast=True to stop
+                # checking (avoids spurious wakeups; matches test_broadcast_skipped
+                # expectation that the flag is set even when no broadcast fires).
+                # If dependents bits ARE set, leave the flag False so
+                # up_once_dependents_broadcast can fire this cycle.
+                for idx in range(s.cfg_sq_size):
+                    entry = s.state_sq[idx]
+                    old_seen_1 = entry["executed_seen_1"]
+                    new_seen_1 = (entry["fsm"] == "executed")
+                    entry["executed_seen_2"] = old_seen_1
+                    entry["executed_seen_1"] = new_seen_1
+                    if (new_seen_1 and old_seen_1
+                            and not entry["dependents_broadcast"]
+                            and not any(entry["dependents"])):
+                        entry["dependents_broadcast"] = True
                 if s.pending_insert_processed:
                     tid = s.pending_insert_tid
                     s.state_store_tail[tid] = s.pending_insert_tail
@@ -993,10 +1206,19 @@ class SQStoreCL(Component):
                     # (WritebackWidth/cycle).  This replaces the prior
                     # retire_store CalleeIfcCL single-step advance
                     # (ADR 0021 C7 — retire_store is ELIMINATED).
+                    # C5: When cfg_done_notify_gate is True, defer popping a
+                    # completed entry until done_notified=True (set by the
+                    # parent's up_once_fu_or_lsq_done scan).  This ensures the
+                    # scan fires fu_or_lsq_done_idx before the entry is popped
+                    # (since @update_ff runs before @update_once, the pop would
+                    # otherwise race the scan).  When False (sub-block tests),
+                    # behavior is unchanged.
                     popped = 0
                     while (s.state_store_count[tid] > 0
                            and popped < s.cfg_writeback_width
-                           and s.state_sq[s.state_store_head[tid]]["completed"]):
+                           and s.state_sq[s.state_store_head[tid]]["completed"]
+                           and (not s.cfg_done_notify_gate
+                                or s.state_sq[s.state_store_head[tid]]["done_notified"])):
                         head_idx = s.state_store_head[tid]
                         s.state_sq[head_idx]["valid"]     = False
                         s.state_sq[head_idx]["completed"] = False
@@ -1010,7 +1232,18 @@ class SQStoreCL(Component):
                         # (C++ lsq_unit.cc:910)
                         if s.state_store_count[tid] == 0:
                             s.state_storeWBIt[tid] = s.state_store_tail[tid]
-                    s.pending_store_complete = False
+                    # C5: Only clear pending_store_complete if we made progress
+                    # (popped > 0) OR the head is not completed (no more work).
+                    # When the gate is on and the head is completed but not yet
+                    # done_notified, keep the flag so up_ff_store_complete retries
+                    # next cycle (after the scan sets done_notified=True).  When
+                    # the gate is off, the while loop always pops any completed
+                    # head, so popped > 0 whenever the head is completed — this
+                    # conditional reduces to "always clear" (matching original).
+                    if (popped > 0
+                            or s.state_store_count[tid] == 0
+                            or not s.state_sq[s.state_store_head[tid]]["completed"]):
+                        s.pending_store_complete = False
 
         s.up_ff_store_complete = up_ff_store_complete
 

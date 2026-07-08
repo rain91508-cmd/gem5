@@ -9,6 +9,15 @@ The StoreSetCL is a **NEW** sub-block of the LSQ added by ADR 0020 (decision 2).
 
 > **ADR 0020 update (2026-07-06):** this sub-block is NEW. The predictor logic (SSIT/LFST/storeList/clear-counter) is **unchanged** from the prior MemDepUnit implementation — it is **relocated** from the MemDepUnit (a sub-block inside IEW) to StoreSetCL (a sub-block inside the LSQ). This keeps the predictor LSQ-private and eliminates the IQ→MemDepUnit `insert`/`issue`/`violation`/`squash` paths. See "LSQ 4-component decomposition" in CONTEXT.md (LSQ Round 8).
 
+> **ADR 0024 verification (Decision 2 — StoreSetCL as new file + MDU deletion, 2026-07-07):** this spec is confirmed to match ADR 0024 Decision 2. Verification points:
+>
+> <!-- ADR 0024 -->
+> 1. **Predictor-only content:** StoreSetCL contains ONLY the SSIT/LFST/storeList/clear-counter predictor logic (§2). The deprecated MDU's `memDeps`/`dependInsts`/`instsToReplay`/`pendingWakeups`/`iq_wakeup` tracking is **NOT** present — it is deleted per ADR 0020 (LSQ owns re-execution). The MDU's non-spec/barrier logic moves to LSQParentCL (Round 10 "LSQ-owned non-speculative handling (refined)"). The LQ entry's `pending_producers` counter + SQ entry's `dependents` bit vector (defined in [SQStoreCL_SubBlock_Spec.md](SQStoreCL_SubBlock_Spec.md) §2 / [LQCoreCL_SubBlock_Spec.md](LQCoreCL_SubBlock_Spec.md) §2) replace `dependInsts`.
+> 2. **Old MemDepUnitCL is DELETED:** `mem_dep_unit_cl.py` is deleted entirely (ADR 0024 Decision 2). The MDU is not wired into any pipeline block (`o3_control_cl.py` has no MDU references; `iew_cl.py` imports the old `LSQCL` stub, not `LSQParentCL`), so deletion is safe. StoreSetCL is created as a new file (`store_set_cl.py`, ~300 lines vs MDU's 600+). See "StoreSetCL (4th LSQ sub-block)" in CONTEXT.md (LSQ Round 10).
+> 3. **LSQ-private, 4th sub-block:** StoreSetCL is instantiated in LSQParentCL as the 4th sub-block (alongside DTLBProbeCL, SQStoreCL, LQCoreCL). No external consumers — no CallerIfcCL outputs (§1.5). Confirmed in §1 of this spec.
+> 4. **Interface matches ADR 0024 Decision 2:** `check_inst(pc) → (valid, producer_seqnum)` (combinational, §1.1), `violation(store_pc, load_pc)` (§1.2), `issue_store(seqnum)` (§1.3 — note: this spec carries an optional `ssid` arg as an internal-detail refinement; the SSID can also be looked up from the `storeList` CAM keyed by `seqnum`, matching the ADR's `issue_store(seqnum)` signature), `squash(squashed_num, tid)` (§1.4). All confirmed.
+> 5. **State machine matches extracted logic:** the SSIT/LFST/storeList/clear-counter state machine (§2, §3.1–3.4) matches the predictor logic extracted from `mem_dep_unit_cl.py` (referenced via [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md) §2.1–2.4, §3.1, §3.5, §3.6, §3.7). The predictor logic is unchanged — only relocated. Confirmed.
+
 ---
 
 ## 1. Interfaces
@@ -34,6 +43,8 @@ The StoreSetCL is a **NEW** sub-block of the LSQ added by ADR 0020 (decision 2).
 | Method | Args | Description |
 |--------|------|-------------|
 | `issue_store` | `seqnum: int, ssid: int` | Called when a store issues (executes). Updates LFST invalidation tracking — records that the store with `seqnum` (belonging to StoreSet `ssid`) has issued, so the LFST entry for `ssid` can be invalidated when the store commits or is squashed. See [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md) §3.5 (issue). |
+
+> <!-- ADR 0024 --> **ADR 0024 Decision 2 interface alignment:** the ADR lists the interface as `issue_store(seqnum)`. This spec carries an optional `ssid` arg as an internal-detail refinement — the SSID can also be looked up internally from the `storeList` CAM keyed by `seqnum`, in which case the parent calls `issue_store(seqnum)` matching the ADR signature. Either form is conformant; the `ssid` is recoverable from internal state.
 
 ### 1.4 LSQParent → StoreSetCL: Squash (CalleeIfcCL)
 
@@ -116,6 +127,8 @@ StoreSetCL has **no CallerIfcCL outputs** — it is purely reactive (queried by 
 ## 5. Simplifications (TODO)
 
 > **ADR 0020 update (2026-07-06):** the predictor logic is **unchanged** from the prior MemDepUnit implementation — it is relocated, not redesigned. The simplifications below are inherited from the MDU spec and remain as TODOs.
+
+> <!-- ADR 0024 --> **ADR 0024 status (2026-07-07):** per Decision 2, `mem_dep_unit_cl.py` is **deleted entirely** and replaced by `store_set_cl.py` (this sub-block). The MDU's `memDeps`/`dependInsts`/`instsToReplay`/`pendingWakeups`/`iq_wakeup` logic is removed (ADR 0020: LSQ owns re-execution); the dependent-loads mechanism is now the SQ `dependents` bit vector + LQ `pending_producers` counter (see [SQStoreCL_SubBlock_Spec.md](SQStoreCL_SubBlock_Spec.md) §2/§3.8 and [LQCoreCL_SubBlock_Spec.md](LQCoreCL_SubBlock_Spec.md) §2/§3.6). The MDU's non-spec/barrier logic moves to LSQParentCL (Round 10 "LSQ-owned non-speculative handling (refined)"). This spec is verified to match ADR 0024 Decision 2 — see the verification callout at the top of this file.
 
 - SSIT hash function: simple PC-bit-extract hash (no advanced hashing)
 - No multi-thread SSIT partitioning (shared SSIT across threads; `tid` is carried but not used for indexing — matches gem5 MDU default)

@@ -178,10 +178,12 @@ class O3CoreCL(Component):
             s.rename.checkpoint_restore_resp
         )
 
-        # IQ <-> MemDepUnit wakeup interface
-        s.iew.iq.mdu_wakeup_from_memdep //= (
-            s.iew.iq.mem_dep_unit.mdu_wakeup_to_iq
-        )
+        # ADR 0024 D2: IQ <-> MemDepUnit wiring removed (MemDepUnitCL deleted;
+        # StoreSet logic moved to LSQ-private StoreSetCL).  C3 will re-wire
+        # IQ to LSQ.store_set for StoreSet predictions.
+        # s.iew.iq.mdu_wakeup_from_memdep //= (
+        #     s.iew.iq.mem_dep_unit.mdu_wakeup_to_iq
+        # )
 
         @update_ff
         def up_o3_core():

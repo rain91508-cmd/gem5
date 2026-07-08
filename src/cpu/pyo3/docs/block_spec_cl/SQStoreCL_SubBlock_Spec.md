@@ -11,9 +11,23 @@ The SQStoreCL is a sub-block of the LSQ responsible for store queue management, 
 
 ### 1.1 LSQ Parent → SQStore: Dispatch Insert (CalleeIfcCL)
 
+<!-- ADR 0024 — Decision 1: dispatch-time insert with combinational return -->
+
+| Method | Args | Returns | Description |
+|--------|------|---------|-------------|
+| `insert` | `seqnum: int, pc: int, tid: int, is_atomic=False, is_sc=False, mem_size=0` | `sq_idx: int` | Insert store at dispatch. Returns the allocated `sq_idx` COMBINATIONALLY (computed from current `state_sq_alloc[tid]` tail pointer); the actual tail increment is committed by `@update_ff` next cycle. No `phys_addr` (set to 0, `eff_addr_valid=False`). No `size`/`data`/`vaddr` (those arrive at execute time — see `execute` below). The returned `sq_idx` is stored in the DynInst by IEW and passed to `execute_store` at execute time. |
+
+> **ADR 0024 (Decision 1 — Dispatch-time LSQ allocation refined, 2026-07-07):** the prior execute-time signature `insert(seqnum, size, sq_head, is_atomic=False, is_sc=False, is_release=False, is_all_zeros=False, cache_maintenance=False)` is **superseded**. Allocation now happens at dispatch; the execute-time entry point is renamed to `execute` (below). The CL 5-Layer violation (CalleeIfcCL reads `state_sq_alloc[tid]`) is acceptable because `insert` only READS the tail pointer (does not write it) — the write still happens in `@update_ff`. Same-cycle double-insert is not a concern because dispatch is single-issue per thread. Matches gem5's DynInst.sqIdx pattern (the index is `tail` before increment). See "Dispatch-time LSQ allocation (refined)" in CONTEXT.md (LSQ Round 10).
+
+### 1.1a LSQ Parent → SQStore: Store Execute (CalleeIfcCL)
+
+<!-- ADR 0024 — Decision 1: execute-time method takes dispatch-allocated sq_idx -->
+
 | Method | Args | Description |
 |--------|------|-------------|
-| `insert` | `seqnum: int, size: int, sq_head: int, is_atomic=False, is_sc=False, is_release=False, is_all_zeros=False, cache_maintenance=False` | Insert store at dispatch. No phys_addr (set to 0, `eff_addr_valid=False`). |
+| `execute` | `sq_idx: int, vaddr: int, size: int, data: int, tid: int, inst_list_idx: int=0, squashed: bool=False` | Trigger DTLB/D-Cache access for the store at dispatch-allocated `sq_idx`. Captures `vaddr`, `size`, `store_data`, `inst_list_idx` into the entry. Does NOT allocate (allocation happened at dispatch `insert`). `squashed=True` short-circuits to completion (see §3.12). Renamed from the prior execute-time `insert(seqnum, size, sq_head, ...)` per ADR 0024 Decision 1. |
+
+> **ADR 0024 (Decision 1):** the execute-time signature is `execute_store(sq_idx, vaddr, size, data, tid, inst_list_idx=0, squashed=False)` at the parent level; the SQStoreCL sub-block method is `execute` (above). `inst_list_idx` is persisted on the SQ entry (§2) so `fu_or_lsq_done_idx` can be fired at every completion (ADR 0024 / gap C5). `squashed` carries the lazy-squash flag from the IQ issue path (gap C6).
 
 ### 1.2 LSQ Parent → SQStore: Set Physical Address (CalleeIfcCL)
 
@@ -91,13 +105,23 @@ The SQStoreCL is a sub-block of the LSQ responsible for store queue management, 
 |--------|------|---------|-------------|
 | `has_stale` | `(tid)` | `bool` | Returns `True` if any entry for `tid` has `has_stale_translation=1`. Read-only — no `pending_*` buffer (combinational `state_*` scan). Parent polls to aggregate `tlbi_sync_comp`. |
 
+### 1.13 SQStore → LQCore: Dependent-loads Broadcast (CallerIfcCL)
+
+<!-- ADR 0024 — Decision 3 / Round 10 refined: dependent-loads broadcast -->
+
+| Signal | Args | Description |
+|--------|------|-------------|
+| `dependents_broadcast` | `(sq_idx: int, dependents: Bits[LQSize])` | Broadcast the SQ entry's `dependents` bit vector (width `LQSize`) to LQCoreCL when the SQ FSM reaches `executed` (data + PA valid — ready to forward). Each LQ entry with its bit set decrements its `pending_producers` counter; when `pending_producers` reaches 0, the LQ entry un-stalls and triggers DTLB. The LQ entry reuses the existing `stalled` field (shared with partial-forwarding stall). See §3.8. |
+
+> **ADR 0024 (Decision 3 — Dependent-loads broadcast refined, 2026-07-07):** this CallerIfcCL is the SQ-side half of the dependent-loads mechanism (the LQ-side half is LQCoreCL `dependents_update` CalleeIfcCL — see [LQCoreCL_SubBlock_Spec.md](LQCoreCL_SubBlock_Spec.md) §3.6). The broadcast is a single O(1) operation — LQCoreCL AND-matches the `LQSize`-bit vector against its own LQ indices in parallel (no sequential list iteration). Replaces the deprecated MDU `dependInsts[idx][]` list-of-`{seqnum, slot_idx}` pairs. See "Dependent-loads broadcast (refined)" in CONTEXT.md (LSQ Round 10).
+
 ---
 
 ## 2. Internal State
 
 | Variable | Type | Description |
 |----------|------|-------------|
-| `state_sq[idx]` | dict | SQ entry: `{valid, seqnum, vaddr, phys_addr, size, store_data, eff_addr_valid, committed, canWB, is_atomic, is_sc, is_release, is_all_zeros, cache_maintenance, completed, has_stale_translation, pc, split, fsm, dependents, non_spec}` |
+| `state_sq[idx]` | dict | SQ entry: `{valid, seqnum, vaddr, phys_addr, size, store_data, eff_addr_valid, committed, canWB, is_atomic, is_sc, is_release, is_all_zeros, cache_maintenance, completed, has_stale_translation, pc, split, fsm, dependents, non_spec, is_data_prefetch, inst_list_idx, squashed}` |
 | `state_store_head` | int | Oldest store (commit pointer) |
 | `state_store_tail` | int | Next free slot (insert pointer) |
 | `state_store_count` | int | Number of valid entries |
@@ -106,6 +130,7 @@ The SQStoreCL is a sub-block of the LSQ responsible for store queue management, 
 | `state_storeInFlight` | bool | TSO: one store in flight at a time |
 | `state_storesToWB` | int | Stores pending writeback counter |
 | `state_storeWBIt` | int | Writeback iterator index |
+| `state_isStoreBlocked[tid]` | bool | <!-- ADR 0024 --> Per-thread store-blocked flag (ADR 0024 Decision 4). Set when `dcache_store_pa_req.rdy()` returns False; cleared when the retried store is accepted. Tracks the blocked state for status reporting and retry-loop tracking. The trigger is `rdy()==False` (not a NACK) — CL interfaces use the `rdy()` guard, not NACK responses. |
 | `pending_tlbi_inv[tid]` | bool | TLBI invalidation pending for `tid` (ADR 0021 C3). Set by `tlbi_inv` CalleeIfcCL (Layer 1); consumed by `@update_ff` which sets `has_stale_translation=1` on matching in-flight entries. |
 | `state_tlbi_in_flight[tid]` | bool | TLBI sync barrier in progress for `tid` (ADR 0021 C3). Set when `pending_tlbi_inv[tid]` is consumed; cleared when `has_stale(tid)==False`. Drives parent's `tlbi_sync_comp` aggregation. |
 
@@ -119,6 +144,23 @@ The SQStoreCL is a sub-block of the LSQ responsible for store queue management, 
 > - **`vaddr`** — AddrWidth; the original virtual address from `execute_store`. Persisted at execute time (Stage A saves `eff_vaddr` to entry state — see LSQ_Block_Spec.md §3.4) so re-translation can re-issue DTLB after a TLBI shootdown without consulting the parent or DynInst. Previously `vaddr` was only used ephemerally at execute and discarded; C3 makes it persistent. See ADR 0021 C3 "Prerequisite" and LSQ_Block_Spec.md §1.9.
 > - **`has_stale_translation`** — 1-bit flag; set by `tlbi_inv(tid)` `@update_ff` when the entry matches the stale filter (`eff_addr_valid=1 && !completed=1`). Cleared only when the D-Cache store response arrives (in the `store_complete` handler: set `completed=1`, clear `has_stale_translation=0`) — full re-execution: DTLB re-translation → D-Cache response → clear. The `up_once_tlbi_stale_scan` block (§3.9) scans for `has_stale_translation=1` entries each cycle and re-issues `translate_req` (§1.11). See LSQ_Block_Spec.md §1.9 and §2.2.
 > - **`completed`** — 1-bit flag; D-Cache acknowledged the store (frees entry on head pop). **Already present in the ADR 0020 schema, but ADR 0021 C7 makes it load-bearing for a new purpose:** the new `up_ff_store_complete` @update_ff block (§3.11) batch-pops consecutive `completed=1` entries from the SQ head, replacing the prior `retire_store` CalleeIfcCL single-step advance. See LSQ_Block_Spec.md §2.2 (`completed` row), §3.5 (`up_ff_store_complete`).
+
+> **ADR 0024 update (2026-07-07):** the following new fields are added to the SQ entry struct (gap report resolution — Decisions 1, 3, 4 + gaps C5, C6, M4):
+>
+> | Field | Width | Description |
+> |-------|-------|-------------|
+> | `is_data_prefetch` | 1 | <!-- ADR 0024 --> Data-prefetch store flag (gap M4). Set at dispatch `insert` for data-prefetch stores. In `up_once_writeback_stores` (§3.10), `is_data_prefetch=True` stores SKIP the D-Cache send and just advance `state_storeWBIt` (complete immediately) — they carry no data to write. See "Store backpressure via rdy() (no NACK)" in CONTEXT.md (LSQ Round 10). |
+> | `inst_list_idx` | InstListIdxWidth | <!-- ADR 0024 --> instList entry index of this store (gap C5). Carried from the execute-time `execute(sq_idx, ..., inst_list_idx)` call (§1.1a) and persisted on the entry so `fu_or_lsq_done_idx(inst_list_idx)` can be fired at EVERY store completion (forwarded, D-Cache-responded, AMO, split-merge, squashed-bypass). Without this, the IQ's instList leaks memory-instruction entries. See "fu_or_lsq_done_idx at every completion" in CONTEXT.md (LSQ Round 10). |
+> | `squashed` | 1 | <!-- ADR 0024 --> Lazy-squash flag (gap C6). Carried from the execute-time `execute(..., squashed=True)` call. When set, the store short-circuits to completion: skip DTLB/CAM/D-Cache, send `lsq_execute_resp(squashed=True)` + `fu_or_lsq_done_idx(inst_list_idx)`. See §3.12. |
+>
+> **Split-dict fields (already implemented per ADR 0023, documented here for completeness):** the `split` sub-dict on a page-boundary-split store carries the per-fragment state used by `up_once_writeback_stores` (§3.10) and the `store_complete` handler (§3.11):
+>
+> | Split sub-field | Description |
+> |-----------------|-------------|
+> | `frag0_paddr` / `frag0_size` / `frag0_data` | Fragment-0 PA, size, data |
+> | `frag1_paddr` / `frag1_size` / `frag1_data` | Fragment-1 PA, size, data |
+> | `frag0_in_flight` / `frag1_in_flight` | In-flight flags set on issue; cleared by the corresponding `store_complete` response |
+> | `frag0_done` / `frag1_done` | <!-- ADR 0024 --> Done flags set when each fragment's `store_complete` response arrives. `completed=1` is set only when BOTH `frag0_done` AND `frag1_done` are True (§3.11). Already implemented per ADR 0023; documented here so the §3.11 batch-pop gate is unambiguous. |
 
 ### SQ Entry FSM
 
@@ -137,11 +179,27 @@ The SQStoreCL is a sub-block of the LSQ responsible for store queue management, 
 
 ## 3. Functionalities
 
-### 3.1 `insert(seqnum, size, sq_head, ...)` — Dispatch Insert
+### 3.1 `insert(seqnum, pc, tid, is_atomic, is_sc, mem_size)` — Dispatch Insert
 
-1. Allocate entry at `state_store_tail`
-2. Set `valid=True, seqnum, size, sq_head`, flags. `phys_addr=0, eff_addr_valid=False, fsm=idle`
-3. Advance `state_store_tail`
+<!-- ADR 0024 — Decision 1: dispatch-time insert with combinational return -->
+
+1. Compute `sq_idx` combinationally from the current `state_sq_alloc[tid]` tail pointer (the index is `tail` before increment — matches gem5's DynInst.sqIdx pattern).
+2. Return `sq_idx` to the caller (IEW stores it in the DynInst for use at execute time).
+3. `@update_ff` commits the allocation next cycle: set `valid=True, seqnum, pc, tid`, flags (`is_atomic`, `is_sc`, `non_spec` for atomics/acquire/release). `phys_addr=0, eff_addr_valid=False, fsm=idle`, `size=0, store_data=0, vaddr=0` (filled at execute). Advance `state_sq_alloc[tid]` tail.
+4. StoreSet prediction happens in the parent (LSQParentCL queries StoreSetCL `check_inst(pc)`); if a producer is predicted, the parent sets bit `lq_idx` in this store's `dependents` vector (§3.8).
+
+> **ADR 0024 (Decision 1):** `insert` does NOT take `size`/`data`/`vaddr`/`sq_head` — those arrive at execute time via `execute` (below). The prior signature `insert(seqnum, size, sq_head, ...)` is superseded. See "Dispatch-time LSQ allocation (refined)" in CONTEXT.md (LSQ Round 10).
+
+### 3.1a `execute(sq_idx, vaddr, size, data, tid, inst_list_idx, squashed)` — Store Execute (ADR 0024 Decision 1)
+
+<!-- ADR 0024 — Decision 1: execute-time method takes dispatch-allocated sq_idx -->
+
+1. Look up the entry at the dispatch-allocated `sq_idx` (no allocation — happened at `insert`).
+2. Capture `vaddr, size, store_data=data, inst_list_idx` into the entry (§2 schema). Set `squashed` flag if passed.
+3. If `squashed=True`: short-circuit to completion (§3.12) — skip DTLB/CAM/D-Cache, send `lsq_execute_resp(squashed=True)` + `fu_or_lsq_done_idx(inst_list_idx)`.
+4. Otherwise: trigger DTLB translation request (via parent `parent_translate_req` or sub-block `translate_req` on TLBI re-translation). On DTLB response, `set_phys_addr` (§3.2) runs the forward/violation/D-Cache continuation.
+
+> **ADR 0024 (Decision 1):** the execute-time method is renamed from the prior `insert(seqnum, size, sq_head, ...)` to `execute`. It takes the dispatch-allocated `sq_idx` (echoed from the DynInst) and skips allocation. `inst_list_idx` is persisted (§2) so `fu_or_lsq_done_idx` can fire at every completion (gap C5). `squashed` carries the lazy-squash flag (gap C6).
 
 ### 3.2 `set_phys_addr(idx, phys_addr)` — DTLB Translation Complete
 
@@ -174,6 +232,10 @@ The SQStoreCL is a sub-block of the LSQ responsible for store queue management, 
 >
 > **ADR 0021 callout (C10 — split D-Cache store access, 2026-07-06):** the legacy single-fragment `store_writeback` path above is the **aligned** store path. Split (page-boundary) stores are handled by `up_once_writeback_stores` (§3.10), which issues TWO `dcache_store_pa_req` requests — one per fragment — and waits for BOTH `store_complete` responses before setting `completed=1`. Split stores are marked non-forwardable (subsequent loads skip them in the SQ CAM — see §3.3 and ADR 0021 C10 decision 2). See §3.10 for the split-specific flow.
 
+> **ADR 0024 callout (Decision 4 — store backpressure via rdy(), no NACK, 2026-07-07):** store backpressure is handled by the CL `rdy()` guard, NOT by a NACK response. Before sending a store, `up_once_writeback_stores` (§3.10) checks `dcache_store_pa_req.rdy()`. If not ready, set `state_isStoreBlocked[tid]=True` (§2) and retry the same store next cycle (do NOT advance `state_storeWBIt`). When `rdy()` returns True, the store is sent and WBIt advances. **No `dcache_req_retry` CallerIfcCL** — CL interfaces use the `rdy()` convention, not NACK. The `state_isStoreBlocked[tid]` register still exists (for status reporting and retry-loop tracking) but the trigger is `rdy()==False`, not a NACK. The spec's prior `dcache_req_retry` interface is **removed (superseded by the rdy() convention)**. See "Store backpressure via rdy() (no NACK)" in CONTEXT.md (LSQ Round 10).
+>
+> <!-- ADR 0024 --> Two additional skip paths are added to `up_once_writeback_stores` (§3.10): (1) **data-prefetch stores** (`is_data_prefetch=True`) skip the D-Cache send entirely and just advance `state_storeWBIt` (complete immediately — they carry no data to write; gap M4). (2) **zero-size stores** (`size==0`) complete immediately without a D-Cache send (gap M4). Both set `committed=True, completed=True` and advance WBIt without consuming a D-Cache port.
+
 ### 3.6 `commit_stores(youngest_seqnum)` — Commit Stores
 
 1. Walk SQ head→tail, set `canWB=True` for entries with `seqnum <= youngest_seqnum`
@@ -185,9 +247,13 @@ The SQStoreCL is a sub-block of the LSQ responsible for store queue management, 
 
 1. Set `state_reservation_valid = True, state_reservation_addr = addr`
 
-### 3.8 Dependent-loads broadcast (ADR 0020)
+### 3.8 Dependent-loads broadcast (ADR 0020, refined ADR 0024)
+
+<!-- ADR 0024 — Decision 3 / Round 10 refined: dependent-loads broadcast CallerIfcCL -->
 
 > **ADR 0020 update (2026-07-06):** NEW functionality. When an SQ entry's FSM reaches the `executed` state (data + PA valid — ready to forward), SQStoreCL broadcasts that entry's `dependents` bit vector to LQCoreCL. Each LQ entry with its bit set in the broadcast clears the bit and decrements its `pending_producers` counter; when `pending_producers` reaches 0, the LQ entry un-stalls and executes. This **replaces MDU's `dependInsts[idx][]` list** — the prior mechanism required the MDU to iterate a per-store list of `{seqnum, slot_idx}` pairs and re-issue each dependent load through the IQ. See LSQ_Block_Spec.md §1.12 and [LQCoreCL_SubBlock_Spec.md](LQCoreCL_SubBlock_Spec.md) "Un-stall logic".
+
+> **ADR 0024 update (2026-07-07 — Decision 3, Round 10 refined):** the broadcast is exposed as the `dependents_broadcast` CallerIfcCL (§1.13) carrying `(sq_idx, dependents)` where `dependents` is a `Bits[LQSize]` vector in the **global LQ index space**. At dispatch-time `insert_load`, if StoreSetCL predicts a producer store, the LSQ parent sets bit `lq_idx` in the producer SQ entry's `dependents`. When the SQ entry's FSM reaches `executed` (data + PA valid), SQStoreCL broadcasts the vector; LQCoreCL's `dependents_update` CalleeIfcCL (LQCoreCL §3.6) AND-matches each LQ index against the vector, decrements `pending_producers`, and un-stalls when the counter reaches 0 — the LQ entry then triggers DTLB. The LQ entry reuses the existing `stalled` field (shared with partial-forwarding stall). Multi-producer: an LQ entry's bit may be set in multiple SQ entries' `dependents`; `pending_producers` tracks how many are still in-flight. See "Dependent-loads broadcast (refined)" in CONTEXT.md (LSQ Round 10).
 
 **Trigger:** SQ FSM transitions to `executed` (in `store_execute`, §3.4 — after violation scan completes and `eff_addr_valid=1` + `store_data` captured).
 
@@ -322,8 +388,28 @@ def up_once_writeback_stores():
             s.next_storesToWB[tid]    = s.state_storesToWB[tid] - 1
             break   # TSO: one store per cycle globally
 
+        # ----- ADR 0024 (gap M4): data-prefetch / zero-size skip paths -----
+        # is_data_prefetch: skip D-Cache send, just advance WBIt (no data to write).
+        # size == 0:        zero-size store, complete immediately (no D-Cache send).
+        if entry["is_data_prefetch"] or entry["size"] == 0:
+            entry["committed"] = True
+            entry["completed"] = True
+            entry["fsm"]       = "committed"
+            s.next_storeWBIt[tid]  = (local_wb_it + 1) % s.cfg_sq_per_thread
+            s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
+            continue   # no D-Cache port consumed; allow next store this cycle
+
         # ----- Aligned (single-fragment) path -----
+        # ADR 0024 (Decision 4): rdy() guard — no NACK. If the D-Cache store
+        # port is not ready, set state_isStoreBlocked[tid] and retry the SAME
+        # store next cycle (do NOT advance WBIt). CL interfaces use rdy(),
+        # not NACK responses.
         if not entry["is_all_zeros"]:
+            if not s.dcache_store_pa_req.rdy():
+                # Backpressure: block this thread's store, retry next cycle.
+                s.next_isStoreBlocked[tid] = True
+                continue   # do NOT advance WBIt; retry same store next cycle
+            s.next_isStoreBlocked[tid] = False
             cbo_type = entry["cbo_type"]
             pa_val   = entry["phys_addr"]
             sz_val   = entry["size"]
@@ -371,19 +457,22 @@ up_ff_store_complete (this block): batch-pop consecutive completed=1 entries fro
 **Pseudo-code:**
 ```
 # Layer 5 — @update_ff (only site that mutates state_store_head / state_sq[*].valid)
-def store_complete_handler(tid, seqnum, sq_idx):
+# <!-- ADR 0024 --> Signature per ADR 0023: store_complete(tid, sq_idx, is_frag1).
+#   is_frag1 identifies which fragment completed (replaces the internal
+#   frag0_in_flight/frag1_in_flight branching). For aligned stores is_frag1
+#   is ignored (single response → completed=1 immediately).
+def store_complete(tid, sq_idx, is_frag1=False):
     # Called from up_ff_dcache_resp when a store-completion response is buffered.
     # Clears storeInFlight so the next canWB store can fire (TSO).
     s.state_storeInFlight[tid] = False
     entry = s.state_sq[sq_idx]
     if entry["split"] is not None:
         # Split store: wait for BOTH fragment responses before completed=1.
-        if entry["split"]["frag0_in_flight"]:
-            entry["split"]["frag0_in_flight"] = False
-            entry["split"]["frag0_done"]      = True
-        elif entry["split"]["frag1_in_flight"]:
-            entry["split"]["frag1_in_flight"] = False
-            entry["split"]["frag1_done"]      = True
+        # is_frag1=False → frag0 done; is_frag1=True → frag1 done.
+        if not is_frag1:
+            entry["split"]["frag0_done"] = True
+        else:
+            entry["split"]["frag1_done"] = True
         if entry["split"]["frag0_done"] and entry["split"]["frag1_done"]:
             entry["completed"]              = True
             entry["has_stale_translation"]  = False   # ADR 0021 C3: clear on D-Cache resp
@@ -421,13 +510,31 @@ def up_ff_store_complete():
 
 > **`has_stale_translation` clear (ADR 0021 C3):** the `store_complete_handler` above also clears `has_stale_translation=False` when the entry reaches `completed=1`. This is the canonical clear site — full re-execution (DTLB → D-Cache → clear) is complete at this point. The `up_once_tlbi_stale_scan` block (§3.9) had set the flag and re-issued `translate_req`; the flag now clears only after the D-Cache responds to the re-translated store. See ADR 0021 C3 decision 2.
 
+### 3.12 Squashed-bypass path (ADR 0024 — gap C6)
+
+<!-- ADR 0024 — gap C6: squashed-bypass for stores -->
+
+> **ADR 0024 (gap C6 — Squashed-bypass path, 2026-07-07):** when the IQ issues a store with `squashed=True` (detected at issue time per lazy squash — pyisa ADR 0002), the LSQ skips ALL memory access (DTLB, CAM, D-Cache, AMO RMW, LR/SC) and short-circuits to completion. The `squashed` flag is carried on the execute-time `execute(sq_idx, ..., squashed=True)` interface (§1.1a) and persisted on the SQ entry (§2). See "Squashed-bypass path" in CONTEXT.md (LSQ Round 10).
+
+**Trigger:** `execute(sq_idx, ..., squashed=True)` — the `squashed` arg is True.
+
+**Flow:**
+1. Set `state_sq[sq_idx].squashed = True` (§2).
+2. Skip DTLB translation, SQ CAM participation, violation scan, D-Cache writeback.
+3. Send `lsq_execute_resp(seqnum, data=0, fault=0, squashed=True)` to WriteBack (WriteBack skips PhysRegFile write + Scoreboard + IEWControl signaling, but still calls `wakeDependents` to propagate wakeup — matches the architectural invariant "squashed instructions still wake dependents to avoid deadlock").
+4. Send `fu_or_lsq_done_idx(inst_list_idx)` to IQ (releases the instList entry — without this the instList leaks; gap C5).
+5. Mark the SQ entry for early release (it does not go through the normal commit→writeback pipeline).
+
+> **Note:** the SQ entry allocated at dispatch is NOT walked back on squash — the lazy-squash model leaves it in place; the squashed-bypass path simply completes it without side effects. `fu_or_lsq_done_idx` MUST be called (gap C5) so the IQ releases the instList entry — squashed completions are not exempt. See "fu_or_lsq_done_idx at every completion" in CONTEXT.md (LSQ Round 10).
+
 ---
 
 ## 4. Timing
 
 | Operation | Latency |
 |-----------|---------|
-| `insert` | 1 cycle (dispatch) |
+| `insert` | 1 cycle (dispatch) — <!-- ADR 0024 --> returns `sq_idx` combinationally; tail increment committed `@update_ff` |
+| `execute` | 1 cycle (execute-time; <!-- ADR 0024 --> captures vaddr/size/data/inst_list_idx, triggers DTLB) |
 | `set_phys_addr` | 1 cycle (DTLB response) |
 | `forward_query` | Combinational (same cycle) |
 | `store_execute` | 1 cycle (violation scan) — **ADR 0021 C10:** 1 cycle for aligned, 2 cycles for split (per-fragment `violation_check` calls, see §3.4) |
@@ -438,6 +545,10 @@ def up_ff_store_complete():
 | `up_ff_store_complete` (ADR 0021 C7) | 1 cycle per batch (pops up to `WritebackWidth` consecutive `completed=1` entries) |
 | `has_stale(tid)` (ADR 0021 C3) | Combinational (same cycle) |
 | `tlbi_sync_comp` aggregation | Combinational parent poll of `lq_core.has_stale` AND `sq_store.has_stale` (1 cycle) |
+| `dependents_broadcast` (ADR 0024 D3) | Combinational (same cycle as SQ FSM → `executed`); LQ `dependents_update` AND-match is combinational |
+| data-prefetch / zero-size store skip (ADR 0024) | 1 cycle (advance `state_storeWBIt` without D-Cache send) |
+| store backpressure retry (ADR 0024 D4) | 1 cycle per retry when `dcache_store_pa_req.rdy()==False` (retries same store, no WBIt advance) |
+| squashed-bypass store completion (ADR 0024 C6) | Combinational (short-circuit `execute_resp` + `fu_or_lsq_done_idx`; no DTLB/D-Cache) |
 
 > **ADR 0021 timing notes:**
 > - **C3 (TLBI):** the sync barrier latency = max time for any stale entry to complete full re-execution (DTLB walk + D-Cache response). The eager scan ensures the re-translation is issued the cycle after `tlbi_inv` is consumed, not deferred until next access.

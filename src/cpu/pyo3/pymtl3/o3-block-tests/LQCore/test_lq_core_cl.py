@@ -18,7 +18,7 @@ class TestReset:
 class TestInsert:
     def test_insert_adds_entry(self):
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_lq[0]["valid"] is True
@@ -30,7 +30,7 @@ class TestInsert:
 class TestSetPhysAddr:
     def test_set_phys_addr_sets_eff_addr_valid(self):
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -44,7 +44,7 @@ class TestViolationCheck:
     def test_violation_detected_on_overlap(self):
         """Store and load at same PA -> violation."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -58,7 +58,7 @@ class TestViolationCheck:
     def test_no_violation_on_different_addr(self):
         """Store and load at different PA -> no violation."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -71,7 +71,7 @@ class TestViolationCheck:
 class TestDCacheResp:
     def test_dcache_resp_completes_load(self):
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
         dut.dcache_resp(tag=0, data=0xDEAD, fault=0)
@@ -89,7 +89,7 @@ class TestViolationPayload:
     def test_violation_sticky_until_ack(self):
         """Violation state stays asserted until violation_ack (Spec §3.7 ADR 0003)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0, pc=0x2000)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, pc=0x2000)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -114,7 +114,7 @@ class TestViolationPayload:
     def test_violation_dropped_if_already_valid(self):
         """Second violation before ack is dropped (oldest-store-wins, Spec §3.7)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0, pc=0x2000)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, pc=0x2000)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -147,7 +147,7 @@ class TestMultiThreadInsert:
 
     def test_insert_tid0_uses_partition0(self):
         dut = make_lq_core(cfg_lq_size=8, cfg_max_threads=2)
-        dut.insert(seqnum=10, size=4, sq_head=0, tid=0)
+        dut.insert(0, seqnum=10, size=4, sq_head=0, tid=0)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_lq[0]["valid"] is True
@@ -157,7 +157,7 @@ class TestMultiThreadInsert:
 
     def test_insert_tid1_uses_partition1(self):
         dut = make_lq_core(cfg_lq_size=8, cfg_max_threads=2)
-        dut.insert(seqnum=20, size=4, sq_head=4, tid=1)
+        dut.insert(1 * dut.cfg_lq_per_thread + 0, seqnum=20, size=4, sq_head=4, tid=1)
         dut.sim_tick()
         dut.sim_tick()
         # tid=1 partition starts at global index 4
@@ -175,7 +175,7 @@ class TestMultiThreadInsert:
         """Sticky violation state is per-thread (Spec §3.7, ADR 0003)."""
         dut = make_lq_core(cfg_lq_size=8, cfg_max_threads=2)
         # tid=0: insert + translate + violate
-        dut.insert(seqnum=1, size=4, sq_head=0, pc=0x2000, tid=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, pc=0x2000, tid=0)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -199,7 +199,7 @@ class TestStrictlyOrdered:
     def test_strictly_ordered_flag_exists(self):
         """LQ entry has strictly_ordered flag (Spec §3.3, §3.10)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
         assert "strictly_ordered" in dut.state_lq[0]
@@ -208,7 +208,7 @@ class TestStrictlyOrdered:
     def test_strictly_ordered_insert(self):
         """strictly_ordered flag can be set at insert (Spec §3.10)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0, strictly_ordered=True)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, strictly_ordered=True)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_lq[0]["strictly_ordered"] is True
@@ -218,7 +218,7 @@ class TestLoadOnLoadViolation:
     def test_possible_load_violation_flag_exists(self):
         """LQ entry has possible_load_violation flag (Spec §3.7, §2.5)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
         assert "possible_load_violation" in dut.state_lq[0]
@@ -235,7 +235,7 @@ class TestLoadOnLoadViolation:
         """snoop_inv on in-flight load (eff_addr_valid + !completed) sets the
         possible_load_violation flag (ADR 0016)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -249,7 +249,7 @@ class TestLoadOnLoadViolation:
     def test_snoop_inv_skips_completed_loads(self):
         """snoop_inv does NOT mark already-completed loads (ADR 0016)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -264,7 +264,7 @@ class TestLoadOnLoadViolation:
     def test_snoop_inv_skips_untranslated_loads(self):
         """snoop_inv does NOT mark loads without eff_addr_valid (no PA yet)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_lq[0]["eff_addr_valid"] is False
@@ -275,7 +275,7 @@ class TestLoadOnLoadViolation:
     def test_snoop_inv_no_match_no_flag(self):
         """snoop_inv on non-overlapping PA does not set the flag."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -288,7 +288,7 @@ class TestLoadOnLoadViolation:
         """snoop_inv matches any PA within the same cache block (64-byte block).
         Load at 0x1004, snoop at 0x1000 -> same block -> flag set."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1004)
@@ -308,7 +308,7 @@ class TestLoadOnLoadViolation:
         -> violation raised, squash from older load A."""
         dut = make_lq_core()
         # Insert older load A at idx=0
-        dut.insert(seqnum=1, size=4, sq_head=0, pc=0x2000)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, pc=0x2000)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -318,7 +318,7 @@ class TestLoadOnLoadViolation:
         dut.sim_tick()
         assert dut.state_lq[0]["possible_load_violation"] is True
         # Insert younger load B at idx=1
-        dut.insert(seqnum=2, size=4, sq_head=1, pc=0x4000)
+        dut.insert(1, seqnum=2, size=4, sq_head=1, pc=0x4000)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=1, phys_addr=0x1000)
@@ -338,13 +338,13 @@ class TestLoadOnLoadViolation:
         """Overlap with older load but no possible_load_violation flag -> no
         violation (ADR 0016)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0, pc=0x2000)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, pc=0x2000)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # A in-flight, NO snoop
         assert dut.state_lq[0]["possible_load_violation"] is False
-        dut.insert(seqnum=2, size=4, sq_head=1, pc=0x4000)
+        dut.insert(1, seqnum=2, size=4, sq_head=1, pc=0x4000)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=1, phys_addr=0x1000)
@@ -358,7 +358,7 @@ class TestLoadOnLoadViolation:
         """Older load has possible_load_violation flag but no PA overlap with
         completing younger load -> no violation (ADR 0016)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0, pc=0x2000)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, pc=0x2000)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -366,7 +366,7 @@ class TestLoadOnLoadViolation:
         dut.snoop_inv(addr=0x1000)  # mark A
         dut.sim_tick()
         assert dut.state_lq[0]["possible_load_violation"] is True
-        dut.insert(seqnum=2, size=4, sq_head=1, pc=0x4000)
+        dut.insert(1, seqnum=2, size=4, sq_head=1, pc=0x4000)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=1, phys_addr=0x9000)  # different addr
@@ -380,14 +380,14 @@ class TestLoadOnLoadViolation:
         """Load-on-load violation is sticky until violation_ack (ADR 0003,
         ADR 0016 — same sticky+ack path as store-on-load)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0, pc=0x2000)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, pc=0x2000)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
         dut.snoop_inv(addr=0x1000)
         dut.sim_tick()
-        dut.insert(seqnum=2, size=4, sq_head=1, pc=0x4000)
+        dut.insert(1, seqnum=2, size=4, sq_head=1, pc=0x4000)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=1, phys_addr=0x1000)
@@ -407,14 +407,14 @@ class TestLoadOnLoadViolation:
         Spec §3.7, ADR 0003)."""
         dut = make_lq_core()
         # First violation: A (seq=1) marked, B (seq=2) completes -> violation
-        dut.insert(seqnum=1, size=4, sq_head=0, pc=0x2000)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, pc=0x2000)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
         dut.snoop_inv(addr=0x1000)
         dut.sim_tick()
-        dut.insert(seqnum=2, size=4, sq_head=1, pc=0x4000)
+        dut.insert(1, seqnum=2, size=4, sq_head=1, pc=0x4000)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=1, phys_addr=0x1000)
@@ -425,14 +425,14 @@ class TestLoadOnLoadViolation:
         assert dut.state_violation_valid[0] is True
         assert dut.state_violator_load_seq[0] == 1  # squash from older A
         # Second violation attempt: A2 (seq=3) marked, B2 (seq=4) completes
-        dut.insert(seqnum=3, size=4, sq_head=2, pc=0x5000)
+        dut.insert(2, seqnum=3, size=4, sq_head=2, pc=0x5000)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=2, phys_addr=0x2000)
         dut.sim_tick()
         dut.snoop_inv(addr=0x2000)
         dut.sim_tick()
-        dut.insert(seqnum=4, size=4, sq_head=3, pc=0x6000)
+        dut.insert(3, seqnum=4, size=4, sq_head=3, pc=0x6000)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=3, phys_addr=0x2000)
@@ -455,7 +455,7 @@ class TestFSMTranslated:
         """When fsm=='translated', up_once_load_translated continuation fires
         and transitions to 'waiting_resp' after issuing dcache_load_pa_req."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -466,7 +466,7 @@ class TestFSMTranslated:
     def test_waiting_resp_to_complete_on_dcache_resp(self):
         """fsm='waiting_resp' -> 'complete' on dcache_resp."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
@@ -512,9 +512,9 @@ class TestStrictlyOrderedReschedule:
     def test_strictly_ordered_not_at_head_clears_eff_addr_valid(self):
         """Strictly-ordered load not at commit head → eff_addr_valid cleared."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
-        dut.insert(seqnum=2, size=4, sq_head=1, strictly_ordered=True)
+        dut.insert(1, seqnum=2, size=4, sq_head=1, strictly_ordered=True)
         dut.sim_tick(); dut.sim_tick()
         # Translate B (not at head — head=0, B at local_idx=1)
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
@@ -525,7 +525,7 @@ class TestStrictlyOrderedReschedule:
     def test_strictly_ordered_at_head_proceeds(self):
         """Strictly-ordered load at commit head → proceeds normally."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0, strictly_ordered=True)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, strictly_ordered=True)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # up_process sets translated, up_once_load_translated proceeds
@@ -536,9 +536,9 @@ class TestStrictlyOrderedReschedule:
     def test_normal_load_not_at_head_proceeds(self):
         """Normal load (not strictly-ordered) not at commit head → proceeds."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
-        dut.insert(seqnum=2, size=4, sq_head=1)  # not strictly-ordered
+        dut.insert(1, seqnum=2, size=4, sq_head=1)  # not strictly-ordered
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
         dut.sim_tick(); dut.sim_tick()  # proceeds normally
@@ -548,9 +548,9 @@ class TestStrictlyOrderedReschedule:
     def test_reschedule_to_iq_called_with_seqnum(self):
         """reschedule_to_iq is called with the load's seqnum when rescheduling."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
-        dut.insert(seqnum=2, size=4, sq_head=1, strictly_ordered=True)
+        dut.insert(1, seqnum=2, size=4, sq_head=1, strictly_ordered=True)
         dut.sim_tick(); dut.sim_tick()
         reschedule_calls = []
         def capture_reschedule(seqnum):
@@ -564,9 +564,9 @@ class TestStrictlyOrderedReschedule:
     def test_rescheduled_load_invisible_to_snoop(self):
         """After reschedule, eff_addr_valid=0 → snoop_inv skips it (§3.10)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
-        dut.insert(seqnum=2, size=4, sq_head=1, strictly_ordered=True)
+        dut.insert(1, seqnum=2, size=4, sq_head=1, strictly_ordered=True)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
         dut.sim_tick(); dut.sim_tick()  # B rescheduled (eff_addr_valid=False)
@@ -577,9 +577,9 @@ class TestStrictlyOrderedReschedule:
     def test_rescheduled_load_invisible_to_violation_check(self):
         """After reschedule, eff_addr_valid=0 → violation_check skips it (§3.10)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
-        dut.insert(seqnum=2, size=4, sq_head=1, strictly_ordered=True)
+        dut.insert(1, seqnum=2, size=4, sq_head=1, strictly_ordered=True)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
         dut.sim_tick(); dut.sim_tick()  # B rescheduled (eff_addr_valid=False)
@@ -616,7 +616,7 @@ class TestADR0019Ports:
         def capture(*a, **k):
             fired.append(a)
         dut.dcache_load_pa_req.method = capture
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # fsm -> translated
@@ -647,11 +647,11 @@ class TestCommitLoads:
         verify count=1 and head entries 0,1 are invalid."""
         dut = make_lq_core()
         # Insert 3 loads: seqnum=1, 2, 3
-        dut.insert(seqnum=1, size=4, sq_head=0, tid=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, tid=0)
         dut.sim_tick(); dut.sim_tick()  # insert processed
-        dut.insert(seqnum=2, size=4, sq_head=0, tid=0)
+        dut.insert(1, seqnum=2, size=4, sq_head=0, tid=0)
         dut.sim_tick(); dut.sim_tick()
-        dut.insert(seqnum=3, size=4, sq_head=0, tid=0)
+        dut.insert(2, seqnum=3, size=4, sq_head=0, tid=0)
         dut.sim_tick(); dut.sim_tick()
         assert dut.state_lq_count[0] == 3
         # Commit loads up to seqnum=2
@@ -667,9 +667,9 @@ class TestCommitLoads:
     def test_commit_loads_advances_head(self):
         """commit_loads must advance state_lq_head past committed entries."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0, tid=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, tid=0)
         dut.sim_tick(); dut.sim_tick()
-        dut.insert(seqnum=2, size=4, sq_head=0, tid=0)
+        dut.insert(1, seqnum=2, size=4, sq_head=0, tid=0)
         dut.sim_tick(); dut.sim_tick()
         assert dut.state_lq_head[0] == 0
         dut.commit_loads(tid=0, youngest_seqnum=1)
@@ -681,7 +681,7 @@ class TestCommitLoads:
         """commit_loads with youngest_seqnum=0 when head has seqnum=1
         should not pop anything (1 > 0)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0, tid=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, tid=0)
         dut.sim_tick(); dut.sim_tick()
         assert dut.state_lq_count[0] == 1
         dut.commit_loads(tid=0, youngest_seqnum=0)
@@ -692,9 +692,9 @@ class TestCommitLoads:
     def test_commit_loads_all_entries(self):
         """commit_loads with youngest_seqnum >= all seqnums empties LQ."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0, tid=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, tid=0)
         dut.sim_tick(); dut.sim_tick()
-        dut.insert(seqnum=2, size=4, sq_head=0, tid=0)
+        dut.insert(1, seqnum=2, size=4, sq_head=0, tid=0)
         dut.sim_tick(); dut.sim_tick()
         dut.commit_loads(tid=0, youngest_seqnum=5)
         dut.sim_tick()
@@ -703,9 +703,9 @@ class TestCommitLoads:
     def test_commit_loads_per_thread(self):
         """commit_loads(tid=0, ...) must not affect tid=1's entries."""
         dut = make_lq_core(cfg_max_threads=2)
-        dut.insert(seqnum=1, size=4, sq_head=0, tid=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, tid=0)
         dut.sim_tick(); dut.sim_tick()
-        dut.insert(seqnum=10, size=4, sq_head=0, tid=1)
+        dut.insert(1 * dut.cfg_lq_per_thread + 0, seqnum=10, size=4, sq_head=0, tid=1)
         dut.sim_tick(); dut.sim_tick()
         assert dut.state_lq_count[0] == 1
         assert dut.state_lq_count[1] == 1
@@ -741,7 +741,7 @@ class TestSnoopReExec:
         def capture(*a, **k):
             fired.append(a)
         dut.dcache_load_pa_req.method = capture
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # fsm -> translated -> waiting_resp (in-flight)
@@ -769,7 +769,7 @@ class TestSnoopReExec:
         def capture(*a, **k):
             fired.append(a)
         dut.dcache_load_pa_req.method = capture
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # in-flight
@@ -791,7 +791,7 @@ class TestSnoopReExec:
         def capture(*a, **k):
             fired.append(a)
         dut.dcache_load_pa_req.method = capture
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # in-flight
@@ -811,7 +811,7 @@ class TestSnoopReExec:
         def capture(*a, **k):
             fired.append(a)
         dut.dcache_load_pa_req.method = capture
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # in-flight
@@ -833,12 +833,12 @@ class TestSnoopReExec:
             fired.append(a)
         dut.dcache_load_pa_req.method = capture
         # Insert older load A at idx=0
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # A in-flight
         # Insert younger load B at idx=1
-        dut.insert(seqnum=2, size=4, sq_head=1)
+        dut.insert(1, seqnum=2, size=4, sq_head=1)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=1, phys_addr=0x9000)  # different cache block
         dut.sim_tick()  # B in-flight
@@ -865,7 +865,7 @@ class TestSnoopReExec:
         def capture_ll(tid):
             ll_clears.append(tid)
         dut.ll_sc_clear_reservation.method = capture_ll
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # in-flight
@@ -898,7 +898,7 @@ class TestPartialForwardingStall:
         dut.forward_query.method = lambda *a, **k: (False, True, 0, 5)
         dcache_fired = []
         dut.dcache_load_pa_req.method = lambda *a, **k: dcache_fired.append(a)
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # fsm=translated → forward_query → partial stall
@@ -912,7 +912,7 @@ class TestPartialForwardingStall:
         """forward_query returns hit=True → load completes via forward, no stall."""
         dut = make_lq_core()
         dut.forward_query.method = lambda *a, **k: (True, False, 0xBEEF, 0)
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
@@ -927,7 +927,7 @@ class TestPartialForwardingStall:
         dut.forward_query.method = lambda *a, **k: (False, False, 0, 0)
         dcache_fired = []
         dut.dcache_load_pa_req.method = lambda *a, **k: dcache_fired.append(a)
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
@@ -949,7 +949,7 @@ class TestPartialForwardingStall:
                 return (False, True, 0, 5)  # partial: stall
             return (False, False, 0, 0)  # no match after store completed
         dut.forward_query.method = fwd_mock
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # stall
@@ -965,7 +965,7 @@ class TestPartialForwardingStall:
         """store_complete_notify with non-matching seqnum does NOT un-stall."""
         dut = make_lq_core()
         dut.forward_query.method = lambda *a, **k: (False, True, 0, 5)
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # stall
@@ -988,7 +988,7 @@ class TestPartialForwardingStall:
                 return (False, True, 0, 5)  # partial: stall
             return (True, False, 0xCAFE, 0)  # full hit after un-stall
         dut.forward_query.method = fwd_mock
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # stall (partial)
@@ -1044,7 +1044,7 @@ class TestTLBIStaleRetranslation:
     def test_lq_entry_has_stale_translation_field(self):
         """LQ entry has has_stale_translation field (Spec §2)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         assert "has_stale_translation" in dut.state_lq[0]
         assert dut.state_lq[0]["has_stale_translation"] is False
@@ -1053,7 +1053,7 @@ class TestTLBIStaleRetranslation:
         """LQ entry has vaddr field (prerequisite for C3 re-translation,
         Spec §2, ADR 0021 C3)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0, vaddr=0xDEAD)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, vaddr=0xDEAD)
         dut.sim_tick(); dut.sim_tick()
         assert "vaddr" in dut.state_lq[0]
         assert dut.state_lq[0]["vaddr"] == 0xDEAD
@@ -1065,7 +1065,7 @@ class TestTLBIStaleRetranslation:
         !completed=1) for that tid as stale: has_stale_translation=1,
         eff_addr_valid=0, completed=0."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0, vaddr=0x2000)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, vaddr=0x2000)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # in-flight (eff_addr_valid=True, completed=False)
@@ -1082,7 +1082,7 @@ class TestTLBIStaleRetranslation:
         """tlbi_inv does NOT mark already-completed loads (stale filter:
         eff_addr_valid=1 && !completed=1)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0, vaddr=0x2000)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, vaddr=0x2000)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # in-flight
@@ -1097,7 +1097,7 @@ class TestTLBIStaleRetranslation:
         """tlbi_inv does NOT mark loads without eff_addr_valid (no PA yet,
         so no stale translation to invalidate)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0, vaddr=0x2000)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, vaddr=0x2000)
         dut.sim_tick(); dut.sim_tick()
         assert dut.state_lq[0]["eff_addr_valid"] is False
         dut.tlbi_inv(tid=0)
@@ -1108,12 +1108,12 @@ class TestTLBIStaleRetranslation:
         """tlbi_inv(tid=0) does NOT mark tid=1 entries stale."""
         dut = make_lq_core(cfg_lq_size=8, cfg_max_threads=2)
         # tid=0 in-flight
-        dut.insert(seqnum=1, size=4, sq_head=0, vaddr=0x2000, tid=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, vaddr=0x2000, tid=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
         # tid=1 in-flight
-        dut.insert(seqnum=10, size=4, sq_head=0, vaddr=0x4000, tid=1)
+        dut.insert(1 * dut.cfg_lq_per_thread + 0, seqnum=10, size=4, sq_head=0, vaddr=0x4000, tid=1)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=4, phys_addr=0x5000)
         dut.sim_tick()
@@ -1133,7 +1133,7 @@ class TestTLBIStaleRetranslation:
         def capture(tag, vaddr, tid):
             translate_calls.append((tag, vaddr, tid))
         dut.translate_req.method = capture
-        dut.insert(seqnum=1, size=4, sq_head=0, vaddr=0x2000)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, vaddr=0x2000)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # in-flight
@@ -1152,7 +1152,7 @@ class TestTLBIStaleRetranslation:
         dut = make_lq_core()
         translate_calls = []
         dut.translate_req.method = lambda *a, **k: translate_calls.append(a)
-        dut.insert(seqnum=1, size=4, sq_head=0, vaddr=0x2000)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, vaddr=0x2000)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # in-flight, NOT stale
@@ -1165,7 +1165,7 @@ class TestTLBIStaleRetranslation:
     def test_has_stale_returns_false_when_no_stale_entries(self):
         """has_stale(tid) returns False when no entries for tid are stale."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0, vaddr=0x2000)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, vaddr=0x2000)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
@@ -1175,7 +1175,7 @@ class TestTLBIStaleRetranslation:
         """has_stale(tid) returns True when at least one entry for tid is
         stale."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0, vaddr=0x2000)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, vaddr=0x2000)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
@@ -1186,11 +1186,11 @@ class TestTLBIStaleRetranslation:
     def test_has_stale_per_thread(self):
         """has_stale(tid=0) and has_stale(tid=1) are independent."""
         dut = make_lq_core(cfg_lq_size=8, cfg_max_threads=2)
-        dut.insert(seqnum=1, size=4, sq_head=0, vaddr=0x2000, tid=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, vaddr=0x2000, tid=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
-        dut.insert(seqnum=10, size=4, sq_head=0, vaddr=0x4000, tid=1)
+        dut.insert(1 * dut.cfg_lq_per_thread + 0, seqnum=10, size=4, sq_head=0, vaddr=0x4000, tid=1)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=4, phys_addr=0x5000)
         dut.sim_tick()
@@ -1205,7 +1205,7 @@ class TestTLBIStaleRetranslation:
         """has_stale_translation is cleared when the D-Cache response arrives
         (full re-execution: DTLB -> D-Cache -> clear, Spec §3.11)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0, vaddr=0x2000)
+        dut.insert(0, seqnum=1, size=4, sq_head=0, vaddr=0x2000)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # in-flight
@@ -1248,7 +1248,7 @@ class TestSplitUnalignedDCacheAccess:
         """LQ entry has frag0_data, frag0_fault, frag0_received fields
         (Spec §2, ADR 0021 C10)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         for f in ("frag0_data", "frag0_fault", "frag0_received"):
             assert f in dut.state_lq[0]
@@ -1258,7 +1258,7 @@ class TestSplitUnalignedDCacheAccess:
         """LQ entry has frag1_data, frag1_fault, frag1_received fields
         (Spec §2, ADR 0021 C10)."""
         dut = make_lq_core()
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         for f in ("frag1_data", "frag1_fault", "frag1_received"):
             assert f in dut.state_lq[0]
@@ -1277,7 +1277,7 @@ class TestSplitUnalignedDCacheAccess:
         def capture(*a, **k):
             dcache_calls.append(a)
         dut.dcache_load_pa_req.method = capture
-        dut.insert(seqnum=1, size=8, sq_head=0)
+        dut.insert(0, seqnum=1, size=8, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         # Manually set up a split entry (parent normally does this)
         dut.state_lq[0]["split"] = {
@@ -1300,7 +1300,7 @@ class TestSplitUnalignedDCacheAccess:
         issuing both D-Cache requests."""
         dut = make_lq_core()
         dut.dcache_load_pa_req.method = lambda *a, **k: None
-        dut.insert(seqnum=1, size=8, sq_head=0)
+        dut.insert(0, seqnum=1, size=8, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.state_lq[0]["split"] = {
             "frag0_paddr": 0x0FFC, "frag0_size": 4,
@@ -1317,7 +1317,7 @@ class TestSplitUnalignedDCacheAccess:
         dut.forward_query.method = lambda *a, **k: (False, False, 0, 0)
         dcache_calls = []
         dut.dcache_load_pa_req.method = lambda *a, **k: dcache_calls.append(a)
-        dut.insert(seqnum=1, size=4, sq_head=0)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()
@@ -1330,7 +1330,7 @@ class TestSplitUnalignedDCacheAccess:
         sets frag0_received; does NOT complete the load (waiting for frag1)."""
         dut = make_lq_core()
         dut.dcache_load_pa_req.method = lambda *a, **k: None
-        dut.insert(seqnum=1, size=8, sq_head=0)
+        dut.insert(0, seqnum=1, size=8, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.state_lq[0]["split"] = {
             "frag0_paddr": 0x0FFC, "frag0_size": 4,
@@ -1350,7 +1350,7 @@ class TestSplitUnalignedDCacheAccess:
         fault and sets frag1_received; does NOT complete the load."""
         dut = make_lq_core()
         dut.dcache_load_pa_req.method = lambda *a, **k: None
-        dut.insert(seqnum=1, size=8, sq_head=0)
+        dut.insert(0, seqnum=1, size=8, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.state_lq[0]["split"] = {
             "frag0_paddr": 0x0FFC, "frag0_size": 4,
@@ -1373,7 +1373,7 @@ class TestSplitUnalignedDCacheAccess:
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         resp_calls = []
         dut.lsq_execute_resp.method = lambda *a, **k: resp_calls.append(a)
-        dut.insert(seqnum=1, size=8, sq_head=0)
+        dut.insert(0, seqnum=1, size=8, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.state_lq[0]["split"] = {
             "frag0_paddr": 0x0FFC, "frag0_size": 4,
@@ -1400,7 +1400,7 @@ class TestSplitUnalignedDCacheAccess:
         dut = make_lq_core()
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: None
-        dut.insert(seqnum=1, size=8, sq_head=0)
+        dut.insert(0, seqnum=1, size=8, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.state_lq[0]["split"] = {
             "frag0_paddr": 0x0FFC, "frag0_size": 4,
@@ -1427,7 +1427,7 @@ class TestSplitUnalignedDCacheAccess:
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         resp_calls = []
         dut.lsq_execute_resp.method = lambda *a, **k: resp_calls.append(a)
-        dut.insert(seqnum=1, size=8, sq_head=0)
+        dut.insert(0, seqnum=1, size=8, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.state_lq[0]["split"] = {
             "frag0_paddr": 0x0FFC, "frag0_size": 4,
@@ -1452,7 +1452,7 @@ class TestSplitUnalignedDCacheAccess:
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         resp_calls = []
         dut.lsq_execute_resp.method = lambda *a, **k: resp_calls.append(a)
-        dut.insert(seqnum=1, size=8, sq_head=0)
+        dut.insert(0, seqnum=1, size=8, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.state_lq[0]["split"] = {
             "frag0_paddr": 0x0FFC, "frag0_size": 4,
@@ -1474,7 +1474,7 @@ class TestSplitUnalignedDCacheAccess:
         dut = make_lq_core()
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: None
-        dut.insert(seqnum=1, size=8, sq_head=0)
+        dut.insert(0, seqnum=1, size=8, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.state_lq[0]["split"] = {
             "frag0_paddr": 0x0FFC, "frag0_size": 4,
@@ -1501,7 +1501,7 @@ class TestSplitSnoopScan:
     def _setup_split_load_inflight(self, dut, frag0_paddr=0x0FC0,
                                    frag1_paddr=0x2000):
         """Helper: insert a split load and get it to waiting_split_resp."""
-        dut.insert(seqnum=1, size=8, sq_head=0, vaddr=0x0FFC)
+        dut.insert(0, seqnum=1, size=8, sq_head=0, vaddr=0x0FFC)
         dut.sim_tick(); dut.sim_tick()
         dut.state_lq[0]["split"] = {
             "frag0_paddr": frag0_paddr, "frag0_size": 4,
@@ -1567,5 +1567,208 @@ class TestSplitSnoopScan:
         assert dut.state_lq[0]["frag1_received"] is False
         assert dut.state_lq[0]["fsm"] == "waiting_split_resp"
 
+
+class TestDependentsUpdate:
+    """C3: Dependent-loads un-stall via dependents_update CalleeIfcCL
+    (Spec §1.13, §3.6, ADR 0024 D3).
+
+    LQ entries carry a `pending_producers` counter (incremented by the parent
+    at insert_load for each predicted producer store). When an SQ entry
+    reaches fsm='executed', SQStoreCL broadcasts (sq_idx, dependents_bv) via
+    dependents_broadcast; LQCoreCL receives it via the dependents_update
+    CalleeIfcCL, AND-matches each LQ index against the bitvector, and
+    decrements pending_producers on matching entries. When the counter
+    reaches 0, the load un-stalls (stalled=False, fsm='translated') and
+    re-runs Stage B (forward CAM) / Stage C (D-Cache req).
+
+    Load execution is GATED in up_once_load_translated when
+    pending_producers > 0: the load enters the 'stalled' FSM state and does
+    NOT issue forward_query or dcache_load_pa_req until un-stalled.
+    """
+
+    def test_lq_entry_has_pending_producers_field(self):
+        """LQ entry has a `pending_producers` integer field (default 0)."""
+        dut = make_lq_core()
+        assert "pending_producers" in dut.state_lq[0]
+        assert dut.state_lq[0]["pending_producers"] == 0
+
+    def test_dependents_update_callee_ifc_exists(self):
+        """LQCoreCL exposes `dependents_update` CalleeIfcCL (Spec §1.13)."""
+        dut = make_lq_core()
+        assert hasattr(dut, "dependents_update")
+
+    def test_insert_clears_pending_producers(self):
+        """Insert resets pending_producers to 0 (entry reuse safety).
+
+        A freed LQ slot may have stale pending_producers from a prior load;
+        insert must clear it so the new load doesn't inherit a stale count."""
+        dut = make_lq_core()
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        # Pre-set pending_producers to non-default to test clearing on reuse
+        dut.state_lq[0]["pending_producers"] = 3
+        # Re-insert at the same slot (simulating reuse after commit_loads)
+        dut.insert(0, seqnum=99, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        assert dut.state_lq[0]["pending_producers"] == 0
+
+    def test_load_gated_when_pending_producers_positive(self):
+        """When pending_producers > 0, load execution is gated: no
+        forward_query, no dcache_load_pa_req, fsm set to 'stalled'."""
+        dut = make_lq_core()
+        fwd_calls = []
+        dut.forward_query.method = lambda *a, **k: fwd_calls.append(a)
+        dcache_fired = []
+        dut.dcache_load_pa_req.method = lambda *a, **k: dcache_fired.append(a)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        # Simulate parent setting pending_producers at dispatch (predicted
+        # producer store in-flight). The gating will set stalled=True.
+        dut.state_lq[0]["pending_producers"] = 1
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick()  # fsm -> translated
+        dut.sim_tick()  # up_once_load_translated: gating -> stalled
+        assert dut.state_lq[0]["fsm"] == "stalled"
+        assert dut.state_lq[0]["stalled"] is True
+        assert len(fwd_calls) == 0  # NO forward_query issued
+        assert len(dcache_fired) == 0  # NO D-Cache request issued
+
+    def test_load_not_gated_when_pending_producers_zero(self):
+        """When pending_producers == 0, load execution proceeds normally
+        (forward_query / dcache_load_pa_req issued)."""
+        dut = make_lq_core()
+        fwd_calls = []
+        dut.forward_query.method = lambda *a, **k: (fwd_calls.append(a), (False, False, 0, 0))[1]
+        dcache_fired = []
+        dut.dcache_load_pa_req.method = lambda *a, **k: dcache_fired.append(a)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        # pending_producers stays 0 (no predicted producer)
+        assert dut.state_lq[0]["pending_producers"] == 0
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick()  # fsm -> translated
+        dut.sim_tick()  # up_once_load_translated: proceeds to D-Cache
+        assert dut.state_lq[0]["fsm"] == "waiting_resp"
+        assert len(fwd_calls) == 1
+        assert len(dcache_fired) == 1
+
+    def test_dependents_update_decrements_pending_producers(self):
+        """dependents_update(sq_idx, bv) with bit lq_idx set decrements
+        pending_producers on that LQ entry."""
+        dut = make_lq_core()
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.state_lq[0]["pending_producers"] = 2
+        # Build a bitvector with bit 0 set (lq_idx=0 is dependent)
+        bv = [False] * dut.cfg_lq_size
+        bv[0] = True
+        dut.dependents_update(sq_idx=5, dependents=bv)
+        dut.sim_tick()
+        assert dut.state_lq[0]["pending_producers"] == 1
+
+    def test_dependents_update_skips_non_matching_lq_idx(self):
+        """dependents_update with bit NOT set for an LQ entry does NOT
+        decrement its pending_producers."""
+        dut = make_lq_core()
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.insert(1, seqnum=2, size=4, sq_head=1)
+        dut.sim_tick(); dut.sim_tick()
+        dut.state_lq[0]["pending_producers"] = 1
+        dut.state_lq[1]["pending_producers"] = 1
+        # Bitvector with only bit 1 set — entry 0 should NOT be decremented
+        bv = [False] * dut.cfg_lq_size
+        bv[1] = True
+        dut.dependents_update(sq_idx=5, dependents=bv)
+        dut.sim_tick()
+        assert dut.state_lq[0]["pending_producers"] == 1  # unchanged
+        assert dut.state_lq[1]["pending_producers"] == 0  # decremented
+
+    def test_dependents_update_does_not_decrement_below_zero(self):
+        """pending_producers is guarded against going negative (defensive:
+        parent should never set bit on an entry with no pending producers)."""
+        dut = make_lq_core()
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        # pending_producers is 0 (default); a spurious broadcast must not
+        # drive it negative.
+        bv = [False] * dut.cfg_lq_size
+        bv[0] = True
+        dut.dependents_update(sq_idx=5, dependents=bv)
+        dut.sim_tick()
+        assert dut.state_lq[0]["pending_producers"] == 0  # not negative
+
+    def test_dependents_update_unstalls_when_counter_reaches_zero(self):
+        """When pending_producers reaches 0 via dependents_update, the load
+        un-stalls (stalled=False, eff_addr_valid=True, fsm='translated') and
+        re-runs Stage B/C in the same cycle."""
+        dut = make_lq_core()
+        fwd_calls = []
+        dut.forward_query.method = lambda *a, **k: (fwd_calls.append(a), (False, False, 0, 0))[1]
+        dcache_fired = []
+        dut.dcache_load_pa_req.method = lambda *a, **k: dcache_fired.append(a)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.state_lq[0]["pending_producers"] = 1
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick()  # fsm -> translated
+        dut.sim_tick()  # gating -> stalled
+        assert dut.state_lq[0]["fsm"] == "stalled"
+        assert dut.state_lq[0]["stalled"] is True
+        # Broadcast: producer store executed → un-stall
+        bv = [False] * dut.cfg_lq_size
+        bv[0] = True
+        fwd_calls.clear()
+        dut.dependents_update(sq_idx=5, dependents=bv)
+        dut.sim_tick()  # un-stall → translated → re-run Stage B/C
+        assert dut.state_lq[0]["pending_producers"] == 0
+        assert dut.state_lq[0]["stalled"] is False
+        assert dut.state_lq[0]["eff_addr_valid"] is True
+        # Load re-ran Stage B (forward) then Stage C (D-Cache) in same cycle
+        assert len(fwd_calls) == 1
+        assert len(dcache_fired) == 1
+        assert dut.state_lq[0]["fsm"] == "waiting_resp"
+
+    def test_multiple_producers_require_multiple_broadcasts(self):
+        """pending_producers=2 requires two dependents_update broadcasts to
+        un-stall (multi-producer tracking)."""
+        dut = make_lq_core()
+        dut.forward_query.method = lambda *a, **k: (False, False, 0, 0)
+        dut.dcache_load_pa_req.method = lambda *a, **k: None
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.state_lq[0]["pending_producers"] = 2
+        dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.sim_tick(); dut.sim_tick()  # gating -> stalled
+        assert dut.state_lq[0]["fsm"] == "stalled"
+        # First broadcast: decrements to 1, still stalled
+        bv = [False] * dut.cfg_lq_size
+        bv[0] = True
+        dut.dependents_update(sq_idx=1, dependents=bv)
+        dut.sim_tick()
+        assert dut.state_lq[0]["pending_producers"] == 1
+        assert dut.state_lq[0]["stalled"] is True  # still stalled
+        assert dut.state_lq[0]["fsm"] == "stalled"
+        # Second broadcast: decrements to 0, un-stalls
+        dut.dependents_update(sq_idx=2, dependents=bv)
+        dut.sim_tick()
+        assert dut.state_lq[0]["pending_producers"] == 0
+        assert dut.state_lq[0]["stalled"] is False
+        assert dut.state_lq[0]["fsm"] == "waiting_resp"  # proceeded to D-Cache
+
+    def test_dependents_update_passes_sq_idx_and_bitvector(self):
+        """dependents_update accepts (sq_idx, dependents_bitvector) — the
+        bitvector is a list of bools width cfg_lq_size (matches SQStoreCL
+        dependents_broadcast payload)."""
+        dut = make_lq_core(cfg_lq_size=16)
+        dut.insert(0, seqnum=1, size=4, sq_head=0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.state_lq[0]["pending_producers"] = 1
+        bv = [False] * 16
+        bv[0] = True
+        # Should not raise — accepts (sq_idx:int, dependents:list[bool])
+        dut.dependents_update(sq_idx=7, dependents=bv)
+        dut.sim_tick()
+        assert dut.state_lq[0]["pending_producers"] == 0
 
 

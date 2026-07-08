@@ -55,6 +55,11 @@ class LQCoreCL(Component):
                     # snoop ReExec (Spec §3.7).  Set by insert when the load is
                     # a load-reserved (LR) instruction.
                     "is_lr": False,
+                    # ADR 0024 D3 (H4): AMO LQ+SQ pair flag. Set at insert_load
+                    # for AMO instructions. Causes forward_query to SKIP this
+                    # LQ's own SQ entry (same seqnum) — the AMO LQ needs the
+                    # OLD value from D-Cache, not the new value from its SQ.
+                    "is_atomic": False,
                     # C1: Partial-forwarding stall (Spec §3.6,
                     # LQCoreCL_SubBlock_Spec.md §3.2).  When forward_query
                     # returns partial=True (a younger store partially overlaps
@@ -93,6 +98,33 @@ class LQCoreCL(Component):
                     "frag1_data": 0,
                     "frag1_fault": 0,
                     "frag1_received": False,
+                    # ADR 0024 Decision 2 (C2): StoreSet predicted producer
+                    # seqnum. Set by parent.insert_load via
+                    # s.store_set.check_inst(pc) at dispatch time. 0 means no
+                    # prediction (load is not expected to depend on any
+                    # in-flight store); nonzero is the predicted producer's
+                    # seqnum, used by the scheduler to serialize this load
+                    # behind the producer.
+                    "predicted_producer_seq": 0,
+                    # ADR 0024 D3 (C3): pending_producers counter — number of
+                    # in-flight predicted producer stores this load is waiting
+                    # on. Incremented by the parent at insert_load for each
+                    # predicted producer; decremented by up_once_dependents_unstall
+                    # on each dependents_update broadcast from an SQ entry whose
+                    # bit lq_idx is set. When >0, up_once_load_translated GATES
+                    # load execution (no forward_query / dcache_load_pa_req) and
+                    # parks the entry in fsm='stalled'. When it reaches 0, the
+                    # un-stall block re-triggers fsm='translated' so Stage B/C
+                    # re-run (LSQ-owns-re-execution — no IQ re-issue, ADR 0020).
+                    "pending_producers": 0,
+                    # C5: inst_list_idx carried from execute_load (Spec §1.10).
+                    # Stored on the entry so fu_or_lsq_done_idx can fire at
+                    # completion without re-reading the DynInst.
+                    "inst_list_idx": 0,
+                    # C5: one-shot gate — set True when up_once_fu_or_lsq_done
+                    # (on the parent) fires fu_or_lsq_done_idx for this entry.
+                    # Reset to False on insert (entry reuse).
+                    "done_notified": False,
                 }
             return result
 
@@ -111,6 +143,7 @@ class LQCoreCL(Component):
 
         # Pending requests (Layer 1)
         s.pending_insert = False
+        s.pending_insert_lq_idx = 0  # ADR 0024 D1: passed in from parent (dispatch-time alloc)
         s.pending_insert_seqnum = 0
         s.pending_insert_size = 0
         s.pending_insert_sq_head = 0
@@ -118,6 +151,7 @@ class LQCoreCL(Component):
         s.pending_insert_strictly_ordered = False
         s.pending_insert_vaddr = 0  # C3: persist vaddr for re-translation
         s.pending_insert_is_lr = False  # G4: LL/SC load-reserved flag
+        s.pending_insert_is_atomic = False  # H4: ADR 0024 D3 AMO LQ+SQ pair flag
         s.pending_insert_tid = 0
 
         s.pending_set_phys_addr = False
@@ -164,6 +198,14 @@ class LQCoreCL(Component):
         s.pending_store_complete_notify = False
         s.pending_store_complete_notify_seqnum = 0
 
+        # ADR 0024 D3 (C3): pending dependents_update — buffered by the
+        # dependents_update CalleeIfcCL (Layer 1); consumed by
+        # up_once_dependents_unstall (Layer 2-4). Carries (sq_idx, dependents_bv)
+        # broadcast from SQStoreCL when an SQ entry reaches fsm='executed'.
+        s.pending_dependents_update = False
+        s.pending_dependents_update_sq_idx = 0
+        s.pending_dependents_update_dependents = None
+
         # Processed flags
         s.pending_insert_processed = False
         s.pending_set_phys_addr_processed = False
@@ -202,10 +244,17 @@ class LQCoreCL(Component):
         s.translate_req = CallerIfcCL()  # @export  (tag, vaddr, tid)
 
         # Layer 1: insert CalleeIfcCL — dispatch insert (no phys_addr)
+        # ADR 0024 D1: lq_idx is passed in from the parent (dispatch-time
+        # allocation with combinational return).  size/vaddr/is_lr are
+        # EXECUTE-time fields owned by execute_load; they default to None
+        # so the insert handler skips setting them (parent's insert_load
+        # doesn't pass them).  Sub-block tests that pass them directly
+        # get the legacy populate behavior for backward compatibility.
         def _insert_method():
-            def method(seqnum, size, sq_head, pc=0, strictly_ordered=False, tid=0,
-                       vaddr=0, is_lr=False):
+            def method(lq_idx, seqnum, size=None, sq_head=0, pc=0, strictly_ordered=False,
+                       tid=0, vaddr=None, is_lr=None, is_atomic=False):
                 s.pending_insert = True
+                s.pending_insert_lq_idx = lq_idx  # ADR 0024 D1
                 s.pending_insert_seqnum = seqnum
                 s.pending_insert_size = size
                 s.pending_insert_sq_head = sq_head
@@ -214,6 +263,7 @@ class LQCoreCL(Component):
                 s.pending_insert_tid = tid
                 s.pending_insert_vaddr = vaddr  # C3: persist vaddr
                 s.pending_insert_is_lr = is_lr  # G4: LL/SC
+                s.pending_insert_is_atomic = is_atomic  # H4: ADR 0024 D3
                 s.pending_insert_processed = False
             return method
         s.insert = CalleeIfcCL(method=_insert_method(), rdy=lambda: True)
@@ -299,6 +349,24 @@ class LQCoreCL(Component):
             method=_store_complete_notify_method(), rdy=lambda: True
         )
 
+        # Layer 1: dependents_update CalleeIfcCL (Spec §1.13, §3.6, ADR 0024 D3)
+        # Called by SQStoreCL when an SQ entry reaches fsm='executed' (data +
+        # PA valid). Carries (sq_idx, dependents_bv) where dependents_bv is a
+        # bit vector (list of bools, width cfg_lq_size) in global LQ index
+        # space. Buffers to pending state; up_once_dependents_unstall
+        # @update_once AND-matches each LQ index against the bitvector and
+        # decrements pending_producers on matching entries, un-stalling when
+        # the counter reaches 0.
+        def _dependents_update_method():
+            def method(sq_idx=0, dependents=None):
+                s.pending_dependents_update = True
+                s.pending_dependents_update_sq_idx = sq_idx
+                s.pending_dependents_update_dependents = dependents
+            return method
+        s.dependents_update = CalleeIfcCL(
+            method=_dependents_update_method(), rdy=lambda: True
+        )
+
         # Layer 1: tlbi_inv CalleeIfcCL (Spec §1.10, §3.8, ADR 0021 C3)
         # Called by parent (TLBI controller) to invalidate translations for a
         # tid.  Buffers to pending_tlbi_inv[tid]; @update_ff marks all
@@ -329,16 +397,31 @@ class LQCoreCL(Component):
         @update_once
         def up_process():
             # Process insert — dispatch insert (phys_addr set later by set_phys_addr)
-            # Per-thread partition (Spec §2.1)
+            # ADR 0024 D1: lq_idx is passed in from the parent (dispatch-time
+            # allocation).  state_lq_tail is kept as a mirror (advanced in
+            # up_clear) for violation scan / forward_query partition walks.
             if s.pending_insert and not s.pending_insert_processed:
                 tid = s.pending_insert_tid
-                base = tid * s.cfg_lq_per_thread
-                idx = base + s.state_lq_tail[tid]
+                idx = s.pending_insert_lq_idx  # ADR 0024 D1: use passed-in idx
                 entry = s.state_lq[idx]
                 entry["valid"] = True
                 entry["seqnum"] = s.pending_insert_seqnum
                 entry["phys_addr"] = 0
-                entry["size"] = s.pending_insert_size
+                # ADR 0024 D1: size/vaddr/is_lr are EXECUTE-time fields owned
+                # by execute_load (written directly to the entry by parent's
+                # up_process).  Insert sets them ONLY when explicitly passed
+                # (not None) — sub-block tests pass them directly for backward
+                # compatibility; parent's insert_load omits them so execute_load
+                # owns them (prevents tick-N+1 overwrite in combined-call pattern).
+                if s.pending_insert_size is not None:
+                    entry["size"] = s.pending_insert_size
+                if s.pending_insert_vaddr is not None:
+                    entry["vaddr"] = s.pending_insert_vaddr
+                if s.pending_insert_is_lr is not None:
+                    entry["is_lr"] = s.pending_insert_is_lr
+                # H4 (ADR 0024 D3): AMO LQ+SQ pair flag — set at insert_load
+                # (dispatch) so forward_query can skip this LQ's own SQ entry.
+                entry["is_atomic"] = s.pending_insert_is_atomic
                 entry["eff_addr_valid"] = False
                 entry["completed"] = False
                 entry["sq_head"] = s.pending_insert_sq_head
@@ -351,11 +434,25 @@ class LQCoreCL(Component):
                 # commit_loads frees it; clear any stale stall from prior load)
                 entry["stalled"] = False
                 entry["stalling_store_seq"] = 0
-                # C3: reset stale-translation state on insert; persist vaddr
-                # for potential re-translation after TLBI invalidation.
+                # ADR 0024 D3 (C3): reset pending_producers on insert (entry
+                # reuse safety — a freed slot may carry a stale counter from a
+                # prior load). The parent sets pending_producers AFTER insert
+                # commits (next cycle) when a StoreSet-predicted producer exists.
+                entry["pending_producers"] = 0
+                # C5: reset done_notified (one-shot gate) on entry reuse.
+                # inst_list_idx is NOT reset here — it is set by execute_load
+                # (parent.up_process), which may run in the SAME cycle as the
+                # insert forward.  Since LQCoreCL.up_process runs BEFORE
+                # parent.up_process (constraint U(lq_core.up_process) <
+                # U(up_process)), resetting inst_list_idx here would overwrite
+                # the value set by execute_load in the prior cycle.  This is
+                # safe because completed=False after insert (set above), so the
+                # scan won't fire until execute_load sets the new inst_list_idx.
+                entry["done_notified"] = False
+                # C3: reset stale-translation state on insert.  vaddr is an
+                # execute-time field (set by execute_load) and is persisted
+                # across TLBI re-translation — NOT set here.
                 entry["has_stale_translation"] = False
-                entry["vaddr"] = s.pending_insert_vaddr
-                entry["is_lr"] = s.pending_insert_is_lr  # G4: LL/SC
                 s.pending_insert_tail = (s.state_lq_tail[tid] + 1) % s.cfg_lq_per_thread
                 s.pending_insert_count = s.state_lq_count[tid] + 1
                 s.pending_insert_processed = True
@@ -659,6 +756,41 @@ class LQCoreCL(Component):
 
         s.up_once_unstall_partial_forward = up_once_unstall_partial_forward
 
+        # ADR 0024 D3 (C3): dependent-loads un-stall (Spec §3.6, §1.13).
+        # When dependents_update(sq_idx, dependents_bv) fires (an SQ entry
+        # reached fsm='executed' — data + PA valid), AND-match each LQ index
+        # against the bitvector.  For each LQ entry with its bit set,
+        # decrement pending_producers; when the counter reaches 0, un-stall
+        # the load (stalled=False, restore eff_addr_valid, fsm='translated')
+        # so up_once_load_translated re-runs Stage B (forward CAM, the
+        # producer may now forward) / Stage C (D-Cache req) in the SAME cycle.
+        # Runs BEFORE up_once_load_translated (constraint below) so un-stalled
+        # entries are picked up immediately.  Guard on pending_producers > 0
+        # prevents negative underflow on spurious broadcasts.
+        @update_once
+        def up_once_dependents_unstall():
+            if s.pending_dependents_update:
+                bv = s.pending_dependents_update_dependents
+                if bv is not None:
+                    for lq_idx in range(s.cfg_lq_size):
+                        if lq_idx >= len(bv) or not bv[lq_idx]:
+                            continue
+                        entry = s.state_lq[lq_idx]
+                        if not entry["valid"]:
+                            continue
+                        if entry["pending_producers"] > 0:
+                            entry["pending_producers"] -= 1
+                            if entry["pending_producers"] == 0 and entry.get("stalled", False):
+                                entry["stalled"] = False
+                                entry["stalling_store_seq"] = 0
+                                entry["eff_addr_valid"] = True
+                                entry["fsm"] = "translated"  # re-trigger Stage B/C
+                s.pending_dependents_update = False
+                s.pending_dependents_update_sq_idx = 0
+                s.pending_dependents_update_dependents = None
+
+        s.up_once_dependents_unstall = up_once_dependents_unstall
+
         # C3: TLBI stale mark (Spec §3.8, ADR 0021 C3)
         # Consume pending_tlbi_inv[tid] and mark in-flight entries for tid
         # as stale.  Stale filter: eff_addr_valid=1 && !completed=1 (matches
@@ -711,6 +843,11 @@ class LQCoreCL(Component):
         # Spec §3.10: strictly-ordered load not at LQ commit head is rescheduled.
         # C1: If forward_query returns partial=True, stall the load internally
         # (ADR 0020: LSQ-owns-re-execution — no IQ re-issue).
+        # ADR 0024 D3 (C3): GATE on pending_producers > 0 — if the load is
+        # predicted dependent on an in-flight producer store, park in
+        # fsm='stalled' (no forward_query / dcache_load_pa_req) until
+        # up_once_dependents_unstall decrements the counter to 0 and
+        # re-triggers fsm='translated'.
         @update_once
         def up_once_load_translated():
             for idx in range(s.cfg_lq_size):
@@ -719,6 +856,17 @@ class LQCoreCL(Component):
                 if not s.state_lq[idx]["valid"]:
                     continue
                 entry = s.state_lq[idx]
+
+                # ADR 0024 D3 (C3): dependent-loads gating.  If waiting on a
+                # predicted producer store, park in 'stalled' so the load
+                # doesn't consume the SQ CAM / D-Cache port prematurely.
+                # up_once_dependents_unstall (runs before this block) will
+                # re-trigger fsm='translated' when pending_producers hits 0.
+                if entry.get("pending_producers", 0) > 0:
+                    entry["stalled"] = True
+                    entry["eff_addr_valid"] = False
+                    entry["fsm"] = "stalled"
+                    continue
 
                 # Spec §3.10: Strictly-ordered load not at LQ commit head → reschedule.
                 # Clear eff_addr_valid (invisible to CAMs/snoops), set fsm back to idle,
@@ -759,11 +907,16 @@ class LQCoreCL(Component):
 
                 # Stage B: SQ CAM forward search (combinational)
                 # C1: forward_query returns 4-tuple (hit, partial, data, stalling_seq)
+                # H4 (ADR 0024 D3): pass load_is_atomic + load_seqnum so the SQ
+                # CAM can skip the AMO's own SQ entry (matching seqnum).
                 fwd_hit = False
                 fwd_partial = False
                 fwd_data = 0
                 fwd_stalling_seq = 0
-                result = s.forward_query(idx, phys_addr, size, sq_head)
+                result = s.forward_query(idx, phys_addr, size, sq_head,
+                                         tid=entry["tid"],
+                                         load_is_atomic=entry["is_atomic"],
+                                         load_seqnum=entry["seqnum"])
                 if result is not None:
                     fwd_hit = result[0] if len(result) > 0 else False
                     fwd_partial = result[1] if len(result) > 1 else False
@@ -799,6 +952,12 @@ class LQCoreCL(Component):
             # C1: un-stall runs before load_translated so un-stalled entries
             # (fsm set to 'translated') are picked up in the SAME cycle.
             U(up_once_unstall_partial_forward) < U(up_once_load_translated),
+            # ADR 0024 D3 (C3): dependents_update stores before un-stall reads
+            M(s.dependents_update) < U(up_once_dependents_unstall),
+            # C3: dependent-loads un-stall runs before load_translated so
+            # un-stalled entries (fsm set to 'translated', pending_producers=0)
+            # are picked up in the SAME cycle.
+            U(up_once_dependents_unstall) < U(up_once_load_translated),
             # C3: tlbi_inv stores before stale_mark reads
             M(s.tlbi_inv) < U(up_once_tlbi_stale_mark),
             # C3: stale_mark runs before stale_scan so newly-stale entries are
@@ -819,6 +978,7 @@ class LQCoreCL(Component):
                 s.state_lq_tail = [0] * s.cfg_max_threads
                 s.state_lq_count = [0] * s.cfg_max_threads
                 s.pending_insert = False
+                s.pending_insert_lq_idx = 0  # ADR 0024 D1
                 s.pending_insert_seqnum = 0
                 s.pending_insert_size = 0
                 s.pending_insert_sq_head = 0
@@ -850,6 +1010,7 @@ class LQCoreCL(Component):
                 s.pending_insert_strictly_ordered = False
                 s.pending_insert_vaddr = 0  # C3: reset vaddr
                 s.pending_insert_is_lr = False  # G4: reset LL/SC flag
+                s.pending_insert_is_atomic = False  # H4: reset AMO flag
                 s.pending_dcache_resp = False
                 s.pending_dcache_resp_tag = 0
                 s.pending_dcache_resp_data = 0
@@ -864,6 +1025,10 @@ class LQCoreCL(Component):
                 # C1: reset store_complete_notify pending state
                 s.pending_store_complete_notify = False
                 s.pending_store_complete_notify_seqnum = 0
+                # ADR 0024 D3 (C3): reset dependents_update pending state
+                s.pending_dependents_update = False
+                s.pending_dependents_update_sq_idx = 0
+                s.pending_dependents_update_dependents = None
                 # C3: reset tlbi_inv pending state
                 s.pending_tlbi_inv = [False] * s.cfg_max_threads
                 s.pending_insert_processed = False
