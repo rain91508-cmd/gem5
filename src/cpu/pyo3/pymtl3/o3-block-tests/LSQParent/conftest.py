@@ -38,14 +38,16 @@ def make_lsq_parent(**kwargs):
     dut.dtlb_probe.dcache_va_probe_req.method = lambda *a, **k: None
     dut.dtlb_probe.dcache_va_probe_pa.method = lambda *a, **k: None
     dut.lq_core.violation_signal.method = lambda *a, **k: None
-    # G4/G7: Mock sub-block CallerIfcCLs that tests may need
-    dut.lq_core.forward_query.method = lambda *a, **k: (False, False, 0, 0)
+    # forward_query is internal cross-component wiring (lq_core //= sq_store).
+    # Do NOT mock — let the real CAM run. Empty SQ naturally returns miss;
+    # tests with real stores in SQ get forwarding hits. E2E tests must use
+    # real HW behavior without sub-block mock overrides.
     if hasattr(dut.lq_core, "translate_req"):
         dut.lq_core.translate_req.method = lambda *a, **k: None
     if hasattr(dut.sq_store, "translate_req"):
         dut.sq_store.translate_req.method = lambda *a, **k: None
-    if hasattr(dut.sq_store, "violation_check"):
-        dut.sq_store.violation_check.method = lambda *a, **k: None
+    # violation_check is internal cross-component wiring (sq_store //= lq_core).
+    # Do NOT mock — E2E tests need real violation detection flow.
     # Parent-driven external CallerIfcCLs (fired by parent's up_process)
     dut.violation_signal.method = lambda *a, **k: None
     dut.mdu_violation.method = lambda *a, **k: None

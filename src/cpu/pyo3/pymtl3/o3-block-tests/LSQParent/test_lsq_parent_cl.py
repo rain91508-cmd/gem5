@@ -3318,3 +3318,622 @@ class TestN2DecodeInfoAtInsert:
         )
 
 
+class TestEndToEndIntegration:
+    """End-to-end LSQ integration tests exercising FULL pipeline flows.
+
+    Each test verifies a complete load/store lifecycle from dispatch to
+    completion, exercising multiple subsystems together (DTLB + LQ + SQ +
+    StoreSet + D-Cache + commit + writeback).
+    """
+
+    # ------------------------------------------------------------------
+    # Test 1: Simple load completion (DTLB + LQ + D-Cache + done + WB)
+    # ------------------------------------------------------------------
+    def test_e2e_simple_load_completion(self):
+        """Full flow: insert_load -> execute_load -> DTLB translate ->
+        D-Cache resp -> fu_or_lsq_done_idx fires -> entry completed.
+        Verify done_calls and ro_calls capture lists."""
+        dut = make_lsq_parent()
+        done_calls = []
+        ro_calls = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
+        dut.ro_inst_executed.method = lambda *a, **k: ro_calls.append(a)
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dcache_load_pa_req.method = lambda *a, **k: None
+        LOAD_SEQNUM = 7
+        LOAD_TID = 0
+        LOAD_ILIDX = 42
+        lq_idx = dut.insert_load(seqnum=LOAD_SEQNUM, tid=LOAD_TID, pc=0,
+                                 mem_size=4)
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=LOAD_TID,
+                         inst_list_idx=LOAD_ILIDX)
+        dut.sim_tick()  # process insert + execute + DTLB req
+        dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB hit
+        dut.sim_tick()  # parent routes -> set_phys_addr (buffered)
+        dut.sim_tick()  # commit set_phys_addr -> up_once_load_translated -> dcache_load_pa_req
+        dut.dcache_resp(0, 0xCAFE, 0)  # D-Cache response (LQ tag=0)
+        dut.sim_tick()  # dcache_resp processed, completed=True
+        dut.sim_tick()  # C5 scan fires fu_or_lsq_done_idx + ro_inst_executed
+        assert LOAD_ILIDX in done_calls, (
+            f"fu_or_lsq_done_idx should fire with inst_list_idx={LOAD_ILIDX} "
+            f"on load completion (done_calls={done_calls})"
+        )
+        assert (LOAD_SEQNUM, LOAD_TID) in ro_calls, (
+            f"ro_inst_executed should fire with (seqnum={LOAD_SEQNUM}, "
+            f"tid={LOAD_TID}) on load completion (ro_calls={ro_calls})"
+        )
+        assert dut.lq_core.state_lq[lq_idx]["completed"] is True, (
+            "LQ entry should be completed after D-Cache response"
+        )
+
+    # ------------------------------------------------------------------
+    # Test 2: Simple store completion (DTLB + SQ + commit + WB + D-Cache)
+    # ------------------------------------------------------------------
+    def test_e2e_simple_store_completion(self):
+        """Full flow: insert_store -> execute_store -> DTLB -> fsm=executed
+        -> commit_stores -> writeback -> D-Cache store_pa_req ->
+        store_complete (dcache_resp) -> fu_or_lsq_done_idx fires ->
+        entry completed+committed."""
+        dut = make_lsq_parent()
+        done_calls = []
+        ro_calls = []
+        store_fired = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
+        dut.ro_inst_executed.method = lambda *a, **k: ro_calls.append(a)
+        dut.dcache_store_pa_req.method = lambda *a, **k: store_fired.append(a)
+        STORE_SEQNUM = 9
+        STORE_TID = 0
+        STORE_ILIDX = 99
+        sq_idx = dut.insert_store(seqnum=STORE_SEQNUM, tid=STORE_TID, pc=0,
+                                  mem_size=4)
+        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=STORE_TID,
+                          inst_list_idx=STORE_ILIDX)
+        dut.sim_tick()  # process insert + execute + DTLB req
+        sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
+        dut.translate_result(sq_tag, 0x2000, 0, False, 0)  # DTLB hit
+        dut.sim_tick()  # set_phys_addr (buffered)
+        dut.sim_tick()  # commit set_phys_addr -> up_once_store_translated -> fsm='executed'
+        dut.commit_stores(tid=STORE_TID, youngest_seqnum=STORE_SEQNUM)
+        dut.sim_tick()  # process commit_stores
+        dut.sim_tick()  # canWB=True + up_once_writeback_stores -> dcache_store_pa_req
+        assert len(store_fired) == 1, (
+            f"dcache_store_pa_req should fire once during writeback "
+            f"(store_fired={store_fired})"
+        )
+        dut.dcache_resp(sq_tag, 0, 0)  # D-Cache ack (store_complete)
+        # store_complete method sets completed=True directly (synchronous write)
+        assert dut.sq_store.state_sq[sq_idx]["completed"] is True, (
+            "SQ entry should be completed immediately after store_complete"
+        )
+        dut.sim_tick()  # @update_ff: batch-pop gates on done_notified=False -> defers
+                         # @update_once: C5 scan sets done_notified=True
+        dut.sim_tick()  # @update_ff: batch-pop NOW pops (done_notified=True)
+                         # -> valid=False, completed=False (entry freed)
+        assert STORE_ILIDX in done_calls, (
+            f"fu_or_lsq_done_idx should fire with inst_list_idx={STORE_ILIDX} "
+            f"on store completion (done_calls={done_calls})"
+        )
+        assert (STORE_SEQNUM, STORE_TID) in ro_calls, (
+            f"ro_inst_executed should fire with (seqnum={STORE_SEQNUM}, "
+            f"tid={STORE_TID}) on store completion (ro_calls={ro_calls})"
+        )
+        # After batch-pop: entry is freed (valid=False, completed=False)
+        assert dut.sq_store.state_sq[sq_idx]["valid"] is False, (
+            "SQ entry should be freed after batch-pop"
+        )
+        assert dut.sq_store.state_sq[sq_idx]["committed"] is True, (
+            "SQ entry should be committed after writeback"
+        )
+
+    # ------------------------------------------------------------------
+    # Test 3: Store forwarding to load (SQ forward CAM hit, no D-Cache)
+    # ------------------------------------------------------------------
+    def test_e2e_store_forwarding_to_load(self):
+        """Load depends on older store (same PA). Both dispatch in same
+        cycle (combined-call pattern: sq_head=0 for load, store in scan
+        range). Store translates first → eff_addr_valid in SQ. Then load
+        translates → forward_query CAM hits store → forwarded data, no
+        D-Cache. Uses parent interfaces only."""
+        dut = make_lsq_parent()
+        done_calls = []
+        dcache_load_fired = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dcache_load_pa_req.method = \
+            lambda *a, **k: dcache_load_fired.append(a)
+        LOAD_ILIDX = 22
+        PA = 0x1000
+
+        # Combined-call: insert both + execute both in same cycle.
+        # sq_head captured at dispatch time = 0 (store not yet committed),
+        # so the store at sq_idx=0 is in the forward CAM scan range.
+        sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x8000, mem_size=4)
+        lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x4000, mem_size=4)
+        dut.execute_store(sq_idx, vaddr=PA, data=0xDEAD, tid=0)
+        dut.execute_load(lq_idx, vaddr=PA, tid=0,
+                         inst_list_idx=LOAD_ILIDX)
+        dut.sim_tick()  # process all 4 callee calls: insert+execute store+load
+        # Store DTLB first (so store PA in SQ before load forward_query)
+        sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
+        dut.translate_result(sq_tag, PA, 0, False, 0)
+        dut.sim_tick()  # set_phys_addr buffered
+        dut.sim_tick()  # eff_addr_valid=True, fsm='executed'
+        # Load DTLB now (store already in SQ with PA valid)
+        dut.translate_result(lq_idx, PA, 0, False, 0)
+        dut.sim_tick()  # set_phys_addr → fsm='translated'
+        dut.sim_tick()  # up_once_load_translated: forward CAM hits store→forwarded
+        dut.sim_tick()  # C5 scan fires
+        assert LOAD_ILIDX in done_calls, (
+            f"fu_or_lsq_done_idx should fire for forwarded load "
+            f"(done_calls={done_calls})"
+        )
+        assert len(dcache_load_fired) == 0, (
+            f"D-Cache load request should NOT fire when store forwarding "
+            f"hits (dcache_load_fired={dcache_load_fired})"
+        )
+        assert dut.lq_core.state_lq[lq_idx]["completed"] is True, (
+            "LQ entry should be completed via store forwarding"
+        )
+
+    # ------------------------------------------------------------------
+    # Test 4: StoreSet prediction full cycle (N1 + C3 end-to-end)
+    # ------------------------------------------------------------------
+    def test_e2e_storeset_prediction_full_cycle(self):
+        """Full StoreSet cycle: (a) violation trains SSIT, (b) store
+        executes -> issue_store fires -> LFST populated, (c) new load with
+        trained PC -> check_inst returns valid producer -> dependents bit
+        set -> pending_producers=1 -> load stalls, (d) producer store
+        executes -> dependents_broadcast -> pending_producers=0 -> load
+        un-stalls -> D-Cache req. This is the FULL end-to-end of N1+C3."""
+        dut = make_lsq_parent()
+        dcache_fired = []
+        dut.dcache_load_pa_req.method = \
+            lambda *a, **k: dcache_fired.append(a)
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+
+        # (a) Violation trains SSIT (store_pc=0x8000, load_pc=0x4000)
+        dut.store_set.violation(0x8000, 0x4000)
+        dut.sim_tick()  # SSIT trained
+        ssit_idx = dut.store_set._ssit_idx(0x4000)
+        ssid = dut.store_set.state_SSIT_ssid[ssit_idx]
+
+        # (b) N1: insert + execute store A -> issue_store fires automatically
+        sq_idx_a = dut.insert_store(seqnum=5, tid=0, pc=0x8000, mem_size=4)
+        dut.sim_tick(); dut.sim_tick()  # insert commits
+        dut.execute_store(sq_idx_a, vaddr=0x2000, data=0xCAFE, tid=0)
+        dut.sim_tick()  # process execute_store
+        sq_tag_a = (1 << (dut.cfg_tag_n + 1)) | sq_idx_a
+        dut.translate_result(sq_tag_a, 0x2000, 0, False, 0)
+        dut.sim_tick()  # set_phys_addr (buffered)
+        dut.sim_tick()  # fsm='executed' -> store_executed -> issue_store pending
+        dut.sim_tick()  # up_commit processes pending_issue -> LFST populated
+        assert dut.store_set.state_validLFST[ssid] is True, (
+            "N1: LFST should be populated after store executes"
+        )
+        assert dut.store_set.state_LFST[ssid] == 5, (
+            f"N1: LFST[ssid] should be 5, got {dut.store_set.state_LFST[ssid]}"
+        )
+        valid, _, sn = dut.store_set.check_inst(0x4000)
+        assert valid and sn == 5, (
+            f"N1: check_inst should return (True, ssid, 5), got ({valid}, _, {sn})"
+        )
+
+        # (c) Update LFST for store B, insert store B (not executed) + load
+        dut.store_set.issue_store(8, ssid)  # LFST[ssid] = 8
+        dut.sim_tick()  # LFST updated
+        sq_idx_b = dut.insert_store(seqnum=8, tid=0, pc=0x8000, mem_size=4)
+        dut.sim_tick(); dut.sim_tick()  # insert commits
+        lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x4000, mem_size=4)
+        dut.sim_tick(); dut.sim_tick()  # insert commits
+        assert dut.sq_store.state_sq[sq_idx_b]["dependents"][lq_idx] is True, (
+            "C3: dependents bit should be set on producer SQ entry (store B)"
+        )
+        assert dut.lq_core.state_lq[lq_idx]["pending_producers"] == 1, (
+            f"C3: pending_producers should be 1, got "
+            f"{dut.lq_core.state_lq[lq_idx]['pending_producers']}"
+        )
+
+        # (d) Execute load -> stalls; Execute store B -> broadcast -> un-stall
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
+        dut.sim_tick()  # DTLB translate_req
+        dut.translate_result(lq_idx, 0x1000, 0, False, 0)  # DTLB response
+        dut.sim_tick()  # set_phys_addr -> fsm='translated'
+        dut.sim_tick()  # gating -> fsm='stalled' (pending_producers > 0)
+        assert dut.lq_core.state_lq[lq_idx]["fsm"] == "stalled", (
+            f"C3: load should be stalled (pending_producers>0), got fsm="
+            f"{dut.lq_core.state_lq[lq_idx]['fsm']}"
+        )
+        assert len(dcache_fired) == 0, (
+            "C3: NO D-Cache request should fire while load is stalled"
+        )
+        # Execute store B -> fsm='executed' -> dependents_broadcast -> un-stall
+        dut.execute_store(sq_idx_b, vaddr=0x2000, data=0xCAFE, tid=0)
+        dut.sim_tick()  # DTLB translate_req for store B
+        sq_tag_b = (1 << (dut.cfg_tag_n + 1)) | sq_idx_b
+        dut.translate_result(sq_tag_b, 0x2000, 0, False, 0)
+        dut.sim_tick()  # set_phys_addr -> fsm='executed' -> dependents_broadcast
+        dut.sim_tick()  # un-stall -> re-run Stage B/C -> D-Cache req
+        assert dut.lq_core.state_lq[lq_idx]["pending_producers"] == 0, (
+            f"C3: pending_producers should be 0 after producer executes, got "
+            f"{dut.lq_core.state_lq[lq_idx]['pending_producers']}"
+        )
+        assert len(dcache_fired) >= 1, (
+            "C3: load should issue D-Cache request after un-stall"
+        )
+
+    # ------------------------------------------------------------------
+    # Test 5: Squash and replay
+    # ------------------------------------------------------------------
+    def test_e2e_squash_and_replay(self):
+        """Load is squashed after execute but before completion. ic_squash
+        invalidates the LQ entry. A new load (re-executed) is inserted and
+        executes. Verify the squashed entry is invalid and the new load
+        completes."""
+        dut = make_lsq_parent()
+        done_calls = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dcache_load_pa_req.method = lambda *a, **k: None
+        # Insert + execute the first load (will be squashed)
+        lq_idx_1 = dut.insert_load(seqnum=10, tid=0, pc=0, mem_size=4)
+        dut.execute_load(lq_idx_1, vaddr=0x1000, tid=0, inst_list_idx=1)
+        dut.sim_tick()  # process insert + execute + DTLB req
+        dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB hit
+        dut.sim_tick()  # set_phys_addr
+        assert dut.lq_core.state_lq[lq_idx_1]["valid"] is True
+        # Squash everything with seqnum > 5 (includes seqnum=10)
+        dut.ic_squash(squashed_num=5, tid=0)
+        dut.sim_tick(); dut.sim_tick()  # squash walk runs
+        assert dut.lq_core.state_lq[lq_idx_1]["valid"] is False, (
+            "Squashed LQ entry should be invalid"
+        )
+        # Insert + execute a new load (replay) - should complete
+        lq_idx_2 = dut.insert_load(seqnum=20, tid=0, pc=0, mem_size=4)
+        dut.execute_load(lq_idx_2, vaddr=0x2000, tid=0, inst_list_idx=2)
+        dut.sim_tick()  # process insert + execute + DTLB req
+        dut.translate_result(lq_idx_2, 0x2000, 0, False, 0)  # DTLB hit
+        dut.sim_tick()  # set_phys_addr
+        dut.sim_tick()  # up_once_load_translated -> dcache_load_pa_req
+        dut.dcache_resp(lq_idx_2, 0xBEEF, 0)  # D-Cache response
+        dut.sim_tick()  # completed=True
+        dut.sim_tick()  # scan fires
+        assert dut.lq_core.state_lq[lq_idx_2]["completed"] is True, (
+            "Replayed load should complete after squash"
+        )
+        assert 2 in done_calls, (
+            f"fu_or_lsq_done_idx should fire for replayed load "
+            f"(done_calls={done_calls})"
+        )
+
+    # ------------------------------------------------------------------
+    # Test 6: Atomic AMO LQ+SQ pair
+    # ------------------------------------------------------------------
+    def test_e2e_atomic_amo_lq_sq_pair(self):
+        """AMO as LQ+SQ pair (ADR 0024 D3): insert_load with is_atomic=True
+        AND insert_store with is_atomic=True (same seqnum). Execute both.
+        The LQ reads old value via D-Cache; the SQ is non_spec until
+        nonSpecInstReady. Verify both complete."""
+        dut = make_lsq_parent()
+        done_calls = []
+        ro_calls = []
+        dcache_load_fired = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
+        dut.ro_inst_executed.method = lambda *a, **k: ro_calls.append(a)
+        dut.dcache_store_pa_req.method = lambda *a, **k: None
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dcache_load_pa_req.method = \
+            lambda *a, **k: dcache_load_fired.append(a)
+        AMO_SEQNUM = 10
+        AMO_ILIDX = 55
+        # Insert AMO LQ FIRST (sq_head=0 so SQ is in forward scan range),
+        # then paired AMO SQ (same seqnum)
+        lq_idx = dut.insert_load(seqnum=AMO_SEQNUM, tid=0, pc=0x100,
+                                 is_atomic=True, mem_size=4)
+        sq_idx = dut.insert_store(seqnum=AMO_SEQNUM, tid=0, pc=0x100,
+                                  is_atomic=True, mem_size=4)
+        # Execute store first (so eff_addr_valid set before load's forward CAM)
+        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=0,
+                          inst_list_idx=AMO_ILIDX)
+        dut.execute_load(lq_idx, vaddr=0x2000, tid=0,
+                         inst_list_idx=AMO_ILIDX)
+        dut.sim_tick()  # process execute_store + execute_load
+        # Translate STORE first -> eff_addr_valid (fsm stays 'translated', non_spec)
+        sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
+        dut.translate_result(sq_tag, 0x2000, 0, False, 0)
+        dut.sim_tick()  # parent routes to sq_store.set_phys_addr (buffered)
+        dut.sim_tick()  # SQ: set_phys_addr -> eff_addr_valid=True (non_spec)
+        # Translate LOAD -> forward_query skips own SQ -> D-Cache req
+        dut.translate_result(lq_idx, 0x2000, 0, False, 0)
+        dut.sim_tick()  # parent routes to lq_core.set_phys_addr (buffered)
+        dut.sim_tick()  # LQ: set_phys_addr -> fsm='translated'
+        dut.sim_tick()  # up_once_load_translated -> forward_query -> skip -> D-Cache
+        assert len(dcache_load_fired) > 0, (
+            "AMO LQ should issue D-Cache request (skip own SQ entry)"
+        )
+        # D-Cache response -> LQ completed
+        dut.dcache_resp(lq_idx, 0xCAFE, 0)  # D-Cache response (old value)
+        dut.sim_tick()  # dcache_resp processed, completed=True
+        dut.sim_tick()  # scan fires
+        assert dut.lq_core.state_lq[lq_idx]["completed"] is True, (
+            "AMO LQ should complete after reading old value from D-Cache"
+        )
+        # SQ is non_spec until nonSpecInstReady
+        assert dut.sq_store.state_sq[sq_idx]["non_spec"] is True, (
+            "AMO SQ should have non_spec=True before nonSpecInstReady"
+        )
+        dut.nonSpecInstReady(seqnum=AMO_SEQNUM)
+        dut.sim_tick()  # clear non_spec
+        dut.sim_tick()  # up_once_store_translated -> fsm='executed'
+        # Commit -> writeback -> store_complete -> SQ completed
+        dut.commit_stores(tid=0, youngest_seqnum=AMO_SEQNUM)
+        dut.sim_tick()  # process commit_stores
+        dut.sim_tick()  # canWB + up_once_writeback_stores -> dcache_store_pa_req
+        dut.dcache_resp(sq_tag, 0, 0)  # D-Cache ack (store_complete)
+        # store_complete method sets completed=True directly (synchronous write)
+        assert dut.sq_store.state_sq[sq_idx]["completed"] is True, (
+            "AMO SQ should complete immediately after store_complete"
+        )
+        dut.sim_tick()  # @update_ff: batch-pop gates on done_notified=False -> defers
+                         # @update_once: C5 scan sets done_notified=True
+        dut.sim_tick()  # @update_ff: batch-pop NOW pops (done_notified=True)
+                         # -> valid=False, completed=False (entry freed)
+        assert dut.sq_store.state_sq[sq_idx]["valid"] is False, (
+            "AMO SQ entry should be freed after batch-pop"
+        )
+
+    # ------------------------------------------------------------------
+    # Test 7: SC failure fast-complete
+    # ------------------------------------------------------------------
+    def test_e2e_sc_failure_fast_complete(self):
+        """SC store with is_sc=True. No LL reservation set. Execute ->
+        commit -> writeback -> SC fails fast (completed immediately, no
+        D-Cache write). Verify dcache_store_pa_req NOT called, entry
+        completed."""
+        dut = make_lsq_parent()
+        done_calls = []
+        store_fired = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
+        dut.ro_inst_executed.method = lambda *a, **k: None
+        dut.dcache_store_pa_req.method = lambda *a, **k: store_fired.append(a)
+        SC_SEQNUM = 1
+        SC_ILIDX = 77
+        sq_idx = dut.insert_store(seqnum=SC_SEQNUM, tid=0, pc=0x2000,
+                                  mem_size=4, is_sc=True)
+        dut.sim_tick(); dut.sim_tick()  # insert commits
+        assert dut.sq_store.state_sq[sq_idx]["is_sc"] is True
+        dut.execute_store(sq_idx, vaddr=0x2000, data=0xCAFE, tid=0,
+                          inst_list_idx=SC_ILIDX)
+        dut.sim_tick()  # process execute_store
+        sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
+        dut.translate_result(sq_tag, 0x2000, 0, False, 0)
+        dut.sim_tick(); dut.sim_tick()  # set_phys_addr -> fsm='executed'
+        dut.commit_stores(tid=0, youngest_seqnum=SC_SEQNUM)
+        dut.sim_tick(); dut.sim_tick()  # process commit + canWB=True
+        dut.sim_tick()  # up_once_writeback_stores: SC no reservation -> fast-complete
+        dut.sim_tick()  # scan fires
+        assert len(store_fired) == 0, (
+            f"dcache_store_pa_req should NOT fire for SC failure "
+            f"(store_fired={store_fired})"
+        )
+        assert dut.sq_store.state_sq[sq_idx]["completed"] is True, (
+            "SC should fast-complete (fail) when no reservation"
+        )
+        assert dut.sq_store.state_sq[sq_idx]["committed"] is True, (
+            "SC should be committed after fast-fail"
+        )
+        assert SC_ILIDX in done_calls, (
+            f"fu_or_lsq_done_idx should fire for SC completion "
+            f"(done_calls={done_calls})"
+        )
+
+    # ------------------------------------------------------------------
+    # Test 8: Store backpressure retry
+    # ------------------------------------------------------------------
+    def test_e2e_store_backpressure_retry(self):
+        """Store writeback with D-Cache backpressure:
+        dcache_store_pa_req.rdy() returns False first cycle, True second
+        cycle. Verify the store retries (doesn't advance WBIt) and
+        eventually completes."""
+        dut = make_lsq_parent()
+        store_fired = []
+        done_calls = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
+        dut.ro_inst_executed.method = lambda *a, **k: None
+        dut.dcache_store_pa_req.method = \
+            lambda *a, **k: store_fired.append(a)
+        sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=0)
+        dut.sim_tick()  # process execute_store
+        sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
+        dut.translate_result(sq_tag, 0x2000, 0, False, 0)
+        dut.sim_tick(); dut.sim_tick()  # set_phys_addr -> fsm='executed'
+        dut.commit_stores(tid=0, youngest_seqnum=1)
+        # Apply backpressure BEFORE sim_tick so writeback sees rdy()=False
+        # (Pitfall: commit_stores buffers → sim_tick commits → writeback
+        #  all in ONE tick; rdy must be set before that tick)
+        dut.dcache_store_pa_req.rdy = lambda: False
+        dut.sim_tick()  # commit stores: canWB=True, writeback blocked by rdy=False
+        assert len(store_fired) == 0, (
+            "Store should NOT fire when D-Cache not ready (backpressure)"
+        )
+        assert dut.sq_store.state_sq[sq_idx]["committed"] is False, (
+            "Store should NOT be committed while blocked by backpressure"
+        )
+        # Release backpressure: rdy()=True
+        dut.dcache_store_pa_req.rdy = lambda: True
+        dut.sim_tick()  # up_once_writeback_stores: rdy()=True -> fires
+        assert len(store_fired) == 1, (
+            f"Store should fire after backpressure released "
+            f"(store_fired={store_fired})"
+        )
+        assert dut.sq_store.state_sq[sq_idx]["committed"] is True, (
+            "Store should be committed after D-Cache request fires"
+        )
+        # D-Cache ack -> store_complete -> completed
+        dut.dcache_resp(sq_tag, 0, 0)
+        # store_complete method sets completed=True synchronously
+        assert dut.sq_store.state_sq[sq_idx]["completed"] is True, (
+            "Store should complete immediately after D-Cache ack"
+        )
+        dut.sim_tick()  # @update_ff: batch-pop gates on done_notified=False -> defers
+                         # @update_once: C5 scan sets done_notified=True
+        dut.sim_tick()  # @update_ff: batch-pop NOW pops entry (done_notified=True)
+        assert dut.sq_store.state_sq[sq_idx]["valid"] is False, (
+            "SQ entry should be freed after batch-pop"
+        )
+        assert 0 in done_calls, (
+            f"fu_or_lsq_done_idx should fire after store completes "
+            f"(done_calls={done_calls})"
+        )
+
+    # ------------------------------------------------------------------
+    # Test 9: Fence barrier gating
+    # ------------------------------------------------------------------
+    def test_e2e_fence_barrier_gating(self):
+        """FENCE barrier: insert_fence (load barrier). Younger load is
+        barred (is_load_barred). fence_complete removes barrier. Younger
+        load proceeds to completion."""
+        dut = make_lsq_parent()
+        done_calls = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dcache_load_pa_req.method = lambda *a, **k: None
+        LOAD_ILIDX = 33
+        # Insert fence (load barrier, seqnum=5)
+        dut.insert_fence(seqnum=5, is_load_barrier=True,
+                         is_store_barrier=False)
+        dut.sim_tick()  # fence inserted
+        # Insert younger load (seqnum=10, barred by fence)
+        lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
+        dut.sim_tick()  # load inserted
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
+                         inst_list_idx=LOAD_ILIDX)
+        dut.sim_tick()  # execute_load buffered but barred (not processed)
+        assert any(slot is not None and not slot["processed"]
+                   for slot in dut.pending_exec_load_slots), (
+            "Load should be barred by fence (slot occupied, not processed)"
+        )
+        # Complete the fence -> barrier removed -> load proceeds
+        dut.fence_complete(seqnum=5)
+        dut.sim_tick()  # barrier removed, load processed (DTLB req fires)
+        dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB hit
+        dut.sim_tick()  # set_phys_addr (buffered)
+        dut.sim_tick()  # commit set_phys_addr -> up_once_load_translated -> dcache_req
+        dut.dcache_resp(0, 0xCAFE, 0)  # D-Cache response
+        dut.sim_tick()  # completed=True
+        dut.sim_tick()  # scan fires
+        assert dut.lq_core.state_lq[lq_idx]["completed"] is True, (
+            "Load should complete after fence_complete removes barrier"
+        )
+        assert LOAD_ILIDX in done_calls, (
+            f"fu_or_lsq_done_idx should fire for load after fence_complete "
+            f"(done_calls={done_calls})"
+        )
+
+    # ------------------------------------------------------------------
+    # Test 10: Multi-thread independent
+    # ------------------------------------------------------------------
+    def test_e2e_multi_thread_independent(self):
+        """Two threads: thread 0 does a load, thread 1 does a store. Both
+        complete independently. Verify per-thread partitioning works
+        (entries in separate partitions)."""
+        dut = make_lsq_parent(cfg_lq_size=8, cfg_sq_size=8,
+                              cfg_max_threads=2)
+        done_calls = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
+        dut.ro_inst_executed.method = lambda *a, **k: None
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dcache_load_pa_req.method = lambda *a, **k: None
+        dut.dcache_store_pa_req.method = lambda *a, **k: None
+        # Thread 0: load at LQ[0] (partition 0, base=0)
+        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=0, inst_list_idx=10)
+        dut.sim_tick()  # process insert + execute + DTLB req
+        dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB hit (tag=lq_idx=0)
+        dut.sim_tick()  # set_phys_addr
+        dut.sim_tick()  # up_once_load_translated -> dcache_load_pa_req
+        dut.dcache_resp(0, 0xCAFE, 0)  # D-Cache response (LQ tag=0)
+        dut.sim_tick()  # completed=True
+        dut.sim_tick()  # scan fires
+        assert dut.lq_core.state_lq[0]["valid"] is True
+        assert dut.lq_core.state_lq[0]["tid"] == 0
+        assert dut.lq_core.state_lq[0]["completed"] is True, (
+            "Thread 0 load should complete"
+        )
+        assert 10 in done_calls, (
+            f"fu_or_lsq_done_idx should fire for thread 0 load "
+            f"(done_calls={done_calls})"
+        )
+        # Thread 1: store at SQ[4] (partition 1, base=4)
+        sq_idx = dut.insert_store(seqnum=20, tid=1, pc=0, mem_size=4)
+        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=1,
+                          inst_list_idx=20)
+        dut.sim_tick()  # process insert + execute + DTLB req
+        sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
+        dut.translate_result(sq_tag, 0x2000, 0, False, 1)  # DTLB hit (tid=1)
+        dut.sim_tick()  # set_phys_addr
+        dut.sim_tick()  # up_once_store_translated -> fsm='executed'
+        dut.commit_stores(tid=1, youngest_seqnum=20)
+        dut.sim_tick()  # process commit_stores
+        dut.sim_tick()  # canWB + up_once_writeback_stores -> dcache_store_pa_req
+        dut.dcache_resp(sq_tag, 0, 0)  # D-Cache ack (store_complete)
+        dut.sim_tick()  # completed=True
+        dut.sim_tick()  # scan fires
+        assert dut.sq_store.state_sq[4]["valid"] is True
+        assert dut.sq_store.state_sq[4]["tid"] == 1
+        assert dut.sq_store.state_sq[4]["completed"] is True, (
+            "Thread 1 store should complete"
+        )
+        assert 20 in done_calls, (
+            f"fu_or_lsq_done_idx should fire for thread 1 store "
+            f"(done_calls={done_calls})"
+        )
+        # Verify per-thread partitioning
+        assert dut.state_lq_alloc[0] == 1, "Thread 0 should have 1 LQ entry"
+        assert dut.state_lq_alloc[1] == 0, "Thread 1 should have 0 LQ entries"
+        assert dut.state_sq_alloc[0] == 0, "Thread 0 should have 0 SQ entries"
+        assert dut.state_sq_alloc[1] == 1, "Thread 1 should have 1 SQ entry"
+
+    # ------------------------------------------------------------------
+    # Test 11: Violation flow (store→violation_check→violation_signal)
+    # ------------------------------------------------------------------
+    def test_e2e_violation_flow(self):
+        """Older load (seqnum=1) in LQ with PA. Younger store (seqnum=2)
+        with overlapping PA executes → violation_check → violation_signal
+        fires. Uses parent interfaces only."""
+        dut = make_lsq_parent()
+        viol_calls = []
+        dut.violation_signal.method = lambda *a, **k: viol_calls.append(a)
+        dut.fu_or_lsq_done_idx.method = lambda *a, **k: None
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dcache_load_pa_req.method = lambda *a, **k: None
+        dut.dcache_store_pa_req.method = lambda *a, **k: None
+
+        PA = 0x2000
+        # Older load (seqnum=1): dispatch + execute + DTLB → LQ with PA
+        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
+        dut.sim_tick(); dut.sim_tick()  # insert commits
+        dut.execute_load(lq_idx, vaddr=PA, tid=0)
+        dut.sim_tick()  # process execute → DTLB req
+        dut.translate_result(lq_idx, PA, 0, False, 0)
+        dut.sim_tick()  # parent up_process: translate→pending set_phys_addr on LQ
+        dut.sim_tick()  # LQ up_process: set_phys_addr → eff_addr_valid=True, fsm='translated'
+
+        # Younger store (seqnum=2): dispatch + execute + DTLB
+        sq_idx = dut.insert_store(seqnum=2, tid=0, pc=0x200, mem_size=4)
+        dut.sim_tick(); dut.sim_tick()  # insert commits
+        dut.execute_store(sq_idx, vaddr=PA, data=0xDEAD, tid=0)
+        dut.sim_tick()  # process execute → DTLB req
+        sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
+        dut.translate_result(sq_tag, PA, 0, False, 0)
+        dut.sim_tick()  # set_phys_addr buffered
+        dut.sim_tick()  # up_once_store_translated: fsm='executed'
+                         # → violation_check buffers pending_violation on LQ
+        dut.sim_tick()  # LQ up_process sees pending_violation → violation_signal fires
+
+        assert len(viol_calls) > 0, (
+            f"violation_signal should fire when younger store overlaps "
+            f"older in-flight load (viol_calls={viol_calls})"
+        )
+
+
