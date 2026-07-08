@@ -28,7 +28,8 @@ class SQStoreCL(Component):
     def construct(s, cfg_sq_size=P.SQSize, cfg_max_threads=P.MaxThreads,
                   cfg_writeback_width=P.WritebackWidth,
                   cfg_lq_size=P.LQSize,
-                  cfg_done_notify_gate=False):
+                  cfg_done_notify_gate=False,
+                  cfg_FORWARDING_LATENCY=0):  # GAP-R3-7
         s.cfg_sq_size = cfg_sq_size
         s.cfg_max_threads = cfg_max_threads
         s.cfg_lq_size = cfg_lq_size

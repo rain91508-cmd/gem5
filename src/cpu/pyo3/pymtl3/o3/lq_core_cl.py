@@ -26,11 +26,16 @@ class LQCoreCL(Component):
     """LQ Core sub-block: LQ entries + violation detector + forwarding trigger."""
 
     def construct(s, cfg_lq_size=P.LQSize, cfg_max_threads=P.MaxThreads,
-                  cfg_cache_block_size=64, cfg_sq_size=P.SQSize):
+                  cfg_cache_block_size=64, cfg_sq_size=P.SQSize,
+                  cfg_LSQDepCheckShift=0,  # GAP-R3-6: address shift for violation CAM
+                  cfg_ResponseBufferDepth=1,  # GAP-R3-4: dcache resp FIFO depth
+                  cfg_FORWARDING_LATENCY=0):  # GAP-R3-7: 0=combinational, 1=registered
         s.cfg_lq_size = cfg_lq_size
         s.cfg_max_threads = cfg_max_threads
         s.cfg_cache_block_size = cfg_cache_block_size
         s.cfg_sq_size = cfg_sq_size
+        s.cfg_LSQDepCheckShift = cfg_LSQDepCheckShift  # GAP-R3-6
+        s.cfg_ResponseBufferDepth = cfg_ResponseBufferDepth  # GAP-R3-4
         # ADR 0022: bit-field tag encoding [is_sq:1][is_frag1:1][idx:N].
         # N = ceil(log2(max(LQSize, SQSize))) — 5 for size=32.
         s.cfg_tag_n = max(1, (max(cfg_lq_size, cfg_sq_size) - 1).bit_length())
@@ -55,6 +60,9 @@ class LQCoreCL(Component):
                     # snoop ReExec (Spec §3.7).  Set by insert when the load is
                     # a load-reserved (LR) instruction.
                     "is_lr": False,
+                    # GAP-R3-2: data-prefetch load skips SQ forward CAM
+                    # (still accesses D-Cache to warm the cache).
+                    "is_data_prefetch": False,
                     # ADR 0024 D3 (H4): AMO LQ+SQ pair flag. Set at insert_load
                     # for AMO instructions. Causes forward_query to SKIP this
                     # LQ's own SQ entry (same seqnum) — the AMO LQ needs the
@@ -136,6 +144,8 @@ class LQCoreCL(Component):
 
         # Sticky violation state (Spec §3.7, ADR 0003) — per-thread
         s.state_violation_valid = [False] * s.cfg_max_threads
+        # GAP-R3-3: ignored-responses stat counter (C++ stats.ignoredResponses)
+        s.state_ignored_responses = [0] * s.cfg_max_threads
         s.state_violator_store_seq = [0] * s.cfg_max_threads
         s.state_violator_store_pc = [0] * s.cfg_max_threads
         s.state_violator_load_seq = [0] * s.cfg_max_threads
@@ -177,10 +187,15 @@ class LQCoreCL(Component):
         s.pending_violation_commit_load_seq = 0
         s.pending_violation_commit_load_pc = 0
 
+        # GAP-R3-4: dcache_resp FIFO — list of {tag, data, fault} dicts
+        s.pending_dcache_resp_fifo = []  # list of dicts
+        # Backward-compat: these fields track the CURRENTLY PROCESSED entry
         s.pending_dcache_resp = False
         s.pending_dcache_resp_tag = 0
         s.pending_dcache_resp_data = 0
         s.pending_dcache_resp_fault = 0
+        # GAP-R3-4: dcache_resp_stall CallerIfcCL — fires when FIFO is full
+        s.dcache_resp_stall = CallerIfcCL()  # @export
 
         # Pending snoop invalidation (Spec §1.7, ADR 0016) — D-Cache snoop
         # marks in-flight loads with possible_load_violation flag.
@@ -231,6 +246,8 @@ class LQCoreCL(Component):
         s.violation_signal = CallerIfcCL()  # @export  (store_seqnum, load_seqnum)
         s.dcache_load_pa_req = CallerIfcCL()  # @export  (phys_addr, size, seqnum) — ADR 0019
         s.reschedule_to_iq = CallerIfcCL()  # @export  (seqnum,) — Spec §3.10
+        # GAP-4A: set_reservation CallerIfcCL — fires (addr, tid) when LR completes
+        s.set_reservation = CallerIfcCL()  # @export (addr, tid)
         # ADR 0021 (C4): LL/SC reservation clear on snoop ReExec (Spec §3.7).
         # When a snoop invalidates a cache block containing an in-flight LR
         # (load-reserved), the reservation must be cleared.  The reservation
@@ -300,16 +317,27 @@ class LQCoreCL(Component):
             return method
         s.violation_ack = CalleeIfcCL(method=_violation_ack_method(), rdy=lambda: True)
 
-        # Layer 1: dcache_resp CalleeIfcCL
+        # Layer 1: dcache_resp CalleeIfcCL — GAP-R3-4: FIFO-based buffering
         def _dcache_resp_method():
             def method(tag, data, fault):
-                s.pending_dcache_resp = True
-                s.pending_dcache_resp_tag = tag
-                s.pending_dcache_resp_data = data
-                s.pending_dcache_resp_fault = fault
-                s.pending_dcache_resp_processed = False
+                s.pending_dcache_resp_fifo.append({
+                    "tag": tag, "data": data, "fault": fault
+                })
+                if not s.pending_dcache_resp:
+                    # Pop to active processing slot
+                    entry = s.pending_dcache_resp_fifo.pop(0)
+                    s.pending_dcache_resp = True
+                    s.pending_dcache_resp_tag = entry["tag"]
+                    s.pending_dcache_resp_data = entry["data"]
+                    s.pending_dcache_resp_fault = entry["fault"]
+                    s.pending_dcache_resp_processed = False
             return method
-        s.dcache_resp = CalleeIfcCL(method=_dcache_resp_method(), rdy=lambda: True)
+        s.dcache_resp = CalleeIfcCL(
+            method=_dcache_resp_method(),
+            rdy=lambda: len(s.pending_dcache_resp_fifo) < s.cfg_ResponseBufferDepth
+                           if not s.pending_dcache_resp else
+                           len(s.pending_dcache_resp_fifo) + 1 < s.cfg_ResponseBufferDepth
+        )
 
         # Layer 1: snoop_inv CalleeIfcCL — D-Cache snoop invalidation
         # (Spec §1.7, ADR 0016).  Sets possible_load_violation flag on
@@ -474,8 +502,9 @@ class LQCoreCL(Component):
             if s.pending_violation and not s.pending_violation_processed:
                 vtid = s.pending_violation_tid
                 if not s.state_violation_valid[vtid]:
-                    ss = s.pending_violation_store_pa
-                    se2 = s.pending_violation_store_pa + s.pending_violation_store_size - 1
+                    shift = s.cfg_LSQDepCheckShift  # GAP-R3-6
+                    ss = s.pending_violation_store_pa >> shift
+                    se2 = (s.pending_violation_store_pa + s.pending_violation_store_size - 1) >> shift
                     violation_found = False
                     violator_seqnum = 0
                     violator_pc = 0
@@ -493,8 +522,8 @@ class LQCoreCL(Component):
                             continue
                         if entry["completed"]:
                             continue
-                        ls = entry["phys_addr"]
-                        le2 = entry["phys_addr"] + entry["size"] - 1
+                        ls = entry["phys_addr"] >> shift    # GAP-R3-6
+                        le2 = (entry["phys_addr"] + entry["size"] - 1) >> shift
                         if ls <= se2 and ss <= le2:
                             violation_found = True
                             violator_seqnum = entry["seqnum"]
@@ -559,6 +588,9 @@ class LQCoreCL(Component):
                             s.lsq_execute_resp(
                                 entry["seqnum"], merged_data, merged_fault
                             )
+                            # GAP-4A: LR completion sets reservation
+                            if entry.get("is_lr"):
+                                s.set_reservation(entry["phys_addr"], entry["tid"])
                     s.pending_dcache_resp_processed = True
                 elif (tag & idx_mask) < s.cfg_lq_size and s.state_lq[tag & idx_mask]["valid"]:
                     lq_idx = tag & idx_mask
@@ -587,6 +619,9 @@ class LQCoreCL(Component):
                             s.lsq_execute_resp(
                                 entry["seqnum"], merged_data, merged_fault
                             )
+                            # GAP-4A: LR completion sets reservation
+                            if entry.get("is_lr"):
+                                s.set_reservation(entry["phys_addr"], entry["tid"])
                         s.pending_dcache_resp_processed = True
                     else:
                         # Non-split load response (existing path).
@@ -600,6 +635,9 @@ class LQCoreCL(Component):
                         entry["has_stale_translation"] = False
                         # Send execute response to WriteBack (C9: separate args, no try/except)
                         s.lsq_execute_resp(entry["seqnum"], s.pending_dcache_resp_data, s.pending_dcache_resp_fault)
+                        # GAP-4A: LR completion sets reservation
+                        if entry.get("is_lr"):
+                            s.set_reservation(entry["phys_addr"], entry["tid"])
                         # Load-on-load violation scan (ADR 0016) — when a younger
                         # load completes, scan OLDER LQ entries (same thread, from
                         # lq_head to this tag exclusive) for possible_load_violation
@@ -611,8 +649,9 @@ class LQCoreCL(Component):
                             lbase = ltid * s.cfg_lq_per_thread
                             local_tag = lq_idx - lbase
                             local_head = s.state_lq_head[ltid]
-                            cb_ss = entry["phys_addr"]
-                            cb_se2 = entry["phys_addr"] + entry["size"] - 1
+                            shift = s.cfg_LSQDepCheckShift  # GAP-R3-6
+                            cb_ss = entry["phys_addr"] >> shift
+                            cb_se2 = (entry["phys_addr"] + entry["size"] - 1) >> shift
                             for loli_offset in range(s.cfg_lq_size // s.cfg_max_threads):
                                 loli_local = (local_head + loli_offset) % s.cfg_lq_per_thread
                                 if loli_local == local_tag:
@@ -623,8 +662,8 @@ class LQCoreCL(Component):
                                     continue
                                 if not older["possible_load_violation"]:
                                     continue
-                                os_ = older["phys_addr"]
-                                oe2 = older["phys_addr"] + older["size"] - 1
+                                os_ = older["phys_addr"] >> shift
+                                oe2 = (older["phys_addr"] + older["size"] - 1) >> shift
                                 if os_ <= cb_se2 and cb_ss <= oe2:
                                     # Violation: stage sticky state for @update_ff.
                                     # Payload semantics (reusing store-on-load state):
@@ -649,6 +688,11 @@ class LQCoreCL(Component):
                                     break
                         s.pending_dcache_resp_processed = True
                 else:
+                    # GAP-R3-3: entry freed/reused → count discarded response
+                    tid = tag & idx_mask
+                    if tid < s.cfg_lq_size * s.cfg_max_threads:
+                        dtid = tid // s.cfg_lq_per_thread
+                        s.state_ignored_responses[dtid] += 1
                     s.pending_dcache_resp_processed = True
 
             # Process snoop_inv — ADR 0021 (C4) Snoop ReExec (Spec §3.7).
@@ -876,10 +920,10 @@ class LQCoreCL(Component):
                     base = tid * s.cfg_lq_per_thread
                     local_idx = idx - base
                     if local_idx != s.state_lq_head[tid]:
-                        entry["eff_addr_valid"] = False
-                        entry["fsm"] = "idle"
-                        resch_seq = entry["seqnum"]
-                        s.reschedule_to_iq(resch_seq)
+                        # GAP-4B: LSQ owns re-execution (ADR 0020).
+                        # Poll internally: keep fsm="translated", eff_addr_valid,
+                        # re-check each cycle. commit_loads advances head;
+                        # when load reaches head, this check passes.
                         continue
 
                 seqnum = entry["seqnum"]
@@ -913,7 +957,11 @@ class LQCoreCL(Component):
                 fwd_partial = False
                 fwd_data = 0
                 fwd_stalling_seq = 0
-                result = s.forward_query(idx, phys_addr, size, sq_head,
+                # GAP-R3-2: data-prefetch loads skip SQ forward CAM entirely
+                if entry.get("is_data_prefetch", False):
+                    result = None  # no CAM lookup → proceed to D-Cache
+                else:
+                    result = s.forward_query(idx, phys_addr, size, sq_head,
                                          tid=entry["tid"],
                                          load_is_atomic=entry["is_atomic"],
                                          load_seqnum=entry["seqnum"])
@@ -1002,6 +1050,7 @@ class LQCoreCL(Component):
                 s.pending_violation_commit_load_seq = 0
                 s.pending_violation_commit_load_pc = 0
                 s.state_violation_valid = [False] * s.cfg_max_threads
+                s.state_ignored_responses = [0] * s.cfg_max_threads  # GAP-R3-3
                 s.state_violator_store_seq = [0] * s.cfg_max_threads
                 s.state_violator_store_pc = [0] * s.cfg_max_threads
                 s.state_violator_load_seq = [0] * s.cfg_max_threads
@@ -1072,6 +1121,14 @@ class LQCoreCL(Component):
                 if s.pending_dcache_resp_processed:
                     s.pending_dcache_resp = False
                     s.pending_dcache_resp_processed = False
+                    # GAP-R3-4: drain next entry from FIFO to processing slot
+                    if s.pending_dcache_resp_fifo:
+                        entry = s.pending_dcache_resp_fifo.pop(0)
+                        s.pending_dcache_resp = True
+                        s.pending_dcache_resp_tag = entry["tag"]
+                        s.pending_dcache_resp_data = entry["data"]
+                        s.pending_dcache_resp_fault = entry["fault"]
+                        s.pending_dcache_resp_processed = False
                 if s.pending_snoop_processed:
                     s.pending_snoop = False
                     s.pending_snoop_processed = False

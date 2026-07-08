@@ -509,8 +509,9 @@ class TestStrictlyOrderedReschedule:
         dut = make_lq_core()
         assert hasattr(dut, "reschedule_to_iq")
 
-    def test_strictly_ordered_not_at_head_clears_eff_addr_valid(self):
-        """Strictly-ordered load not at commit head → eff_addr_valid cleared."""
+    def test_strictly_ordered_not_at_head_polls_internally(self):
+        """GAP-4B/ADR 0020: Strictly-ordered load not at commit head
+        → stays in translated with eff_addr_valid, polls each cycle."""
         dut = make_lq_core()
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
@@ -518,9 +519,10 @@ class TestStrictlyOrderedReschedule:
         dut.sim_tick(); dut.sim_tick()
         # Translate B (not at head — head=0, B at local_idx=1)
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
-        dut.sim_tick()  # up_process sets translated, up_once_load_translated reschedules
-        assert dut.state_lq[1]["eff_addr_valid"] is False
-        assert dut.state_lq[1]["fsm"] == "idle"
+        dut.sim_tick()  # up_once_load_translated: strictly_ordered not-at-head → continue
+        # LSQ owns re-execution: load stays in translated, PA valid, polls each cycle
+        assert dut.state_lq[1]["eff_addr_valid"] is True
+        assert dut.state_lq[1]["fsm"] == "translated"
 
     def test_strictly_ordered_at_head_proceeds(self):
         """Strictly-ordered load at commit head → proceeds normally."""
@@ -545,8 +547,9 @@ class TestStrictlyOrderedReschedule:
         assert dut.state_lq[1]["eff_addr_valid"] is True
         assert dut.state_lq[1]["fsm"] == "waiting_resp"
 
-    def test_reschedule_to_iq_called_with_seqnum(self):
-        """reschedule_to_iq is called with the load's seqnum when rescheduling."""
+    def test_strictly_ordered_polls_internally(self):
+        """GAP-4B/ADR 0020: Strictly-ordered load polls internally.
+        reschedule_to_iq is NOT fired; load stays in translated state."""
         dut = make_lq_core()
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
@@ -557,35 +560,40 @@ class TestStrictlyOrderedReschedule:
             reschedule_calls.append(seqnum)
         dut.reschedule_to_iq.method = capture_reschedule
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
-        dut.sim_tick()  # reschedule fires
-        assert len(reschedule_calls) == 1
-        assert reschedule_calls[0] == 2  # seqnum of B
+        dut.sim_tick()  # GAP-4B: reschedule_to_iq NOT fired
+        assert len(reschedule_calls) == 0, "ADR 0020: reschedule_to_iq should not fire"
+        # Load stays in translated, polls each cycle
+        assert dut.state_lq[1]["fsm"] == "translated"
 
-    def test_rescheduled_load_invisible_to_snoop(self):
-        """After reschedule, eff_addr_valid=0 → snoop_inv skips it (§3.10)."""
+    def test_strictly_ordered_not_at_head_visible_to_snoop(self):
+        """GAP-4B/ADR 0020: Strictly-ordered load stays visible in LQ
+        (eff_addr_valid=True, polling). Snoop can mark it."""
         dut = make_lq_core()
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.insert(1, seqnum=2, size=4, sq_head=1, strictly_ordered=True)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
-        dut.sim_tick(); dut.sim_tick()  # B rescheduled (eff_addr_valid=False)
+        dut.sim_tick(); dut.sim_tick()  # polling (translated, eff_addr_valid=True)
         dut.snoop_inv(addr=0x2000)
         dut.sim_tick()
-        assert dut.state_lq[1]["possible_load_violation"] is False
+        # Load stays visible with PA valid → snoop can match
+        assert dut.state_lq[1]["eff_addr_valid"] is True
 
-    def test_rescheduled_load_invisible_to_violation_check(self):
-        """After reschedule, eff_addr_valid=0 → violation_check skips it (§3.10)."""
+    def test_strictly_ordered_not_at_head_visible_to_violation(self):
+        """GAP-4B/ADR 0020: Strictly-ordered load stays visible in LQ.
+        Violation check can find it (PA still valid, polling)."""
         dut = make_lq_core()
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.insert(1, seqnum=2, size=4, sq_head=1, strictly_ordered=True)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
-        dut.sim_tick(); dut.sim_tick()  # B rescheduled (eff_addr_valid=False)
+        dut.sim_tick(); dut.sim_tick()  # polling (translated, eff_addr_valid=True)
         dut.violation_check(store_pa=0x2000, store_size=4, lq_head=0)
         dut.sim_tick()
-        assert dut.pending_violation_detected is False
+        # Load stays visible → violation detection can find it
+        assert dut.state_lq[1]["eff_addr_valid"] is True
 
 
 class TestADR0019Ports:

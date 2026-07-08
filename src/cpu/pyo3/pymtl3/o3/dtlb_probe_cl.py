@@ -29,10 +29,12 @@ class DTLBProbeCL(Component):
     """DTLB + VIPT L1 probe sub-block (Spec: DTLBProbeCL_SubBlock_Spec.md)."""
 
     def construct(s, cfg_lq_size=P.LQSize, cfg_sq_size=P.SQSize,
-                  cfg_max_threads=P.MaxThreads):
+                  cfg_max_threads=P.MaxThreads,
+                  cfg_DTLBPorts=1):  # GAP-R3-5: DTLB port count
         s.cfg_lq_size = cfg_lq_size
         s.cfg_sq_size = cfg_sq_size
         s.cfg_max_threads = cfg_max_threads
+        s.cfg_DTLBPorts = cfg_DTLBPorts  # GAP-R3-5
         # Tag space is global (cfg_lq_size + cfg_sq_size) — already accommodates
         # MaxThreads since LQ/SQ arrays are per-thread partitioned shared arrays
         # (Spec §2.1). Tags encode global indices; tid stored per in-flight entry.
@@ -59,11 +61,13 @@ class DTLBProbeCL(Component):
         s.state_in_flight = _make_in_flight()
 
         # Pending request flags (Layer 1 → @update_once)
+        # GAP-R3-5: list-based for multi-port support
         s.pending_translate_req = False
         s.pending_translate_tag = 0
         s.pending_translate_vaddr = 0
         s.pending_translate_tid = 0
         s.pending_translate_is_load = True
+        s.pending_translate_reqs = []  # overflow queue for DTLBPorts>1
 
         s.pending_dtlb_resp = False
         s.pending_dtlb_tag = 0
@@ -82,17 +86,24 @@ class DTLBProbeCL(Component):
         s.dcache_va_probe_pa = CallerIfcCL()
         s.translate_result = CallerIfcCL()
 
-        # Layer 1: translate_req CalleeIfcCL
+        # Layer 1: translate_req CalleeIfcCL — GAP-R3-5: multi-port support
         def _translate_req_method():
             def method(tag, vaddr, tid, is_load):
-                s.pending_translate_req = True
-                s.pending_translate_tag = tag
-                s.pending_translate_vaddr = vaddr
-                s.pending_translate_tid = tid
-                s.pending_translate_is_load = is_load
+                req = {"tag": tag, "vaddr": vaddr, "tid": tid, "is_load": is_load}
+                if not s.pending_translate_req:
+                    s.pending_translate_req = True
+                    s.pending_translate_tag = tag
+                    s.pending_translate_vaddr = vaddr
+                    s.pending_translate_tid = tid
+                    s.pending_translate_is_load = is_load
+                else:
+                    s.pending_translate_reqs.append(req)
             return method
 
-        s.translate_req = CalleeIfcCL(method=_translate_req_method(), rdy=lambda: True)
+        s.translate_req = CalleeIfcCL(
+            method=_translate_req_method(),
+            rdy=lambda: len(s.pending_translate_reqs) < s.cfg_DTLBPorts
+        )
 
         # Layer 1: dtlb_resp CalleeIfcCL
         def _dtlb_resp_method():
@@ -140,6 +151,14 @@ class DTLBProbeCL(Component):
                 s.dcache_va_probe_req(tag, s.pending_translate_vaddr)
                 entry["l1_probed"] = True
                 s.pending_translate_req = False
+                # GAP-R3-5: drain next from queue
+                if s.pending_translate_reqs:
+                    nr = s.pending_translate_reqs.pop(0)
+                    s.pending_translate_req = True
+                    s.pending_translate_tag = nr["tag"]
+                    s.pending_translate_vaddr = nr["vaddr"]
+                    s.pending_translate_tid = nr["tid"]
+                    s.pending_translate_is_load = nr["is_load"]
 
             # Process DTLB response
             if s.pending_dtlb_resp:
@@ -206,6 +225,7 @@ class DTLBProbeCL(Component):
                 s.pending_translate_vaddr = 0
                 s.pending_translate_tid = 0
                 s.pending_translate_is_load = True
+                s.pending_translate_reqs = []  # GAP-R3-5
                 s.pending_dtlb_resp = False
                 s.pending_dtlb_tag = 0
                 s.pending_dtlb_paddr = 0

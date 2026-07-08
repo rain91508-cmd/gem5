@@ -42,7 +42,8 @@ class LSQParentCL(Component):
 
     def construct(s, cfg_lq_size=P.LQSize, cfg_sq_size=P.SQSize,
                   cfg_max_threads=P.MaxThreads,
-                  cfg_load_ports=P.LoadPorts, cfg_store_ports=P.StorePorts):
+                  cfg_load_ports=P.LoadPorts, cfg_store_ports=P.StorePorts,
+                  cfg_LSQDepCheckShift=0):  # GAP-R3-6
         s.cfg_lq_size = cfg_lq_size
         s.cfg_sq_size = cfg_sq_size
         s.cfg_max_threads = cfg_max_threads
@@ -70,7 +71,8 @@ class LSQParentCL(Component):
         s.dtlb_probe = DTLBProbeCL(cfg_lq_size, cfg_sq_size, cfg_max_threads)  # cl_check: allow=R30
         s.sq_store = SQStoreCL(cfg_sq_size, cfg_max_threads,
                                cfg_done_notify_gate=True)  # cl_check: allow=R30
-        s.lq_core = LQCoreCL(cfg_lq_size, cfg_max_threads)  # cl_check: allow=R30
+        s.lq_core = LQCoreCL(cfg_lq_size, cfg_max_threads,
+                             cfg_LSQDepCheckShift=cfg_LSQDepCheckShift)  # cl_check: allow=R30
         # ADR 0024 Decision 2 (C2): StoreSetCL — 4th LSQ sub-block.
         # LSQ-private predictor (SSIT/LFST/storeList/clear-counter).
         # No CallerIfcCL outputs — purely reactive.  Trained by
@@ -111,6 +113,8 @@ class LSQParentCL(Component):
         # SQStoreCL clears its reservation state via clear_reservation.
         if hasattr(s.sq_store, "clear_reservation"):
             s.lq_core.ll_sc_clear_reservation //= s.sq_store.clear_reservation
+        # GAP-4A: LR completion sets reservation
+        s.lq_core.set_reservation //= s.sq_store.set_reservation
         # C3: Sub-blocks re-issue DTLB for stale re-translation (Spec §1.11,
         # ADR 0021 C3).  Both wire to dtlb_probe.translate_req (same target
         # as parent_translate_req for initial translation).  Conditional on
@@ -255,6 +259,7 @@ class LSQParentCL(Component):
         # N2 (ADR 0024 D6): decode info set at insert (dispatch) time, not execute.
         s.pending_insert_load_mem_size = 0
         s.pending_insert_load_is_lr = False
+        s.pending_insert_load_is_data_prefetch = False  # GAP-R3-2
         # C2: StoreSet predicted producer seqnum (from check_inst at dispatch).
         s.pending_insert_load_producer_seq = 0
         # C3: Two-phase dependents setup (Spec §1.13, ADR 0024 D3).  In
@@ -318,7 +323,8 @@ class LSQParentCL(Component):
         # None.  Per spec, the caller (IQ) checks rdy() before calling, so a
         # free slot is guaranteed to exist when method() is invoked.
         def _exec_load_method():
-            def method(lq_idx, vaddr, tid, inst_list_idx=0, squashed=False):
+            def method(lq_idx, vaddr, tid, inst_list_idx=0, squashed=False,
+                       predicated=False):  # GAP-R3-1: predicated-false fast path
                 for p in range(s.cfg_load_ports):
                     if s.pending_exec_load_slots[p] is None:
                         s.pending_exec_load_slots[p] = {
@@ -327,6 +333,7 @@ class LSQParentCL(Component):
                             "tid": tid,
                             "inst_list_idx": inst_list_idx,  # C5
                             "squashed": squashed,  # C6
+                            "predicated": predicated,  # GAP-R3-1
                             "processed": False,
                         }
                         return
@@ -380,7 +387,7 @@ class LSQParentCL(Component):
         # dispatch = tid * cfg_sq_per_thread + state_sq_alloc[tid].
         def _insert_load_method():
             def method(seqnum, tid, pc, strictly_ordered=False, is_atomic=False,
-                       mem_size=0, is_lr=False):
+                       mem_size=0, is_lr=False, is_data_prefetch=False):
                 lq_idx = tid * s.cfg_lq_per_thread + s.state_lq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
                 # check_inst is a plain method (combinational SSIT+LFST read),
@@ -398,6 +405,7 @@ class LSQParentCL(Component):
                 s.pending_insert_load_is_atomic = is_atomic  # H4: ADR 0024 D3
                 s.pending_insert_load_mem_size = mem_size  # N2: ADR 0024 D6
                 s.pending_insert_load_is_lr = is_lr  # N2: ADR 0024 D6
+                s.pending_insert_load_is_data_prefetch = is_data_prefetch  # GAP-R3-2
                 s.pending_insert_load_lq_idx = lq_idx
                 s.pending_insert_load_processed = False
                 return lq_idx
@@ -707,6 +715,9 @@ class LSQParentCL(Component):
                 s.lq_core.state_lq[s.pending_insert_load_lq_idx][
                     "is_lr"
                 ] = s.pending_insert_load_is_lr
+                s.lq_core.state_lq[s.pending_insert_load_lq_idx][
+                    "is_data_prefetch"
+                ] = s.pending_insert_load_is_data_prefetch  # GAP-R3-2
                 # C3: Buffer dependents setup for Cycle N+1 (two-phase
                 # pattern).  LQCoreCL's insert handler resets
                 # pending_producers=0 for entry reuse safety; the parent
@@ -797,6 +808,15 @@ class LSQParentCL(Component):
                     s.fu_or_lsq_done_idx(slot["inst_list_idx"])
                     # H5 (Spec §1.4): fire ro_inst_executed alongside the
                     # direct fu_or_lsq_done_idx call (C6 squashed bypass).
+                    s.ro_inst_executed(load_seqnum, slot["tid"])
+                    s.lq_core.state_lq[lq_idx]["completed"] = True
+                    s.lq_core.state_lq[lq_idx]["done_notified"] = True
+                    slot["processed"] = True
+                elif slot.get("predicated"):  # GAP-R3-1: predicated-false fast path
+                    # Skip DTLB/CAM/D-Cache; same short-circuit as squashed-bypass.
+                    # Result=0 per spec §3.3 "execute_resp with zero result".
+                    s.lq_core.lsq_execute_resp(load_seqnum, 0, 0)
+                    s.fu_or_lsq_done_idx(slot["inst_list_idx"])
                     s.ro_inst_executed(load_seqnum, slot["tid"])
                     s.lq_core.state_lq[lq_idx]["completed"] = True
                     s.lq_core.state_lq[lq_idx]["done_notified"] = True
@@ -1230,6 +1250,7 @@ class LSQParentCL(Component):
                 s.pending_insert_load_is_atomic = False  # H4: ADR 0024 D3
                 s.pending_insert_load_mem_size = 0  # N2: ADR 0024 D6
                 s.pending_insert_load_is_lr = False  # N2: ADR 0024 D6
+                s.pending_insert_load_is_data_prefetch = False  # GAP-R3-2
                 s.pending_insert_load_producer_seq = 0  # C2
                 # C3: reset two-phase dependents setup pending state
                 s.pending_insert_load_dependents_setup = False

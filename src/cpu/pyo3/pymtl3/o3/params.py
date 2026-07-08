@@ -49,6 +49,16 @@ class O3Params:
     LoadPorts = 4
     StorePorts = 2
     DTLBPorts = 1  # ADR 0019: va_probe port count (matches DTLB; spec §7 default)
+    # GAP-R3-4 (deferred): ResponseBufferDepth — D-Cache response FIFO depth.
+    # Default 1 matches single-entry direct-forward pattern. For LoadPorts>1,
+    # convert to multi-entry FIFO with dcache_resp_stall CallerIfcCL.
+    ResponseBufferDepth = 1
+    # GAP-R3-6: LSQDepCheckShift — right-shift addresses before violation CAM
+    # comparison. Default 0 = byte-granular. Non-zero for cache-line granularity.
+    LSQDepCheckShift = 0
+    # GAP-R3-7 (deferred): FORWARDING_LATENCY — 0=combinational forward (CL),
+    # 1=registered forward (RTL microarchitectural). Default 0 for CL functional.
+    FORWARDING_LATENCY = 0
     MaxBPUHistoryDepth = 64
     MaxCheckpoints = 64
     MDU_WakeupWidth = 4
