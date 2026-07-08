@@ -35,23 +35,28 @@ class TestReset:
 class TestCheckInst:
     def test_check_inst_no_prediction_after_reset(self):
         dut = make_store_set()
-        valid, sn = dut.check_inst(pc=0x1000)
+        # ADR 0024 D5: check_inst returns 3-tuple (valid, ssid, producer_seq)
+        valid, ssid, sn = dut.check_inst(pc=0x1000)
         assert valid is False
+        assert ssid == 0
         assert sn == 0
 
     def test_check_inst_no_prediction_after_training_only(self):
         """After violation training but before any store issues, LFST is
-        invalid so check_inst returns (False, 0)."""
+        invalid so check_inst returns (False, ssid, 0) — ssid is returned
+        so the parent can store it on the SQ entry for later use by
+        issue_store (ADR 0024 D5)."""
         dut = make_store_set()
         dut.violation(store_pc=0x2000, load_pc=0x1000)
         dut.sim_tick()
-        valid, sn = dut.check_inst(pc=0x1000)
+        valid, ssid, sn = dut.check_inst(pc=0x1000)
         assert valid is False
+        assert ssid != 0, "ssid should be non-zero after violation training"
         assert sn == 0
 
     def test_check_inst_returns_producer_after_training(self):
         """Train a violation (store_pc=0x2000, load_pc=0x1000), then issue
-        the store with seqnum=5 — check_inst at load_pc returns (True, 5)."""
+        the store with seqnum=5 — check_inst at load_pc returns (True, ssid, 5)."""
         dut = make_store_set()
         dut.violation(store_pc=0x2000, load_pc=0x1000)
         dut.sim_tick()
@@ -59,8 +64,9 @@ class TestCheckInst:
         ssid = dut.state_SSIT_ssid[ssit_idx]
         dut.issue_store(seqnum=5, ssid=ssid)
         dut.sim_tick()
-        valid, sn = dut.check_inst(pc=0x1000)
+        valid, ret_ssid, sn = dut.check_inst(pc=0x1000)
         assert valid is True
+        assert ret_ssid == ssid
         assert sn == 5
 
 

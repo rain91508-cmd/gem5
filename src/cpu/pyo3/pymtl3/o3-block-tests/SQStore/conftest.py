@@ -51,4 +51,8 @@ def make_sq_store(**kwargs):
     # C3: dependents_broadcast CallerIfcCL mock (Spec §1.13, ADR 0024 D3).
     if hasattr(dut, "dependents_broadcast"):
         dut.dependents_broadcast.method = lambda *a, **k: None
+    # ADR 0024 D5 (N1): store_executed CallerIfcCL mock (Spec §3.3).
+    # Fires (seqnum, ssid) to StoreSetCL.issue_store when fsm='executed'.
+    if hasattr(dut, "store_executed"):
+        dut.store_executed.method = lambda *a, **k: None
     return dut

@@ -75,12 +75,28 @@ class SQStoreCL(Component):
                     "vaddr": 0,
                     "stale_retranslate_in_flight": False,
                     # ADR 0024 Decision 2 (C2): StoreSet predicted producer
-                    # seqnum for THIS store (the SSID it belongs to). Set by
-                    # parent.insert_store via s.store_set.check_inst(pc) at
-                    # dispatch time. Used by issue_store(seqnum, ssid) to
-                    # update the LFST when this store issues. 0 means no
-                    # StoreSet prediction for this store's PC.
+                    # seqnum for THIS store (the producer that this store
+                    # depends on, predicted by check_inst at dispatch).
+                    # Set by parent.insert_store via s.store_set.check_inst(pc)
+                    # at dispatch time. Used to set the dependents bit on the
+                    # producer SQ entry.
                     "predicted_producer_seq": 0,
+                    # ADR 0024 Decision 5 (N1 fix, 2026-07-08): StoreSet ID
+                    # (SSID) for THIS store. Set by parent.insert_store from
+                    # the second return value of check_inst(pc). When this
+                    # store enters fsm='executed', the parent fires
+                    # issue_store(seqnum, ssid) to populate LFST[ssid]=seqnum.
+                    # 0 means no StoreSet prediction for this store's PC
+                    # (issue_store not fired).  Note: this is SEPARATE from
+                    # predicted_producer_seq (which holds the producer's
+                    # seqnum, NOT the SSID).
+                    "ssid": 0,
+                    # ADR 0024 D5 (N1): one-shot gate for store_executed
+                    # CallerIfcCL.  Set True when store_executed fires (when
+                    # fsm transitions to 'executed').  Reset to False on
+                    # insert (entry reuse safety).  Prevents issue_store from
+                    # being called multiple times for the same entry.
+                    "issue_store_called": False,
                     # ADR 0024 D3 (C3): dependents bit vector (width LQSize).
                     # Bit i is set when LQ entry i is predicted dependent on
                     # this store (by parent.insert_load via StoreSet). When
@@ -198,6 +214,12 @@ class SQStoreCL(Component):
         # M4 (ADR 0024, Spec §3.5, §3.10): data-prefetch flag buffered at
         # insert.  Default False; the parent may set it via insert_store.
         s.pending_insert_is_data_prefetch = False
+        # ADR 0024 Decision 5 (N1 fix, 2026-07-08): SSID for THIS store,
+        # captured from check_inst(pc) at parent.insert_store time.  Forwarded
+        # to the SQ entry at insert; used by store_executed CallerIfcCL to
+        # fire issue_store(seqnum, ssid) when fsm transitions to 'executed'.
+        # 0 means no StoreSet prediction (issue_store not fired).
+        s.pending_insert_ssid = 0
 
         s.pending_set_phys_addr = False
         s.pending_set_phys_addr_idx = 0
@@ -265,6 +287,16 @@ class SQStoreCL(Component):
         # One-shot per entry (gated by dependents_broadcast flag).
         s.dependents_broadcast = CallerIfcCL()  # @export  (sq_idx, dependents)
 
+        # ADR 0024 Decision 5 (N1 fix, 2026-07-08): store_executed CallerIfcCL —
+        # fires (seqnum, ssid) to StoreSetCL.issue_store when an SQ entry
+        # transitions to fsm='executed'.  This populates LFST[ssid]=seqnum so
+        # future check_inst calls return a valid producer seqnum, activating
+        # StoreSet prediction and the C3 dependent-loads mechanism.
+        # One-shot per entry (gated by issue_store_called flag).  Only fires
+        # when ssid != 0 (no prediction → no issue_store call needed).
+        # Wired by parent: s.sq_store.store_executed //= s.store_set.issue_store
+        s.store_executed = CallerIfcCL()  # @export  (seqnum, ssid)
+
         # Layer 1: insert CalleeIfcCL — dispatch insert (no phys_addr)
         # ADR 0024 D1: sq_idx is passed in from the parent (dispatch-time
         # allocation with combinational return).  size/vaddr are EXECUTE-time
@@ -276,7 +308,7 @@ class SQStoreCL(Component):
             def method(sq_idx, seqnum, size=None, sq_head=0, is_atomic=False, is_sc=False,
                        is_release=False, is_all_zeros=False, cache_maintenance=False,
                        cbo_type=0, tid=0, vaddr=None, pc=0, non_spec=False,
-                       is_data_prefetch=False):
+                       is_data_prefetch=False, ssid=0):
                 s.pending_insert = True
                 s.pending_insert_sq_idx = sq_idx  # ADR 0024 D1
                 s.pending_insert_seqnum = seqnum
@@ -294,6 +326,7 @@ class SQStoreCL(Component):
                 s.pending_insert_pc = pc  # ADR 0024 D1
                 s.pending_insert_non_spec = non_spec  # C4
                 s.pending_insert_is_data_prefetch = is_data_prefetch  # M4
+                s.pending_insert_ssid = ssid  # ADR 0024 D5 (N1)
                 s.pending_insert_processed = False
             return method
         s.insert = CalleeIfcCL(method=_insert_method(), rdy=lambda: True)
@@ -617,6 +650,11 @@ class SQStoreCL(Component):
                 # safe because completed=False after insert (set above), so the
                 # scan won't fire until execute_store sets the new inst_list_idx.
                 entry["done_notified"] = False
+                # ADR 0024 D5 (N1): set ssid from check_inst (passed by parent
+                # at insert_store).  Reset issue_store_called (one-shot gate
+                # for store_executed CallerIfcCL) on entry reuse.
+                entry["ssid"] = s.pending_insert_ssid
+                entry["issue_store_called"] = False
                 s.pending_insert_tail = (s.state_store_tail[tid] + 1) % s.cfg_sq_per_thread
                 s.pending_insert_count = s.state_store_count[tid] + 1
                 s.pending_insert_processed = True
@@ -807,6 +845,24 @@ class SQStoreCL(Component):
                     entry["dependents_broadcast"] = True
 
         s.up_once_dependents_broadcast = up_once_dependents_broadcast
+
+        # ADR 0024 Decision 5 (N1 fix, 2026-07-08): up_once_store_executed —
+        # fire store_executed(seqnum, ssid) to StoreSetCL.issue_store when an
+        # SQ entry reaches fsm='executed' with a valid SSID (ssid != 0).
+        # One-shot per entry (gated by issue_store_called flag).  Must run
+        # AFTER up_once_store_translated (which sets fsm='executed') — same
+        # constraint pattern as up_once_dependents_broadcast.
+        @update_once
+        def up_once_store_executed():
+            for idx in range(s.cfg_sq_size):
+                entry = s.state_sq[idx]
+                if (entry["fsm"] == "executed"
+                        and not entry["issue_store_called"]
+                        and entry["ssid"] != 0):
+                    s.store_executed(entry["seqnum"], entry["ssid"])
+                    entry["issue_store_called"] = True
+
+        s.up_once_store_executed = up_once_store_executed
 
         # Layer 4: @update_once — autonomous writeback engine (Spec §3.5)
         # Scans per-thread SQ in program order starting at storeWBIt; when an
@@ -1012,6 +1068,12 @@ class SQStoreCL(Component):
             # ADR 0024 D3 (C3): store_translated sets fsm='executed' before
             # dependents_broadcast checks it.
             U(up_once_store_translated) < U(up_once_dependents_broadcast),
+            # ADR 0024 D5 (N1): store_translated sets fsm='executed' before
+            # store_executed checks it (same pattern as dependents_broadcast).
+            U(up_once_store_translated) < U(up_once_store_executed),
+            # N1: up_process also sets fsm='executed' (execute path) before
+            # store_executed checks it.
+            U(up_process) < U(up_once_store_executed),
         )
 
         # Layer 5: @update_ff
@@ -1086,6 +1148,8 @@ class SQStoreCL(Component):
                 s.pending_insert_non_spec = False
                 # M4: reset is_data_prefetch pending flag
                 s.pending_insert_is_data_prefetch = False
+                # ADR 0024 D5 (N1): reset ssid pending flag
+                s.pending_insert_ssid = 0
                 s.pending_insert_processed = False
                 s.pending_set_phys_addr_processed = False
                 s.pending_forward_processed = False

@@ -3,7 +3,7 @@
 **Date:** 2026-07-07
 **Status:** Accepted
 **Supersedes:** None (refines ADR 0020)
-**Context:** [LSQ_GAP_REPORT.md](../LSQ_GAP_REPORT.md) identified 17 gaps (6 CRITICAL, 5 HIGH, 6 MEDIUM). This ADR documents 4 hard-to-reverse design decisions made during the grilling session resolution.
+**Context:** [LSQ_GAP_REPORT.md](../LSQ_GAP_REPORT.md) identified 17 gaps (6 CRITICAL, 5 HIGH, 6 MEDIUM). This ADR documents 6 hard-to-reverse design decisions made during the grilling session resolution.
 
 ---
 
@@ -86,6 +86,65 @@ During the grilling session (Round 10), 4 decisions were made that are hard to r
 
 ---
 
+## Decision 5: Extend `check_inst` to return `(valid, ssid, producer_seq)` + wire `issue_store` (ADR 0025 N1 fix, 2026-07-08)
+
+**Choice:** Extend `StoreSetCL.check_inst(pc)` to return a 3-tuple `(valid, ssid, producer_seqnum)` instead of the 2-tuple `(valid, producer_seqnum)`. The SSID (StoreSet ID linking a load PC and store PC) is stored on the SQ entry at `insert_store` time (new `ssid` field, separate from `predicted_producer_seq`). At execute time (when a store enters `fsm='executed'`), fire `issue_store(seqnum, ssid)` so the LFST is updated with the latest-issued store seqnum for that SSID.
+
+**Background — gap N1 (CRITICAL, not MEDIUM as initially reported):** The re-review report ([LSQ_RE_REVIEW_REPORT.md](../LSQ_RE_REVIEW_REPORT.md) gap N1) found that `issue_store` is never called from `LSQParentCL`. This breaks StoreSet prediction **completely** (not "slowly" as the report claimed): the violation handler only updates SSIT, not LFST, and `check_inst` requires BOTH SSIT valid AND LFST valid to return a producer seqnum. Without `issue_store`, LFST is never populated, so `check_inst` always returns `(False, 0)` — even after violations. As a side effect, the C3 dependent-loads mechanism is also dead in production (no producer prediction → `dependents` bit vector never set → `pending_producers` never incremented). Severity elevated from MEDIUM to CRITICAL.
+
+**Terminology clarification:** The SQ entry field `predicted_producer_seq` (added in Decision 2 / C2) has a self-contradictory comment claiming it holds "the SSID it belongs to" — it actually holds the producer's **seqnum** (returned by `check_inst`), not the SSID. The N1 fix introduces a **separate** `ssid` field on the SQ entry to hold the store's own StoreSet ID. `predicted_producer_seq` is unchanged (still holds the producer seqnum, used for C3 dependent-loads setup).
+
+**Alternatives considered:**
+- **Add `get_ssid(pc)` method:** Keep `check_inst` returning 2-tuple; add a separate combinational `get_ssid(pc) → (valid, ssid)` method. Avoids interface change but requires a second SSIT lookup at dispatch (minor perf cost, two method calls).
+- **Reuse `predicted_producer_seq` as SSID (report's suggestion):** WRONG — that field holds the producer's seqnum, not the store's SSID. Conflating these breaks C3 dependent-loads setup.
+- **Call `issue_store` at insert time (dispatch):** Contradicts spec §3.3 ("when a store issues (executes)"). LFST would point to stores that haven't issued yet, causing loads to wait for stores still in the SQ.
+
+**Rationale:** Extending `check_inst` to return the SSID alongside the existing values avoids a redundant SSIT lookup (the SSID is already computed inside `check_inst` via `_ssit_lookup`). The 3-tuple return is backward-incompatible but all callers are internal to the LSQ (parent + tests), so the update is contained. The `ssid` field on the SQ entry is the natural place to carry the value from dispatch to execute time. Firing `issue_store` at execute time (when `fsm` transitions to `executed`) matches the spec and ensures the LFST always points to actually-issued stores.
+
+**Consequences:**
+- `check_inst(pc)` returns `(valid, ssid, producer_seq)` — all callers updated (parent `insert_load`/`insert_store` + tests)
+- New `ssid` field on SQ entry (default 0; 0 means no StoreSet prediction for this PC)
+- `issue_store(seqnum, ssid)` is fired when a store enters `fsm='executed'` (one-shot gate per entry, like `dependents_broadcast`)
+- LFST is populated at store execute time → `check_inst` returns valid producer seqnums → C3 dependent-loads mechanism is activated
+- `predicted_producer_seq` field is unchanged (still holds producer seqnum); its comment is corrected to remove the "SSID" confusion
+
+---
+
+## Decision 6: All instruction decode info at insert (dispatch) time, not execute time (N2 fix refinement, 2026-07-08)
+
+**Choice:** All instruction DECODE info (access size, flags, op type) is captured at `insert_load`/`insert_store` (dispatch time), NOT at `execute_load`/`execute_store` (execute time). Only EXECUTE-time computed values (effective address, store data) and IQ-issue-path values (`inst_list_idx`, `squashed`) remain on the execute-time signatures.
+
+**Background — gap N2 refinement:** N2 found that `insert_store` is missing `is_sc` and `mem_size` args (spec §1.1 signature: `insert_store(seqnum, tid, pc, is_atomic=False, is_sc=False, mem_size=0) → sq_idx`). During the grilling session, the user established the broader principle: "all instruction decode info need to be set at insert time, not execute time." This means `mem_size` and `is_lr` (currently on `execute_load`/`execute_store`) must MOVE to `insert_load`/`insert_store`, not just be added.
+
+**Refined signatures (replaces ADR 0024 D1 execute-time signatures):**
+
+| Method | Refined signature | Returns |
+|--------|-------------------|---------|
+| `insert_load` | `(seqnum, tid, pc, mem_size=0, is_lr=False, strictly_ordered=False) → lq_idx` | allocated `lq_idx` |
+| `insert_store` | `(seqnum, tid, pc, mem_size=0, is_atomic=False, is_sc=False, ...) → sq_idx` | allocated `sq_idx` |
+| `execute_load` | `(lq_idx, vaddr, tid, inst_list_idx=0, squashed=False)` | void |
+| `execute_store` | `(sq_idx, vaddr, data, tid, inst_list_idx=0, squashed=False)` | void |
+
+**Fields by phase:**
+- **Dispatch-time (insert):** `seqnum`, `tid`, `pc`, `mem_size`, `is_lr`, `is_sc`, `is_atomic`, `is_release`, `is_all_zeros`, `cache_maintenance`, `cbo_type`, `non_spec`, `is_data_prefetch`, `strictly_ordered`, `ssid` (from StoreSet)
+- **Execute-time (execute):** `vaddr` (effective address, computed by ALU), `data` (store data, computed by ALU), `inst_list_idx` (from IQ issue path), `squashed` (from IQ issue path)
+
+**Alternatives considered:**
+- **Keep `size` on `execute_store` (current design):** `size` is available at decode time (it's the instruction's access size), so deferring it to execute time is unnecessary. Having it at insert time enables earlier violation CAM setup and size-based dependents matching.
+- **Add `mem_size` to insert but keep `size` on execute (redundant):** Two sources of truth for the same value — confusing and error-prone.
+
+**Rationale:** Instruction decode info is known at dispatch time. Setting it at insert time (not execute time) is cleaner: the SQ/LQ entry is fully populated with decode info at dispatch, and execute time only fills in the computed values (vaddr, data). This matches the gem5 O3CPU pattern where `memReq` is built from the DynInst's decode-time fields. It also enables the StoreSet dependent-loads mechanism to use the access size for matching (not just address) once the dependents bit is set.
+
+**Consequences:**
+- `insert_load` gains `mem_size` and `is_lr` args; `execute_load` loses `size` and `is_lr`
+- `insert_store` gains `mem_size` and `is_sc` args; `execute_store` loses `size`
+- SQ entry's `size` field is set at insert time (not execute time)
+- LQ entry's `size` field is set at insert time; `is_lr` set at insert time
+- All existing tests that pass `size`/`is_lr` to `execute_load`/`execute_store` must be updated to pass them to `insert_load`/`insert_store` instead
+- Spec §1.1 and §1.2 (ADR 0024 D1 refined signatures) are updated to reflect the new arg distribution
+
+---
+
 ## Implementation Priority
 
 Per the gap report and grilling session:
@@ -96,6 +155,8 @@ Per the gap report and grilling session:
 5. **C6** (squashed-bypass) — builds on C5
 6. **H1–H5** (correctness gaps) — can be done in parallel
 7. **M2, M4, M5, M6** (feature gaps) — lower priority
+8. **N1** (`issue_store` wiring — ADR 0024 D5) — CRITICAL, activates StoreSet prediction + C3 dependent-loads
+9. **N2** (`is_sc` + `mem_size` on `insert_store`, move decode info to insert — ADR 0024 D6) — MEDIUM, activates SC fast-complete path + enforces decode-info-at-insert principle
 
 ---
 

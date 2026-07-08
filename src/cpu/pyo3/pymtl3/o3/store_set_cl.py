@@ -156,21 +156,35 @@ class StoreSetCL(Component):
 
         # -------------------------------------------------------------------
         # Plain method: check_inst (Spec §1.1, §3.1)
-        # Combinational SSIT+LFST read. Returns (valid, producer_seqnum).
+        # Combinational SSIT+LFST read. Returns (valid, ssid, producer_seqnum)
+        # 3-tuple per ADR 0024 Decision 5 (N1 fix, 2026-07-08).
+        #
+        # Return value semantics:
+        #   - SSIT invalid:                    (False, 0, 0)         — no prediction
+        #   - SSIT valid, LFST invalid:        (False, ssid, 0)      — ssid returned so
+        #                                                              parent can store on SQ entry
+        #   - SSIT valid, LFST valid:          (True, ssid, sn)      — active prediction
+        #
+        # The ssid is returned even when LFST is invalid so the parent can store
+        # it on the SQ entry at insert_store time.  When the store later executes,
+        # the parent fires issue_store(seqnum, ssid) to populate LFST.
+        #
         # NOT a CalleeIfcCL — it's a plain method assigned to s.check_inst
         # (matching s.has_stale = _has_stale in lq_core_cl.py). The parent
         # calls s.store_set.check_inst(pc) directly inside insert_load/
         # insert_store to get the prediction same-cycle.
         # -------------------------------------------------------------------
         def _check_inst(pc):
-            """Combinational SSIT+LFST read. Spec §3.1."""
+            """Combinational SSIT+LFST read. Spec §3.1, ADR 0024 D5."""
             valid, ssid = _ssit_lookup(pc)
             if not valid:
-                return (False, 0)
+                return (False, 0, 0)
             lfst_valid, sn = _lfst_lookup(ssid)
             if not lfst_valid:
-                return (False, 0)
-            return (True, sn)
+                # SSIT valid but LFST not yet populated (issue_store not called).
+                # Return ssid so parent can store it on SQ entry for later use.
+                return (False, ssid, 0)
+            return (True, ssid, sn)
 
         s.check_inst = _check_inst
         # Expose _ssit_idx for test/parent access (read SSIT entry by PC).

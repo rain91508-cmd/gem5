@@ -100,6 +100,12 @@ class LSQParentCL(Component):
         # pending_producers on matching entries and un-stalls when 0
         # (Spec §1.13, §3.6, ADR 0024 D3).
         s.sq_store.dependents_broadcast //= s.lq_core.dependents_update
+        # ADR 0024 Decision 5 (N1 fix, 2026-07-08): SQ fires store_executed
+        # (seqnum, ssid) to StoreSetCL.issue_store when a store enters
+        # fsm='executed' (SQ CallerIfcCL -> StoreSetCL CalleeIfcCL).  This
+        # populates LFST[ssid]=seqnum, activating StoreSet prediction and the
+        # C3 dependent-loads mechanism (Spec §3.3, ADR 0024 D5).
+        s.sq_store.store_executed //= s.store_set.issue_store
         # G4: LL/SC reservation clear on snoop ReExec (Spec §3.7, ADR 0021 C4).
         # LQCoreCL fires ll_sc_clear_reservation on snoop hit of is_lr load;
         # SQStoreCL clears its reservation state via clear_reservation.
@@ -209,9 +215,10 @@ class LSQParentCL(Component):
         s.pending_store_set_squash_tid = 0
 
         # --- Pending requests from external callers ---
-        # H2 (Spec §1.2): per-port arrays — each slot is None (free) or a dict
-        # with all execute fields (lq_idx/sq_idx, vaddr, size, tid, is_lr, data,
-        # inst_list_idx, squashed, processed).  rdy() returns True if any slot
+        # H2 (Spec §1.2): per-port arrays - each slot is None (free) or a dict
+        # with execute-time fields (lq_idx/sq_idx, vaddr, tid, data,
+        # inst_list_idx, squashed, processed).  N2 (ADR 0024 D6): size/is_lr/
+        # is_sc are now insert-time fields, NOT in the slot dict.  rdy() returns True if any slot
         # is None.  up_process iterates all non-None slots; up_clear clears
         # processed slots.  Replaces the former single-entry scalar pending
         # state (pending_exec_load*, pending_exec_store*) which limited
@@ -245,6 +252,9 @@ class LSQParentCL(Component):
         s.pending_insert_load_lq_idx = 0
         s.pending_insert_load_processed = False
         s.pending_insert_load_is_atomic = False  # H4: ADR 0024 D3 AMO LQ+SQ pair
+        # N2 (ADR 0024 D6): decode info set at insert (dispatch) time, not execute.
+        s.pending_insert_load_mem_size = 0
+        s.pending_insert_load_is_lr = False
         # C2: StoreSet predicted producer seqnum (from check_inst at dispatch).
         s.pending_insert_load_producer_seq = 0
         # C3: Two-phase dependents setup (Spec §1.13, ADR 0024 D3).  In
@@ -267,8 +277,15 @@ class LSQParentCL(Component):
         s.pending_insert_store_is_atomic = False
         s.pending_insert_store_sq_idx = 0
         s.pending_insert_store_processed = False
+        # N2 (ADR 0024 D6): decode info set at insert (dispatch) time, not execute.
+        s.pending_insert_store_mem_size = 0
+        s.pending_insert_store_is_sc = False
         # C2: StoreSet predicted producer seqnum (from check_inst at dispatch).
         s.pending_insert_store_producer_seq = 0
+        # ADR 0024 D5 (N1 fix, 2026-07-08): SSID for THIS store (from
+        # check_inst's second return value).  Forwarded to sq_store.insert;
+        # used by store_executed CallerIfcCL to fire issue_store(seqnum, ssid).
+        s.pending_insert_store_ssid = 0
         # C4: non_spec flag for atomics/SC (Spec §1.13).  Computed in
         # insert_store Layer 1 from is_atomic; forwarded to sq_store.insert.
         s.pending_insert_store_non_spec = False
@@ -290,8 +307,9 @@ class LSQParentCL(Component):
         # --- Layer 1: execute_load CalleeIfcCL (ADR 0024 D1 refined) ---
         # Refined signature: takes lq_idx (dispatch-allocated by insert_load)
         # instead of seqnum.  No allocation — just fills execute-time fields
-        # (vaddr, size, is_lr) on the pre-allocated entry and triggers DTLB.
-        # C5: inst_list_idx carried from execute_load (Spec §1.10) — stored
+        # (vaddr) on the pre-allocated entry and triggers DTLB.  N2 (D6):
+        # size/is_lr are insert-time fields (insert_load), NOT execute.
+        # C5: inst_list_idx carried from execute_load (Spec §1.10) - stored
         # on the LQ entry so fu_or_lsq_done_idx can fire at completion.
         # C6: squashed flag stored in the slot dict's "squashed" key so
         # up_process can take the squashed-bypass path (Spec §3.11).
@@ -300,16 +318,13 @@ class LSQParentCL(Component):
         # None.  Per spec, the caller (IQ) checks rdy() before calling, so a
         # free slot is guaranteed to exist when method() is invoked.
         def _exec_load_method():
-            def method(lq_idx, vaddr, size, tid, is_lr=False, inst_list_idx=0,
-                       squashed=False):
+            def method(lq_idx, vaddr, tid, inst_list_idx=0, squashed=False):
                 for p in range(s.cfg_load_ports):
                     if s.pending_exec_load_slots[p] is None:
                         s.pending_exec_load_slots[p] = {
                             "lq_idx": lq_idx,  # ADR 0024 D1
                             "vaddr": vaddr,
-                            "size": size,
                             "tid": tid,
-                            "is_lr": is_lr,  # G4: LL/SC
                             "inst_list_idx": inst_list_idx,  # C5
                             "squashed": squashed,  # C6
                             "processed": False,
@@ -325,22 +340,21 @@ class LSQParentCL(Component):
         # --- Layer 1: execute_store CalleeIfcCL (ADR 0024 D1 refined) ---
         # Refined signature: takes sq_idx (dispatch-allocated by insert_store)
         # instead of seqnum.  No allocation — just fills execute-time fields
-        # (vaddr, size, data) on the pre-allocated entry and triggers DTLB.
-        # C5: inst_list_idx carried from execute_store (Spec §1.10) — stored
+        # (vaddr, data) on the pre-allocated entry and triggers DTLB.  N2 (D6):
+        # size is an insert-time field (insert_store), NOT execute.
+        # C5: inst_list_idx carried from execute_store (Spec §1.10) - stored
         # on the SQ entry so fu_or_lsq_done_idx can fire at completion.
         # C6: squashed flag stored in the slot dict's "squashed" key so
         # up_process can take the squashed-bypass path (Spec §3.11).
         # H2 (Spec §1.2): per-port array — same find-first-free-slot pattern
         # as execute_load, with the additional `data` field for stores.
         def _exec_store_method():
-            def method(sq_idx, vaddr, size, data, tid, inst_list_idx=0,
-                       squashed=False):
+            def method(sq_idx, vaddr, data, tid, inst_list_idx=0, squashed=False):
                 for p in range(s.cfg_store_ports):
                     if s.pending_exec_store_slots[p] is None:
                         s.pending_exec_store_slots[p] = {
                             "sq_idx": sq_idx,  # ADR 0024 D1
                             "vaddr": vaddr,
-                            "size": size,
                             "data": data,
                             "tid": tid,
                             "inst_list_idx": inst_list_idx,  # C5
@@ -365,12 +379,16 @@ class LSQParentCL(Component):
         # sqIt (sq_head) is a dispatch-time field: youngest store at load
         # dispatch = tid * cfg_sq_per_thread + state_sq_alloc[tid].
         def _insert_load_method():
-            def method(seqnum, tid, pc, strictly_ordered=False, is_atomic=False):
+            def method(seqnum, tid, pc, strictly_ordered=False, is_atomic=False,
+                       mem_size=0, is_lr=False):
                 lq_idx = tid * s.cfg_lq_per_thread + s.state_lq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
                 # check_inst is a plain method (combinational SSIT+LFST read),
-                # NOT a CalleeIfcCL — called directly, returns (valid, sn).
-                valid, producer_seq = s.store_set.check_inst(pc)
+                # NOT a CalleeIfcCL — called directly, returns 3-tuple
+                # (valid, ssid, producer_seq) per ADR 0024 D5 (N1 fix).
+                # The load only needs the producer_seq (for dependents setup);
+                # the ssid is used by insert_store → issue_store.
+                valid, _ssid, producer_seq = s.store_set.check_inst(pc)
                 s.pending_insert_load_producer_seq = producer_seq if valid else 0
                 s.pending_insert_load = True
                 s.pending_insert_load_seqnum = seqnum
@@ -378,6 +396,8 @@ class LSQParentCL(Component):
                 s.pending_insert_load_pc = pc
                 s.pending_insert_load_strictly_ordered = strictly_ordered
                 s.pending_insert_load_is_atomic = is_atomic  # H4: ADR 0024 D3
+                s.pending_insert_load_mem_size = mem_size  # N2: ADR 0024 D6
+                s.pending_insert_load_is_lr = is_lr  # N2: ADR 0024 D6
                 s.pending_insert_load_lq_idx = lq_idx
                 s.pending_insert_load_processed = False
                 return lq_idx
@@ -391,18 +411,26 @@ class LSQParentCL(Component):
         # pending_insert_store, and RETURNS sq_idx.  up_process forwards to
         # SQStoreCL.insert; up_clear commits the alloc increment.
         def _insert_store_method():
-            def method(seqnum, tid, pc, is_atomic=False):
+            def method(seqnum, tid, pc, is_atomic=False, mem_size=0, is_sc=False):
                 sq_idx = tid * s.cfg_sq_per_thread + s.state_sq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
                 # check_inst is a plain method (combinational SSIT+LFST read),
-                # NOT a CalleeIfcCL — called directly, returns (valid, sn).
-                valid, producer_seq = s.store_set.check_inst(pc)
+                # NOT a CalleeIfcCL — called directly, returns 3-tuple
+                # (valid, ssid, producer_seq) per ADR 0024 D5 (N1 fix).
+                valid, ssid, producer_seq = s.store_set.check_inst(pc)
                 s.pending_insert_store_producer_seq = producer_seq if valid else 0
+                # ADR 0024 D5 (N1): store the SSID regardless of valid (even
+                # if LFST is not yet populated, the SSID is needed by
+                # issue_store when this store executes).  ssid=0 means no
+                # SSIT entry for this PC (no prediction possible).
+                s.pending_insert_store_ssid = ssid
                 s.pending_insert_store = True
                 s.pending_insert_store_seqnum = seqnum
                 s.pending_insert_store_tid = tid
                 s.pending_insert_store_pc = pc
                 s.pending_insert_store_is_atomic = is_atomic
+                s.pending_insert_store_mem_size = mem_size  # N2: ADR 0024 D6
+                s.pending_insert_store_is_sc = is_sc  # N2: ADR 0024 D6
                 s.pending_insert_store_sq_idx = sq_idx
                 s.pending_insert_store_processed = False
                 # C4: atomics are non-speculative (Spec §1.13).  Computed
@@ -666,6 +694,19 @@ class LSQParentCL(Component):
                 s.lq_core.state_lq[s.pending_insert_load_lq_idx][
                     "predicted_producer_seq"
                 ] = s.pending_insert_load_producer_seq
+                # N2 (ADR 0024 D6): Set decode info (size, is_lr) at insert
+                # time, NOT execute time.  Direct write (like
+                # predicted_producer_seq above) so the value is available
+                # immediately for execute_load processing in the same cycle
+                # (combined-call pattern).  LQCoreCL's insert handler skips
+                # size/is_lr when not explicitly passed (None), so this write
+                # persists through the next cycle's insert processing.
+                s.lq_core.state_lq[s.pending_insert_load_lq_idx][
+                    "size"
+                ] = s.pending_insert_load_mem_size
+                s.lq_core.state_lq[s.pending_insert_load_lq_idx][
+                    "is_lr"
+                ] = s.pending_insert_load_is_lr
                 # C3: Buffer dependents setup for Cycle N+1 (two-phase
                 # pattern).  LQCoreCL's insert handler resets
                 # pending_producers=0 for entry reuse safety; the parent
@@ -696,12 +737,27 @@ class LSQParentCL(Component):
                     is_atomic=s.pending_insert_store_is_atomic,
                     sq_head=sq_head,
                     non_spec=s.pending_insert_store_non_spec,  # C4
+                    ssid=s.pending_insert_store_ssid,  # ADR 0024 D5 (N1)
+                    size=s.pending_insert_store_mem_size,  # N2: ADR 0024 D6
+                    is_sc=s.pending_insert_store_is_sc,  # N2: ADR 0024 D6
                 )
                 # C2: Persist StoreSet predicted_producer_seq on the SQ entry
                 # (set combinationally by check_inst in insert_store Layer 1).
                 s.sq_store.state_sq[s.pending_insert_store_sq_idx][
                     "predicted_producer_seq"
                 ] = s.pending_insert_store_producer_seq
+                # N2 (ADR 0024 D6): Set decode info (size, is_sc) at insert
+                # time via direct write (same pattern as LQ above and
+                # predicted_producer_seq).  Also passed to sq_store.insert
+                # above so the sub-block insert handler sets them too; the
+                # direct write ensures immediate availability for
+                # execute_store processing in the same cycle.
+                s.sq_store.state_sq[s.pending_insert_store_sq_idx][
+                    "size"
+                ] = s.pending_insert_store_mem_size
+                s.sq_store.state_sq[s.pending_insert_store_sq_idx][
+                    "is_sc"
+                ] = s.pending_insert_store_is_sc
                 s.pending_insert_store_processed = True
 
             # Process execute_load: fill execute-time fields + DTLB translation
@@ -750,16 +806,16 @@ class LSQParentCL(Component):
                 else:
                     tid = slot["tid"]
                     vaddr = slot["vaddr"]
-                    size = slot["size"]
                     tag = lq_idx  # DTLB tag = LQ index (is_sq=0, is_frag1=0)
 
                     # Write execute-time fields directly to the pre-allocated entry
                     # (insert_load already set dispatch fields via LQCoreCL.insert)
+                    # N2 (ADR 0024 D6): size and is_lr are set at insert time -
+                    # NOT here.  Only vaddr/inst_list_idx remain execute-time.
                     entry = s.lq_core.state_lq[lq_idx]
                     entry["vaddr"] = vaddr  # C3: persist vaddr for re-translation
-                    entry["size"] = size
-                    entry["is_lr"] = slot["is_lr"]  # G4: LL/SC
                     entry["inst_list_idx"] = slot["inst_list_idx"]  # C5
+                    size = entry["size"]  # N2: read insert-time value for split detection
 
                     # ADR 0005: split detection — page boundary is 4KB (0x1000)
                     page_offset = vaddr & 0xFFF
@@ -833,16 +889,17 @@ class LSQParentCL(Component):
                 else:
                     tid = slot["tid"]
                     vaddr = slot["vaddr"]
-                    size = slot["size"]
                     tag = sq_idx  # for SQ DTLB tag computation
 
                     # Write execute-time fields directly to the pre-allocated entry
                     # (insert_store already set dispatch fields via SQStoreCL.insert)
+                    # N2 (ADR 0024 D6): size is set at insert time - NOT here.
+                    # Only vaddr/data/inst_list_idx remain execute-time.
                     sq_entry = s.sq_store.state_sq[sq_idx]
                     sq_entry["vaddr"] = vaddr  # C3: persist vaddr for re-translation
-                    sq_entry["size"] = size
                     sq_entry["store_data"] = slot["data"]
                     sq_entry["inst_list_idx"] = slot["inst_list_idx"]  # C5
+                    size = sq_entry["size"]  # N2: read insert-time value for split detection
 
                     # ADR 0005: split detection — page boundary is 4KB (0x1000)
                     page_offset = vaddr & 0xFFF
@@ -1171,6 +1228,8 @@ class LSQParentCL(Component):
                 s.pending_insert_load_lq_idx = 0
                 s.pending_insert_load_processed = False
                 s.pending_insert_load_is_atomic = False  # H4: ADR 0024 D3
+                s.pending_insert_load_mem_size = 0  # N2: ADR 0024 D6
+                s.pending_insert_load_is_lr = False  # N2: ADR 0024 D6
                 s.pending_insert_load_producer_seq = 0  # C2
                 # C3: reset two-phase dependents setup pending state
                 s.pending_insert_load_dependents_setup = False
@@ -1183,7 +1242,10 @@ class LSQParentCL(Component):
                 s.pending_insert_store_is_atomic = False
                 s.pending_insert_store_sq_idx = 0
                 s.pending_insert_store_processed = False
+                s.pending_insert_store_mem_size = 0  # N2: ADR 0024 D6
+                s.pending_insert_store_is_sc = False  # N2: ADR 0024 D6
                 s.pending_insert_store_producer_seq = 0  # C2
+                s.pending_insert_store_ssid = 0  # ADR 0024 D5 (N1)
                 s.state_lq_alloc = [0] * s.cfg_max_threads
                 s.state_sq_alloc = [0] * s.cfg_max_threads
                 s.pending_lq_alloc_next = 0
