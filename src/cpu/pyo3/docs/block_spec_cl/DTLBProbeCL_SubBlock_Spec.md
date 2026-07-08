@@ -101,7 +101,7 @@ If DTLB misses (multi-cycle page walk):
 
 ## 5. Simplifications (TODO)
 
-- Single DTLB port (DTLBPorts=1)
-- No split/unaligned translation
-- No TLBI invalidation handling
+- Single DTLB port (DTLBPorts=1; GAP-R3-5: cfg_DTLBPorts param + queue ready for >1)
 - DTLB miss modeled as multi-cycle latency (no page walk FSM)
+- ~~No split/unaligned translation~~ — **IMPLEMENTED** (parent issues two translate_reqs, ADR 0005/0022)
+- ~~No TLBI invalidation handling~~ — **IMPLEMENTED** (stale re-translation wired, ADR 0021 C3)

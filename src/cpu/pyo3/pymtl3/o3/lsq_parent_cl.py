@@ -162,7 +162,6 @@ class LSQParentCL(Component):
         # aliases it; LQCoreCL fires directly at lines 282-287 (store-on-load)
         # and 342-347 (load-on-load snoop). Parent no longer re-fires.
         s.violation_signal = s.lq_core.violation_signal
-        s.mdu_violation = CallerIfcCL()  # @export  (store_pc, load_pc) — ADR 0017
         s.fu_or_lsq_done_idx = CallerIfcCL(Type=int)  # @export (Spec §1.10)
         # H5 (Spec §1.4): ro_inst_executed(seqnum, tid) → WriteBack in-flight
         # tracking.  Fired alongside fu_or_lsq_done_idx at every load/store

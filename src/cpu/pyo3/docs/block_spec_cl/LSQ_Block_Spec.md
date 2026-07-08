@@ -25,6 +25,7 @@ Called by IEW dispatch when an instruction is routed to the LSQ (IsLoad→LQ; Is
 
 | Method | Args | `rdy()` | Buffered to | Committed by |
 |--------|------|---------|-------------|--------------|
+> **GAP-4F (2026-07-08):** Legacy table below uses pre-ADR 0024 field names (`inst: DynInst`, `eff_vaddr`, `sqIt`, `flags`). The current implementation uses `(seqnum, tid, pc, mem_size, is_lr, is_atomic, is_sc, ...)` at insert, `(lq_idx/sq_idx, vaddr, data, tid)` at execute, and `sq_head` for the SQ iterator. See ADR 0024 D1/D6 and the annotated notes below for full migration details.
 | `insert_load` | `(inst: DynInst, tid)` | `state_lq_count[tid] < LQSize` | `pending_ins_load[tid]` | `@update_ff` writes `state_lq[tail]`, `state_lq_tail++`, `state_lq_count++` |
 | `insert_store` | `(inst: DynInst, tid, is_atomic, is_sc)` | `state_sq_count[tid] < SQSize` | `pending_ins_store[tid]` | `@update_ff` writes `state_sq[tail]`, `state_sq_tail++`, `state_sq_count++` |
 | `violation_ack` | `(tid)` | always | `pending_violation_ack[tid]` | `@update_ff` clears `state_violation_valid[tid]`, `state_violator_store_seq[tid]`, `state_violator_load_seq[tid]` (and the PC fields in §2.3). Sticky+ack handshake — see ADR 0003. |

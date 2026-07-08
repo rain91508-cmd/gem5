@@ -50,7 +50,6 @@ def make_lsq_parent(**kwargs):
     # Do NOT mock — E2E tests need real violation detection flow.
     # Parent-driven external CallerIfcCLs (fired by parent's up_process)
     dut.violation_signal.method = lambda *a, **k: None
-    dut.mdu_violation.method = lambda *a, **k: None
     dut.squash_complete.method = lambda *a, **k: None
     # C5: fu_or_lsq_done_idx fired by parent's up_once_fu_or_lsq_done scan.
     # Default no-op so existing tests that drive loads/stores to completion

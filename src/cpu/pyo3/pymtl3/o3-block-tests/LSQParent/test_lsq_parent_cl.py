@@ -783,22 +783,15 @@ class TestADR0017:
     re-dispatched.
 
     ADR 0024 D2: the training target changed from MemDepUnitCL to StoreSetCL
-    (the mdu_violation CallerIfcCL port is kept as unused for backward compat).
+    (mdu_violation port removed — training now goes directly to store_set.violation).
     The squash path (violation_signal → IEWControl) remains unchanged —
     training and squash are independent.
     """
 
-    def test_mdu_violation_caller_ifc_exists(self):
-        """LSQParentCL has mdu_violation CallerIfcCL port (ADR 0017).
-        ADR 0024 D2: kept as unused for backward compat (training now goes
-        to s.store_set.violation)."""
-        dut = make_lsq_parent()
-        assert hasattr(dut, "mdu_violation")
-
     def test_store_set_violation_fires_on_violation_detection(self):
         """When LQCoreCL detects a memory-ordering violation, LSQParentCL
         fires store_set.violation(store_pc, load_pc) directly to StoreSetCL
-        (ADR 0024 D2 — replaces the old mdu_violation path)."""
+        (ADR 0024 D2)."""
         dut = make_lsq_parent()
         # Set up a load in the LQ with phys_addr=0x1000
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
@@ -820,8 +813,8 @@ class TestADR0017:
         assert dut.store_set.pending_violation_load_pc == 0x5000
 
     def test_violation_signal_still_fires(self):
-        """The squash path (violation_signal → IEWControl) is unchanged —
-        violation_signal still fires alongside mdu_violation (ADR 0017)."""
+        """The squash path (violation_signal → IEWControl) fires on
+        violation detection (ADR 0017)."""
         dut = make_lsq_parent()
         vsignal_fired = []
         def capture_vs(store_seq, store_pc, load_seq, load_pc):  # C9: separate args
@@ -1136,20 +1129,14 @@ class TestTwoStageStoreWriteback:
         """
         dut = make_lsq_parent()
         self._setup_store(dut)
-        # Before commit: neither pending flag should be set
+        # Before commit: pending_commit_stores should be False (GAP-4D: pending_writeback removed)
         assert dut.sq_store.pending_commit_stores is False
-        assert dut.sq_store.pending_writeback is False
         # Call parent's commit_stores (direct-forward to sq_store.commit_stores)
         dut.commit_stores(tid=0, youngest_seqnum=1)
         # commit_stores must reach sq_store.commit_stores (pending_commit_stores)
         assert dut.sq_store.pending_commit_stores is True, (
             "parent.commit_stores must wire to sq_store.commit_stores "
             "(pending_commit_stores should be True immediately after call)"
-        )
-        # store_writeback must NOT be called (pending_writeback stays False)
-        assert dut.sq_store.pending_writeback is False, (
-            "parent.commit_stores must NOT wire to sq_store.store_writeback "
-            "(pending_writeback should be False — bypasses canWB/TSO gate)"
         )
 
     def test_commit_stores_sets_canwb(self):
@@ -1170,22 +1157,21 @@ class TestTwoStageStoreWriteback:
         )
 
     def test_store_writeback_not_directly_called(self):
-        """C6: parent's commit path does NOT call sq_store.store_writeback.
-
-        store_writeback bypasses the canWB gate and TSO serialization
-        (storeInFlight).  Only commit_stores should be called — the
-        autonomous up_once_writeback_stores @update_once block handles
-        D-Cache writes (Spec §3.5, ADR 0021 C6).
+        """GAP-4D: store_writeback/commit removed. Two-stage pipeline
+        (commit_stores → canWB → up_once_writeback_stores) is the only
+        D-Cache writeback path (Spec §3.5, ADR 0021 C6).
         """
         dut = make_lsq_parent()
-        self._setup_store(dut, seqnum=1)
-        # Call commit_stores and run the full pipeline
-        dut.commit_stores(tid=0, youngest_seqnum=1)
-        dut.sim_tick(); dut.sim_tick()  # full two-stage pipeline
-        # pending_writeback must NEVER have been set (store_writeback not called)
-        assert dut.sq_store.pending_writeback is False, (
-            "store_writeback must NOT be called by parent's commit path "
-            "(pending_writeback should be False throughout the pipeline)"
+        # store_writeback should no longer exist
+        assert not hasattr(dut.sq_store, "store_writeback"), (
+            "GAP-4D: store_writeback should be removed"
+        )
+        assert not hasattr(dut.sq_store, "commit"), (
+            "GAP-4D: commit alias should be removed"
+        )
+        # Verify canonical interface exists
+        assert hasattr(dut.sq_store, "commit_stores"), (
+            "commit_stores should be the canonical writeback entry point"
         )
 
     def test_two_stage_pipeline_commit_then_writeback(self):

@@ -177,32 +177,21 @@ class TestStoreExecute:
         assert dut.state_sq[0]["fsm"] == "executed"
 
 
-class TestStoreWriteback:
-    def test_store_writeback_marks_committed(self):
+class TestTwoStageWriteback:
+    """GAP-4D: store_writeback/commit removed. Two-stage pipeline:
+    commit_stores → canWB → up_once_writeback_stores."""
+
+    def test_two_stage_writeback_marks_committed(self):
         dut = make_sq_store()
         dut.insert(0, seqnum=1, size=4, sq_head=0)
-        dut.sim_tick()
-        dut.sim_tick()
+        dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.store_writeback(idx=0)
-        dut.sim_tick()
+        dut.sim_tick(); dut.sim_tick()  # fsm='executed'
+        dut.commit_stores(tid=0, youngest_seqnum=1)
+        dut.sim_tick()  # commit → canWB=True
+        dut.sim_tick()  # up_once_writeback_stores → dcache_store_pa_req
         assert dut.state_sq[0]["committed"] is True
         assert dut.state_sq[0]["fsm"] == "committed"
-
-    def test_commit_alias_works(self):
-        """commit is a backward-compat alias for store_writeback."""
-        dut = make_sq_store()
-        dut.insert(0, seqnum=1, size=4, sq_head=0)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.set_phys_addr(idx=0, phys_addr=0x1000)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.commit(idx=0)
-        dut.sim_tick()
-        assert dut.state_sq[0]["committed"] is True
 
 
 class TestSCLR:
@@ -218,17 +207,15 @@ class TestSCLR:
         assert hasattr(dut, "set_reservation")
 
     def test_sc_failure_completes_without_write(self):
-        """SC failure: fast-complete with result=0, no D-Cache write (Spec §3.9)."""
+        """SC failure: fast-complete via two-stage pipeline (no D-Cache write)."""
         dut = make_sq_store()
         dut.insert(0, seqnum=1, size=4, sq_head=0, is_atomic=False, is_sc=True)
-        dut.sim_tick()
-        dut.sim_tick()
+        dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
-        dut.sim_tick()
-        dut.sim_tick()
-        # No reservation set -> SC should fail
-        dut.store_writeback(idx=0)
-        dut.sim_tick()
+        dut.sim_tick(); dut.sim_tick()  # fsm='executed'
+        dut.commit_stores(tid=0, youngest_seqnum=1)
+        dut.sim_tick()  # commit → canWB=True
+        dut.sim_tick()  # up_once_writeback_stores: SC check → no reservation → fast-complete
         assert dut.state_sq[0]["completed"] is True
 
 
@@ -433,8 +420,7 @@ class TestInterfaces:
         assert hasattr(dut, "insert")
         assert hasattr(dut, "forward_query")
         assert hasattr(dut, "store_execute")
-        assert hasattr(dut, "store_writeback")
-        assert hasattr(dut, "commit")
+        assert hasattr(dut, "commit_stores")  # GAP-4D: canonical two-stage path
         assert hasattr(dut, "set_phys_addr")
 
     def test_caller_ports_exist(self):
@@ -622,25 +608,23 @@ class TestCBOType:
         assert dut.state_storeInFlight[0] is True  # CBO sets storeInFlight (TSO)
 
     def test_cbo_two_stage_writeback_path(self):
-        """CBO via direct store_writeback path → dcache_store_write called.
-
-        Exercises the store_writeback CalleeIfcCL path (not the autonomous
-        writeback engine) to ensure CBOs write to D-Cache there too.
-        """
+        """CBO via two-stage pipeline → dcache_store_write called.
+        GAP-4D: store_writeback removed; use commit_stores + up_once_writeback_stores."""
         dut = make_sq_store()
         dut.insert(0, seqnum=1, size=4, sq_head=0,
                    cache_maintenance=True, cbo_type=1)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
-        dut.sim_tick(); dut.sim_tick()
+        dut.sim_tick(); dut.sim_tick()  # fsm='executed'
         write_calls = []
         def capture_write(phys_addr, size, store_data, cbo_type, tag):
             write_calls.append((phys_addr, size, store_data, cbo_type))
         dut.dcache_store_pa_req.method = capture_write
-        dut.store_writeback(idx=0)
-        dut.sim_tick(); dut.sim_tick()
+        dut.commit_stores(tid=0, youngest_seqnum=1)
+        dut.sim_tick()  # commit → canWB=True
+        dut.sim_tick()  # up_once_writeback_stores → dcache_store_pa_req
         assert len(write_calls) == 1
-        assert write_calls[0] == (0x1000, 4, 0, 1)  # CBO.CLEAN via writeback path
+        assert write_calls[0] == (0x1000, 4, 0, 1)
 
 
 class TestFenceOrdering:

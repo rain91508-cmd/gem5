@@ -236,9 +236,6 @@ class SQStoreCL(Component):
         s.pending_execute = False
         s.pending_execute_idx = 0
 
-        s.pending_writeback = False
-        s.pending_writeback_idx = 0
-
         s.pending_set_reservation = False
         s.pending_set_reservation_addr = 0
         s.pending_set_reservation_tid = 0
@@ -251,7 +248,6 @@ class SQStoreCL(Component):
         s.pending_set_phys_addr_processed = False
         s.pending_forward_processed = False
         s.pending_execute_processed = False
-        s.pending_writeback_processed = False
 
         # Pending commit values (for @update_ff)
         s.pending_insert_tail = 0
@@ -441,28 +437,8 @@ class SQStoreCL(Component):
             return method
         s.store_execute = CalleeIfcCL(method=_store_execute_method(), rdy=lambda: True)
 
-        # Layer 1: store_writeback CalleeIfcCL — D-Cache writeback at commit.
-        # TODO: full two-stage commit pipeline (canWB check + storeInFlight
-        # tracking) per Spec §3.5.  Currently a single-stage writeback that
-        # writes the store data to the D-Cache and marks the entry committed.
-        def _store_writeback_method():
-            def method(idx):
-                s.pending_writeback = True
-                s.pending_writeback_idx = idx
-                s.pending_writeback_processed = False
-            return method
-        s.store_writeback = CalleeIfcCL(
-            method=_store_writeback_method(), rdy=lambda: True,
-        )
-
-        # Backward-compat alias: commit -> store_writeback (via pending buffer)
-        def _commit_method():
-            def method(idx):
-                s.pending_writeback = True
-                s.pending_writeback_idx = idx
-                s.pending_writeback_processed = False
-            return method
-        s.commit = CalleeIfcCL(method=_commit_method(), rdy=lambda: True)
+        # GAP-4D: store_writeback/commit removed — superseded by two-stage
+        # commit_stores → canWB → up_once_writeback_stores pipeline (ADR 0021 C6).
 
         # Layer 1: set_reservation CalleeIfcCL — LR sets reservation (Spec §3.9)
         def _set_reservation_method():
@@ -753,41 +729,6 @@ class SQStoreCL(Component):
                                 )
                         entry["fsm"] = "executed"
                 s.pending_execute_processed = True
-
-            # Process store_writeback — write store data to D-Cache + mark committed.
-            # Per Spec §3.5; SC reservation check (Spec §3.9).
-            if s.pending_writeback and not s.pending_writeback_processed:
-                idx = s.pending_writeback_idx
-                entry = s.state_sq[idx]
-                if entry["valid"] and not entry["committed"]:
-                    wtid = entry["tid"]
-                    # SC reservation check (Spec §3.9) — per-thread
-                    if entry["is_sc"] and not s.state_reservation_valid[wtid]:
-                        # SC failure: fast-complete, no D-Cache write
-                        entry["completed"] = True
-                        entry["committed"] = True
-                        entry["fsm"] = "committed"
-                    else:
-                        # Normal writeback or SC success.
-                        # CBOs write to D-Cache with cbo_type (ADR 0018);
-                        # zero-fill stores skip D-Cache write.
-                        if not entry["is_all_zeros"]:
-                            cbo_type_val = entry["cbo_type"]
-                            pa_val = entry["phys_addr"]
-                            sz_val = entry["size"]
-                            sd_val = entry["store_data"]
-                            # ADR 0022 (G5): tag = (1<<(N+1))|idx for
-                            # non-split SQ frag0 (is_sq=1, is_frag1=0).
-                            tag_val = (1 << (s.cfg_tag_n + 1)) | idx
-                            s.dcache_store_pa_req(
-                                pa_val, sz_val, sd_val, cbo_type_val, tag_val
-                            )
-                        entry["committed"] = True
-                        # ADR 0023 (G6): completed is now set by the
-                        # store_complete handler (D-Cache ack time), not
-                        # here at send time.
-                        entry["fsm"] = "committed"
-                s.pending_writeback_processed = True
 
         s.up_process = up_process
 
@@ -1104,8 +1045,6 @@ class SQStoreCL(Component):
                 s.pending_forward_tid = 0
                 s.pending_execute = False
                 s.pending_execute_idx = 0
-                s.pending_writeback = False
-                s.pending_writeback_idx = 0
                 s.pending_set_reservation = False
                 s.pending_set_reservation_addr = 0
                 s.pending_set_reservation_tid = 0
@@ -1155,7 +1094,6 @@ class SQStoreCL(Component):
                 s.pending_set_phys_addr_processed = False
                 s.pending_forward_processed = False
                 s.pending_execute_processed = False
-                s.pending_writeback_processed = False
                 s.pending_insert_tail = 0
                 s.pending_insert_count = 0
                 s.pending_forward_result_valid = False
@@ -1210,9 +1148,6 @@ class SQStoreCL(Component):
                 if s.pending_execute_processed:
                     s.pending_execute = False
                     s.pending_execute_processed = False
-                if s.pending_writeback_processed:
-                    s.pending_writeback = False
-                    s.pending_writeback_processed = False
                 # Process set_reservation (Spec §3.9) — LR sets reservation per-thread
                 if s.pending_set_reservation:
                     tid = s.pending_set_reservation_tid
