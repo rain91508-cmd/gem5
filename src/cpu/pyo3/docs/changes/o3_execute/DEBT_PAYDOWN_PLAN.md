@@ -43,7 +43,9 @@ This document captures the results of a grilling session on the O3 execution sub
 | 5 | ReadOperand | Complete | 63 | 4 simplifications removed this session |
 | 6 | WriteBack | **4 GAPS** | 59 | ADR 0025 no-CAM; gaps found 2026-07-09 (see §WriteBack Gaps) |
 | 7-10 | LSQ (4 sub-blocks) | Complete | 467 | DTLBProbe, SQStore, LQCore, StoreSet |
-| 8 | IQ | **STUB** | 0 | Empty @update_ff, pass-body methods |
+| 8 | IQ (6 files) | **DONE** | 10 | 5 cluster IQs + parent, ADR 0028 |
+| 8b | ReadOperand decomp | **NOT STARTED** | — | 5 per-cluster instances from base class |
+| 8c | IEW parent wiring | **NOT STARTED** | — | Compose IQ+RO+FUPool+LSQ |
 | 9 | Dispatch | **FILE NOT CREATED** | — | — |
 | 10 | IEWControl | **FILE NOT CREATED** | — | — |
 | 11 | IEW parent | **STUB** | 0 | Instantiates IQ+LSQ, no wiring |
@@ -297,7 +299,14 @@ result = req.inst.compute(operands)  # let exceptions propagate
 
 | Order | Task | File | Effort | Blocker? |
 |-------|------|------|--------|----------|
-| 6 | IQ full implementation (5 clusters, dependGraph, age matrix, etc.) | `iq_cl.py` | ~500 lines | Yes |
+| 6 | IQ parent CL (routing, wb_wake_destreg broadcast) | `iq_cl.py` | ~200 lines | Yes |
+| 7 | IntIQCL sub-component | `int_iq_cl.py` | ~300 lines | Yes |
+| 8 | FloatIQCL sub-component | `float_iq_cl.py` | ~200 lines | Yes |
+| 9 | BranchIQCL sub-component | `branch_iq_cl.py` | ~200 lines | Yes |
+| 10 | VectorIQCL sub-component | `vector_iq_cl.py` | ~200 lines | Yes |
+| 11 | MemIQCL sub-component (STA/STD/LDA) | `mem_iq_cl.py` | ~400 lines | Yes |
+| 12 | IQDispatchReq + IQIssueReq dataclasses | `interfaces/` | ~50 lines | Yes |
+| 13 | Update wb_wake_seqnum → wb_wake_destreg in WriteBack | `write_back_cl.py` | ~20 lines | Yes |
 
 **Parallel execution:** WB-G1 and WB-G3 can be done in parallel (independent code paths). WB-G2 depends on G1 (shared completion buffer logic). WB-G4 is independent. S1-S6 batched at end of Phase 1.
 
@@ -441,11 +450,13 @@ These constraints MUST be honored during implementation:
 - [ ] Implement WB-G2: `lsq_execute_resp.rdy()` backpressure to LSQ
 - [ ] Implement WB-G3: `wb_wake_seqnum` carry `decr_wb_outstanding` bit
 - [ ] Implement WB-G4: CSR write path (`wb_csr_write` + CSR file component)
-- [ ] Implement S1-S6: Simplification opportunities (batch cleanup)
-- [ ] Run WriteBack test suite, verify no regressions
-- [ ] Update ROUND6_REVIEW.md to reflect current implementation state
-- [ ] Begin Round 8: IQ implementation (5-cluster, TDD)
-- [ ] Future: ADR 0027 STA/STD decomposition (Round 8+)
+- [x] Implement S1-S6: Simplification opportunities (batch cleanup)
+- [x] Run WriteBack test suite (70/70 passing)
+- [x] Update ROUND6_REVIEW.md to reflect current implementation state
+- [x] ADR 0028: Combined IQ entry + wb_wake_destreg wakeup interface
+- [x] IQ grilling session: 5 separate per-cluster IQs, N×N age matrix, MemIQ STA/STD/LDA, per-cluster sizing
+- [ ] Begin Round 8: IQ implementation (5-cluster, TDD) — see §Round 8 IQ Plan below
+- [ ] Update `wb_wake_seqnum` → `wb_wake_destreg` in WriteBack (ADR 0028)
 
 ---
 

@@ -7,6 +7,12 @@ class O3Params:
     MaxThreads = 1
     ROBSize = 192
     IQSize = 64
+    # Per-cluster IQ sizes (ADR 0028, 2026-07-09 grilling)
+    IQSize_Int = 24
+    IQSize_Float = 12
+    IQSize_Branch = 8
+    IQSize_Vector = 8
+    IQSize_Mem = 12
     LQSize = 32
     SQSize = 32
     MaxSrcRegs = 4

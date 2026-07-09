@@ -35,7 +35,7 @@ def make_write_back(**kwargs):
     dut.sim_reset()
     # Mock CallerIfcCL outputs (no downstream connected in unit tests).
     # Per Pitfall 4: CallerIfcCL uses .method = mock (replaces CallerPort).
-    dut.wb_wake_seqnum.method = lambda payload: None  # (seqnum, decr_wb_outstanding)
+    dut.wb_wake_destreg.method = lambda payload: None  # ADR 0028: (dest_regs[], decr_wb_outstanding)
     # ADR 0010: rf_write is per-class per-port 2D list.
     for cls_ports in dut.rf_write:
         for port in cls_ports:

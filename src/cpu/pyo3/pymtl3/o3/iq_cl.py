@@ -1,100 +1,156 @@
-import os
-import sys
+"""IQCL — Issue Queue parent (2026-07-09 grilling, ADR 0028).
 
+Composes 5 per-cluster IQ sub-components:
+  IntIQCL, FloatIQCL, BranchIQCL, VectorIQCL, MemIQCL.
+
+Routes Dispatch → cluster IQ by op_class. Broadcasts wb_wake_destreg to
+all 5 clusters. Aggregates issue requests from all clusters to ReadOperand.
+
+ADR 0028: no seqnum CAM, no fu_or_lsq_done_idx, combined IQ entry.
+"""
+
+import os, sys
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
-from pymtl3 import *
-
-from .fu_pool_cl import FUPoolCL
-from .interfaces.iq_memdep_ifc import MemDepToIQResp
+from pymtl3 import (
+    CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
+)
+from .int_iq_cl import IntIQCL
+from .float_iq_cl import FloatIQCL
+from .branch_iq_cl import BranchIQCL
+from .vector_iq_cl import VectorIQCL
+from .mem_iq_cl import MemIQCL
 from .params import O3Params as P
-# ADR 0024 D2: MemDepUnitCL was deleted; StoreSet predictor logic moved to
-# StoreSetCL (LSQ-private).  IQ↔StoreSet wiring will be added in C3.
-# from .mem_dep_unit_cl import MemDepUnitCL  # deleted (ADR 0024 D2)
 
 
 class IQCL(Component):
-    """Issue Queue Cycle-Level component.
+    """Issue Queue parent — composes 5 per-cluster IQs."""
 
-    Buffers dispatched instructions, tracks operand readiness via the
-    scoreboard, and issues ready instructions to the functional units via
-    FUPool.  ADR 0024 D2: memory-dependency prediction (StoreSet) moved
-    from IQ-local MemDepUnitCL to LSQ-private StoreSetCL; IQ↔StoreSet
-    wiring is deferred to C3.
-    """
+    def construct(
+        s,
+        cfg_iq_size_int=P.IQSize_Int,
+        cfg_iq_size_float=P.IQSize_Float,
+        cfg_iq_size_branch=P.IQSize_Branch,
+        cfg_iq_size_vector=P.IQSize_Vector,
+        cfg_iq_size_mem=P.IQSize_Mem,
+        cfg_max_threads=P.MaxThreads,
+    ):
+        # -------------------------------------------------------------------
+        # 5 cluster IQ sub-components
+        # -------------------------------------------------------------------
+        s.int_iq = IntIQCL(
+            cfg_iq_size=cfg_iq_size_int,
+            cfg_max_threads=cfg_max_threads,
+        )
+        s.float_iq = FloatIQCL(
+            cfg_iq_size=cfg_iq_size_float,
+            cfg_max_threads=cfg_max_threads,
+        )
+        s.branch_iq = BranchIQCL(
+            cfg_iq_size=cfg_iq_size_branch,
+            cfg_max_threads=cfg_max_threads,
+        )
+        s.vector_iq = VectorIQCL(
+            cfg_iq_size=cfg_iq_size_vector,
+            cfg_max_threads=cfg_max_threads,
+        )
+        s.mem_iq = MemIQCL(
+            cfg_iq_size=cfg_iq_size_mem,
+            cfg_max_threads=cfg_max_threads,
+        )
 
-    def construct(s, cfg_iq_size=P.IQSize, cfg_max_threads=P.MaxThreads):
-        s.iq_size = cfg_iq_size
-        s.max_threads = cfg_max_threads
+        # -------------------------------------------------------------------
+        # Cluster routing table: op_class prefix → cluster IQ
+        # -------------------------------------------------------------------
+        s._routing = {
+            'INT_ALU': s.int_iq,
+            'CSR_': s.int_iq,
+            'SYSTEM_VSETVL': s.int_iq,
+            'SYSTEM_FENCE': s.int_iq,
+            'ZCMP_': s.int_iq,
+            'LUI': s.int_iq,
+            'AUIPC': s.int_iq,
+            'FPU_': s.float_iq,
+            'BRANCH': s.branch_iq,
+            'JAL': s.branch_iq,
+            'JALR': s.branch_iq,
+            'SYSTEM_PRIV': s.branch_iq,
+            'VEC_': s.vector_iq,
+            'LSU_': s.mem_iq,
+        }
 
-        # ADR 0024 D2: MemDepUnitCL deleted; s.mem_dep removed.
-        # StoreSetCL (in LSQ) now owns the predictor.  C3 will wire
-        # IQ dispatch to LSQ.store_set.check_inst for predictions.
-        # s.mem_dep = MemDepUnitCL()  # deleted (ADR 0024 D2)
-        s.fu_pool = FUPoolCL()
+        # -------------------------------------------------------------------
+        # Layer 1: iq_dispatch CalleeIfcCL (routes to cluster)
+        # -------------------------------------------------------------------
+        def _dispatch_method(req):
+            op_class = req.inst.op_class if req.inst else ''
+            for prefix, cluster_iq in s._routing.items():
+                if op_class.startswith(prefix):
+                    cluster_iq.iq_dispatch(req)
+                    return
+            # Default: route to IntIQ
+            s.int_iq.iq_dispatch(req)
 
-        def iq_dispatch_method(req):
-            pass
-
-        def iq_dispatch_rdy():
-            return True
+        def _dispatch_rdy():
+            # Ready if the target cluster IQ has space
+            # (conservative: check all clusters)
+            return (
+                s.int_iq.iq_dispatch.rdy() or
+                s.float_iq.iq_dispatch.rdy() or
+                s.branch_iq.iq_dispatch.rdy() or
+                s.vector_iq.iq_dispatch.rdy() or
+                s.mem_iq.iq_dispatch.rdy()
+            )
 
         s.iq_dispatch = CalleeIfcCL(
-            method=iq_dispatch_method, rdy=iq_dispatch_rdy
+            method=_dispatch_method, rdy=_dispatch_rdy,
         )
 
-        def iq_sb_query_resp_method(req):
-            pass
+        # -------------------------------------------------------------------
+        # Layer 1: wb_wake_destreg CalleeIfcCL (broadcast to ALL clusters)
+        # -------------------------------------------------------------------
+        def _wake_method(dest_regs, decr_wb_outstanding):
+            for cluster_iq in [
+                s.int_iq, s.float_iq, s.branch_iq, s.vector_iq, s.mem_iq
+            ]:
+                cluster_iq.wb_wake_destreg(dest_regs, decr_wb_outstanding)
 
-        def iq_sb_query_resp_rdy():
+        def _wake_rdy():
             return True
 
-        s.iq_sb_query_resp = CalleeIfcCL(
-            method=iq_sb_query_resp_method, rdy=iq_sb_query_resp_rdy
+        s.wb_wake_destreg = CalleeIfcCL(
+            method=_wake_method, rdy=_wake_rdy,
         )
 
-        def iq_fu_resp_method(req):
-            pass
+        # -------------------------------------------------------------------
+        # Layer 1: ic_squash CalleeIfcCL (broadcast to ALL clusters)
+        # -------------------------------------------------------------------
+        def _squash_method(seqnum, tid):
+            for cluster_iq in [
+                s.int_iq, s.float_iq, s.branch_iq, s.vector_iq, s.mem_iq
+            ]:
+                cluster_iq.ic_squash(seqnum, tid)
 
-        def iq_fu_resp_rdy():
+        def _squash_rdy():
             return True
 
-        s.iq_fu_resp = CalleeIfcCL(
-            method=iq_fu_resp_method, rdy=iq_fu_resp_rdy
+        s.ic_squash = CalleeIfcCL(
+            method=_squash_method, rdy=_squash_rdy,
         )
 
-        def iq_mdu_resp_method(req):
-            pass
-
-        def iq_mdu_resp_rdy():
-            return True
-
-        s.iq_mdu_resp = CalleeIfcCL(
-            method=iq_mdu_resp_method, rdy=iq_mdu_resp_rdy
-        )
-
-        s.iq_issue = CallerIfcCL(Type=None)  # @export
-        s.iq_sb_query_req = CallerIfcCL(Type=None)  # @export
-        s.iq_fu_req = CallerIfcCL(Type=None)  # @export
-        s.iq_mdu_req = CallerIfcCL(Type=None)  # @export
-
-        s.mdu_wakeup_from_memdep = CalleeIfcCL(
-            method=lambda resp: None, rdy=lambda: True
-        )
-
-        s.fu_req_out = CallerIfcCL(Type=None)  # @export
-        s.mdu_req_out = CallerIfcCL(Type=None)  # @export
-
-        # ADR 0024 D2: MemDepUnitCL deleted; s.mem_dep.mdu_req wiring removed.
-        # C3 will re-wire IQ to LSQ.store_set for StoreSet predictions.
-        # s.mem_dep.mdu_req //= s.mdu_req_out  # deleted (ADR 0024 D2)
-        s.fu_pool.fu_req //= s.fu_req_out
-
-        @update_ff
-        def up_iq():
-            if s.reset:
-                pass
-            else:
-                pass
+        # -------------------------------------------------------------------
+        # CallerIfcCL outputs (aggregated from cluster IQs)
+        # These will be wired to ReadOperand by the parent IEW block.
+        # For now, declared as exported ports.
+        # -------------------------------------------------------------------
+        # Export all cluster IQ issue ports so IEW can wire them
+        for name, cluster_iq in [
+            ("iq_issue_int", s.int_iq),
+            ("iq_issue_float", s.float_iq),
+            ("iq_issue_branch", s.branch_iq),
+            ("iq_issue_vector", s.vector_iq),
+            ("iq_issue_mem", s.mem_iq),
+        ]:
+            setattr(s, name, cluster_iq.iq_issue)

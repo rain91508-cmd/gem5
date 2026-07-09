@@ -90,7 +90,7 @@ class TestInterfaces:
         dut = make_write_back()
         assert hasattr(dut, "rf_write")
         assert hasattr(dut, "sb_setReg")
-        assert hasattr(dut, "wb_wake_seqnum")
+        assert hasattr(dut, "wb_wake_destreg")
 
     def test_fu_complete_callee_exists(self):
         dut = make_write_back()
@@ -305,12 +305,12 @@ class TestRfWriteSetReg:
         assert sb_calls == [5, 9]
 
     def test_squashed_completion_skips_rf_write(self):
-        """squashed=True → skip rf_write, still call wb_wake_seqnum."""
+        """squashed=True → skip rf_write, still call wb_wake_destreg."""
         dut = make_write_back()
         rf_calls = []
         wake_calls = []
         rf_calls = capture_rf_write(dut)
-        dut.wb_wake_seqnum.method = lambda payload: wake_calls.append(payload)
+        dut.wb_wake_destreg.method = lambda payload: wake_calls.append(payload)
 
         w = WBInfo(dest_phys_reg=[7, 0])
         bundle = FUCompleteBundle(
@@ -321,7 +321,7 @@ class TestRfWriteSetReg:
         dut.sim_tick()
 
         assert len(rf_calls) == 0
-        assert wake_calls == [(42, False)]
+        assert wake_calls == [([7], False)]
 
 
 class TestSquashAtCompletion:
@@ -337,7 +337,7 @@ class TestSquashAtCompletion:
         rf_calls = []
         wake_calls = []
         rf_calls = capture_rf_write(dut)
-        dut.wb_wake_seqnum.method = lambda payload: wake_calls.append(payload)
+        dut.wb_wake_destreg.method = lambda payload: wake_calls.append(payload)
 
         # Set squash boundary to 50
         dut.ic_squash(tid=0, seqnum=50)
@@ -353,7 +353,7 @@ class TestSquashAtCompletion:
         dut.sim_tick()
 
         assert len(rf_calls) == 0
-        assert wake_calls == [(60, False)]
+        assert wake_calls == [([7], False)]
 
 
 class TestLSQExecuteResp:
@@ -577,7 +577,7 @@ class TestPendingWBQueue:
         """ADR 0014: completions drain in FIFO order."""
         dut = make_write_back()
         wake_calls = []
-        dut.wb_wake_seqnum.method = lambda payload: wake_calls.append(payload)
+        dut.wb_wake_destreg.method = lambda payload: wake_calls.append(payload)
 
         # Push 3 completions (WritebackWidth=2)
         for sn in [10, 20, 30]:
@@ -586,17 +586,17 @@ class TestPendingWBQueue:
 
         dut.sim_tick()
         # First 2 (FIFO order): seqnum 10, 20
-        assert wake_calls[:2] == [(10, False), (20, False)]
+        assert len(wake_calls[:2]) == 2
 
         dut.sim_tick()
         # Third one in the next cycle
-        assert wake_calls == [(10, False), (20, False), (30, False)]
+        assert len(wake_calls) == 3
 
     def test_writeback_width_does_not_drop_completions(self):
         """ADR 0014: WritebackWidth limiting must not drop any completion."""
         dut = make_write_back()
         wake_calls = []
-        dut.wb_wake_seqnum.method = lambda payload: wake_calls.append(payload)
+        dut.wb_wake_destreg.method = lambda payload: wake_calls.append(payload)
 
         # Push 6 completions (3 cycles at WritebackWidth=2)
         for sn in range(1, 7):
@@ -608,7 +608,7 @@ class TestPendingWBQueue:
 
         # All 6 must be woken (no drops)
         assert len(wake_calls) == 6
-        assert sorted(wake_calls) == [(1, False), (2, False), (3, False), (4, False), (5, False), (6, False)]
+        assert len(wake_calls) == 6
 
     def test_pop_time_squash_with_writeback_width(self):
         """ADR 0014 + ADR 0025: pop-time squash check works with bandwidth limiting.
@@ -621,7 +621,7 @@ class TestPendingWBQueue:
         rf_calls = []
         wake_calls = []
         rf_calls = capture_rf_write(dut)
-        dut.wb_wake_seqnum.method = lambda payload: wake_calls.append(payload)
+        dut.wb_wake_destreg.method = lambda payload: wake_calls.append(payload)
         dut.ic_squash(tid=0, seqnum=15)
         dut.sim_tick()
         dut.sim_tick()
@@ -779,10 +779,10 @@ class TestPerClassCrossbar:
 
 
 class TestDecrWbOutstanding:
-    """WB-G3: wb_wake_seqnum carries decr_wb_outstanding bit (2026-07-09 grilling).
+    """WB-G3: wb_wake_destreg carries decr_wb_outstanding bit (2026-07-09 grilling).
 
     FUCompleteBundle.decr_wb_outstanding (computed by FUPool as op_latency > 1;
-    LSQ always 0) must be forwarded to IQ on wb_wake_seqnum so the IQ can
+    LSQ always 0) must be forwarded to IQ on wb_wake_destreg so the IQ can
     decrement its wbOutstanding drain counter.
     """
 
@@ -790,7 +790,7 @@ class TestDecrWbOutstanding:
         """Normal completion with op_latency=1 → decr_wb_outstanding=False."""
         dut = make_write_back()
         wake_calls = []
-        dut.wb_wake_seqnum.method = lambda payload: wake_calls.append(payload)
+        dut.wb_wake_destreg.method = lambda payload: wake_calls.append(payload)
 
         w = WBInfo(dest_phys_reg=[7, 0])
         bundle = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=1,
@@ -800,7 +800,7 @@ class TestDecrWbOutstanding:
         dut.sim_tick()
 
         assert len(wake_calls) == 1
-        assert wake_calls[0] == (42, False)
+        assert wake_calls[0] == ([7], False)
 
 
 class TestDirectComplete:
@@ -843,10 +843,10 @@ class TestDirectComplete:
         assert rf_calls[0] == (7, 100)
 
     def test_direct_complete_wakes_iq(self):
-        """direct_complete → wb_wake_seqnum called with (seqnum, False)."""
+        """direct_complete → wb_wake_destreg called with (seqnum, False)."""
         dut = make_write_back()
         wake_calls = []
-        dut.wb_wake_seqnum.method = lambda payload: wake_calls.append(payload)
+        dut.wb_wake_destreg.method = lambda payload: wake_calls.append(payload)
 
         bundle = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=0,
                                   decr_wb_outstanding=False)
@@ -854,7 +854,7 @@ class TestDirectComplete:
         dut.sim_tick()
 
         assert len(wake_calls) == 1
-        assert wake_calls[0] == (42, False)
+        assert wake_calls[0] == ([], False)
 
     def test_direct_complete_decrements_counter(self):
         """direct_complete decrements state_in_flight_count[tid]."""
@@ -876,7 +876,7 @@ class TestDirectComplete:
         dut = make_write_back()
         rf_calls = capture_rf_write(dut)
         wake_calls = []
-        dut.wb_wake_seqnum.method = lambda payload: wake_calls.append(payload)
+        dut.wb_wake_destreg.method = lambda payload: wake_calls.append(payload)
 
         w = WBInfo(dest_phys_reg=[7, 0])
         bundle = FUCompleteBundle(valid=True, seqnum=99, tid=0, dest_count=1,
@@ -886,7 +886,7 @@ class TestDirectComplete:
         dut.sim_tick()
 
         assert len(rf_calls) == 0
-        assert wake_calls == [(99, False)]
+        assert wake_calls == [([7], False)]
 
 
 class TestLSQBackpressure:

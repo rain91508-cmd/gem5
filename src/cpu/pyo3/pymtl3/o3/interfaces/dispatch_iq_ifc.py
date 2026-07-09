@@ -1,0 +1,63 @@
+"""Dispatch → IQ insert request dataclass (IQ grilling 2026-07-09).
+
+The IQ receives dispatched instructions from IEW Dispatch via this bundle.
+The IQ parent routes to the correct cluster IQ by op_class.
+"""
+
+from dataclasses import dataclass, field
+from typing import Any, Dict, List
+
+from ..params import O3Params as P
+from .types import PhysRegId
+
+
+@dataclass
+class IQDispatchReq:
+    """Dispatch → IQ insert request (metadata for one instruction).
+
+    Fields:
+        inst:             Instruction object (carries seqnum, tid, op_class,
+                          srcRegSpecs, destRegSpecs, and compute() method).
+                          Stored in the IQ entry, passed to ReadOperand at issue.
+        phys_src_reg:     Physical source register IDs (MaxSrcRegs entries).
+                          Used to build dependGraph entries for not-ready sources.
+        phys_dest_reg:    Physical destination register IDs (MaxDestRegs entries).
+                          Used to register this instruction as a producer.
+        ready_src_idx:    From Rename: True if source register s is already ready.
+                          Populates the IQ's regScoreboard shadow at dispatch.
+        is_load:          True for LSU_* load-type ops → MemIQ with LDA.
+        is_store:         True for LSU_* store-type ops → MemIQ with STA+STD.
+    """
+    inst: Any = None
+    num_src_regs: int = 0              # actual number of source regs
+    num_dest_regs: int = 0             # actual number of dest regs
+    phys_src_reg: List[PhysRegId] = field(default_factory=list)
+    phys_dest_reg: List[PhysRegId] = field(default_factory=list)
+    ready_src_idx: List[bool] = field(default_factory=list)
+    is_load: bool = False
+    is_store: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "inst": None,
+            "num_src_regs": self.num_src_regs,
+            "num_dest_regs": self.num_dest_regs,
+            "phys_src_reg": [r.to_dict() for r in self.phys_src_reg],
+            "phys_dest_reg": [r.to_dict() for r in self.phys_dest_reg],
+            "ready_src_idx": [bool(v) for v in self.ready_src_idx],
+            "is_load": bool(self.is_load),
+            "is_store": bool(self.is_store),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "IQDispatchReq":
+        return cls(
+            inst=d.get("inst", None),
+            num_src_regs=d.get("num_src_regs", 0),
+            num_dest_regs=d.get("num_dest_regs", 0),
+            phys_src_reg=[PhysRegId.from_dict(r) for r in d.get("phys_src_reg", [])],
+            phys_dest_reg=[PhysRegId.from_dict(r) for r in d.get("phys_dest_reg", [])],
+            ready_src_idx=d.get("ready_src_idx", []),
+            is_load=d.get("is_load", False),
+            is_store=d.get("is_store", False),
+        )

@@ -1,0 +1,50 @@
+"""IQ → ReadOperand issue request dataclass (IQ grilling 2026-07-09, ADR 0028).
+
+The IQ sends this bundle to ReadOperand when an instruction is selected for issue.
+ReadOperand reads source operands from PhysRegFile, builds WBInfo, and routes to
+FUPool (non-mem ops) or LSQ (mem ops) per op_class.
+"""
+
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, Dict, Optional
+
+
+class MemUopType(Enum):
+    """Memory micro-op type for STA/STD/LDA decomposition (ADR 0027)."""
+    NONE = 0   # Not a mem micro-op
+    STA = 1    # Store Address — compute eff_addr via AddressCalcFU
+    STD = 2    # Store Data — deliver data to LSQ
+    LDA = 3    # Load Address — compute eff_addr via AddressCalcFU
+
+
+@dataclass
+class IQIssueReq:
+    """IQ → ReadOperand issue request (one issued instruction).
+
+    Fields:
+        inst:      Instruction object (has all decode/rename metadata per D1).
+                   ReadOperand reads inst.phys_src_reg[s] for operand read,
+                   inst.phys_dest_reg[d] for WBInfo population.
+        fu_idx:    Allocated FU index within the target cluster.
+        squashed:  Lazy squash flag (seqnum > squash_boundary[tid] at issue time).
+    """
+    inst: Any = None
+    fu_idx: int = 0
+    squashed: bool = False
+    uop_type: Optional[MemUopType] = None  # MemIQ STA/STD/LDA (ADR 0027)
+
+    def to_dict(self) -> Dict:
+        return {
+            "inst": None,  # Python object reference, not serializable
+            "fu_idx": int(self.fu_idx),
+            "squashed": bool(self.squashed),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict) -> "IQIssueReq":
+        return cls(
+            inst=d.get("inst", None),
+            fu_idx=d.get("fu_idx", 0),
+            squashed=d.get("squashed", False),
+        )

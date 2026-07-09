@@ -61,11 +61,11 @@ _Avoid_: "IEW owns IQ/FUPool/LSQ as children" (gem5 C++ ownership model — reje
 5 per-type clusters (Int, Float, Branch, Vector, Mem), each with own IQ + dedicated FUs. Cross-queue age arbiter selects globally-oldest across all clusters for multi-issue. No `claimed[]` mask (clusters are independent). Major deviation from gem5's unified IQ + unified FUPool. See ADR 0008.
 _Avoid_: "unified IQ", "capability matrix" (gem5 model — rejected for CL)
 
-**Cross-queue age arbiter**:
-Selects globally-oldest across all 5 cluster IQs up to IssueWidth per cycle. 5-way age compare (peek each cluster's oldest, select youngest seqNum). Replaces gem5's global `listOrder`.
+**Cross-queue age arbiter (eliminated)**:
+Not needed. Each of the 5 per-cluster IQs has its own N×N age matrix and independently selects the oldest ready instruction within its queue. No global cross-queue age comparison. (2026-07-09 grilling)
 
 **FUPool completion routing via WriteBack**:
-FUPool→WriteBack (seqnum + result_data[MaxDestRegs]), WriteBack→IQ (seqnum for wakeDependents). Single output port from FUPool. WriteBack CAMs its in-flight table (small); IQ reuses existing dependency-graph CAM. See ADR 0009.
+FUPool→WriteBack (result_data[MaxDestRegs] + WBInfo), WriteBack→IQ (`wb_wake_destreg` carrying `dest_phys_reg_flat_indices[] + decr_wb_outstanding`). Single output port from FUPool. IQ uses direct-indexed `dependGraph[flatIndex]` — no CAM. See ADR 0009.
 _Avoid_: "fu_complete goes to IQ directly" (gem5 model — rejected for CL)
 
 **Arrayed result interface**:
@@ -132,35 +132,78 @@ The LSQ's `dcache_resp` CalleeIfcCL carries a 2-bit `failure_type ∈ {None, Ret
 **TLBI controller**:
 A peer block (to be specified) that drives `tlbi_inv` (CalleeIfcCL → LSQ) to invalidate stale translations and consumes `tlbi_sync_comp` (CallerIfcCL from LSQ) as a sync barrier. The LSQ sets `has_stale_translation=1` on entries in the invalidated range and re-translates them. Full integration in the baseline CL model — not deferred. See ADR 0013.
 
-### IQ Architecture (pyisa FU Integration Grilling)
+### IQ Architecture (2026-07-09 Grilling)
 
-**Unified instList**:
-A single shared `instList[entry]` per cluster IQ (NOT `instList[MaxThreads]`). Threads' instructions interleave in insertion order. The instList exists ONLY to support FU/LSQ execution — keeping instruction objects alive while they flow through the execute path. Commit operates on the ROB (separate structure), not instList. Object lifetime: Dispatch → FU/LSQ completion (signaled back to IQ, then released).
-_Avoid_: "per-thread instList[tid]", "instList held until Commit"
+**Combined IQ entry (ADR 0028)**:
+Each IQ entry IS the instList entry — no separate data structures. The entry holds: `{inst (Instruction object), tid, phys_src_reg[], phys_dest_reg[], src_ready[], dependents_bitvector}`. At dispatch, the Instruction object is stored in the entry. At issue, the object reference is passed to ReadOperand on the IQIssueReq bundle and the IQ entry is deallocated immediately — no lifecycle tracking after issue. Eliminates: `fu_or_lsq_done_idx`, `instList` as separate array, `inst_list_idx` on issue bundle, seqnum CAM. See ADR 0028.
+_Avoid_: "instList separate from IQ entry", "fu_or_lsq_done_idx", "inst_list_idx in issue bundle"
 
-**No commit walk through instList**:
-Commit walks the ROB (per-thread), not the IQ's instList. No `commit_seqnum[tid]` control signal to IQ. The IQ's instList is FU/LSQ-support only — once FU/LSQ signals completion, the entry is released regardless of commit state. seqnum in the Instruction object is used only for (1) issue-time squash check, (2) nonSpecInsts key.
-_Avoid_: "seqnum needed for commit walk in IQ"
+**Per-queue age arbiter (no cross-queue)**:
+Each of the 5 per-cluster IQs independently selects the oldest ready instruction within its own queue using its own N×N age matrix. No global cross-queue age comparison needed.
+_Avoid_: "cross-queue age arbiter", "5-way compare", "global listOrder"
 
-**FU/LSQ done signal (`fu_or_lsq_done_idx`)**:
-A control-signal Bits wire from FU/LSQ to IQ carrying the instList entry index of the completed instruction. Sent after FU compute (or memory access for LSQ), including squashed-bypass completions. IQ uses it to release the instList entry — no need to wait for commit.
-_Avoid_: "done signal carries seqnum" (uses instList entry index instead)
-
-**No CAM (direct-indexed dependency graph)**:
-The IQ replaces traditional associative CAM with `dependGraph[phys_reg_flatIndex]` (forwarding network) + `regScoreboard[phys_reg_flatIndex]` (per-reg ready bit). Writeback directly looks up `dependGraph[dest_reg.flatIndex()]` to wake dependents — O(1) lookup, no associative search. Matches gem5's existing implementation (`inst_queue.cc:247-250, 1143-1168`).
-_Avoid_: "IQ CAM", "associative wakeup search"
+**Direct-indexed wakeup (no CAM)**:
+`wb_wake_destreg(dest_phys_reg_flat_indices[], decr_wb_outstanding)` from WriteBack. IQ iterates `dest_phys_reg_flat_indices[]`, does `dependGraph[flatIndex]` O(1) lookup to find all dependents, marks them source-ready. No seqnum CAM, no associative search. WriteBack knows dest regs from WBInfo (ReadOperand extracted them from the Instruction object at Phase A).
+_Avoid_: "IQ CAM", "associative wakeup search", "seqnum CAM"
 
 **N×N age matrix (per-cluster)**:
-Per-cluster N×N age matrix for arbitration. Each cluster IQ has its own matrix (small — per-cluster IQ size). The matrix is updated at allocation (newest entry sets its row younger than all existing). Replaces seqnum-based age comparison. Cross-cluster arbitration uses the cross-queue age arbiter (5-way compare).
+Per-cluster N×N age matrix for arbitration. Each cluster IQ has its own matrix. The matrix is updated at allocation (newest entry sets its row younger than all existing). No seqnum-based age comparison.
 _Avoid_: "seqnum compare for age", "global age matrix"
 
 **Lazy squash (issue-time detection)**:
-On squash from ROB, IQ stores `squash_boundary[tid]` (per-thread). Does NOT walk instList or clear entries. At issue time: IQ reads `inst.tid` + `inst.seqNum` from the Instruction object, compares against `squash_boundary[inst.tid]`. If squashed, marks the instruction with a `bypass` flag on the issued bundle. No CAM cleanup needed — issued entries leave the IQ normally.
-_Avoid_: "squash walks instList", "squash clears IQ entries"
+On squash from IEWControl, IQ stores `squash_boundary[tid]` (per-thread). Does NOT walk entries or clear dependGraph. At issue time: reads `inst.tid` + `inst.seqNum` from the Instruction object in the IQ entry, compares against `squash_boundary[tid]`. If squashed, sets `squashed=true` on the IQIssueReq. Entry deallocated normally at issue — no CAM cleanup, no entry walk.
+_Avoid_: "squash walks IQ entries", "squash clears dependGraph"
 
-**Squashed bypass (FU + WriteBack behavior)**:
-Squashed instructions (detected at issue time) are issued with `squashed=true` flag. FUPool skips `compute()` but still sends `fu_complete` to WriteBack (with `squashed=true`). WriteBack skips PhysRegFile write + Scoreboard + IEWControl signaling, but still calls wakeDependents (propagates wakeup to dependents, who may also be squashed). FU/LSQ still sends `fu_or_lsq_done_idx` to release the instList entry. Matches the architectural invariant: "squashed instructions still wake dependents to avoid deadlock".
-_Avoid_: "skip wakeDependents for squashed", "don't release instList for squashed"
+**Squashed bypass**:
+Squashed instructions are issued with `squashed=true`. FUPool skips `compute()` but still sends `fu_complete(squashed=true)` → WriteBack. WriteBack skips PhysRegFile/Scoreboard/CSR but still sends `wb_wake_destreg`. Dependents are woken (they may also be squashed), wbOutstanding decremented if multi-cycle. IQ entry already freed at issue — no back-callback needed.
+_Avoid_: "skip wakeDependents for squashed", "skip wb_wake for squashed"
+
+### IQ Round 8 Decisions (Grilling 2026-07-09)
+
+**Per-cluster IQ sizing**:
+5 separate params: `IQSize_Int`, `IQSize_Float`, `IQSize_Branch`, `IQSize_Vector`, `IQSize_Mem`. Defaults derived from `IQSize=64` with typical ratios. Each cluster's N×N age matrix scales with its own size.
+
+**Per-cluster execution resources (future)**:
+ReadOperand must also be decomposed into 5 per-cluster instances. FUPoolCL and ReadOperandCL are sibling blocks to IQ (not sub-components). IQ calls FUPool's `getUnit_<cluster>` for FU allocation and issues to ReadOperand[cluster]. Scope: deferred to future rounds (ReadOperand decomposition).
+
+**Multiple issues per cluster per cycle**:
+Each cluster IQ can issue up to `cfg_issue_width` instructions per cycle. The N×N age matrix selects the oldest N ready instructions. Multiple `IQIssueReq` bundles sent to ReadOperand per cycle.
+
+**MemIQ STA/STD/LDA splitting (ADR 0027)**:
+At dispatch, MemIQ receives a store instruction and internally creates STA + STD entries (same seqnum, different micro-op types). Each issues independently. STA/LDA compute eff_addr via Mem FUPool's AddressCalcFU. STD delivers data to LSQ. Loads produce LDA for address calc.
+_Avoid_: "Rename pre-splits memory ops", "MemIQ sees unified store"
+
+**Cluster routing (op_class → cluster)**:
+Dispatch sends `IQDispatchReq` to IQ parent. Parent routes to cluster IQ by `op_class`. Mapping: INT_ALU/CSR_*/SYSTEM_VSETVL/SYSTEM_FENCE/ZCMP_/LUI/AUIPC → IntIQ; FPU_* → FloatIQ; BRANCH/JAL/JALR/SYSTEM_PRIV → BranchIQ; VEC_* → VectorIQ; LSU_* → MemIQ.
+
+**IQ parent ⇔ siblings**:
+IQCL parent composes 5 sub-IQ clusters. Sibling blocks: FUPoolCL (5 sub-clusters, instantiated separately), ReadOperandCL (single, future per-cluster decomposition), LSQParentCL. IQCL wires `wb_wake_destreg` CalleeIfcCL (broadcast to all 5 clusters for dependGraph wakeup) and `iq_issue` CallerIfcCL (aggregated issue to ReadOperand).
+
+### ReadOperand/FUPool Decomposition (Grilling 2026-07-09)
+
+**FUPool stays unified**:
+FUPoolCL already has 5 internal sub-clusters with per-cluster `getUnit_<cluster>` methods. No file-level decomposition needed. FUPool remains a sibling block to IQ/ReadOperand.
+
+**ReadOperand → 5 per-cluster instances (Round 8b)**:
+Base `ReadOperandBaseCL` with shared logic (read PhysRegFile, build operands, handoff to FUPool). 5 subclasses: `ReadOperandIntCL`, `ReadOperandFloatCL`, `ReadOperandBranchCL`, `ReadOperandVectorCL`, `ReadOperandMemCL`. Mem subclass has special STA/LDA/STD routing per `uop_type` enum on `IQIssueReq`.
+
+**Mem routing (B: independent paths)**:
+ReadOperand sends STA/LDA to Mem FUPool's AddressCalcFU. FUPool directly sends `fu_complete` with eff_addr to WriteBack. LSQ independently receives store/load execute requests. No eff_addr callback from FUPool back to ReadOperand.
+
+**`IQIssueReq.uop_type`**:
+Added `uop_type: MemUopType | None` enum field (`NONE`, `STA`, `STD`, `LDA`). MemIQ sets it during STA/STD/LDA splitting. ReadOperandMemCL uses it for routing decisions.
+
+**IEW parent wiring (Round 8c)**:
+Compose IQCL parent + 5 ReadOperand instances + FUPoolCL + LSQParentCL. Wire per-cluster issue → operand read → compute/mem access pipeline.
+
+**Round split**:
+- Round 8: IQ (5 clusters + parent) ✅ Done
+- Round 8b: ReadOperand decomposition (5 classes from base)
+- Round 8c: IEW parent wiring (compose all siblings)
+- Round 9: Dispatch (FILE NOT CREATED)
+- Round 10: IEWControl (FILE NOT CREATED)
+- Round 11: IEW parent stub → full integration
+_Avoid_: "unified ReadOperand", "FUPool file-level decomposition", "eff_addr callback to ReadOperand"
 
 ### FUPool Round 3 (Grilling Session 2026-07-05)
 
@@ -318,6 +361,10 @@ _Avoid_: "ROB stores execution results", "commit-time architectural write", "res
 IQ `wbOutstanding` counter is sufficient backpressure for FUPool completions (IQ controls issue rate per op_latency). But IQ cannot predict LSQ completion rate — LSQ controls memory-access timing independently. WriteBack MUST implement real `rdy()` backpressure on `lsq_execute_resp` to prevent LSQ overflow. `fu_complete.rdy()` can remain `True` (IQ wbOutstanding gate is sufficient).
 _Avoid_: "uniform rdy() for all completion sources", "wbOutstanding gates LSQ too"
 
-**decr_wb_outstanding on wb_wake_seqnum (WB-G3)**:
-FUCompleteBundle carries `decr_wb_outstanding: bool` (computed by FUPool as `op_latency > 1`; LSQ and direct_complete always 0). WriteBack must forward this bit to the IQ on `wb_wake_seqnum` so the IQ can decrement its `wbOutstanding` drain counter. Without this, multi-cycle ops permanently inflate the counter and IQ never reports drained. Currently `wb_wake_seqnum` is `CallerIfcCL(Type=int)` — only `seqnum`. Must change to `CallerIfcCL(Type=tuple)` carrying `(seqnum, decr_wb_outstanding)`.
-_Avoid_: "wb_wake_seqnum int only", "IQ computes decr_wb_outstanding from CAM", "op_latency in WBInfo"
+**wb_wake_destreg (WriteBack→IQ wakeup, ADR 0028)**:
+WriteBack→IQ wakeup signal carrying `(dest_phys_reg_flat_indices[], decr_wb_outstanding)`. WriteBack extracts `dest_phys_reg[]` from WBInfo (populated by ReadOperand at Phase A). IQ iterates `dest_phys_reg_flat_indices[]`, does direct-indexed `dependGraph[flatIndex]` lookups to find all dependents, marks them source-ready. No seqnum lookup needed in IQ. Supersedes `wb_wake_seqnum`. See ADR 0028.
+_Avoid_: "wb_wake_seqnum", "seqnum for IQ wakeup", "IQ CAM for producer lookup"
+
+**decr_wb_outstanding**:
+FUCompleteBundle carries `decr_wb_outstanding: bool` (computed by FUPool as `op_latency > 1`; LSQ and direct_complete always 0). Forwarded to IQ on `wb_wake_destreg`. IQ decrements its `state_wbOutstanding` drain counter when this bit is set, regardless of squash state (matches gem5's unconditional --wbOutstanding). See ADR 0028.
+_Avoid_: "iq computes decr_wb_outstanding from CAM", "op_latency in WBInfo"

@@ -137,7 +137,7 @@ class WriteBackCL(Component):
             for cls in range(s.cfg_num_reg_classes)
         ]
         s.sb_setReg = CallerIfcCL(Type=int)        # phys_reg_flat_index
-        s.wb_wake_seqnum = CallerIfcCL(Type=tuple)  # (seqnum, decr_wb_outstanding) for wakeDependents
+        s.wb_wake_destreg = CallerIfcCL(Type=tuple)  # ADR 0028: (dest_reg_flat_indices[], decr_wb_outstanding)
         s.wb_csr_write = CallerIfcCL(Type=tuple)    # WB-G4: (csr_num, data) for CSR writeback
         s.wb_mispredict = CallerIfcCL(Type=tuple)  # (seqnum, tid, actual_target, branch_taken)
         s.wb_fault = CallerIfcCL(Type=tuple)       # (seqnum, tid, fault_type)
@@ -307,11 +307,17 @@ class WriteBackCL(Component):
 
                 if is_squashed:
                     # Squashed bypass: skip rf_write + setReg, still wake IQ
-                    s.wb_wake_seqnum((bundle.seqnum, bundle.decr_wb_outstanding))
+                    s.wb_wake_destreg((
+                        list(bundle.wbinfo.dest_phys_reg[:bundle.dest_count]),
+                        bundle.decr_wb_outstanding,
+                    ))
                 else:
                     # Normal completion: canonical ordering (ADR 0001)
-                    # 1. wakeDependents
-                    s.wb_wake_seqnum((bundle.seqnum, bundle.decr_wb_outstanding))
+                    # 1. wakeDependents (ADR 0028: dest_reg flat indices)
+                    s.wb_wake_destreg((
+                        list(bundle.wbinfo.dest_phys_reg[:bundle.dest_count]),
+                        bundle.decr_wb_outstanding,
+                    ))
                     # 2. setReg → rf_write (per destination, ADR 0010 crossbar)
                     for d in range(bundle.dest_count):
                         phys_reg = bundle.wbinfo.dest_phys_reg[d]
