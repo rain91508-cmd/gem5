@@ -1,79 +1,171 @@
-import os
-import sys
+"""IEWCL — Issue/Execute/Writeback parent (Round 8c, 2026-07-09).
 
+Composes: DispatchCL + IQCL + ReadOperand[5] + FUPoolCL + WriteBackCL + LSQParentCL.
+
+Wires the full O3 execution pipeline:
+  Dispatch → IQ + LSQ
+  IQ → ReadOperand[cluster] → FUPool/LSQ
+  FUPool/LSQ → WriteBack → IQ (wb_wake_destreg)
+
+External ports (exported to O3_Execution):
+  - rename_to_iew (from Rename → Dispatch)
+  - ic_squash (from IEWControl → all blocks)
+  - rf_write (WriteBack → PhysRegFile)
+  - sb_setReg (WriteBack → Scoreboard)
+  - wb_rob_update (WriteBack → ROB)
+  - wb_mispredict, wb_fault (WriteBack → IEWControl)
+  - wb_csr_write (WriteBack → CSR File)
+  - lsq_execute_resp (external LSQ interface)
+"""
+
+import os, sys
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
-from pymtl3 import *
-
+from pymtl3 import (
+    CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
+)
 from .params import O3Params as P
+from .dispatch_cl import DispatchCL
 from .iq_cl import IQCL
+from .read_operand_int_cl import ReadOperandIntCL
+from .read_operand_float_cl import ReadOperandFloatCL
+from .read_operand_branch_cl import ReadOperandBranchCL
+from .read_operand_vector_cl import ReadOperandVectorCL
+from .read_operand_mem_cl import ReadOperandMemCL
+from .fu_pool_cl import FUPoolCL
+from .write_back_cl import WriteBackCL
 from .lsq_parent_cl import LSQParentCL
 
 
 class IEWCL(Component):
-    """Issue/Execute/Writeback stage - dispatches, issues, executes, and writes back."""
+    """IEW parent — composes all execution subsystem blocks."""
 
     def construct(
         s,
-        cfg_dispatch_width=P.MaxWidth,
-        cfg_issue_width=P.MaxWidth,
-        cfg_wb_width=P.MaxWidth,
         cfg_max_threads=P.MaxThreads,
+        cfg_dispatch_width=P.MaxWidth,
     ):
-        s.iq = IQCL()
-        # M6 (ADR 0024): replaced stub LSQCL with real LSQParentCL.
+        # --- Sub-components (LSQ first — Dispatch needs its reference) ---
         s.lsq = LSQParentCL(cfg_max_threads=cfg_max_threads)
+        s.dispatch = DispatchCL(
+            cfg_dispatch_width=cfg_dispatch_width,
+            cfg_lsq_insert_load=s.lsq.insert_load.method,
+            cfg_lsq_insert_store=s.lsq.insert_store.method,
+        )
+        s.iq = IQCL()
+        s.ro_int = ReadOperandIntCL()
+        s.ro_float = ReadOperandFloatCL()
+        s.ro_branch = ReadOperandBranchCL()
+        s.ro_vector = ReadOperandVectorCL()
+        s.ro_mem = ReadOperandMemCL()
+        s.fu_pool = FUPoolCL()
+        s.write_back = WriteBackCL()
 
-        def rename_from_method(req):
-            pass
+        # --- Internal wiring: Dispatch → IQ ---
+        s.dispatch.iq_dispatch //= s.iq.iq_dispatch
+        # LSQ insert: Dispatch calls s.lsq directly via cfg_lsq param (G5)
 
-        def rename_from_rdy():
+        # --- Internal wiring: IQ → ReadOperand[cluster] ---
+        s.iq.iq_issue_int //= s.ro_int.fromIQ
+        s.iq.iq_issue_float //= s.ro_float.fromIQ
+        s.iq.iq_issue_branch //= s.ro_branch.fromIQ
+        s.iq.iq_issue_vector //= s.ro_vector.fromIQ
+        s.iq.iq_issue_mem //= s.ro_mem.fromIQ
+
+        # --- Internal wiring: ReadOperand → FUPool (per-cluster) ---
+        s.ro_int.fu_operand //= s.fu_pool.fu_operand_int
+        s.ro_float.fu_operand //= s.fu_pool.fu_operand_float
+        s.ro_branch.fu_operand //= s.fu_pool.fu_operand_branch
+        s.ro_vector.fu_operand //= s.fu_pool.fu_operand_vector
+        s.ro_mem.fu_operand //= s.fu_pool.fu_operand_mem
+
+        # --- ReadOperand → WriteBack: ro_inst_issued (G3 fixed: 5 ports) ---
+        s.ro_int.ro_inst_issued //= s.write_back.ro_inst_issued_int
+        s.ro_float.ro_inst_issued //= s.write_back.ro_inst_issued_float
+        s.ro_branch.ro_inst_issued //= s.write_back.ro_inst_issued_branch
+        s.ro_vector.ro_inst_issued //= s.write_back.ro_inst_issued_vector
+        s.ro_mem.ro_inst_issued //= s.write_back.ro_inst_issued_mem
+
+        # --- ReadOperand → PhysRegFile: rf_read (G4 fixed: 5 ports) ---
+        from .phys_reg_file_cl import PhysRegFileCL
+        s.phys_reg_file = PhysRegFileCL()
+        s.ro_int.rf_read //= s.phys_reg_file.read_reg_int
+        s.ro_float.rf_read //= s.phys_reg_file.read_reg_float
+        s.ro_branch.rf_read //= s.phys_reg_file.read_reg_branch
+        s.ro_vector.rf_read //= s.phys_reg_file.read_reg_vector
+        s.ro_mem.rf_read //= s.phys_reg_file.read_reg_mem
+
+        # --- ReadOperandMem → LSQ (lsq_execute_req) ---
+        # G5: Not yet wired. ReadOperandMemCL's lsq_execute_req CallerIfcCL
+        # routes STD ops to LSQ. Requires LSQ's execute_load/execute_store
+        # CalleeIfcCL bindings (dispatch-time-allocated lq_idx/sq_idx).
+        # Deferred: wire through O3_Execution block.
+
+        # --- Internal wiring: FUPool → WriteBack ---
+        s.fu_pool.fu_complete //= s.write_back.fu_complete
+
+        # --- Internal wiring: LSQ → WriteBack ---
+        s.lsq.lsq_execute_resp //= s.write_back.lsq_execute_resp
+        s.ro_mem.direct_complete //= s.write_back.direct_complete
+
+        # --- Internal wiring: WriteBack → IQ (wb_wake_destreg) ---
+        s.write_back.wb_wake_destreg //= s.iq.wb_wake_destreg
+
+        # ================================================================
+        # Merged IEWControl logic (Round 11, 2026-07-09)
+        # ADR 0020/0024 eliminated retry, violation training, non-spec,
+        # SC coordination. Remaining: squash fan-out, drain, backward bus.
+        # ================================================================
+
+        # --- Pending buffers for control signals ---
+        s.pending_ic_squash_seqnum = [0] * cfg_max_threads
+
+        # --- Exported CalleeIfcCL ports (inputs from external blocks) ---
+        s.rename_to_iew = s.dispatch.rename_to_iew
+
+        def _bc_squash_method(tid, seqnum):
+            s.pending_ic_squash_seqnum[tid] = seqnum
+
+        def _bc_squash_rdy():
             return True
 
-        s.rename_from = CalleeIfcCL(method=rename_from_method, rdy=rename_from_rdy)
+        s.bc_iew_squash = CalleeIfcCL(
+            method=_bc_squash_method, rdy=_bc_squash_rdy,
+        )
 
-        def backward_ctrl_method(req):
-            pass
+        # --- Exported CallerIfcCL ports (outputs to external blocks) ---
+        s.wb_rf_write = s.write_back.rf_write
+        s.wb_sb_setReg = s.write_back.sb_setReg
+        s.wb_rob_update = s.write_back.wb_rob_update
+        s.wb_mispredict = s.write_back.wb_mispredict
+        s.wb_fault = s.write_back.wb_fault
+        s.wb_csr_write = s.write_back.wb_csr_write
+        s.iew_to_commit = CallerIfcCL(Type=tuple)
 
-        def backward_ctrl_rdy():
-            return True
+        # ================================================================
+        # @update_once: ic_squash fan-out
+        # ================================================================
+        @update_once
+        def up_control():
+            for tid in range(cfg_max_threads):
+                seqnum = s.pending_ic_squash_seqnum[tid]
+                if seqnum > 0:
+                    s.dispatch.ic_squash(tid, seqnum)
+                    s.iq.ic_squash(seqnum, tid)
+                    s.lsq.ic_squash(tid, seqnum)
+                    s.pending_ic_squash_seqnum[tid] = 0
 
-        s.backward_ctrl = CalleeIfcCL(method=backward_ctrl_method, rdy=backward_ctrl_rdy)
-
-        def lsq_execute_resp_method(req):
-            pass
-
-        def lsq_execute_resp_rdy():
-            return True
-
-        s.lsq_execute_resp = CalleeIfcCL(method=lsq_execute_resp_method, rdy=lsq_execute_resp_rdy)
-
-        def iq_issue_resp_method(req):
-            pass
-
-        def iq_issue_resp_rdy():
-            return True
-
-        s.iq_issue_resp = CalleeIfcCL(method=iq_issue_resp_method, rdy=iq_issue_resp_rdy)
-
-        s.iew_to_commit = CallerIfcCL(Type=None)  # @export
-        s.iq_dispatch = CallerIfcCL(Type=None)  # @export
-        s.wb_sb_req = CallerIfcCL(Type=None)  # @export
-        s.wb_rf_write = CallerIfcCL(Type=None)  # @export
-        s.wb_rob_update = CallerIfcCL(Type=None)  # @export
-
-        s.iq.iq_dispatch //= s.iq_dispatch
-        # M6 (ADR 0024): the old LSQCL stub exposed lsq_dispatch / lsq_execute_req
-        # CalleeIfcCL ports that don't exist on the real LSQParentCL (which uses
-        # execute_load / execute_store / insert_load / insert_store / etc.).
-        # The IEW→LSQ wiring will be completed when IEWCL is fully implemented;
-        # for now these stub connections are removed to avoid AttributeError.
+        s.up_control = up_control
+        s.add_constraints(
+            M(s.bc_iew_squash) < U(up_control),
+            M(s.bc_iew_squash.rdy) < U(up_control),
+        )
 
         @update_ff
         def up_iew():
             if s.reset:
-                pass
+                s.pending_ic_squash_seqnum = [0] * cfg_max_threads
             else:
                 pass

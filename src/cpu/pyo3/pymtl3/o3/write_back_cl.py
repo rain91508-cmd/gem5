@@ -174,21 +174,18 @@ class WriteBackCL(Component):
         )
 
         # -------------------------------------------------------------------
-        # Layer 1: ro_inst_issued CalleeIfcCL (ADR 0025)
-        # Carries {seqnum, tid} only — for counter increment (drain detection).
+        # Layer 1: ro_inst_issued per-cluster CalleeIfcCLs (G3 fix: 5 ports)
+        # Each does the same counter increment. Named <cluster> to match
+        # ReadOperand per-cluster wiring in IEWCL.
         # -------------------------------------------------------------------
-        def _ro_inst_issued_method():
+        def _make_ro_issued_method():
             def method(seqnum, tid):
                 s.pending_issued[tid] += 1
             return method
 
-        def _ro_inst_issued_rdy():
-            return True
-
-        s.ro_inst_issued = CalleeIfcCL(
-            method=_ro_inst_issued_method(),
-            rdy=_ro_inst_issued_rdy,
-        )
+        for cluster in ["int", "float", "branch", "vector", "mem"]:
+            setattr(s, f"ro_inst_issued_{cluster}",
+                    CalleeIfcCL(method=_make_ro_issued_method(), rdy=lambda: True))
 
         # -------------------------------------------------------------------
         # Layer 1: ic_squash CalleeIfcCL (ADR 0025)
@@ -411,8 +408,8 @@ class WriteBackCL(Component):
         s.add_constraints(
             M(s.fu_complete) < U(up_process),
             M(s.fu_complete.rdy) < U(up_process),
-            M(s.ro_inst_issued) < U(up_process),
-            M(s.ro_inst_issued.rdy) < U(up_process),
+            M(s.ro_inst_issued_int) < U(up_process),
+            M(s.ro_inst_issued_int.rdy) < U(up_process),
             M(s.ic_squash) < U(up_process),
             M(s.ic_squash.rdy) < U(up_process),
             M(s.lsq_execute_resp) < U(up_process),

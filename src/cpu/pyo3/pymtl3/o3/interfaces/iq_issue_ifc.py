@@ -33,6 +33,8 @@ class IQIssueReq:
     fu_idx: int = 0
     squashed: bool = False
     uop_type: Optional[MemUopType] = None  # MemIQ STA/STD/LDA (ADR 0027)
+    lq_idx: int = -1   # for LDA/STA: write eff_addr to LQ
+    sq_idx: int = -1   # for STA/STD: write eff_addr/data to SQ
 
     def to_dict(self) -> Dict:
         return {

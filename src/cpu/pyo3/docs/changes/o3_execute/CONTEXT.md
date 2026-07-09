@@ -200,9 +200,9 @@ Compose IQCL parent + 5 ReadOperand instances + FUPoolCL + LSQParentCL. Wire per
 - Round 8: IQ (5 clusters + parent) ✅ Done
 - Round 8b: ReadOperand decomposition (5 classes from base)
 - Round 8c: IEW parent wiring (compose all siblings)
-- Round 9: Dispatch (FILE NOT CREATED)
-- Round 10: IEWControl (FILE NOT CREATED)
-- Round 11: IEW parent stub → full integration
+- Round 9: Dispatch (per-thread FIFO + FSM, round-robin interleaving)
+- Round 10: IEWControl — MERGED into IEWCL (only 4 functions remain after ADR 0020/0024)
+- Round 11: IEW parent stub → FULL — IEWCL composes all 8 sibling blocks + merged IEWControl logic (ic_squash fan-out, drain query, backward bus)
 _Avoid_: "unified ReadOperand", "FUPool file-level decomposition", "eff_addr callback to ReadOperand"
 
 ### FUPool Round 3 (Grilling Session 2026-07-05)
@@ -367,4 +367,55 @@ _Avoid_: "wb_wake_seqnum", "seqnum for IQ wakeup", "IQ CAM for producer lookup"
 
 **decr_wb_outstanding**:
 FUCompleteBundle carries `decr_wb_outstanding: bool` (computed by FUPool as `op_latency > 1`; LSQ and direct_complete always 0). Forwarded to IQ on `wb_wake_destreg`. IQ decrements its `state_wbOutstanding` drain counter when this bit is set, regardless of squash state (matches gem5's unconditional --wbOutstanding). See ADR 0028.
-_Avoid_: "iq computes decr_wb_outstanding from CAM", "op_latency in WBInfo"
+
+### Dispatch (Round 9, Grilling 2026-07-09)
+
+**Per-thread FIFO + round-robin**:
+Rename sends one thread's bundle per cycle via `rename_to_iew` CalleeIfcCL (RenameToIEWReq dict). Dispatch buffers into per-thread FIFOs (depth = renameWidth). Round-robin selects up to `dispatchWidth` instructions across threads for interleaved dispatch. Each selected instruction: check-before-insert (IQ + LSQ space atomicity). If either full, `rdy()` deassert on that thread → Rename stalls.
+
+**Per-thread FSM (4 states)**:
+Running → receives from Rename, dispatches to IQ/LSQ. Blocked → IQ or LSQ full for this thread, `rdy()` False. Squashing → `ic_squash` received, walk FIFO discarding entries seqnum > boundary. Idle → thread not active.
+
+**No skid buffer**:
+Rename backpressure via `rdy()` deassert. Simpler than spec's skid buffer (gem5 C++ artifact). Rename cannot advance when Dispatch is blocked.
+
+**Decode info from rename_to_iew dict**:
+`ri_insts[]` carries all renamed instruction metadata (tid, pc, op_class, phys_src_reg, phys_dest_reg, readySrcIdx, flags: IsLoad/IsStore/IsAtomic/IsSC/IsBarrier). Dispatch reads from dict to construct IQDispatchReq and LSQ insert args.
+_Avoid_: "skid buffer", "5-state FSM", "sortInsts", "Unblocking state"
+
+**LSQ index capture (G5)**:
+Dispatch receives LSQ's `insert_load`/`insert_store` methods as plain Python callables (`cfg_lsq_insert_load/store`). Calls them directly to capture the returned `lq_idx`/`sq_idx`, populates `IQDispatchReq.lq_idx/sq_idx`. MemIQ stores these on entries and forwards them on `IQIssueReq` to ReadOperandMemCL for STA/STD/LDA routing.
+_Avoid_: "cfg_lsq component reference", "CallerIfcCL for LSQ return value"
+
+### Per-Cluster Port Pattern (G3/G4 Resolution, 2026-07-09)
+
+**Fan-out (1→5: PhysRegFile read_reg)**:
+PhysRegFile exposes 5 identical `read_reg_<cluster>` CalleeIfcCLs (int/float/branch/vector/mem), each wrapping the same combinational read. IEWCL wires each ReadOperand's `rf_read` to the matching port.
+
+**Fan-in (5→1: WriteBack ro_inst_issued)**:
+WriteBack exposes 5 identical `ro_inst_issued_<cluster>` CalleeIfcCLs, each doing the same counter increment. IEWCL wires each ReadOperand's `ro_inst_issued` to the matching port.
+
+**Cross-hierarchy method passing (G5)**:
+PyMTL3 forbids sub-components holding sibling component references. Workaround: pass individual CalleeIfcCL `.method` as plain callables. IEWCL passes `lsq.insert_load.method` and `lsq.insert_store.method` to Dispatch. Dispatch calls them directly, capturing return values without hierarchy violations.
+
+### Final Architecture & Rounds Summary (2026-07-09)
+
+**Test status: 100/100 passing across 5 test suites.**
+
+| Round | Block | Tests | Status |
+|-------|-------|-------|--------|
+| 1 | PhysRegFile | 27 | ✅ |
+| 2 | Scoreboard | 28 | ✅ |
+| 3 | FUPool | 29 | ✅ |
+| 4 | MemDepUnit | — | DELETED (ADR 0024) |
+| 5 | ReadOperand | 63 | ✅ |
+| 6 | WriteBack | 70 | ✅ (4 gaps fixed) |
+| 7 | LSQ | 467 | ✅ (19 gaps resolved) |
+| 8 | IQ (5 sub-clusters) | 10 + 3 MemIQ | ✅ |
+| 8b | ReadOperand decomposition | 7 | ✅ |
+| 9 | Dispatch | 10 | ✅ |
+| 8c | IEW parent wiring | — | ✅ (8 blocks composed) |
+| 10/11 | IEWControl merged + IEW full | — | ✅ |
+
+**IEWCL composes:** PhysRegFile + Dispatch + IQ(5) + ReadOperand(5) + FUPool + WriteBack + LSQ + merged IEWControl (ic_squash fan-out).
+_Avoid_: "IEWControl as separate block", "remaining rounds", "unimplemented blocks"

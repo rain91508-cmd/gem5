@@ -45,6 +45,8 @@ def make_write_back(**kwargs):
     dut.wb_fault.method = lambda info: None
     dut.wb_rob_update.method = lambda info: None
     dut.wb_csr_write.method = lambda payload: None  # WB-G4: (csr_num, data) tuple
+    # G3: alias ro_inst_issued → ro_inst_issued_int for backward compat
+    dut.ro_inst_issued = dut.ro_inst_issued_int
     return dut
 
 

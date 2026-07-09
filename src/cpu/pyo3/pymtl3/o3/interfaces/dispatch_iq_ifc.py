@@ -36,6 +36,8 @@ class IQDispatchReq:
     ready_src_idx: List[bool] = field(default_factory=list)
     is_load: bool = False
     is_store: bool = False
+    lq_idx: int = -1   # allocated LQ entry index (for LDA/STA load ops)
+    sq_idx: int = -1   # allocated SQ entry index (for STA/STD store ops)
 
     def to_dict(self) -> Dict[str, Any]:
         return {

@@ -14,6 +14,7 @@ from pymtl3 import (
     CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
 )
 from .interfaces.dispatch_iq_ifc import IQDispatchReq
+from .interfaces.iq_issue_ifc import IQIssueReq, MemUopType
 from .params import O3Params as P
 
 
@@ -123,8 +124,20 @@ class MemIQCL(Component):
                     break
                 entry = s.state_entries[best]
                 squashed = _check_squash(s, entry)
-                from .interfaces.iq_issue_ifc import IQIssueReq
-                s.iq_issue(IQIssueReq(inst=entry["inst"], fu_idx=0, squashed=squashed))
+                uop_str = entry.get("uop_type")
+                uop = MemUopType.NONE
+                if uop_str == "STA":
+                    uop = MemUopType.STA
+                elif uop_str == "STD":
+                    uop = MemUopType.STD
+                elif uop_str == "LDA":
+                    uop = MemUopType.LDA
+                s.iq_issue(IQIssueReq(
+                    inst=entry["inst"], fu_idx=0,
+                    squashed=squashed, uop_type=uop,
+                    lq_idx=entry.get("lq_idx", -1),
+                    sq_idx=entry.get("sq_idx", -1),
+                ))
                 entry["valid"] = False
                 entry["inst"] = None
 
@@ -173,14 +186,17 @@ def _alloc_entry(s, req, uop_type, seqnum):
             e["tid"] = req.inst.tid if req.inst else 0
             e["uop_type"] = uop_type
             e["seqnum"] = seqnum
-            for s_idx in range(req.num_src_regs):
+            e["lq_idx"] = req.lq_idx
+            e["sq_idx"] = req.sq_idx
+            n_src = min(req.num_src_regs, len(req.ready_src_idx))
+            for s_idx in range(n_src):
                 e["src_ready"][s_idx] = req.ready_src_idx[s_idx]
             e["all_srcs_ready"] = all(
-                e["src_ready"][s_idx] for s_idx in range(req.num_src_regs)
-            )
+                e["src_ready"][s_idx] for s_idx in range(n_src)
+            ) if n_src > 0 else True
             # Register dependents
-            for s_idx in range(req.num_src_regs):
-                if not req.ready_src_idx[s_idx]:
+            for s_idx in range(n_src):
+                if not req.ready_src_idx[s_idx] and s_idx < len(req.phys_src_reg):
                     src = req.phys_src_reg[s_idx]
                     if 0 <= src.flat_index < s.cfg_num_phys_regs:
                         s.state_depend_graph[src.flat_index].append(i)

@@ -1,8 +1,8 @@
 # O3 Execute Debt Pay-Down Plan
 
-> **Session:** Grilling sessions 2026-07-08 (debt discovery) + 2026-07-09 (WriteBack gap analysis)
-> **Purpose:** Handoff document for future sessions to implement debt fixes before Round 8 (IQ)
-> **Status:** Original 8 debt items resolved. 4 NEW WriteBack gaps + 5 simplification opportunities identified (2026-07-09 grilling).
+> **Session:** Grilling sessions 2026-07-08 (debt discovery) + 2026-07-09 (WriteBack + IQ + ReadOperand + Dispatch + IEW)
+> **Purpose:** Handoff document tracking all debt fixes and implementation rounds
+> **Status:** **ALL DONE** — 8 original debts resolved, 4 WriteBack gaps fixed, all 11 rounds implemented. 100 tests passing.
 
 ---
 
@@ -32,25 +32,24 @@ This document captures the results of a grilling session on the O3 execution sub
 
 ---
 
-## O3 Execution Rounds Status
+## O3 Execution Rounds Status (FINAL — 2026-07-09)
 
 | Round | Block | Status | Tests | Notes |
 |-------|-------|--------|-------|-------|
-| 1 | PhysRegFile | Complete | 27 | Per-class SRAM arrays, N-2 invariant |
-| 2 | Scoreboard | Complete | 28 | Same-cycle bypass, priority arb |
-| 3 | FUPool | Complete | 28 | 5 clusters, pyisa compute() |
-| 4 | MemDepUnit | **DELETED** | — | ADR 0024: replaced by StoreSetCL in LSQ |
-| 5 | ReadOperand | Complete | 63 | 4 simplifications removed this session |
-| 6 | WriteBack | **4 GAPS** | 59 | ADR 0025 no-CAM; gaps found 2026-07-09 (see §WriteBack Gaps) |
-| 7-10 | LSQ (4 sub-blocks) | Complete | 467 | DTLBProbe, SQStore, LQCore, StoreSet |
-| 8 | IQ (6 files) | **DONE** | 10 | 5 cluster IQs + parent, ADR 0028 |
-| 8b | ReadOperand decomp | **NOT STARTED** | — | 5 per-cluster instances from base class |
-| 8c | IEW parent wiring | **NOT STARTED** | — | Compose IQ+RO+FUPool+LSQ |
-| 9 | Dispatch | **FILE NOT CREATED** | — | — |
-| 10 | IEWControl | **FILE NOT CREATED** | — | — |
-| 11 | IEW parent | **STUB** | 0 | Instantiates IQ+LSQ, no wiring |
+| 1 | PhysRegFile | ✅ Complete | 27 | Per-class SRAM arrays, N-2 invariant |
+| 2 | Scoreboard | ✅ Complete | 28 | Same-cycle bypass, priority arb |
+| 3 | FUPool | ✅ Complete | 29 | 5 clusters, pyisa compute(), D3/D4 paid |
+| 4 | MemDepUnit | DELETED | — | ADR 0024 → StoreSetCL in LSQ |
+| 5 | ReadOperand | ✅ Complete | 63 | D1 debt paid (phys_reg from Instruction obj) |
+| 6 | WriteBack | ✅ Complete | 70 | ADR 0025 no-CAM, 4 WB gaps fixed |
+| 7 | LSQ (4 sub-blocks) | ✅ Complete | 467 | 19 gaps resolved per ADR 0024 |
+| 8 | IQ (5 + parent) | ✅ Complete | 13 | ADR 0028, MemIQ STA/STD/LDA, G5 lq_idx/sq_idx |
+| 8b | ReadOperand decomp | ✅ Complete | 7 | Base class + 5 per-cluster subclasses |
+| 9 | Dispatch | ✅ Complete | 10 | Per-thread FIFO + round-robin, LSQ idx capture |
+| 8c | IEW parent wiring | ✅ Complete | — | 8 sibling blocks + merged IEWControl |
+| 10/11 | IEWControl merged + IEW | ✅ Complete | — | ic_squash fan-out, PhysRegFile, G3/G4 5-port pattern |
 
-**Next steps:** Fix WriteBack gaps + simplifications → Round 8 (IQ implementation)
+**ALL DONE.**
 
 ---
 

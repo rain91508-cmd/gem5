@@ -257,6 +257,10 @@ class PhysRegFileCL(Component):
             return True
 
         s.read_reg = CalleeIfcCL(method=read_reg_method, rdy=read_reg_rdy)
+        # G4: per-cluster read_reg aliases for IEWCL wiring (5→1 fan-out)
+        for cluster in ["int", "float", "branch", "vector", "mem"]:
+            setattr(s, f"read_reg_{cluster}",
+                    CalleeIfcCL(method=read_reg_method, rdy=read_reg_rdy))
 
         # -------------------------------------------------------------------
         # Layer 1: writeReg_<cls>_<w> per-class per-port CalleeIfcCL
