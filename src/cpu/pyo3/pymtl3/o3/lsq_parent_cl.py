@@ -16,9 +16,12 @@ External interfaces:
   - commit_stores CalleeIfcCL (from Commit) — ADR 0021 C6: two-stage pipeline
   - violation_signal CallerIfcCL (to IEWControl)
 
-Simplifications (TODO):
-  - Skip split/unaligned, SC, barrier, TLBI
-  - Single-thread (MaxThreads=1)
+Features implemented (Round 7-10):
+  - Split/unaligned access (ADR 0005, ADR 0021 C10)
+  - SC/LL/LR/AMO (LSQ_Block_Spec.md §3.9)
+  - Barrier/FENCE (LSQ_Block_Spec.md §1.13/§3.12)
+  - TLBI integration (ADR 0013)
+  - Multi-thread support (MaxThreads ≥ 1)
 """
 
 import os, sys

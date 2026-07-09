@@ -242,7 +242,11 @@ class ReadOperandCL(Component):
             if entry["fu_idx"] == P.NoNeedFU:
                 wbinfo = WBInfo()
                 for d in range(dest_count):
-                    if hasattr(inst, "get_dest_phys_reg"):
+                    if hasattr(inst, "phys_dest_reg"):
+                        lst = inst.phys_dest_reg
+                        if d < len(lst):
+                            wbinfo.dest_phys_reg[d] = lst[d].flat_index if hasattr(lst[d], "flat_index") else lst[d]
+                    elif hasattr(inst, "get_dest_phys_reg"):
                         wbinfo.dest_phys_reg[d] = inst.get_dest_phys_reg(d)
                     elif hasattr(inst, "dest_phys_reg"):
                         lst = inst.dest_phys_reg
@@ -260,20 +264,27 @@ class ReadOperandCL(Component):
                 entry["processed"] = True
                 return
 
-            # Read source operands (placeholder zeros for CL model)
+            # D1: Read source operands via PhysRegFile
+            # phys_src_reg[] is on the Instruction object (set by Rename at dispatch)
             operands_data = [0] * s.cfg_max_src_regs
             num_src_regs = getattr(inst, "numSrcRegs", 0)
             for src_idx in range(s.cfg_max_src_regs):
                 if src_idx >= num_src_regs:
                     break
-                operands_data[src_idx] = 0
+                phys_reg = inst.phys_src_reg[src_idx]
+                operands_data[src_idx] = s.rf_read(phys_reg)
 
             op_class = getattr(inst, "opClass", "No_OpClass")
 
             # ADR 0025: extract WBInfo at dispatch time
+            # D1: read phys_dest_reg[] from Instruction object (set by Rename)
             wbinfo = WBInfo()
             for d in range(dest_count):
-                if hasattr(inst, "get_dest_phys_reg"):
+                if hasattr(inst, "phys_dest_reg"):
+                    lst = inst.phys_dest_reg
+                    if d < len(lst):
+                        wbinfo.dest_phys_reg[d] = lst[d].flat_index if hasattr(lst[d], "flat_index") else lst[d]
+                elif hasattr(inst, "get_dest_phys_reg"):
                     wbinfo.dest_phys_reg[d] = inst.get_dest_phys_reg(d)
                 elif hasattr(inst, "dest_phys_reg"):
                     lst = inst.dest_phys_reg

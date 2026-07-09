@@ -979,3 +979,39 @@ class TestRFReadLatency1OperandBufLatching:
         dut.sim_tick()  # tick 1: handoff (combinational, no latch)
 
         assert len(fu_calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# D1: phys_src_reg → rf_read wiring (Debt #5 fix)
+# ---------------------------------------------------------------------------
+
+
+class TestRfReadWiring:
+    """D1: ReadOperand reads PhysRegFile via inst.phys_src_reg[]."""
+
+    def test_rfread_called_for_each_source_operand(self):
+        """D1: rf_read invoked for each phys_src_reg on the Instruction.
+
+        Currently operands_data[src_idx] = 0 (placeholder). D1 fix replaces
+        this with s.rf_read(inst.phys_src_reg[src_idx]).
+        """
+        dut = make_read_operand()
+
+        # Create custom phys_src_regs with unique flat_index values
+        from conftest import MockPhysRegId
+        phys_src = [MockPhysRegId(flat_index=42, class_value=0, index=42),
+                     MockPhysRegId(flat_index=43, class_value=0, index=43)]
+        inst = MockInstruction(
+            seqnum=10, op_class="IntAluOp", num_src_regs=2,
+            num_dest_regs=1, phys_src_regs=phys_src, tid=0,
+        )
+
+        dut.fromIQ_0(inst, fu_idx=0, squashed=False, inst_list_idx=0)
+        dut.sim_tick()
+
+        # D1 GREEN: rf_read should be called for each source operand
+        assert len(dut._rf_read_calls) == 2, (
+            f"Expected 2 rf_read calls for 2 source regs, got {len(dut._rf_read_calls)}"
+        )
+        assert dut._rf_read_calls[0].flat_index == 42
+        assert dut._rf_read_calls[1].flat_index == 43

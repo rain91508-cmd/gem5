@@ -114,6 +114,25 @@ def make_add_instruction(rs1_val=100, rs2_val=200):
     return inst
 
 
+def make_float_add_instruction(rd=10, rs1=8, rs2=9):
+    """Create a real pyisa FADD.S instruction via Decoder.
+
+    Constructs FADD.S f10, f8, f9 (opcode=0x53, funct7=0x00,
+    funct3=rm=0, rd=10, rs1=8, rs2=9). Returns the Instruction
+    object with category='FPU_RR' and compute() method.
+
+    Returns:
+        Instruction object (Fadd_s class instance)
+    """
+    from riscv.decoder import Decoder
+
+    # FADD.S: funct7=0x00, rs2, rs1, rm=0, rd, opcode=0x53
+    encoding = (0x00 << 25) | (rs2 << 20) | (rs1 << 15) | (0 << 12) | (rd << 7) | 0x53
+    decoder = Decoder()
+    inst = decoder.decode_inst(encoding, 1)
+    return inst
+
+
 def make_add_operands(src_val_0=100, src_val_1=200):
     """Create IntAluRROperands for ADD instruction."""
     from pyisa.riscv.phase_dataclasses import IntAluRROperands

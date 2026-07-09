@@ -75,7 +75,7 @@
 | 1 | `test_e2e_simple_load_completion` | Full load pipeline | Parent only ✅ |
 | 2 | `test_e2e_simple_store_completion` | Full store pipeline + batch-pop | Parent only ✅ |
 | 3 | `test_e2e_store_forwarding_to_load` | Real SQ CAM hit (no D-Cache) | Parent only ✅ |
-| 4 | `test_e2e_storeset_prediction_full_cycle` | N1+C3 StoreSet prediction (**needs rewrite**) | ⚠️ Uses `store_set.*` internals |
+| 4 | `test_e2e_storeset_prediction_full_cycle` | N1+C3 StoreSet prediction (**complete**) | ✅ Parent interfaces only |
 | 5 | `test_e2e_squash_and_replay` | Squash invalidates, replay completes | Parent only ✅ |
 | 6 | `test_e2e_atomic_amo_lq_sq_pair` | AMO LQ+SQ pair (non_spec gate) | Parent only ✅ |
 | 7 | `test_e2e_sc_failure_fast_complete` | SC fast-fail (no reservation) | Parent only ✅ |

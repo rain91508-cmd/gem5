@@ -77,6 +77,17 @@ _Avoid_: "in-flight CAM table", "per-instruction state in WriteBack", "CAM walk 
 
 ### WriteBack/ReadOperand Debt Pay-Down (Grilling Session 2026-07-08)
 
+**D1 simplified — phys_reg from Instruction object (2026-07-08 grilling)**:
+The DEBT_PAYDOWN_PLAN originally proposed adding `phys_src_regs` + `phys_dest_regs` as new arguments on the `fromIQ[]` interface. Investigation confirmed that Rename writes `inst.phys_src_reg[s]` and `inst.phys_dest_reg[d]` onto the Instruction object at dispatch, and the IQ uses these same fields internally (dependGraph, wakeDependents). The Instruction object reference already flows through `fromIQ[]` to ReadOperand. **Simplified fix:** ReadOperand reads `inst.phys_src_reg[s]` and `inst.phys_dest_reg[d]` directly from the object. No new `fromIQ[]` arguments needed. The D1 interface extension in DEBT_PAYDOWN_PLAN is superseded by this simpler approach.
+_Avoid_: "new fromIQ arguments", "phys_src_regs wire", "phys_dest_regs wire", "inst.get_dest_phys_reg(d)" (mock-only pattern)
+
+**D3/D4 combined — FUPool try/except removal + _build_operands extension (2026-07-08 grilling)**:
+D4 scoped to ~18 non-Mem categories (LSU_* removed — they route to LSQ, not FUPool). CSR/System categories follow existing IQ spec cluster assignment: CSR_*/VSETVL/FENCE → Int cluster; SYSTEM_PRIV → Branch cluster. D3 removes both the outer `try/except Exception` (line 444) and the inner `try/except ImportError` in `_build_operands` (line 503). With D4 complete, all categories produce valid Operands dataclasses — unhandled paths should fail hard, not silently mask errors. Imports moved to module level (not inside function).
+_Avoid_: "try/except in FUPool compute path", "fault_type=0xFF for compute errors", "ImportError catch in _build_operands"
+
+**ADR 0027 — STA/STD store decomposition (2026-07-08 grilling)**:
+Stores optionally decomposed into STA (address calc via AddressCalcFU) + STD (data delivery to LSQ directly) micro-ops, separate IQ entries, independent issue. Gated by `SplitStoreMicroOps` parameter (default False). Primary benefit: store PA enters LSQ forwarding CAM early, before data is ready. Scheduled for Round 8+ (post-debt-paydown). See adr/0027-sta-std-store-decomposition.md.
+
 **WBInfo bundle (minimal)**:
 A structured data bundle carrying ONLY the decode-scope fields WriteBack needs that are NOT already on FUCompleteBundle: {tid, dest_phys_reg[MaxDestRegs], flags, csr_num, csr_write_valid}. Extracted from the Instruction object by ReadOperand at Phase A. Carried alongside the Instruction object on fu_operand/lsq_execute_req. FUPool latches WBInfo at compute-latch and forwards it on fu_complete alongside result_data; LSQ forwards WBInfo on lsq_execute_resp. WriteBack receives WBInfo on completions — no Instruction object dependency, no CAM lookup needed to recover dest_phys_reg. Fields NOT in WBInfo (already on FUCompleteBundle or eliminated): seqnum, dest_count, inst_list_idx (on FUCompleteBundle); op_latency (replaced by decr_wb_outstanding bit on each completion — computed by FUPool at completion as `op_latency > 1`; LSQ and direct_complete always set it to 0); initial_pinned (eliminated per ADR 0006 D6 single-cycle multi-dest writeback). direct_complete bundle carries WBInfo + {seqnum, dest_count, inst_list_idx, result_data, decr_wb_outstanding=0} since it bypasses FUCompleteBundle.
 _Avoid_: "Instruction object in WriteBack", "CAM lookup for dest_phys_reg", "re-read decode info at completion", "op_latency in WBInfo"

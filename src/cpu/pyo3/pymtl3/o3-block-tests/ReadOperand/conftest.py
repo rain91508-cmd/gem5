@@ -51,7 +51,21 @@ def make_read_operand(**kwargs):
     dut.lsq_execute_req.method = lambda req: None
     dut.csr_read.method = lambda *args: 0
     dut.rf_read.method = lambda *args: 0
+    # D1: capture rf_read calls for testing
+    dut._rf_read_calls = []
+    def _capturing_rf_read(phys_reg):
+        dut._rf_read_calls.append(phys_reg)
+        return 0x42  # return known value
+    dut.rf_read.method = _capturing_rf_read
     return dut
+
+
+class MockPhysRegId:
+    """Mock PhysRegId for testing rf_read invocations."""
+    def __init__(self, flat_index=0, class_value=0, index=0):
+        self.flat_index = flat_index
+        self.class_value = class_value
+        self.index = index
 
 
 class MockInstruction:
@@ -59,7 +73,8 @@ class MockInstruction:
     def __init__(self, seqnum=1, op_class="IntAluOp", num_src_regs=2,
                  num_dest_regs=1, category="INT_ALU_RR", tid=0,
                  dest_phys_reg=None, flags=0, csr_num=0, csr_write_valid=False,
-                 predicate=True, fault=None, is_memref=False):
+                 predicate=True, fault=None, is_memref=False,
+                 phys_src_regs=None, phys_dest_regs=None):
         self.seqNum = seqnum
         self.opClass = op_class
         self.numSrcRegs = num_src_regs
@@ -74,6 +89,14 @@ class MockInstruction:
         self._predicate = predicate
         self.fault = fault
         self._is_memref = is_memref
+        # D1: physical register arrays (set by Rename at dispatch)
+        self.phys_src_reg = phys_src_regs if phys_src_regs is not None else [
+            MockPhysRegId(i) for i in range(num_src_regs)
+        ]
+        if phys_dest_regs is not None:
+            self.phys_dest_reg = phys_dest_regs
+        else:
+            self.phys_dest_reg = [MockPhysRegId(flat_index=v) for v in self._dest_phys_reg]
 
     def get_src_reg_idx(self, i):
         return i

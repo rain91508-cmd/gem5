@@ -13,7 +13,7 @@ import sys
 # Ensure conftest is loaded for real pymtl3 + pyisa setup
 sys.path.insert(0, os.path.dirname(__file__))
 
-from conftest import make_fupool, make_add_instruction, make_add_operands
+from conftest import make_fupool, make_add_instruction, make_float_add_instruction, make_add_operands
 
 
 # ---------------------------------------------------------------------------
@@ -377,6 +377,35 @@ class TestPyisaIntegration:
         assert dut.pending_compute_int[fu_idx].valid is True
         assert dut.pending_compute_int[fu_idx].result_data[0].valid is True
         assert dut.pending_compute_int[fu_idx].result_data[0].data == 300
+
+    def test_end_to_end_fadds_through_fupool(self):
+        """D4: end-to-end FADD.S through FUPoolCL (FPU_RR category).
+
+        Currently _build_operands returns None for FPU_RR → compute(None) fails.
+        After D4 fix, this should compute correctly.
+        """
+        from o3.interfaces.fu_operand_ifc import FUOperandReq
+        from o3.params import O3Params as P
+
+        dut = make_fupool()
+        resp = dut.getUnit_float(P.OpClass_FloatAdd, seqnum=1)
+        fu_idx = resp.fu_idx
+
+        inst = make_float_add_instruction(rd=10, rs1=8, rs2=9)
+        assert inst.category == "FPU_RR"
+
+        req = FUOperandReq(
+            valid=True, inst=inst, operands_data=[1, 2, 0, 0],
+            op_class=P.OpClass_FloatAdd, seqnum=1, dest_count=1,
+            fu_idx=fu_idx, squashed=False, inst_list_idx=7,
+        )
+        dut.fu_operand_float(req)
+
+        # D4 GREEN: compute should succeed, not fault
+        assert dut.pending_compute_float[fu_idx].valid is True
+        assert dut.pending_compute_float[fu_idx].fault_detect is False, (
+            "FPU_RR not handled by _build_operands"
+        )
 
 
 # ---------------------------------------------------------------------------

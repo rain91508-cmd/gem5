@@ -33,6 +33,11 @@ _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
+# pyisa path for phase_dataclasses imports
+_pyisa_dir = os.path.join(_pymtl3_dir, "pyisa")
+if _pyisa_dir not in sys.path:
+    sys.path.insert(0, _pyisa_dir)
+
 from pymtl3 import (
     CalleeIfcCL,
     CallerIfcCL,
@@ -55,6 +60,27 @@ from .interfaces.fu_complete_ifc import (
 )
 from .interfaces.fu_operand_ifc import FUOperandReq
 from .params import O3Params as P
+
+# D4: Module-level imports for per-category Operands dataclasses
+from pyisa.riscv.phase_dataclasses import (
+    IntAluRROperands, IntAluRIOperands,
+    IntAluCmMVSAOperands,
+    BranchOperands,
+    LuiAuipcOperands,
+    FpuRROperands, FpuRIOperands, FpuFMAOperands, FpuCompareOperands,
+    FpuFloatToIntOperands, FpuIntToFloatOperands,
+    FpuFmvpDxOperands, FpuFcvtLdOperands, FpuFliOperands,
+    JumpJalOperands, JumpJalrOperands,
+    JumpCJOperands, JumpCJROperands, JumpCmJaltOperands,
+    CsrOperands,
+    SystemPrivOperands, SystemFenceOperands, SystemFenceIOperands,
+    SystemVsetvlOperands, SystemMiscStubOperands,
+    VecAluVVOperands, VecAluVXOperands,
+    VecMaskOperands,
+    VecWholeRegMoveOperands, VecScalarMoveOperands, VecExtractToScalarOperands,
+    VecLsuUnitStrideLoadOperands, VecLsuUnitStrideStoreOperands,
+    VecLsuStubOperands,
+)
 
 
 class FUPoolCL(Component):
@@ -389,119 +415,224 @@ class FUPoolCL(Component):
                     return
 
                 # Normal path: call inst.compute(operands) + extract_results
-                # Build operands dataclass from req.operands_data
-                # (inst.compute expects a category-typed Operands dataclass)
-                # For now, we pass the raw operands_data list — the Instruction
-                # object's compute() method will handle the conversion.
-                # TODO: build proper Operands dataclass based on inst.category
-                try:
-                    if req.inst is not None and hasattr(req.inst, 'compute'):
-                        # Build operands — for now, pass a simple namespace
-                        # In a full implementation, this would use the per-category
-                        # Operands dataclass from phase_dataclasses.py
-                        operands = _build_operands(req.inst, req.operands_data)
-                        result = req.inst.compute(operands)
+                # D4: _build_operands handles all ~18 non-Mem categories
+                # D3: no try/except — unhandled paths fail hard
+                if req.inst is not None and hasattr(req.inst, 'compute'):
+                    operands = _build_operands(req.inst, req.operands_data)
+                    result = req.inst.compute(operands)
 
-                        # Extract results
-                        if _extract_results is not None:
-                            category = getattr(req.inst, 'category', None)
-                            extracted = _extract_results(category, result)
-                        else:
-                            extracted = None
+                    # Extract results
+                    if _extract_results is not None:
+                        category = getattr(req.inst, 'category', None)
+                        extracted = _extract_results(category, result)
+                    else:
+                        extracted = None
 
-                        # Populate bundle
-                        bundle.valid = True
-                        bundle.seqnum = req.seqnum
-                        bundle.squashed = False
-                        bundle.inst_list_idx = req.inst_list_idx
-                        bundle.dest_count = req.dest_count
-
-                        if extracted is not None:
-                            # Copy dest_vals
-                            for d in range(min(len(extracted.dest_vals), len(bundle.result_data))):
-                                bundle.result_data[d].valid = (d < req.dest_count)
-                                bundle.result_data[d].data = extracted.dest_vals[d]
-                            bundle.eff_addr = extracted.eff_addr
-                            bundle.fault_detect = extracted.fault_detect
-                            bundle.fault_type = extracted.fault_type
-                            bundle.branch_taken = extracted.branch_taken
-                            bundle.actual_target = extracted.actual_target
-
-                            # Compute branch_mispredict (grilling decision)
-                            # FUPool compares actual vs. predicted target
-                            if extracted.branch_taken or extracted.actual_target:
-                                pred_target = getattr(req.inst, 'pred_target', 0)
-                                pred_taken = getattr(req.inst, 'pred_taken', False)
-                                bundle.branch_mispredict = (
-                                    extracted.branch_taken != pred_taken or
-                                    extracted.actual_target != pred_target
-                                )
-                        else:
-                            # No extractor available — just store raw result
-                            for d in range(req.dest_count):
-                                bundle.result_data[d].valid = True
-
-                except Exception as e:
-                    # Compute failed — mark as fault
+                    # Populate bundle
                     bundle.valid = True
                     bundle.seqnum = req.seqnum
                     bundle.squashed = False
                     bundle.inst_list_idx = req.inst_list_idx
-                    bundle.dest_count = 0
-                    bundle.fault_detect = True
-                    bundle.fault_type = 0xFF  # generic fault
+                    bundle.dest_count = req.dest_count
+
+                    if extracted is not None:
+                        # Copy dest_vals
+                        for d in range(min(len(extracted.dest_vals), len(bundle.result_data))):
+                            bundle.result_data[d].valid = (d < req.dest_count)
+                            bundle.result_data[d].data = extracted.dest_vals[d]
+                        bundle.eff_addr = extracted.eff_addr
+                        bundle.fault_detect = extracted.fault_detect
+                        bundle.fault_type = extracted.fault_type
+                        bundle.branch_taken = extracted.branch_taken
+                        bundle.actual_target = extracted.actual_target
+
+                        # Compute branch_mispredict (grilling decision)
+                        # FUPool compares actual vs. predicted target
+                        if extracted.branch_taken or extracted.actual_target:
+                            pred_target = getattr(req.inst, 'pred_target', 0)
+                            pred_taken = getattr(req.inst, 'pred_taken', False)
+                            bundle.branch_mispredict = (
+                                extracted.branch_taken != pred_taken or
+                                extracted.actual_target != pred_target
+                            )
+                    else:
+                        # No extractor available — just store raw result
+                        for d in range(req.dest_count):
+                            bundle.result_data[d].valid = True
             return method
 
         def _build_operands(inst, operands_data):
             """Build a category-typed Operands dataclass from raw operands_data.
 
-            This is a simplified version — in a full implementation, this
-            would use the per-category _PHASE_A_DISPATCH to construct the
-            correct Operands dataclass. For now, we use a simple namespace.
+            D4: Handles all ~18 non-Mem categories (LSU_* go to LSQ, not FUPool).
+            CSR/System → Int/Branch clusters per IQ spec §2.1.
+            Imports are at module level (no runtime ImportError catching).
             """
-            try:
-                category = getattr(inst, 'category', None)
-                if category is None:
-                    return None
+            category = getattr(inst, 'category', None)
+            if category is None:
+                raise ValueError("Instruction has no category attribute")
 
-                # Import per-category Operands dataclasses
-                from pyisa.riscv.phase_dataclasses import (
-                    IntAluRROperands, IntAluRIOperands, BranchOperands,
-                    LsuIntLoadOperands, LsuIntStoreOperands,
+            od = operands_data  # shorthand
+
+            # --- Int cluster ---
+            if category == 'INT_ALU_RR':
+                return IntAluRROperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                    src_val_1=od[1] if len(od) > 1 else 0,
+                )
+            elif category == 'INT_ALU_RI':
+                return IntAluRIOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                    imm=getattr(inst, 'imm', 0),
+                )
+            elif category == 'LUI_AUIPC':
+                return LuiAuipcOperands(
+                    pc_val=getattr(inst, 'pc', 0),
+                    imm=getattr(inst, 'imm', 0),
+                )
+            elif category == 'INT_ALU_CM_MVSA':
+                return IntAluCmMVSAOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
                 )
 
-                if category == 'INT_ALU_RR':
-                    return IntAluRROperands(
-                        src_val_0=operands_data[0] if len(operands_data) > 0 else 0,
-                        src_val_1=operands_data[1] if len(operands_data) > 1 else 0,
-                    )
-                elif category == 'INT_ALU_RI':
-                    return IntAluRIOperands(
-                        src_val_0=operands_data[0] if len(operands_data) > 0 else 0,
-                        imm=getattr(inst, 'imm', 0),
-                    )
-                elif category == 'BRANCH':
-                    return BranchOperands(
-                        src_val_0=operands_data[0] if len(operands_data) > 0 else 0,
-                        src_val_1=operands_data[1] if len(operands_data) > 1 else 0,
-                        pc_val=getattr(inst, 'pc', 0),
-                        npc_val=getattr(inst, 'npc', 0),
-                        imm=getattr(inst, 'imm', 0),
-                    )
-                elif category == 'LSU_INT_LOAD':
-                    return LsuIntLoadOperands(
-                        src_val_0=operands_data[0] if len(operands_data) > 0 else 0,
-                    )
-                elif category == 'LSU_INT_STORE':
-                    return LsuIntStoreOperands(
-                        src_val_0=operands_data[0] if len(operands_data) > 0 else 0,
-                        src_val_1=operands_data[1] if len(operands_data) > 1 else 0,
-                    )
-                else:
-                    # Fallback: return None, compute() will handle
-                    return None
-            except ImportError:
-                return None
+            # --- CSR/System (Int cluster per IQ spec §2.1) ---
+            elif category.startswith('CSR_'):
+                return CsrOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                    csr_val=od[1] if len(od) > 1 else 0,
+                )
+            elif category == 'SYSTEM_VSETVL':
+                return SystemVsetvlOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                    src_val_1=od[1] if len(od) > 1 else 0,
+                    old_vl=getattr(inst, 'old_vl', 0),
+                    old_vtype=getattr(inst, 'old_vtype', 0),
+                    imm=getattr(inst, 'imm', 0),
+                )
+            elif category == 'SYSTEM_FENCE':
+                return SystemFenceOperands(
+                    pred=getattr(inst, 'fence_pred', 0),
+                    succ=getattr(inst, 'fence_succ', 0),
+                )
+            elif category == 'SYSTEM_FENCE_I':
+                return SystemFenceIOperands()
+
+            # --- Branch cluster ---
+            elif category == 'BRANCH':
+                return BranchOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                    src_val_1=od[1] if len(od) > 1 else 0,
+                    pc_val=getattr(inst, 'pc', 0),
+                    npc_val=getattr(inst, 'npc', 0),
+                    imm=getattr(inst, 'imm', 0),
+                )
+            elif category == 'JUMP_JAL':
+                return JumpJalOperands(
+                    pc_val=getattr(inst, 'pc', 0),
+                    npc_val=getattr(inst, 'npc', 0),
+                    imm=getattr(inst, 'imm', 0),
+                )
+            elif category == 'JUMP_JALR':
+                return JumpJalrOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                    imm=getattr(inst, 'imm', 0),
+                )
+            elif category == 'JUMP_CJ':
+                return JumpCJOperands(
+                    pc_val=getattr(inst, 'pc', 0),
+                    imm=getattr(inst, 'imm', 0),
+                )
+            elif category == 'JUMP_CJR':
+                return JumpCJROperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                )
+            elif category == 'JUMP_CM_JALT':
+                return JumpCmJaltOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                )
+
+            # --- System/Priv (Branch cluster per IQ spec §2.1) ---
+            elif category == 'SYSTEM_PRIV':
+                return SystemPrivOperands(
+                    priv_mode=getattr(inst, 'priv_mode', 0),
+                    mepc=getattr(inst, 'mepc', 0),
+                    sepc=getattr(inst, 'sepc', 0),
+                )
+            elif category == 'SYSTEM_MISC_STUB':
+                return SystemMiscStubOperands()
+
+            # --- Float cluster ---
+            elif category == 'FPU_RR':
+                return FpuRROperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                    src_val_1=od[1] if len(od) > 1 else 0,
+                )
+            elif category == 'FPU_RI':
+                return FpuRIOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                    imm=getattr(inst, 'imm', 0),
+                )
+            elif category == 'FPU_FMA':
+                return FpuFMAOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                    src_val_1=od[1] if len(od) > 1 else 0,
+                    src_val_2=od[2] if len(od) > 2 else 0,
+                )
+            elif category == 'FPU_COMPARE':
+                return FpuCompareOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                    src_val_1=od[1] if len(od) > 1 else 0,
+                )
+            elif category == 'FPU_FLOAT_TO_INT':
+                return FpuFloatToIntOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                )
+            elif category == 'FPU_INT_TO_FLOAT':
+                return FpuIntToFloatOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                )
+            elif category == 'FPU_FMVP_DX':
+                return FpuFmvpDxOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                )
+            elif category == 'FPU_FCVT_LD':
+                return FpuFcvtLdOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                )
+            elif category == 'FPU_FLI':
+                return FpuFliOperands(imm=getattr(inst, 'imm', 0))
+
+            # --- Vector cluster ---
+            elif category == 'VEC_ALU_VV':
+                return VecAluVVOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                    src_val_1=od[1] if len(od) > 1 else 0,
+                )
+            elif category == 'VEC_ALU_VX':
+                return VecAluVXOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                    src_val_1=od[1] if len(od) > 1 else 0,
+                )
+            elif category == 'VEC_MASK':
+                return VecMaskOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                )
+            elif category == 'VEC_WHOLE_REG_MOVE':
+                return VecWholeRegMoveOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                )
+            elif category == 'VEC_SCALAR_MOVE':
+                return VecScalarMoveOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                    src_val_1=od[1] if len(od) > 1 else 0,
+                )
+            elif category == 'VEC_EXTRACT_TO_SCALAR':
+                return VecExtractToScalarOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                )
+
+            # Unhandled category — fail hard (D3)
+            raise ValueError(f"Unhandled category in _build_operands: {category}")
 
         def _fu_operand_rdy():
             return True

@@ -20,7 +20,7 @@ ADR 0025 — No-CAM in-flight tracking:
     At completion, seqnum > boundary → squashed (skip rf_write, still wake IQ).
   - ro_inst_issued carries {seqnum, tid} only — for counter increment.
   - No CAM, no per-instruction state. WBInfo bundle carries dest_phys_reg etc.
-    (WBInfo integration is a separate debt item.)
+
 """
 
 import os

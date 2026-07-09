@@ -4331,3 +4331,77 @@ class TestEndToEndIntegration:
         assert dut.state_lq_alloc[0] == 1, "T0: 1 LQ entry"
         assert dut.state_lq_alloc[1] == 1, "T1: 1 LQ entry"
         assert 10 in done_calls and 20 in done_calls, "Both loads completed"
+
+    # ==================================================================
+    # ADR 0027: STA/STD Store Decomposition Tests
+    # ==================================================================
+    class TestSTA_STD_StoreDecomposition:
+        """ADR 0027: Split store micro-ops (STA=address, STD=data).
+        Gated by cfg_split_store_micro_ops=False (default)."""
+
+        def test_split_store_execute_store_addr_pa_in_sq(self):
+            """STA: execute_store_addr sets vaddr → DTLB → PA in SQ.
+            Store stays in waiting_data FSM until STD arrives."""
+            dut = make_lsq_parent()
+            dut.fu_or_lsq_done_idx.method = lambda *a: None
+            dut.dcache_store_pa_req.method = lambda *a: None
+
+            PA = 0x2000
+            sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
+            dut.sim_tick(); dut.sim_tick()
+
+            # STA: address phase only
+            dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
+            dut.sim_tick()  # process addr → DTLB
+            sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
+            dut.translate_result(sq_tag, PA, 0, False, 0)
+            dut.sim_tick()  # set_phys_addr buffered
+            dut.sim_tick()  # eff_addr_valid=True, fsm='waiting_data'
+
+            e = dut.sq_store.state_sq[sq_idx]
+            assert e["eff_addr_valid"] is True, "STA should set PA"
+            assert e["phys_addr"] == PA
+            assert e["store_data"] == 0, "No data yet from STD"
+
+        def test_split_store_std_arrives_after_sta(self):
+            """STD: execute_store_data after STA → fsm='executed'.
+            Dependents_broadcast + store_executed fire."""
+            dut = make_lsq_parent()
+            dut.fu_or_lsq_done_idx.method = lambda *a: None
+            dut.dcache_store_pa_req.method = lambda *a: None
+
+            PA = 0x2000; DATA = 0xDEAD
+            sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x8000, mem_size=4)
+            dut.sim_tick(); dut.sim_tick()
+
+            # STA
+            dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
+            dut.sim_tick()
+            sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
+            dut.translate_result(sq_tag, PA, 0, False, 0)
+            dut.sim_tick(); dut.sim_tick()  # fsm='waiting_data'
+
+            # STD
+            dut.execute_store_data(sq_idx, data=DATA, tid=0)
+            dut.sim_tick(); dut.sim_tick()  # data sets store_data, fsm='executed'
+
+            e = dut.sq_store.state_sq[sq_idx]
+            assert e["store_data"] == DATA, "STD should set data"
+            assert e["eff_addr_valid"] is True, "PA preserved from STA"
+
+        def test_split_store_unified_backward_compat(self):
+            """execute_store (FULL) still works as before (backward compat)."""
+            dut = make_lsq_parent()
+            dut.fu_or_lsq_done_idx.method = lambda *a: None
+            dut.dcache_store_pa_req.method = lambda *a: None
+
+            sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
+            dut.sim_tick(); dut.sim_tick()
+            dut.execute_store(sq_idx, vaddr=0x2000, data=0xCAFE, tid=0)
+            dut.sim_tick()
+            sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
+            dut.translate_result(sq_tag, 0x2000, 0, False, 0)
+            dut.sim_tick(); dut.sim_tick()
+            e = dut.sq_store.state_sq[sq_idx]
+            assert e["store_data"] == 0xCAFE, "Unified execute_store sets data"
+            assert e["eff_addr_valid"] is True, "Unified execute_store sets PA"
