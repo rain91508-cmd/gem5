@@ -95,12 +95,13 @@ class WBInfo:
 
 @dataclass
 class FUCompleteBundle:
-    """FUPool → WriteBack completion bundle (Spec §1.2, ADR 0009/0014).
+    """FUPool → WriteBack completion bundle (Spec §1.2, ADR 0009/0014/0025).
 
     FUPool fires this bundle via the fu_complete CallerIfcCL when an FU's
     shift-register reaches completion (tail stage shifts out). WriteBack
-    CAMs its in-flight table for the matching seqnum, writes result_data
-    to PhysRegFile, and signals IQ via wb_wake_seqnum.
+    processes the bundle directly (ADR 0025: no-CAM — WBInfo carries
+    dest_phys_reg), writes result_data to PhysRegFile, and signals IQ
+    via wb_wake_seqnum.
 
     Fields:
         valid:            completion valid (FU finished compute).

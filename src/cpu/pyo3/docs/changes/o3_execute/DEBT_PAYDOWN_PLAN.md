@@ -1,8 +1,8 @@
 # O3 Execute Debt Pay-Down Plan
 
-> **Session:** Grilling session 2026-07-08
+> **Session:** Grilling sessions 2026-07-08 (debt discovery) + 2026-07-09 (WriteBack gap analysis)
 > **Purpose:** Handoff document for future sessions to implement debt fixes before Round 8 (IQ)
-> **Status:** Grilling complete (2026-07-08), implementation pending
+> **Status:** Original 8 debt items resolved. 4 NEW WriteBack gaps + 5 simplification opportunities identified (2026-07-09 grilling).
 
 ---
 
@@ -41,14 +41,14 @@ This document captures the results of a grilling session on the O3 execution sub
 | 3 | FUPool | Complete | 28 | 5 clusters, pyisa compute() |
 | 4 | MemDepUnit | **DELETED** | — | ADR 0024: replaced by StoreSetCL in LSQ |
 | 5 | ReadOperand | Complete | 63 | 4 simplifications removed this session |
-| 6 | WriteBack | Complete | 59 | ADR 0025 no-CAM |
+| 6 | WriteBack | **4 GAPS** | 59 | ADR 0025 no-CAM; gaps found 2026-07-09 (see §WriteBack Gaps) |
 | 7-10 | LSQ (4 sub-blocks) | Complete | 467 | DTLBProbe, SQStore, LQCore, StoreSet |
 | 8 | IQ | **STUB** | 0 | Empty @update_ff, pass-body methods |
 | 9 | Dispatch | **FILE NOT CREATED** | — | — |
 | 10 | IEWControl | **FILE NOT CREATED** | — | — |
 | 11 | IEW parent | **STUB** | 0 | Instantiates IQ+LSQ, no wiring |
 
-**Next steps:** Fix debt items → Round 8 (IQ implementation)
+**Next steps:** Fix WriteBack gaps + simplifications → Round 8 (IQ implementation)
 
 ---
 
@@ -73,9 +73,62 @@ This document captures the results of a grilling session on the O3 execution sub
 
 ---
 
+## Grilling Session 2026-07-09: WriteBack Gap Analysis
+
+A second grilling session cross-referenced the current `write_back_cl.py` implementation against WriteBack spec + ADR 0025 (no-CAM) + CONTEXT.md glossary. **4 new gaps** and **5 simplification opportunities** were identified. The session also confirmed that `ro_inst_executed` is correctly absent per ADR 0025 (not a gap), and the per-class crossbar is already implemented (ROUND6_REVIEW stale).
+
+### WriteBack Gaps (4 Total)
+
+#### WB-G1 (HIGH): `direct_complete` CalleeIfcCL missing
+
+**Problem:** CONTEXT.md defines `direct_complete` as a CallerIfcCL from ReadOperand to WriteBack for short-circuit completions (pre-execution faults, predicate-false instructions). ReadOperand produces this signal. WriteBack has **no `direct_complete` CalleeIfcCL consumer port** — only `fu_complete` and `lsq_execute_resp` are consumed. Pre-execution faults and predicate-false instructions leak in-flight counters and never trigger IQ wakeDependents.
+
+**Fix:** Add `direct_complete` CalleeIfcCL on WriteBack, process identically to `fu_complete` (with `decr_wb_outstanding=0`).
+
+#### WB-G2 (HIGH): `lsq_execute_resp.rdy()` must backpressure LSQ
+
+**Problem:** IQ `wbOutstanding` counter is sufficient backpressure for FUPool completions (IQ controls issue rate). But IQ cannot predict LSQ completion rate — LSQ can burst completions exceeding WriteBack processing bandwidth. Currently `lsq_execute_resp.rdy()` always returns `True`, so LSQ overflow silently overwrites the circular buffer. LSQ memory completion bundles (PhysRegFile writes, Scoreboard setReg, IQ wakeup) are lost.
+
+**Fix:** Implement real `rdy()` backpressure on `lsq_execute_resp` when WriteBack's completion buffer is full. FUPool `fu_complete.rdy()` can remain `True` (IQ wbOutstanding is sufficient gate).
+
+#### WB-G3 (MEDIUM): `wb_wake_seqnum` must carry `decr_wb_outstanding` bit
+
+**Problem:** FUCompleteBundle carries `decr_wb_outstanding: bool` (FUPool computes `op_latency > 1`; LSQ always 0). WriteBack uses it internally for `pending_in_flight` delta, but `wb_wake_seqnum` is declared as `CallerIfcCL(Type=int)` — only `seqnum` is forwarded. The IQ needs `decr_wb_outstanding` to maintain its `wbOutstanding` drain counter per CONTEXT.md. Currently latent (IQ is a stub), but blocks IQ implementation.
+
+**Fix:** Change `wb_wake_seqnum` to `CallerIfcCL(Type=tuple)` carrying `(seqnum, decr_wb_outstanding)`.
+
+#### WB-G4 (MEDIUM): CSR write path unimplemented
+
+**Problem:** WBInfo carries `csr_num` and `csr_write_valid`, but `up_process` never reads them. WriteBack spec §1.10 and §3.2 step 7 define `wb_csr_write` CallerIfcCL → separate CSR file. PhysRegFile §1 explicitly excludes MiscReg/CSR ("lives in a separate ThreadContext CSR file"). No CSR file component exists in the CL model. CSRRS/CSRRW/CSRRC instruction results are silently discarded after flowing through the full pipeline.
+
+**Fix:** Add `wb_csr_write` CallerIfcCL on WriteBack + create CSR file component (or stub) with write interface.
+
+### Withdrawn / Not Gaps
+
+| Claim | Reason |
+|-------|--------|
+| `ro_inst_executed` missing | ADR 0025 line 52: eliminated — "completion IS the executed signal" |
+| `pending_wb_queue` FIFO for FUPool | IQ `wbOutstanding` counter sufficient backpressure |
+| Single write port / no crossbar | Per-class crossbar IS implemented (lines 133-136, 277-287); ROUND6_REVIEW stale |
+
+### Simplification Opportunities (Schedule with Gaps)
+
+| # | File | Item | Effort |
+|---|------|------|--------|
+| S1 | `read_operand_cl.py`, `write_back_cl.py` | Strip `ro_inst_issued` to bare `tid` (drop `seqnum`, `flags` — vestiges of CAM design) | 5 min |
+| S2 | `write_back_cl.py` | Drop `result_data` from `wb_rob_update` (ROB doesn't need it — PhysRegFile written at Phase C per ADR 0001) | 5 min |
+| S3 | `write_back_cl.py` | Fix `_class_of_phys_reg` CC hardcode (`+ 0` → use `cfg_num_cc_regs`) | 5 min |
+| S4 | `fu_complete_ifc.py` | Fix stale docstring "WriteBack CAMs its in-flight table" (ADR 0025: no CAM) | 1 min |
+| S5 | `write_back_cl.py` | Fix `result_data` iteration in `wb_rob_update` to respect `dest_count` (or removed entirely per S2) | 1 min |
+| S6 | `write_back_cl.py` | Rename `state_complete` to `state_completion_buf` (clarify it's a circular buffer, not a "complete" flag) | 2 min |
+
+---
+
 ## Grilling Decisions
 
-### D1: ReadOperand fromIQ[] Interface Extension (Debt #5)
+### D1: ReadOperand fromIQ[] Interface Extension (Debt #5) — **SUPERSEDED**
+
+> The original D1 below proposed new `fromIQ[]` arguments. The grilling addendum simplified this: ReadOperand reads `inst.phys_src_reg[]` directly from the Instruction object (set by Rename at dispatch, used by IQ internally per IQ_Block_Spec.md §5.3–§5.4). No new CalleeIfcCL arguments needed. See Grilling Addendum §D1 above for details. The text below is retained for historical reference.
 
 **Problem:** The pyisa Instruction class only exposes architectural register indices (`get_src_reg_idx(i)`), not physical register IDs. The physical mapping (`DynInstRename.ri_inst_phys_src_reg`) is created by Rename and stored in the IQ. ReadOperand needs physical register IDs to call `PhysRegFile.read_reg()`.
 
@@ -228,28 +281,44 @@ result = req.inst.compute(operands)  # let exceptions propagate
 
 ---
 
-## Fix Schedule (Updated 2026-07-08 Grilling)
+## Fix Schedule (Updated 2026-07-09 Grilling)
+
+### Phase 1: WriteBack Gaps (must complete before IQ Round 8)
 
 | Order | Task | File | Effort | Blocker? |
 |-------|------|------|--------|----------|
-| 1 | D4: Extend `_build_operands` (~18 non-Mem cats, module-level imports) | `fu_pool_cl.py` | ~80 lines | No |
-| 2 | D3: Remove both try/except blocks (outer + inner ImportError) | `fu_pool_cl.py` | 2 lines | Depends on D4 |
-| 3 | D1: Read `phys_reg` from inst object, wire `rf_read` call | `read_operand_cl.py` + tests | ~30 lines | No |
-| 4 | Cosmetic cleanup (#1, #2, #8) | Multiple | 10 min | No |
-| — | #6 (o3_core_cl.py TODO) | — | — | Keep as-is (Round 11) |
-| — | ADR 0027 (STA/STD decomposition) | — | — | Post-debt-paydown (Round 8+) |
+| 1 | **WB-G1**: Add `direct_complete` CalleeIfcCL consumer | `write_back_cl.py` | ~20 lines | HIGH |
+| 2 | **WB-G2**: `lsq_execute_resp.rdy()` backpressure to LSQ | `write_back_cl.py` | ~15 lines | HIGH |
+| 3 | **WB-G3**: `wb_wake_seqnum` carry `decr_wb_outstanding` bit | `write_back_cl.py` + `iq_cl.py` | ~10 lines | MEDIUM |
+| 4 | **WB-G4**: CSR write path (`wb_csr_write` + CSR file) | `write_back_cl.py` + new file | ~50 lines | MEDIUM |
+| 5 | **S1-S6**: Simplification opportunities (batch) | Multiple | ~20 min | No |
 
-**Parallel execution:** Tasks 1-3 can be done in parallel. Task 4 batched at end.
+### Phase 2: IQ (Round 8) — after Phase 1 complete
 
-### Key Differences from Original Plan
-- D1: reads `inst.phys_src_reg[]` from existing object (no new CalleeIfcCL args)
-- D4: 18 categories (not 25), LSU_* removed, CSR/System → Int/Branch clusters
-- D3: two try/except blocks removed (not one), imports at module level
-- New ADR 0027 for STA/STD (post-debt-paydown, not blocking)
+| Order | Task | File | Effort | Blocker? |
+|-------|------|------|--------|----------|
+| 6 | IQ full implementation (5 clusters, dependGraph, age matrix, etc.) | `iq_cl.py` | ~500 lines | Yes |
+
+**Parallel execution:** WB-G1 and WB-G3 can be done in parallel (independent code paths). WB-G2 depends on G1 (shared completion buffer logic). WB-G4 is independent. S1-S6 batched at end of Phase 1.
+
+### Already Done (2026-07-08 Session)
+
+| Order | Task | File | Status |
+|-------|------|------|--------|
+| — | D4: Extend `_build_operands` | `fu_pool_cl.py` | ✅ Done |
+| — | D3: Remove try/except blocks | `fu_pool_cl.py` | ✅ Done |
+| — | D1: Read `phys_reg` from inst object | `read_operand_cl.py` | ✅ Done |
+| — | Cosmetic cleanup (#1, #2, #8) | Multiple | ✅ Done |
+| — | ADR 0027 (STA/STD) | — | Deferred (Round 8+) |
 
 ---
 
-## ADR 0026 Content
+## ~~ADR 0026~~ — SUPERSEDED
+
+*(The interface extension described below is superseded by the simplified D1 in the Grilling Addendum. ReadOperand reads `inst.phys_src_reg[]` directly from the Instruction object — no new fromIQ[] arguments needed. ADR 0026 was never filed.)*
+
+<details>
+<summary>Original ADR 0026 draft (historical)</summary>
 
 ```markdown
 # ADR 0026: ReadOperand phys_reg Interface Extension
@@ -291,6 +360,8 @@ Where `phys_src_regs` and `phys_dest_regs` are `List[PhysRegId]`.
 - IQ (Round 8) must populate phys_src/dest_regs at issue time
 - WBInfo population uses passed phys_dest_regs instead of inst.get_dest_phys_reg()
 ```
+
+</details>
 
 ---
 
@@ -347,16 +418,33 @@ These constraints MUST be honored during implementation:
 
 ## Next Session Checklist
 
-- [x] Grilling session complete (2026-07-08): D1 simplified, D4 scoped, D3 expanded, ADR 0027 created
+### 2026-07-08 Session (Complete)
+- [x] Grilling session: D1 simplified, D4 scoped, D3 expanded, ADR 0027 created
 - [x] Update CONTEXT.md with grilling decisions
 - [x] Update DEBT_PAYDOWN_PLAN with grilling addendum + revised schedule
-- [ ] ~~Create ADR 0026~~ (superseded — D1 simplified, no interface extension needed)
-- [ ] Implement D4: Extend `_build_operands` for ~18 non-Mem categories (module-level imports)
-- [ ] Implement D3: Remove both try/except blocks from `fu_pool_cl.py`
-- [ ] Implement D1 (simplified): Read `inst.phys_src_reg[]` + wire `s.rf_read()` call in `read_operand_cl.py`
-- [ ] Update ReadOperand tests for rf_read invocation (remove `inst.get_dest_phys_reg(d)` pattern)
-- [ ] Run full test suite (~620 tests across all blocks)
-- [ ] Batch cosmetic cleanup (#1, #2, #8)
+- [x] Implement D4: Extend `_build_operands` for ~18 non-Mem categories
+- [x] Implement D3: Remove both try/except blocks from `fu_pool_cl.py`
+- [x] Implement D1: Read `inst.phys_src_reg[]` + wire `s.rf_read()` call
+- [x] Run test suites (FUPool: 29/29, ReadOperand: 64/64)
+- [x] Batch cosmetic cleanup (#1, #2, #8)
+
+### 2026-07-09 Session (Complete)
+- [x] Grilling session: WriteBack gap analysis across `write_back_cl.py` vs spec + ADR 0025 + CONTEXT.md
+- [x] Confirmed: `ro_inst_executed` correctly absent (ADR 0025), per-class crossbar already implemented
+- [x] Identified 4 WriteBack gaps (WB-G1: direct_complete, WB-G2: LSQ backpressure, WB-G3: decr_wb_outstanding, WB-G4: CSR write)
+- [x] Identified 6 simplification opportunities (S1-S6)
+- [x] Updated DEBT_PAYDOWN_PLAN + CONTEXT.md with findings
+- [x] Clarified: IQ implementation is next blocking round after WriteBack gaps closed
+
+### Next Implementation Session
+- [ ] Implement WB-G1: `direct_complete` CalleeIfcCL consumer in WriteBack
+- [ ] Implement WB-G2: `lsq_execute_resp.rdy()` backpressure to LSQ
+- [ ] Implement WB-G3: `wb_wake_seqnum` carry `decr_wb_outstanding` bit
+- [ ] Implement WB-G4: CSR write path (`wb_csr_write` + CSR file component)
+- [ ] Implement S1-S6: Simplification opportunities (batch cleanup)
+- [ ] Run WriteBack test suite, verify no regressions
+- [ ] Update ROUND6_REVIEW.md to reflect current implementation state
+- [ ] Begin Round 8: IQ implementation (5-cluster, TDD)
 - [ ] Future: ADR 0027 STA/STD decomposition (Round 8+)
 
 ---

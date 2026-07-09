@@ -1,6 +1,6 @@
 # O3 Execute CL Model — Review Resolution Context
 
-Glossary of terms sharpened during the O3 execution-subsystem CL spec review resolution (7 blocks: Scoreboard, FUPool, IQ, PhysRegFile, MemDepUnit, IEW, LSQ).
+Glossary of terms sharpened during the O3 execution-subsystem CL spec review resolution (7 blocks: Scoreboard, FUPool, IQ, PhysRegFile, MemDepUnit, IEW, LSQ). Updated 2026-07-09 with WriteBack gap analysis findings.
 
 ## Language
 
@@ -93,12 +93,20 @@ A structured data bundle carrying ONLY the decode-scope fields WriteBack needs t
 _Avoid_: "Instruction object in WriteBack", "CAM lookup for dest_phys_reg", "re-read decode info at completion", "op_latency in WBInfo"
 
 **direct_complete (short-circuit completion)**:
-A CallerIfcCL from ReadOperand to WriteBack for instructions that short-circuit before Phase B compute: pre-execution faults (detected at operand read) and predicate-false instructions. Carries {seqnum, tid, result_data, WBInfo}. WriteBack processes it identically to fu_complete (writes PhysRegFile, sets Scoreboard, wakes IQ). Avoids sending these instructions through FUPool's compute pipeline. ro_inst_issued is still called (counter increment) so drain detection stays accurate.
+A CallerIfcCL from ReadOperand to WriteBack for instructions that short-circuit before Phase B compute: pre-execution faults (detected at operand read) and predicate-false instructions. Carries {seqnum, tid, result_data, WBInfo}. WriteBack processes it identically to fu_complete (writes PhysRegFile, sets Scoreboard, wakes IQ). Avoids sending these instructions through FUPool's compute pipeline. ro_inst_issued is still called (counter increment) so drain detection stays accurate. **2026-07-09: WriteBack's CalleeIfcCL consumer is MISSING — tracked as WB-G1 in DEBT_PAYDOWN_PLAN.**
 _Avoid_: "short-circuit goes through FUPool", "skip ro_inst_issued for short-circuit"
 
+**ro_inst_executed (eliminated per ADR 0025)**:
+Explicitly removed by ADR 0025 (§"9-Purpose Avoidability Analysis", purpose #2). Not a gap — completion arrival IS the executed signal. The LSQ controls when `lsq_execute_resp` fires (strictly-ordered loads wait for commit-head), the FUPool fires `fu_complete` only when compute is done. No separate "executed" tracking is needed.
+_Avoid_: "ro_inst_executed missing from WriteBack" (it's intentional), "writeback filter", "!isExecuted entry retained in queue"
+
 **Pending WB queue (no-CAM, pop-time squash)**:
-Bounded FIFO queue (depth `WritebackWidth × 2`) decoupling completion arrival (write side) from Phase C processing (read side). Queue element = completion bundle (FUCompleteBundle/lsq_execute_resp/direct_complete + WBInfo + decr_wb_outstanding bit). Unified queue (all completion types in one FIFO). Squash handling: push ALL completions (including squashed); on `ic_squash` arrival, just update `state_squash_boundary[tid]` (O(1), NO queue walk); at pop time (Phase C), check `seqnum > state_squash_boundary[tid]` — if squashed, skip rf_write/sb_setReg but STILL call `wb_wake_seqnum` (wakeup chain). Deviates from spec §2.2/§3.7 which stores `isSquashed`/`squashed_from_fu` per entry and "clears entries" on ic_squash — the no-CAM design filters at pop, not clears at push. Conservative queue sizing absorbs squashed entries occupying slots until popped. Full → backpressure via `rdy()` deassert on CalleeIfcCL inputs.
+Bounded FIFO queue (depth `WritebackWidth × 2`) decoupling completion arrival (write side) from Phase C processing (read side). Queue element = completion bundle (FUCompleteBundle/lsq_execute_resp/direct_complete + WBInfo + decr_wb_outstanding bit). Unified queue (all completion types in one FIFO). Squash handling: push ALL completions (including squashed); on `ic_squash` arrival, just update `state_squash_boundary[tid]` (O(1), NO queue walk); at pop time (Phase C), check `seqnum > state_squash_boundary[tid]` — if squashed, skip rf_write/sb_setReg but STILL call `wb_wake_seqnum` (wakeup chain). Deviates from spec §2.2/§3.7 which stores `isSquashed`/`squashed_from_fu` per entry and "clears entries" on ic_squash — the no-CAM design filters at pop, not clears at push. Conservative queue sizing absorbs squashed entries occupying slots until popped. **Backpressure strategy (2026-07-09):** FUPool side uses IQ `wbOutstanding` counter (sufficient — IQ controls issue rate). LSQ side uses `rdy()` deassert on `lsq_execute_resp` (IQ cannot predict LSQ completion burst). Currently missing — tracked as WB-G2.
 _Avoid_: "queue walk on ic_squash", "isSquashed field in queue element", "squashed_from_fu field", "clear entries at push time"
+
+**ro_inst_issued (stripped to tid only — 2026-07-09)**:
+A CalleeIfcCL from ReadOperand → WriteBack that increments `state_in_flight_count[tid]`. Per ADR 0025, carries ONLY `tid` — the `seqnum` and `flags` fields are vestiges of the CAM-based design (no in-flight table to key, no writeback filter to route). The minimal signal is just the thread ID (or a bare pulse for default `MaxThreads=1`).
+_Avoid_: "ro_inst_issued_seqnum", "ro_inst_issued_flags", "in-flight table entry creation"
 
 ### Round-3 Terms
 
@@ -295,3 +303,21 @@ _Avoid_: "dcache_req_retry", "NAK from D-Cache", "store lost on backpressure"
 **STA/STD Store Decomposition (ADR 0027)**:
 Store instructions can be decomposed into STA (store address) and STD (store data) micro-ops, gated by `SplitStoreMicroOps=False` (default: unified). When enabled, STA delivers `vaddr` to the LSQ via `execute_store_addr`, STD delivers `data` via `execute_store_data`. The SQ entry FSM gains `waiting_addr` and `waiting_data` states. The violation scan fires at PA-available (waiting_data), but dependents_broadcast + store_executed fire at data-available (executed). The forward CAM at `waiting_data` registers dynamic dependencies (using C3's `pending_producers`/`dependents`/`broadcast`) instead of skipping — this prevents loads from reading stale D-Cache data when a true dependency exists but wasn't predicted by StoreSet. The `store_uop` field on `pending_exec_store_slots` (None/FULL, ADDR, DATA) distinguishes split vs unified execution at processing time.
 _Avoid_: "STA/STD always", "execute_store removed", "waiting_data skipped in CAM"
+
+### WriteBack Debt Pay-Down (Grilling Session 2026-07-09)
+
+**CSR write path (WB-G4)**:
+WriteBack spec §1.10 defines `wb_csr_write` CallerIfcCL → separate CSR file at Phase C (not deferred to Commit). WBInfo carries `csr_num` and `csr_write_valid` (extracted from Instruction object by ReadOperand at Phase A). WriteBack must assert `wb_csr_write` when `csr_write_valid` is true and the completion passes squash/fault filters. PhysRegFile does NOT store MiscReg/CSR (§1, §2.3 — those live in a separate ThreadContext CSR file). Currently unimplemented: no `wb_csr_write` CallerIfcCL in `write_back_cl.py`, no CSR file component in `o3/`.
+_Avoid_: "CSR write at Commit", "MiscReg in PhysRegFile", "wb_rob_update carries CSR data"
+
+**wb_rob_update result_data eliminated (2026-07-09)**:
+ADR 0001 moved PhysRegFile writes to Phase C (writeback). Results are already committed to the PhysRegFile by the time the ROB sees the instruction. At commit, the ROB marks instructions complete and frees the previous physical register via FreeList — it does NOT write results to an architectural register file. `wb_rob_update_result` in WriteBack spec §1.8 is a gem5-ism (gem5 writes results at commit time). The CL model's `wb_rob_update` needs only: `seqnum`, `set_completed`, `fault`, `branch_taken`, `branch_mispredict`, `dest_phys_reg`, `effective_addr`. No `result_data`.
+_Avoid_: "ROB stores execution results", "commit-time architectural write", "result_data in wb_rob_update"
+
+**LSQ→WriteBack backpressure (WB-G2)**:
+IQ `wbOutstanding` counter is sufficient backpressure for FUPool completions (IQ controls issue rate per op_latency). But IQ cannot predict LSQ completion rate — LSQ controls memory-access timing independently. WriteBack MUST implement real `rdy()` backpressure on `lsq_execute_resp` to prevent LSQ overflow. `fu_complete.rdy()` can remain `True` (IQ wbOutstanding gate is sufficient).
+_Avoid_: "uniform rdy() for all completion sources", "wbOutstanding gates LSQ too"
+
+**decr_wb_outstanding on wb_wake_seqnum (WB-G3)**:
+FUCompleteBundle carries `decr_wb_outstanding: bool` (computed by FUPool as `op_latency > 1`; LSQ and direct_complete always 0). WriteBack must forward this bit to the IQ on `wb_wake_seqnum` so the IQ can decrement its `wbOutstanding` drain counter. Without this, multi-cycle ops permanently inflate the counter and IQ never reports drained. Currently `wb_wake_seqnum` is `CallerIfcCL(Type=int)` — only `seqnum`. Must change to `CallerIfcCL(Type=tuple)` carrying `(seqnum, decr_wb_outstanding)`.
+_Avoid_: "wb_wake_seqnum int only", "IQ computes decr_wb_outstanding from CAM", "op_latency in WBInfo"
