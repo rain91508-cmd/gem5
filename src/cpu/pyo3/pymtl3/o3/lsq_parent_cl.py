@@ -368,6 +368,7 @@ class LSQParentCL(Component):
                             "tid": tid,
                             "inst_list_idx": inst_list_idx,  # C5
                             "squashed": squashed,  # C6
+                            "store_uop": None,  # FULL (backward compat)
                             "processed": False,
                         }
                         return
@@ -375,6 +376,50 @@ class LSQParentCL(Component):
             return method
         s.execute_store = CalleeIfcCL(
             method=_exec_store_method(),
+            rdy=lambda: any(slot is None for slot in s.pending_exec_store_slots),
+        )
+
+        # ADR 0027: STA (Store Address) — addr-only execute from WriteBack/FUPool
+        def _exec_store_addr_method():
+            def method(sq_idx, vaddr, tid, inst_list_idx=0):
+                for p in range(s.cfg_store_ports):
+                    if s.pending_exec_store_slots[p] is None:
+                        s.pending_exec_store_slots[p] = {
+                            "sq_idx": sq_idx,
+                            "vaddr": vaddr,
+                            "data": 0,
+                            "tid": tid,
+                            "inst_list_idx": inst_list_idx,
+                            "squashed": False,
+                            "store_uop": "ADDR",  # ADR 0027
+                            "processed": False,
+                        }
+                        return
+            return method
+        s.execute_store_addr = CalleeIfcCL(
+            method=_exec_store_addr_method(),
+            rdy=lambda: any(slot is None for slot in s.pending_exec_store_slots),
+        )
+
+        # ADR 0027: STD (Store Data) — data-only execute from ReadOperand
+        def _exec_store_data_method():
+            def method(sq_idx, data, tid, inst_list_idx=0):
+                for p in range(s.cfg_store_ports):
+                    if s.pending_exec_store_slots[p] is None:
+                        s.pending_exec_store_slots[p] = {
+                            "sq_idx": sq_idx,
+                            "vaddr": 0,
+                            "data": data,
+                            "tid": tid,
+                            "inst_list_idx": inst_list_idx,
+                            "squashed": False,
+                            "store_uop": "DATA",  # ADR 0027
+                            "processed": False,
+                        }
+                        return
+            return method
+        s.execute_store_data = CalleeIfcCL(
+            method=_exec_store_data_method(),
             rdy=lambda: any(slot is None for slot in s.pending_exec_store_slots),
         )
 
@@ -912,59 +957,42 @@ class LSQParentCL(Component):
                     tid = slot["tid"]
                     vaddr = slot["vaddr"]
                     tag = sq_idx  # for SQ DTLB tag computation
+                    store_uop = slot.get("store_uop")  # ADR 0027
 
-                    # Write execute-time fields directly to the pre-allocated entry
-                    # (insert_store already set dispatch fields via SQStoreCL.insert)
-                    # N2 (ADR 0024 D6): size is set at insert time - NOT here.
-                    # Only vaddr/data/inst_list_idx remain execute-time.
                     sq_entry = s.sq_store.state_sq[sq_idx]
-                    sq_entry["vaddr"] = vaddr  # C3: persist vaddr for re-translation
-                    sq_entry["store_data"] = slot["data"]
                     sq_entry["inst_list_idx"] = slot["inst_list_idx"]  # C5
-                    size = sq_entry["size"]  # N2: read insert-time value for split detection
 
-                    # ADR 0005: split detection — page boundary is 4KB (0x1000)
-                    page_offset = vaddr & 0xFFF
-                    is_split = (page_offset + size) > 0x1000
+                    # ADR 0027: handle split uops
+                    if store_uop is None or store_uop == "ADDR":
+                        sq_entry["vaddr"] = vaddr
+                    if store_uop is None or store_uop == "DATA":
+                        sq_entry["store_data"] = slot["data"]
+                    size = sq_entry["size"]
 
-                    # Set split state on the SQ entry (SQStoreCL insert handler
-                    # does not touch the "split" field).
-                    if is_split:
-                        frag0_size = 0x1000 - page_offset
-                        frag1_size = size - frag0_size
-                        frag1_vaddr = (vaddr & ~0xFFF) + 0x1000
-                        s.sq_store.state_sq[sq_idx]["split"] = {
-                            "frag0_valid": False,
-                            "frag1_valid": False,
-                            "frag0_fault": 0,
-                            "frag1_fault": 0,
-                            "frag0_paddr": 0,
-                            "frag1_paddr": 0,
-                            "frag0_size": frag0_size,
-                            "frag1_size": frag1_size,
-                            "frag0_vaddr": vaddr,
-                            "frag1_vaddr": frag1_vaddr,
-                            # ADR 0023 (G6): per-fragment completion tracking.
-                            # Set to True by store_complete handler when each
-                            # fragment's D-Cache ack arrives; completed=True
-                            # only when both are True.
-                            "frag0_done": False,
-                            "frag1_done": False,
-                        }
-                        # Issue two DTLB translate_reqs (ADR 0005, ADR 0022):
-                        # frag0 uses tag=(1<<(N+1))|sq_idx (is_sq=1, is_frag1=0);
-                        # frag1 uses tag=(1<<(N+1))|(1<<N)|sq_idx (is_sq=1, is_frag1=1).
-                        sq_tag = (1 << (s.cfg_tag_n + 1)) | tag
-                        s.parent_translate_req(sq_tag, vaddr, tid, False)
-                        frag1_tag = sq_tag | (1 << s.cfg_tag_n)
-                        s.parent_translate_req(frag1_tag, frag1_vaddr, tid, False)
-                    else:
-                        # Non-split: clear split field (entry may be reused)
-                        s.sq_store.state_sq[sq_idx]["split"] = None
-                        # Single DTLB translate_req (ADR 0022: is_sq=1, is_frag1=0)
-                        sq_tag = (1 << (s.cfg_tag_n + 1)) | tag
-                        s.parent_translate_req(sq_tag, vaddr, tid, False)
-                    # ADR 0024 D1: NO alloc increment — insert_store already did it
+                    # ADR 0027: DTLB only for ADDR or FULL uops
+                    if store_uop != "DATA":
+                        page_offset = vaddr & 0xFFF
+                        is_split = (page_offset + size) > 0x1000
+                        if is_split:
+                            frag0_size = 0x1000 - page_offset
+                            frag1_size = size - frag0_size
+                            frag1_vaddr = (vaddr & ~0xFFF) + 0x1000
+                            s.sq_store.state_sq[sq_idx]["split"] = {
+                                "frag0_valid": False, "frag1_valid": False,
+                                "frag0_fault": 0, "frag1_fault": 0,
+                                "frag0_paddr": 0, "frag1_paddr": 0,
+                                "frag0_size": frag0_size, "frag1_size": frag1_size,
+                                "frag0_vaddr": vaddr, "frag1_vaddr": frag1_vaddr,
+                                "frag0_done": False, "frag1_done": False,
+                            }
+                            sq_tag = (1 << (s.cfg_tag_n + 1)) | tag
+                            s.parent_translate_req(sq_tag, vaddr, tid, False)
+                            frag1_tag = sq_tag | (1 << s.cfg_tag_n)
+                            s.parent_translate_req(frag1_tag, frag1_vaddr, tid, False)
+                        else:
+                            s.sq_store.state_sq[sq_idx]["split"] = None
+                            sq_tag = (1 << (s.cfg_tag_n + 1)) | tag
+                            s.parent_translate_req(sq_tag, vaddr, tid, False)
                     slot["processed"] = True
 
             # ADR 0021 C6: store commit is handled by the commit_stores
@@ -1199,6 +1227,8 @@ class LSQParentCL(Component):
         s.add_constraints(
             M(s.execute_load)       < U(up_process),
             M(s.execute_store)      < U(up_process),
+            M(s.execute_store_addr) < U(up_process),  # ADR 0027 STA
+            M(s.execute_store_data) < U(up_process),  # ADR 0027 STD
             M(s.insert_load)        < U(up_process),  # ADR 0024 D1
             M(s.insert_store)       < U(up_process),  # ADR 0024 D1
             M(s.translate_result)   < U(up_process),
