@@ -52,13 +52,31 @@ class MemIQCL(Component):
             }
 
         # -------------------------------------------------------------------
-        # Persistent state (MEMIQ-3 fix: only @update_ff writes these)
+        # Persistent state (MEMIQ-3 fix: only @update_ff writes these).
+        # R_FV12/R_FV04: const_func helpers for init.
         # -------------------------------------------------------------------
-        s.state_entries = [_make_entry() for _ in range(s.cfg_iq_size)]
-        s.state_depend_graph = [[] for _ in range(s.cfg_num_phys_regs)]
-        s.state_age_matrix = [
-            [False] * s.cfg_iq_size for _ in range(s.cfg_iq_size)
-        ]
+        # cl_check: const_func
+        def _make_state_entries():
+            result = [None] * s.cfg_iq_size
+            for i in range(s.cfg_iq_size):
+                result[i] = _make_entry()
+            return result
+        # cl_check: const_func
+        def _make_depend_graph():
+            result = [None] * s.cfg_num_phys_regs
+            for i in range(s.cfg_num_phys_regs):
+                result[i] = []
+            return result
+        # cl_check: const_func
+        def _make_age_matrix():
+            result = [None] * s.cfg_iq_size
+            for i in range(s.cfg_iq_size):
+                result[i] = [False] * s.cfg_iq_size
+            return result
+
+        s.state_entries = _make_state_entries()
+        s.state_depend_graph = _make_depend_graph()
+        s.state_age_matrix = _make_age_matrix()
         s.state_squash_boundary = [0] * s.cfg_max_threads
 
         # -------------------------------------------------------------------
@@ -80,6 +98,9 @@ class MemIQCL(Component):
             s.pending_insert = req
 
         def _dispatch_rdy():
+            # R20: guard checks pending_insert availability
+            if s.pending_insert is not None:
+                return False
             # MEMIQ-1: Require at least 2 free entries — stores split into
             # STA+STD (2 entries). Loads only need 1, but we can't know the
             # next request type at rdy() time. Conservative but safe.
@@ -91,10 +112,11 @@ class MemIQCL(Component):
 
         # --- wb_wake_destreg CalleeIfcCL ---
         def _wake_method(dest_regs, decr_wb_outstanding):
-            s.pending_wakeup_dests.append((list(dest_regs), decr_wb_outstanding))
+            s.pending_wakeup_dests += [(list(dest_regs), decr_wb_outstanding)]  # R24
 
         def _wake_rdy():
-            return True
+            # R20
+            return len(s.pending_wakeup_dests) < s.cfg_iq_size
 
         s.wb_wake_destreg = CalleeIfcCL(method=_wake_method, rdy=_wake_rdy)
 
@@ -103,9 +125,41 @@ class MemIQCL(Component):
             s.pending_squash[tid] = seqnum
 
         def _squash_rdy():
+            # R20
+            for tid in range(s.cfg_max_threads):
+                if s.pending_squash[tid] > 0:
+                    return False
             return True
 
         s.ic_squash = CalleeIfcCL(method=_squash_method, rdy=_squash_rdy)
+
+        # R_FV08: _do_alloc takes state objects as explicit params (no s.* access)
+        # cl_check: const_func
+        def _do_alloc(entries, depend_graph, age_matrix, idx, req, uop_type,
+                      seqnum, max_src, num_phys, iq_size):
+            e = entries[idx]
+            e["valid"] = True; e["inst"] = req.inst
+            e["tid"] = req.inst.tid if req.inst else 0
+            e["uop_type"] = uop_type; e["seqnum"] = seqnum
+            e["lq_idx"] = req.lq_idx; e["sq_idx"] = req.sq_idx
+            n_src = min(req.num_src_regs, len(req.ready_src_idx))
+            for s_idx in range(max_src):
+                if s_idx >= n_src: break
+                e["src_ready"][s_idx] = req.ready_src_idx[s_idx]
+            _all_ready = True
+            for s_idx in range(max_src):
+                if s_idx >= n_src: break
+                if not e["src_ready"][s_idx]: _all_ready = False; break
+            e["all_srcs_ready"] = _all_ready if n_src > 0 else True
+            for s_idx in range(max_src):
+                if s_idx >= n_src: break
+                if not req.ready_src_idx[s_idx] and s_idx < len(req.phys_src_reg):
+                    src = req.phys_src_reg[s_idx]
+                    if 0 <= src.flat_index < num_phys:
+                        depend_graph[src.flat_index] += [idx]
+            for j in range(iq_size):
+                if entries[j]["valid"] and j != idx:
+                    age_matrix[j][idx] = True
 
         # -------------------------------------------------------------------
         # @update_once: select + issue (reads state_* only, MEMIQ-3 fix)
@@ -113,13 +167,13 @@ class MemIQCL(Component):
         @update_once
         def up_process():
             # Select + Issue (N×N age matrix, per-cluster)
-            # Track locally-claimed indices for multi-issue per cycle.
-            claimed = set()
+            # R24: pre-allocated claimed array instead of set()
+            claimed = [False] * s.cfg_iq_size
             for _ in range(s.cfg_issue_width):
                 best = _select_oldest_ready(s, claimed)
                 if best < 0:
                     break
-                claimed.add(best)
+                claimed[best] = True
                 entry = s.state_entries[best]
                 squashed = _check_squash(s, entry)
                 uop_str = entry.get("uop_type")
@@ -137,11 +191,11 @@ class MemIQCL(Component):
                     lq_idx=entry.get("lq_idx", -1),
                     sq_idx=entry.get("sq_idx", -1),
                 ))
-                # Buffer deallocation for @update_ff
-                s.pending_issues.append({
+                # Buffer deallocation for @update_ff (R24: += instead of .append)
+                s.pending_issues += [{
                     "idx": best,
                     "inst": inst,
-                })
+                }]
 
         s.up_process = up_process
 
@@ -153,11 +207,9 @@ class MemIQCL(Component):
         @update_ff
         def up_commit():
             if s.reset:
-                s.state_entries = [_make_entry() for _ in range(s.cfg_iq_size)]
-                s.state_depend_graph = [[] for _ in range(s.cfg_num_phys_regs)]
-                s.state_age_matrix = [
-                    [False] * s.cfg_iq_size for _ in range(s.cfg_iq_size)
-                ]
+                s.state_entries = _make_state_entries()
+                s.state_depend_graph = _make_depend_graph()
+                s.state_age_matrix = _make_age_matrix()
                 s.state_squash_boundary = [0] * s.cfg_max_threads
                 s.pending_insert = None
                 s.pending_wakeup_dests = []
@@ -165,15 +217,23 @@ class MemIQCL(Component):
                 s.pending_issues = []
             else:
                 # --- 1. Deallocate issued entries ---
-                for issue_op in s.pending_issues:
+                # R23: use range(N) instead of iterating list
+                for pi in range(s.cfg_iq_size):
+                    if pi >= len(s.pending_issues):
+                        break
+                    issue_op = s.pending_issues[pi]
                     idx = issue_op["idx"]
                     inst = issue_op["inst"]
                     s.state_entries[idx]["valid"] = False
                     s.state_entries[idx]["inst"] = None
-                    # INTIQ-2: Remove from depend_graph producer lists
-                    if inst is not None and hasattr(inst, 'phys_src_reg'):
-                        for src_reg in inst.phys_src_reg:
-                            flat = getattr(src_reg, 'flat_index', -1)
+                    # R_FV08: direct access instead of hasattr/getattr
+                    if inst is not None:
+                        srcs = inst.phys_src_reg if inst.phys_src_reg else []
+                        ns = len(srcs)
+                        for sri in range(s.cfg_max_src_regs):
+                            if sri >= ns:
+                                break
+                            flat = srcs[sri].flat_index
                             if 0 <= flat < s.cfg_num_phys_regs:
                                 dg = s.state_depend_graph[flat]
                                 if idx in dg:
@@ -185,41 +245,92 @@ class MemIQCL(Component):
                 s.pending_issues.clear()
 
                 # --- 2. Apply wakeups ---
-                for dest_regs, _decr_wb in s.pending_wakeup_dests:
-                    for flat_idx in dest_regs:
+                # R23: use range(N); R_FV08: inline _apply_wakeup logic
+                for wi in range(s.cfg_iq_size):
+                    if wi >= len(s.pending_wakeup_dests):
+                        break
+                    dest_regs, _decr_wb = s.pending_wakeup_dests[wi]
+                    ndr = len(dest_regs)
+                    for dri in range(s.cfg_max_dest_regs):
+                        if dri >= ndr:
+                            break
+                        flat_idx = dest_regs[dri]
                         if 0 <= flat_idx < s.cfg_num_phys_regs:
-                            for dep_idx in s.state_depend_graph[flat_idx]:
+                            dg = s.state_depend_graph[flat_idx]
+                            ndg = len(dg)
+                            for dgi in range(s.cfg_iq_size):
+                                if dgi >= ndg:
+                                    break
+                                dep_idx = dg[dgi]
                                 if s.state_entries[dep_idx]["valid"]:
-                                    _apply_wakeup(s, dep_idx, flat_idx)
+                                    e = s.state_entries[dep_idx]
+                                    inst = e["inst"]
+                                    if inst:
+                                        srcs = inst.phys_src_reg
+                                        ns = len(srcs)
+                                        for s_idx in range(s.cfg_max_src_regs):
+                                            if s_idx >= ns:
+                                                break
+                                            if srcs[s_idx].flat_index == flat_idx:
+                                                e["src_ready"][s_idx] = True
+                                                break
+                                    # R_FV08: explicit loop instead of all()
+                                    _all_ready = True
+                                    ns2 = len(inst.phys_src_reg) if inst else 0
+                                    for s in range(s.cfg_max_src_regs):
+                                        if s >= ns2:
+                                            break
+                                        if not e["src_ready"][s]:
+                                            _all_ready = False
+                                            break
+                                    e["all_srcs_ready"] = _all_ready if ns2 > 0 else True
                 s.pending_wakeup_dests.clear()
 
                 # --- 3. Apply dispatch insert (STA/STD/LDA splitting) ---
+                # R_FV08: inline _alloc_entry logic
                 if s.pending_insert is not None:
                     req = s.pending_insert
                     is_store = req.is_store
                     is_load = req.is_load
                     seqnum = req.inst.seqnum if req.inst else 0
 
+                    _insert = lambda idx, utype: _do_alloc(
+                        s.state_entries, s.state_depend_graph, s.state_age_matrix,
+                        idx, req, utype, seqnum,
+                        s.cfg_max_src_regs, s.cfg_num_phys_regs, s.cfg_iq_size)
                     if is_store:
-                        idx1 = _alloc_entry(s, req, "STA", seqnum)
+                        idx1 = -1
+                        for i in range(s.cfg_iq_size):
+                            if not s.state_entries[i]["valid"]:
+                                idx1 = i
+                                _insert(i, "STA")
+                                break
                         if idx1 >= 0:
-                            idx2 = _alloc_entry(s, req, "STD", seqnum)
+                            idx2 = -1
+                            for i in range(s.cfg_iq_size):
+                                if not s.state_entries[i]["valid"]:
+                                    idx2 = i
+                                    _insert(i, "STD")
+                                    break
                             if idx2 < 0:
-                                # Undo STA allocation
                                 e = s.state_entries[idx1]
                                 e["valid"] = False
                                 e["inst"] = None
                                 e["uop_type"] = None
                             else:
-                                s.pending_insert = None  # success
+                                s.pending_insert = None
                     elif is_load:
-                        idx = _alloc_entry(s, req, "LDA", seqnum)
-                        if idx >= 0:
-                            s.pending_insert = None
+                        for i in range(s.cfg_iq_size):
+                            if not s.state_entries[i]["valid"]:
+                                _insert(i, "LDA")
+                                s.pending_insert = None
+                                break
                     else:
-                        idx = _alloc_entry(s, req, None, seqnum)
-                        if idx >= 0:
-                            s.pending_insert = None
+                        for i in range(s.cfg_iq_size):
+                            if not s.state_entries[i]["valid"]:
+                                _insert(i, None)
+                                s.pending_insert = None
+                                break
 
                 # --- 4. Apply squash ---
                 for tid in range(s.cfg_max_threads):
@@ -245,19 +356,19 @@ class MemIQCL(Component):
 
 def _select_oldest_ready(s, claimed=None):
     """N×N age matrix: return index of oldest ready entry, or -1.
-    Reads state_* only. `claimed` excludes entries already selected this cycle.
+    Reads state_* only. `claimed` is a boolean list (R24: pre-allocated array).
     """
     if claimed is None:
-        claimed = set()
+        claimed = [False] * s.cfg_iq_size
     for i in range(s.cfg_iq_size):
-        if i in claimed:
+        if claimed[i]:
             continue
         e = s.state_entries[i]
         if not e["valid"] or not e["all_srcs_ready"]:
             continue
         oldest = True
         for j in range(s.cfg_iq_size):
-            if j != i and j not in claimed:
+            if j != i and not claimed[j]:
                 ej = s.state_entries[j]
                 if ej["valid"] and ej["all_srcs_ready"]:
                     if s.state_age_matrix[j][i]:

@@ -56,8 +56,19 @@ class DispatchCL(Component):
         # dispatch visibility (the rename bundle is the "input" to the
         # dispatch pipeline, not internal state).
         # -------------------------------------------------------------------
-        s.state_fifos = [[] for _ in range(s.cfg_max_threads)]
-        s.state_fsm = [FSM_RUNNING] * s.cfg_max_threads
+        # R_FV12: const_func helpers for init (no comprehension in construct)
+        # cl_check: const_func
+        def _make_state_fifos():
+            result = [None] * s.cfg_max_threads
+            for i in range(s.cfg_max_threads):
+                result[i] = []
+            return result
+        # cl_check: const_func
+        def _make_state_fsm():
+            return [FSM_RUNNING] * s.cfg_max_threads
+
+        s.state_fifos = _make_state_fifos()
+        s.state_fsm = _make_state_fsm()
         s.state_squash_boundary = [0] * s.cfg_max_threads
 
         # -------------------------------------------------------------------
@@ -84,12 +95,29 @@ class DispatchCL(Component):
         s.state_rr_tid = 0
 
         # -------------------------------------------------------------------
+        # R15/R24/R_FV04 fix: pre-allocated dispatch view + pending rename entries.
+        # @update_once fills these; @update_ff commits pending → state_fifos.
+        # -------------------------------------------------------------------
+        # Pending rename entry push buffer (max cfg_rename_width per bundle)
+        s.pending_rename_entries = [None] * s.cfg_rename_width
+        s.pending_rename_entries_tid = [0] * s.cfg_rename_width
+        s.pending_rename_entries_count = 0
+        # Pending next_rr_tid (R15 fix)
+        s.next_rr_tid = 0
+        # Pre-allocated per-thread dispatch view array
+        s.next_dispatch_view = [None] * (s.cfg_max_threads * s.cfg_rename_width)
+        s.next_dispatch_view_counts = [0] * s.cfg_max_threads
+
+        # -------------------------------------------------------------------
         # Layer 1: rename_to_iew CalleeIfcCL
         # -------------------------------------------------------------------
         def _rename_method(req):
             s.pending_rename_req = req
 
         def _rename_rdy():
+            # R20: guard checks pending_rename_req availability
+            if s.pending_rename_req is not None:
+                return False
             for tid in range(s.cfg_max_threads):
                 if len(s.state_fifos[tid]) < s.cfg_rename_width:
                     return True
@@ -106,6 +134,10 @@ class DispatchCL(Component):
             s.pending_squash_seqnum[tid] = seqnum
 
         def _squash_rdy():
+            # R20: guard checks pending_squash_seqnum availability
+            for tid in range(s.cfg_max_threads):
+                if s.pending_squash_seqnum[tid] > 0:
+                    return False
             return True
 
         s.ic_squash = CalleeIfcCL(
@@ -119,37 +151,64 @@ class DispatchCL(Component):
         # -------------------------------------------------------------------
         @update_once
         def up_process():
-            # ---- 1. Push rename into state_fifos (immediate — input arrival) ----
+            # ---- 1. Push rename into pending_rename_entries (R15/R24 fix) ----
+            s.pending_rename_entries_count = 0
             if s.pending_rename_req is not None:
                 req = s.pending_rename_req
-                for i in range(req.ri_size):
+                for i in range(s.cfg_rename_width):
+                    if i >= req.ri_size:
+                        break
                     if not req.ri_valid[i]:
                         continue
                     inst_dict = req.ri_insts[i]
                     if inst_dict is None:
                         continue
                     tid = inst_dict.get("tid", 0)
-                    if len(s.state_fifos[tid]) < s.cfg_rename_width:
-                        s.state_fifos[tid].append(inst_dict)
+                    if len(s.state_fifos[tid]) + s.pending_rename_entries_count < s.cfg_rename_width:
+                        idx = s.pending_rename_entries_count
+                        s.pending_rename_entries[idx] = inst_dict
+                        s.pending_rename_entries_tid[idx] = tid
+                        s.pending_rename_entries_count += 1
                 s.pending_rename_req = None
 
-            # ---- 2. Process squash: filter state_fifos immediately ----
-            # Must run BEFORE dispatch so squashed entries are invisible.
-            # Data filtering is immediate; boundary committed in @update_ff.
+            # ---- 2. Process squash: buffer filter boundaries (R15 fix) ----
             for tid in range(s.cfg_max_threads):
                 if s.pending_squash_seqnum[tid] > 0:
                     boundary = s.pending_squash_seqnum[tid]
-                    s.state_fifos[tid] = [
-                        entry for entry in s.state_fifos[tid]
-                        if entry.get("seqnum", 0) <= boundary
-                    ]
                     s.pending_fifo_filter[tid] = max(
                         s.pending_fifo_filter[tid], boundary
                     )
                     s.pending_fsm_next[tid] = FSM_RUNNING
                     s.pending_squash_seqnum[tid] = 0
 
-            # ---- 3. Round-robin dispatch with FSM awareness ----
+            # ---- 3. Build pre-allocated dispatch view (R_FV04 fix) ----
+            # Combine state_fifos + pending entries, apply squash filter
+            for tid in range(s.cfg_max_threads):
+                boundary = s.pending_fifo_filter[tid]
+                base = tid * s.cfg_rename_width
+                count = 0
+                # Copy from state_fifos (committed state)
+                for ei in range(s.cfg_rename_width):
+                    if ei >= len(s.state_fifos[tid]):
+                        break
+                    entry = s.state_fifos[tid][ei]
+                    if boundary > 0 and entry.get("seqnum", 0) > boundary:
+                        continue
+                    s.next_dispatch_view[base + count] = entry
+                    count += 1
+                # Copy pending entries for this tid (R_FV02: use cfg_rename_width bound)
+                for pi in range(s.cfg_rename_width):
+                    if pi >= s.pending_rename_entries_count:
+                        break
+                    if s.pending_rename_entries_tid[pi] == tid:
+                        entry = s.pending_rename_entries[pi]
+                        if boundary > 0 and entry.get("seqnum", 0) > boundary:
+                            continue
+                        s.next_dispatch_view[base + count] = entry
+                        count += 1
+                s.next_dispatch_view_counts[tid] = count
+
+            # ---- 4. Round-robin dispatch with FSM awareness ----
             dispatched_count = 0
             start_tid = s.state_rr_tid
 
@@ -159,38 +218,29 @@ class DispatchCL(Component):
                 tid = (start_tid + offset) % s.cfg_max_threads
 
                 cur_fsm = s.state_fsm[tid]
-                # Idle/Squashing threads never dispatch.
                 if cur_fsm == FSM_IDLE or cur_fsm == FSM_SQUASHING:
                     continue
 
-                fifo = s.state_fifos[tid]
-                if not fifo:
+                if s.next_dispatch_view_counts[tid] == 0:
                     continue
 
-                head_inst = fifo[0]
+                base = tid * s.cfg_rename_width
+                head_inst = s.next_dispatch_view[base]
                 is_load = head_inst.get("IsLoad", False)
                 is_store = head_inst.get("IsStore", False)
 
-                # Detect blocking conditions.
                 load_blocked = is_load and not s.lsq_insert_load.rdy()
                 store_blocked = is_store and not s.lsq_insert_store.rdy()
                 iq_blocked = not s.iq_dispatch.rdy()
 
                 if load_blocked or store_blocked or iq_blocked:
-                    # Head blocked → if Running, transition to Blocked.
                     if cur_fsm == FSM_RUNNING:
                         s.pending_fsm_next[tid] = FSM_BLOCKED
-                    continue  # skip to next thread
+                    continue
 
-                # DISPATCH-3: Blocked thread — blocking condition just cleared.
-                # Transition to Running AND dispatch immediately (no pipeline
-                # bubble — the head instruction was waiting on the downstream
-                # resource, which is now available).
                 if cur_fsm == FSM_BLOCKED:
                     s.pending_fsm_next[tid] = FSM_RUNNING
-                    # fall through to dispatch below
 
-                # ---- Dispatch head instruction ----
                 dispatched_count += 1
                 iq_req = _build_iq_req(head_inst, s)
                 if is_load:
@@ -213,10 +263,9 @@ class DispatchCL(Component):
                     iq_req.sq_idx = sq_idx
                 s.iq_dispatch(iq_req)
 
-                # Buffer pop for @update_ff.
                 s.pending_fifo_pops[tid] += 1
 
-            s.state_rr_tid = (start_tid + 1) % s.cfg_max_threads
+            s.next_rr_tid = (start_tid + 1) % s.cfg_max_threads  # R15: buffer via next_
 
         s.up_process = up_process
 
@@ -228,8 +277,8 @@ class DispatchCL(Component):
         @update_ff
         def up_commit():
             if s.reset:
-                s.state_fifos = [[] for _ in range(s.cfg_max_threads)]
-                s.state_fsm = [FSM_RUNNING] * s.cfg_max_threads
+                s.state_fifos = _make_state_fifos()
+                s.state_fsm = _make_state_fsm()
                 s.state_squash_boundary = [0] * s.cfg_max_threads
                 s.pending_rename_req = None
                 s.pending_squash_seqnum = [0] * s.cfg_max_threads
@@ -237,25 +286,50 @@ class DispatchCL(Component):
                 s.pending_fifo_filter = [0] * s.cfg_max_threads
                 s.pending_fsm_next = [None] * s.cfg_max_threads
                 s.state_rr_tid = 0
+                s.pending_rename_entries_count = 0
+                s.pending_rename_entries = [None] * s.cfg_rename_width
+                s.pending_rename_entries_tid = [0] * s.cfg_rename_width
+                s.next_rr_tid = 0
+                s.next_dispatch_view = [None] * (s.cfg_max_threads * s.cfg_rename_width)
+                s.next_dispatch_view_counts = [0] * s.cfg_max_threads
             else:
+                # ---- 1. Commit pending rename entries → state_fifos (R24: += instead of .append) ----
+                for pi in range(s.cfg_rename_width):
+                    if pi >= s.pending_rename_entries_count:
+                        break
+                    tid = s.pending_rename_entries_tid[pi]
+                    s.state_fifos[tid] += [s.pending_rename_entries[pi]]
+                s.pending_rename_entries_count = 0
+
                 for tid in range(s.cfg_max_threads):
-                    # ---- 1. Apply pops ----
+                    # ---- 2. Apply filter: remove squashed entries (R24: += instead of .append) ----
+                    boundary = s.pending_fifo_filter[tid]
+                    if boundary > 0:
+                        filtered = []
+                        for si in range(s.cfg_rename_width):
+                            if si >= len(s.state_fifos[tid]):
+                                break
+                            entry = s.state_fifos[tid][si]
+                            if entry.get("seqnum", 0) <= boundary:
+                                filtered += [entry]
+                        s.state_fifos[tid] = filtered
+                        s.state_squash_boundary[tid] = boundary
+                        s.pending_fifo_filter[tid] = 0
+
+                    # ---- 3. Apply pops ----
                     pop_count = s.pending_fifo_pops[tid]
                     if pop_count > 0:
                         s.state_fifos[tid] = s.state_fifos[tid][pop_count:]
                         s.pending_fifo_pops[tid] = 0
 
-                    # ---- 2. Commit filter boundary ----
-                    boundary = s.pending_fifo_filter[tid]
-                    if boundary > 0:
-                        s.state_squash_boundary[tid] = boundary
-                        s.pending_fifo_filter[tid] = 0
-
-                    # ---- 3. Commit FSM transitions ----
+                    # ---- 4. Commit FSM transitions ----
                     next_fsm = s.pending_fsm_next[tid]
                     if next_fsm is not None:
                         s.state_fsm[tid] = next_fsm
                         s.pending_fsm_next[tid] = None
+
+                # ---- 5. Commit next_rr_tid (R15 fix) ----
+                s.state_rr_tid = s.next_rr_tid
 
         s.up_commit = up_commit
 

@@ -152,6 +152,8 @@ class SQStoreCL(Component):
         # register is for status reporting and retry-loop tracking only — it
         # does NOT gate the writeback engine (the rdy() check is the gate).
         s.state_isStoreBlocked = [False] * s.cfg_max_threads
+        # R15: pending buffer for @update_once → @update_ff commit
+        s.pending_isStoreBlocked = [None] * s.cfg_max_threads
 
         # next_* staging for writeback_stores (committed in @update_ff next cycle).
         # At each @update_ff, next_* is reset to state_*; writeback_stores
@@ -187,8 +189,8 @@ class SQStoreCL(Component):
         # ensuring the mark's has_stale_translation write is visible for a
         # full tick before the scan reads it.
         s.pending_stale_scan = [False] * s.cfg_max_threads
-        s.stale_scan_stage1 = [False] * s.cfg_max_threads
-        s.stale_scan_enable = [False] * s.cfg_max_threads
+        s.state_stale_scan_stage1 = [False] * s.cfg_max_threads
+        s.state_stale_scan_enable = [False] * s.cfg_max_threads
 
         # G4: clear_reservation pending (Spec §3.7, ADR 0021 C4)
         s.pending_clear_reservation = False
@@ -928,9 +930,9 @@ class SQStoreCL(Component):
                 # CBOs write to D-Cache with cbo_type (ADR 0018).
                 if not entry["is_all_zeros"]:
                     if not s.dcache_store_pa_req.rdy():
-                        s.state_isStoreBlocked[tid] = True
+                        s.pending_isStoreBlocked[tid] = True  # R15: buffer via pending
                         break  # retry next cycle, don't advance WBIt
-                    s.state_isStoreBlocked[tid] = False
+                    s.pending_isStoreBlocked[tid] = False  # R15: buffer via pending
                     cbo_type_val = entry["cbo_type"]
                     pa_val = entry["phys_addr"]
                     sz_val = entry["size"]
@@ -942,7 +944,7 @@ class SQStoreCL(Component):
                         pa_val, sz_val, sd_val, cbo_type_val, tag_val
                     )
                 else:
-                    s.state_isStoreBlocked[tid] = False
+                    s.pending_isStoreBlocked[tid] = False  # R15
                 entry["committed"] = True
                 # ADR 0023 (G6): completed is now set by the
                 # store_complete handler (D-Cache ack time), not here
@@ -1007,7 +1009,7 @@ class SQStoreCL(Component):
                 entry = s.state_sq[idx]
                 if (entry["valid"] and entry["has_stale_translation"]
                         and not entry["stale_retranslate_in_flight"]
-                        and s.stale_scan_enable[entry["tid"]]):
+                        and s.state_stale_scan_enable[entry["tid"]]):
                     s.translate_req(idx, entry["vaddr"], entry["tid"])
                     entry["stale_retranslate_in_flight"] = True
 
@@ -1077,6 +1079,7 @@ class SQStoreCL(Component):
                 s.state_storeWBIt = [0] * s.cfg_max_threads
                 # M5 (ADR 0024 Decision 4): reset blocked-store status
                 s.state_isStoreBlocked = [False] * s.cfg_max_threads
+                s.pending_isStoreBlocked = [None] * s.cfg_max_threads  # R15
                 s.next_storeInFlight = [False] * s.cfg_max_threads
                 s.next_storeWBIt = [0] * s.cfg_max_threads
                 s.next_storesToWB = [0] * s.cfg_max_threads
@@ -1090,8 +1093,8 @@ class SQStoreCL(Component):
                 # C3: reset TLBI stale re-translation pending state
                 s.pending_tlbi_inv = [False] * s.cfg_max_threads
                 s.pending_stale_scan = [False] * s.cfg_max_threads
-                s.stale_scan_stage1 = [False] * s.cfg_max_threads
-                s.stale_scan_enable = [False] * s.cfg_max_threads
+                s.state_stale_scan_stage1 = [False] * s.cfg_max_threads
+                s.state_stale_scan_enable = [False] * s.cfg_max_threads
                 # G4: reset clear_reservation pending state
                 s.pending_clear_reservation = False
                 s.pending_clear_reservation_tid = 0
@@ -1115,7 +1118,13 @@ class SQStoreCL(Component):
                 s.pending_forward_result_data = 0
                 s.pending_forward_result_partial = False
                 s.pending_forward_result_stalling_seq = 0
+                s.pending_squash_entries = []  # R17: reset squash entries
             else:
+                # R15: commit pending_isStoreBlocked → state
+                for tid in range(s.cfg_max_threads):
+                    if s.pending_isStoreBlocked[tid] is not None:
+                        s.state_isStoreBlocked[tid] = s.pending_isStoreBlocked[tid]
+                        s.pending_isStoreBlocked[tid] = None
                 # Step 1: Commit next_* from previous cycle's writeback_stores
                 # (Spec §3.5 — next_* staging committed at clock edge).
                 for tid in range(s.cfg_max_threads):
@@ -1124,8 +1133,8 @@ class SQStoreCL(Component):
                     s.state_storesToWB[tid] = s.next_storesToWB[tid]
                 # C3: shift scan-enable register (2-tick delay from mark to scan)
                 for tid in range(s.cfg_max_threads):
-                    s.stale_scan_enable[tid] = s.stale_scan_stage1[tid]
-                    s.stale_scan_stage1[tid] = s.pending_stale_scan[tid]
+                    s.state_stale_scan_enable[tid] = s.state_stale_scan_stage1[tid]
+                    s.state_stale_scan_stage1[tid] = s.pending_stale_scan[tid]
                     s.pending_stale_scan[tid] = False
                 # ADR 0024 D3 (C3): shift executed_seen_1/2 register (2-cycle
                 # grace window for dependents_broadcast).  After an SQ entry has
@@ -1143,9 +1152,18 @@ class SQStoreCL(Component):
                     entry["executed_seen_2"] = old_seen_1
                     entry["executed_seen_1"] = new_seen_1
                     if (new_seen_1 and old_seen_1
-                            and not entry["dependents_broadcast"]
-                            and not any(entry["dependents"])):
-                        entry["dependents_broadcast"] = True
+                            and not entry["dependents_broadcast"]):
+                        # R_FV08: explicit loop instead of any()
+                        # R_FV02: use cfg_lq_size (compile-time constant bound)
+                        _has_deps = False
+                        for _di in range(s.cfg_lq_size):
+                            if _di >= len(entry["dependents"]):
+                                break
+                            if entry["dependents"][_di]:
+                                _has_deps = True
+                                break
+                        if not _has_deps:
+                            entry["dependents_broadcast"] = True
                 if s.pending_insert_processed:
                     tid = s.pending_insert_tid
                     s.state_store_tail[tid] = s.pending_insert_tail
@@ -1195,7 +1213,12 @@ class SQStoreCL(Component):
                     s.pending_store_inflight_clear = False
                 # LSQP-2: process squash entries — parent queues indices,
                 # @update_ff invalidates + cleans up stale state.
-                for idx in s.pending_squash_entries:
+                # R23/R_FV02: use range(cfg_sq_size) with break guard
+                n_squash = len(s.pending_squash_entries)
+                for si in range(s.cfg_sq_size):
+                    if si >= n_squash:
+                        break
+                    idx = s.pending_squash_entries[si]
                     if idx < s.cfg_sq_size and s.state_sq[idx]["valid"]:
                         e = s.state_sq[idx]
                         e["valid"] = False
@@ -1208,77 +1231,38 @@ class SQStoreCL(Component):
                     s.state_reservation_valid[s.pending_clear_reservation_tid] = False
                     s.pending_clear_reservation = False
 
-        s.up_clear = up_clear
-
-        # Layer 5: @update_ff — batch-pop completed SQ head (Spec §3.11, ADR 0021 C7)
-        # Triggered by pending_store_complete (set by store_complete CalleeIfcCL when
-        # D-Cache acknowledges a store).  Pops up to WritebackWidth consecutive
-        # completed=1 entries from SQ head per cycle.
-        # storeInFlight is cleared separately by up_clear (via
-        # pending_store_inflight_clear) to avoid two @update_ff blocks racing
-        # on state_storeInFlight.
-        # Replaces the prior retire_store CalleeIfcCL single-step advance.
-        @update_ff
-        def up_ff_store_complete():
-            if s.reset:
-                s.pending_store_complete = False
-                s.pending_store_complete_tid = 0
-            else:
+                # R14 merge: store-complete batch-pop (was up_ff_store_complete)
                 if s.pending_store_complete:
                     tid = s.pending_store_complete_tid
-                    # Batch-pop consecutive completed SQ head entries
-                    # (WritebackWidth/cycle).  This replaces the prior
-                    # retire_store CalleeIfcCL single-step advance
-                    # (ADR 0021 C7 — retire_store is ELIMINATED).
-                    # C5: When cfg_done_notify_gate is True, defer popping a
-                    # completed entry until done_notified=True (set by the
-                    # parent's up_once_fu_or_lsq_done scan).  This ensures the
-                    # scan fires fu_or_lsq_done_idx before the entry is popped
-                    # (since @update_ff runs before @update_once, the pop would
-                    # otherwise race the scan).  When False (sub-block tests),
-                    # behavior is unchanged.
                     popped = 0
-                    while (s.state_store_count[tid] > 0
-                           and popped < s.cfg_writeback_width
-                           and s.state_sq[s.state_store_head[tid]]["completed"]
-                           and (not s.cfg_done_notify_gate
-                                or s.state_sq[s.state_store_head[tid]]["done_notified"])):
+                    for _ in range(s.cfg_writeback_width):
+                        if s.state_store_count[tid] == 0:
+                            break
+                        if not s.state_sq[s.state_store_head[tid]]["completed"]:
+                            break
+                        if s.cfg_done_notify_gate and not s.state_sq[s.state_store_head[tid]]["done_notified"]:
+                            break
                         head_idx = s.state_store_head[tid]
-                        s.state_sq[head_idx]["valid"]     = False
+                        s.state_sq[head_idx]["valid"] = False
                         s.state_sq[head_idx]["completed"] = False
-                        # C3: clear stale translation flags on store complete
                         s.state_sq[head_idx]["has_stale_translation"] = False
                         s.state_sq[head_idx]["stale_retranslate_in_flight"] = False
-                        s.state_store_head[tid]  = (head_idx + 1) % s.cfg_sq_per_thread
+                        s.state_store_head[tid] = (head_idx + 1) % s.cfg_sq_per_thread
                         s.state_store_count[tid] -= 1
                         popped += 1
-                        # storeWBIt wraps to "end()" when the SQ empties
-                        # (C++ lsq_unit.cc:910)
                         if s.state_store_count[tid] == 0:
                             s.state_storeWBIt[tid] = s.state_store_tail[tid]
-                    # C5: Only clear pending_store_complete if we made progress
-                    # (popped > 0) OR the head is not completed (no more work).
-                    # When the gate is on and the head is completed but not yet
-                    # done_notified, keep the flag so up_ff_store_complete retries
-                    # next cycle (after the scan sets done_notified=True).  When
-                    # the gate is off, the while loop always pops any completed
-                    # head, so popped > 0 whenever the head is completed — this
-                    # conditional reduces to "always clear" (matching original).
                     if (popped > 0
                             or s.state_store_count[tid] == 0
                             or not s.state_sq[s.state_store_head[tid]]["completed"]):
                         s.pending_store_complete = False
 
-        s.up_ff_store_complete = up_ff_store_complete
+        s.up_clear = up_clear
 
-        # Constraint note: up_clear and up_ff_store_complete are both
-        # @update_ff blocks.  Their order within a component is undefined,
-        # but they are DECOUPLED via separate pending flags
-        # (pending_store_inflight_clear for up_clear, pending_store_complete
-        # for up_ff_store_complete), so no ordering constraint is needed.
-        # PyMTL3's add_constraints does not reliably order @update_ff blocks
-        # within a single component, so the two-flag decoupling is the
-        # correct design.
+        # R14 fix: up_ff_store_complete merged into up_clear's else branch.
+        # Previously separate @update_ff blocks had undefined ordering;
+        # single @update_ff guarantees sequential execution, eliminating the
+        # need for decoupled pending flags.
 
     def line_trace(s):
         return "SQStoreCL"

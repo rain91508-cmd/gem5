@@ -146,6 +146,8 @@ class LQCoreCL(Component):
         s.state_violation_valid = [False] * s.cfg_max_threads
         # GAP-R3-3: ignored-responses stat counter (C++ stats.ignoredResponses)
         s.state_ignored_responses = [0] * s.cfg_max_threads
+        # R15: pending buffer for @update_once → @update_ff commit
+        s.pending_ignored_responses_inc = [0] * s.cfg_max_threads
         s.state_violator_store_seq = [0] * s.cfg_max_threads
         s.state_violator_store_pc = [0] * s.cfg_max_threads
         s.state_violator_load_seq = [0] * s.cfg_max_threads
@@ -187,8 +189,20 @@ class LQCoreCL(Component):
         s.pending_violation_commit_load_seq = 0
         s.pending_violation_commit_load_pc = 0
 
-        # GAP-R3-4: dcache_resp FIFO — list of {tag, data, fault} dicts
-        s.pending_dcache_resp_fifo = []  # list of dicts
+        # GAP-R3-4: dcache_resp FIFO — pre-allocated ring buffer (R24/R_FV03 fix)
+        # CalleeIfcCL → pending_push; @update_ff commits to state_fifo_*
+        s.pending_dcache_resp_push = False
+        s.pending_dcache_resp_push_tag = 0
+        s.pending_dcache_resp_push_data = 0
+        s.pending_dcache_resp_push_fault = 0
+        s.state_dcache_resp_fifo_data = [None] * s.cfg_ResponseBufferDepth
+        s.state_dcache_resp_fifo_head = 0
+        s.state_dcache_resp_fifo_tail = 0
+        s.state_dcache_resp_fifo_count = 0
+        # R15: pending_next for drain — @update_once buffers, @update_ff commits
+        s.pending_fifo_drain = False
+        s.pending_next_fifo_head = 0
+        s.pending_next_fifo_count = 0
         # Backward-compat: these fields track the CURRENTLY PROCESSED entry
         s.pending_dcache_resp = False
         s.pending_dcache_resp_tag = 0
@@ -321,26 +335,29 @@ class LQCoreCL(Component):
             return method
         s.violation_ack = CalleeIfcCL(method=_violation_ack_method(), rdy=lambda: True)
 
-        # Layer 1: dcache_resp CalleeIfcCL — GAP-R3-4: FIFO-based buffering
-        def _dcache_resp_method():
-            def method(tag, data, fault):
-                s.pending_dcache_resp_fifo.append({
-                    "tag": tag, "data": data, "fault": fault
-                })
-                if not s.pending_dcache_resp:
-                    # Pop to active processing slot
-                    entry = s.pending_dcache_resp_fifo.pop(0)
-                    s.pending_dcache_resp = True
-                    s.pending_dcache_resp_tag = entry["tag"]
-                    s.pending_dcache_resp_data = entry["data"]
-                    s.pending_dcache_resp_fault = entry["fault"]
-                    s.pending_dcache_resp_processed = False
-            return method
+        # Layer 1: dcache_resp CalleeIfcCL — buffer to pending_push (R15/R19/R24 fix)
+        def _dcache_resp(tag, data, fault):
+            s.pending_dcache_resp_push = True
+            s.pending_dcache_resp_push_tag = tag
+            s.pending_dcache_resp_push_data = data
+            s.pending_dcache_resp_push_fault = fault
+
+        def _dcache_resp_rdy():
+            # R20: guard checks push slot + pending slot + ring buffer availability
+            # Must reference all pending_* fields the method writes to
+            if s.pending_dcache_resp_push:
+                return False
+            # Reference push data fields (always cleared together with push flag)
+            _ = (s.pending_dcache_resp_push_tag, s.pending_dcache_resp_push_data,
+                 s.pending_dcache_resp_push_fault)
+            occupied = 1  # for the push itself
+            if s.pending_dcache_resp:
+                occupied += 1
+            return s.state_dcache_resp_fifo_count + occupied <= s.cfg_ResponseBufferDepth
+
         s.dcache_resp = CalleeIfcCL(
-            method=_dcache_resp_method(),
-            rdy=lambda: len(s.pending_dcache_resp_fifo) < s.cfg_ResponseBufferDepth
-                           if not s.pending_dcache_resp else
-                           len(s.pending_dcache_resp_fifo) + 1 < s.cfg_ResponseBufferDepth
+            method=_dcache_resp,
+            rdy=_dcache_resp_rdy,
         )
 
         # Layer 1: snoop_inv CalleeIfcCL — D-Cache snoop invalidation
@@ -565,6 +582,20 @@ class LQCoreCL(Component):
                     s.pending_violation_detected = False
                 s.pending_violation_processed = True
 
+            # Drain next entry from FIFO into pending slot
+            # R15: buffer head/count changes to pending_next, commit in @update_ff
+            if not s.pending_dcache_resp and s.state_dcache_resp_fifo_count > 0:
+                head = s.state_dcache_resp_fifo_head
+                entry = s.state_dcache_resp_fifo_data[head]
+                s.pending_next_fifo_head = (head + 1) % s.cfg_ResponseBufferDepth
+                s.pending_next_fifo_count = s.state_dcache_resp_fifo_count - 1
+                s.pending_fifo_drain = True
+                s.pending_dcache_resp = True
+                s.pending_dcache_resp_tag = entry["tag"]
+                s.pending_dcache_resp_data = entry["data"]
+                s.pending_dcache_resp_fault = entry["fault"]
+                s.pending_dcache_resp_processed = False
+
             # Process dcache_resp — load data returned
             if s.pending_dcache_resp and not s.pending_dcache_resp_processed:
                 tag = s.pending_dcache_resp_tag
@@ -707,7 +738,7 @@ class LQCoreCL(Component):
                     tid = tag & idx_mask
                     if tid < s.cfg_lq_size * s.cfg_max_threads:
                         dtid = tid // s.cfg_lq_per_thread
-                        s.state_ignored_responses[dtid] += 1
+                        s.pending_ignored_responses_inc[dtid] += 1  # R15: buffer via pending
                     s.pending_dcache_resp_processed = True
 
             # Process snoop_inv — ADR 0021 (C4) Snoop ReExec (Spec §3.7).
@@ -1066,6 +1097,7 @@ class LQCoreCL(Component):
                 s.pending_violation_commit_load_pc = 0
                 s.state_violation_valid = [False] * s.cfg_max_threads
                 s.state_ignored_responses = [0] * s.cfg_max_threads  # GAP-R3-3
+                s.pending_ignored_responses_inc = [0] * s.cfg_max_threads  # R15
                 s.state_violator_store_seq = [0] * s.cfg_max_threads
                 s.state_violator_store_pc = [0] * s.cfg_max_threads
                 s.state_violator_load_seq = [0] * s.cfg_max_threads
@@ -1079,6 +1111,10 @@ class LQCoreCL(Component):
                 s.pending_dcache_resp_tag = 0
                 s.pending_dcache_resp_data = 0
                 s.pending_dcache_resp_fault = 0
+                s.pending_dcache_resp_push = False
+                s.pending_dcache_resp_push_tag = 0
+                s.pending_dcache_resp_push_data = 0
+                s.pending_dcache_resp_push_fault = 0
                 s.pending_snoop = False
                 s.pending_snoop_addr = 0
                 s.pending_snoop_is_resp = False
@@ -1101,6 +1137,14 @@ class LQCoreCL(Component):
                 s.pending_dcache_resp_processed = False
                 s.pending_insert_tail = 0
                 s.pending_insert_count = 0
+                s.state_dcache_resp_fifo_data = [None] * s.cfg_ResponseBufferDepth
+                s.state_dcache_resp_fifo_head = 0
+                s.state_dcache_resp_fifo_tail = 0
+                s.state_dcache_resp_fifo_count = 0
+                s.pending_fifo_drain = False
+                s.pending_next_fifo_head = 0
+                s.pending_next_fifo_count = 0
+                s.pending_squash_entries = []  # R17: reset squash entries
                 s.pending_violation_detected = False
                 s.pending_violation_seqnum = 0
             else:
@@ -1133,23 +1177,36 @@ class LQCoreCL(Component):
                     s.state_violator_load_seq[atid] = 0
                     s.state_violator_load_pc[atid] = 0
                     s.pending_violation_ack = False
+                # R15/R19 fix: commit pending_push → state ring buffer
+                if s.pending_dcache_resp_push:
+                    tail = s.state_dcache_resp_fifo_tail
+                    s.state_dcache_resp_fifo_data[tail] = {
+                        "tag": s.pending_dcache_resp_push_tag,
+                        "data": s.pending_dcache_resp_push_data,
+                        "fault": s.pending_dcache_resp_push_fault,
+                    }
+                    s.state_dcache_resp_fifo_tail = (tail + 1) % s.cfg_ResponseBufferDepth
+                    s.state_dcache_resp_fifo_count += 1
+                    s.pending_dcache_resp_push = False
+                # R15: commit pending_next drain → state ring buffer
+                if s.pending_fifo_drain:
+                    s.state_dcache_resp_fifo_head = s.pending_next_fifo_head
+                    s.state_dcache_resp_fifo_count = s.pending_next_fifo_count
+                    s.pending_fifo_drain = False
                 if s.pending_dcache_resp_processed:
                     s.pending_dcache_resp = False
                     s.pending_dcache_resp_processed = False
-                    # GAP-R3-4: drain next entry from FIFO to processing slot
-                    if s.pending_dcache_resp_fifo:
-                        entry = s.pending_dcache_resp_fifo.pop(0)
-                        s.pending_dcache_resp = True
-                        s.pending_dcache_resp_tag = entry["tag"]
-                        s.pending_dcache_resp_data = entry["data"]
-                        s.pending_dcache_resp_fault = entry["fault"]
-                        s.pending_dcache_resp_processed = False
                 if s.pending_snoop_processed:
                     s.pending_snoop = False
                     s.pending_snoop_processed = False
                 # LSQP-2: process squash entries — parent queues indices,
                 # @update_ff invalidates + cleans up stale state.
-                for idx in s.pending_squash_entries:
+                # R23/R_FV02: use range(cfg_lq_size) with break guard
+                n_squash = len(s.pending_squash_entries)
+                for si in range(s.cfg_lq_size):
+                    if si >= n_squash:
+                        break
+                    idx = s.pending_squash_entries[si]
                     if idx < s.cfg_lq_size and s.state_lq[idx]["valid"]:
                         e = s.state_lq[idx]
                         e["valid"] = False
@@ -1157,13 +1214,21 @@ class LQCoreCL(Component):
                         e["stalled"] = False
                         e["stalling_store_seq"] = 0
                 s.pending_squash_entries.clear()
+                # R15: commit pending_ignored_responses → state
+                for i in range(s.cfg_max_threads):
+                    s.state_ignored_responses[i] += s.pending_ignored_responses_inc[i]
+                    s.pending_ignored_responses_inc[i] = 0
                 # C2: commit_loads — pop LQ head entries with seqnum <= youngest
+                # R_FV01: for-range with bounded iterations (max per-thread LQ size)
                 for cl_tid in range(s.cfg_max_threads):
                     if s.pending_commit_load[cl_tid]:
                         cl_seq = s.pending_commit_load_seqnum[cl_tid]
                         cl_base = cl_tid * s.cfg_lq_per_thread
                         cl_popped = 0
-                        while s.state_lq_count[cl_tid] > 0:
+                        # R_FV02: cfg_lq_size is a raw cfg_ param (NOT derived like cfg_lq_per_thread)
+                        for _ in range(s.cfg_lq_size):
+                            if s.state_lq_count[cl_tid] == 0:
+                                break
                             cl_idx = cl_base + s.state_lq_head[cl_tid]
                             entry = s.state_lq[cl_idx]
                             if not entry["valid"] or entry["seqnum"] > cl_seq:

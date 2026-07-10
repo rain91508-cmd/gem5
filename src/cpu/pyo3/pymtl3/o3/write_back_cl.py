@@ -71,11 +71,21 @@ class WriteBackCL(Component):
         # -------------------------------------------------------------------
         # Persistent state — only @update_ff writes (WB-NEW-1 fix).
         # -------------------------------------------------------------------
+        # cl_check: const_func
         def _empty_bundle():
             return FUCompleteBundle()
 
-        s.state_completion_buf = [_empty_bundle() for _ in range(s.cfg_max_width)]
+        # R_FV08: create unique instances via explicit loop, not comprehension
+        # cl_check: const_func
+        def _make_completion_buf():
+            buf = [None] * s.cfg_max_width
+            for i in range(s.cfg_max_width):
+                buf[i] = FUCompleteBundle()
+            return buf
+
+        s.state_completion_buf = _make_completion_buf()
         s.state_completion_processed = [False] * s.cfg_max_width
+        s.pending_completion_processed = [False] * s.cfg_max_width
         s.state_next_slot = 0
 
         # In-flight tracking + squash boundary (only @update_ff writes).
@@ -96,9 +106,9 @@ class WriteBackCL(Component):
         # CallerIfcCL outputs
         # -------------------------------------------------------------------
         s.rf_write = [
-            [CallerIfcCL() for _ in range(s.cfg_write_ports_per_class[cls])]
-            for cls in range(s.cfg_num_reg_classes)
-        ]
+                [CallerIfcCL() for _ in range(s.cfg_write_ports_per_class[cls])]
+                for cls in range(s.cfg_num_reg_classes)
+            ]
         s.sb_setReg = CallerIfcCL()
         s.wb_wake_destreg = CallerIfcCL()
         s.wb_csr_write = CallerIfcCL()
@@ -206,7 +216,8 @@ class WriteBackCL(Component):
                 bundle = s.state_completion_buf[slot]
                 if not bundle.valid:
                     continue
-                if s.state_completion_processed[slot]:
+                # R15: check both committed + pending processed flags
+                if s.state_completion_processed[slot] or s.pending_completion_processed[slot]:
                     continue
 
                 # Squash check at completion (pop-time).
@@ -231,7 +242,10 @@ class WriteBackCL(Component):
                         list(bundle.wbinfo.dest_phys_reg[:bundle.dest_count]),
                         bundle.decr_wb_outstanding,
                     )
-                    for d in range(bundle.dest_count):
+                    # R_FV02: use cfg_max_dest_regs (compile-time constant)
+                    for d in range(s.cfg_max_dest_regs):
+                        if d >= bundle.dest_count:
+                            break
                         phys_reg = bundle.wbinfo.dest_phys_reg[d]
                         s.sb_setReg(phys_reg)
                         cls = s._class_of_phys_reg(phys_reg)
@@ -264,7 +278,8 @@ class WriteBackCL(Component):
                         bundle.actual_target, bundle.eff_addr,
                     )
 
-                s.state_completion_processed[slot] = True
+                # R15: buffer to pending → committed by @update_ff
+                s.pending_completion_processed[slot] = True
                 processed_count += 1
 
         s.up_process = up_process
@@ -276,8 +291,9 @@ class WriteBackCL(Component):
         @update_ff
         def up_clear():
             if s.reset:
-                s.state_completion_buf = [_empty_bundle() for _ in range(s.cfg_max_width)]
+                s.state_completion_buf = _make_completion_buf()
                 s.state_completion_processed = [False] * s.cfg_max_width
+                s.pending_completion_processed = [False] * s.cfg_max_width
                 s.state_next_slot = 0
                 s.state_in_flight_count = [0] * s.cfg_max_threads
                 s.state_squash_boundary = [0] * s.cfg_max_threads
@@ -287,7 +303,12 @@ class WriteBackCL(Component):
                 s.pending_squash_boundary = [0] * s.cfg_max_threads
             else:
                 # ---- 1. Apply pending inserts → state_completion_buf ----
-                for bundle in s.pending_completion_inserts:
+                # R_FV02: use cfg_max_width bound (compile-time constant), not len()
+                n_inserts = len(s.pending_completion_inserts)
+                for pi in range(s.cfg_max_width):
+                    if pi >= n_inserts:
+                        break
+                    bundle = s.pending_completion_inserts[pi]
                     slot = s.state_next_slot
                     for offset in range(s.cfg_max_width):
                         idx = (slot + offset) % s.cfg_max_width
@@ -297,16 +318,16 @@ class WriteBackCL(Component):
                             s.state_next_slot = (idx + 1) % s.cfg_max_width
                             break
                     else:
-                        # WB-NEW-6: all full — drop silently (defensive).
-                        # Normal operation never reaches here: FUPool is
-                        # gated by IQ wbOutstanding; LSQ is gated by
-                        # lsq_execute_resp.rdy(). Dropping is safe —
-                        # the completion will be re-sent by the producer
-                        # or is already a squashed bypass (no re-send).
-                        pass
+                        pass  # WB-NEW-6: drop silently (defensive)
                 s.pending_completion_inserts.clear()
 
-                # ---- 2. Clear processed slots ----
+                # ---- 2. Commit pending processed → state ----
+                for slot in range(s.cfg_max_width):
+                    if s.pending_completion_processed[slot]:
+                        s.state_completion_processed[slot] = True
+                        s.pending_completion_processed[slot] = False
+
+                # ---- 3. Clear processed slots ----
                 for slot in range(s.cfg_max_width):
                     if s.state_completion_processed[slot]:
                         s.state_completion_buf[slot] = _empty_bundle()

@@ -219,8 +219,8 @@ class ScoreboardCL(Component):
             s.pending_sb_reset = True
 
         def _sb_reset_rdy():
-            # Always ready to accept a reset pulse.
-            return True
+            # R20: guard against overwriting pending_sb_reset
+            return not s.pending_sb_reset
 
         s.sb_reset = CalleeIfcCL(method=_sb_reset_method, rdy=_sb_reset_rdy)
 

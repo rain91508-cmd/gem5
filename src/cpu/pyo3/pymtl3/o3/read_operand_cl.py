@@ -241,7 +241,10 @@ class ReadOperandCL(Component):
             # (§3.2) and predicate (§3.3) per §3.4 ordering.
             if entry["fu_idx"] == P.NoNeedFU:
                 wbinfo = WBInfo()
-                for d in range(dest_count):
+                # R_FV02: use cfg_max_dest_regs (compile-time constant)
+                for d in range(s.cfg_max_dest_regs):
+                    if d >= dest_count:
+                        break
                     if hasattr(inst, "phys_dest_reg"):
                         lst = inst.phys_dest_reg
                         if d < len(lst):
@@ -278,8 +281,11 @@ class ReadOperandCL(Component):
 
             # ADR 0025: extract WBInfo at dispatch time
             # D1: read phys_dest_reg[] from Instruction object (set by Rename)
+            # R_FV02: use cfg_max_dest_regs (compile-time constant)
             wbinfo = WBInfo()
-            for d in range(dest_count):
+            for d in range(s.cfg_max_dest_regs):
+                if d >= dest_count:
+                    break
                 if hasattr(inst, "phys_dest_reg"):
                     lst = inst.phys_dest_reg
                     if d < len(lst):
@@ -350,31 +356,82 @@ class ReadOperandCL(Component):
             entry["processed"] = True
 
         # -------------------------------------------------------------------
-        # Branch on RF_READ_LATENCY: 0 = combinational; 1 = registered read
-        # with operand_buf staging latch (Spec §2.2, §4.2).
+        # Latency-mode variables (always defined; used only in latency=1).
+        # R_FV12: const_func helper for operand_buf initialization.
         # -------------------------------------------------------------------
-        if s.cfg_rf_read_latency == 0:
-            # RF_READ_LATENCY=0: combinational path (handoff same tick as fromIQ)
-            @update_once
-            def up_process():
+        # cl_check: const_func
+        def _make_operand_buf():
+            result = [None] * s.cfg_max_width
+            for slot in range(s.cfg_max_width):
+                result[slot] = {
+                    "valid": False,
+                    "inst": None,
+                    "fu_idx": 0,
+                    "squashed": False,
+                    "inst_list_idx": 0,
+                    "processed": False,
+                }
+            return result
+
+        s.next_operand_buf = _make_operand_buf()
+        s.state_operand_buf = _make_operand_buf()
+        s.state_operand_buf_valid = [False] * s.cfg_max_width
+
+        # -------------------------------------------------------------------
+        # @update_once: up_latch — Stage 1 for latency=1 mode.
+        # Latches pending_fromIQ → next_operand_buf (no-op in latency=0).
+        # -------------------------------------------------------------------
+        @update_once
+        def up_latch():
+            if s.cfg_rf_read_latency == 0:
+                return
+            for slot in range(s.cfg_max_width):
+                entry = s.pending_fromIQ[slot]
+                if not entry["valid"] or entry["processed"]:
+                    continue
+                inst = entry["inst"]
+                if inst is None:
+                    entry["processed"] = True
+                    continue
+                tid = getattr(inst, "tid", 0)
+                if (
+                    0 <= tid < s.cfg_max_threads
+                    and s.state_ic_drain[tid]
+                ):
+                    continue
+                nb = s.next_operand_buf[slot]
+                nb["valid"] = True
+                nb["inst"] = inst
+                nb["fu_idx"] = entry["fu_idx"]
+                nb["squashed"] = entry["squashed"]
+                nb["inst_list_idx"] = entry["inst_list_idx"]
+                nb["processed"] = False
+                entry["processed"] = True
+
+        s.up_latch = up_latch
+
+        # -------------------------------------------------------------------
+        # @update_once: up_process — handoff to FUPool/LSQ.
+        # Latency=0: reads pending_fromIQ directly (combinational).
+        # Latency=1: reads state_operand_buf (staged through pipeline).
+        # -------------------------------------------------------------------
+        @update_once
+        def up_process():
+            if s.cfg_rf_read_latency == 0:
                 for slot in range(s.cfg_max_width):
                     entry = s.pending_fromIQ[slot]
                     if not entry["valid"] or entry["processed"]:
                         continue
-
                     inst = entry["inst"]
                     if inst is None:
                         entry["processed"] = True
                         continue
-
                     seqnum = (
                         getattr(inst, "seqNum", 0)
                         if hasattr(inst, "seqNum")
                         else getattr(inst, "seqnum", 0)
                     )
                     tid = getattr(inst, "tid", 0)
-
-                    # Spec §1.6/§3.6: ic_squash check
                     if (
                         0 <= tid < s.cfg_max_threads
                         and s.pending_ic_squash_valid[tid]
@@ -382,142 +439,29 @@ class ReadOperandCL(Component):
                     ):
                         entry["processed"] = True
                         continue
-
-                    # Spec §1.6/§3.1: ic_drain check (hold in pending_fromIQ)
                     if (
                         0 <= tid < s.cfg_max_threads
                         and s.state_ic_drain[tid]
                     ):
                         continue
-
                     _do_handoff(entry)
-
-                # Layer 4 clears pending_ic_squash_* (last consumer)
-                for tid in range(s.cfg_max_threads):
-                    s.pending_ic_squash_valid[tid] = False
-
-            s.up_process = up_process
-
-            _constraints = []
-            for slot in range(cfg_max_width):
-                ifc = getattr(s, f"fromIQ_{slot}")
-                _constraints.append(M(ifc) < U(up_process))
-                _constraints.append(M(ifc.rdy) < U(up_process))
-            _constraints.append(M(s.ic_squash) < U(up_process))
-            _constraints.append(M(s.ic_squash.rdy) < U(up_process))
-            s.add_constraints(*_constraints)
-
-            @update_ff
-            def up_clear():
-                if s.reset:
-                    s.pending_fromIQ = _make_pending_fromiq()
-                    for tid in range(s.cfg_max_threads):
-                        s.pending_ic_squash_valid[tid] = False
-                        s.pending_ic_squash_boundary[tid] = 0
-                        s.pending_ic_drain_valid[tid] = False
-                        s.pending_ic_drain_flag[tid] = False
-                        s.state_ic_drain[tid] = False
-                else:
-                    for slot in range(s.cfg_max_width):
-                        if s.pending_fromIQ[slot]["processed"]:
-                            s.pending_fromIQ[slot]["valid"] = False
-                            s.pending_fromIQ[slot]["processed"] = False
-                            s.pending_fromIQ[slot]["inst"] = None
-                    for tid in range(s.cfg_max_threads):
-                        if s.pending_ic_drain_valid[tid]:
-                            s.state_ic_drain[tid] = s.pending_ic_drain_flag[tid]
-                            s.pending_ic_drain_valid[tid] = False
-
-            s.up_clear = up_clear
-
-        else:
-            # RF_READ_LATENCY=1: 2-stage pipeline with operand_buf latch
-            # (Spec §2.2, §4.2). Handoff delayed 1 cycle vs RF_READ_LATENCY=0.
-            #
-            # Stage 1 (up_latch @update_once): pending_fromIQ → next_operand_buf
-            # Stage 2 (up_commit @update_ff): next_operand_buf → state_operand_buf
-            # Stage 3 (up_process @update_once): state_operand_buf → handoff
-
-            def _make_operand_buf():
-                result = [None] * s.cfg_max_width
-                for slot in range(s.cfg_max_width):
-                    result[slot] = {
-                        "valid": False,
-                        "inst": None,
-                        "fu_idx": 0,
-                        "squashed": False,
-                        "inst_list_idx": 0,
-                        "processed": False,
-                    }
-                return result
-
-            s.next_operand_buf = _make_operand_buf()
-            s.state_operand_buf = _make_operand_buf()
-            s.state_operand_buf_valid = [False] * s.cfg_max_width
-
-            @update_once
-            def up_latch():
-                """Stage 1: Latch pending_fromIQ → next_operand_buf.
-                Checks ic_drain (hold in pending_fromIQ if drained).
-                Does NOT check ic_squash (up_process does that at handoff).
-                """
-                for slot in range(s.cfg_max_width):
-                    entry = s.pending_fromIQ[slot]
-                    if not entry["valid"] or entry["processed"]:
-                        continue
-
-                    inst = entry["inst"]
-                    if inst is None:
-                        entry["processed"] = True
-                        continue
-
-                    tid = getattr(inst, "tid", 0)
-
-                    # Spec §1.6/§3.1: ic_drain check (hold in pending_fromIQ)
-                    if (
-                        0 <= tid < s.cfg_max_threads
-                        and s.state_ic_drain[tid]
-                    ):
-                        continue
-
-                    # Latch into next_operand_buf
-                    nb = s.next_operand_buf[slot]
-                    nb["valid"] = True
-                    nb["inst"] = inst
-                    nb["fu_idx"] = entry["fu_idx"]
-                    nb["squashed"] = entry["squashed"]
-                    nb["inst_list_idx"] = entry["inst_list_idx"]
-                    nb["processed"] = False
-                    entry["processed"] = True
-
-            s.up_latch = up_latch
-
-            @update_once
-            def up_process():
-                """Stage 3: Handoff from state_operand_buf.
-                Checks ic_squash (gate handoff for squashed seqnums).
-                Calls _do_handoff for NoNeedFU/fault/predicate/routing.
-                """
+            else:
                 for slot in range(s.cfg_max_width):
                     if not s.state_operand_buf_valid[slot]:
                         continue
                     buf = s.state_operand_buf[slot]
                     if buf["processed"]:
                         continue
-
                     inst = buf["inst"]
                     if inst is None:
                         buf["processed"] = True
                         continue
-
                     seqnum = (
                         getattr(inst, "seqNum", 0)
                         if hasattr(inst, "seqNum")
                         else getattr(inst, "seqnum", 0)
                     )
                     tid = getattr(inst, "tid", 0)
-
-                    # Spec §1.6/§3.6: ic_squash check at handoff stage
                     if (
                         0 <= tid < s.cfg_max_threads
                         and s.pending_ic_squash_valid[tid]
@@ -525,80 +469,89 @@ class ReadOperandCL(Component):
                     ):
                         buf["processed"] = True
                         continue
-
                     _do_handoff(buf)
+            # Layer 4 clears pending_ic_squash_* (last consumer)
+            for tid in range(s.cfg_max_threads):
+                s.pending_ic_squash_valid[tid] = False
 
-                # Layer 4 clears pending_ic_squash_* (last consumer)
+        s.up_process = up_process
+
+        # -------------------------------------------------------------------
+        # @update_ff: up_commit — unified reset + mode-dependent state update.
+        # R17: if s.reset: at TOP LEVEL for checker visibility.
+        # Latency=0: clears processed entries, commits ic_drain.
+        # Latency=1: commits operand_buf pipeline, clears entries.
+        # -------------------------------------------------------------------
+        @update_ff
+        def up_commit():
+            if s.reset:
+                s.pending_fromIQ = _make_pending_fromiq()
+                s.pending_ic_squash_valid = [False] * s.cfg_max_threads
+                s.pending_ic_squash_boundary = [0] * s.cfg_max_threads
+                s.pending_ic_drain_valid = [False] * s.cfg_max_threads
+                s.pending_ic_drain_flag = [False] * s.cfg_max_threads
+                s.state_ic_drain = [False] * s.cfg_max_threads
+                s.next_operand_buf = _make_operand_buf()
+                s.state_operand_buf = _make_operand_buf()
+                s.state_operand_buf_valid = [False] * s.cfg_max_width
+            elif s.cfg_rf_read_latency == 0:
+                # Latency=0: clear processed entries, commit ic_drain
+                for slot in range(s.cfg_max_width):
+                    if s.pending_fromIQ[slot]["processed"]:
+                        s.pending_fromIQ[slot]["valid"] = False
+                        s.pending_fromIQ[slot]["processed"] = False
+                        s.pending_fromIQ[slot]["inst"] = None
                 for tid in range(s.cfg_max_threads):
-                    s.pending_ic_squash_valid[tid] = False
-
-            s.up_process = up_process
-
-            _constraints = []
-            for slot in range(cfg_max_width):
-                ifc = getattr(s, f"fromIQ_{slot}")
-                _constraints.append(M(ifc) < U(up_latch))
-                _constraints.append(M(ifc.rdy) < U(up_latch))
-            _constraints.append(M(s.ic_squash) < U(up_process))
-            _constraints.append(M(s.ic_squash.rdy) < U(up_process))
-            s.add_constraints(*_constraints)
-
-            @update_ff
-            def up_commit():
-                """Stage 2 (@update_ff): commit next_operand_buf →
-                state_operand_buf; clear processed pending_fromIQ and
-                state_operand_buf entries; commit ic_drain state.
-                """
-                if s.reset:
-                    s.pending_fromIQ = _make_pending_fromiq()
-                    s.next_operand_buf = _make_operand_buf()
-                    s.state_operand_buf = _make_operand_buf()
-                    s.state_operand_buf_valid = [False] * s.cfg_max_width
-                    for tid in range(s.cfg_max_threads):
-                        s.pending_ic_squash_valid[tid] = False
-                        s.pending_ic_squash_boundary[tid] = 0
+                    if s.pending_ic_drain_valid[tid]:
+                        s.state_ic_drain[tid] = s.pending_ic_drain_flag[tid]
                         s.pending_ic_drain_valid[tid] = False
-                        s.pending_ic_drain_flag[tid] = False
-                        s.state_ic_drain[tid] = False
-                else:
-                    # Commit next_operand_buf → state_operand_buf
-                    for slot in range(s.cfg_max_width):
-                        nb = s.next_operand_buf[slot]
-                        if nb["valid"]:
-                            sb = s.state_operand_buf[slot]
-                            sb["valid"] = True
-                            sb["inst"] = nb["inst"]
-                            sb["fu_idx"] = nb["fu_idx"]
-                            sb["squashed"] = nb["squashed"]
-                            sb["inst_list_idx"] = nb["inst_list_idx"]
-                            sb["processed"] = False
-                            s.state_operand_buf_valid[slot] = True
-                            # Clear next_operand_buf slot
-                            nb["valid"] = False
-                            nb["inst"] = None
+            else:
+                # Latency=1: commit next_operand_buf → state_operand_buf
+                for slot in range(s.cfg_max_width):
+                    nb = s.next_operand_buf[slot]
+                    if nb["valid"]:
+                        sb = s.state_operand_buf[slot]
+                        sb["valid"] = True
+                        sb["inst"] = nb["inst"]
+                        sb["fu_idx"] = nb["fu_idx"]
+                        sb["squashed"] = nb["squashed"]
+                        sb["inst_list_idx"] = nb["inst_list_idx"]
+                        sb["processed"] = False
+                        s.state_operand_buf_valid[slot] = True
+                        nb["valid"] = False
+                        nb["inst"] = None
+                # Clear processed pending_fromIQ entries
+                for slot in range(s.cfg_max_width):
+                    if s.pending_fromIQ[slot]["processed"]:
+                        s.pending_fromIQ[slot]["valid"] = False
+                        s.pending_fromIQ[slot]["processed"] = False
+                        s.pending_fromIQ[slot]["inst"] = None
+                # Clear processed state_operand_buf entries
+                for slot in range(s.cfg_max_width):
+                    if s.state_operand_buf[slot]["processed"]:
+                        s.state_operand_buf[slot]["valid"] = False
+                        s.state_operand_buf[slot]["processed"] = False
+                        s.state_operand_buf[slot]["inst"] = None
+                        s.state_operand_buf_valid[slot] = False
+                # Commit ic_drain → state_ic_drain
+                for tid in range(s.cfg_max_threads):
+                    if s.pending_ic_drain_valid[tid]:
+                        s.state_ic_drain[tid] = s.pending_ic_drain_flag[tid]
+                        s.pending_ic_drain_valid[tid] = False
 
-                    # Clear processed pending_fromIQ entries
-                    for slot in range(s.cfg_max_width):
-                        if s.pending_fromIQ[slot]["processed"]:
-                            s.pending_fromIQ[slot]["valid"] = False
-                            s.pending_fromIQ[slot]["processed"] = False
-                            s.pending_fromIQ[slot]["inst"] = None
+        s.up_commit = up_commit
 
-                    # Clear processed state_operand_buf entries
-                    for slot in range(s.cfg_max_width):
-                        if s.state_operand_buf[slot]["processed"]:
-                            s.state_operand_buf[slot]["valid"] = False
-                            s.state_operand_buf[slot]["processed"] = False
-                            s.state_operand_buf[slot]["inst"] = None
-                            s.state_operand_buf_valid[slot] = False
-
-                    # Commit ic_drain → state_ic_drain
-                    for tid in range(s.cfg_max_threads):
-                        if s.pending_ic_drain_valid[tid]:
-                            s.state_ic_drain[tid] = s.pending_ic_drain_flag[tid]
-                            s.pending_ic_drain_valid[tid] = False
-
-            s.up_commit = up_commit
+        # -------------------------------------------------------------------
+        # Constraints — all ports present in both latency modes.
+        # -------------------------------------------------------------------
+        _constraints = []
+        for slot in range(cfg_max_width):
+            ifc = getattr(s, f"fromIQ_{slot}")
+            _constraints.append(M(ifc) < U(up_latch))
+            _constraints.append(M(ifc.rdy) < U(up_latch))
+        _constraints.append(M(s.ic_squash) < U(up_process))
+        _constraints.append(M(s.ic_squash.rdy) < U(up_process))
+        s.add_constraints(*_constraints)
 
     # ------------------------------------------------------------------
     # line_trace

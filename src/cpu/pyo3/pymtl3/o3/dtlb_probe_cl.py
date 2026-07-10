@@ -67,7 +67,10 @@ class DTLBProbeCL(Component):
         s.pending_translate_vaddr = 0
         s.pending_translate_tid = 0
         s.pending_translate_is_load = True
-        s.pending_translate_reqs = []  # overflow queue for DTLBPorts>1
+        # R_FV03: ring-buffer instead of list with .pop()/.append()
+        s.pending_translate_reqs = [None] * s.cfg_DTLBPorts  # overflow queue
+        s.pending_translate_reqs_head = 0  # ring-buffer head index
+        s.pending_translate_reqs_count = 0  # ring-buffer occupancy
 
         s.pending_dtlb_resp = False
         s.pending_dtlb_tag = 0
@@ -97,12 +100,15 @@ class DTLBProbeCL(Component):
                     s.pending_translate_tid = tid
                     s.pending_translate_is_load = is_load
                 else:
-                    s.pending_translate_reqs.append(req)
+                    # R_FV03: ring-buffer write instead of .append()
+                    idx = (s.pending_translate_reqs_head + s.pending_translate_reqs_count) % s.cfg_DTLBPorts
+                    s.pending_translate_reqs[idx] = req
+                    s.pending_translate_reqs_count += 1
             return method
 
         s.translate_req = CalleeIfcCL(
             method=_translate_req_method(),
-            rdy=lambda: len(s.pending_translate_reqs) < s.cfg_DTLBPorts
+            rdy=lambda: s.pending_translate_reqs_count < s.cfg_DTLBPorts
         )
 
         # Layer 1: dtlb_resp CalleeIfcCL
@@ -151,9 +157,13 @@ class DTLBProbeCL(Component):
                 s.dcache_va_probe_req(tag, s.pending_translate_vaddr)
                 entry["l1_probed"] = True
                 s.pending_translate_req = False
-                # GAP-R3-5: drain next from queue
-                if s.pending_translate_reqs:
-                    nr = s.pending_translate_reqs.pop(0)
+                # GAP-R3-5: drain next from ring-buffer queue
+                if s.pending_translate_reqs_count > 0:
+                    nr = s.pending_translate_reqs[s.pending_translate_reqs_head]
+                    s.pending_translate_reqs_head = (
+                        s.pending_translate_reqs_head + 1
+                    ) % s.cfg_DTLBPorts
+                    s.pending_translate_reqs_count -= 1
                     s.pending_translate_req = True
                     s.pending_translate_tag = nr["tag"]
                     s.pending_translate_vaddr = nr["vaddr"]
@@ -225,7 +235,9 @@ class DTLBProbeCL(Component):
                 s.pending_translate_vaddr = 0
                 s.pending_translate_tid = 0
                 s.pending_translate_is_load = True
-                s.pending_translate_reqs = []  # GAP-R3-5
+                s.pending_translate_reqs = [None] * s.cfg_DTLBPorts  # ring-buffer
+                s.pending_translate_reqs_head = 0
+                s.pending_translate_reqs_count = 0
                 s.pending_dtlb_resp = False
                 s.pending_dtlb_tag = 0
                 s.pending_dtlb_paddr = 0

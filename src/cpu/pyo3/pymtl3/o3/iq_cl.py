@@ -62,36 +62,38 @@ class IQCL(Component):
         )
 
         # -------------------------------------------------------------------
-        # Cluster routing table: op_class prefix → cluster IQ
+        # Cluster routing table: op_class prefix → cluster IQ (cfg_, never modified)
+        # R23: flatten to list of (prefix, cluster) tuples for range iteration
         # -------------------------------------------------------------------
-        s._routing = {
-            'INT_ALU': s.int_iq,
-            'CSR_': s.int_iq,
-            'SYSTEM_VSETVL': s.int_iq,
-            'SYSTEM_FENCE': s.int_iq,
-            'ZCMP_': s.int_iq,
-            'LUI': s.int_iq,
-            'AUIPC': s.int_iq,
-            'FPU_': s.float_iq,
-            'BRANCH': s.branch_iq,
-            'JAL': s.branch_iq,
-            'JALR': s.branch_iq,
-            'SYSTEM_PRIV': s.branch_iq,
-            'VEC_': s.vector_iq,
-            'LSU_': s.mem_iq,
-        }
+        s.cfg_route_prefixes = [
+            'INT_ALU', 'CSR_', 'SYSTEM_VSETVL', 'SYSTEM_FENCE',
+            'ZCMP_', 'LUI', 'AUIPC', 'FPU_', 'BRANCH', 'JAL',
+            'JALR', 'SYSTEM_PRIV', 'VEC_', 'LSU_',
+        ]
+        s.cfg_route_clusters = [
+            s.int_iq, s.int_iq, s.int_iq, s.int_iq,
+            s.int_iq, s.int_iq, s.int_iq, s.float_iq, s.branch_iq,
+            s.branch_iq, s.branch_iq, s.branch_iq, s.vector_iq, s.mem_iq,
+        ]
+        # R_FV02: compile-time constant for range bounds
+        s.cfg_num_routes = len(s.cfg_route_prefixes)
+
+        # R26: CallerIfcCL for default dispatch routing — wired to IntIQ internally
+        s.iq_dispatch_default = CallerIfcCL()
+        s.iq_dispatch_default //= s.int_iq.iq_dispatch
 
         # -------------------------------------------------------------------
         # Layer 1: iq_dispatch CalleeIfcCL (routes to cluster)
         # -------------------------------------------------------------------
         def _dispatch_method(req):
             op_class = req.inst.op_class if req.inst else ''
-            for prefix, cluster_iq in s._routing.items():
-                if op_class.startswith(prefix):
-                    cluster_iq.iq_dispatch(req)
+            # R23: use range(N) instead of dict.items()
+            for ri in range(s.cfg_num_routes):
+                if op_class.startswith(s.cfg_route_prefixes[ri]):
+                    s.cfg_route_clusters[ri].iq_dispatch(req)
                     return
-            # Default: route to IntIQ
-            s.int_iq.iq_dispatch(req)
+            # Default: route to IntIQ (via CallerIfcCL port, R26 fix)
+            s.iq_dispatch_default(req)
 
         def _dispatch_rdy():
             # IQ-1: Conservative rdy — require ALL clusters to have space.
@@ -116,10 +118,10 @@ class IQCL(Component):
         # Layer 1: wb_wake_destreg CalleeIfcCL (broadcast to ALL clusters)
         # -------------------------------------------------------------------
         def _wake_method(dest_regs, decr_wb_outstanding):
-            for cluster_iq in [
-                s.int_iq, s.float_iq, s.branch_iq, s.vector_iq, s.mem_iq
-            ]:
-                cluster_iq.wb_wake_destreg(dest_regs, decr_wb_outstanding)
+            # R23: use range(N) instead of iterating list literal
+            _clusters = (s.int_iq, s.float_iq, s.branch_iq, s.vector_iq, s.mem_iq)
+            for ci in range(5):
+                _clusters[ci].wb_wake_destreg(dest_regs, decr_wb_outstanding)
 
         def _wake_rdy():
             return True
@@ -132,10 +134,10 @@ class IQCL(Component):
         # Layer 1: ic_squash CalleeIfcCL (broadcast to ALL clusters)
         # -------------------------------------------------------------------
         def _squash_method(seqnum, tid):
-            for cluster_iq in [
-                s.int_iq, s.float_iq, s.branch_iq, s.vector_iq, s.mem_iq
-            ]:
-                cluster_iq.ic_squash(seqnum, tid)
+            # R23: use range(N) instead of iterating list literal
+            _clusters = (s.int_iq, s.float_iq, s.branch_iq, s.vector_iq, s.mem_iq)
+            for ci in range(5):
+                _clusters[ci].ic_squash(seqnum, tid)
 
         def _squash_rdy():
             return True

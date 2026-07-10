@@ -15,6 +15,7 @@
 
 ## Key Concepts
 
+- **Interface array**: A `construct`-level assignment whose RHS (recursively) contains `CallerIfcCL()` or `CalleeIfcCL()` constructor calls — e.g. nested list comprehensions (`[[CallerIfcCL() for ...] for ...]`), list literals (`[CallerIfcCL(), ...]`), or `[CallerIfcCL()] * N`. Interface arrays are **registered in `caller_ifcs`/`callee_ifcs`** for R18/R29 checking but **NOT registered as variables** — they are invisible to R_VAR and R_FV12. Detected by `_contains_ifc_constructor()` which walks `ListComp`, `GeneratorExp`, `List`, `Tuple`, `BinOp`, and `IfExp` nodes. Subscript-based calls (`s.port[idx](...)`) are recognized by `extract_calls_on_s` and `_find_connections_and_usage`.
 - **Reset write**: Any write inside a `@update_ff`'s `if s.reset:` branch. These are excluded from prefix usage analysis — they are initialization, not data flow.
 - **Clear write**: Assigning a `pending_*` variable back to its initial state (None, 0, or the exact value declared in `construct`). Allowed in non-callee methods without triggering multi-context errors. For array subscript writes (`s._pending_arr[i] = val`), the element initial value is extracted from the array initializer (e.g., `[s.INVALID] * N` → `s.INVALID`).
 - **Initial value**: The literal value assigned in the `construct()` declaration. Used for exact matching in reset checks and clear-write detection.

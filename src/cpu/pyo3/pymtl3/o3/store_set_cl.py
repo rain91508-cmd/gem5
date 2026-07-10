@@ -87,8 +87,16 @@ class StoreSetCL(Component):
             return [False] * s.cfg_LFSTSize
 
         # cl_check: const_func
-        def _make_storeList():
-            return {}
+        def _make_storeList_valid():
+            return [False] * s.cfg_sq_size
+
+        # cl_check: const_func
+        def _make_storeList_seqnum():
+            return [0] * s.cfg_sq_size
+
+        # cl_check: const_func
+        def _make_storeList_ssid():
+            return [0] * s.cfg_sq_size
 
         # -------------------------------------------------------------------
         # Layer 5: state_* variables (Spec §2)
@@ -103,8 +111,10 @@ class StoreSetCL(Component):
         s.state_LFST = _make_lfst()
         s.state_validLFST = _make_lfst_valid()
 
-        # storeList (Spec §2.3): seqnum → ssid (Python dict CAM)
-        s.state_storeList = _make_storeList()
+        # storeList (Spec §2.3): seqnum → ssid (pre-allocated arrays, R24/R23 fix)
+        s.state_storeList_valid = _make_storeList_valid()
+        s.state_storeList_seqnum = _make_storeList_seqnum()
+        s.state_storeList_ssid = _make_storeList_ssid()
 
         # Clear counter (Spec §2.4)
         s.state_clearCounter = 0
@@ -255,7 +265,9 @@ class StoreSetCL(Component):
                 s.state_SSIT_ssid = _make_ssit_ssid()
                 s.state_LFST = _make_lfst()
                 s.state_validLFST = _make_lfst_valid()
-                s.state_storeList = _make_storeList()
+                s.state_storeList_valid = _make_storeList_valid()
+                s.state_storeList_seqnum = _make_storeList_seqnum()
+                s.state_storeList_ssid = _make_storeList_ssid()
                 s.state_clearCounter = 0
                 s.pending_violation_valid = False
                 s.pending_violation_store_pc = 0
@@ -322,8 +334,13 @@ class StoreSetCL(Component):
                 if s.pending_issue_valid:
                     seqnum = s.pending_issue_seqnum
                     ssid = s.pending_issue_ssid
-                    # Add to storeList CAM
-                    s.state_storeList[seqnum] = ssid
+                    # Add to storeList: find first empty slot (R24 fix)
+                    for i in range(s.cfg_sq_size):
+                        if not s.state_storeList_valid[i]:
+                            s.state_storeList_valid[i] = True
+                            s.state_storeList_seqnum[i] = seqnum
+                            s.state_storeList_ssid[i] = ssid
+                            break
                     # Update LFST: this store is the latest-issued for ssid
                     if ssid >= 0:
                         s.state_LFST[ssid] = seqnum
@@ -338,28 +355,33 @@ class StoreSetCL(Component):
                 # -----------------------------------------------------------
                 if s.pending_squash_valid:
                     squashed_num = s.pending_squash_num
-                    removed_ssids = []
-                    new_storeList = {}
-                    for sn, ssid in s.state_storeList.items():
-                        if sn > squashed_num:
-                            if ssid not in removed_ssids:
-                                removed_ssids.append(ssid)
-                        else:
-                            new_storeList[sn] = ssid
-                    s.state_storeList = new_storeList
-                    # Recompute LFST for each affected SSID
-                    for ssid in removed_ssids:
-                        max_sn = 0
-                        found = False
-                        for sn, s2 in s.state_storeList.items():
-                            if s2 == ssid and (not found or sn > max_sn):
-                                max_sn = sn
-                                found = True
-                        if found:
-                            s.state_LFST[ssid] = max_sn
-                            s.state_validLFST[ssid] = True
-                        else:
-                            s.state_validLFST[ssid] = False
+                    # R24/R23 fix: pre-allocated tracking array instead of list+append
+                    removed_ssids_valid = [False] * s.cfg_LFSTSize
+                    # Phase 1: Invalidate younger stores in-place, track affected SSIDs
+                    for i in range(s.cfg_sq_size):
+                        if s.state_storeList_valid[i]:
+                            sn = s.state_storeList_seqnum[i]
+                            ssid = s.state_storeList_ssid[i]
+                            if sn > squashed_num:
+                                removed_ssids_valid[ssid] = True
+                                s.state_storeList_valid[i] = False
+                    # Phase 2: Recompute LFST for each affected SSID
+                    for ssid in range(s.cfg_LFSTSize):
+                        if removed_ssids_valid[ssid]:
+                            max_sn = 0
+                            found = False
+                            for j in range(s.cfg_sq_size):
+                                if s.state_storeList_valid[j]:
+                                    if s.state_storeList_ssid[j] == ssid:
+                                        sn = s.state_storeList_seqnum[j]
+                                        if (not found) or (sn > max_sn):
+                                            max_sn = sn
+                                            found = True
+                            if found:
+                                s.state_LFST[ssid] = max_sn
+                                s.state_validLFST[ssid] = True
+                            else:
+                                s.state_validLFST[ssid] = False
                     s.pending_squash_valid = False
 
         s.up_commit = up_commit

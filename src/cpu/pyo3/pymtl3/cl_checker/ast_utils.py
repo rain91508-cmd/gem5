@@ -175,6 +175,74 @@ def _get_call_receiver_name(node: ast.Call) -> Optional[str]:
     return None
 
 
+def _contains_ifc_constructor(node: ast.expr) -> bool:
+    """Recursively check if an expression contains CallerIfcCL() or CalleeIfcCL() calls.
+
+    Detects interface arrays such as:
+      s.ports = [CallerIfcCL() for _ in range(N)]
+      s.ports = [[CallerIfcCL() for _ in range(M)] for _ in range(N)]
+      s.ports = [CalleeIfcCL(...)] * N
+      s.ports = [CallerIfcCL(), CallerIfcCL()]
+
+    Returns True if the expression (recursively) contains an ifc constructor,
+    meaning it should NOT be treated as a regular variable.
+    """
+    if isinstance(node, ast.Call):
+        func_name = _get_call_func_name(node)
+        if func_name in ("CallerIfcCL", "CalleeIfcCL"):
+            return True
+    if isinstance(node, ast.ListComp):
+        return _contains_ifc_constructor(node.elt)
+    if isinstance(node, ast.GeneratorExp):
+        return _contains_ifc_constructor(node.elt)
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return any(_contains_ifc_constructor(elt) for elt in node.elts)
+    if isinstance(node, ast.BinOp):
+        # Covers [CallerIfcCL()] * N patterns
+        return _contains_ifc_constructor(node.left) or _contains_ifc_constructor(node.right)
+    if isinstance(node, ast.IfExp):
+        return (_contains_ifc_constructor(node.body) or
+                _contains_ifc_constructor(node.orelse))
+    return False
+
+
+def _extract_ifc_array_info(node: ast.expr) -> Optional[Tuple[str, Optional[ast.Call]]]:
+    """Walk into an interface array expression and return the ifc type + first constructor call.
+
+    Returns ("caller", call_node) or ("callee", call_node) or None.
+    The call_node is the first CallerIfcCL()/CalleeIfcCL() AST node found.
+    Used to register interface arrays in caller_ifcs/callee_ifcs for R18/R29.
+    """
+    if isinstance(node, ast.Call):
+        func_name = _get_call_func_name(node)
+        if func_name == "CallerIfcCL":
+            return ("caller", node)
+        if func_name == "CalleeIfcCL":
+            return ("callee", node)
+        return None
+    if isinstance(node, ast.ListComp):
+        return _extract_ifc_array_info(node.elt)
+    if isinstance(node, ast.GeneratorExp):
+        return _extract_ifc_array_info(node.elt)
+    if isinstance(node, (ast.List, ast.Tuple)):
+        for elt in node.elts:
+            result = _extract_ifc_array_info(elt)
+            if result:
+                return result
+        return None
+    if isinstance(node, ast.BinOp):
+        result = _extract_ifc_array_info(node.left)
+        if result:
+            return result
+        return _extract_ifc_array_info(node.right)
+    if isinstance(node, ast.IfExp):
+        result = _extract_ifc_array_info(node.body)
+        if result:
+            return result
+        return _extract_ifc_array_info(node.orelse)
+    return None
+
+
 def _decorator_names(func_node: ast.FunctionDef) -> Set[str]:
     """Get the set of decorator names on a FunctionDef."""
     names = set()
@@ -337,7 +405,7 @@ def extract_reads(body: ast.AST) -> List[SignalAccess]:
 
 
 def extract_calls_on_s(body: ast.AST) -> List[Tuple[str, str, int]]:
-    """Extract s.XXX(...) calls from an AST body.
+    """Extract s.XXX(...) and s.XXX[idx](...) calls from an AST body.
 
     Returns list of (port_name, full_call_str, line).
     """
@@ -350,6 +418,11 @@ def extract_calls_on_s(body: ast.AST) -> List[Tuple[str, str, int]]:
                 if isinstance(node.func.value, ast.Name) and node.func.value.id == "s":
                     port = node.func.attr
                     calls.append((port, f"s.{port}(...)", node.lineno))
+            # s.port_name[idx](...) — interface array subscript call
+            elif isinstance(node.func, ast.Subscript):
+                port = _get_s_subscript_base(node.func)
+                if port:
+                    calls.append((port, f"s.{port}[...](...)", node.lineno))
             self.generic_visit(node)
 
     CallVisitor().visit(body)
@@ -778,6 +851,13 @@ def _extract_statement(comp: ComponentInfo, stmt: ast.stmt, func_defs: dict, fil
                     # Variable declaration: s._var = ...
                     _extract_variable(comp, attr_name, stmt, func_defs)
             elif attr_name:
+                # Check for interface arrays first — nested lists/comprehensions
+                # containing CallerIfcCL() or CalleeIfcCL() constructors.
+                # Register in caller_ifcs/callee_ifcs so R18/R29 can check them,
+                # but skip variable registration to avoid false R_VAR/R_FV12.
+                if _contains_ifc_constructor(stmt.value):
+                    _extract_ifc_array(comp, attr_name, stmt)
+                    continue
                 # Could be variable or sub-component without args
                 if isinstance(stmt.value, ast.Call):
                     func_name = _get_call_func_name(stmt.value)
@@ -914,11 +994,54 @@ def _extract_caller_ifc(comp: ComponentInfo, port_name: str, call: ast.Call,
     comp.caller_ifcs[port_name] = info
 
 
+def _extract_ifc_array(comp: ComponentInfo, attr_name: str, assign: ast.Assign):
+    """Register an interface array (list-comp of CallerIfcCL/CalleeIfcCL) for R18/R29.
+
+    Unlike _extract_caller_ifc / _extract_callee_ifc which handle direct
+    s.X = CallerIfcCL() patterns, this handles nested arrays:
+      s.ports = [[CallerIfcCL() for ...] for ...]
+      s.ports = [CalleeIfcCL(...)] * N
+    """
+    ifc_info = _extract_ifc_array_info(assign.value)
+    if not ifc_info:
+        return
+    ifc_type, first_call = ifc_info
+    type_arg = _extract_keyword(first_call, "Type") if first_call else "None"
+
+    if ifc_type == "caller":
+        comp.caller_ifcs[attr_name] = CallerInfo(
+            port_name=attr_name,
+            type_arg=type_arg or "None",
+            node=assign,
+            line=assign.lineno,
+        )
+    elif ifc_type == "callee":
+        method_name = _extract_keyword(first_call, "method") if first_call else ""
+        rdy_func_name = _extract_keyword(first_call, "rdy") if first_call else None
+        comp.callee_ifcs[attr_name] = CalleeInfo(
+            port_name=attr_name,
+            method_func_name=method_name or "",
+            rdy_func_name=rdy_func_name or "",
+            rdy_is_lambda=False,
+            rdy_lambda_node=None,
+            rdy_always_true=False,
+            type_arg=type_arg or "None",
+            node=assign,
+            line=assign.lineno,
+        )
+
+
 def _extract_variable(comp: ComponentInfo, attr_name: str, assign: ast.Assign,
                       func_defs: dict = None):
     """Extract a variable declaration s.XXX = ..."""
     # Skip if already registered as interface or sub-component
     if attr_name in comp.callee_ifcs or attr_name in comp.caller_ifcs:
+        return
+    # Skip interface arrays — nested lists/comprehensions containing
+    # CallerIfcCL() or CalleeIfcCL() constructors (e.g. rf_write ports).
+    # These are not state variables and should not be checked by R_VAR
+    # or R_FV12.
+    if _contains_ifc_constructor(assign.value):
         return
     if attr_name in comp.sub_components:
         return
@@ -1005,6 +1128,11 @@ def _find_connections_and_usage(comp: ComponentInfo, construct_node: ast.Functio
                     port = node.func.attr
                     if port in comp.caller_ifcs:
                         comp.caller_ifcs[port].is_called = True
+            # s.port_name[idx](...) — interface array subscript call
+            elif isinstance(node.func, ast.Subscript):
+                port = _get_s_subscript_base(node.func)
+                if port and port in comp.caller_ifcs:
+                    comp.caller_ifcs[port].is_called = True
 
             # s.connect(s.parent, ...) — connect connection
             if isinstance(node.func, ast.Attribute):
