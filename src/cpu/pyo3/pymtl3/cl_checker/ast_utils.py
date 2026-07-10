@@ -175,6 +175,26 @@ def _get_call_receiver_name(node: ast.Call) -> Optional[str]:
     return None
 
 
+def _is_ifc_alias(node: ast.expr) -> bool:
+    """Check if RHS is s.<sub>.<port> — an interface alias from a sub-component.
+
+    Detects patterns like:
+      s.wb_csr_write = s.write_back.wb_csr_write       # direct port alias
+      s.lsq_dtlb_req   = s.lsq.dtlb_req                 # sub-component port
+      s.recv           = s.sub.recv                     # callee forwarded
+
+    These are NOT state variables — they forward a sub-component's interface
+    for external wiring.  They should be skipped by R_VAR/R_FV12 but still
+    registered in caller_ifcs so R18 can flag internal calls on them.
+    """
+    if isinstance(node, ast.Attribute):
+        inner = node.value
+        if isinstance(inner, ast.Attribute):
+            if isinstance(inner.value, ast.Name) and inner.value.id == "s":
+                return True
+    return False
+
+
 def _contains_ifc_constructor(node: ast.expr) -> bool:
     """Recursively check if an expression contains CallerIfcCL() or CalleeIfcCL() calls.
 
@@ -858,6 +878,12 @@ def _extract_statement(comp: ComponentInfo, stmt: ast.stmt, func_defs: dict, fil
                 if _contains_ifc_constructor(stmt.value):
                     _extract_ifc_array(comp, attr_name, stmt)
                     continue
+                # Check for sub-component interface aliases:
+                #   s.X = s.sub.port  → forward for external wiring
+                # Register as CallerIfcCL (is_connected=True) for R18/R29.
+                if _is_ifc_alias(stmt.value):
+                    _extract_ifc_alias(comp, attr_name, stmt)
+                    continue
                 # Could be variable or sub-component without args
                 if isinstance(stmt.value, ast.Call):
                     func_name = _get_call_func_name(stmt.value)
@@ -1031,6 +1057,27 @@ def _extract_ifc_array(comp: ComponentInfo, attr_name: str, assign: ast.Assign):
         )
 
 
+def _extract_ifc_alias(comp: ComponentInfo, attr_name: str, assign: ast.Assign):
+    """Register a sub-component interface alias for R18/R29 checking.
+
+    Detects: s.X = s.sub_component.port_name
+
+    These are NOT state variables — they forward a sub-component's
+    interface port for external wiring.  Registered as CallerIfcCL
+    with is_connected=True so:
+    - R_VAR / R_FV12 skip them (not in comp.variables)
+    - R18 flags them if called internally (s.X(...) inside this component)
+    - R29 does NOT flag them as unused (is_connected=True)
+    """
+    comp.caller_ifcs[attr_name] = CallerInfo(
+        port_name=attr_name,
+        type_arg="None",
+        node=assign,
+        line=assign.lineno,
+        is_connected=True,   # alias exists for external connection
+    )
+
+
 def _extract_variable(comp: ComponentInfo, attr_name: str, assign: ast.Assign,
                       func_defs: dict = None):
     """Extract a variable declaration s.XXX = ..."""
@@ -1042,6 +1089,9 @@ def _extract_variable(comp: ComponentInfo, attr_name: str, assign: ast.Assign,
     # These are not state variables and should not be checked by R_VAR
     # or R_FV12.
     if _contains_ifc_constructor(assign.value):
+        return
+    # Skip sub-component interface aliases: s.X = s.sub.port
+    if _is_ifc_alias(assign.value):
         return
     if attr_name in comp.sub_components:
         return
