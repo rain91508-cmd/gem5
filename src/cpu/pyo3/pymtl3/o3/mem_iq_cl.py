@@ -133,34 +133,6 @@ class MemIQCL(Component):
 
         s.ic_squash = CalleeIfcCL(method=_squash_method, rdy=_squash_rdy)
 
-        # R_FV08: _do_alloc takes state objects as explicit params (no s.* access)
-        # cl_check: const_func
-        def _do_alloc(entries, depend_graph, age_matrix, idx, req, uop_type,
-                      seqnum, max_src, num_phys, iq_size):
-            e = entries[idx]
-            e["valid"] = True; e["inst"] = req.inst
-            e["tid"] = req.inst.tid if req.inst else 0
-            e["uop_type"] = uop_type; e["seqnum"] = seqnum
-            e["lq_idx"] = req.lq_idx; e["sq_idx"] = req.sq_idx
-            n_src = min(req.num_src_regs, len(req.ready_src_idx))
-            for s_idx in range(max_src):
-                if s_idx >= n_src: break
-                e["src_ready"][s_idx] = req.ready_src_idx[s_idx]
-            _all_ready = True
-            for s_idx in range(max_src):
-                if s_idx >= n_src: break
-                if not e["src_ready"][s_idx]: _all_ready = False; break
-            e["all_srcs_ready"] = _all_ready if n_src > 0 else True
-            for s_idx in range(max_src):
-                if s_idx >= n_src: break
-                if not req.ready_src_idx[s_idx] and s_idx < len(req.phys_src_reg):
-                    src = req.phys_src_reg[s_idx]
-                    if 0 <= src.flat_index < num_phys:
-                        depend_graph[src.flat_index] += [idx]
-            for j in range(iq_size):
-                if entries[j]["valid"] and j != idx:
-                    age_matrix[j][idx] = True
-
         # -------------------------------------------------------------------
         # @update_once: select + issue (reads state_* only, MEMIQ-3 fix)
         # -------------------------------------------------------------------
@@ -287,30 +259,70 @@ class MemIQCL(Component):
                 s.pending_wakeup_dests.clear()
 
                 # --- 3. Apply dispatch insert (STA/STD/LDA splitting) ---
-                # R_FV08: inline _alloc_entry logic
+                # R_FV08: fully inlined — no helper functions
                 if s.pending_insert is not None:
                     req = s.pending_insert
                     is_store = req.is_store
                     is_load = req.is_load
                     seqnum = req.inst.seqnum if req.inst else 0
 
-                    _insert = lambda idx, utype: _do_alloc(
-                        s.state_entries, s.state_depend_graph, s.state_age_matrix,
-                        idx, req, utype, seqnum,
-                        s.cfg_max_src_regs, s.cfg_num_phys_regs, s.cfg_iq_size)
                     if is_store:
                         idx1 = -1
                         for i in range(s.cfg_iq_size):
                             if not s.state_entries[i]["valid"]:
                                 idx1 = i
-                                _insert(i, "STA")
+                                _e = s.state_entries[i]
+                                _e["valid"] = True; _e["inst"] = req.inst
+                                _e["tid"] = req.inst.tid if req.inst else 0
+                                _e["uop_type"] = "STA"; _e["seqnum"] = seqnum
+                                _e["lq_idx"] = req.lq_idx; _e["sq_idx"] = req.sq_idx
+                                _ns = min(req.num_src_regs, len(req.ready_src_idx))
+                                for si in range(s.cfg_max_src_regs):
+                                    if si >= _ns: break
+                                    _e["src_ready"][si] = req.ready_src_idx[si]
+                                _ar = True
+                                for si in range(s.cfg_max_src_regs):
+                                    if si >= _ns: break
+                                    if not _e["src_ready"][si]: _ar = False; break
+                                _e["all_srcs_ready"] = _ar if _ns > 0 else True
+                                for si in range(s.cfg_max_src_regs):
+                                    if si >= _ns: break
+                                    if not req.ready_src_idx[si] and si < len(req.phys_src_reg):
+                                        src = req.phys_src_reg[si]
+                                        if 0 <= src.flat_index < s.cfg_num_phys_regs:
+                                            s.state_depend_graph[src.flat_index] += [i]
+                                for j in range(s.cfg_iq_size):
+                                    if s.state_entries[j]["valid"] and j != i:
+                                        s.state_age_matrix[j][i] = True
                                 break
                         if idx1 >= 0:
                             idx2 = -1
                             for i in range(s.cfg_iq_size):
                                 if not s.state_entries[i]["valid"]:
                                     idx2 = i
-                                    _insert(i, "STD")
+                                    _e = s.state_entries[i]
+                                    _e["valid"] = True; _e["inst"] = req.inst
+                                    _e["tid"] = req.inst.tid if req.inst else 0
+                                    _e["uop_type"] = "STD"; _e["seqnum"] = seqnum
+                                    _e["lq_idx"] = req.lq_idx; _e["sq_idx"] = req.sq_idx
+                                    _ns = min(req.num_src_regs, len(req.ready_src_idx))
+                                    for si in range(s.cfg_max_src_regs):
+                                        if si >= _ns: break
+                                        _e["src_ready"][si] = req.ready_src_idx[si]
+                                    _ar = True
+                                    for si in range(s.cfg_max_src_regs):
+                                        if si >= _ns: break
+                                        if not _e["src_ready"][si]: _ar = False; break
+                                    _e["all_srcs_ready"] = _ar if _ns > 0 else True
+                                    for si in range(s.cfg_max_src_regs):
+                                        if si >= _ns: break
+                                        if not req.ready_src_idx[si] and si < len(req.phys_src_reg):
+                                            src = req.phys_src_reg[si]
+                                            if 0 <= src.flat_index < s.cfg_num_phys_regs:
+                                                s.state_depend_graph[src.flat_index] += [i]
+                                    for j in range(s.cfg_iq_size):
+                                        if s.state_entries[j]["valid"] and j != i:
+                                            s.state_age_matrix[j][i] = True
                                     break
                             if idx2 < 0:
                                 e = s.state_entries[idx1]
@@ -322,13 +334,57 @@ class MemIQCL(Component):
                     elif is_load:
                         for i in range(s.cfg_iq_size):
                             if not s.state_entries[i]["valid"]:
-                                _insert(i, "LDA")
+                                _e = s.state_entries[i]
+                                _e["valid"] = True; _e["inst"] = req.inst
+                                _e["tid"] = req.inst.tid if req.inst else 0
+                                _e["uop_type"] = "LDA"; _e["seqnum"] = seqnum
+                                _e["lq_idx"] = req.lq_idx; _e["sq_idx"] = req.sq_idx
+                                _ns = min(req.num_src_regs, len(req.ready_src_idx))
+                                for si in range(s.cfg_max_src_regs):
+                                    if si >= _ns: break
+                                    _e["src_ready"][si] = req.ready_src_idx[si]
+                                _ar = True
+                                for si in range(s.cfg_max_src_regs):
+                                    if si >= _ns: break
+                                    if not _e["src_ready"][si]: _ar = False; break
+                                _e["all_srcs_ready"] = _ar if _ns > 0 else True
+                                for si in range(s.cfg_max_src_regs):
+                                    if si >= _ns: break
+                                    if not req.ready_src_idx[si] and si < len(req.phys_src_reg):
+                                        src = req.phys_src_reg[si]
+                                        if 0 <= src.flat_index < s.cfg_num_phys_regs:
+                                            s.state_depend_graph[src.flat_index] += [i]
+                                for j in range(s.cfg_iq_size):
+                                    if s.state_entries[j]["valid"] and j != i:
+                                        s.state_age_matrix[j][i] = True
                                 s.pending_insert = None
                                 break
                     else:
                         for i in range(s.cfg_iq_size):
                             if not s.state_entries[i]["valid"]:
-                                _insert(i, None)
+                                _e = s.state_entries[i]
+                                _e["valid"] = True; _e["inst"] = req.inst
+                                _e["tid"] = req.inst.tid if req.inst else 0
+                                _e["uop_type"] = None; _e["seqnum"] = seqnum
+                                _e["lq_idx"] = req.lq_idx; _e["sq_idx"] = req.sq_idx
+                                _ns = min(req.num_src_regs, len(req.ready_src_idx))
+                                for si in range(s.cfg_max_src_regs):
+                                    if si >= _ns: break
+                                    _e["src_ready"][si] = req.ready_src_idx[si]
+                                _ar = True
+                                for si in range(s.cfg_max_src_regs):
+                                    if si >= _ns: break
+                                    if not _e["src_ready"][si]: _ar = False; break
+                                _e["all_srcs_ready"] = _ar if _ns > 0 else True
+                                for si in range(s.cfg_max_src_regs):
+                                    if si >= _ns: break
+                                    if not req.ready_src_idx[si] and si < len(req.phys_src_reg):
+                                        src = req.phys_src_reg[si]
+                                        if 0 <= src.flat_index < s.cfg_num_phys_regs:
+                                            s.state_depend_graph[src.flat_index] += [i]
+                                for j in range(s.cfg_iq_size):
+                                    if s.state_entries[j]["valid"] and j != i:
+                                        s.state_age_matrix[j][i] = True
                                 s.pending_insert = None
                                 break
 

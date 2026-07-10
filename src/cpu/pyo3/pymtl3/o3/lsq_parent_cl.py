@@ -79,10 +79,10 @@ class LSQParentCL(Component):
         # ADR 0024 Decision 2 (C2): StoreSetCL — 4th LSQ sub-block.
         # LSQ-private predictor (SSIT/LFST/storeList/clear-counter).
         # No CallerIfcCL outputs — purely reactive.  Trained by
-        # s.store_set.violation() (called from up_process on LQCoreCL
+        # s.ss_violation() (called from up_process on LQCoreCL
         # violation detection), queried combinationally by check_inst(pc)
         # at dispatch time (plain method, not CalleeIfcCL), and squashed
-        # by s.store_set.squash() on ic_squash.
+        # by s.ss_squash() on ic_squash.
         s.store_set = StoreSetCL(
             cfg_SSITSize=P.SSITSize,
             cfg_SSITAssoc=P.SSITAssoc,
@@ -127,6 +127,26 @@ class LSQParentCL(Component):
         # G7: SQStoreCL C3 re-translation also wires to DTLB probe.
         if hasattr(s.sq_store, "translate_req"):
             s.sq_store.translate_req //= s.dtlb_probe.translate_req
+
+        # R26: CallerIfcCL ports for cross-component calls (replaces direct s.sub.method())
+        s.lq_squash_entry = CallerIfcCL(Type=None)
+        s.sq_squash_entry = CallerIfcCL(Type=None)
+        s.lq_lsq_execute_resp = CallerIfcCL(Type=None)
+        s.ss_violation = CallerIfcCL(Type=None)
+        s.ss_squash = CallerIfcCL(Type=None)
+        s.lq_tlbi_inv = CallerIfcCL(Type=None)
+        s.sq_tlbi_inv = CallerIfcCL(Type=None)
+        s.lq_has_stale = CallerIfcCL(Type=None)
+        s.sq_has_stale = CallerIfcCL(Type=None)
+        s.lq_squash_entry //= s.lq_core.squash_entry
+        s.sq_squash_entry //= s.sq_store.squash_entry
+        s.lq_lsq_execute_resp //= s.lq_core.lsq_execute_resp
+        s.ss_violation //= s.store_set.violation
+        s.ss_squash //= s.store_set.squash
+        s.lq_tlbi_inv //= s.lq_core.tlbi_inv
+        s.sq_tlbi_inv //= s.sq_store.tlbi_inv
+        s.lq_has_stale //= s.lq_core.has_stale
+        s.sq_has_stale //= s.sq_store.has_stale
 
         # --- Parent CallerIfcCL ports //= connected to sub-block CalleeIfcCL ---
         # These let the parent forward requests to sub-blocks without direct
@@ -195,12 +215,16 @@ class LSQParentCL(Component):
         # s.reset.  See up_once_update_next_cycle for the timing rationale.
         s.state_update_next_cycle = False
         s.state_sq_head_last = [0] * s.cfg_max_threads
+        # R15: pending_next buffers for @update_once → @update_ff
+        s.pending_next_sq_head_last = [None] * s.cfg_max_threads
+        s.pending_next_update_next_cycle = False
 
         # --- Squash/drain pending state ---
         s.pending_squash = False
         s.pending_squash_num = 0
         s.pending_squash_tid = 0
         s.state_squash_complete = False
+        s.pending_next_squash_complete = False  # R15: @update_once → @update_ff
         s.state_draining = False
         s.pending_drain = False
         s.pending_drain_tid = 0
@@ -208,8 +232,11 @@ class LSQParentCL(Component):
         # LQ/SQ entry — tracked only here.  is_load_barred(seqnum) /
         # is_store_barred(seqnum) gate younger memory ops behind an older
         # barrier (sn < seqnum).  Cleared by fence_complete(seqnum).
-        s.state_loadBarrierSNs = set()
-        s.state_storeBarrierSNs = set()
+        # cl_check: const_func
+        def _make_barrier_sns():
+            return set()
+        s.state_loadBarrierSNs = _make_barrier_sns()
+        s.state_storeBarrierSNs = _make_barrier_sns()
         # C4: pending flags for insert_fence / nonSpecInstReady / fence_complete
         # CalleeIfcCL methods (Layer 1 buffers; up_clear / up_process consume).
         s.pending_insert_fence = False
@@ -553,7 +580,7 @@ class LSQParentCL(Component):
                 s.pending_squash_tid = tid
                 # C2: StoreSet squash — separate pending flag (see comment
                 # at pending_store_set_squash declaration above).  up_process
-                # reads this and calls s.store_set.squash().
+                # reads this and calls s.ss_squash().
                 s.pending_store_set_squash = True
                 s.pending_store_set_squash_num = squashed_num
                 s.pending_store_set_squash_tid = tid
@@ -734,7 +761,7 @@ class LSQParentCL(Component):
                     idx = lq_base + local_idx
                     lq_entry = s.lq_core.state_lq[idx]
                     if lq_entry["valid"] and lq_entry["seqnum"] > squashed_num:
-                        s.lq_core.squash_entry(idx)
+                        s.lq_squash_entry(idx)
                     if local_idx == s.lq_core.state_lq_head[stid]:
                         break
                 # SQ partition walk
@@ -744,10 +771,10 @@ class LSQParentCL(Component):
                     idx = sq_base + local_idx
                     sq_entry = s.sq_store.state_sq[idx]
                     if sq_entry["valid"] and sq_entry["seqnum"] > squashed_num and not sq_entry["canWB"]:
-                        s.sq_store.squash_entry(idx)
+                        s.sq_squash_entry(idx)
                     if local_idx == s.sq_store.state_store_head[stid]:
                         break
-                s.state_squash_complete = True
+                s.pending_next_squash_complete = True  # R15: buffer via pending
                 s.pending_squash = False
 
             # C4: Process nonSpecInstReady — CAM search SQ for the entry
@@ -911,7 +938,7 @@ class LSQParentCL(Component):
                 # prevents the C5 scan from re-firing if the entry is still
                 # valid (pyisa ADR 0002 — keeps the wakeup chain alive).
                 if slot["squashed"]:
-                    s.lq_core.lsq_execute_resp(load_seqnum, 0, 0)
+                    s.lq_lsq_execute_resp(load_seqnum, 0, 0)
                     s.fu_or_lsq_done_idx(slot["inst_list_idx"])
                     # H5 (Spec §1.4): fire ro_inst_executed alongside the
                     # direct fu_or_lsq_done_idx call (C6 squashed bypass).
@@ -922,7 +949,7 @@ class LSQParentCL(Component):
                 elif slot.get("predicated"):  # GAP-R3-1: predicated-false fast path
                     # Skip DTLB/CAM/D-Cache; same short-circuit as squashed-bypass.
                     # Result=0 per spec §3.3 "execute_resp with zero result".
-                    s.lq_core.lsq_execute_resp(load_seqnum, 0, 0)
+                    s.lq_lsq_execute_resp(load_seqnum, 0, 0)
                     s.fu_or_lsq_done_idx(slot["inst_list_idx"])
                     s.ro_inst_executed(load_seqnum, slot["tid"])
                     s.lq_core.state_lq[lq_idx]["completed"] = True
@@ -1003,7 +1030,7 @@ class LSQParentCL(Component):
                 # access, short-circuit to execute_resp + fu_or_lsq_done_idx.
                 # See the execute_load block above for the full rationale.
                 if slot["squashed"]:
-                    s.lq_core.lsq_execute_resp(store_seqnum, 0, 0)
+                    s.lq_lsq_execute_resp(store_seqnum, 0, 0)
                     s.fu_or_lsq_done_idx(slot["inst_list_idx"])
                     # H5 (Spec §1.4): fire ro_inst_executed alongside the
                     # direct fu_or_lsq_done_idx call (C6 squashed bypass).
@@ -1144,7 +1171,7 @@ class LSQParentCL(Component):
                                     fault_val = f0_fault if f0_fault != 0 else f1_fault
                                     entry["completed"] = True
                                     entry["fsm"] = "complete"
-                                    s.lq_core.lsq_execute_resp(entry["seqnum"], 0, fault_val)
+                                    s.lq_lsq_execute_resp(entry["seqnum"], 0, fault_val)
                                 else:
                                     entry["eff_addr_valid"] = True
                                     entry["phys_addr"] = entry["split"]["frag0_paddr"]
@@ -1165,7 +1192,7 @@ class LSQParentCL(Component):
                                     fault_val = f0_fault if f0_fault != 0 else f1_fault
                                     entry["completed"] = True
                                     entry["fsm"] = "complete"
-                                    s.lq_core.lsq_execute_resp(entry["seqnum"], 0, fault_val)
+                                    s.lq_lsq_execute_resp(entry["seqnum"], 0, fault_val)
                                 else:
                                     entry["eff_addr_valid"] = True
                                     entry["phys_addr"] = paddr  # frag0_paddr
@@ -1178,7 +1205,7 @@ class LSQParentCL(Component):
                                 # with fault, skip D-Cache access.
                                 entry["completed"] = True
                                 entry["fsm"] = "complete"
-                                s.lq_core.lsq_execute_resp(entry["seqnum"], 0, fault)
+                                s.lq_lsq_execute_resp(entry["seqnum"], 0, fault)
                             else:
                                 s.parent_lq_set_phys_addr(actual_idx, paddr)
                 s.pending_translate_result_processed = True
@@ -1193,11 +1220,11 @@ class LSQParentCL(Component):
             # C8: violation_signal is now owned by LQCoreCL (aliased to parent);
             # LQCoreCL fires it directly.  C2: mdu_violation port is kept as
             # unused for backward compat (was the old MemDepUnit path); the
-            # real training now goes to s.store_set.violation().
+            # real training now goes to s.ss_violation().
             if s.lq_core.pending_violation_detected:
                 store_pc = s.lq_core.pending_violation_commit_store_pc
                 load_pc = s.lq_core.pending_violation_commit_load_pc
-                s.store_set.violation(store_pc, load_pc)
+                s.ss_violation(store_pc, load_pc)
 
             # C2: Forward squash to StoreSetCL (Spec §3.4, ADR 0024 D2).
             # Separate pending flag (pending_store_set_squash) because
@@ -1205,7 +1232,7 @@ class LSQParentCL(Component):
             # (@update_once) can read it.  up_process is the consumer here,
             # so it clears pending_store_set_squash after calling.
             if s.pending_store_set_squash:
-                s.store_set.squash(
+                s.ss_squash(
                     s.pending_store_set_squash_num,
                     s.pending_store_set_squash_tid,
                 )
@@ -1217,9 +1244,9 @@ class LSQParentCL(Component):
             # G7: Now that SQStoreCL C3 is implemented, forward to both.
             if s.pending_tlbi_inv:
                 tlbi_tid = s.pending_tlbi_inv_tid
-                s.lq_core.tlbi_inv(tid=tlbi_tid)
+                s.lq_tlbi_inv(tid=tlbi_tid)
                 if hasattr(s.sq_store, "tlbi_inv"):
-                    s.sq_store.tlbi_inv(tid=tlbi_tid)
+                    s.sq_tlbi_inv(tid=tlbi_tid)
                 s.pending_tlbi_inv = False
                 # G7: Track per-tid sync state for tlbi_sync_comp
                 s.pending_tlbi_sync[tlbi_tid] = True
@@ -1228,8 +1255,8 @@ class LSQParentCL(Component):
             # has_stale(tid)==False (Spec §1.9, ADR 0021 C3).
             for sync_tid in range(s.cfg_max_threads):
                 if s.pending_tlbi_sync[sync_tid]:
-                    lq_stale = s.lq_core.has_stale(sync_tid)
-                    sq_stale = s.sq_store.has_stale(sync_tid) if hasattr(s.sq_store, "has_stale") else False
+                    lq_stale = s.lq_has_stale(sync_tid)
+                    sq_stale = s.sq_has_stale(sync_tid) if hasattr(s.sq_store, "has_stale") else False
                     if not lq_stale and not sq_stale:
                         s.tlbi_sync_comp(sync_tid)
                         s.pending_tlbi_sync[sync_tid] = False
@@ -1376,6 +1403,7 @@ class LSQParentCL(Component):
                 s.pending_store_set_squash_num = 0
                 s.pending_store_set_squash_tid = 0
                 s.state_squash_complete = False
+                s.pending_next_squash_complete = False  # R15
                 s.state_draining = False
                 s.pending_drain = False
                 s.pending_drain_tid = 0
@@ -1386,9 +1414,11 @@ class LSQParentCL(Component):
                 # M2 (Spec §1.4): reset update_next_cycle pulse + head snapshot
                 s.state_update_next_cycle = False
                 s.state_sq_head_last = [0] * s.cfg_max_threads
+                s.pending_next_sq_head_last = [None] * s.cfg_max_threads
+                s.pending_next_update_next_cycle = False
                 # C4: reset FENCE barrier SN sets + non-spec pending flags
-                s.state_loadBarrierSNs = set()
-                s.state_storeBarrierSNs = set()
+                s.state_loadBarrierSNs = _make_barrier_sns()
+                s.state_storeBarrierSNs = _make_barrier_sns()
                 s.pending_insert_fence = False
                 s.pending_insert_fence_seqnum = 0
                 s.pending_insert_fence_is_load = False
@@ -1456,6 +1486,17 @@ class LSQParentCL(Component):
                 # LSQP-2: Squash walk moved to up_process (@update_once)
                 # because CalleeIfcCL calls are not allowed in @update_ff.
                 # up_clear just clears the one-cycle pulse.
+                # R15: commit pending_next → state
+                if s.pending_next_squash_complete:
+                    s.state_squash_complete = True
+                    s.pending_next_squash_complete = False
+                for tid_idx in range(s.cfg_max_threads):
+                    if s.pending_next_sq_head_last[tid_idx] is not None:
+                        s.state_sq_head_last[tid_idx] = s.pending_next_sq_head_last[tid_idx]
+                        s.pending_next_sq_head_last[tid_idx] = None
+                if s.pending_next_update_next_cycle:
+                    s.state_update_next_cycle = True
+                    s.pending_next_update_next_cycle = False
                 if s.state_squash_complete:
                     s.state_squash_complete = False
                 # Drain handling (Spec §1.3)
@@ -1499,8 +1540,8 @@ class LSQParentCL(Component):
             for tid_idx in range(s.cfg_max_threads):
                 if s.sq_store.state_store_head[tid_idx] != s.state_sq_head_last[tid_idx]:
                     any_popped = True
-                    s.state_sq_head_last[tid_idx] = s.sq_store.state_store_head[tid_idx]
-            s.state_update_next_cycle = any_popped
+                    s.pending_next_sq_head_last[tid_idx] = s.sq_store.state_store_head[tid_idx]  # R15
+            s.pending_next_update_next_cycle = any_popped  # R15
         s.up_once_update_next_cycle = up_once_update_next_cycle
 
     def line_trace(s):

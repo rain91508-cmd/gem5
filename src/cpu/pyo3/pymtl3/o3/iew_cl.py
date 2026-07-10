@@ -47,6 +47,7 @@ class IEWCL(Component):
         cfg_max_threads=P.MaxThreads,
         cfg_dispatch_width=P.MaxWidth,
     ):
+        s.cfg_max_threads = cfg_max_threads
         # --- Sub-components (LSQ first — Dispatch needs its reference) ---
         s.lsq = LSQParentCL(cfg_max_threads=cfg_max_threads)
         s.dispatch = DispatchCL(
@@ -63,6 +64,16 @@ class IEWCL(Component):
         )
         s.fu_pool = FUPoolCL()
         s.write_back = WriteBackCL(cfg_max_threads=cfg_max_threads)
+
+        # R26: CallerIfcCL ports for ic_squash fan-out (replaces direct calls)
+        s.ic_squash_dispatch = CallerIfcCL(Type=None)
+        s.ic_squash_iq = CallerIfcCL(Type=None)
+        s.ic_squash_lsq = CallerIfcCL(Type=None)
+        s.ic_squash_wb = CallerIfcCL(Type=None)
+        s.ic_squash_dispatch //= s.dispatch.ic_squash
+        s.ic_squash_iq //= s.iq.ic_squash
+        s.ic_squash_lsq //= s.lsq.ic_squash
+        s.ic_squash_wb //= s.write_back.ic_squash
 
         # --- Internal wiring: Dispatch → IQ + LSQ ---
         # DISPATCH-5-6-7: LSQ insert now via CallerIfcCL //= connection
@@ -117,14 +128,11 @@ class IEWCL(Component):
         s.write_back.wb_wake_destreg //= s.iq.wb_wake_destreg
 
         # --- LSQP-1: VIPT speculative L1 ports ---
-        # CallerIfcCL outputs (aliased from LSQ/DTLBProbeCL)
         s.lsq_dtlb_req = s.lsq.dtlb_req  # → external DTLB
         s.lsq_dcache_va_probe_req = s.lsq.dcache_va_probe_req  # → external L1 D-Cache VA probe
         s.lsq_dcache_va_probe_pa = s.lsq.dcache_va_probe_pa  # → external L1 D-Cache PA tag compare
-        # CalleeIfcCL inputs (forward to LSQ)
         s.dtlb_resp = s.lsq.dtlb_resp  # ← from external DTLB
         s.dcache_va_probe_resp = s.lsq.dcache_va_probe_resp  # ← from external L1 D-Cache
-        # Also alias LSQ's dcache_resp and dcache_load/store_pa_req
         s.lsq_dcache_resp = s.lsq.dcache_resp
         s.lsq_dcache_load_pa_req = s.lsq.dcache_load_pa_req
         s.lsq_dcache_store_pa_req = s.lsq.dcache_store_pa_req
@@ -136,7 +144,7 @@ class IEWCL(Component):
         # ================================================================
 
         # --- Pending buffers for control signals ---
-        s.pending_ic_squash_seqnum = [0] * cfg_max_threads
+        s.pending_ic_squash_seqnum = [0] * s.cfg_max_threads
 
         # --- Exported CalleeIfcCL ports (inputs from external blocks) ---
         s.rename_to_iew = s.dispatch.rename_to_iew
@@ -145,6 +153,10 @@ class IEWCL(Component):
             s.pending_ic_squash_seqnum[tid] = seqnum
 
         def _bc_squash_rdy():
+            # R20: guard checks pending_ic_squash_seqnum availability
+            for tid in range(s.cfg_max_threads):
+                if s.pending_ic_squash_seqnum[tid] > 0:
+                    return False
             return True
 
         s.bc_iew_squash = CalleeIfcCL(
@@ -165,16 +177,14 @@ class IEWCL(Component):
         # ================================================================
         @update_once
         def up_control():
-            for tid in range(cfg_max_threads):
+            for tid in range(s.cfg_max_threads):
                 seqnum = s.pending_ic_squash_seqnum[tid]
                 if seqnum > 0:
-                    s.dispatch.ic_squash(tid, seqnum)
-                    s.iq.ic_squash(seqnum, tid)
-                    s.lsq.ic_squash(tid, seqnum)
-                    # IEW-2: Fan ic_squash to WriteBack (ADR 0025).
-                    # Updates state_squash_boundary[tid] for pop-time
-                    # completion squash detection.
-                    s.write_back.ic_squash(tid, seqnum)
+                    # R26: CallerIfcCL calls instead of direct sub-component calls
+                    s.ic_squash_dispatch(tid, seqnum)
+                    s.ic_squash_iq(seqnum, tid)
+                    s.ic_squash_lsq(tid, seqnum)
+                    s.ic_squash_wb(tid, seqnum)
                     s.pending_ic_squash_seqnum[tid] = 0
 
         s.up_control = up_control
@@ -188,6 +198,6 @@ class IEWCL(Component):
         @update_ff
         def up_iew():
             if s.reset:
-                s.pending_ic_squash_seqnum = [0] * cfg_max_threads
+                s.pending_ic_squash_seqnum = [0] * s.cfg_max_threads
             else:
                 pass
