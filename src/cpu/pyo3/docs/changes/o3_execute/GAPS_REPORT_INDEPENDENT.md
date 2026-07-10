@@ -12,11 +12,11 @@
 
 ## 1. Executive Summary
 
-The O3 CL model is broadly functional: the LSQ sub-blocks (`lq_core_cl.py`, `sq_store_cl.py`, `store_set_cl.py`), `PhysRegFileCL`, and `WriteBackCL` core are well-structured and largely spec-compliant. However, this independent review identified **48 gaps** across the execute-path blocks:
+The O3 CL model is broadly functional: the LSQ sub-blocks (`lq_core_cl.py`, `sq_store_cl.py`, `store_set_cl.py`), `PhysRegFileCL`, and `WriteBackCL` core are well-structured and largely spec-compliant. However, this independent review identified **48 gaps** across the execute-path blocks. **As of 2026-07-09: 4 of 6 CRITICAL resolved (IEW-1, IEW-2, INTIQ-1, MEMIQ-3); MEMIQ-1 resolved; IQ-1 resolved.** Remaining: 1 CRITICAL (LSQP-1 VIPT), 21 MAJOR, 21 MINOR.
 
 | Severity | Count | Examples |
 |----------|------:|----------|
-| CRITICAL | 6 | Memory execute path unwired in `IEWCL`; `ic_squash` not fanned to WriteBack; `int_iq_cl.py`/`mem_iq_cl.py` mutate `state_*` in `@update_once`; `mem_iq_cl.py` raises `RuntimeError` on full IQ; VIPT speculative L1 load path unwired in LSQParent |
+| CRITICAL | ~~6~~ 1 | ~~Memory execute path unwired in `IEWCL`~~; ~~`ic_squash` not fanned to WriteBack~~; ~~`int_iq_cl.py`/`mem_iq_cl.py` mutate `state_*` in `@update_once`~~; ~~`mem_iq_cl.py` raises `RuntimeError` on full IQ~~; VIPT speculative L1 load path unwired in LSQParent |
 | MAJOR | 21 | WriteBack writes `state_*` from Layer 1; CallerIfcCL args passed as tuples (×5); layer violations in `dispatch_cl.py`; hard-constraint try/except violations in `decode_cl.py`/`per_thread_fetch_cl.py`; IQ capacity leaks; CSR commit not implemented |
 | MINOR | 21 | Naming-convention violations, dead code, missing cleanup, simplification proxies in Commit, stale comments |
 
@@ -65,10 +65,10 @@ The 4 prior gaps (WB-G1..WB-G4) are **RESOLVED**. The 13 gaps below are new find
 
 ### 3.2 IEWCL — `/home/cp/gem5/src/cpu/pyo3/pymtl3/o3/iew_cl.py`
 
-| ID | Sev | Location | Gap |
-|----|-----|----------|-----|
-| IEW-1 | CRITICAL | `read_operand_mem_cl.py:21` declares `lsq_execute_req` CallerIfcCL; `iew_cl.py` never wires it | Memory execute path is broken end-to-end. Memory-cluster ReadOperand declares the request port but IEW parent never connects it to `LSQParentCL`. Loads/stores from the Mem IQ never reach the LSQ — the memory execute path is dead. |
-| IEW-2 | CRITICAL | `iew_cl.py` (whole file) | `ic_squash` from IEWControl is not fanned out to `WriteBackCL.ic_squash`. ADR 0025 requires WriteBack to receive squash boundaries for pop-time completion squash. Without it, `state_squash_boundary` is never updated and pop-time squash detection is dead. |
+| ID | Sev | Location | Gap | Status |
+|----|-----|----------|-----|--------|
+| IEW-1 | CRITICAL | `read_operand_mem_cl.py:21` declares `lsq_execute_req` CallerIfcCL; `iew_cl.py` never wires it | Memory execute path is broken end-to-end. Memory-cluster ReadOperand declares the request port but IEW parent never connects it to `LSQParentCL`. Loads/stores from the Mem IQ never reach the LSQ — the memory execute path is dead. | **RESOLVED 2026-07-09**: G5 pattern via `cfg_lsq_execute_store_data` plain callable in IEWCL. |
+| IEW-2 | CRITICAL | `iew_cl.py` (whole file) | `ic_squash` from IEWControl is not fanned out to `WriteBackCL.ic_squash`. ADR 0025 requires WriteBack to receive squash boundaries for pop-time completion squash. Without it, `state_squash_boundary` is never updated and pop-time squash detection is dead. | **RESOLVED 2026-07-09**: `s.write_back.ic_squash(tid, seqnum)` in `up_control` @update_once. |
 | IEW-3 | MAJOR | `iew_cl.py` | All `CallerIfcCL ports on parent blocks must be explicitly wired to sub-block outputs` (hard constraint). Need full audit of all `CallerIfcCL` declarations on `IEWCL` — ports not wired to a sub-block output must be reported as gaps. |
 | IEW-4 | MAJOR | `o3_core_cl.py:167` ("TODO: Backward control bus wiring") | Backward control bus (squash, fault, mispredict) wiring from execute path back to frontend/decode is marked TODO and not implemented. |
 | IEW-5 | MINOR | `read_operand_base_cl.py:97` ("placeholder") | ReadOperand base has a placeholder comment indicating incomplete implementation. (ReadOperand core is out of scope, but the placeholder affects IEW wiring.) |
@@ -100,26 +100,26 @@ The 4 prior gaps (WB-G1..WB-G4) are **RESOLVED**. The 13 gaps below are new find
 
 ### 3.5 IQCL parent — `/home/cp/gem5/src/cpu/pyo3/pymtl3/o3/iq_cl.py`
 
-| ID | Sev | Location | Gap |
-|----|-----|----------|-----|
-| IQ-1 | MAJOR | L96-105 | `_dispatch_rdy()` returns `True` if ANY per-cluster IQ is ready (`int OR float OR branch OR vector OR mem`). The actual target cluster (selected by routing table, L89-94) may be full. Result: dispatch accepts an instruction, then routes it to a full cluster — likely crashes or silently drops. Should check only the target cluster's `rdy()`. |
+| ID | Sev | Location | Gap | Status |
+|----|-----|----------|-----|--------|
+| IQ-1 | MAJOR | L96-105 | `_dispatch_rdy()` returns `True` if ANY per-cluster IQ is ready (`int OR float OR branch OR vector OR mem`). The actual target cluster (selected by routing table, L89-94) may be full. Result: dispatch accepts an instruction, then routes it to a full cluster — likely crashes or silently drops. Should check only the target cluster's `rdy()`. | **RESOLVED 2026-07-09**: Changed to conservative `and` of all cluster `rdy()` (L96-109). Safe: no crash risk, just conservative stall. |
 
 ### 3.6 IntIQCL — `/home/cp/gem5/src/cpu/pyo3/pymtl3/o3/int_iq_cl.py`
 
-| ID | Sev | Location | Gap |
-|----|-----|----------|-----|
-| INTIQ-1 | CRITICAL | L136, L152, L156, L173, L215 | `up_process` (`@update_once`) directly mutates `s.state_entries[i]["valid"]`, `s.state_depend_graph[...].append(i)`, `s.state_age_matrix[j][i] = True`, `s.state_entries[dep_idx]["src_ready"][s_idx] = True`, `entry["valid"] = False`. State must be written only by `@update_ff`. This breaks the 5-layer pattern and the cycle-accurate simulation contract — readers of `state_*` in the same cycle may see inconsistent values. |
-| INTIQ-2 | MAJOR | (whole file) | No `depend_graph` cleanup when entries are freed (issue or squash). Edge nodes for freed entries remain in the graph, causing memory growth and potentially incorrect wakeup of freed-source dependents. |
-| INTIQ-3 | MAJOR | (whole file) | No `age_matrix` cleanup when entries are freed. Stale matrix bits persist, leading to wrong age comparisons on subsequent allocations. |
-| INTIQ-4 | MAJOR | (whole file) | Squash invalidation walk not implemented. Squashed entries remain in the IQ (lazy squash checked only at issue time), but they are never actually freed. Capacity leak — over time the IQ fills with squashed entries and stalls dispatch. |
+| ID | Sev | Location | Gap | Status |
+|----|-----|----------|-----|--------|
+| INTIQ-1 | CRITICAL | L136, L152, L156, L173, L215 | `up_process` (`@update_once`) directly mutates `s.state_entries[i]["valid"]`, `s.state_depend_graph[...].append(i)`, `s.state_age_matrix[j][i] = True`, `s.state_entries[dep_idx]["src_ready"][s_idx] = True`, `entry["valid"] = False`. State must be written only by `@update_ff`. This breaks the 5-layer pattern and the cycle-accurate simulation contract — readers of `state_*` in the same cycle may see inconsistent values. | **RESOLVED 2026-07-09**: Pending-ops refactor: `state_*` only written in `@update_ff`; `@update_once` reads `state_*` and buffers `pending_issues`; `@update_ff` applies dealloc→wakeup→insert→squash in order. |
+| INTIQ-2 | MAJOR | (whole file) | No `depend_graph` cleanup when entries are freed (issue or squash). Edge nodes for freed entries remain in the graph, causing memory growth and potentially incorrect wakeup of freed-source dependents. | **RESOLVED 2026-07-09**: `@update_ff` dealloc path removes freed entries from `state_depend_graph` lists. Tests: `TestDependGraphCleanupOnFree`. |
+| INTIQ-3 | MAJOR | (whole file) | No `age_matrix` cleanup when entries are freed. Stale matrix bits persist, leading to wrong age comparisons on subsequent allocations. | **RESOLVED 2026-07-09**: `@update_ff` dealloc path clears `state_age_matrix` row and column. Tests: `TestAgeMatrixCleanupOnFree`. |
+| INTIQ-4 | MAJOR | (whole file) | Squash invalidation walk not implemented. Squashed entries remain in the IQ (lazy squash checked only at issue time), but they are never actually freed. Capacity leak — over time the IQ fills with squashed entries and stalls dispatch. | **DOCUMENTED**: Lazy squash design per CONTEXT.md — squashed entries drain naturally via wakeup chain. Squashed-bypass: fu_complete(squashed=True) → wb_wake_destreg → dependent woken → issued → freed. Verified by `test_squashed_issued_with_flag`. |
 
 ### 3.7 MemIQCL — `/home/cp/gem5/src/cpu/pyo3/pymtl3/o3/mem_iq_cl.py`
 
-| ID | Sev | Location | Gap |
-|----|-----|----------|-----|
-| MEMIQ-1 | CRITICAL | L208 | `_alloc_entry` raises `RuntimeError` if no free entry. This crashes the simulation. Should apply backpressure (caller's `rdy()` should reflect free-entry count) or stall. |
-| MEMIQ-2 | MAJOR | (STA/STD split path) | STA/STD splitting (per ADR 0027) allocates 2 entries for one store but does not check whether 2 entries are available before starting the split. If only 1 entry is free, the second allocation will hit MEMIQ-1 and crash. |
-| MEMIQ-3 | CRITICAL | (same locations as INTIQ-1) | Same `@update_once` state mutation layer violations as `int_iq_cl.py` — `state_entries`, `state_depend_graph`, `state_age_matrix` mutated directly in `@update_once`. |
+| ID | Sev | Location | Gap | Status |
+|----|-----|----------|-----|--------|
+| MEMIQ-1 | CRITICAL | L208 | `_alloc_entry` raises `RuntimeError` if no free entry. This crashes the simulation. Should apply backpressure (caller's `rdy()` should reflect free-entry count) or stall. | **RESOLVED 2026-07-09**: `_alloc_entry` returns -1 (graceful), `_dispatch_rdy()` requires ≥2 free entries (conservative). Tests: `TestMemIQBackpressure`. |
+| MEMIQ-2 | MAJOR | (STA/STD split path) | STA/STD splitting (per ADR 0027) allocates 2 entries for one store but does not check whether 2 entries are available before starting the split. If only 1 entry is free, the second allocation will hit MEMIQ-1 and crash. | **RESOLVED 2026-07-09**: `_dispatch_rdy()` requires ≥2 free. `_alloc_entry` returns -1 + undo-first logic for partial split. Tests: `test_dispatch_rdy_false_when_only_1_entry_free`. |
+| MEMIQ-3 | CRITICAL | (same locations as INTIQ-1) | Same `@update_once` state mutation layer violations as `int_iq_cl.py` — `state_entries`, `state_depend_graph`, `state_age_matrix` mutated directly in `@update_once`. | **RESOLVED 2026-07-09**: Same pending-ops refactor: `state_*` only in `@update_ff`; `@update_once` reads only; `_alloc_entry`/`_apply_wakeup` called from `@update_ff`. |
 
 ### 3.8 DispatchCL — `/home/cp/gem5/src/cpu/pyo3/pymtl3/o3/dispatch_cl.py`
 
@@ -173,15 +173,15 @@ The following blocks were read in full and found to be spec-compliant with no ma
 
 ## 4. Cross-Block Issues
 
-### 4.1 Memory Execute Path is End-to-End Broken
+### 4.1 Memory Execute Path ~~is End-to-End Broken~~ RESOLVED
 
 **Affected:** `iew_cl.py`, `read_operand_mem_cl.py`, `lsq_parent_cl.py`
 
-`read_operand_mem_cl.py` declares `lsq_execute_req` CallerIfcCL (L21), but `IEWCL` never wires this port to `LSQParentCL.execute_req` (or equivalent). Combined with `IEW-2` (ic_squash not fanned to WriteBack), the entire memory execute + completion path is non-functional:
-- Mem IQ issues → ReadOperandMem → ??? → LSQ (broken link)
-- LSQ completes → LSQParent → WriteBack.lsq_execute_resp (functional, but WriteBack's pop-time squash via ic_squash is unwired)
+~~`read_operand_mem_cl.py` declares `lsq_execute_req` CallerIfcCL (L21), but `IEWCL` never wires this port to `LSQParentCL.execute_req` (or equivalent).~~
 
-This is the single highest-priority fix.
+**Resolution (IEW-1 + IEW-2):** 
+- IEW-1: STD ops route to LSQ via G5 plain callable (`cfg_lsq_execute_store_data`).
+- IEW-2: `ic_squash` fanned to WriteBack via `s.write_back.ic_squash(tid, seqnum)` in `up_control`.
 
 ### 4.2 Layer-1 Writes `state_*` Across Multiple Blocks
 
@@ -217,14 +217,14 @@ ADR 0007 requires IEWControl's `ic_squash` and `ic_drain` signals to be fanned t
 
 ## 5. Cross-Block Issues (Summary Table)
 
-| ID | Severity | Blocks | Summary |
-|----|----------|--------|---------|
-| XBLOCK-1 | CRITICAL | IEW, ReadOperandMem, LSQParent | Memory execute path unwired end-to-end |
-| XBLOCK-2 | MAJOR | WriteBack, Dispatch, IntIQ, MemIQ, ROB | Layer-1 / `@update_once` writes `state_*` |
-| XBLOCK-3 | MAJOR | WriteBack | CallerIfcCL tuple-argument pattern (hard-constraint violation) |
-| XBLOCK-4 | MAJOR | Decode, PerThreadFetch | `except Exception` swallows TypeErrors (hard-constraint violation) |
-| XBLOCK-5 | MAJOR | IQ parent, IntIQ, MemIQ | IQ capacity leaks + crash-on-full + wrong dispatch_rdy |
-| XBLOCK-6 | MAJOR | IEW, WriteBack | ic_squash / ic_drain fan-out missing |
+| ID | Severity | Blocks | Summary | Status |
+|----|----------|--------|---------|--------|
+| XBLOCK-1 | CRITICAL | IEW, ReadOperandMem, LSQParent | Memory execute path unwired end-to-end | **RESOLVED** (IEW-1/IEW-2) |
+| XBLOCK-2 | MAJOR | ~~WriteBack, Dispatch, IntIQ, MemIQ, ROB~~ | Layer-1 / `@update_once` writes `state_*` | **PARTIAL**: INTIQ-1/MEMIQ-3 resolved. WriteBack/Dispatch/ROB still outstanding. |
+| XBLOCK-3 | MAJOR | WriteBack | CallerIfcCL tuple-argument pattern (hard-constraint violation) | Outstanding |
+| XBLOCK-4 | MAJOR | Decode, PerThreadFetch | `except Exception` swallows TypeErrors (hard-constraint violation) | Outstanding |
+| XBLOCK-5 | MAJOR | ~~IQ parent, IntIQ, MemIQ~~ | IQ capacity leaks + crash-on-full + wrong dispatch_rdy | **RESOLVED**: IQ-1 (conservative and), MEMIQ-1 (graceful -1), INTIQ-2/3 (cleanup), INTIQ-4 (documented lazy squash). |
+| XBLOCK-6 | MAJOR | IEW, WriteBack | ic_squash / ic_drain fan-out missing | **IEW-2 RESOLVED** (`ic_squash` to WriteBack). `ic_drain` fan-out (IEW-7) not yet implemented. |
 
 ---
 

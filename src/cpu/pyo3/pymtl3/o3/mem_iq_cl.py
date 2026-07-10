@@ -3,6 +3,9 @@
 At dispatch, a store instruction creates STA + STD entries (same seqnum).
 A load creates LDA entry. Each micro-op issues independently through the
 N×N age matrix. STA/LDA route to AddressCalcFU for eff_addr computation.
+
+MEMIQ-3 fix: @update_once reads state_* only, buffers issues in
+pending_issues. All state mutations happen in @update_ff (Layer 5).
 """
 
 import os, sys
@@ -37,31 +40,38 @@ class MemIQCL(Component):
         s.cfg_num_phys_regs = cfg_num_phys_regs
         s.cfg_issue_width = cfg_issue_width
 
-        # Entry: {valid, inst, tid, uop_type, src_ready[], all_ready, seqnum}
+        # Entry: {valid, inst, tid, uop_type, src_ready[], all_ready, seqnum,
+        #         lq_idx, sq_idx}
         def _make_entry():
             return {
                 "valid": False, "inst": None, "tid": 0,
                 "uop_type": None,  # 'STA', 'STD', 'LDA'
                 "src_ready": [False] * s.cfg_max_src_regs,
                 "all_srcs_ready": False, "seqnum": 0,
+                "lq_idx": -1, "sq_idx": -1,
             }
 
-        # MEMIQ-3: Renamed pending_entries → pending_entries,
-        # pending_depend_graph → pending_depend_graph,
-        # pending_age_matrix → pending_age_matrix.
-        # Written by @update_once (up_process), not @update_ff, so they
-        # are pending_* (combination state), not state_* (per 5-layer
-        # pattern). state_squash_boundary stays state_* (@update_ff only).
-        s.pending_entries = [_make_entry() for _ in range(s.cfg_iq_size)]
-        s.pending_depend_graph = [[] for _ in range(s.cfg_num_phys_regs)]
-        s.pending_age_matrix = [
+        # -------------------------------------------------------------------
+        # Persistent state (MEMIQ-3 fix: only @update_ff writes these)
+        # -------------------------------------------------------------------
+        s.state_entries = [_make_entry() for _ in range(s.cfg_iq_size)]
+        s.state_depend_graph = [[] for _ in range(s.cfg_num_phys_regs)]
+        s.state_age_matrix = [
             [False] * s.cfg_iq_size for _ in range(s.cfg_iq_size)
         ]
         s.state_squash_boundary = [0] * s.cfg_max_threads
 
+        # -------------------------------------------------------------------
+        # Layer 1 pending (set by CalleeIfcCL, consumed by @update_ff)
+        # -------------------------------------------------------------------
         s.pending_insert = None
         s.pending_wakeup_dests = []
         s.pending_squash = [0] * s.cfg_max_threads
+
+        # -------------------------------------------------------------------
+        # Pending ops: @update_once → @update_ff
+        # -------------------------------------------------------------------
+        s.pending_issues = []  # list of issue-op dicts: {"idx": int, "inst": ref}
 
         s.iq_issue = CallerIfcCL(Type=object)
 
@@ -74,7 +84,7 @@ class MemIQCL(Component):
             # STA+STD (2 entries). Loads only need 1, but we can't know the
             # next request type at rdy() time. Conservative but safe.
             free = sum(1 for i in range(s.cfg_iq_size)
-                       if not s.pending_entries[i]["valid"])
+                       if not s.state_entries[i]["valid"])
             return free >= 2
 
         s.iq_dispatch = CalleeIfcCL(method=_dispatch_method, rdy=_dispatch_rdy)
@@ -97,59 +107,20 @@ class MemIQCL(Component):
 
         s.ic_squash = CalleeIfcCL(method=_squash_method, rdy=_squash_rdy)
 
-        # --- @update_once: process insert, wakeup, select, issue ---
+        # -------------------------------------------------------------------
+        # @update_once: select + issue (reads state_* only, MEMIQ-3 fix)
+        # -------------------------------------------------------------------
         @update_once
         def up_process():
-            # ADR 0027: STA/STD splitting at dispatch-time insert
-            if s.pending_insert is not None:
-                req = s.pending_insert
-                is_store = req.is_store
-                is_load = req.is_load
-                seqnum = req.inst.seqnum if req.inst else 0
-
-                if is_store:
-                    # Create STA entry (address calc)
-                    idx1 = _alloc_entry(s, req, "STA", seqnum)
-                    if idx1 < 0:
-                        # MEMIQ-1: no space — skip insert, keep pending
-                        pass
-                    else:
-                        # Create STD entry (data delivery)
-                        idx2 = _alloc_entry(s, req, "STD", seqnum)
-                        if idx2 < 0:
-                            # MEMIQ-1: STA allocated but no room for STD.
-                            # Undo STA allocation to avoid partial insert.
-                            e = s.pending_entries[idx1]
-                            e["valid"] = False
-                            e["inst"] = None
-                            e["uop_type"] = None
-                        else:
-                            s.pending_insert = None  # success
-                elif is_load:
-                    idx = _alloc_entry(s, req, "LDA", seqnum)
-                    if idx >= 0:
-                        s.pending_insert = None
-                    # else: no space — keep pending for next cycle
-                else:
-                    idx = _alloc_entry(s, req, None, seqnum)
-                    if idx >= 0:
-                        s.pending_insert = None
-
-            # Process wakeups
-            for dest_regs, _decr_wb in s.pending_wakeup_dests:
-                for flat_idx in dest_regs:
-                    if 0 <= flat_idx < s.cfg_num_phys_regs:
-                        for dep_idx in s.pending_depend_graph[flat_idx]:
-                            if s.pending_entries[dep_idx]["valid"]:
-                                _mark_src_ready(s, dep_idx, flat_idx)
-            s.pending_wakeup_dests.clear()
-
             # Select + Issue (N×N age matrix, per-cluster)
+            # Track locally-claimed indices for multi-issue per cycle.
+            claimed = set()
             for _ in range(s.cfg_issue_width):
-                best = _select_oldest_ready(s)
+                best = _select_oldest_ready(s, claimed)
                 if best < 0:
                     break
-                entry = s.pending_entries[best]
+                claimed.add(best)
+                entry = s.state_entries[best]
                 squashed = _check_squash(s, entry)
                 uop_str = entry.get("uop_type")
                 uop = MemUopType.NONE
@@ -166,38 +137,91 @@ class MemIQCL(Component):
                     lq_idx=entry.get("lq_idx", -1),
                     sq_idx=entry.get("sq_idx", -1),
                 ))
-                # Deallocate entry + INTIQ-2/3 cleanup
-                entry["valid"] = False
-                entry["inst"] = None
-                # INTIQ-2: Remove this entry from depend_graph producer lists.
-                if inst is not None and hasattr(inst, 'phys_src_reg'):
-                    for src_reg in inst.phys_src_reg:
-                        flat = getattr(src_reg, 'flat_index', -1)
-                        if 0 <= flat < s.cfg_num_phys_regs:
-                            dg = s.pending_depend_graph[flat]
-                            if best in dg:
-                                dg.remove(best)
-                # INTIQ-3: Clear age_matrix row and col for this entry.
-                for j in range(s.cfg_iq_size):
-                    s.pending_age_matrix[best][j] = False
-                    s.pending_age_matrix[j][best] = False
+                # Buffer deallocation for @update_ff
+                s.pending_issues.append({
+                    "idx": best,
+                    "inst": inst,
+                })
 
         s.up_process = up_process
 
-        # --- @update_ff ---
+        # -------------------------------------------------------------------
+        # @update_ff: apply deferred state mutations (MEMIQ-3 fix)
+        #
+        # Order: dealloc → wakeups → insert → squash
+        # -------------------------------------------------------------------
         @update_ff
         def up_commit():
             if s.reset:
-                s.pending_entries = [_make_entry() for _ in range(s.cfg_iq_size)]
-                s.pending_depend_graph = [[] for _ in range(s.cfg_num_phys_regs)]
-                s.pending_age_matrix = [
+                s.state_entries = [_make_entry() for _ in range(s.cfg_iq_size)]
+                s.state_depend_graph = [[] for _ in range(s.cfg_num_phys_regs)]
+                s.state_age_matrix = [
                     [False] * s.cfg_iq_size for _ in range(s.cfg_iq_size)
                 ]
                 s.state_squash_boundary = [0] * s.cfg_max_threads
                 s.pending_insert = None
                 s.pending_wakeup_dests = []
                 s.pending_squash = [0] * s.cfg_max_threads
+                s.pending_issues = []
             else:
+                # --- 1. Deallocate issued entries ---
+                for issue_op in s.pending_issues:
+                    idx = issue_op["idx"]
+                    inst = issue_op["inst"]
+                    s.state_entries[idx]["valid"] = False
+                    s.state_entries[idx]["inst"] = None
+                    # INTIQ-2: Remove from depend_graph producer lists
+                    if inst is not None and hasattr(inst, 'phys_src_reg'):
+                        for src_reg in inst.phys_src_reg:
+                            flat = getattr(src_reg, 'flat_index', -1)
+                            if 0 <= flat < s.cfg_num_phys_regs:
+                                dg = s.state_depend_graph[flat]
+                                if idx in dg:
+                                    dg.remove(idx)
+                    # INTIQ-3: Clear age_matrix row and col
+                    for j in range(s.cfg_iq_size):
+                        s.state_age_matrix[idx][j] = False
+                        s.state_age_matrix[j][idx] = False
+                s.pending_issues.clear()
+
+                # --- 2. Apply wakeups ---
+                for dest_regs, _decr_wb in s.pending_wakeup_dests:
+                    for flat_idx in dest_regs:
+                        if 0 <= flat_idx < s.cfg_num_phys_regs:
+                            for dep_idx in s.state_depend_graph[flat_idx]:
+                                if s.state_entries[dep_idx]["valid"]:
+                                    _apply_wakeup(s, dep_idx, flat_idx)
+                s.pending_wakeup_dests.clear()
+
+                # --- 3. Apply dispatch insert (STA/STD/LDA splitting) ---
+                if s.pending_insert is not None:
+                    req = s.pending_insert
+                    is_store = req.is_store
+                    is_load = req.is_load
+                    seqnum = req.inst.seqnum if req.inst else 0
+
+                    if is_store:
+                        idx1 = _alloc_entry(s, req, "STA", seqnum)
+                        if idx1 >= 0:
+                            idx2 = _alloc_entry(s, req, "STD", seqnum)
+                            if idx2 < 0:
+                                # Undo STA allocation
+                                e = s.state_entries[idx1]
+                                e["valid"] = False
+                                e["inst"] = None
+                                e["uop_type"] = None
+                            else:
+                                s.pending_insert = None  # success
+                    elif is_load:
+                        idx = _alloc_entry(s, req, "LDA", seqnum)
+                        if idx >= 0:
+                            s.pending_insert = None
+                    else:
+                        idx = _alloc_entry(s, req, None, seqnum)
+                        if idx >= 0:
+                            s.pending_insert = None
+
+                # --- 4. Apply squash ---
                 for tid in range(s.cfg_max_threads):
                     if s.pending_squash[tid] > 0:
                         s.state_squash_boundary[tid] = s.pending_squash[tid]
@@ -215,7 +239,49 @@ class MemIQCL(Component):
         )
 
 
-# --- Internal helpers ---
+# =========================================================================
+# Internal helpers — read-only (used by @update_once)
+# =========================================================================
+
+def _select_oldest_ready(s, claimed=None):
+    """N×N age matrix: return index of oldest ready entry, or -1.
+    Reads state_* only. `claimed` excludes entries already selected this cycle.
+    """
+    if claimed is None:
+        claimed = set()
+    for i in range(s.cfg_iq_size):
+        if i in claimed:
+            continue
+        e = s.state_entries[i]
+        if not e["valid"] or not e["all_srcs_ready"]:
+            continue
+        oldest = True
+        for j in range(s.cfg_iq_size):
+            if j != i and j not in claimed:
+                ej = s.state_entries[j]
+                if ej["valid"] and ej["all_srcs_ready"]:
+                    if s.state_age_matrix[j][i]:
+                        oldest = False
+                        break
+        if oldest:
+            return i
+    return -1
+
+
+def _check_squash(s, entry):
+    """Lazy squash: check seqnum against squash_boundary[tid].
+    Reads state_* only.
+    """
+    tid = entry["tid"]
+    inst = entry["inst"]
+    if inst and s.state_squash_boundary[tid] > 0:
+        return inst.seqnum > s.state_squash_boundary[tid]
+    return False
+
+
+# =========================================================================
+# Internal helpers — state mutators (called from @update_ff only)
+# =========================================================================
 
 def _alloc_entry(s, req, uop_type, seqnum):
     """Allocate one IQ entry from dispatch request.
@@ -223,10 +289,12 @@ def _alloc_entry(s, req, uop_type, seqnum):
     Returns the allocated index, or -1 if no free entry (MEMIQ-1: graceful
     failure instead of RuntimeError — rdy() should prevent this, but
     defensive handling avoids simulation crashes on caller bugs).
+
+    Called ONLY from @update_ff. Mutates state_*.
     """
     for i in range(s.cfg_iq_size):
-        if not s.pending_entries[i]["valid"]:
-            e = s.pending_entries[i]
+        if not s.state_entries[i]["valid"]:
+            e = s.state_entries[i]
             e["valid"] = True
             e["inst"] = req.inst
             e["tid"] = req.inst.tid if req.inst else 0
@@ -245,18 +313,21 @@ def _alloc_entry(s, req, uop_type, seqnum):
                 if not req.ready_src_idx[s_idx] and s_idx < len(req.phys_src_reg):
                     src = req.phys_src_reg[s_idx]
                     if 0 <= src.flat_index < s.cfg_num_phys_regs:
-                        s.pending_depend_graph[src.flat_index].append(i)
+                        s.state_depend_graph[src.flat_index].append(i)
             # Update age matrix
             for j in range(s.cfg_iq_size):
-                if s.pending_entries[j]["valid"] and j != i:
-                    s.pending_age_matrix[j][i] = True
+                if s.state_entries[j]["valid"] and j != i:
+                    s.state_age_matrix[j][i] = True
             return i
     return -1  # MEMIQ-1: no free entry — graceful failure
 
 
-def _mark_src_ready(s, dep_idx, producer_flat_idx):
-    """Mark the source operand that depends on producer_flat_idx as ready."""
-    e = s.pending_entries[dep_idx]
+def _apply_wakeup(s, dep_idx, producer_flat_idx):
+    """Mark the source operand that depends on producer_flat_idx as ready.
+
+    Called ONLY from @update_ff. Mutates state_*.
+    """
+    e = s.state_entries[dep_idx]
     inst = e["inst"]
     if inst and hasattr(inst, 'phys_src_reg'):
         for s_idx in range(len(inst.phys_src_reg)):
@@ -265,30 +336,6 @@ def _mark_src_ready(s, dep_idx, producer_flat_idx):
                 break
     # Re-evaluate all_srcs_ready (check only actual source count)
     num_src = len(inst.phys_src_reg) if (inst and hasattr(inst, 'phys_src_reg')) else 0
-    e["all_srcs_ready"] = all(e["src_ready"][s] for s in range(num_src)) if num_src > 0 else True
-
-
-def _select_oldest_ready(s):
-    """N×N age matrix: return index of oldest ready entry, or -1."""
-    for i in range(s.cfg_iq_size):
-        e = s.pending_entries[i]
-        if not e["valid"] or not e["all_srcs_ready"]:
-            continue
-        oldest = True
-        for j in range(s.cfg_iq_size):
-            if j != i and s.pending_entries[j]["valid"] and s.pending_entries[j]["all_srcs_ready"]:
-                if s.pending_age_matrix[j][i]:
-                    oldest = False
-                    break
-        if oldest:
-            return i
-    return -1
-
-
-def _check_squash(s, entry):
-    """Lazy squash: check seqnum against squash_boundary[tid]."""
-    tid = entry["tid"]
-    inst = entry["inst"]
-    if inst and s.state_squash_boundary[tid] > 0:
-        return inst.seqnum > s.state_squash_boundary[tid]
-    return False
+    e["all_srcs_ready"] = all(
+        e["src_ready"][s] for s in range(num_src)
+    ) if num_src > 0 else True

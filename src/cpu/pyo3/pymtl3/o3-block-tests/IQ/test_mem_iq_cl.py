@@ -51,7 +51,7 @@ class TestMemIQSTASTD:
 
         # Count valid entries
         sta = std = 0
-        for e in dut.pending_entries:
+        for e in dut.state_entries:
             if e["valid"]:
                 if e.get("uop_type") == "STA":
                     sta += 1
@@ -92,7 +92,7 @@ class TestMemIQSTASTD:
         dut.iq_dispatch(req)
         dut.sim_tick()
 
-        lda = sum(1 for e in dut.pending_entries
+        lda = sum(1 for e in dut.state_entries
                   if e["valid"] and e.get("uop_type") == "LDA")
         assert lda == 1
 
@@ -185,7 +185,7 @@ class TestMemIQBackpressure:
         dut.sim_tick()
         # The over-capacity insert should have been dropped, not crashed
         # Verify original entries are intact
-        valid_count = sum(1 for e in dut.pending_entries if e["valid"])
+        valid_count = sum(1 for e in dut.state_entries if e["valid"])
         assert valid_count == 4  # still full, no corruption
 
 
@@ -225,17 +225,17 @@ class TestMemIQCleanupOnFree:
         dut.sim_tick()
         entry_idx = None
         for i in range(dut.cfg_iq_size):
-            if dut.pending_entries[i]["valid"]:
+            if dut.state_entries[i]["valid"]:
                 entry_idx = i
                 break
         assert entry_idx is not None
-        assert entry_idx in dut.pending_depend_graph[5]
+        assert entry_idx in dut.state_depend_graph[5]
         # Wake up producer → LDA ready → issued + freed
         dut.wb_wake_destreg(dest_regs=[5], decr_wb_outstanding=False)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.pending_entries[entry_idx]["valid"] is False
-        assert entry_idx not in dut.pending_depend_graph[5]
+        assert dut.state_entries[entry_idx]["valid"] is False
+        assert entry_idx not in dut.state_depend_graph[5]
 
     def test_issue_clears_age_matrix_row_and_col(self):
         dut = make_mem_iq(cfg_iq_size=8)
@@ -250,18 +250,18 @@ class TestMemIQCleanupOnFree:
             src_regs=[PhysRegId(reg_class=REG_CLASS_INT, index=6, flat_index=6)],
         ))
         dut.sim_tick()
-        indices = [i for i in range(dut.cfg_iq_size) if dut.pending_entries[i]["valid"]]
+        indices = [i for i in range(dut.cfg_iq_size) if dut.state_entries[i]["valid"]]
         assert len(indices) == 2
         idx0, idx1 = indices
-        assert dut.pending_age_matrix[idx0][idx1] is True
+        assert dut.state_age_matrix[idx0][idx1] is True
         # Wake up idx0's producer → idx0 issued + freed
         dut.wb_wake_destreg(dest_regs=[5], decr_wb_outstanding=False)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.pending_entries[idx0]["valid"] is False
+        assert dut.state_entries[idx0]["valid"] is False
         for j in range(dut.cfg_iq_size):
-            assert dut.pending_age_matrix[idx0][j] is False
-            assert dut.pending_age_matrix[j][idx0] is False
+            assert dut.state_age_matrix[idx0][j] is False
+            assert dut.state_age_matrix[j][idx0] is False
 
     def test_reused_slot_does_not_inherit_stale_age(self):
         dut = make_mem_iq(cfg_iq_size=8)
@@ -277,23 +277,23 @@ class TestMemIQCleanupOnFree:
             src_regs=[PhysRegId(reg_class=REG_CLASS_INT, index=6, flat_index=6)],
         ))
         dut.sim_tick()
-        indices = [i for i in range(dut.cfg_iq_size) if dut.pending_entries[i]["valid"]]
+        indices = [i for i in range(dut.cfg_iq_size) if dut.state_entries[i]["valid"]]
         assert len(indices) == 2
         idx_a, idx_b = indices
-        assert dut.pending_age_matrix[idx_a][idx_b] is True
+        assert dut.state_age_matrix[idx_a][idx_b] is True
         # Wake up A → A issued + freed
         dut.wb_wake_destreg(dest_regs=[5], decr_wb_outstanding=False)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.pending_entries[idx_a]["valid"] is False
+        assert dut.state_entries[idx_a]["valid"] is False
         # Insert C (not-ready load) — reuses slot idx_a
         dut.iq_dispatch(_make_mem_req(
             seqnum=30, is_load=True, num_src=1, ready_src=[False],
             src_regs=[PhysRegId(reg_class=REG_CLASS_INT, index=7, flat_index=7)],
         ))
         dut.sim_tick()
-        assert dut.pending_entries[idx_a]["valid"] is True
+        assert dut.state_entries[idx_a]["valid"] is True
         # C is NEWER than B → age_matrix[idx_a][idx_b] must be False
-        assert dut.pending_age_matrix[idx_a][idx_b] is False
+        assert dut.state_age_matrix[idx_a][idx_b] is False
         # B is older than C → age_matrix[idx_b][idx_a] must be True
-        assert dut.pending_age_matrix[idx_b][idx_a] is True
+        assert dut.state_age_matrix[idx_b][idx_a] is True

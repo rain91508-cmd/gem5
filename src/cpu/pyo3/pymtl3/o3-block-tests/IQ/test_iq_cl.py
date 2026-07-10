@@ -69,10 +69,10 @@ class TestDispatchRdy:
         dut.iq_dispatch(_make_req(seqnum=2, num_src=1, ready_src=[False]))
         dut.sim_tick()
         # int_iq should now be full (2/2 entries)
-        int_full = all(e["valid"] for e in dut.int_iq.pending_entries)
+        int_full = all(e["valid"] for e in dut.int_iq.state_entries)
         assert int_full, "Test setup failed: int_iq not full"
         # float_iq should be empty (has space)
-        assert any(not e["valid"] for e in dut.float_iq.pending_entries)
+        assert any(not e["valid"] for e in dut.float_iq.state_entries)
         # IQ-1: parent rdy() must be False because int_iq is full,
         # even though float_iq has space.
         assert dut.iq_dispatch.rdy() is False
@@ -93,6 +93,6 @@ class TestDispatchRdy:
         dut.iq_dispatch(_make_req(seqnum=2, op_class='FPU_ADD_S',
                                   num_src=1, ready_src=[False]))
         dut.sim_tick()
-        float_full = all(e["valid"] for e in dut.float_iq.pending_entries)
+        float_full = all(e["valid"] for e in dut.float_iq.state_entries)
         assert float_full, "Test setup failed: float_iq not full"
         assert dut.iq_dispatch.rdy() is False

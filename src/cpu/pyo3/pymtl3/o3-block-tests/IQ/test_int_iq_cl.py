@@ -35,7 +35,7 @@ class TestReset:
     def test_after_reset_no_entries(self):
         dut = make_int_iq()
         for i in range(dut.cfg_iq_size):
-            assert dut.pending_entries[i]["valid"] is False
+            assert dut.state_entries[i]["valid"] is False
 
     def test_after_reset_squash_boundary_zero(self):
         dut = make_int_iq()
@@ -49,7 +49,7 @@ class TestDispatchInsert:
         # Use not-ready source so entry stays in IQ (not immediately issued)
         dut.iq_dispatch(_make_req(seqnum=42, num_src=1, ready_src=[False]))
         dut.sim_tick()
-        found = any(e["valid"] for e in dut.pending_entries)
+        found = any(e["valid"] for e in dut.state_entries)
         assert found
 
     def test_insert_when_full_returns_not_ready(self):
@@ -89,7 +89,7 @@ class TestDependGraph:
         dut.iq_dispatch(req)
         dut.sim_tick()
         # Dependent should be in dependGraph[5] (waiting for flat_index=5 producer)
-        assert len(dut.pending_depend_graph[5]) >= 1
+        assert len(dut.state_depend_graph[5]) >= 1
 
 
 class TestWakeup:
@@ -104,15 +104,15 @@ class TestWakeup:
         # Find dependent entry
         dep_idx = None
         for i in range(dut.cfg_iq_size):
-            if dut.pending_entries[i]["valid"]:
+            if dut.state_entries[i]["valid"]:
                 dep_idx = i; break
         assert dep_idx is not None
-        assert dut.pending_entries[dep_idx]["src_ready"][0] is False
+        assert dut.state_entries[dep_idx]["src_ready"][0] is False
 
         dut.wb_wake_destreg(dest_regs=[5], decr_wb_outstanding=False)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.pending_entries[dep_idx]["src_ready"][0] is True
+        assert dut.state_entries[dep_idx]["src_ready"][0] is True
 
 
 class TestSelect:
@@ -170,7 +170,7 @@ class TestSquash:
 def _find_valid_entry(dut):
     """Return the index of the first valid entry, or None."""
     for i in range(dut.cfg_iq_size):
-        if dut.pending_entries[i]["valid"]:
+        if dut.state_entries[i]["valid"]:
             return i
     return None
 
@@ -187,14 +187,14 @@ class TestDependGraphCleanupOnFree:
         dut.sim_tick()
         entry_idx = _find_valid_entry(dut)
         assert entry_idx is not None
-        assert entry_idx in dut.pending_depend_graph[5]
+        assert entry_idx in dut.state_depend_graph[5]
         # Wake up the producer → entry becomes ready → issued + freed
         dut.wb_wake_destreg(dest_regs=[5], decr_wb_outstanding=False)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.pending_entries[entry_idx]["valid"] is False
+        assert dut.state_entries[entry_idx]["valid"] is False
         # INTIQ-2: depend_graph[5] should no longer contain entry_idx
-        assert entry_idx not in dut.pending_depend_graph[5]
+        assert entry_idx not in dut.state_depend_graph[5]
 
     def test_free_entry_removed_from_all_depend_graph_lists(self):
         dut = make_int_iq(cfg_iq_size=8, cfg_max_src_regs=2)
@@ -208,16 +208,16 @@ class TestDependGraphCleanupOnFree:
         dut.sim_tick()
         entry_idx = _find_valid_entry(dut)
         assert entry_idx is not None
-        assert entry_idx in dut.pending_depend_graph[5]
-        assert entry_idx in dut.pending_depend_graph[6]
+        assert entry_idx in dut.state_depend_graph[5]
+        assert entry_idx in dut.state_depend_graph[6]
         # Wake up both producers → entry issued + freed
         dut.wb_wake_destreg(dest_regs=[5, 6], decr_wb_outstanding=False)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.pending_entries[entry_idx]["valid"] is False
+        assert dut.state_entries[entry_idx]["valid"] is False
         # INTIQ-2: both depend_graph lists cleaned
-        assert entry_idx not in dut.pending_depend_graph[5]
-        assert entry_idx not in dut.pending_depend_graph[6]
+        assert entry_idx not in dut.state_depend_graph[5]
+        assert entry_idx not in dut.state_depend_graph[6]
 
     def test_other_entries_not_affected_by_cleanup(self):
         """Cleanup of freed entry must not remove other entries' deps."""
@@ -234,24 +234,24 @@ class TestDependGraphCleanupOnFree:
             src_regs=[PhysRegId(reg_class=REG_CLASS_INT, index=5, flat_index=5)],
         ))
         dut.sim_tick()
-        indices = [i for i in range(dut.cfg_iq_size) if dut.pending_entries[i]["valid"]]
+        indices = [i for i in range(dut.cfg_iq_size) if dut.state_entries[i]["valid"]]
         assert len(indices) == 2
         idx_a, idx_b = indices
         # Both are in depend_graph[5]
-        assert idx_a in dut.pending_depend_graph[5]
-        assert idx_b in dut.pending_depend_graph[5]
+        assert idx_a in dut.state_depend_graph[5]
+        assert idx_b in dut.state_depend_graph[5]
         # Wake up producer 5 → both ready → A (older) issued first, freed
         dut.wb_wake_destreg(dest_regs=[5], decr_wb_outstanding=False)
         dut.sim_tick()
         dut.sim_tick()
         # A freed, B may also be issued (issue_width default=1, so only A issued)
-        assert dut.pending_entries[idx_a]["valid"] is False
+        assert dut.state_entries[idx_a]["valid"] is False
         # INTIQ-2: only idx_a removed from depend_graph[5], idx_b still present
-        assert idx_a not in dut.pending_depend_graph[5]
+        assert idx_a not in dut.state_depend_graph[5]
         # idx_b may or may not still be valid (depends on issue width),
         # but it should NOT have been removed from depend_graph by A's cleanup
-        if dut.pending_entries[idx_b]["valid"]:
-            assert idx_b in dut.pending_depend_graph[5]
+        if dut.state_entries[idx_b]["valid"]:
+            assert idx_b in dut.state_depend_graph[5]
 
 
 class TestAgeMatrixCleanupOnFree:
@@ -270,20 +270,20 @@ class TestAgeMatrixCleanupOnFree:
             src_regs=[PhysRegId(reg_class=REG_CLASS_INT, index=6, flat_index=6)],
         ))
         dut.sim_tick()
-        indices = [i for i in range(dut.cfg_iq_size) if dut.pending_entries[i]["valid"]]
+        indices = [i for i in range(dut.cfg_iq_size) if dut.state_entries[i]["valid"]]
         assert len(indices) == 2
         idx0, idx1 = indices
         # idx0 is older than idx1
-        assert dut.pending_age_matrix[idx0][idx1] is True
+        assert dut.state_age_matrix[idx0][idx1] is True
         # Wake up idx0's producer → idx0 issued + freed
         dut.wb_wake_destreg(dest_regs=[5], decr_wb_outstanding=False)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.pending_entries[idx0]["valid"] is False
+        assert dut.state_entries[idx0]["valid"] is False
         # INTIQ-3: row and col for idx0 cleared
         for j in range(dut.cfg_iq_size):
-            assert dut.pending_age_matrix[idx0][j] is False
-            assert dut.pending_age_matrix[j][idx0] is False
+            assert dut.state_age_matrix[idx0][j] is False
+            assert dut.state_age_matrix[j][idx0] is False
 
     def test_reused_slot_does_not_inherit_stale_age(self):
         """Stale age bits must not make a reused slot appear older than it is."""
@@ -300,16 +300,16 @@ class TestAgeMatrixCleanupOnFree:
             src_regs=[PhysRegId(reg_class=REG_CLASS_INT, index=6, flat_index=6)],
         ))
         dut.sim_tick()
-        indices = [i for i in range(dut.cfg_iq_size) if dut.pending_entries[i]["valid"]]
+        indices = [i for i in range(dut.cfg_iq_size) if dut.state_entries[i]["valid"]]
         assert len(indices) == 2
         idx_a, idx_b = indices
         # A older than B
-        assert dut.pending_age_matrix[idx_a][idx_b] is True
+        assert dut.state_age_matrix[idx_a][idx_b] is True
         # Wake up A → A issued + freed
         dut.wb_wake_destreg(dest_regs=[5], decr_wb_outstanding=False)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.pending_entries[idx_a]["valid"] is False
+        assert dut.state_entries[idx_a]["valid"] is False
         # Insert C (not-ready) — should reuse slot idx_a (first free)
         dut.iq_dispatch(_make_req(
             seqnum=30, num_src=1, ready_src=[False],
@@ -317,8 +317,8 @@ class TestAgeMatrixCleanupOnFree:
         ))
         dut.sim_tick()
         # C now in slot idx_a, B still in idx_b
-        assert dut.pending_entries[idx_a]["valid"] is True
+        assert dut.state_entries[idx_a]["valid"] is True
         # C is NEWER than B → age_matrix[idx_a][idx_b] (C older than B) must be False
-        assert dut.pending_age_matrix[idx_a][idx_b] is False
+        assert dut.state_age_matrix[idx_a][idx_b] is False
         # B is older than C → age_matrix[idx_b][idx_a] must be True
-        assert dut.pending_age_matrix[idx_b][idx_a] is True
+        assert dut.state_age_matrix[idx_b][idx_a] is True
