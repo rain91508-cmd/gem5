@@ -197,6 +197,10 @@ class LQCoreCL(Component):
         # GAP-R3-4: dcache_resp_stall CallerIfcCL — fires when FIFO is full
         s.dcache_resp_stall = CallerIfcCL()  # @export
 
+        # LSQP-2: squash entry operations — parent buffers squash indices,
+        # @update_ff applies them (instead of parent directly mutating state).
+        s.pending_squash_entries = []  # list of LQ indices to invalidate
+
         # Pending snoop invalidation (Spec §1.7, ADR 0016) — D-Cache snoop
         # marks in-flight loads with possible_load_violation flag.
         s.pending_snoop = False
@@ -406,6 +410,17 @@ class LQCoreCL(Component):
                 s.pending_tlbi_inv[tid] = True
             return method
         s.tlbi_inv = CalleeIfcCL(method=_tlbi_inv_method(), rdy=lambda: True)
+
+        # LSQP-2: squash_entry CalleeIfcCL — parent queues squash indices.
+        # @update_ff processes them (sets valid=False) instead of parent
+        # directly mutating state_lq[idx]["valid"].
+        def _squash_entry_method():
+            def method(idx):
+                s.pending_squash_entries.append(idx)
+            return method
+        s.squash_entry = CalleeIfcCL(
+            method=_squash_entry_method(), rdy=lambda: True,
+        )
 
         # C3: has_stale(tid) — combinational read for sync barrier polling
         # (Spec §1.12).  Parent polls both lq_core.has_stale(tid) and
@@ -1132,6 +1147,16 @@ class LQCoreCL(Component):
                 if s.pending_snoop_processed:
                     s.pending_snoop = False
                     s.pending_snoop_processed = False
+                # LSQP-2: process squash entries — parent queues indices,
+                # @update_ff invalidates + cleans up stale state.
+                for idx in s.pending_squash_entries:
+                    if idx < s.cfg_lq_size and s.state_lq[idx]["valid"]:
+                        e = s.state_lq[idx]
+                        e["valid"] = False
+                        e["pending_producers"] = 0
+                        e["stalled"] = False
+                        e["stalling_store_seq"] = 0
+                s.pending_squash_entries.clear()
                 # C2: commit_loads — pop LQ head entries with seqnum <= youngest
                 for cl_tid in range(s.cfg_max_threads):
                     if s.pending_commit_load[cl_tid]:

@@ -16,33 +16,37 @@ class TestReset:
     def test_after_reset_all_slots_empty(self):
         dut = make_write_back()
         for slot in range(dut.cfg_max_width):
-            assert dut.pending_completion_buf[slot].valid is False
+            assert dut.state_completion_buf[slot].valid is False
 
     def test_after_reset_next_slot_zero(self):
         dut = make_write_back()
-        assert dut.pending_next_slot == 0
+        assert dut.state_next_slot == 0
 
 
 class TestFuComplete:
     """fu_complete CalleeIfcCL (Spec §1.1)."""
 
     def test_fu_complete_buffers_into_pending(self):
+        """WB-NEW-1: insert deferred to @update_ff. Need sim_tick()."""
         dut = make_write_back()
         bundle = FUCompleteBundle(valid=True, seqnum=42, dest_count=1)
         bundle.result_data[0] = FUDestResult(valid=True, data=100)
         dut.fu_complete(bundle)
-        assert dut.pending_completion_buf[0].valid is True
-        assert dut.pending_completion_buf[0].seqnum == 42
-        assert dut.pending_completion_buf[0].result_data[0].data == 100
+        dut.sim_tick()  # @update_ff applies pending_inserts → state
+        assert dut.state_completion_buf[0].valid is True
+        assert dut.state_completion_buf[0].seqnum == 42
+        assert dut.state_completion_buf[0].result_data[0].data == 100
 
     def test_multiple_completions_buffered(self):
+        """WB-NEW-1: insert deferred to @update_ff."""
         dut = make_write_back()
         b1 = FUCompleteBundle(valid=True, seqnum=1, dest_count=1)
         b2 = FUCompleteBundle(valid=True, seqnum=2, dest_count=1)
         dut.fu_complete(b1)
         dut.fu_complete(b2)
-        assert dut.pending_completion_buf[0].seqnum == 1
-        assert dut.pending_completion_buf[1].seqnum == 2
+        dut.sim_tick()
+        assert dut.state_completion_buf[0].seqnum == 1
+        assert dut.state_completion_buf[1].seqnum == 2
 
 
 class TestProcessing:
@@ -53,9 +57,9 @@ class TestProcessing:
         bundle = FUCompleteBundle(valid=True, seqnum=42, dest_count=1)
         bundle.result_data[0] = FUDestResult(valid=True, data=100)
         dut.fu_complete(bundle)
-        assert dut.pending_complete_processed[0] is False
+        assert dut.state_completion_processed[0] is False
         dut.sim_tick()
-        assert dut.pending_complete_processed[0] is True
+        assert dut.state_completion_processed[0] is True
 
     def test_process_clears_after_next_tick(self):
         dut = make_write_back()
@@ -63,13 +67,13 @@ class TestProcessing:
         dut.fu_complete(bundle)
         dut.sim_tick()  # process
         dut.sim_tick()  # clear
-        assert dut.pending_completion_buf[0].valid is False
+        assert dut.state_completion_buf[0].valid is False
 
     def test_invalid_slot_skipped(self):
         dut = make_write_back()
         dut.sim_tick()
         for slot in range(dut.cfg_max_width):
-            assert dut.pending_complete_processed[slot] is False
+            assert dut.state_completion_processed[slot] is False
 
 
 class TestSquashedBypass:
@@ -80,7 +84,7 @@ class TestSquashedBypass:
         bundle = FUCompleteBundle(valid=True, seqnum=99, squashed=True, dest_count=0)
         dut.fu_complete(bundle)
         dut.sim_tick()
-        assert dut.pending_complete_processed[0] is True
+        assert dut.state_completion_processed[0] is True
 
 
 class TestInterfaces:
@@ -834,14 +838,16 @@ class TestDirectComplete:
         assert hasattr(dut, "direct_complete")
 
     def test_direct_complete_buffers_completion(self):
-        """direct_complete buffers bundle into pending_completion_buf buffer."""
+        """direct_complete buffers to pending_completion_inserts.
+        WB-NEW-1: insert deferred to @update_ff. Need sim_tick()."""
         dut = make_write_back()
         bundle = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=1,
                                   decr_wb_outstanding=False)
         bundle.result_data[0] = FUDestResult(valid=True, data=100)
         dut.direct_complete(bundle)
-        assert dut.pending_completion_buf[0].valid is True
-        assert dut.pending_completion_buf[0].seqnum == 42
+        dut.sim_tick()
+        assert dut.state_completion_buf[0].valid is True
+        assert dut.state_completion_buf[0].seqnum == 42
 
     def test_direct_complete_calls_rf_write(self):
         """direct_complete completion → rf_write called with dest_phys_reg."""
@@ -927,15 +933,17 @@ class TestLSQBackpressure:
         assert dut.lsq_execute_resp.rdy() is True
 
     def test_lsq_rejected_when_rdy_false(self):
+        """WB-NEW-1: rdy() accounts for pending + state. Inserts deferred."""
         dut = make_write_back(cfg_max_width=2)
         b1 = LSQExecuteRespBundle(valid=True, seqnum=1, tid=0)
         b2 = LSQExecuteRespBundle(valid=True, seqnum=2, tid=0)
         dut.lsq_execute_resp(b1)
         dut.lsq_execute_resp(b2)
-        assert dut.lsq_execute_resp.rdy() is False
-        # Verify buffer is full (caller MUST check rdy before calling)
+        assert dut.lsq_execute_resp.rdy() is False  # pending=2, max=2 → full
+        # Inserts applied by @update_ff → state now reflects them
+        dut.sim_tick()
         used = sum(1 for i in range(dut.cfg_max_width)
-                   if dut.pending_completion_buf[i].valid)
+                   if dut.state_completion_buf[i].valid)
         assert used == 2
 
     def test_lsq_rdy_recovers_after_process(self):

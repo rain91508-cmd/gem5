@@ -193,6 +193,9 @@ class SQStoreCL(Component):
         # G4: clear_reservation pending (Spec §3.7, ADR 0021 C4)
         s.pending_clear_reservation = False
         s.pending_clear_reservation_tid = 0
+        # LSQP-2: squash entry operations — parent buffers squash indices,
+        # @update_ff applies them (instead of parent directly mutating state).
+        s.pending_squash_entries = []  # list of SQ indices to invalidate
 
         # Pending requests (Layer 1)
         s.pending_insert = False
@@ -558,6 +561,17 @@ class SQStoreCL(Component):
             return method
         s.clear_reservation = CalleeIfcCL(
             method=_clear_reservation_method(), rdy=lambda: True,
+        )
+
+        # LSQP-2: squash_entry CalleeIfcCL — parent queues squash indices.
+        # @update_ff processes them (sets valid=False) instead of parent
+        # directly mutating state_sq[idx]["valid"].
+        def _squash_entry_method():
+            def method(idx):
+                s.pending_squash_entries.append(idx)
+            return method
+        s.squash_entry = CalleeIfcCL(
+            method=_squash_entry_method(), rdy=lambda: True,
         )
 
         # Note: retire_store CalleeIfcCL was ELIMINATED by ADR 0021 C7.
@@ -1179,6 +1193,16 @@ class SQStoreCL(Component):
                 if s.pending_store_inflight_clear:
                     s.state_storeInFlight[s.pending_store_inflight_clear_tid] = False
                     s.pending_store_inflight_clear = False
+                # LSQP-2: process squash entries — parent queues indices,
+                # @update_ff invalidates + cleans up stale state.
+                for idx in s.pending_squash_entries:
+                    if idx < s.cfg_sq_size and s.state_sq[idx]["valid"]:
+                        e = s.state_sq[idx]
+                        e["valid"] = False
+                        e["dependents"] = [False] * s.cfg_lq_size
+                        e["dependents_broadcast"] = False
+                s.pending_squash_entries.clear()
+
                 # G4: Process clear_reservation (Spec §3.7, ADR 0021 C4)
                 if s.pending_clear_reservation:
                     s.state_reservation_valid[s.pending_clear_reservation_tid] = False

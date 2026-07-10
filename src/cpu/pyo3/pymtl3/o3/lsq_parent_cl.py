@@ -722,6 +722,34 @@ class LSQParentCL(Component):
         # --- Layer 2-4: @update_once — forward to sub-blocks ---
         @update_once
         def up_process():
+            # LSQP-2: Squash walk — runs first so squashed entries are invalid
+            # before other processing (insert, execute, completion).
+            if s.pending_squash:
+                squashed_num = s.pending_squash_num
+                stid = s.pending_squash_tid
+                # LQ partition walk
+                lq_base = stid * s.cfg_lq_per_thread
+                for offset in range(s.cfg_lq_size // s.cfg_max_threads):
+                    local_idx = (s.lq_core.state_lq_tail[stid] - 1 - offset) % s.cfg_lq_per_thread
+                    idx = lq_base + local_idx
+                    lq_entry = s.lq_core.state_lq[idx]
+                    if lq_entry["valid"] and lq_entry["seqnum"] > squashed_num:
+                        s.lq_core.squash_entry(idx)
+                    if local_idx == s.lq_core.state_lq_head[stid]:
+                        break
+                # SQ partition walk
+                sq_base = stid * s.cfg_sq_per_thread
+                for offset in range(s.cfg_sq_size // s.cfg_max_threads):
+                    local_idx = (s.sq_store.state_store_tail[stid] - 1 - offset) % s.cfg_sq_per_thread
+                    idx = sq_base + local_idx
+                    sq_entry = s.sq_store.state_sq[idx]
+                    if sq_entry["valid"] and sq_entry["seqnum"] > squashed_num and not sq_entry["canWB"]:
+                        s.sq_store.squash_entry(idx)
+                    if local_idx == s.sq_store.state_store_head[stid]:
+                        break
+                s.state_squash_complete = True
+                s.pending_squash = False
+
             # C4: Process nonSpecInstReady — CAM search SQ for the entry
             # matching pending_non_spec_ready_seqnum and clear non_spec
             # (Spec §1.3, §1.13).  Runs early so a same-cycle store_execute
@@ -1425,49 +1453,11 @@ class LSQParentCL(Component):
                     s.state_storeBarrierSNs.discard(s.pending_fence_complete_seqnum)
                     s.pending_fence_complete = False
                     s.pending_fence_complete_seqnum = 0
-                # Squash walk (Spec §3.8) — per-thread partition walk
-                # Only invalidate entries in the squashed thread's partition
-                if s.pending_squash:
-                    squashed_num = s.pending_squash_num
-                    stid = s.pending_squash_tid
-                    # LQ partition walk
-                    lq_base = stid * s.cfg_lq_per_thread
-                    for offset in range(s.cfg_lq_size // s.cfg_max_threads):
-                        local_idx = (s.lq_core.state_lq_tail[stid] - 1 - offset) % s.cfg_lq_per_thread
-                        idx = lq_base + local_idx
-                        lq_entry = s.lq_core.state_lq[idx]
-                        if lq_entry["valid"] and lq_entry["seqnum"] > squashed_num:
-                            lq_entry["valid"] = False
-                            # C3: Clear pending_producers + stalled state on
-                            # squashed LQ entries (entry reuse safety — a
-                            # freed slot must not carry a stale counter or
-                            # stall flag).
-                            lq_entry["pending_producers"] = 0
-                            lq_entry["stalled"] = False
-                            lq_entry["stalling_store_seq"] = 0
-                        if local_idx == s.lq_core.state_lq_head[stid]:
-                            break
-                    # SQ partition walk
-                    sq_base = stid * s.cfg_sq_per_thread
-                    for offset in range(s.cfg_sq_size // s.cfg_max_threads):
-                        local_idx = (s.sq_store.state_store_tail[stid] - 1 - offset) % s.cfg_sq_per_thread
-                        idx = sq_base + local_idx
-                        sq_entry = s.sq_store.state_sq[idx]
-                        if sq_entry["valid"] and sq_entry["seqnum"] > squashed_num and not sq_entry["canWB"]:
-                            sq_entry["valid"] = False
-                            # C3: Clear dependents bit vector + one-shot flag
-                            # on squashed SQ entries (prevents spurious
-                            # broadcasts from squashed stores).
-                            sq_entry["dependents"] = [False] * s.cfg_lq_size
-                            sq_entry["dependents_broadcast"] = False
-                        if local_idx == s.sq_store.state_store_head[stid]:
-                            break
-                    s.state_squash_complete = True
-                    s.pending_squash = False
-                else:
-                    # Clear pulse after one cycle
-                    if s.state_squash_complete:
-                        s.state_squash_complete = False
+                # LSQP-2: Squash walk moved to up_process (@update_once)
+                # because CalleeIfcCL calls are not allowed in @update_ff.
+                # up_clear just clears the one-cycle pulse.
+                if s.state_squash_complete:
+                    s.state_squash_complete = False
                 # Drain handling (Spec §1.3)
                 if s.pending_drain:
                     s.state_draining = True

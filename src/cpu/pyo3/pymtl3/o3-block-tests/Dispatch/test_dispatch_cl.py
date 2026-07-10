@@ -4,6 +4,7 @@ import os, sys
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_dispatch
 from o3.interfaces.rename_iew_ifc import RenameToIEWReq
+from o3.dispatch_cl import FSM_BLOCKED, FSM_RUNNING
 
 
 def _make_rename_req(insts, thread_id=0):
@@ -37,7 +38,7 @@ class TestReset:
     def test_after_reset_fifos_empty(self):
         dut = make_dispatch()
         for tid in range(dut.cfg_max_threads):
-            assert len(dut.pending_fifos[tid]) == 0
+            assert len(dut.state_fifos[tid]) == 0
 
     def test_after_reset_fsm_running(self):
         dut = make_dispatch()
@@ -176,10 +177,12 @@ class TestBackpressure:
         dut.sim_tick()
 
         assert len(iq_calls) == 0, "Dispatched despite iq_dispatch not ready"
-        assert len(dut.pending_fifos[0]) == 1, "Instruction lost from FIFO"
+        assert len(dut.state_fifos[0]) == 1, "Instruction lost from FIFO"
 
     def test_iq_ready_dispatches_normally(self):
-        """Sanity: iq_dispatch.rdy()=True → instruction dispatched."""
+        """Sanity: iq_dispatch.rdy()=True → instruction dispatched.
+        DISPATCH-2: pops are deferred to @update_ff, so the FIFO entry
+        persists for one extra tick after dispatch."""
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
         dut.iq_dispatch.method = lambda req: iq_calls.append(req)
@@ -189,8 +192,11 @@ class TestBackpressure:
         dut.rename_to_iew(req)
         dut.sim_tick()
 
-        assert len(iq_calls) == 1
-        assert len(dut.pending_fifos[0]) == 0
+        assert len(iq_calls) == 1, "Instruction not dispatched"
+        # Pop deferred: entry still in FIFO until next @update_ff
+        assert len(dut.state_fifos[0]) == 1, "FIFO entry should persist (pop deferred)"
+        dut.sim_tick()
+        assert len(dut.state_fifos[0]) == 0, "Pop should be applied after extra tick"
 
     def test_lsq_load_not_ready_skips_dispatch(self):
         """RED: lsq_insert_load.rdy()=False → load stays in FIFO,
@@ -210,7 +216,7 @@ class TestBackpressure:
 
         assert len(load_calls) == 0, "LSQ insert called despite not ready"
         assert len(iq_calls) == 0, "IQ dispatch called despite LSQ not ready"
-        assert len(dut.pending_fifos[0]) == 1, "Load lost from FIFO"
+        assert len(dut.state_fifos[0]) == 1, "Load lost from FIFO"
 
     def test_lsq_store_not_ready_skips_dispatch(self):
         """RED: lsq_insert_store.rdy()=False → store stays in FIFO,
@@ -230,7 +236,7 @@ class TestBackpressure:
 
         assert len(store_calls) == 0, "LSQ insert called despite not ready"
         assert len(iq_calls) == 0, "IQ dispatch called despite LSQ not ready"
-        assert len(dut.pending_fifos[0]) == 1, "Store lost from FIFO"
+        assert len(dut.state_fifos[0]) == 1, "Store lost from FIFO"
 
     def test_lsq_load_uses_caller_ifc_port(self):
         """RED: lsq_insert_load CallerIfcCL port is called (not cfg_ method).
@@ -270,7 +276,7 @@ class TestBackpressure:
 
     def test_backpressure_then_ready_dispatches(self):
         """Stall then release: instruction dispatched on the cycle after
-        the downstream port becomes ready."""
+        the downstream port becomes ready. DISPATCH-2: pop deferred."""
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
         dut.iq_dispatch.method = lambda req: iq_calls.append(req)
@@ -281,35 +287,49 @@ class TestBackpressure:
         dut.sim_tick()
         assert len(iq_calls) == 0  # stalled
 
-        # Now ready
+        # Now ready → BLOCKED→RUNNING + immediate dispatch
         dut.iq_dispatch.rdy = lambda: True
         dut.sim_tick()
         assert len(iq_calls) == 1  # dispatched
-        assert len(dut.pending_fifos[0]) == 0
+        # Pop deferred: entry still in FIFO until next @update_ff
+        assert len(dut.state_fifos[0]) == 1
+        dut.sim_tick()
+        assert len(dut.state_fifos[0]) == 0
 
 
 class TestSquash:
     def test_squash_discards_younger_entries(self):
-        # Block thread 0 to prevent dispatch from consuming FIFO entries
+        # Block dispatch via IQ backpressure (not manual FSM) so the new
+        # FSM logic correctly detects the block and skips dispatch.
         dut = make_dispatch(cfg_dispatch_width=4)
-        dut.state_fsm[0] = 2  # FSM_BLOCKED
 
+        # Fill FIFO with block active.
+        save_rdy = dut.iq_dispatch.rdy
+        dut.iq_dispatch.rdy = lambda: False  # block dispatch
         req = _make_rename_req([
             _make_inst_dict(seqnum=10, tid=0),
             _make_inst_dict(seqnum=60, tid=0),
         ])
         dut.rename_to_iew(req)
         dut.sim_tick()
-        assert len(dut.pending_fifos[0]) == 2
+        assert len(dut.state_fifos[0]) == 2, "Rename items not buffered"
+        # FSM transition is pending (committed next @update_ff).
+        assert dut.pending_fsm_next[0] == FSM_BLOCKED, (
+            "Pending FSM transition to Blocked expected"
+        )
+        dut.iq_dispatch.rdy = save_rdy  # restore
 
-        # Squash: boundary=50 → discard seqnum 60
+        # Squash: boundary=50 → discard seqnum 60.
+        # FSM is BLOCKED. Squash filtering runs then the block clears
+        # and seqnum 10 is dispatched immediately (BLOCKED→RUNNING).
         dut.ic_squash(tid=0, seqnum=50)
         dut.sim_tick()
-        # Check after 1 tick — squash processed, FIFO filtered.
-        # (After 2 ticks, FSM transitions back to RUNNING and dispatches
-        # the remaining instruction.)
-        assert len(dut.pending_fifos[0]) == 1
-        assert dut.pending_fifos[0][0]["seqnum"] == 10
+        # Pop deferred to @update_ff → fifo still holds [10]
+        assert len(dut.state_fifos[0]) == 1
+        assert dut.state_fifos[0][0]["seqnum"] == 10
+        # Next tick: pop applied → fifo empty
+        dut.sim_tick()
+        assert len(dut.state_fifos[0]) == 0
 
 
 class TestFSMSquashTransitions:

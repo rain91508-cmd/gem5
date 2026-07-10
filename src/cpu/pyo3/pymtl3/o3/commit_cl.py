@@ -974,12 +974,14 @@ class CommitCL(Component):
                             # Interrupt gating
                             s._next_can_handle_interrupts[selected_tid] = True
 
-                            # MiscReg/CSR update on commit (Spec Section 3.4.2)
-                            # Simplification: the CL model does not update CSR
-                            # state here. A full implementation would call a CPU
-                            # CSR interface with head.robhi_dest_misc_reg_idx and
-                            # head.robhi_dest_misc_reg_val for each misc dest
-                            # when head.robhi_num_misc_dests > 0.
+                            # CSR/MiscReg update (Spec Section 3.4.2)
+                            # NOT needed at commit time in the CL architecture.
+                            # CSR instructions are non-speculative: they block
+                            # in the IQ until nonSpecInstReady from Commit,
+                            # then issue → ReadOperand → FUPool/direct_complete
+                            # → WriteBack → wb_csr_write. The CSR write happens
+                            # at writeback, not commit. See CONTEXT.md:
+                            # "Non-speculative CSR handling" + WB-G4.
 
                             # PC advance
                             commit_new_pc[selected_tid] = head.robhi_pc + 4
