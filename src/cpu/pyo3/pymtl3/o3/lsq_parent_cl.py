@@ -153,6 +153,15 @@ class LSQParentCL(Component):
         s.parent_sq_set_phys_addr = CallerIfcCL()
         s.parent_sq_set_phys_addr //= s.sq_store.set_phys_addr
 
+        # --- VIPT speculative L1 DTLB/D-Cache ports (LSQP-1 fix, ADR 0015) ---
+        # CallerIfcCL outputs: DTLBProbeCL drives these → parent aliases.
+        s.dtlb_req = s.dtlb_probe.dtlb_req  # → external DTLB translation request
+        s.dcache_va_probe_req = s.dtlb_probe.dcache_va_probe_req  # → L1 VA-indexed probe
+        s.dcache_va_probe_pa = s.dtlb_probe.dcache_va_probe_pa  # → L1 PA for tag compare
+        # CalleeIfcCL inputs: direct-forward methods defined below (Layer 1).
+        # dtlb_resp, dcache_va_probe_resp — see Layer 1 section.
+        # LSQP-1: VIPT speculative L1 path now complete parent→DTLBProbe→external.
+
         # --- External CallerIfcCL outputs ---
         # C8: Sub-block-driven outputs are aliased to sub-block ports so
         # external callers connect directly to the source. Parent-driven
@@ -634,6 +643,9 @@ class LSQParentCL(Component):
 
         # --- Layer 1: translate_result CalleeIfcCL (from DTLBProbe) ---
         # DTLB completion: set phys_addr on the LQ/SQ entry identified by tag.
+        # LSQP-1: translate_result IS connected internally (dtlb_probe.translate_result
+        # //= s.translate_result), but the CALLEE ports on dtlb_probe (dtlb_resp,
+        # dcache_va_probe_resp) need parent-level CalleeIfcCLs that forward to them.
         def _translate_result_method():
             def method(tag, paddr, fault, l1_hit, l1_data):
                 s.pending_translate_result = True
@@ -646,6 +658,26 @@ class LSQParentCL(Component):
             method=_translate_result_method(), rdy=lambda: True,
         )
         s.dtlb_probe.translate_result //= s.translate_result
+
+        # --- LSQP-1: dtlb_resp CalleeIfcCL (from external DTLB → LSQ) ---
+        # ADR 0015: External DTLB sends translation response → forward to
+        # DTLBProbeCL.dtlb_resp for VIPT processing.
+        def _dtlb_resp_method():
+            def method(tag, paddr, fault, miss):
+                s.dtlb_probe.dtlb_resp(tag, paddr, fault, miss)
+            return method
+        s.dtlb_resp = CalleeIfcCL(method=_dtlb_resp_method(), rdy=lambda: True)
+
+        # --- LSQP-1: dcache_va_probe_resp CalleeIfcCL (from L1 D-Cache → LSQ) ---
+        # ADR 0015: L1 D-Cache returns VA probe result → forward to
+        # DTLBProbeCL.dcache_va_probe_resp for hit/miss + tag comparison.
+        def _dcache_va_probe_resp_method():
+            def method(tag, hit, data):
+                s.dtlb_probe.dcache_va_probe_resp(tag, hit, data)
+            return method
+        s.dcache_va_probe_resp = CalleeIfcCL(
+            method=_dcache_va_probe_resp_method(), rdy=lambda: True,
+        )
 
         # --- Layer 1: dcache_resp CalleeIfcCL (ADR 0022, ADR 0023 G6) ---
         # D-Cache response routing: decodes the bit-field tag

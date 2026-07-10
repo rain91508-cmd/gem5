@@ -116,6 +116,19 @@ class IEWCL(Component):
         # --- Internal wiring: WriteBack → IQ (wb_wake_destreg) ---
         s.write_back.wb_wake_destreg //= s.iq.wb_wake_destreg
 
+        # --- LSQP-1: VIPT speculative L1 ports ---
+        # CallerIfcCL outputs (aliased from LSQ/DTLBProbeCL)
+        s.lsq_dtlb_req = s.lsq.dtlb_req  # → external DTLB
+        s.lsq_dcache_va_probe_req = s.lsq.dcache_va_probe_req  # → external L1 D-Cache VA probe
+        s.lsq_dcache_va_probe_pa = s.lsq.dcache_va_probe_pa  # → external L1 D-Cache PA tag compare
+        # CalleeIfcCL inputs (forward to LSQ)
+        s.dtlb_resp = s.lsq.dtlb_resp  # ← from external DTLB
+        s.dcache_va_probe_resp = s.lsq.dcache_va_probe_resp  # ← from external L1 D-Cache
+        # Also alias LSQ's dcache_resp and dcache_load/store_pa_req
+        s.lsq_dcache_resp = s.lsq.dcache_resp
+        s.lsq_dcache_load_pa_req = s.lsq.dcache_load_pa_req
+        s.lsq_dcache_store_pa_req = s.lsq.dcache_store_pa_req
+
         # ================================================================
         # Merged IEWControl logic (Round 11, 2026-07-09)
         # ADR 0020/0024 eliminated retry, violation training, non-spec,

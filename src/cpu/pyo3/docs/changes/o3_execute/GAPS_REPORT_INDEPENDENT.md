@@ -16,16 +16,21 @@ The O3 CL model is broadly functional: the LSQ sub-blocks (`lq_core_cl.py`, `sq_
 
 | Severity | Count | Examples |
 |----------|------:|----------|
-| CRITICAL | ~~6~~ 1 | ~~Memory execute path unwired in `IEWCL`~~; ~~`ic_squash` not fanned to WriteBack~~; ~~`int_iq_cl.py`/`mem_iq_cl.py` mutate `state_*` in `@update_once`~~; ~~`mem_iq_cl.py` raises `RuntimeError` on full IQ~~; VIPT speculative L1 load path unwired in LSQParent |
+| CRITICAL | ~~6~~ 0 | ~~Memory execute path unwired in `IEWCL`~~; ~~`ic_squash` not fanned to WriteBack~~; ~~`int_iq_cl.py`/`mem_iq_cl.py` mutate `state_*` in `@update_once`~~; ~~`mem_iq_cl.py` raises `RuntimeError` on full IQ~~; ~~VIPT speculative L1 load path unwired in LSQParent~~ |
 | MAJOR | 21 | WriteBack writes `state_*` from Layer 1; CallerIfcCL args passed as tuples (×5); layer violations in `dispatch_cl.py`; hard-constraint try/except violations in `decode_cl.py`/`per_thread_fetch_cl.py`; IQ capacity leaks; CSR commit not implemented |
 | MINOR | 21 | Naming-convention violations, dead code, missing cleanup, simplification proxies in Commit, stale comments |
 
-**Top-priority items:**
-1. **IEW-1 (CRITICAL):** `read_operand_mem_cl.py` declares `lsq_execute_req` CallerIfcCL but `IEWCL` never wires it. The memory execute path is broken end-to-end — loads/stores never reach the LSQ.
-2. **INTIQ-1 / MEMIQ-1 (CRITICAL):** Per-cluster IQs mutate `state_entries`, `state_depend_graph`, `state_age_matrix` directly inside `@update_once`. The 5-layer pattern requires state writes only in `@update_ff`.
-3. **MEMIQ-1 (CRITICAL):** `_alloc_entry` raises `RuntimeError` on a full queue — this crashes simulation instead of applying backpressure.
-4. **WB-NEW-1 (MAJOR):** WriteBack's Layer 1 `fu_complete`/`lsq_execute_resp`/`direct_complete` CalleeIfcCL methods directly mutate `state_completion_buf` and `state_next_slot` (state should be written only by `@update_ff`).
-5. **Hard-constraint violations:** `decode_cl.py` lines 925, 992 and `per_thread_fetch_cl.py` line 1187 use `try/except Exception` that swallows all errors including `TypeError`.
+**ALL 6 CRITICAL gaps RESOLVED as of 2026-07-09.** Remaining: 21 MAJOR, 21 MINOR.
+
+**Top-priority items (ALL 6 CRITICAL RESOLVED):**
+1. ~~**IEW-1 (CRITICAL):** `read_operand_mem_cl.py` → `IEWCL` → `LSQParentCL`~~ → **RESOLVED**
+2. ~~**INTIQ-1 / MEMIQ-1 (CRITICAL):** IQ @update_once state mutations + crash-on-full~~ → **RESOLVED**
+3. ~~**MEMIQ-1 (CRITICAL):** `_alloc_entry` raises `RuntimeError` on full queue~~ → **RESOLVED**
+4. ~~**IEW-2 (CRITICAL):** `ic_squash` not fanned to WriteBack~~ → **RESOLVED**
+5. ~~**LSQP-1 (CRITICAL):** VIPT speculative L1 load path unwired~~ → **RESOLVED**
+
+**Next priorities (MAJOR, none blocking):**
+1. WB-NEW-1, DISPATCH-2, ROB-2: Layer-1 writes state_*
 
 The 4 prior WriteBack gaps (WB-G1..WB-G4) from earlier review rounds are **verified RESOLVED** (see §6).
 
@@ -77,9 +82,9 @@ The 4 prior gaps (WB-G1..WB-G4) are **RESOLVED**. The 13 gaps below are new find
 
 ### 3.3 LSQParentCL — `/home/cp/gem5/src/cpu/pyo3/pymtl3/o3/lsq_parent_cl.py`
 
-| ID | Sev | Location | Gap |
-|----|-----|----------|-----|
-| LSQP-1 | CRITICAL | `lsq_parent_cl.py` | VIPT speculative L1 load path (ADR 0015) is not wired. The DTLBProbeCL sub-block exists but the parent does not connect the parallel DTLB translation + VA-indexed L1 probe path. Speculative L1 loads cannot fire. |
+| ID | Sev | Location | Gap | Status |
+|----|-----|----------|-----|--------|
+| LSQP-1 | CRITICAL | `lsq_parent_cl.py` | VIPT speculative L1 load path (ADR 0015) is not wired. The DTLBProbeCL sub-block exists but the parent does not connect the parallel DTLB translation + VA-indexed L1 probe path. Speculative L1 loads cannot fire. | **RESOLVED 2026-07-09**: 5 VIPT ports exposed at LSQParentCL level — `dtlb_req`/`dcache_va_probe_req`/`dcache_va_probe_pa` (CallerIfcCL aliases) + `dtlb_resp`/`dcache_va_probe_resp` (CalleeIfcCL direct-forward). IEWCL aliases all ports for O3_Core wiring. |
 | LSQP-2 | MAJOR | `lsq_parent_cl.py` | Layer violations: parent processes pending operations directly inside `@update_ff` instead of `@update_once` for several fields. (Specific lines require full re-read; flagged from prior session evidence.) |
 | LSQP-3 | MAJOR | `lsq_parent_cl.py` | Split store fragment handling: parent must decode bit-field tags from `dcache_resp` (per ADR 0022) and route to LQ vs SQ. The bit-field decode logic exists in `sq_store_cl.py` but the parent's routing path was not verified to correctly handle the `[is_sq:1][is_frag1:1][idx:N]` scheme end-to-end. |
 | LSQP-4 | MINOR | `lsq_parent_cl.py` | `ro_inst_executed` port declared but never used — dead code per ADR 0025. Should be removed. |
