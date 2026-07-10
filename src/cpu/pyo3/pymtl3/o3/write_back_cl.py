@@ -96,10 +96,14 @@ class WriteBackCL(Component):
         s.cfg_num_reg_classes = WriteBackCL._NUM_REG_CLASSES
 
         # -------------------------------------------------------------------
-        # Layer 1: completion buffer (S6: renamed from state_completion_buf to
-        # state_completion_buf; it's a circular buffer, not a "complete" flag).
-        # Written by fu_complete/lsq_execute_resp/direct_complete,
-        # read by @update_once, cleared by @update_ff.
+        # Layer 1: completion buffer — WB-NEW-1 fix.
+        # Renamed from state_completion_buf/state_next_slot to
+        # pending_completion_buf/pending_next_slot: these are pending
+        # buffers written by Layer 1 CalleeIfcCL methods (fu_complete,
+        # lsq_execute_resp, direct_complete), read by @update_once
+        # (up_process), and cleared by @update_ff (up_clear).
+        # Per 5-layer pattern, state_* must only be written by @update_ff;
+        # pending_* is written by Layer 1 and consumed/cleared by Layer 4/5.
         # -------------------------------------------------------------------
 
         def _make_completion_buf():
@@ -111,9 +115,9 @@ class WriteBackCL(Component):
         def _make_processed_flags():
             return [False] * s.cfg_max_width
 
-        s.state_completion_buf = _make_completion_buf()
+        s.pending_completion_buf = _make_completion_buf()
         s.pending_complete_processed = _make_processed_flags()
-        s.state_next_slot = 0
+        s.pending_next_slot = 0
 
         # -------------------------------------------------------------------
         # ADR 0025: In-flight counter + squash boundary (state_*).
@@ -129,39 +133,43 @@ class WriteBackCL(Component):
         # -------------------------------------------------------------------
         # CallerIfcCL outputs
         # ADR 0010: rf_write is per-class, per-port. rf_write[cls][w] is a
-        # CallerIfcCL taking (phys_reg_flat_index, value). Classes with
-        # WritePorts=0 (CC for RISC-V) have an empty list.
+        # CallerIfcCL taking (phys_reg, value) as individual params.
+        # Classes with WritePorts=0 (CC for RISC-V) have an empty list.
+        #
+        # WB-NEW-2-13: all CallerIfcCL outputs pass individual parameters,
+        # NOT wrapped tuples/dicts (hard constraint: "Method arguments must
+        # be passed as individual parameters, not wrapped in tuples").
         # -------------------------------------------------------------------
         s.rf_write = [
-            [CallerIfcCL(Type=tuple) for _ in range(s.cfg_write_ports_per_class[cls])]
+            [CallerIfcCL() for _ in range(s.cfg_write_ports_per_class[cls])]
             for cls in range(s.cfg_num_reg_classes)
         ]
-        s.sb_setReg = CallerIfcCL(Type=int)        # phys_reg_flat_index
-        s.wb_wake_destreg = CallerIfcCL(Type=tuple)  # ADR 0028: (dest_reg_flat_indices[], decr_wb_outstanding)
-        s.wb_csr_write = CallerIfcCL(Type=tuple)    # WB-G4: (csr_num, data) for CSR writeback
-        s.wb_mispredict = CallerIfcCL(Type=tuple)  # (seqnum, tid, actual_target, branch_taken)
-        s.wb_fault = CallerIfcCL(Type=tuple)       # (seqnum, tid, fault_type)
-        s.wb_rob_update = CallerIfcCL(Type=dict)   # ROB update info dict
+        s.sb_setReg = CallerIfcCL()              # phys_reg
+        s.wb_wake_destreg = CallerIfcCL()        # ADR 0028: (dest_regs, decr_wb_outstanding)
+        s.wb_csr_write = CallerIfcCL()           # WB-G4: (csr_num, data)
+        s.wb_mispredict = CallerIfcCL()          # (seqnum, tid, actual_target, branch_taken)
+        s.wb_fault = CallerIfcCL()               # (seqnum, tid, fault_type)
+        s.wb_rob_update = CallerIfcCL()          # (seqnum, tid, dest_phys_reg, fault, set_completed, branch_taken, branch_mispredict, actual_target, eff_addr)
 
         # -------------------------------------------------------------------
         # Layer 1: fu_complete CalleeIfcCL — receives completion from FUPool
         # -------------------------------------------------------------------
         def _fu_complete_method():
             def method(bundle):
-                slot = s.state_next_slot
+                slot = s.pending_next_slot
                 for offset in range(s.cfg_max_width):
                     idx = (slot + offset) % s.cfg_max_width
-                    if not s.state_completion_buf[idx].valid:
-                        s.state_completion_buf[idx] = bundle
+                    if not s.pending_completion_buf[idx].valid:
+                        s.pending_completion_buf[idx] = bundle
                         s.pending_complete_processed[idx] = False
-                        s.state_next_slot = (idx + 1) % s.cfg_max_width
+                        s.pending_next_slot = (idx + 1) % s.cfg_max_width
                         # ADR 0025: track completion for counter decrement
                         s.pending_complete[bundle.tid] += 1
                         return
                 # All slots full — overwrite oldest
-                s.state_completion_buf[slot] = bundle
+                s.pending_completion_buf[slot] = bundle
                 s.pending_complete_processed[slot] = False
-                s.state_next_slot = (slot + 1) % s.cfg_max_width
+                s.pending_next_slot = (slot + 1) % s.cfg_max_width
                 s.pending_complete[bundle.tid] += 1
             return method
 
@@ -207,24 +215,24 @@ class WriteBackCL(Component):
         # -------------------------------------------------------------------
         # Layer 1: lsq_execute_resp CalleeIfcCL (Spec §1.2, ADR 0007/0025)
         # Receives LSQ completions (loads/stores/AMOs/SCs), converts to
-        # FUCompleteBundle format, stores in state_completion_buf buffer.
+        # FUCompleteBundle format, stores in pending_completion_buf buffer.
         # -------------------------------------------------------------------
         def _lsq_execute_resp_method():
             def method(bundle):
                 fu_bundle = bundle.to_fu_complete_bundle()
-                slot = s.state_next_slot
+                slot = s.pending_next_slot
                 for offset in range(s.cfg_max_width):
                     idx = (slot + offset) % s.cfg_max_width
-                    if not s.state_completion_buf[idx].valid:
-                        s.state_completion_buf[idx] = fu_bundle
+                    if not s.pending_completion_buf[idx].valid:
+                        s.pending_completion_buf[idx] = fu_bundle
                         s.pending_complete_processed[idx] = False
-                        s.state_next_slot = (idx + 1) % s.cfg_max_width
+                        s.pending_next_slot = (idx + 1) % s.cfg_max_width
                         s.pending_complete[fu_bundle.tid] += 1
                         return
                 # All slots full — overwrite oldest
-                s.state_completion_buf[slot] = fu_bundle
+                s.pending_completion_buf[slot] = fu_bundle
                 s.pending_complete_processed[slot] = False
-                s.state_next_slot = (slot + 1) % s.cfg_max_width
+                s.pending_next_slot = (slot + 1) % s.cfg_max_width
                 s.pending_complete[fu_bundle.tid] += 1
             return method
 
@@ -233,7 +241,7 @@ class WriteBackCL(Component):
             # IQ wbOutstanding counter gates FUPool, but IQ can't predict
             # LSQ completion bursts. Count valid slots to determine rdy.
             used = sum(1 for i in range(s.cfg_max_width)
-                       if s.state_completion_buf[i].valid)
+                       if s.pending_completion_buf[i].valid)
             return used < s.cfg_max_width
 
         s.lsq_execute_resp = CalleeIfcCL(
@@ -248,19 +256,19 @@ class WriteBackCL(Component):
         # -------------------------------------------------------------------
         def _direct_complete_method():
             def method(bundle):
-                slot = s.state_next_slot
+                slot = s.pending_next_slot
                 for offset in range(s.cfg_max_width):
                     idx = (slot + offset) % s.cfg_max_width
-                    if not s.state_completion_buf[idx].valid:
-                        s.state_completion_buf[idx] = bundle
+                    if not s.pending_completion_buf[idx].valid:
+                        s.pending_completion_buf[idx] = bundle
                         s.pending_complete_processed[idx] = False
-                        s.state_next_slot = (idx + 1) % s.cfg_max_width
+                        s.pending_next_slot = (idx + 1) % s.cfg_max_width
                         s.pending_complete[bundle.tid] += 1
                         return
                 # All slots full — overwrite oldest
-                s.state_completion_buf[slot] = bundle
+                s.pending_completion_buf[slot] = bundle
                 s.pending_complete_processed[slot] = False
-                s.state_next_slot = (slot + 1) % s.cfg_max_width
+                s.pending_next_slot = (slot + 1) % s.cfg_max_width
                 s.pending_complete[bundle.tid] += 1
             return method
 
@@ -280,7 +288,7 @@ class WriteBackCL(Component):
         @update_once
         def up_process():
             # ADR 0014: drain at WritebackWidth per cycle. Completions
-            # beyond this budget wait in state_completion_buf for the next cycle.
+            # beyond this budget wait in pending_completion_buf for the next cycle.
             processed_count = 0
             # ADR 0010: per-class write-port allocation counters (round-robin
             # within each class, reset each cycle).
@@ -288,12 +296,12 @@ class WriteBackCL(Component):
             for slot in range(s.cfg_max_width):
                 if processed_count >= s.cfg_writeback_width:
                     break
-                if not s.state_completion_buf[slot].valid:
+                if not s.pending_completion_buf[slot].valid:
                     continue
                 if s.pending_complete_processed[slot]:
                     continue
 
-                bundle = s.state_completion_buf[slot]
+                bundle = s.pending_completion_buf[slot]
 
                 # ADR 0025: squash check at completion time (pop-time check)
                 # boundary==0 means no squash; boundary>0 means check seqnum
@@ -304,17 +312,17 @@ class WriteBackCL(Component):
 
                 if is_squashed:
                     # Squashed bypass: skip rf_write + setReg, still wake IQ
-                    s.wb_wake_destreg((
+                    s.wb_wake_destreg(
                         list(bundle.wbinfo.dest_phys_reg[:bundle.dest_count]),
                         bundle.decr_wb_outstanding,
-                    ))
+                    )
                 else:
                     # Normal completion: canonical ordering (ADR 0001)
                     # 1. wakeDependents (ADR 0028: dest_reg flat indices)
-                    s.wb_wake_destreg((
+                    s.wb_wake_destreg(
                         list(bundle.wbinfo.dest_phys_reg[:bundle.dest_count]),
                         bundle.decr_wb_outstanding,
-                    ))
+                    )
                     # 2. setReg → rf_write (per destination, ADR 0010 crossbar)
                     for d in range(bundle.dest_count):
                         phys_reg = bundle.wbinfo.dest_phys_reg[d]
@@ -322,42 +330,54 @@ class WriteBackCL(Component):
                         # ADR 0010: route to per-class write port
                         cls = s._class_of_phys_reg(phys_reg)
                         if cls >= 0 and s.cfg_write_ports_per_class[cls] > 0:
-                            w = port_alloc[cls]
-                            s.rf_write[cls][w](
-                                (phys_reg, bundle.result_data[d].data)
-                            )
-                            port_alloc[cls] += 1
+                            # WB-NEW-3: Bounds check before indexing
+                            # rf_write[cls][w]. If completions exceed
+                            # available ports, drop the excess rf_write
+                            # (sb_setReg still fires so the scoreboard
+                            # is updated). This is a configuration error
+                            # — write_ports should be >= writeback_width.
+                            if port_alloc[cls] < s.cfg_write_ports_per_class[cls]:
+                                w = port_alloc[cls]
+                                # WB-NEW-2: individual params, not tuple
+                                s.rf_write[cls][w](
+                                    phys_reg, bundle.result_data[d].data
+                                )
+                                port_alloc[cls] += 1
                     # 3. CSR write (WB-G4: Spec §1.10/§3.2 step 7)
                     if bundle.wbinfo.csr_write_valid:
+                        # WB-NEW-2: individual params, not tuple
                         s.wb_csr_write(
-                            (bundle.wbinfo.csr_num,
-                             bundle.result_data[0].data)
+                            bundle.wbinfo.csr_num,
+                            bundle.result_data[0].data,
                         )
                     # 4. Branch metadata forwarding (Spec §1.9, item 6)
                     if bundle.branch_mispredict:
+                        # WB-NEW-2: individual params, not tuple
                         s.wb_mispredict(
-                            (bundle.seqnum, bundle.tid,
-                             bundle.actual_target, bundle.branch_taken)
+                            bundle.seqnum, bundle.tid,
+                            bundle.actual_target, bundle.branch_taken,
                         )
                     # 5. Fault forwarding (Spec §1.9, item 7)
                     if bundle.fault_detect:
+                        # WB-NEW-2: individual params, not tuple
                         s.wb_fault(
-                            (bundle.seqnum, bundle.tid, bundle.fault_type)
+                            bundle.seqnum, bundle.tid, bundle.fault_type,
                         )
                     # 6. ROB update (Spec §1.8, S2: result_data dropped —
                     #    ADR 0001 writes PhysRegFile at Phase C, ROB doesn't
                     #    store results)
-                    s.wb_rob_update({
-                        "seqnum": bundle.seqnum,
-                        "tid": bundle.tid,
-                        "dest_phys_reg": list(bundle.wbinfo.dest_phys_reg),
-                        "fault": bundle.fault_type if bundle.fault_detect else 0,
-                        "set_completed": True,
-                        "branch_taken": bundle.branch_taken,
-                        "branch_mispredict": bundle.branch_mispredict,
-                        "actual_target": bundle.actual_target,
-                        "eff_addr": bundle.eff_addr,
-                    })
+                    # WB-NEW-13: individual params, not dict
+                    s.wb_rob_update(
+                        bundle.seqnum,
+                        bundle.tid,
+                        list(bundle.wbinfo.dest_phys_reg),
+                        bundle.fault_type if bundle.fault_detect else 0,
+                        True,  # set_completed
+                        bundle.branch_taken,
+                        bundle.branch_mispredict,
+                        bundle.actual_target,
+                        bundle.eff_addr,
+                    )
 
                 s.pending_complete_processed[slot] = True
                 processed_count += 1
@@ -370,9 +390,9 @@ class WriteBackCL(Component):
         @update_ff
         def up_clear():
             if s.reset:
-                s.state_completion_buf = _make_completion_buf()
+                s.pending_completion_buf = _make_completion_buf()
                 s.pending_complete_processed = _make_processed_flags()
-                s.state_next_slot = 0
+                s.pending_next_slot = 0
                 s.state_in_flight_count = [0] * s.cfg_max_threads
                 s.state_squash_boundary = [0] * s.cfg_max_threads
                 s.pending_issued = [0] * s.cfg_max_threads
@@ -382,7 +402,7 @@ class WriteBackCL(Component):
                 # Clear processed completion slots
                 for slot in range(s.cfg_max_width):
                     if s.pending_complete_processed[slot]:
-                        s.state_completion_buf[slot] = FUCompleteBundle()
+                        s.pending_completion_buf[slot] = FUCompleteBundle()
                         s.pending_complete_processed[slot] = False
                 # ADR 0025: apply counter deltas
                 for tid in range(s.cfg_max_threads):
@@ -398,6 +418,26 @@ class WriteBackCL(Component):
                             s.pending_squash_boundary[tid]
                         )
                         s.pending_squash_boundary[tid] = 0
+                # WB-NEW-4: auto-clear squash boundary when thread fully drained.
+                # Condition: state_in_flight_count[tid]==0 AND no valid
+                # (unprocessed) completions for tid remain in the buffer.
+                # Rationale: the boundary is only needed for pop-time squash
+                # checks on in-flight completions. Once all in-flight
+                # instructions have completed and been processed, the boundary
+                # is stale — future completions come from post-squash
+                # instructions that should NOT be treated as squashed.
+                # Note: processed slots were cleared above, so any remaining
+                # valid slot is unprocessed and may still need the boundary.
+                for tid in range(s.cfg_max_threads):
+                    if s.state_in_flight_count[tid] == 0:
+                        has_pending = False
+                        for slot in range(s.cfg_max_width):
+                            buf = s.pending_completion_buf[slot]
+                            if buf.valid and buf.tid == tid:
+                                has_pending = True
+                                break
+                        if not has_pending:
+                            s.state_squash_boundary[tid] = 0
 
         s.up_clear = up_clear
 

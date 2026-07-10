@@ -50,22 +50,26 @@ class IEWCL(Component):
         # --- Sub-components (LSQ first — Dispatch needs its reference) ---
         s.lsq = LSQParentCL(cfg_max_threads=cfg_max_threads)
         s.dispatch = DispatchCL(
+            cfg_max_threads=cfg_max_threads,
             cfg_dispatch_width=cfg_dispatch_width,
-            cfg_lsq_insert_load=s.lsq.insert_load.method,
-            cfg_lsq_insert_store=s.lsq.insert_store.method,
         )
-        s.iq = IQCL()
+        s.iq = IQCL(cfg_max_threads=cfg_max_threads)
         s.ro_int = ReadOperandIntCL()
         s.ro_float = ReadOperandFloatCL()
         s.ro_branch = ReadOperandBranchCL()
         s.ro_vector = ReadOperandVectorCL()
-        s.ro_mem = ReadOperandMemCL()
+        s.ro_mem = ReadOperandMemCL(
+            cfg_lsq_execute_store_data=s.lsq.execute_store_data.method,
+        )
         s.fu_pool = FUPoolCL()
-        s.write_back = WriteBackCL()
+        s.write_back = WriteBackCL(cfg_max_threads=cfg_max_threads)
 
-        # --- Internal wiring: Dispatch → IQ ---
+        # --- Internal wiring: Dispatch → IQ + LSQ ---
+        # DISPATCH-5-6-7: LSQ insert now via CallerIfcCL //= connection
+        # (previously passed as cfg_ plain method, bypassing rdy() check).
         s.dispatch.iq_dispatch //= s.iq.iq_dispatch
-        # LSQ insert: Dispatch calls s.lsq directly via cfg_lsq param (G5)
+        s.dispatch.lsq_insert_load //= s.lsq.insert_load
+        s.dispatch.lsq_insert_store //= s.lsq.insert_store
 
         # --- Internal wiring: IQ → ReadOperand[cluster] ---
         s.iq.iq_issue_int //= s.ro_int.fromIQ
@@ -98,10 +102,9 @@ class IEWCL(Component):
         s.ro_mem.rf_read //= s.phys_reg_file.read_reg_mem
 
         # --- ReadOperandMem → LSQ (lsq_execute_req) ---
-        # G5: Not yet wired. ReadOperandMemCL's lsq_execute_req CallerIfcCL
-        # routes STD ops to LSQ. Requires LSQ's execute_load/execute_store
-        # CalleeIfcCL bindings (dispatch-time-allocated lq_idx/sq_idx).
-        # Deferred: wire through O3_Execution block.
+        # IEW-1 (FIXED): STD ops now route to LSQ via G5 pattern —
+        # cfg_lsq_execute_store_data=s.lsq.execute_store_data.method
+        # (wired in ReadOperandMemCL construct above).
 
         # --- Internal wiring: FUPool → WriteBack ---
         s.fu_pool.fu_complete //= s.write_back.fu_complete
@@ -155,12 +158,18 @@ class IEWCL(Component):
                     s.dispatch.ic_squash(tid, seqnum)
                     s.iq.ic_squash(seqnum, tid)
                     s.lsq.ic_squash(tid, seqnum)
+                    # IEW-2: Fan ic_squash to WriteBack (ADR 0025).
+                    # Updates state_squash_boundary[tid] for pop-time
+                    # completion squash detection.
+                    s.write_back.ic_squash(tid, seqnum)
                     s.pending_ic_squash_seqnum[tid] = 0
 
         s.up_control = up_control
         s.add_constraints(
             M(s.bc_iew_squash) < U(up_control),
             M(s.bc_iew_squash.rdy) < U(up_control),
+            M(s.write_back.ic_squash) < U(up_control),
+            M(s.write_back.ic_squash.rdy) < U(up_control),
         )
 
         @update_ff

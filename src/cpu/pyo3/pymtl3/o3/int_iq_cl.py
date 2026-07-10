@@ -46,7 +46,16 @@ class IntIQCL(Component):
         s.cfg_issue_width = cfg_issue_width
 
         # -------------------------------------------------------------------
-        # Layer 5 state: IQ entries, dependGraph, age matrix, boundaries
+        # IQ entries, dependGraph, age matrix (INTIQ-1/MEMIQ-3 fix).
+        # -------------------------------------------------------------------
+        # INTIQ-1: Renamed pending_entries → pending_entries,
+        # pending_depend_graph → pending_depend_graph,
+        # pending_age_matrix → pending_age_matrix.
+        # These are written by @update_once (up_process), not @update_ff,
+        # so they are pending_* (combination state), not state_* (per
+        # 5-layer pattern: state_* must only be written by @update_ff).
+        # state_squash_boundary is a true state_* (only written by
+        # @update_ff up_commit).
         # -------------------------------------------------------------------
         def _make_entry():
             return {
@@ -57,11 +66,11 @@ class IntIQCL(Component):
                 "all_srcs_ready": False,
             }
 
-        s.state_entries = [_make_entry() for _ in range(s.cfg_iq_size)]
+        s.pending_entries = [_make_entry() for _ in range(s.cfg_iq_size)]
         # dependGraph[phys_reg_flat_index] = list of IQ entry indices
-        s.state_depend_graph = [[] for _ in range(s.cfg_num_phys_regs)]
+        s.pending_depend_graph = [[] for _ in range(s.cfg_num_phys_regs)]
         # N×N age matrix: age[i][j]=True means i is older than j
-        s.state_age_matrix = [
+        s.pending_age_matrix = [
             [False] * s.cfg_iq_size for _ in range(s.cfg_iq_size)
         ]
         s.state_squash_boundary = [0] * s.cfg_max_threads
@@ -87,7 +96,7 @@ class IntIQCL(Component):
         def _dispatch_rdy():
             # Ready if any slot is free
             for i in range(s.cfg_iq_size):
-                if not s.state_entries[i]["valid"]:
+                if not s.pending_entries[i]["valid"]:
                     return True
             return False
 
@@ -131,8 +140,8 @@ class IntIQCL(Component):
                 req = s.pending_insert
                 # Find free slot
                 for i in range(s.cfg_iq_size):
-                    if not s.state_entries[i]["valid"]:
-                        entry = s.state_entries[i]
+                    if not s.pending_entries[i]["valid"]:
+                        entry = s.pending_entries[i]
                         entry["valid"] = True
                         entry["inst"] = req.inst
                         entry["tid"] = req.inst.tid if req.inst else 0
@@ -149,11 +158,11 @@ class IntIQCL(Component):
                             if s_idx < len(req.ready_src_idx) and not req.ready_src_idx[s_idx]:
                                 src_reg = req.phys_src_reg[s_idx]
                                 if 0 <= src_reg.flat_index < s.cfg_num_phys_regs:
-                                    s.state_depend_graph[src_reg.flat_index].append(i)
+                                    s.pending_depend_graph[src_reg.flat_index].append(i)
                         # Update age matrix: new entry is youngest
                         for j in range(s.cfg_iq_size):
-                            if s.state_entries[j]["valid"] and j != i:
-                                s.state_age_matrix[j][i] = True  # j is older than i
+                            if s.pending_entries[j]["valid"] and j != i:
+                                s.pending_age_matrix[j][i] = True  # j is older than i
                         break
                 s.pending_insert = None
 
@@ -161,20 +170,20 @@ class IntIQCL(Component):
             for dest_regs, _decr_wb in s.pending_wakeup_dests:
                 for flat_idx in dest_regs:
                     if 0 <= flat_idx < s.cfg_num_phys_regs:
-                        for dep_idx in s.state_depend_graph[flat_idx]:
-                            if s.state_entries[dep_idx]["valid"]:
+                        for dep_idx in s.pending_depend_graph[flat_idx]:
+                            if s.pending_entries[dep_idx]["valid"]:
                                 # Find which source this producer feeds
-                                dep_inst = s.state_entries[dep_idx]["inst"]
+                                dep_inst = s.pending_entries[dep_idx]["inst"]
                                 if dep_inst:
                                     for s_idx in range(s.cfg_max_src_regs):
                                         if hasattr(dep_inst, 'phys_src_reg'):
                                             srcs = dep_inst.phys_src_reg
                                             if s_idx < len(srcs) and srcs[s_idx].flat_index == flat_idx:
-                                                s.state_entries[dep_idx]["src_ready"][s_idx] = True
+                                                s.pending_entries[dep_idx]["src_ready"][s_idx] = True
                                                 break
                                 # Check if all sources now ready
-                                s.state_entries[dep_idx]["all_srcs_ready"] = all(
-                                    s.state_entries[dep_idx]["src_ready"][s_idx]
+                                s.pending_entries[dep_idx]["all_srcs_ready"] = all(
+                                    s.pending_entries[dep_idx]["src_ready"][s_idx]
                                     for s_idx in range(s.cfg_max_src_regs)
                                 )
             s.pending_wakeup_dests.clear()
@@ -183,13 +192,13 @@ class IntIQCL(Component):
             for _ in range(s.cfg_issue_width):
                 best_idx = -1
                 for i in range(s.cfg_iq_size):
-                    entry = s.state_entries[i]
+                    entry = s.pending_entries[i]
                     if not entry["valid"] or not entry["all_srcs_ready"]:
                         continue
                     is_oldest = True
                     for j in range(s.cfg_iq_size):
-                        if j != i and s.state_entries[j]["valid"] and s.state_entries[j]["all_srcs_ready"]:
-                            if s.state_age_matrix[j][i]:  # j is older than i
+                        if j != i and s.pending_entries[j]["valid"] and s.pending_entries[j]["all_srcs_ready"]:
+                            if s.pending_age_matrix[j][i]:  # j is older than i
                                 is_oldest = False
                                 break
                     if is_oldest:
@@ -197,7 +206,7 @@ class IntIQCL(Component):
                         break
                 if best_idx < 0:
                     break
-                entry = s.state_entries[best_idx]
+                entry = s.pending_entries[best_idx]
                 # Squash check at issue time
                 tid = entry["tid"]
                 squashed = False
@@ -211,9 +220,24 @@ class IntIQCL(Component):
                     fu_idx=0,  # FU allocation deferred
                     squashed=squashed,
                 ))
-                # Deallocate entry
+                # Deallocate entry + INTIQ-2/3 cleanup
+                inst = entry["inst"]
                 entry["valid"] = False
                 entry["inst"] = None
+                # INTIQ-2: Remove this entry from depend_graph producer lists.
+                # Only not-ready-at-insert sources registered the entry; check
+                # all srcs for safety (no-op if entry not in that list).
+                if inst is not None and hasattr(inst, 'phys_src_reg'):
+                    for src_reg in inst.phys_src_reg:
+                        flat = getattr(src_reg, 'flat_index', -1)
+                        if 0 <= flat < s.cfg_num_phys_regs:
+                            dg = s.pending_depend_graph[flat]
+                            if best_idx in dg:
+                                dg.remove(best_idx)
+                # INTIQ-3: Clear age_matrix row and col for this entry.
+                for j in range(s.cfg_iq_size):
+                    s.pending_age_matrix[best_idx][j] = False
+                    s.pending_age_matrix[j][best_idx] = False
 
         s.up_process = up_process
 
@@ -223,9 +247,9 @@ class IntIQCL(Component):
         @update_ff
         def up_commit():
             if s.reset:
-                s.state_entries = [_make_entry() for _ in range(s.cfg_iq_size)]
-                s.state_depend_graph = [[] for _ in range(s.cfg_num_phys_regs)]
-                s.state_age_matrix = [
+                s.pending_entries = [_make_entry() for _ in range(s.cfg_iq_size)]
+                s.pending_depend_graph = [[] for _ in range(s.cfg_num_phys_regs)]
+                s.pending_age_matrix = [
                     [False] * s.cfg_iq_size for _ in range(s.cfg_iq_size)
                 ]
                 s.state_squash_boundary = [0] * s.cfg_max_threads

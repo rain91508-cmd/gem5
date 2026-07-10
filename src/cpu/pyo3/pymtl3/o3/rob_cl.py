@@ -62,7 +62,8 @@ class ROBEntry:
         "seqnum", "tid", "pc", "is_squashed", "is_executed",
         "can_commit", "fault", "num_dests", "flat_dest_reg",
         "phys_dest_reg", "allocated_new", "is_store",
-        "serialize_after", "num_misc_dests", "dest_misc_reg_idx",
+        "strictly_ordered", "serialize_after",
+        "num_misc_dests", "dest_misc_reg_idx",
         "dest_misc_reg_val",
     )
 
@@ -79,6 +80,8 @@ class ROBEntry:
         self.phys_dest_reg = [PhysRegId() for _ in range(P.MaxDestRegs)]
         self.allocated_new = [False] * P.MaxDestRegs
         self.is_store = False
+        # COMMIT-S1/S3: dedicated flags (not is_store proxy)
+        self.strictly_ordered = False
         self.serialize_after = False
         self.num_misc_dests = 0
         self.dest_misc_reg_idx = [0] * P.MaxMiscRegs
@@ -718,7 +721,12 @@ class ROBCL(Component):
                 s._next_ckpt_save_seqnum[tid] = s._state_ckpt_save_seqnum[tid]
                 s._next_ckpt_restore_seqnum[tid] = s._state_ckpt_restore_seqnum[tid]
                 s._next_entries_changed[tid] = False
-            s._next_rob_entries = s._state_rob_entries
+            # ROB-2: shallow list copy — outer lists must be independent so that
+            # `_next_rob_entries[i] = new_entry` does not write through to
+            # `_state_rob_entries[i]`. Inner ROBEntry objects are shared, which
+            # is safe because @update_ff mutates _state_rob_entries entries
+            # directly (not via _next_rob_entries).
+            s._next_rob_entries = list(s._state_rob_entries)
 
         s.up_rob = up_rob
 
@@ -1189,6 +1197,9 @@ class ROBCL(Component):
             head_inst.robhi_allocated_new[d] = entry.allocated_new[d]
         head_inst.robhi_fault = entry.fault
         head_inst.robhi_is_store = entry.is_store
+        # COMMIT-S1/S3: copy dedicated flags to ROBHeadInst
+        head_inst.robhi_strictly_ordered = entry.strictly_ordered
+        head_inst.robhi_serialize_after = entry.serialize_after
         head_inst.robhi_num_misc_dests = entry.num_misc_dests
         for m in range(s._cfg_max_misc_regs):
             head_inst.robhi_dest_misc_reg_idx[m] = entry.dest_misc_reg_idx[m]
@@ -1213,6 +1224,7 @@ class ROBCL(Component):
         for d in range(s._cfg_max_dest_regs):
             entry.allocated_new[d] = allocated_new[d]
         entry.is_store = inst.get("is_store", False)
+        entry.strictly_ordered = inst.get("strictly_ordered", False)
         entry.serialize_after = inst.get("serialize_after", False)
         entry.num_misc_dests = inst.get("num_misc_dests", 0)
         idx = inst.get("dest_misc_reg_idx")

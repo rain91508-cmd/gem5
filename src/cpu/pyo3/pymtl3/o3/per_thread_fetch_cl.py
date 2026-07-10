@@ -1184,7 +1184,11 @@ class PerThreadFetchCL(Component):
                     branch_type = BranchType.IndirectUncond
                 else:
                     branch_type = BranchType.NoBranch
-            except Exception:
+            except (KeyError, ValueError, AttributeError):
+                # PTF-1: catch only expected decode-failure exceptions (unknown
+                # opcode, invalid encoding, missing attribute). TypeError is
+                # deliberately NOT caught — it indicates a decoder bug (wrong
+                # argument types) and must propagate per project hard constraint.
                 pass  # pyisa decode failed; leave fields at defaults
 
         inst = DynInstFetchDecode(

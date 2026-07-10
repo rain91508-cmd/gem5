@@ -94,13 +94,17 @@ class IQCL(Component):
             s.int_iq.iq_dispatch(req)
 
         def _dispatch_rdy():
-            # Ready if the target cluster IQ has space
-            # (conservative: check all clusters)
+            # IQ-1: Conservative rdy — require ALL clusters to have space.
+            # The target cluster is determined by op_class at dispatch time,
+            # but rdy() has no access to the request. Using `or` is permissive
+            # and unsafe (dispatch could call into a full cluster, causing
+            # RuntimeError or silent drop). Using `and` is conservative but
+            # safe (stalls until every cluster can accept any op_class).
             return (
-                s.int_iq.iq_dispatch.rdy() or
-                s.float_iq.iq_dispatch.rdy() or
-                s.branch_iq.iq_dispatch.rdy() or
-                s.vector_iq.iq_dispatch.rdy() or
+                s.int_iq.iq_dispatch.rdy() and
+                s.float_iq.iq_dispatch.rdy() and
+                s.branch_iq.iq_dispatch.rdy() and
+                s.vector_iq.iq_dispatch.rdy() and
                 s.mem_iq.iq_dispatch.rdy()
             )
 

@@ -854,11 +854,9 @@ class CommitCL(Component):
                                     selected_tid
                                 )
                                 # Strictly-ordered load handling (Spec 3.5)
-                                # Simplification: use head.robhi_is_store as a
-                                # proxy for strictly-ordered (stores can be
-                                # strictly-ordered). A full implementation would
-                                # check a dedicated robhi_strictly_ordered flag.
-                                if head.robhi_is_store:
+                                # COMMIT-S1: use dedicated robhi_strictly_ordered
+                                # flag (not robhi_is_store proxy).
+                                if head.robhi_strictly_ordered:
                                     s._next_bc_strictly_ordered[
                                         selected_tid
                                     ] = True
@@ -987,11 +985,9 @@ class CommitCL(Component):
                             commit_new_pc[selected_tid] = head.robhi_pc + 4
 
                             # SerializeAfter Phase 1 / squashAfter (Spec 3.8)
-                            # Simplification: use head.robhi_is_store as a proxy
-                            # for serialize_after (atomic/store-conditional).
-                            # A full implementation would check a dedicated
-                            # robhi_serialize_after flag on the head instruction.
-                            if head.robhi_is_store:
+                            # COMMIT-S3: use dedicated robhi_serialize_after
+                            # flag (not robhi_is_store proxy).
+                            if head.robhi_serialize_after:
                                 s._next_commit_status[selected_tid] = (
                                     CommitStatus.SquashAfterPending
                                 )

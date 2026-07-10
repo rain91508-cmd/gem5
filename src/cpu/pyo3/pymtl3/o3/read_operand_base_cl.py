@@ -59,6 +59,18 @@ class ReadOperandBaseCL(Component):
 
         s.fromIQ = CalleeIfcCL(method=_fromiq_method, rdy=_fromiq_rdy)
 
+        # --- Routing hook (overridden by ReadOperandMemCL for STA/STD/LDA) ---
+        def _route_handoff(req, wbinfo, operands):
+            """Default: always route to fu_operand. Returns True.
+
+            ReadOperandMemCL overrides this to route STD micro-ops to the
+            LSQ via a G5 plain callable, returning False to suppress
+            fu_operand.
+            """
+            return True
+
+        s._route_handoff = _route_handoff
+
         # --- Layer 2-4: @update_once ---
         @update_once
         def up_process():
@@ -84,20 +96,23 @@ class ReadOperandBaseCL(Component):
             # Notify WriteBack
             s.ro_inst_issued((inst.seqnum, inst.tid))
 
-            # Handoff to FUPool
-            fu_req = FUOperandReq(
-                valid=True,
-                inst=inst,
-                operands_data=operands,
-                op_class=inst.op_class if inst else "No_OpClass",
-                seqnum=inst.seqnum if inst else 0,
-                dest_count=inst.numDestRegs if inst else 0,
-                fu_idx=req.fu_idx,
-                squashed=req.squashed,
-                inst_list_idx=0,  # ADR 0028: eliminated, placeholder
-                wbinfo=wbinfo,
-            )
-            s.fu_operand(fu_req)
+            # Handoff: ask routing hook whether to send to fu_operand.
+            # ReadOperandMemCL overrides _route_handoff to intercept STD
+            # and route to LSQ execute_store_data instead.
+            if s._route_handoff(req, wbinfo, operands):
+                fu_req = FUOperandReq(
+                    valid=True,
+                    inst=inst,
+                    operands_data=operands,
+                    op_class=inst.op_class if inst else "No_OpClass",
+                    seqnum=inst.seqnum if inst else 0,
+                    dest_count=inst.numDestRegs if inst else 0,
+                    fu_idx=req.fu_idx,
+                    squashed=req.squashed,
+                    inst_list_idx=0,  # ADR 0028: eliminated, placeholder
+                    wbinfo=wbinfo,
+                )
+                s.fu_operand(fu_req)
 
             s.pending_fromiq = None
 

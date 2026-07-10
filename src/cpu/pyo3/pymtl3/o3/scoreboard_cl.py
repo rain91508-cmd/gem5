@@ -205,13 +205,24 @@ class ScoreboardCL(Component):
         s.pending_sq_set = _make_pending_sq_set()
 
         # -------------------------------------------------------------------
-        # Explicit reset signal sb_reset_valid (Spec §1.3, §3.6)
+        # Explicit reset pulse sb_reset (Spec §1.3, §3.6)
         # CPU control pulse; combines with s.reset in @update_ff.
-        # Wire (input from caller); caller pulses 1 for one cycle.
-        # R_VAR: named with state_ prefix because @update_ff reads it
-        #        (R_VAR requires recognized prefix for any @update_ff-read var).
+        #
+        # SB-1 fix: modeled as a CalleeIfcCL (like ic_squash) per ADR/
+        # CONTEXT.md, NOT a Wire input or plain int. Layer 1 method buffers
+        # to pending_sb_reset; Layer 5 (@update_ff) commits pending → state
+        # and clears the pending flag.
         # -------------------------------------------------------------------
-        s.state_sb_reset_valid = 0  # default deasserted; caller pulses 1
+        s.pending_sb_reset = False  # Layer 1 pending buffer
+
+        def _sb_reset_method():
+            s.pending_sb_reset = True
+
+        def _sb_reset_rdy():
+            # Always ready to accept a reset pulse.
+            return True
+
+        s.sb_reset = CalleeIfcCL(method=_sb_reset_method, rdy=_sb_reset_rdy)
 
         # -------------------------------------------------------------------
         # Layer 1: getReg_<i>_<s> combinational CalleeIfcCL (Spec §1.2, §3.4)
@@ -397,8 +408,12 @@ class ScoreboardCL(Component):
 
         # -------------------------------------------------------------------
         # Layer 5: @update_ff up_commit (Spec §3.5, §3.6, §4.5)
-        # Reset (s.reset OR sb_reset_valid): state all-1, clear all pending.
+        # Reset (s.reset OR pending_sb_reset): state all-1, clear all pending.
         # Normal: priority commit per entry (squash > unset > wb), clear pending.
+        #
+        # SB-1: explicit reset pulse arrives via sb_reset CalleeIfcCL →
+        # pending_sb_reset (Layer 1). @update_ff commits it here (Layer 5)
+        # and clears the pending flag, mirroring the ic_squash pattern.
         #
         # R16: no interface calls inside @update_ff.
         # R23/R_FV02: all loops use range(s.cfg_*).
@@ -415,17 +430,17 @@ class ScoreboardCL(Component):
                 s.pending_unset = _make_pending_unset()
                 s.pending_wb_set = _make_pending_wb_set()
                 s.pending_sq_set = _make_pending_sq_set()
-                # Reset the explicit sb_reset_valid pulse signal to deasserted.
-                s.state_sb_reset_valid <<= 0
-            elif s.state_sb_reset_valid:
+                # SB-1: also clear the sb_reset pending flag on power-on reset.
+                s.pending_sb_reset = False
+            elif s.pending_sb_reset:
                 # Spec §1.3, §3.6: explicit reset pulse from CPU control.
                 # Same all-1 reset behavior as s.reset.
                 s.state_reg_scoreboard = _make_state_all_ones()
                 s.pending_unset = _make_pending_unset()
                 s.pending_wb_set = _make_pending_wb_set()
                 s.pending_sq_set = _make_pending_sq_set()
-                # Deassert sb_reset_valid after pulse (Spec §1.3).
-                s.state_sb_reset_valid <<= 0
+                # SB-1, Layer 5: clear the pending flag after applying reset.
+                s.pending_sb_reset = False
             else:
                 # Spec §3.5, §4.5: priority squash > unset > wb
                 # For each entry e, compute the winning write.

@@ -17,6 +17,8 @@ Test categories:
 import os
 import sys
 
+import pytest
+
 # Ensure conftest is loaded for real pymtl3 setup
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -2203,3 +2205,91 @@ class TestPreloadBufferExposed:
         dut._pb_push_tail(0, make_addi_inst())
         dut.sim_tick()  # commit pending push
         assert dut.get_preload_not_empty(0) is True
+
+
+# ======================================================================
+# DECODE-1, DECODE-2: Tighten except Exception (no TypeError swallowing)
+# ======================================================================
+
+
+class TestDecodeErrorHandling:
+    """DECODE-1, DECODE-2: Per project hard constraint, try/except blocks
+    must not silently swallow TypeError (which indicates a decoder bug).
+
+    DECODE-1: remove unnecessary try/except around RegId construction.
+    DECODE-2: narrow except Exception to expected decode-failure types.
+    """
+
+    def test_decode1_typeerror_from_regid_construction_propagates(self, monkeypatch):
+        """DECODE-1 RED: TypeError from RegId(reg_class=..., index=...) must
+        propagate, not be swallowed by ``except (IndexError, Exception)``.
+
+        The try body (if/elif/else + RegId kwargs call) cannot raise in
+        normal operation, but the broad catch violates the project hard
+        constraint and would hide a RegId constructor bug.
+        """
+        import o3.decode_cl as decode_module
+
+        class _RegIdRaisesOnKwargs:
+            """Stand-in for RegId: no-arg construction works, kwarg
+            construction raises TypeError (simulates a constructor bug)."""
+
+            def __init__(self, reg_class=None, index=None):
+                if reg_class is not None or index is not None:
+                    raise TypeError(
+                        "simulated RegId bug — wrong argument types"
+                    )
+                self.reg_class = 0
+                self.index = 0
+
+        monkeypatch.setattr(decode_module, "RegId", _RegIdRaisesOnKwargs)
+        dut = make_decode()
+        # ADDI x0, x0, 0 has 1 dest reg → triggers RegId(reg_class=, index=)
+        inst = make_addi_inst(seqnum=1, pc=0x1000)
+        req = make_fetch_req([inst])
+        dut.fetch_from(req)
+        with pytest.raises(TypeError, match="simulated RegId bug"):
+            dut.sim_tick()
+
+    def test_decode2_typeerror_from_decode_inst_propagates(self, monkeypatch):
+        """DECODE-2 RED: TypeError from _decode_inst_fn (full decoder) must
+        propagate, not be swallowed by ``except Exception`` in
+        _compute_branch_target.
+        """
+        from riscv.decoder import Decoder as RiscvDecoder
+
+        def _raise_typeerror(self, machInst):
+            raise TypeError("simulated decode_inst bug — wrong argument type")
+
+        # Patch BEFORE make_decode so the bound method closure captures it.
+        monkeypatch.setattr(RiscvDecoder, "decode_inst", _raise_typeerror)
+        dut = make_decode()
+        # JAL x0, 8 with wrong pred_pc → triggers _compute_branch_target
+        # which calls _decode_inst_fn(machInst).
+        inst = make_jal_inst(seqnum=1, pc=0x1000, pred_pc=0x2000)
+        req = make_fetch_req([inst])
+        dut.fetch_from(req)
+        with pytest.raises(TypeError, match="simulated decode_inst bug"):
+            dut.sim_tick()
+
+    def test_decode2_keyerror_from_decode_inst_does_not_propagate(self, monkeypatch):
+        """DECODE-2: KeyError (expected decode failure) must still be caught
+        gracefully — the manual RISC-V immediate extraction fallback handles
+        direct branches without the full decoder.
+        """
+        from riscv.decoder import Decoder as RiscvDecoder
+
+        def _raise_keyerror(self, machInst):
+            raise KeyError("unknown opcode")
+
+        monkeypatch.setattr(RiscvDecoder, "decode_inst", _raise_keyerror)
+        dut = make_decode()
+        # JAL x0, 8: actual target = 0x1008, pred_pc = 0x2000 (wrong)
+        # → mispredict detected via manual fallback extraction.
+        inst = make_jal_inst(seqnum=1, pc=0x1000, pred_pc=0x2000)
+        req = make_fetch_req([inst])
+        dut.fetch_from(req)
+        # Must NOT raise — KeyError caught, manual extraction used.
+        dut.sim_tick()
+        # Manual extraction computes target = 0x1008 != 0x2000 → squash.
+        assert dut.get_status(0) == DecodeStatus.Squashing

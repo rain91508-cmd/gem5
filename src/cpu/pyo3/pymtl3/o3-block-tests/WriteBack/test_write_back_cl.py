@@ -16,11 +16,11 @@ class TestReset:
     def test_after_reset_all_slots_empty(self):
         dut = make_write_back()
         for slot in range(dut.cfg_max_width):
-            assert dut.state_completion_buf[slot].valid is False
+            assert dut.pending_completion_buf[slot].valid is False
 
     def test_after_reset_next_slot_zero(self):
         dut = make_write_back()
-        assert dut.state_next_slot == 0
+        assert dut.pending_next_slot == 0
 
 
 class TestFuComplete:
@@ -31,9 +31,9 @@ class TestFuComplete:
         bundle = FUCompleteBundle(valid=True, seqnum=42, dest_count=1)
         bundle.result_data[0] = FUDestResult(valid=True, data=100)
         dut.fu_complete(bundle)
-        assert dut.state_completion_buf[0].valid is True
-        assert dut.state_completion_buf[0].seqnum == 42
-        assert dut.state_completion_buf[0].result_data[0].data == 100
+        assert dut.pending_completion_buf[0].valid is True
+        assert dut.pending_completion_buf[0].seqnum == 42
+        assert dut.pending_completion_buf[0].result_data[0].data == 100
 
     def test_multiple_completions_buffered(self):
         dut = make_write_back()
@@ -41,8 +41,8 @@ class TestFuComplete:
         b2 = FUCompleteBundle(valid=True, seqnum=2, dest_count=1)
         dut.fu_complete(b1)
         dut.fu_complete(b2)
-        assert dut.state_completion_buf[0].seqnum == 1
-        assert dut.state_completion_buf[1].seqnum == 2
+        assert dut.pending_completion_buf[0].seqnum == 1
+        assert dut.pending_completion_buf[1].seqnum == 2
 
 
 class TestProcessing:
@@ -63,7 +63,7 @@ class TestProcessing:
         dut.fu_complete(bundle)
         dut.sim_tick()  # process
         dut.sim_tick()  # clear
-        assert dut.state_completion_buf[0].valid is False
+        assert dut.pending_completion_buf[0].valid is False
 
     def test_invalid_slot_skipped(self):
         dut = make_write_back()
@@ -199,8 +199,13 @@ class TestInFlightCounter:
         Per ADR 0025: squash boundary is a per-thread register updated on
         ic_squash signal from IEW Control. At completion, WriteBack checks
         seqnum > state_squash_boundary[tid] → squashed.
+
+        WB-NEW-4: an instruction is issued first so in_flight_count > 0,
+        preventing the auto-clear from immediately clearing the boundary
+        (in real pipeline, squash only occurs when in-flight instrs exist).
         """
         dut = make_write_back()
+        dut.ro_inst_issued(seqnum=10, tid=0)  # in-flight → prevents auto-clear
         dut.ic_squash(tid=0, seqnum=100)
         dut.sim_tick()
         dut.sim_tick()
@@ -310,7 +315,7 @@ class TestRfWriteSetReg:
         rf_calls = []
         wake_calls = []
         rf_calls = capture_rf_write(dut)
-        dut.wb_wake_destreg.method = lambda payload: wake_calls.append(payload)
+        dut.wb_wake_destreg.method = lambda *args: wake_calls.append(args)
 
         w = WBInfo(dest_phys_reg=[7, 0])
         bundle = FUCompleteBundle(
@@ -337,8 +342,11 @@ class TestSquashAtCompletion:
         rf_calls = []
         wake_calls = []
         rf_calls = capture_rf_write(dut)
-        dut.wb_wake_destreg.method = lambda payload: wake_calls.append(payload)
+        dut.wb_wake_destreg.method = lambda *args: wake_calls.append(args)
 
+        # WB-NEW-4: issue instruction first so in_flight_count > 0,
+        # preventing auto-clear from clearing the boundary.
+        dut.ro_inst_issued(seqnum=60, tid=0)
         # Set squash boundary to 50
         dut.ic_squash(tid=0, seqnum=50)
         dut.sim_tick()
@@ -409,7 +417,7 @@ class TestBranchForwarding:
     def test_mispredict_calls_wb_mispredict(self):
         dut = make_write_back()
         calls = []
-        dut.wb_mispredict.method = lambda info: calls.append(info)
+        dut.wb_mispredict.method = lambda *args: calls.append(args)
 
         bundle = FUCompleteBundle(
             valid=True, seqnum=42, tid=0, dest_count=0,
@@ -424,7 +432,7 @@ class TestBranchForwarding:
     def test_no_mispredict_no_call(self):
         dut = make_write_back()
         calls = []
-        dut.wb_mispredict.method = lambda info: calls.append(info)
+        dut.wb_mispredict.method = lambda *args: calls.append(args)
 
         bundle = FUCompleteBundle(
             valid=True, seqnum=42, tid=0, dest_count=0,
@@ -439,7 +447,7 @@ class TestBranchForwarding:
         """Squashed completion → skip wb_mispredict (squash filter)."""
         dut = make_write_back()
         calls = []
-        dut.wb_mispredict.method = lambda info: calls.append(info)
+        dut.wb_mispredict.method = lambda *args: calls.append(args)
 
         bundle = FUCompleteBundle(
             valid=True, seqnum=42, tid=0, dest_count=0, squashed=True,
@@ -461,7 +469,7 @@ class TestFaultForwarding:
     def test_fault_calls_wb_fault(self):
         dut = make_write_back()
         calls = []
-        dut.wb_fault.method = lambda info: calls.append(info)
+        dut.wb_fault.method = lambda *args: calls.append(args)
 
         bundle = FUCompleteBundle(
             valid=True, seqnum=42, tid=0, dest_count=0,
@@ -476,7 +484,7 @@ class TestFaultForwarding:
     def test_no_fault_no_call(self):
         dut = make_write_back()
         calls = []
-        dut.wb_fault.method = lambda info: calls.append(info)
+        dut.wb_fault.method = lambda *args: calls.append(args)
 
         bundle = FUCompleteBundle(
             valid=True, seqnum=42, tid=0, dest_count=0,
@@ -499,7 +507,7 @@ class TestROBUpdate:
     def test_normal_completion_calls_wb_rob_update(self):
         dut = make_write_back()
         calls = []
-        dut.wb_rob_update.method = lambda info: calls.append(info)
+        dut.wb_rob_update.method = lambda *args: calls.append(args)
 
         w = WBInfo(dest_phys_reg=[7, 0])
         bundle = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=1, wbinfo=w)
@@ -509,16 +517,19 @@ class TestROBUpdate:
 
         assert len(calls) == 1
         info = calls[0]
-        assert info["seqnum"] == 42
-        assert info["tid"] == 0
-        assert info["set_completed"] is True
-        assert info["dest_phys_reg"] == [7, 0]
-        assert "result_data" not in info  # S2: result_data removed
+        # WB-NEW-13: individual params, not dict
+        # (seqnum, tid, dest_phys_reg, fault, set_completed, branch_taken,
+        #  branch_mispredict, actual_target, eff_addr)
+        assert info[0] == 42  # seqnum
+        assert info[1] == 0   # tid
+        assert info[4] is True  # set_completed
+        assert info[2] == [7, 0]  # dest_phys_reg
+        assert len(info) == 9  # no result_data field
 
     def test_squashed_completion_skips_rob_update(self):
         dut = make_write_back()
         calls = []
-        dut.wb_rob_update.method = lambda info: calls.append(info)
+        dut.wb_rob_update.method = lambda *args: calls.append(args)
 
         bundle = FUCompleteBundle(
             valid=True, seqnum=42, tid=0, dest_count=0, squashed=True,
@@ -531,7 +542,7 @@ class TestROBUpdate:
     def test_fault_forwarded_in_rob_update(self):
         dut = make_write_back()
         calls = []
-        dut.wb_rob_update.method = lambda info: calls.append(info)
+        dut.wb_rob_update.method = lambda *args: calls.append(args)
 
         bundle = FUCompleteBundle(
             valid=True, seqnum=42, tid=0, dest_count=0,
@@ -541,7 +552,7 @@ class TestROBUpdate:
         dut.sim_tick()
 
         assert len(calls) == 1
-        assert calls[0]["fault"] == 3
+        assert calls[0][3] == 3  # fault (4th param, 0-indexed)
 
 
 class TestPendingWBQueue:
@@ -577,7 +588,7 @@ class TestPendingWBQueue:
         """ADR 0014: completions drain in FIFO order."""
         dut = make_write_back()
         wake_calls = []
-        dut.wb_wake_destreg.method = lambda payload: wake_calls.append(payload)
+        dut.wb_wake_destreg.method = lambda *args: wake_calls.append(args)
 
         # Push 3 completions (WritebackWidth=2)
         for sn in [10, 20, 30]:
@@ -596,7 +607,7 @@ class TestPendingWBQueue:
         """ADR 0014: WritebackWidth limiting must not drop any completion."""
         dut = make_write_back()
         wake_calls = []
-        dut.wb_wake_destreg.method = lambda payload: wake_calls.append(payload)
+        dut.wb_wake_destreg.method = lambda *args: wake_calls.append(args)
 
         # Push 6 completions (3 cycles at WritebackWidth=2)
         for sn in range(1, 7):
@@ -621,7 +632,12 @@ class TestPendingWBQueue:
         rf_calls = []
         wake_calls = []
         rf_calls = capture_rf_write(dut)
-        dut.wb_wake_destreg.method = lambda payload: wake_calls.append(payload)
+        dut.wb_wake_destreg.method = lambda *args: wake_calls.append(args)
+        # WB-NEW-4: issue instructions first so in_flight_count > 0,
+        # preventing auto-clear from clearing the boundary.
+        dut.ro_inst_issued(seqnum=10, tid=0)
+        dut.ro_inst_issued(seqnum=20, tid=0)
+        dut.ro_inst_issued(seqnum=30, tid=0)
         dut.ic_squash(tid=0, seqnum=15)
         dut.sim_tick()
         dut.sim_tick()
@@ -671,7 +687,7 @@ class TestPerClassCrossbar:
         """Int-class dest_phys_reg (flat idx 0-255) → rf_write[0][w]."""
         dut = make_write_back()
         int_calls = []
-        dut.rf_write[0][0].method = lambda payload: int_calls.append(payload)
+        dut.rf_write[0][0].method = lambda *args: int_calls.append(args)
 
         w = WBInfo(dest_phys_reg=[5, 0])
         bundle = FUCompleteBundle(valid=True, seqnum=42, tid=0,
@@ -687,7 +703,7 @@ class TestPerClassCrossbar:
         """Float-class dest_phys_reg (flat idx 256-511) → rf_write[1][w]."""
         dut = make_write_back()
         float_calls = []
-        dut.rf_write[1][0].method = lambda payload: float_calls.append(payload)
+        dut.rf_write[1][0].method = lambda *args: float_calls.append(args)
 
         w = WBInfo(dest_phys_reg=[257, 0])
         bundle = FUCompleteBundle(valid=True, seqnum=42, tid=0,
@@ -703,7 +719,7 @@ class TestPerClassCrossbar:
         """Int-class dest must NOT trigger Float port."""
         dut = make_write_back()
         float_calls = []
-        dut.rf_write[1][0].method = lambda payload: float_calls.append(payload)
+        dut.rf_write[1][0].method = lambda *args: float_calls.append(args)
 
         w = WBInfo(dest_phys_reg=[5, 0])  # Int range
         bundle = FUCompleteBundle(valid=True, seqnum=42, tid=0,
@@ -719,8 +735,8 @@ class TestPerClassCrossbar:
         dut = make_write_back()
         int_calls = []
         float_calls = []
-        dut.rf_write[0][0].method = lambda payload: int_calls.append(payload)
-        dut.rf_write[1][0].method = lambda payload: float_calls.append(payload)
+        dut.rf_write[0][0].method = lambda *args: int_calls.append(args)
+        dut.rf_write[1][0].method = lambda *args: float_calls.append(args)
 
         w = WBInfo(dest_phys_reg=[5, 257])  # dest0=Int, dest1=Float
         bundle = FUCompleteBundle(valid=True, seqnum=42, tid=0,
@@ -740,8 +756,8 @@ class TestPerClassCrossbar:
         dut = make_write_back()
         int0_calls = []
         int1_calls = []
-        dut.rf_write[0][0].method = lambda payload: int0_calls.append(payload)
-        dut.rf_write[0][1].method = lambda payload: int1_calls.append(payload)
+        dut.rf_write[0][0].method = lambda *args: int0_calls.append(args)
+        dut.rf_write[0][1].method = lambda *args: int1_calls.append(args)
 
         # Two completions, both Int-class (WritebackWidth=2, both processed same cycle)
         for i, idx in enumerate([5, 10]):
@@ -790,7 +806,7 @@ class TestDecrWbOutstanding:
         """Normal completion with op_latency=1 → decr_wb_outstanding=False."""
         dut = make_write_back()
         wake_calls = []
-        dut.wb_wake_destreg.method = lambda payload: wake_calls.append(payload)
+        dut.wb_wake_destreg.method = lambda *args: wake_calls.append(args)
 
         w = WBInfo(dest_phys_reg=[7, 0])
         bundle = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=1,
@@ -818,14 +834,14 @@ class TestDirectComplete:
         assert hasattr(dut, "direct_complete")
 
     def test_direct_complete_buffers_completion(self):
-        """direct_complete buffers bundle into state_completion_buf buffer."""
+        """direct_complete buffers bundle into pending_completion_buf buffer."""
         dut = make_write_back()
         bundle = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=1,
                                   decr_wb_outstanding=False)
         bundle.result_data[0] = FUDestResult(valid=True, data=100)
         dut.direct_complete(bundle)
-        assert dut.state_completion_buf[0].valid is True
-        assert dut.state_completion_buf[0].seqnum == 42
+        assert dut.pending_completion_buf[0].valid is True
+        assert dut.pending_completion_buf[0].seqnum == 42
 
     def test_direct_complete_calls_rf_write(self):
         """direct_complete completion → rf_write called with dest_phys_reg."""
@@ -846,7 +862,7 @@ class TestDirectComplete:
         """direct_complete → wb_wake_destreg called with (seqnum, False)."""
         dut = make_write_back()
         wake_calls = []
-        dut.wb_wake_destreg.method = lambda payload: wake_calls.append(payload)
+        dut.wb_wake_destreg.method = lambda *args: wake_calls.append(args)
 
         bundle = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=0,
                                   decr_wb_outstanding=False)
@@ -876,7 +892,7 @@ class TestDirectComplete:
         dut = make_write_back()
         rf_calls = capture_rf_write(dut)
         wake_calls = []
-        dut.wb_wake_destreg.method = lambda payload: wake_calls.append(payload)
+        dut.wb_wake_destreg.method = lambda *args: wake_calls.append(args)
 
         w = WBInfo(dest_phys_reg=[7, 0])
         bundle = FUCompleteBundle(valid=True, seqnum=99, tid=0, dest_count=1,
@@ -919,7 +935,7 @@ class TestLSQBackpressure:
         assert dut.lsq_execute_resp.rdy() is False
         # Verify buffer is full (caller MUST check rdy before calling)
         used = sum(1 for i in range(dut.cfg_max_width)
-                   if dut.state_completion_buf[i].valid)
+                   if dut.pending_completion_buf[i].valid)
         assert used == 2
 
     def test_lsq_rdy_recovers_after_process(self):
@@ -931,7 +947,7 @@ class TestLSQBackpressure:
         assert dut.lsq_execute_resp.rdy() is False
         # Tick 1: up_process marks processed → pending_complete_processed set
         dut.sim_tick()
-        # Tick 2: up_clear clears state_completion_buf slots → rdy() True again
+        # Tick 2: up_clear clears pending_completion_buf slots → rdy() True again
         dut.sim_tick()
         assert dut.lsq_execute_resp.rdy() is True
 
@@ -968,7 +984,7 @@ class TestCSRWrite:
         """csr_write_valid=True → wb_csr_write(num, data) called."""
         dut = make_write_back()
         csr_calls = []
-        dut.wb_csr_write.method = lambda payload: csr_calls.append(payload)
+        dut.wb_csr_write.method = lambda *args: csr_calls.append(args)
 
         w = WBInfo(dest_phys_reg=[7, 0], csr_num=0x305, csr_write_valid=True)
         bundle = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=1, wbinfo=w)
@@ -983,7 +999,7 @@ class TestCSRWrite:
         """csr_write_valid=False → wb_csr_write NOT called."""
         dut = make_write_back()
         csr_calls = []
-        dut.wb_csr_write.method = lambda payload: csr_calls.append(payload)
+        dut.wb_csr_write.method = lambda *args: csr_calls.append(args)
 
         w = WBInfo(dest_phys_reg=[7, 0], csr_num=0x305, csr_write_valid=False)
         bundle = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=1, wbinfo=w)
@@ -997,7 +1013,7 @@ class TestCSRWrite:
         """squashed=True → wb_csr_write NOT called (even if csr_write_valid)."""
         dut = make_write_back()
         csr_calls = []
-        dut.wb_csr_write.method = lambda payload: csr_calls.append(payload)
+        dut.wb_csr_write.method = lambda *args: csr_calls.append(args)
 
         w = WBInfo(dest_phys_reg=[7, 0], csr_num=0x305, csr_write_valid=True)
         bundle = FUCompleteBundle(valid=True, seqnum=99, tid=0, dest_count=1,
@@ -1007,5 +1023,281 @@ class TestCSRWrite:
         dut.sim_tick()
 
         assert len(csr_calls) == 0
+
+
+class TestSquashBoundaryAutoClear:
+    """WB-NEW-4: squash_boundary auto-clear when thread fully drained.
+
+    Design decision (CONTEXT.md): auto-clear state_squash_boundary[tid]
+    when state_in_flight_count[tid]==0 AND no unprocessed completions
+    remain in the completion buffer for that thread.
+
+    Rationale: the squash boundary is only needed for pop-time squash
+    detection on in-flight completions. Once all in-flight instructions
+    have completed and been processed, the boundary is stale — future
+    completions come from post-squash instructions that should NOT be
+    treated as squashed.
+    """
+
+    def test_boundary_cleared_after_all_inflight_drained(self):
+        """WB-NEW-4 RED: boundary auto-clears when counter hits 0 and buffer empty.
+
+        Setup: issue 1 instruction, squash, complete it, process it.
+        After the completion is processed and the slot cleared, the
+        boundary should auto-clear to 0.
+        """
+        dut = make_write_back()
+        # Issue instruction (counter → 1)
+        dut.ro_inst_issued(seqnum=10, tid=0)
+        # Squash (boundary → 5)
+        dut.ic_squash(tid=0, seqnum=5)
+        dut.sim_tick()  # commit issued + boundary
+        assert dut.state_in_flight_count[0] == 1
+        assert dut.state_squash_boundary[0] == 5
+
+        # Complete the instruction (counter → 0, completion in buffer)
+        bundle = FUCompleteBundle(valid=True, seqnum=10, tid=0, dest_count=0)
+        dut.fu_complete(bundle)
+        dut.sim_tick()  # process completion, decrement counter
+        # Counter is now 0, but completion still in buffer (unprocessed→processed)
+        assert dut.state_in_flight_count[0] == 0
+        assert dut.state_squash_boundary[0] == 5  # not cleared yet (buffer non-empty)
+
+        dut.sim_tick()  # clear processed slot → buffer empty → auto-clear
+        assert dut.state_squash_boundary[0] == 0, (
+            "WB-NEW-4: squash_boundary should auto-clear when in_flight_count==0 "
+            "and completion buffer is empty"
+        )
+
+    def test_boundary_not_cleared_while_inflight_remaining(self):
+        """WB-NEW-4: boundary preserved while in-flight instructions remain.
+
+        If state_in_flight_count > 0, the boundary must stay set — there
+        are still in-flight completions that may need the squash check.
+        """
+        dut = make_write_back()
+        # Issue 2 instructions (counter → 2)
+        dut.ro_inst_issued(seqnum=10, tid=0)
+        dut.ro_inst_issued(seqnum=11, tid=0)
+        dut.ic_squash(tid=0, seqnum=5)
+        dut.sim_tick()
+        assert dut.state_in_flight_count[0] == 2
+
+        # Complete only 1 (counter → 1, still in-flight)
+        bundle = FUCompleteBundle(valid=True, seqnum=10, tid=0, dest_count=0)
+        dut.fu_complete(bundle)
+        dut.sim_tick()
+        dut.sim_tick()  # process + clear slot
+        assert dut.state_in_flight_count[0] == 1
+        # Boundary must NOT be cleared (1 in-flight remaining)
+        assert dut.state_squash_boundary[0] == 5
+
+    def test_boundary_not_cleared_while_completion_in_buffer(self):
+        """WB-NEW-4: boundary preserved while unprocessed completion in buffer.
+
+        Even if counter == 0, if a completion is still in the buffer
+        (not yet processed by up_process), the boundary must stay set —
+        that completion still needs the squash check at pop time.
+        """
+        dut = make_write_back()
+        dut.ro_inst_issued(seqnum=10, tid=0)
+        dut.ic_squash(tid=0, seqnum=5)
+        dut.sim_tick()
+        # Complete (counter → 0) but don't tick to process yet
+        bundle = FUCompleteBundle(valid=True, seqnum=10, tid=0, dest_count=0)
+        dut.fu_complete(bundle)
+        dut.sim_tick()  # counter → 0, but completion still unprocessed in buffer
+        assert dut.state_in_flight_count[0] == 0
+        # Boundary must NOT be cleared (completion in buffer needs it)
+        assert dut.state_squash_boundary[0] == 5
+
+
+class TestWritePortOverflowProtection:
+    """WB-NEW-3: Write-port overflow protection.
+
+    If completions in one cycle exceed available write ports for a class,
+    port_alloc[cls] would index out of bounds on rf_write[cls][w],
+    causing IndexError. The fix adds a bounds check.
+    """
+
+    def test_overflow_does_not_crash(self):
+        """RED: 2 Int completions with only 1 Int write port must not
+        raise IndexError.
+        """
+        dut = make_write_back(
+            cfg_writeback_width=2,
+            cfg_write_ports_per_class=[1, 1, 0, 0, 0, 0, 0],
+        )
+        rf_calls = capture_rf_write(dut)
+
+        for i, idx in enumerate([5, 10]):
+            w = WBInfo(dest_phys_reg=[idx, 0])
+            b = FUCompleteBundle(valid=True, seqnum=i + 1, tid=0,
+                                 dest_count=1, wbinfo=w)
+            b.result_data[0] = FUDestResult(valid=True, data=(i + 1) * 10)
+            dut.fu_complete(b)
+
+        # Should not raise IndexError
+        dut.sim_tick()
+
+    def test_overflow_drops_excess_rf_write(self):
+        """RED: With 1 Int port and 2 Int completions, only 1 rf_write
+        should fire (the overflow is silently dropped).
+        """
+        dut = make_write_back(
+            cfg_writeback_width=2,
+            cfg_write_ports_per_class=[1, 1, 0, 0, 0, 0, 0],
+        )
+        rf_calls = capture_rf_write(dut)
+
+        for i, idx in enumerate([5, 10]):
+            w = WBInfo(dest_phys_reg=[idx, 0])
+            b = FUCompleteBundle(valid=True, seqnum=i + 1, tid=0,
+                                 dest_count=1, wbinfo=w)
+            b.result_data[0] = FUDestResult(valid=True, data=(i + 1) * 10)
+            dut.fu_complete(b)
+
+        dut.sim_tick()
+        # Only 1 rf_write should fire (port 0); overflow dropped
+        assert len(rf_calls) == 1, (
+            f"WB-NEW-3: expected 1 rf_write (port overflow), got {len(rf_calls)}"
+        )
+
+    def test_overflow_still_calls_sb_setreg_for_both(self):
+        """RED: sb_setReg should still fire for both completions
+        (setReg is not port-limited)."""
+        dut = make_write_back(
+            cfg_writeback_width=2,
+            cfg_write_ports_per_class=[1, 1, 0, 0, 0, 0, 0],
+        )
+        sb_calls = []
+        dut.sb_setReg.method = lambda idx: sb_calls.append(idx)
+
+        for i, idx in enumerate([5, 10]):
+            w = WBInfo(dest_phys_reg=[idx, 0])
+            b = FUCompleteBundle(valid=True, seqnum=i + 1, tid=0,
+                                 dest_count=1, wbinfo=w)
+            b.result_data[0] = FUDestResult(valid=True, data=(i + 1) * 10)
+            dut.fu_complete(b)
+
+        dut.sim_tick()
+        assert len(sb_calls) == 2, (
+            f"WB-NEW-3: sb_setReg should fire for both, got {len(sb_calls)}"
+        )
+
+
+class TestIndividualParams:
+    """WB-NEW-2-13: CallerIfcCL args passed as individual params, not tuples.
+
+    Hard constraint (project_memory): "Method arguments must be passed as
+    individual parameters, not wrapped in tuples." Currently all WriteBack
+    CallerIfcCL outputs (rf_write, wb_wake_destreg, wb_csr_write,
+    wb_mispredict, wb_fault, wb_rob_update) pass a single tuple/dict arg.
+    This test verifies the spy receives N individual positional args.
+    """
+
+    def test_rf_write_called_with_two_individual_args(self):
+        """rf_write(phys_reg, data) — 2 individual args, not 1 tuple."""
+        dut = make_write_back()
+        arg_counts = []
+        for cls_ports in dut.rf_write:
+            for p in cls_ports:
+                p.method = lambda *args: arg_counts.append(len(args))
+
+        w = WBInfo(dest_phys_reg=[7, 0])
+        b = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=1, wbinfo=w)
+        b.result_data[0] = FUDestResult(valid=True, data=100)
+        dut.fu_complete(b)
+        dut.sim_tick()
+
+        assert arg_counts == [2], (
+            f"WB-NEW-2: rf_write should pass 2 individual args, got counts {arg_counts}"
+        )
+
+    def test_wb_wake_destreg_called_with_two_individual_args(self):
+        """wb_wake_destreg(dest_regs, decr) — 2 individual args, not 1 tuple."""
+        dut = make_write_back()
+        arg_counts = []
+        dut.wb_wake_destreg.method = lambda *args: arg_counts.append(len(args))
+
+        w = WBInfo(dest_phys_reg=[7, 0])
+        b = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=1, wbinfo=w)
+        b.result_data[0] = FUDestResult(valid=True, data=100)
+        dut.fu_complete(b)
+        dut.sim_tick()
+
+        assert arg_counts == [2], (
+            f"WB-NEW-2: wb_wake_destreg should pass 2 args, got {arg_counts}"
+        )
+
+    def test_wb_csr_write_called_with_two_individual_args(self):
+        """wb_csr_write(csr_num, data) — 2 individual args, not 1 tuple."""
+        dut = make_write_back()
+        arg_counts = []
+        dut.wb_csr_write.method = lambda *args: arg_counts.append(len(args))
+
+        w = WBInfo(dest_phys_reg=[7, 0], csr_num=5, csr_write_valid=True)
+        b = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=1, wbinfo=w)
+        b.result_data[0] = FUDestResult(valid=True, data=200)
+        dut.fu_complete(b)
+        dut.sim_tick()
+
+        assert arg_counts == [2], (
+            f"WB-NEW-2: wb_csr_write should pass 2 args, got {arg_counts}"
+        )
+
+    def test_wb_mispredict_called_with_four_individual_args(self):
+        """wb_mispredict(seqnum, tid, target, taken) — 4 individual args."""
+        dut = make_write_back()
+        arg_counts = []
+        dut.wb_mispredict.method = lambda *args: arg_counts.append(len(args))
+
+        w = WBInfo(dest_phys_reg=[7, 0])
+        b = FUCompleteBundle(
+            valid=True, seqnum=42, tid=0, dest_count=1, wbinfo=w,
+            branch_mispredict=True, branch_taken=True, actual_target=0x1000,
+        )
+        b.result_data[0] = FUDestResult(valid=True, data=100)
+        dut.fu_complete(b)
+        dut.sim_tick()
+
+        assert arg_counts == [4], (
+            f"WB-NEW-2: wb_mispredict should pass 4 args, got {arg_counts}"
+        )
+
+    def test_wb_fault_called_with_three_individual_args(self):
+        """wb_fault(seqnum, tid, fault_type) — 3 individual args."""
+        dut = make_write_back()
+        arg_counts = []
+        dut.wb_fault.method = lambda *args: arg_counts.append(len(args))
+
+        w = WBInfo(dest_phys_reg=[7, 0])
+        b = FUCompleteBundle(
+            valid=True, seqnum=42, tid=0, dest_count=1, wbinfo=w,
+            fault_detect=True, fault_type=2,
+        )
+        b.result_data[0] = FUDestResult(valid=True, data=100)
+        dut.fu_complete(b)
+        dut.sim_tick()
+
+        assert arg_counts == [3], (
+            f"WB-NEW-2: wb_fault should pass 3 args, got {arg_counts}"
+        )
+
+    def test_wb_rob_update_called_with_individual_args_not_dict(self):
+        """wb_rob_update(seqnum, tid, ...) — 9 individual args, not 1 dict."""
+        dut = make_write_back()
+        arg_counts = []
+        dut.wb_rob_update.method = lambda *args: arg_counts.append(len(args))
+
+        w = WBInfo(dest_phys_reg=[7, 0])
+        b = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=1, wbinfo=w)
+        b.result_data[0] = FUDestResult(valid=True, data=100)
+        dut.fu_complete(b)
+        dut.sim_tick()
+
+        assert arg_counts == [9], (
+            f"WB-NEW-13: wb_rob_update should pass 9 individual args, got {arg_counts}"
+        )
 
 

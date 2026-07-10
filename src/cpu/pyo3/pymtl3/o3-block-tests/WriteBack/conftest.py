@@ -35,16 +35,17 @@ def make_write_back(**kwargs):
     dut.sim_reset()
     # Mock CallerIfcCL outputs (no downstream connected in unit tests).
     # Per Pitfall 4: CallerIfcCL uses .method = mock (replaces CallerPort).
-    dut.wb_wake_destreg.method = lambda payload: None  # ADR 0028: (dest_regs[], decr_wb_outstanding)
+    # WB-NEW-2-13: mocks accept individual params (hard constraint).
+    dut.wb_wake_destreg.method = lambda dest_regs, decr: None  # ADR 0028
     # ADR 0010: rf_write is per-class per-port 2D list.
     for cls_ports in dut.rf_write:
         for port in cls_ports:
-            port.method = lambda payload: None
-    dut.sb_setReg.method = lambda idx: None
-    dut.wb_mispredict.method = lambda info: None
-    dut.wb_fault.method = lambda info: None
-    dut.wb_rob_update.method = lambda info: None
-    dut.wb_csr_write.method = lambda payload: None  # WB-G4: (csr_num, data) tuple
+            port.method = lambda phys_reg, data: None
+    dut.sb_setReg.method = lambda phys_reg: None
+    dut.wb_mispredict.method = lambda seqnum, tid, target, taken: None
+    dut.wb_fault.method = lambda seqnum, tid, fault_type: None
+    dut.wb_rob_update.method = lambda *a: None  # 9 individual params
+    dut.wb_csr_write.method = lambda csr_num, data: None  # WB-G4
     # G3: alias ro_inst_issued → ro_inst_issued_int for backward compat
     dut.ro_inst_issued = dut.ro_inst_issued_int
     return dut
@@ -54,11 +55,15 @@ def capture_rf_write(dut):
     """Capture all rf_write calls (all classes, all ports) into a list.
 
     ADR 0010: rf_write is a 2D list rf_write[cls][w]. This helper mocks
-    every port to append its payload to a single list, preserving FIFO
-    order within each cycle (crossbar processes slots in order).
+    every port to append its (phys_reg, data) pair to a single list,
+    preserving FIFO order within each cycle (crossbar processes slots
+    in order).
+
+    WB-NEW-2: captures individual params and repackages as a tuple for
+    assertion compatibility with existing tests.
     """
     calls = []
     for cls_ports in dut.rf_write:
         for p in cls_ports:
-            p.method = lambda payload: calls.append(payload)
+            p.method = lambda phys_reg, data: calls.append((phys_reg, data))
     return calls

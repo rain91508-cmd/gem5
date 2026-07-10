@@ -344,7 +344,7 @@ def make_head_inst(seqnum=0, tid=0, pc=0, can_commit=True, executed=True,
                    squashed=False, num_dests=0, flat_dest_reg=None,
                    phys_dest_reg=None, allocated_new=None,
                    is_store=False, fault=None, status=None,
-                   serialize_after=False):
+                   strictly_ordered=False, serialize_after=False):
     """Create an ROBHeadInst for test setup.
 
     allocated_new: List[bool] indexed by dest slot d (M6 Option B,
@@ -353,9 +353,8 @@ def make_head_inst(seqnum=0, tid=0, pc=0, can_commit=True, executed=True,
     RenameMap.  When False, the dest reuses a pinned phys reg and no
     set_req / free is issued.
 
-    serialize_after: when True, sets is_store=True as a proxy so the
-    commit logic's head.robhi_is_store check treats this instruction as
-    a serialize_after instruction (simplification documented in commit_cl.py).
+    COMMIT-S1/S3: strictly_ordered and serialize_after are dedicated
+    flags on ROBHeadInst (not is_store proxies). Set them directly.
     """
     from o3.interfaces.commit_rob_ifc import ROBHeadInst
     from o3.interfaces.types import PhysRegId, RegId, FaultInfo
@@ -364,10 +363,6 @@ def make_head_inst(seqnum=0, tid=0, pc=0, can_commit=True, executed=True,
         status = 2 if squashed else (1 if can_commit else 0)
     if fault is None:
         fault = FaultInfo()
-    # serialize_after proxy: set is_store=True so the commit logic's
-    # head.robhi_is_store check treats this as a serialize_after instruction
-    if serialize_after:
-        is_store = True
     head = ROBHeadInst(
         robhi_seqnum=seqnum,
         robhi_tid=tid,
@@ -377,6 +372,8 @@ def make_head_inst(seqnum=0, tid=0, pc=0, can_commit=True, executed=True,
         robhi_executed=executed,
         robhi_num_dests=num_dests,
         robhi_is_store=is_store,
+        robhi_strictly_ordered=strictly_ordered,
+        robhi_serialize_after=serialize_after,
         robhi_fault=fault,
     )
     if flat_dest_reg is not None:

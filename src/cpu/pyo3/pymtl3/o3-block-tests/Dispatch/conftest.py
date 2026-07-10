@@ -35,6 +35,14 @@ def make_dispatch(**kwargs):
     dut = DispatchCL(**defaults)
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
-    # Mock CallerIfcCL outputs
+    # Mock CallerIfcCL outputs.
+    # DISPATCH-5-6-7: iq_dispatch and lsq_insert_load/store are now
+    # CallerIfcCL ports (not cfg_ methods). Default rdy=True so existing
+    # tests that don't test backpressure still fire normally.
     dut.iq_dispatch.method = lambda req: None
+    dut.iq_dispatch.rdy = lambda: True
+    dut.lsq_insert_load.method = lambda *a, **k: 0   # returns lq_idx
+    dut.lsq_insert_load.rdy = lambda: True
+    dut.lsq_insert_store.method = lambda *a, **k: 0  # returns sq_idx
+    dut.lsq_insert_store.rdy = lambda: True
     return dut

@@ -268,11 +268,11 @@ class TestNonSpeculative:
         assert c.get_bc_non_spec_seqnum(0) == 0
 
     def test_strictly_ordered_load_sets_bc_flag(self):
-        """Non-speculative store (proxy for strictly-ordered) sets bc flag."""
+        """COMMIT-S1: strictly-ordered flag sets bc flag."""
         h, c, _, _, _, _ = make_commit()
         head = make_head_inst(seqnum=5, pc=0x100, can_commit=False,
                               executed=False, status=0, num_dests=0,
-                              is_store=True)
+                              strictly_ordered=True)
         resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
         resp.rob_head_valid_per_thread[0] = True
         resp.rob_head_ready_per_thread[0] = True
@@ -1029,3 +1029,132 @@ class TestADR0005BugFixes:
         req2 = rob.captured_reqs[-1]
         assert req2.rob_retire_req == True
         assert req2.rob_retire_count == 1
+
+
+class TestDedicatedFlagsCOMMIT_S1_S3:
+    """COMMIT-S1/S3: Replace robhi_is_store proxy with dedicated flags.
+
+    Spec requires dedicated robhi_strictly_ordered (COMMIT-S1) and
+    robhi_serialize_after (COMMIT-S3) flags on ROBHeadInst. Currently
+    commit_cl.py uses robhi_is_store as a proxy for both, which
+    misidentifies strictly-ordered loads as stores and vice versa.
+    """
+
+    def test_robhi_strictly_ordered_field_exists(self):
+        """COMMIT-S1: ROBHeadInst has robhi_strictly_ordered field."""
+        from o3.interfaces.commit_rob_ifc import ROBHeadInst
+
+        head = ROBHeadInst()
+        assert hasattr(head, "robhi_strictly_ordered")
+        assert head.robhi_strictly_ordered is False  # default
+
+    def test_robhi_serialize_after_field_exists(self):
+        """COMMIT-S3: ROBHeadInst has robhi_serialize_after field."""
+        from o3.interfaces.commit_rob_ifc import ROBHeadInst
+
+        head = ROBHeadInst()
+        assert hasattr(head, "robhi_serialize_after")
+        assert head.robhi_serialize_after is False  # default
+
+    def test_strictly_ordered_sets_bc_without_is_store(self):
+        """COMMIT-S1: strictly_ordered=True, is_store=False → bc_strictly_ordered.
+
+        A strictly-ordered load (not a store) must still set the
+        bc_strictly_ordered flag. Currently fails because commit_cl.py
+        checks robhi_is_store (which is False for a load).
+        """
+        from o3.interfaces.commit_rob_ifc import ROBHeadInst
+        from o3.interfaces.types import FaultInfo
+
+        h, c, _, _, _, _ = make_commit()
+        head = ROBHeadInst(
+            robhi_seqnum=5, robhi_pc=0x100, robhi_can_commit=False,
+            robhi_status=0, robhi_executed=False, robhi_num_dests=0,
+            robhi_is_store=False,
+            robhi_strictly_ordered=True,
+            robhi_fault=FaultInfo(),
+        )
+        resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp)
+        h.sim_tick()
+        assert c.get_bc_strictly_ordered(0) == True
+        assert c.get_bc_non_spec_seqnum(0) == 5
+
+    def test_serialize_after_sets_pending_without_is_store(self):
+        """COMMIT-S3: serialize_after=True, is_store=False → SquashAfterPending.
+
+        A serialize_after instruction (not a store) must still trigger
+        Phase 1 transition. Currently fails because commit_cl.py checks
+        robhi_is_store (which is False).
+        """
+        from o3.interfaces.commit_rob_ifc import ROBHeadInst
+        from o3.interfaces.types import FaultInfo
+
+        h, c, _, _, _, _ = make_commit()
+        head = ROBHeadInst(
+            robhi_seqnum=10, robhi_pc=0x100, robhi_can_commit=True,
+            robhi_status=1, robhi_executed=True, robhi_num_dests=0,
+            robhi_is_store=False,
+            robhi_serialize_after=True,
+            robhi_fault=FaultInfo(),
+        )
+        resp = make_rob_resp(head_valid=True, head_ready=True,
+                             head_inst=head, youngest_seqnum=[10])
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp)
+        h.sim_tick()
+        assert c.get_commit_status(0) == CommitStatus.SquashAfterPending
+        assert c.get_squash_after_seqnum(0) == 10
+
+    def test_is_store_alone_does_not_trigger_strictly_ordered(self):
+        """COMMIT-S1: is_store=True, strictly_ordered=False → no bc flag.
+
+        After the fix, a regular store should NOT set bc_strictly_ordered
+        (only strictly-ordered loads/stores should). This ensures the
+        proxy is fully removed.
+        """
+        from o3.interfaces.commit_rob_ifc import ROBHeadInst
+        from o3.interfaces.types import FaultInfo
+
+        h, c, _, _, _, _ = make_commit()
+        head = ROBHeadInst(
+            robhi_seqnum=5, robhi_pc=0x100, robhi_can_commit=False,
+            robhi_status=0, robhi_executed=False, robhi_num_dests=0,
+            robhi_is_store=True,
+            robhi_strictly_ordered=False,
+            robhi_fault=FaultInfo(),
+        )
+        resp = make_rob_resp(head_valid=True, head_ready=True, head_inst=head)
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp)
+        h.sim_tick()
+        assert c.get_bc_strictly_ordered(0) == False
+
+    def test_is_store_alone_does_not_trigger_serialize_after(self):
+        """COMMIT-S3: is_store=True, serialize_after=False → no SquashAfter.
+
+        After the fix, a regular store should NOT trigger SquashAfterPending
+        (only serialize_after instructions should).
+        """
+        from o3.interfaces.commit_rob_ifc import ROBHeadInst
+        from o3.interfaces.types import FaultInfo
+
+        h, c, _, _, _, _ = make_commit()
+        head = ROBHeadInst(
+            robhi_seqnum=10, robhi_pc=0x100, robhi_can_commit=True,
+            robhi_status=1, robhi_executed=True, robhi_num_dests=0,
+            robhi_is_store=True,
+            robhi_serialize_after=False,
+            robhi_fault=FaultInfo(),
+        )
+        resp = make_rob_resp(head_valid=True, head_ready=True,
+                             head_inst=head, youngest_seqnum=[10])
+        resp.rob_head_valid_per_thread[0] = True
+        resp.rob_head_ready_per_thread[0] = True
+        c.rob_resp(resp)
+        h.sim_tick()
+        assert c.get_commit_status(0) != CommitStatus.SquashAfterPending

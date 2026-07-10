@@ -367,10 +367,37 @@ class TestLifecycle:
 
 
 class TestSbResetValid:
-    """Group 12: Explicit sb_reset_valid pulse (Spec §1.3, §3.6)."""
+    """Group 12: Explicit sb_reset pulse via CalleeIfcCL (Spec §1.3, §3.6).
+
+    SB-1 fix: state_sb_reset_valid (plain int with <<=, a 5-layer violation)
+    is replaced by a CalleeIfcCL `sb_reset` that buffers to pending_sb_reset
+    (Layer 1); @update_ff commits pending → state and clears the pending flag
+    (Layer 5). Mirrors the ic_squash pattern used across the CL model.
+    """
+
+    def test_sb_reset_is_callee_ifc_cl(self):
+        """SB-1: sb_reset is a CalleeIfcCL with method + rdy."""
+        from pymtl3 import CalleeIfcCL
+
+        dut = make_scoreboard()
+        assert isinstance(dut.sb_reset, CalleeIfcCL)
+        assert callable(dut.sb_reset.method)
+        assert callable(dut.sb_reset.rdy)
+
+    def test_sb_reset_rdy_always_true(self):
+        """SB-1: sb_reset.rdy() always True (always ready to accept pulse)."""
+        dut = make_scoreboard()
+        assert dut.sb_reset.rdy() is True
+
+    def test_sb_reset_sets_pending_flag(self):
+        """SB-1, Layer 1: calling sb_reset() sets pending_sb_reset = True."""
+        dut = make_scoreboard()
+        assert dut.pending_sb_reset is False
+        dut.sb_reset()
+        assert dut.pending_sb_reset is True
 
     def test_sb_reset_valid_sets_all_bits_to_1(self):
-        """Spec §1.3, §3.6: sb_reset_valid pulse → all bits = 1 at next edge."""
+        """Spec §1.3, §3.6: sb_reset pulse → all bits = 1 at next edge."""
         from o3.interfaces.types import PhysRegId, REG_CLASS_INT
 
         dut = make_scoreboard()
@@ -380,12 +407,39 @@ class TestSbResetValid:
         dut.sim_tick()
         assert dut.state_reg_scoreboard[10] == 0
         assert dut.state_reg_scoreboard[11] == 0
-        # Pulse sb_reset_valid
-        dut.state_sb_reset_valid = 1
+        # Pulse sb_reset via CalleeIfcCL
+        dut.sb_reset()
         dut.sim_tick()
         # All bits should be 1
         for e in range(dut.cfg_num_phys_regs):
             assert dut.state_reg_scoreboard[e] == 1
+
+    def test_sb_reset_clears_pending_after_commit(self):
+        """SB-1, Layer 5: pending_sb_reset cleared after @update_ff commit."""
+        dut = make_scoreboard()
+        dut.sb_reset()
+        assert dut.pending_sb_reset is True
+        dut.sim_tick()
+        assert dut.pending_sb_reset is False
+
+    def test_sb_reset_clears_all_pending_buffers(self):
+        """Spec §3.6: sb_reset also clears pending_unset/wb_set/sq_set."""
+        from o3.interfaces.types import PhysRegId, REG_CLASS_INT
+
+        dut = make_scoreboard()
+        # Pre-load some pending ops
+        dut.unsetReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=10, flat_index=10))
+        dut.setReg_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=20, flat_index=20))
+        dut.setRegSquash_0_0(PhysRegId(reg_class=REG_CLASS_INT, index=30, flat_index=30))
+        # Pulse reset same cycle (pending ops should be discarded)
+        dut.sb_reset()
+        dut.sim_tick()
+        for slot in dut.pending_unset:
+            assert slot.valid is False
+        for slot in dut.pending_wb_set:
+            assert slot.valid is False
+        for slot in dut.pending_sq_set:
+            assert slot.valid is False
 
 
 # ---------------------------------------------------------------------------

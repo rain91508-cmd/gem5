@@ -37,7 +37,7 @@ class TestReset:
     def test_after_reset_fifos_empty(self):
         dut = make_dispatch()
         for tid in range(dut.cfg_max_threads):
-            assert len(dut.state_fifos[tid]) == 0
+            assert len(dut.pending_fifos[tid]) == 0
 
     def test_after_reset_fsm_running(self):
         dut = make_dispatch()
@@ -98,7 +98,7 @@ class TestDispatchToLSQ:
         def mock_insert_load(*args, **kw):
             load_calls.append(args)
             return 0  # lq_idx
-        dut.cfg_lsq_insert_load = mock_insert_load
+        dut.lsq_insert_load.method = mock_insert_load
 
         req = _make_rename_req([_make_inst_dict(
             seqnum=42, tid=0, is_load=True, op_class='LSU_INT_LOAD'
@@ -114,7 +114,7 @@ class TestDispatchToLSQ:
         def mock_insert_store(*args, **kw):
             store_calls.append(args)
             return 0  # sq_idx
-        dut.cfg_lsq_insert_store = mock_insert_store
+        dut.lsq_insert_store.method = mock_insert_store
 
         req = _make_rename_req([_make_inst_dict(
             seqnum=42, tid=0, is_store=True, op_class='LSU_INT_STORE'
@@ -129,9 +129,9 @@ class TestDispatchToLSQ:
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
         dut.iq_dispatch.method = lambda req: iq_calls.append(req)
-        # Mock LSQ insert methods to return known indices
-        dut.cfg_lsq_insert_load = lambda *a, **kw: 7
-        dut.cfg_lsq_insert_store = lambda *a, **kw: 13
+        # Mock LSQ insert CallerIfcCL methods to return known indices
+        dut.lsq_insert_load.method = lambda *a, **kw: 7
+        dut.lsq_insert_store.method = lambda *a, **kw: 13
 
         # Load: should get lq_idx=7
         req_load = _make_rename_req([_make_inst_dict(
@@ -155,6 +155,139 @@ class TestDispatchToLSQ:
         assert iq_calls[0].lq_idx == -1  # not a load
 
 
+class TestBackpressure:
+    """DISPATCH-5-6-7: Backpressure via CallerIfcCL .rdy() checks.
+
+    When a downstream port (iq_dispatch, lsq_insert_load, lsq_insert_store)
+    is not ready, dispatch must skip that instruction — it stays in the
+    FIFO for the next cycle. This prevents inserting into a full IQ/LSQ.
+    """
+
+    def test_iq_not_ready_skips_dispatch(self):
+        """RED: iq_dispatch.rdy()=False → instruction stays in FIFO,
+        iq_dispatch.method is NOT called."""
+        dut = make_dispatch(cfg_dispatch_width=4)
+        iq_calls = []
+        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.rdy = lambda: False
+
+        req = _make_rename_req([_make_inst_dict(seqnum=42, tid=0)])
+        dut.rename_to_iew(req)
+        dut.sim_tick()
+
+        assert len(iq_calls) == 0, "Dispatched despite iq_dispatch not ready"
+        assert len(dut.pending_fifos[0]) == 1, "Instruction lost from FIFO"
+
+    def test_iq_ready_dispatches_normally(self):
+        """Sanity: iq_dispatch.rdy()=True → instruction dispatched."""
+        dut = make_dispatch(cfg_dispatch_width=4)
+        iq_calls = []
+        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.rdy = lambda: True
+
+        req = _make_rename_req([_make_inst_dict(seqnum=42, tid=0)])
+        dut.rename_to_iew(req)
+        dut.sim_tick()
+
+        assert len(iq_calls) == 1
+        assert len(dut.pending_fifos[0]) == 0
+
+    def test_lsq_load_not_ready_skips_dispatch(self):
+        """RED: lsq_insert_load.rdy()=False → load stays in FIFO,
+        neither lsq_insert_load nor iq_dispatch is called."""
+        dut = make_dispatch(cfg_dispatch_width=4)
+        iq_calls = []
+        load_calls = []
+        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.lsq_insert_load.method = lambda *a, **k: load_calls.append(a) or 0
+        dut.lsq_insert_load.rdy = lambda: False
+
+        req = _make_rename_req([_make_inst_dict(
+            seqnum=42, tid=0, is_load=True, op_class='LSU_INT_LOAD'
+        )])
+        dut.rename_to_iew(req)
+        dut.sim_tick()
+
+        assert len(load_calls) == 0, "LSQ insert called despite not ready"
+        assert len(iq_calls) == 0, "IQ dispatch called despite LSQ not ready"
+        assert len(dut.pending_fifos[0]) == 1, "Load lost from FIFO"
+
+    def test_lsq_store_not_ready_skips_dispatch(self):
+        """RED: lsq_insert_store.rdy()=False → store stays in FIFO,
+        neither lsq_insert_store nor iq_dispatch is called."""
+        dut = make_dispatch(cfg_dispatch_width=4)
+        iq_calls = []
+        store_calls = []
+        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.lsq_insert_store.method = lambda *a, **k: store_calls.append(a) or 0
+        dut.lsq_insert_store.rdy = lambda: False
+
+        req = _make_rename_req([_make_inst_dict(
+            seqnum=42, tid=0, is_store=True, op_class='LSU_INT_STORE'
+        )])
+        dut.rename_to_iew(req)
+        dut.sim_tick()
+
+        assert len(store_calls) == 0, "LSQ insert called despite not ready"
+        assert len(iq_calls) == 0, "IQ dispatch called despite LSQ not ready"
+        assert len(dut.pending_fifos[0]) == 1, "Store lost from FIFO"
+
+    def test_lsq_load_uses_caller_ifc_port(self):
+        """RED: lsq_insert_load CallerIfcCL port is called (not cfg_ method).
+
+        DISPATCH-7: The declared CallerIfcCL ports must be used, not
+        dead code. This also ensures DISPATCH-5: rdy() is checked.
+        """
+        dut = make_dispatch(cfg_dispatch_width=4)
+        load_calls = []
+        dut.lsq_insert_load.method = lambda *a, **k: load_calls.append(a) or 7
+
+        req = _make_rename_req([_make_inst_dict(
+            seqnum=42, tid=0, is_load=True, op_class='LSU_INT_LOAD'
+        )])
+        dut.rename_to_iew(req)
+        dut.sim_tick()
+
+        assert len(load_calls) == 1, (
+            "lsq_insert_load CallerIfcCL port was not called"
+        )
+
+    def test_lsq_store_uses_caller_ifc_port(self):
+        """RED: lsq_insert_store CallerIfcCL port is called (not cfg_ method)."""
+        dut = make_dispatch(cfg_dispatch_width=4)
+        store_calls = []
+        dut.lsq_insert_store.method = lambda *a, **k: store_calls.append(a) or 13
+
+        req = _make_rename_req([_make_inst_dict(
+            seqnum=42, tid=0, is_store=True, op_class='LSU_INT_STORE'
+        )])
+        dut.rename_to_iew(req)
+        dut.sim_tick()
+
+        assert len(store_calls) == 1, (
+            "lsq_insert_store CallerIfcCL port was not called"
+        )
+
+    def test_backpressure_then_ready_dispatches(self):
+        """Stall then release: instruction dispatched on the cycle after
+        the downstream port becomes ready."""
+        dut = make_dispatch(cfg_dispatch_width=4)
+        iq_calls = []
+        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.rdy = lambda: False
+
+        req = _make_rename_req([_make_inst_dict(seqnum=42, tid=0)])
+        dut.rename_to_iew(req)
+        dut.sim_tick()
+        assert len(iq_calls) == 0  # stalled
+
+        # Now ready
+        dut.iq_dispatch.rdy = lambda: True
+        dut.sim_tick()
+        assert len(iq_calls) == 1  # dispatched
+        assert len(dut.pending_fifos[0]) == 0
+
+
 class TestSquash:
     def test_squash_discards_younger_entries(self):
         # Block thread 0 to prevent dispatch from consuming FIFO entries
@@ -167,12 +300,181 @@ class TestSquash:
         ])
         dut.rename_to_iew(req)
         dut.sim_tick()
-        assert len(dut.state_fifos[0]) == 2
+        assert len(dut.pending_fifos[0]) == 2
 
         # Squash: boundary=50 → discard seqnum 60
         dut.ic_squash(tid=0, seqnum=50)
         dut.sim_tick()
+        # Check after 1 tick — squash processed, FIFO filtered.
+        # (After 2 ticks, FSM transitions back to RUNNING and dispatches
+        # the remaining instruction.)
+        assert len(dut.pending_fifos[0]) == 1
+        assert dut.pending_fifos[0][0]["seqnum"] == 10
+
+
+class TestFSMSquashTransitions:
+    """DISPATCH-3: FSM transitions for squash (Running → Squashing → Running).
+
+    When a squash is received (pending_squashes[tid] > 0), dispatch must
+    be skipped for that thread in the same cycle. After squash processing
+    in @update_ff, the FSM returns to Running.
+    """
+
+    def test_squash_prevents_dispatch_in_same_cycle(self):
+        """Instructions buffered in the same cycle as a squash must NOT
+        be dispatched — the squash prevents dispatch via pending_squashes."""
+        dut = make_dispatch(cfg_dispatch_width=4)
+        iq_calls = []
+        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+
+        # Buffer an instruction and squash in the same pre-tick window.
+        # rename_to_iew sets pending_rename_req; ic_squash sets pending_squashes.
+        req = _make_rename_req([_make_inst_dict(seqnum=60, tid=0)])
+        dut.rename_to_iew(req)
+        dut.ic_squash(tid=0, seqnum=50)
         dut.sim_tick()
 
-        assert len(dut.state_fifos[0]) == 1
-        assert dut.state_fifos[0][0]["seqnum"] == 10
+        # seqnum 60 > boundary 50 → squashed, should NOT be dispatched
+        for call in iq_calls:
+            assert call.inst.seqnum != 60, (
+                "Squashed instruction was dispatched despite pending squash"
+            )
+
+    def test_squash_keeps_fsm_running(self):
+        """After squash processing in up_process, FSM must remain RUNNING
+        (not stuck in a SQUASHING state that blocks future dispatch)."""
+        dut = make_dispatch(cfg_dispatch_width=4)
+
+        # Buffer a squashed instruction and squash in same cycle
+        req = _make_rename_req([_make_inst_dict(seqnum=60, tid=0)])
+        dut.rename_to_iew(req)
+        dut.ic_squash(tid=0, seqnum=50)
+        dut.sim_tick()
+
+        # FSM should still be RUNNING after squash processing
+        assert dut.state_fsm[0] == 1  # FSM_RUNNING
+
+    def test_non_squashed_thread_dispatches_normally(self):
+        """A squash on thread 0 must not prevent thread 1 from dispatching."""
+        dut = make_dispatch(cfg_dispatch_width=4, cfg_max_threads=2)
+        iq_calls = []
+        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+
+        # Buffer thread 1 instruction
+        req1 = _make_rename_req([_make_inst_dict(seqnum=20, tid=1)], thread_id=1)
+        dut.rename_to_iew(req1)
+        # Squash thread 0 only
+        dut.ic_squash(tid=0, seqnum=100)
+        dut.sim_tick()
+
+        # Thread 1 should have dispatched despite thread 0 being squashed
+        seqnums = [c.inst.seqnum for c in iq_calls]
+        assert 20 in seqnums, (
+            "Thread 1 dispatch was blocked by thread 0's squash"
+        )
+
+    def test_fsm_running_after_squash_allows_dispatch(self):
+        """After squash recovery, the thread resumes normal dispatch."""
+        dut = make_dispatch(cfg_dispatch_width=4)
+        iq_calls = []
+        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+
+        # Buffer + squash in same cycle
+        req1 = _make_rename_req([_make_inst_dict(seqnum=60, tid=0)])
+        dut.rename_to_iew(req1)
+        dut.ic_squash(tid=0, seqnum=50)
+        dut.sim_tick()
+        # seqnum 60 squashed, not dispatched
+
+        # Now dispatch a new instruction (no squash)
+        req2 = _make_rename_req([_make_inst_dict(seqnum=70, tid=0)])
+        dut.rename_to_iew(req2)
+        dut.sim_tick()
+
+        # seqnum 70 should be dispatched (FSM is Running, no pending squash)
+        seqnums = [c.inst.seqnum for c in iq_calls]
+        assert 70 in seqnums, (
+            "Dispatch did not resume after squash recovery"
+        )
+
+
+class TestDispatchInstField:
+    """DISPATCH-4: _build_iq_req must set the inst field.
+
+    Without inst, the IQ parent can't route by op_class (always falls
+    back to IntIQ), and the IQ entry can't do squash checks or wakeup
+    matching (both read inst.seqnum / inst.phys_src_reg).
+    """
+
+    def test_iq_req_inst_is_not_none(self):
+        """RED: iq_req.inst must be set, not None."""
+        dut = make_dispatch(cfg_dispatch_width=4)
+        iq_calls = []
+        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+
+        req = _make_rename_req([_make_inst_dict(seqnum=42, tid=0)])
+        dut.rename_to_iew(req)
+        dut.sim_tick()
+
+        assert len(iq_calls) == 1
+        assert iq_calls[0].inst is not None, (
+            "DISPATCH-4: iq_req.inst is None — _build_iq_req doesn't set inst"
+        )
+
+    def test_iq_req_inst_has_seqnum(self):
+        """RED: iq_req.inst.seqnum must match the inst_dict's seqnum."""
+        dut = make_dispatch(cfg_dispatch_width=4)
+        iq_calls = []
+        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+
+        req = _make_rename_req([_make_inst_dict(seqnum=99, tid=0)])
+        dut.rename_to_iew(req)
+        dut.sim_tick()
+
+        assert iq_calls[0].inst.seqnum == 99
+
+    def test_iq_req_inst_has_tid(self):
+        """RED: iq_req.inst.tid must match."""
+        dut = make_dispatch(cfg_dispatch_width=4, cfg_max_threads=4)
+        iq_calls = []
+        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+
+        req = _make_rename_req([_make_inst_dict(seqnum=1, tid=3)], thread_id=3)
+        dut.rename_to_iew(req)
+        dut.sim_tick()
+
+        assert iq_calls[0].inst.tid == 3
+
+    def test_iq_req_inst_has_op_class(self):
+        """RED: iq_req.inst.op_class must match for IQ cluster routing."""
+        dut = make_dispatch(cfg_dispatch_width=4)
+        iq_calls = []
+        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+
+        req = _make_rename_req([_make_inst_dict(
+            seqnum=1, tid=0, op_class='LSU_INT_STORE'
+        )])
+        dut.rename_to_iew(req)
+        dut.sim_tick()
+
+        assert iq_calls[0].inst.op_class == 'LSU_INT_STORE'
+
+    def test_iq_req_inst_has_phys_src_reg(self):
+        """RED: iq_req.inst.phys_src_reg must be the PhysRegId list
+        so the IQ can access .flat_index for wakeup matching."""
+        from o3.interfaces.types import PhysRegId, REG_CLASS_INT
+        dut = make_dispatch(cfg_dispatch_width=4)
+        iq_calls = []
+        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+
+        phys_src = [PhysRegId(reg_class=REG_CLASS_INT, index=5, flat_index=5)]
+        req = _make_rename_req([_make_inst_dict(
+            seqnum=1, tid=0, phys_src=phys_src
+        )])
+        dut.rename_to_iew(req)
+        dut.sim_tick()
+
+        inst = iq_calls[0].inst
+        assert hasattr(inst, 'phys_src_reg')
+        assert len(inst.phys_src_reg) == 1
+        assert inst.phys_src_reg[0].flat_index == 5

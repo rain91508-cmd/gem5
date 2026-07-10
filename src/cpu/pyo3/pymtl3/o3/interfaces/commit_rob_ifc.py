@@ -140,6 +140,9 @@ class ROBHeadInst:
         default_factory=lambda: [False] * P.MaxDestRegs
     )
     robhi_is_store: bool = False
+    # COMMIT-S1/S3: dedicated flags replacing the robhi_is_store proxy.
+    robhi_strictly_ordered: bool = False
+    robhi_serialize_after: bool = False
     robhi_num_misc_dests: int = 0
     robhi_dest_misc_reg_idx: List[int] = field(
         default_factory=lambda: [0] * P.MaxMiscRegs
@@ -168,6 +171,8 @@ class ROBHeadInst:
                 bool(v) for v in self.robhi_allocated_new
             ],
             "robhi_is_store": bool(self.robhi_is_store),
+            "robhi_strictly_ordered": bool(self.robhi_strictly_ordered),
+            "robhi_serialize_after": bool(self.robhi_serialize_after),
             "robhi_num_misc_dests": self.robhi_num_misc_dests,
             "robhi_dest_misc_reg_idx": self.robhi_dest_misc_reg_idx,
             "robhi_dest_misc_reg_val": [
@@ -209,6 +214,8 @@ class ROBHeadInst:
                 )
             ],
             robhi_is_store=d.get("robhi_is_store", False),
+            robhi_strictly_ordered=d.get("robhi_strictly_ordered", False),
+            robhi_serialize_after=d.get("robhi_serialize_after", False),
             robhi_num_misc_dests=d.get("robhi_num_misc_dests", 0),
             robhi_dest_misc_reg_idx=d.get(
                 "robhi_dest_misc_reg_idx", [0] * P.MaxMiscRegs

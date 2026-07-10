@@ -914,16 +914,19 @@ class DecodeCL(Component):
                 if i >= len(dest_idx_list):
                     break
                 reg_idx = dest_idx_list[i]
-                try:
-                    if is_float:
-                        reg_class = 1  # REG_CLASS_FLOAT
-                    elif is_vector:
-                        reg_class = 2  # REG_CLASS_VEC
-                    else:
-                        reg_class = 0  # REG_CLASS_INT
-                    dest_regs[i] = RegId(reg_class=reg_class, index=reg_idx)
-                except (IndexError, Exception):
-                    dest_regs[i] = RegId()
+                # DECODE-1: removed try/except (IndexError, Exception) —
+                # the try body (if/elif/else + RegId kwargs call) cannot
+                # raise with valid int inputs, and the broad Exception
+                # catch violated the project hard constraint by swallowing
+                # TypeError (which would indicate a RegId constructor bug).
+                # The reg_idx access is already bounds-checked above.
+                if is_float:
+                    reg_class = 1  # REG_CLASS_FLOAT
+                elif is_vector:
+                    reg_class = 2  # REG_CLASS_VEC
+                else:
+                    reg_class = 0  # REG_CLASS_INT
+                dest_regs[i] = RegId(reg_class=reg_class, index=reg_idx)
             inst.fd_inst_flat_dest_reg = dest_regs[: P.MaxDestRegs]
 
             # Per-field: isNop (Spec Section 1.3)
@@ -989,7 +992,12 @@ class DecodeCL(Component):
                     target = decoded.branch_target(pc)
                     if target is not None:
                         return target & ((1 << 64) - 1)
-            except Exception:
+            except (KeyError, ValueError, AttributeError):
+                # DECODE-2: catch only expected decode-failure exceptions
+                # (unknown opcode, invalid encoding, missing attribute).
+                # TypeError is deliberately NOT caught — it indicates a
+                # decoder bug (wrong argument types) and must propagate
+                # per project hard constraint.
                 pass
 
             # Fallback: manual RISC-V immediate extraction

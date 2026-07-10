@@ -1148,3 +1148,57 @@ class TestFSM:
         rob.sim_tick()  # complete the squash
         assert rob.get_rob_status(0) == 1  # Running
         assert rob.is_done_squashing(0)
+
+
+class TestLayerSeparation:
+    """ROB-2: 5-layer invariant — _next_* must be a separate copy from _state_*.
+
+    The CL 5-layer pattern requires _next_* to be a distinct copy so that
+    mutations to _next_* (by @update_once processing) do not silently
+    corrupt _state_* (committed by @update_ff). A direct reference
+    assignment (`_next = _state`) breaks this invariant.
+    """
+
+    def test_next_rob_entries_not_aliased_to_state_after_tick(self):
+        """ROB-2 RED: after up_rob runs, _next_rob_entries must not BE _state_rob_entries.
+
+        With the buggy `s._next_rob_entries = s._state_rob_entries` (direct
+        reference), both names point to the same list object. Any later
+        mutation to _next_rob_entries would silently corrupt _state_rob_entries.
+        """
+        rob = make_rob()
+        rob.sim_tick()  # Let up_rob (@update_once) run once
+        assert rob._next_rob_entries is not rob._state_rob_entries, (
+            "ROB-2: _next_rob_entries aliases _state_rob_entries (direct "
+            "reference assignment breaks 5-layer state/next separation)"
+        )
+
+    def test_next_rob_entries_outer_list_independent(self):
+        """ROB-2: replacing an entry in _next must not affect _state.
+
+        Even after a shallow list copy, the outer lists must be independent
+        so that `_next_rob_entries[i] = new_entry` doesn't write through to
+        `_state_rob_entries[i]`.
+        """
+        rob = make_rob()
+        # Insert one entry so _state_rob_entries has a non-default value
+        rob.rob_insert(make_insert_req(
+            [True], thread=0, inst_list=[make_inst(seqnum=42)],
+        ))
+        rob.sim_tick()
+        # Capture state entry identity
+        state_entry_0 = rob._state_rob_entries[0]
+        # After next tick, up_rob copies state→next; then we replace _next[0]
+        rob.sim_tick()
+        from o3.rob_cl import ROBEntry
+        replacement = ROBEntry()
+        replacement.seqnum = 999
+        rob._next_rob_entries[0] = replacement
+        # _state_rob_entries[0] must NOT be the replacement
+        assert rob._state_rob_entries[0] is not replacement, (
+            "ROB-2: outer list aliasing — _next_rob_entries[0] write-through "
+            "corrupted _state_rob_entries[0]"
+        )
+        assert rob._state_rob_entries[0] is state_entry_0, (
+            "ROB-2: _state_rob_entries[0] identity changed after _next write"
+        )
