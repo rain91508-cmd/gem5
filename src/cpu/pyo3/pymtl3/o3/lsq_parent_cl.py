@@ -131,22 +131,22 @@ class LSQParentCL(Component):
         # R26: CallerIfcCL ports for cross-component calls (replaces direct s.sub.method())
         s.lq_squash_entry = CallerIfcCL(Type=None)
         s.sq_squash_entry = CallerIfcCL(Type=None)
-        s.lq_lsq_execute_resp = CallerIfcCL(Type=None)
         s.ss_violation = CallerIfcCL(Type=None)
         s.ss_squash = CallerIfcCL(Type=None)
         s.lq_tlbi_inv = CallerIfcCL(Type=None)
         s.sq_tlbi_inv = CallerIfcCL(Type=None)
-        s.lq_has_stale = CallerIfcCL(Type=None)
-        s.sq_has_stale = CallerIfcCL(Type=None)
         s.lq_squash_entry //= s.lq_core.squash_entry
         s.sq_squash_entry //= s.sq_store.squash_entry
-        s.lq_lsq_execute_resp //= s.lq_core.lsq_execute_resp
+        # lsq_execute_resp is an output→output alias (both CallerIfcCL); //= is
+        # invalid. Use the C8 alias s.lsq_execute_resp = s.lq_core.lsq_execute_resp
+        # (declared below in External CallerIfcCL outputs section).
         s.ss_violation //= s.store_set.violation
         s.ss_squash //= s.store_set.squash
         s.lq_tlbi_inv //= s.lq_core.tlbi_inv
         s.sq_tlbi_inv //= s.sq_store.tlbi_inv
-        s.lq_has_stale //= s.lq_core.has_stale
-        s.sq_has_stale //= s.sq_store.has_stale
+        # has_stale is a plain combinational read-only query method (like
+        # check_inst / is_load_barred / ldstq_count) — called directly on
+        # the sub-block, NOT wired via CallerIfcCL.  See up_process usage.
 
         # --- Parent CallerIfcCL ports //= connected to sub-block CalleeIfcCL ---
         # These let the parent forward requests to sub-blocks without direct
@@ -228,21 +228,13 @@ class LSQParentCL(Component):
         s.state_draining = False
         s.pending_drain = False
         s.pending_drain_tid = 0
-        # C4: FENCE barrier SN sets (Spec §1.13).  FENCE does NOT allocate
-        # LQ/SQ entry — tracked only here.  is_load_barred(seqnum) /
-        # is_store_barred(seqnum) gate younger memory ops behind an older
-        # barrier (sn < seqnum).  Cleared by fence_complete(seqnum).
-        # cl_check: const_func
-        def _make_barrier_sns():
-            return set()
-        s.state_loadBarrierSNs = _make_barrier_sns()
-        s.state_storeBarrierSNs = _make_barrier_sns()
-        # C4: pending flags for insert_fence / nonSpecInstReady / fence_complete
-        # CalleeIfcCL methods (Layer 1 buffers; up_clear / up_process consume).
-        s.pending_insert_fence = False
-        s.pending_insert_fence_seqnum = 0
-        s.pending_insert_fence_is_load = False
-        s.pending_insert_fence_is_store = False
+        # ADR 0029: FENCE tracks via LSQ entries — no separate barrier SN
+        # sets.  FENCE allocates LQ/SQ entries with is_fence_load/
+        # is_fence_store flags (set via insert_load/insert_store kwargs).
+        # is_load_barred / is_store_barred scan LQ/SQ entries; fence_complete
+        # marks entries completed=True (early barrier release).
+        # C4: pending flags for nonSpecInstReady / fence_complete CalleeIfcCL
+        # methods (Layer 1 buffers; up_clear / up_process consume).
         s.pending_non_spec_ready = False
         s.pending_non_spec_ready_seqnum = 0
         s.pending_fence_complete = False
@@ -298,6 +290,7 @@ class LSQParentCL(Component):
         s.pending_insert_load_mem_size = 0
         s.pending_insert_load_is_lr = False
         s.pending_insert_load_is_data_prefetch = False  # GAP-R3-2
+        s.pending_insert_load_is_fence_load = False  # ADR 0029
         # C2: StoreSet predicted producer seqnum (from check_inst at dispatch).
         s.pending_insert_load_producer_seq = 0
         # C3: Two-phase dependents setup (Spec §1.13, ADR 0024 D3).  In
@@ -323,6 +316,7 @@ class LSQParentCL(Component):
         # N2 (ADR 0024 D6): decode info set at insert (dispatch) time, not execute.
         s.pending_insert_store_mem_size = 0
         s.pending_insert_store_is_sc = False
+        s.pending_insert_store_is_fence_store = False  # ADR 0029
         # C2: StoreSet predicted producer seqnum (from check_inst at dispatch).
         s.pending_insert_store_producer_seq = 0
         # ADR 0024 D5 (N1 fix, 2026-07-08): SSID for THIS store (from
@@ -382,42 +376,15 @@ class LSQParentCL(Component):
             rdy=lambda: any(slot is None for slot in s.pending_exec_load_slots),
         )
 
-        # --- Layer 1: execute_store CalleeIfcCL (ADR 0024 D1 refined) ---
-        # Refined signature: takes sq_idx (dispatch-allocated by insert_store)
-        # instead of seqnum.  No allocation — just fills execute-time fields
-        # (vaddr, data) on the pre-allocated entry and triggers DTLB.  N2 (D6):
-        # size is an insert-time field (insert_store), NOT execute.
-        # C5: inst_list_idx carried from execute_store (Spec §1.10) - stored
-        # on the SQ entry so fu_or_lsq_done_idx can fire at completion.
-        # C6: squashed flag stored in the slot dict's "squashed" key so
-        # up_process can take the squashed-bypass path (Spec §3.11).
-        # H2 (Spec §1.2): per-port array — same find-first-free-slot pattern
-        # as execute_load, with the additional `data` field for stores.
-        def _exec_store_method():
-            def method(sq_idx, vaddr, data, tid, inst_list_idx=0, squashed=False):
-                for p in range(s.cfg_store_ports):
-                    if s.pending_exec_store_slots[p] is None:
-                        s.pending_exec_store_slots[p] = {
-                            "sq_idx": sq_idx,  # ADR 0024 D1
-                            "vaddr": vaddr,
-                            "data": data,
-                            "tid": tid,
-                            "inst_list_idx": inst_list_idx,  # C5
-                            "squashed": squashed,  # C6
-                            "store_uop": None,  # FULL (backward compat)
-                            "processed": False,
-                        }
-                        return
-                # Should never reach here if rdy() was checked.
-            return method
-        s.execute_store = CalleeIfcCL(
-            method=_exec_store_method(),
-            rdy=lambda: any(slot is None for slot in s.pending_exec_store_slots),
-        )
-
-        # ADR 0027: STA (Store Address) — addr-only execute from WriteBack/FUPool
+        # --- Layer 1: execute_store_addr / execute_store_data (ADR 0027) ---
+        # ADR 0027 (2026-07-10 grilling): the legacy unified execute_store
+        # CalleeIfcCL is REMOVED.  Stores are ALWAYS decomposed into STA
+        # (execute_store_addr) + STD (execute_store_data).  No backward compat.
+        # STA: sets vaddr + triggers DTLB (from WriteBack/FUPool AddressCalcFU).
+        # STD: sets store_data + data_valid (from ReadOperand, bypasses FUPool).
+        # Both buffer to per-port pending_exec_store_slots with store_uop field.
         def _exec_store_addr_method():
-            def method(sq_idx, vaddr, tid, inst_list_idx=0):
+            def method(sq_idx, vaddr, tid, inst_list_idx=0, squashed=False):
                 for p in range(s.cfg_store_ports):
                     if s.pending_exec_store_slots[p] is None:
                         s.pending_exec_store_slots[p] = {
@@ -426,7 +393,7 @@ class LSQParentCL(Component):
                             "data": 0,
                             "tid": tid,
                             "inst_list_idx": inst_list_idx,
-                            "squashed": False,
+                            "squashed": squashed,
                             "store_uop": "ADDR",  # ADR 0027
                             "processed": False,
                         }
@@ -439,7 +406,7 @@ class LSQParentCL(Component):
 
         # ADR 0027: STD (Store Data) — data-only execute from ReadOperand
         def _exec_store_data_method():
-            def method(sq_idx, data, tid, inst_list_idx=0):
+            def method(sq_idx, data, tid, inst_list_idx=0, squashed=False):
                 for p in range(s.cfg_store_ports):
                     if s.pending_exec_store_slots[p] is None:
                         s.pending_exec_store_slots[p] = {
@@ -448,7 +415,7 @@ class LSQParentCL(Component):
                             "data": data,
                             "tid": tid,
                             "inst_list_idx": inst_list_idx,
-                            "squashed": False,
+                            "squashed": squashed,
                             "store_uop": "DATA",  # ADR 0027
                             "processed": False,
                         }
@@ -470,7 +437,8 @@ class LSQParentCL(Component):
         # dispatch = tid * cfg_sq_per_thread + state_sq_alloc[tid].
         def _insert_load_method():
             def method(seqnum, tid, pc, strictly_ordered=False, is_atomic=False,
-                       mem_size=0, is_lr=False, is_data_prefetch=False):
+                       mem_size=0, is_lr=False, is_data_prefetch=False,
+                       is_fence_load=False):
                 lq_idx = tid * s.cfg_lq_per_thread + s.state_lq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
                 # check_inst is a plain method (combinational SSIT+LFST read),
@@ -489,6 +457,7 @@ class LSQParentCL(Component):
                 s.pending_insert_load_mem_size = mem_size  # N2: ADR 0024 D6
                 s.pending_insert_load_is_lr = is_lr  # N2: ADR 0024 D6
                 s.pending_insert_load_is_data_prefetch = is_data_prefetch  # GAP-R3-2
+                s.pending_insert_load_is_fence_load = is_fence_load  # ADR 0029
                 s.pending_insert_load_lq_idx = lq_idx
                 s.pending_insert_load_processed = False
                 return lq_idx
@@ -502,7 +471,8 @@ class LSQParentCL(Component):
         # pending_insert_store, and RETURNS sq_idx.  up_process forwards to
         # SQStoreCL.insert; up_clear commits the alloc increment.
         def _insert_store_method():
-            def method(seqnum, tid, pc, is_atomic=False, mem_size=0, is_sc=False):
+            def method(seqnum, tid, pc, is_atomic=False, mem_size=0, is_sc=False,
+                       is_fence_store=False):
                 sq_idx = tid * s.cfg_sq_per_thread + s.state_sq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
                 # check_inst is a plain method (combinational SSIT+LFST read),
@@ -522,6 +492,7 @@ class LSQParentCL(Component):
                 s.pending_insert_store_is_atomic = is_atomic
                 s.pending_insert_store_mem_size = mem_size  # N2: ADR 0024 D6
                 s.pending_insert_store_is_sc = is_sc  # N2: ADR 0024 D6
+                s.pending_insert_store_is_fence_store = is_fence_store  # ADR 0029
                 s.pending_insert_store_sq_idx = sq_idx
                 s.pending_insert_store_processed = False
                 # C4: atomics are non-speculative (Spec §1.13).  Computed
@@ -604,20 +575,9 @@ class LSQParentCL(Component):
             return method
         s.tlbi_inv = CalleeIfcCL(method=_tlbi_inv_method(), rdy=lambda: True)
 
-        # --- Layer 1: insert_fence CalleeIfcCL (Spec §1.13, ADR 0020 D4) ---
-        # FENCE does NOT allocate an LQ/SQ entry — tracked only in barrier
-        # SN sets.  up_clear (@update_ff) adds seqnum to the appropriate
-        # set(s); is_load_barred / is_store_barred gate younger memory ops.
-        def _insert_fence_method():
-            def method(seqnum, is_load_barrier=True, is_store_barrier=True):
-                s.pending_insert_fence = True
-                s.pending_insert_fence_seqnum = seqnum
-                s.pending_insert_fence_is_load = is_load_barrier
-                s.pending_insert_fence_is_store = is_store_barrier
-            return method
-        s.insert_fence = CalleeIfcCL(
-            method=_insert_fence_method(), rdy=lambda: True,
-        )
+        # ADR 0029: insert_fence CalleeIfcCL ELIMINATED.  FENCE now allocates
+        # dummy LQ/SQ entries via insert_load(is_fence_load=True) /
+        # insert_store(is_fence_store=True).  A full FENCE (rw,rw) calls BOTH.
 
         # --- Layer 1: nonSpecInstReady CalleeIfcCL (Spec §1.3, §1.13) ---
         # Commit signals an atomic/acquire/release is ready.  up_process
@@ -631,9 +591,10 @@ class LSQParentCL(Component):
             method=_non_spec_ready_method(), rdy=lambda: True,
         )
 
-        # --- Layer 1: fence_complete CalleeIfcCL (Spec §1.3, §1.13) ---
+        # --- Layer 1: fence_complete CalleeIfcCL (Spec §1.3, §1.13, ADR 0029) ---
         # Commit signals a FENCE has reached commit.  up_clear (@update_ff)
-        # removes seqnum from both barrier SN sets, unblocking younger ops.
+        # finds LQ/SQ fence entries matching seqnum and marks completed=True
+        # (early barrier release — younger ops immediately unblock).
         def _fence_complete_method():
             def method(seqnum):
                 s.pending_fence_complete = True
@@ -643,19 +604,26 @@ class LSQParentCL(Component):
             method=_fence_complete_method(), rdy=lambda: True,
         )
 
-        # C4: is_load_barred / is_store_barred — plain methods (not
-        # CalleeIfcCL), like check_inst / has_stale.  Returns True if any
-        # barrier SN is older than seqnum (older barrier blocks younger op).
+        # ADR 0029: is_load_barred / is_store_barred — plain methods (not
+        # CalleeIfcCL), like check_inst / has_stale.  Scan LQ/SQ entries for
+        # an older UN-completed fence entry (entry.seqnum < seqnum).  A
+        # completed fence entry no longer bars younger ops.
         def _is_load_barred(seqnum):
-            for sn in s.state_loadBarrierSNs:
-                if sn < seqnum:
+            for i in range(s.cfg_lq_size):
+                entry = s.lq_core.state_lq[i]
+                if (entry["valid"] and entry["is_fence_load"]
+                        and not entry["completed"]
+                        and entry["seqnum"] < seqnum):
                     return True
             return False
         s.is_load_barred = _is_load_barred
 
         def _is_store_barred(seqnum):
-            for sn in s.state_storeBarrierSNs:
-                if sn < seqnum:
+            for i in range(s.cfg_sq_size):
+                entry = s.sq_store.state_sq[i]
+                if (entry["valid"] and entry["is_fence_store"]
+                        and not entry["completed"]
+                        and entry["seqnum"] < seqnum):
                     return True
             return False
         s.is_store_barred = _is_store_barred
@@ -774,7 +742,7 @@ class LSQParentCL(Component):
                         s.sq_squash_entry(idx)
                     if local_idx == s.sq_store.state_store_head[stid]:
                         break
-                s.pending_next_squash_complete = True  # R15: buffer via pending
+                s.state_squash_complete = True  # set directly (1-cycle pulse)
                 s.pending_squash = False
 
             # C4: Process nonSpecInstReady — CAM search SQ for the entry
@@ -790,6 +758,26 @@ class LSQParentCL(Component):
                         break
                 s.pending_non_spec_ready = False
                 s.pending_non_spec_ready_seqnum = 0
+
+            # ADR 0029: Process fence_complete — find LQ/SQ fence entries
+            # matching seqnum and mark completed=True (early barrier release).
+            # Younger ops' is_load_barred/is_store_barred (called below in
+            # this same up_process) skip completed fence entries, unblocking
+            # immediately.  Same pattern as nonSpecInstReady above.
+            if s.pending_fence_complete:
+                fseq = s.pending_fence_complete_seqnum
+                for i in range(s.cfg_lq_size):
+                    le = s.lq_core.state_lq[i]
+                    if (le["valid"] and le["is_fence_load"]
+                            and le["seqnum"] == fseq):
+                        le["completed"] = True
+                for i in range(s.cfg_sq_size):
+                    se = s.sq_store.state_sq[i]
+                    if (se["valid"] and se["is_fence_store"]
+                            and se["seqnum"] == fseq):
+                        se["completed"] = True
+                s.pending_fence_complete = False
+                s.pending_fence_complete_seqnum = 0
 
             # C3: Two-phase dependents setup — Cycle N+1 phase (Spec §1.13,
             # ADR 0024 D3).  Runs BEFORE insert_load processing so the
@@ -852,6 +840,9 @@ class LSQParentCL(Component):
                 s.lq_core.state_lq[s.pending_insert_load_lq_idx][
                     "is_data_prefetch"
                 ] = s.pending_insert_load_is_data_prefetch  # GAP-R3-2
+                s.lq_core.state_lq[s.pending_insert_load_lq_idx][
+                    "is_fence_load"
+                ] = s.pending_insert_load_is_fence_load  # ADR 0029
                 # C3: Buffer dependents setup for Cycle N+1 (two-phase
                 # pattern).  LQCoreCL's insert handler resets
                 # pending_producers=0 for entry reuse safety; the parent
@@ -903,6 +894,9 @@ class LSQParentCL(Component):
                 s.sq_store.state_sq[s.pending_insert_store_sq_idx][
                     "is_sc"
                 ] = s.pending_insert_store_is_sc
+                s.sq_store.state_sq[s.pending_insert_store_sq_idx][
+                    "is_fence_store"
+                ] = s.pending_insert_store_is_fence_store  # ADR 0029
                 s.pending_insert_store_processed = True
 
             # Process execute_load: fill execute-time fields + DTLB translation
@@ -938,7 +932,7 @@ class LSQParentCL(Component):
                 # prevents the C5 scan from re-firing if the entry is still
                 # valid (pyisa ADR 0002 — keeps the wakeup chain alive).
                 if slot["squashed"]:
-                    s.lq_lsq_execute_resp(load_seqnum, 0, 0)
+                    s.lsq_execute_resp(load_seqnum, 0, 0)
                     s.fu_or_lsq_done_idx(slot["inst_list_idx"])
                     # H5 (Spec §1.4): fire ro_inst_executed alongside the
                     # direct fu_or_lsq_done_idx call (C6 squashed bypass).
@@ -949,7 +943,7 @@ class LSQParentCL(Component):
                 elif slot.get("predicated"):  # GAP-R3-1: predicated-false fast path
                     # Skip DTLB/CAM/D-Cache; same short-circuit as squashed-bypass.
                     # Result=0 per spec §3.3 "execute_resp with zero result".
-                    s.lq_lsq_execute_resp(load_seqnum, 0, 0)
+                    s.lsq_execute_resp(load_seqnum, 0, 0)
                     s.fu_or_lsq_done_idx(slot["inst_list_idx"])
                     s.ro_inst_executed(load_seqnum, slot["tid"])
                     s.lq_core.state_lq[lq_idx]["completed"] = True
@@ -1030,7 +1024,7 @@ class LSQParentCL(Component):
                 # access, short-circuit to execute_resp + fu_or_lsq_done_idx.
                 # See the execute_load block above for the full rationale.
                 if slot["squashed"]:
-                    s.lq_lsq_execute_resp(store_seqnum, 0, 0)
+                    s.lsq_execute_resp(store_seqnum, 0, 0)
                     s.fu_or_lsq_done_idx(slot["inst_list_idx"])
                     # H5 (Spec §1.4): fire ro_inst_executed alongside the
                     # direct fu_or_lsq_done_idx call (C6 squashed bypass).
@@ -1044,20 +1038,22 @@ class LSQParentCL(Component):
                     tid = slot["tid"]
                     vaddr = slot["vaddr"]
                     tag = sq_idx  # for SQ DTLB tag computation
-                    store_uop = slot.get("store_uop")  # ADR 0027
+                    store_uop = slot.get("store_uop")  # ADR 0027: "ADDR" or "DATA"
 
                     sq_entry = s.sq_store.state_sq[sq_idx]
                     sq_entry["inst_list_idx"] = slot["inst_list_idx"]  # C5
 
-                    # ADR 0027: handle split uops
-                    if store_uop is None or store_uop == "ADDR":
+                    # ADR 0027: STA sets vaddr + triggers DTLB; STD sets data.
+                    # The legacy None (unified) branch is REMOVED.
+                    if store_uop == "ADDR":
                         sq_entry["vaddr"] = vaddr
-                    if store_uop is None or store_uop == "DATA":
+                    if store_uop == "DATA":
                         sq_entry["store_data"] = slot["data"]
+                        sq_entry["data_valid"] = True  # ADR 0027: mark data present
                     size = sq_entry["size"]
 
-                    # ADR 0027: DTLB only for ADDR or FULL uops
-                    if store_uop != "DATA":
+                    # ADR 0027: DTLB only for STA (store_uop == "ADDR")
+                    if store_uop == "ADDR":
                         page_offset = vaddr & 0xFFF
                         is_split = (page_offset + size) > 0x1000
                         if is_split:
@@ -1171,7 +1167,7 @@ class LSQParentCL(Component):
                                     fault_val = f0_fault if f0_fault != 0 else f1_fault
                                     entry["completed"] = True
                                     entry["fsm"] = "complete"
-                                    s.lq_lsq_execute_resp(entry["seqnum"], 0, fault_val)
+                                    s.lsq_execute_resp(entry["seqnum"], 0, fault_val)
                                 else:
                                     entry["eff_addr_valid"] = True
                                     entry["phys_addr"] = entry["split"]["frag0_paddr"]
@@ -1192,7 +1188,7 @@ class LSQParentCL(Component):
                                     fault_val = f0_fault if f0_fault != 0 else f1_fault
                                     entry["completed"] = True
                                     entry["fsm"] = "complete"
-                                    s.lq_lsq_execute_resp(entry["seqnum"], 0, fault_val)
+                                    s.lsq_execute_resp(entry["seqnum"], 0, fault_val)
                                 else:
                                     entry["eff_addr_valid"] = True
                                     entry["phys_addr"] = paddr  # frag0_paddr
@@ -1205,7 +1201,7 @@ class LSQParentCL(Component):
                                 # with fault, skip D-Cache access.
                                 entry["completed"] = True
                                 entry["fsm"] = "complete"
-                                s.lq_lsq_execute_resp(entry["seqnum"], 0, fault)
+                                s.lsq_execute_resp(entry["seqnum"], 0, fault)
                             else:
                                 s.parent_lq_set_phys_addr(actual_idx, paddr)
                 s.pending_translate_result_processed = True
@@ -1255,8 +1251,8 @@ class LSQParentCL(Component):
             # has_stale(tid)==False (Spec §1.9, ADR 0021 C3).
             for sync_tid in range(s.cfg_max_threads):
                 if s.pending_tlbi_sync[sync_tid]:
-                    lq_stale = s.lq_has_stale(sync_tid)
-                    sq_stale = s.sq_has_stale(sync_tid) if hasattr(s.sq_store, "has_stale") else False
+                    lq_stale = s.lq_core.has_stale(sync_tid)
+                    sq_stale = s.sq_store.has_stale(sync_tid) if hasattr(s.sq_store, "has_stale") else False
                     if not lq_stale and not sq_stale:
                         s.tlbi_sync_comp(sync_tid)
                         s.pending_tlbi_sync[sync_tid] = False
@@ -1313,7 +1309,6 @@ class LSQParentCL(Component):
         # the commit_loads pattern.
         s.add_constraints(
             M(s.execute_load)       < U(up_process),
-            M(s.execute_store)      < U(up_process),
             M(s.execute_store_addr) < U(up_process),  # ADR 0027 STA
             M(s.execute_store_data) < U(up_process),  # ADR 0027 STD
             M(s.insert_load)        < U(up_process),  # ADR 0024 D1
@@ -1325,9 +1320,8 @@ class LSQParentCL(Component):
             # C4: nonSpecInstReady buffers before up_process consumes it
             # (CAM search + clear non_spec).
             M(s.nonSpecInstReady)   < U(up_process),
-            # C4: insert_fence / fence_complete buffer before up_process
-            # reads the barrier sets (via is_load_barred / is_store_barred).
-            M(s.insert_fence)       < U(up_process),
+            # ADR 0029: fence_complete buffers before up_process reads the
+            # fence entry completed state (via is_load_barred / is_store_barred).
             M(s.fence_complete)     < U(up_process),
             # ADR 0017: LQCoreCL's violation detection must run before
             # LSQParent reads pending_violation_detected.
@@ -1370,6 +1364,7 @@ class LSQParentCL(Component):
                 s.pending_insert_load_mem_size = 0  # N2: ADR 0024 D6
                 s.pending_insert_load_is_lr = False  # N2: ADR 0024 D6
                 s.pending_insert_load_is_data_prefetch = False  # GAP-R3-2
+                s.pending_insert_load_is_fence_load = False  # ADR 0029
                 s.pending_insert_load_producer_seq = 0  # C2
                 # C3: reset two-phase dependents setup pending state
                 s.pending_insert_load_dependents_setup = False
@@ -1384,6 +1379,7 @@ class LSQParentCL(Component):
                 s.pending_insert_store_processed = False
                 s.pending_insert_store_mem_size = 0  # N2: ADR 0024 D6
                 s.pending_insert_store_is_sc = False  # N2: ADR 0024 D6
+                s.pending_insert_store_is_fence_store = False  # ADR 0029
                 s.pending_insert_store_producer_seq = 0  # C2
                 s.pending_insert_store_ssid = 0  # ADR 0024 D5 (N1)
                 s.state_lq_alloc = [0] * s.cfg_max_threads
@@ -1416,13 +1412,9 @@ class LSQParentCL(Component):
                 s.state_sq_head_last = [0] * s.cfg_max_threads
                 s.pending_next_sq_head_last = [None] * s.cfg_max_threads
                 s.pending_next_update_next_cycle = False
-                # C4: reset FENCE barrier SN sets + non-spec pending flags
-                s.state_loadBarrierSNs = _make_barrier_sns()
-                s.state_storeBarrierSNs = _make_barrier_sns()
-                s.pending_insert_fence = False
-                s.pending_insert_fence_seqnum = 0
-                s.pending_insert_fence_is_load = False
-                s.pending_insert_fence_is_store = False
+                # ADR 0029: reset non-spec/fence pending flags (barrier SN
+                # sets eliminated — FENCE tracked via LQ/SQ entries which
+                # are reset by the sub-blocks' own reset paths).
                 s.pending_non_spec_ready = False
                 s.pending_non_spec_ready_seqnum = 0
                 s.pending_fence_complete = False
@@ -1461,44 +1453,23 @@ class LSQParentCL(Component):
                 if s.pending_translate_result_processed:
                     s.pending_translate_result = False
                     s.pending_translate_result_processed = False
-                # C4: Process insert_fence — add seqnum to barrier set(s).
-                # Layer 1 (insert_fence CalleeIfcCL) buffers; Layer 5 here
-                # commits to state_loadBarrierSNs / state_storeBarrierSNs.
-                # is_load_barred / is_store_barred (called from up_process
-                # in Cycle N+1) will see the new barrier.
-                if s.pending_insert_fence:
-                    if s.pending_insert_fence_is_load:
-                        s.state_loadBarrierSNs.add(s.pending_insert_fence_seqnum)
-                    if s.pending_insert_fence_is_store:
-                        s.state_storeBarrierSNs.add(s.pending_insert_fence_seqnum)
-                    s.pending_insert_fence = False
-                    s.pending_insert_fence_seqnum = 0
-                    s.pending_insert_fence_is_load = False
-                    s.pending_insert_fence_is_store = False
-                # C4: Process fence_complete — remove seqnum from both
-                # barrier sets (discard is safe if absent).  Unblocks
-                # younger ops in Cycle N+1's up_process.
-                if s.pending_fence_complete:
-                    s.state_loadBarrierSNs.discard(s.pending_fence_complete_seqnum)
-                    s.state_storeBarrierSNs.discard(s.pending_fence_complete_seqnum)
-                    s.pending_fence_complete = False
-                    s.pending_fence_complete_seqnum = 0
+                # ADR 0029: fence_complete is processed in up_process
+                # (@update_once), not here (@update_ff), because it modifies
+                # sub-block entry state (completed flag).  See up_process.
                 # LSQP-2: Squash walk moved to up_process (@update_once)
                 # because CalleeIfcCL calls are not allowed in @update_ff.
                 # up_clear just clears the one-cycle pulse.
-                # R15: commit pending_next → state
-                if s.pending_next_squash_complete:
-                    s.state_squash_complete = True
-                    s.pending_next_squash_complete = False
+                # Clear one-cycle pulses (set by @update_once in the
+                # previous cycle).  @update_once runs after @update_ff, so
+                # setting state directly in @update_once and clearing it here
+                # in the next cycle produces a clean 1-cycle pulse.
+                s.state_squash_complete = False
+                s.state_update_next_cycle = False
+                # R15: commit pending_next_sq_head_last → state_sq_head_last
                 for tid_idx in range(s.cfg_max_threads):
                     if s.pending_next_sq_head_last[tid_idx] is not None:
                         s.state_sq_head_last[tid_idx] = s.pending_next_sq_head_last[tid_idx]
                         s.pending_next_sq_head_last[tid_idx] = None
-                if s.pending_next_update_next_cycle:
-                    s.state_update_next_cycle = True
-                    s.pending_next_update_next_cycle = False
-                if s.state_squash_complete:
-                    s.state_squash_complete = False
                 # Drain handling (Spec §1.3)
                 if s.pending_drain:
                     s.state_draining = True
@@ -1541,7 +1512,8 @@ class LSQParentCL(Component):
                 if s.sq_store.state_store_head[tid_idx] != s.state_sq_head_last[tid_idx]:
                     any_popped = True
                     s.pending_next_sq_head_last[tid_idx] = s.sq_store.state_store_head[tid_idx]  # R15
-            s.pending_next_update_next_cycle = any_popped  # R15
+            if any_popped:
+                s.state_update_next_cycle = True  # set directly (1-cycle pulse)
         s.up_once_update_next_cycle = up_once_update_next_cycle
 
     def line_trace(s):

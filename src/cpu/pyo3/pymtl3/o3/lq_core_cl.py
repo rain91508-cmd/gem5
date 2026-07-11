@@ -63,6 +63,15 @@ class LQCoreCL(Component):
                     # GAP-R3-2: data-prefetch load skips SQ forward CAM
                     # (still accesses D-Cache to warm the cache).
                     "is_data_prefetch": False,
+                    # ADR 0029: FENCE load-barrier entry. Set by parent
+                    # insert_load(is_fence_load=True).  A full FENCE allocates
+                    # both an LQ fence entry and an SQ fence entry (same seqnum).
+                    # Fence entries never execute (no execute_load), so
+                    # eff_addr_valid stays False — naturally skipped by
+                    # forward_query/violation/commit_loads (no data/PA).
+                    # is_load_barred scans for is_fence_load && !completed.
+                    # fence_complete marks completed=True (early barrier release).
+                    "is_fence_load": False,
                     # ADR 0024 D3 (H4): AMO LQ+SQ pair flag. Set at insert_load
                     # for AMO instructions. Causes forward_query to SKIP this
                     # LQ's own SQ entry (same seqnum) — the AMO LQ needs the
@@ -996,13 +1005,15 @@ class LQCoreCL(Component):
                 sq_head = entry["sq_head"]
 
                 # Stage B: SQ CAM forward search (combinational)
-                # C1: forward_query returns 4-tuple (hit, partial, data, stalling_seq)
+                # ADR 0027: forward_query returns 6-tuple
+                # (hit, partial, data, stalling_seq, found_waiting_data, waiting_sq_idx)
                 # H4 (ADR 0024 D3): pass load_is_atomic + load_seqnum so the SQ
                 # CAM can skip the AMO's own SQ entry (matching seqnum).
                 fwd_hit = False
                 fwd_partial = False
                 fwd_data = 0
                 fwd_stalling_seq = 0
+                fwd_waiting_data = False  # ADR 0027
                 # GAP-R3-2: data-prefetch loads skip SQ forward CAM entirely
                 if entry.get("is_data_prefetch", False):
                     result = None  # no CAM lookup → proceed to D-Cache
@@ -1016,8 +1027,19 @@ class LQCoreCL(Component):
                     fwd_partial = result[1] if len(result) > 1 else False
                     fwd_data = result[2] if len(result) > 2 else 0
                     fwd_stalling_seq = result[3] if len(result) > 3 else 0
+                    fwd_waiting_data = result[4] if len(result) > 4 else False
 
-                if fwd_hit:
+                # ADR 0027: waiting_data store matched — dynamic dependency
+                # registered by SQ (dependents[idx]=True).  Increment
+                # pending_producers and stall; do NOT send dcache_load_pa_req.
+                # up_once_dependents_unstall will un-stall when STD arrives
+                # (store fsm='executed' → dependents_broadcast).
+                if fwd_waiting_data:
+                    entry["pending_producers"] += 1
+                    entry["stalled"] = True
+                    entry["eff_addr_valid"] = False
+                    entry["fsm"] = "stalled"
+                elif fwd_hit:
                     entry["data"] = fwd_data
                     entry["completed"] = True
                     entry["fsm"] = "complete"

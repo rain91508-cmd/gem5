@@ -23,6 +23,10 @@ FENCE instructions are rare (<0.1% of dynamic instruction mix), making the slot-
 
 **FENCE instructions allocate dummy LQ/SQ entries with `is_fence_load`/`is_fence_store` flags, eliminating the separate `state_loadBarrierSNs`/`state_storeBarrierSNs` sets.**
 
+### Entry allocation (2026-07-10 grilling refinement)
+
+A full FENCE (`fence rw,rw`) with BOTH load-barrier AND store-barrier semantics allocates **TWO entries**: one in LQ (`is_fence_load=True`) and one in SQ (`is_fence_store=True`), both sharing the same seqnum. A load-only FENCE (`fence r,r`) allocates one LQ entry. A store-only FENCE (`fence w,w`) allocates one SQ entry. This keeps `is_load_barred` scanning LQ and `is_store_barred` scanning SQ, matching the ADR's field placement. Cost is negligible since FENCE is <0.1% of dynamic instructions.
+
 ### Entry fields added
 
 **LQ entry** (in `_make_lq_entries`):
@@ -38,14 +42,15 @@ Since LQ/SQ entries are allocated in program order, checking for an older FENCE 
 - `is_load_barred(seqnum)` → scan LQ entries with `seqnum < entry.seqnum`; if any has `is_fence_load=True`, the load is barred.
 - `is_store_barred(seqnum)` → scan SQ entries with `seqnum < entry.seqnum`; if any has `is_fence_store=True`, the store is barred.
 
-### Lifecycle
+### Lifecycle (2026-07-10 grilling refinement)
 
 | Phase | Current (separate-CAM) | New (embedded in entries) |
 |---|---|---|
-| **Dispatch** | `insert_fence(seqnum, is_load, is_store)` → `pending_insert_fence` | `insert_load`/`insert_store` with `is_fence_load`/`is_fence_store=True` |
+| **Dispatch** | `insert_fence(seqnum, is_load, is_store)` → `pending_insert_fence` | `insert_load`/`insert_store` with `is_fence_load`/`is_fence_store=True` (a full FENCE calls BOTH insert_load and insert_store) |
 | **FENCE arrives in LSQ** | `@update_ff`: `loadBarrierSNs.add(seqnum)` / `storeBarrierSNs.add(seqnum)` | `@update_ff`: allocate LQ/SQ slot, set `valid=True`, `is_fence_load/store=True` |
 | **Gating younger ops** | `is_load_barred(seqnum)`: scan `loadBarrierSNs` for `sn < seqnum` | `is_load_barred(seqnum)`: scan prior LQ entries for `is_fence_load=True` |
-| **FENCE completes** | `fence_complete(seqnum)` → `loadBarrierSNs.discard(seqnum)` / `storeBarrierSNs.discard(seqnum)` | `fence_complete(seqnum)` → mark the fence entry as `completed=True`, released by normal LSQ commit |
+| **FENCE completes** | `fence_complete(seqnum)` → `loadBarrierSNs.discard(seqnum)` / `storeBarrierSNs.discard(seqnum)` | `fence_complete(seqnum)` → mark the fence entry as `completed=True` (early barrier release); younger ops immediately unblock |
+| **Entry freed** | (N/A — sets were the storage) | Entry physically freed at **commit-head pop** (normal LSQ commit path). FENCE entries skip D-Cache/store-writeback (no data/PA). `commit_loads` pops LQ fence entries as no-op; `commit_stores` pops SQ fence entries but `writeback_stores` skips them. |
 | **Squash** | Reset both sets to empty | Squash LQ/SQ entries younger than boundary (existing mechanism) — fence entries naturally invalidated |
 
 ### Interface changes
@@ -57,12 +62,12 @@ Since LQ/SQ entries are allocated in program order, checking for an older FENCE 
 - `_make_barrier_sns()` const_func
 
 **Kept:**
-- `fence_complete(seqnum)` CalleeIfcCL (unchanged interface, now clears fence entry instead of removing from set)
-- `is_load_barred(seqnum)` / `is_store_barred(seqnum)` plain methods (same signature, changed implementation)
+- `fence_complete(seqnum)` CalleeIfcCL (unchanged interface, now marks fence entry `completed=True` for early barrier release instead of removing from set)
+- `is_load_barred(seqnum)` / `is_store_barred(seqnum)` plain methods (same signature, changed implementation to scan entries)
 - `pending_fence_complete`, `pending_fence_complete_seqnum`
 
 **Modified:**
-- `insert_load` / `insert_store` CalleeIfcCL methods now accept fence flags (extended interface)
+- `insert_load` / `insert_store` CalleeIfcCL methods now accept fence flags (extended interface, backward-compatible defaults)
 - LQ entry struct gains `is_fence_load` field
 - SQ entry struct gains `is_fence_store` field
 

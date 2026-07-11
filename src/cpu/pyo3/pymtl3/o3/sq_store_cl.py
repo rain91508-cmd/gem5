@@ -65,10 +65,22 @@ class SQStoreCL(Component):
                     "is_sc": False, "is_release": False,
                     "is_all_zeros": False, "cache_maintenance": False,
                     "cbo_type": 0,
+                    # ADR 0027: data_valid flag — True when STD delivers store
+                    # data. Checking store_data != 0 is wrong (0 is valid data).
+                    # Set True by parent.up_process when execute_store_data
+                    # (STD) arrives. Gates up_once_waiting_data_to_executed.
+                    "data_valid": False,
                     # M4 (ADR 0024, Spec §3.5, §3.10): Data-prefetch store
                     # flag.  In up_once_writeback_stores: skip D-Cache send,
                     # just advance storeWBIt + dec storesToWB.
                     "is_data_prefetch": False,
+                    # ADR 0029: FENCE store-barrier entry. Set by parent
+                    # insert_store(is_fence_store=True).  commit_stores sets
+                    # canWB=True (as no-op), but up_once_writeback_stores SKIPS
+                    # fence entries (no D-Cache writeback — no data/PA).
+                    # is_store_barred scans for is_fence_store && !completed.
+                    # fence_complete marks completed=True (early barrier release).
+                    "is_fence_store": False,
                     "completed": False, "split": None,
                     "fsm": "idle", "tid": 0,
                     # C3: TLBI stale re-translation (Spec §1.10-§1.12, ADR 0021 C3)
@@ -264,6 +276,9 @@ class SQStoreCL(Component):
         s.pending_forward_result_data = 0
         s.pending_forward_result_partial = False
         s.pending_forward_result_stalling_seq = 0  # C1: stalling store seqnum
+        # ADR 0027: waiting_data dynamic dependency result fields
+        s.pending_forward_result_waiting_data = False
+        s.pending_forward_result_waiting_sq_idx = 0
 
         # CallerIfcCL outputs
         # ADR 0022 (G5): dcache_store_pa_req now carries a 5th `tag` arg
@@ -344,10 +359,16 @@ class SQStoreCL(Component):
         s.set_phys_addr = CalleeIfcCL(method=_set_phys_addr_method(), rdy=lambda: True)
 
         # Layer 1: forward_query CalleeIfcCL (called by LQ)
-        # Performs synchronous CAM scan and returns (hit, partial, data, stalling_seq)
+        # Performs synchronous CAM scan and returns a 6-tuple:
+        #   (hit, partial, data, stalling_seq, found_waiting_data, waiting_sq_idx)
         # C1: stalling_seq is the seqnum of the youngest partial-overlapping
         # store (0 if no partial). LQCoreCL uses this to match against
         # store_complete_notify events for un-stall (Spec §3.6).
+        # ADR 0027: found_waiting_data=True when a match is found on an entry
+        # with fsm=='waiting_data' (PA valid, data NOT valid). The SQ registers
+        # a dynamic dependency by setting dependents[lq_idx]=True (lq_idx is
+        # the `tag` arg — the LQ's own index). LQCoreCL increments
+        # pending_producers and stalls until dependents_broadcast fires.
         # Scans within the load's thread partition only (Spec §2.1, §2.4)
         def _forward_method():
             def method(tag, phys_addr, size, sq_head, tid=0,
@@ -359,6 +380,10 @@ class SQStoreCL(Component):
                 found_partial = False
                 found_data = 0
                 found_stalling_seq = 0
+                # ADR 0027: dynamic dependency on waiting_data store
+                found_waiting_data = False
+                waiting_sq_idx = 0
+                lq_idx = tag  # tag is the caller's LQ index (passed as idx)
 
                 # Per-thread partition scan (Spec §2.1)
                 base = tid * s.cfg_sq_per_thread
@@ -387,6 +412,16 @@ class SQStoreCL(Component):
                     st_s = entry["phys_addr"]
                     st_e = entry["phys_addr"] + entry["size"]
                     if req_s < st_e and req_e > st_s:
+                        # ADR 0027: waiting_data store (PA valid, data NOT
+                        # valid) — register dynamic dependency instead of
+                        # forwarding.  Do NOT set found_hit (no data yet);
+                        # break (youngest match wins).
+                        if entry["fsm"] == "waiting_data":
+                            found_waiting_data = True
+                            waiting_sq_idx = idx
+                            if lq_idx < s.cfg_lq_size:
+                                entry["dependents"][lq_idx] = True
+                            break
                         # Atomic stores: no forward, stall + replay (Spec §3.3)
                         if entry["is_atomic"]:
                             # C1: capture youngest partial stalling seqnum
@@ -426,7 +461,8 @@ class SQStoreCL(Component):
                 s.pending_forward_tid = tid
                 s.pending_forward_processed = False
 
-                return (found_hit, found_partial, found_data, found_stalling_seq)
+                return (found_hit, found_partial, found_data,
+                        found_stalling_seq, found_waiting_data, waiting_sq_idx)
             return method
         s.forward_query = CalleeIfcCL(method=_forward_method(), rdy=lambda: True)
 
@@ -616,6 +652,12 @@ class SQStoreCL(Component):
                 entry["canWB"] = False
                 entry["completed"] = False
                 entry["fsm"] = "idle"
+                # ADR 0027: data_valid is NOT reset here — it is an execute-time
+                # field owned by the STD handler (parent.up_process), same as
+                # store_data/vaddr.  Resetting it here would overwrite the STD
+                # handler's True when both run in the same cycle (combined-call
+                # pattern).  Instead, data_valid is reset when the entry is
+                # freed (pop/squash) in up_clear.
                 entry["tid"] = tid
                 entry["pc"] = s.pending_insert_pc  # ADR 0024 D1
                 # C3: reset stale-translation flags.  vaddr is an execute-time
@@ -668,6 +710,7 @@ class SQStoreCL(Component):
 
             # Process forward_query — scan SQ for matching store (PA-based)
             # Per-thread partition scan (Spec §2.1, §2.4)
+            # ADR 0027: also handles waiting_data dynamic dependency registration.
             if s.pending_forward and not s.pending_forward_processed:
                 tid = s.pending_forward_tid
                 req_s = s.pending_forward_phys_addr
@@ -676,6 +719,9 @@ class SQStoreCL(Component):
                 found_partial = False
                 found_data = 0
                 found_stalling_seq = 0  # C1: stalling store seqnum
+                found_waiting_data = False  # ADR 0027
+                waiting_sq_idx = 0
+                lq_idx = s.pending_forward_tag  # caller's LQ index
 
                 base = tid * s.cfg_sq_per_thread
                 local_tail = s.state_store_tail[tid]
@@ -695,6 +741,13 @@ class SQStoreCL(Component):
                     st_e = entry["phys_addr"] + entry["size"]
                     # Check overlap
                     if req_s < st_e and req_e > st_s:
+                        # ADR 0027: waiting_data store — register dependency
+                        if entry["fsm"] == "waiting_data":
+                            found_waiting_data = True
+                            waiting_sq_idx = idx
+                            if lq_idx < s.cfg_lq_size:
+                                entry["dependents"][lq_idx] = True
+                            break
                         # Full coverage?
                         if req_s >= st_s and req_e <= st_e:
                             found_hit = True
@@ -711,6 +764,8 @@ class SQStoreCL(Component):
                 s.pending_forward_result_data = found_data
                 s.pending_forward_result_partial = found_partial
                 s.pending_forward_result_stalling_seq = found_stalling_seq
+                s.pending_forward_result_waiting_data = found_waiting_data
+                s.pending_forward_result_waiting_sq_idx = waiting_sq_idx
                 s.pending_forward_processed = True
 
             # Process store_execute — trigger violation check + mark executed.
@@ -753,6 +808,10 @@ class SQStoreCL(Component):
         # CBOs are excluded from violation scan (ADR 0018).
         # C4: non_spec=True gates execution — do NOT transition fsm to 'executed'
         # until Commit sends nonSpecInstReady(seqnum) to clear the flag.
+        # ADR 0027: violation scan runs at PA-available (translated), but the
+        # FSM now transitions to 'waiting_data' (data NOT yet present) instead
+        # of directly to 'executed'. If data is already valid (STD-before-STA),
+        # transition directly to 'executed' in the same pass.
         @update_once
         def up_once_store_translated():
             for idx in range(s.cfg_sq_size):
@@ -780,9 +839,30 @@ class SQStoreCL(Component):
                         s.violation_check(
                             entry["phys_addr"], entry["size"], idx
                         )
-                entry["fsm"] = "executed"
+                # ADR 0027: data_valid gates the executed transition.
+                # If STD already delivered data (STD-before-STA), go directly
+                # to 'executed'; otherwise park in 'waiting_data' until STD.
+                if entry["data_valid"]:
+                    entry["fsm"] = "executed"
+                else:
+                    entry["fsm"] = "waiting_data"
 
         s.up_once_store_translated = up_once_store_translated
+
+        # ADR 0027: up_once_waiting_data_to_executed — transitions SQ entries
+        # from fsm='waiting_data' to fsm='executed' when STD data has arrived
+        # (data_valid=True). This handles the normal case where STD arrives
+        # after STA (DTLB). Must run BEFORE up_once_dependents_broadcast and
+        # up_once_store_executed (which check fsm=='executed') so the
+        # broadcast/firing happens in the SAME cycle the data arrives.
+        @update_once
+        def up_once_waiting_data_to_executed():
+            for idx in range(s.cfg_sq_size):
+                entry = s.state_sq[idx]
+                if entry["fsm"] == "waiting_data" and entry["data_valid"]:
+                    entry["fsm"] = "executed"
+
+        s.up_once_waiting_data_to_executed = up_once_waiting_data_to_executed
 
         # ADR 0024 D3 (C3): up_once_dependents_broadcast — broadcast the SQ
         # entry's dependents bit vector to LQCoreCL when the store reaches
@@ -857,6 +937,16 @@ class SQStoreCL(Component):
                     continue
                 if not entry["canWB"]:
                     continue  # wait for commit_stores to grant canWB
+                # ADR 0029: FENCE store entries skip D-Cache writeback (no
+                # data/PA).  Advance WBIt + dec storesToWB without firing a
+                # D-Cache write.  No storeInFlight (no D-Cache access to wait).
+                if entry["is_fence_store"]:
+                    entry["committed"] = True
+                    entry["completed"] = True
+                    entry["fsm"] = "committed"
+                    s.next_storeWBIt[tid] = (local_wb_it + 1) % s.cfg_sq_per_thread
+                    s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
+                    continue  # no storeInFlight — keep scanning threads
                 # SC reservation check (Spec §3.9) — per-thread
                 if entry["is_sc"] and not s.state_reservation_valid[tid]:
                     # SC failure: fast-complete, no D-Cache write
@@ -1032,6 +1122,13 @@ class SQStoreCL(Component):
             # N1: up_process also sets fsm='executed' (execute path) before
             # store_executed checks it.
             U(up_process) < U(up_once_store_executed),
+            # ADR 0027: waiting_data_to_executed sets fsm='executed' before
+            # dependents_broadcast + store_executed check it (same cycle the
+            # STD data arrives via parent.up_process).
+            U(up_once_waiting_data_to_executed) < U(up_once_dependents_broadcast),
+            U(up_once_waiting_data_to_executed) < U(up_once_store_executed),
+            # up_process (parent sets data_valid) before waiting_data_to_executed
+            U(up_process) < U(up_once_waiting_data_to_executed),
         )
 
         # Layer 5: @update_ff
@@ -1118,6 +1215,8 @@ class SQStoreCL(Component):
                 s.pending_forward_result_data = 0
                 s.pending_forward_result_partial = False
                 s.pending_forward_result_stalling_seq = 0
+                s.pending_forward_result_waiting_data = False  # ADR 0027
+                s.pending_forward_result_waiting_sq_idx = 0
                 s.pending_squash_entries = []  # R17: reset squash entries
             else:
                 # R15: commit pending_isStoreBlocked → state
@@ -1222,6 +1321,7 @@ class SQStoreCL(Component):
                     if idx < s.cfg_sq_size and s.state_sq[idx]["valid"]:
                         e = s.state_sq[idx]
                         e["valid"] = False
+                        e["data_valid"] = False  # ADR 0027: reset on free
                         e["dependents"] = [False] * s.cfg_lq_size
                         e["dependents_broadcast"] = False
                 s.pending_squash_entries.clear()
@@ -1244,6 +1344,7 @@ class SQStoreCL(Component):
                             break
                         head_idx = s.state_store_head[tid]
                         s.state_sq[head_idx]["valid"] = False
+                        s.state_sq[head_idx]["data_valid"] = False  # ADR 0027: reset on free
                         s.state_sq[head_idx]["completed"] = False
                         s.state_sq[head_idx]["has_stale_translation"] = False
                         s.state_sq[head_idx]["stale_retranslate_in_flight"] = False

@@ -43,12 +43,15 @@ class TestExecuteStore:
     def test_exec_store_sets_pending(self):
         dut = make_lsq_parent()
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=0)
-        # H2: execute_store buffers to the first free per-port slot.
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
+        # ADR 0027: STA + STD buffer to TWO per-port slots (one each).
         non_none = [p for p in range(dut.cfg_store_ports)
                     if dut.pending_exec_store_slots[p] is not None]
-        assert len(non_none) == 1
-        assert dut.pending_exec_store_slots[non_none[0]]["data"] == 0xDEAD
+        assert len(non_none) == 2
+        slots_with_data = [p for p in non_none
+                           if dut.pending_exec_store_slots[p]["data"] == 0xDEAD]
+        assert len(slots_with_data) == 1, "STD slot carries the data"
 
 class TestStoreCommit:
     def test_commit_stores_forwards_to_sq_store(self):
@@ -194,8 +197,8 @@ class TestFuOrLsqDoneIdx:
         LOAD_ILIDX = 22
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
         lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0x1000, data=0xDEAD, tid=0,
-                          inst_list_idx=STORE_ILIDX)
+        dut.execute_store_addr(sq_idx, vaddr=0x1000, tid=0, inst_list_idx=STORE_ILIDX)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0, inst_list_idx=STORE_ILIDX)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
                          inst_list_idx=LOAD_ILIDX)
         dut.sim_tick()  # process execute_load + execute_store
@@ -241,8 +244,8 @@ class TestFuOrLsqDoneIdx:
         dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
         dut.dcache_store_pa_req.method = lambda *a, **k: None
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=0,
-                          inst_list_idx=99)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0, inst_list_idx=99)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0, inst_list_idx=99)
         dut.sim_tick()  # process execute_store
         sq_tag = (1 << (dut.cfg_tag_n + 1))
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)  # DTLB hit
@@ -319,8 +322,8 @@ class TestFuOrLsqDoneIdx:
         done_calls = []
         dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=0,
-                          inst_list_idx=66)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0, inst_list_idx=66)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0, inst_list_idx=66)
         dut.sim_tick()  # process execute_store
         sq_tag = (1 << (dut.cfg_tag_n + 1))
         dut.translate_result(sq_tag, 0, fault=1, l1_hit=False, l1_data=0)
@@ -421,7 +424,12 @@ class TestInterfaces:
     def test_external_callee_ports_exist(self):
         dut = make_lsq_parent()
         assert hasattr(dut, "execute_load")
-        assert hasattr(dut, "execute_store")
+        # ADR 0027: unified execute_store REMOVED; decomposed into STA + STD.
+        assert hasattr(dut, "execute_store_addr")  # STA (address + DTLB)
+        assert hasattr(dut, "execute_store_data")  # STD (data + data_valid)
+        assert not hasattr(dut, "execute_store"), (
+            "ADR 0027: unified execute_store CalleeIfcCL removed"
+        )
         assert hasattr(dut, "commit_stores")  # C6: replaces store_commit
         assert hasattr(dut, "ic_squash")
         assert hasattr(dut, "ic_drain")
@@ -713,7 +721,8 @@ class TestSplitStore:
         """Store crossing page boundary is detected as split."""
         dut = make_lsq_parent()
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0xFFE, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0xFFE, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
         dut.sim_tick()
         entry = dut.sq_store.state_sq[0]
@@ -727,7 +736,8 @@ class TestSplitStore:
         """Non-split store (within page) has split=None."""
         dut = make_lsq_parent()
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0x1000, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x1000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.sq_store.state_sq[0]["split"] is None
@@ -740,7 +750,8 @@ class TestSplitStore:
             translate_calls.append((tag, vaddr, tid, is_load))
         dut.parent_translate_req.method = capture_translate
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0xFFE, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0xFFE, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
         assert len(translate_calls) == 2
         assert translate_calls[0][1] == 0xFFE  # frag0 vaddr
@@ -753,7 +764,8 @@ class TestSplitStore:
         """When both store fragments return, eff_addr_valid=True."""
         dut = make_lsq_parent()
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0xFFE, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0xFFE, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
         dut.sim_tick()
         # frag0 (ADR 0022: SQ frag0 tag = (1<<(N+1)))
@@ -862,7 +874,8 @@ class TestWiringIntegration:
         Same wiring path as load but for stores (is_load=False)."""
         dut = make_lsq_parent()
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
         dut.sim_tick()
         sq_tag = (1 << (dut.cfg_tag_n + 1))  # ADR 0022: SQ frag0 tag
@@ -887,7 +900,8 @@ class TestWiringIntegration:
         //= wiring."""
         dut = make_lsq_parent()
         sq_idx = dut.insert_store(seqnum=99, tid=0, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.sq_store.state_sq[0]["valid"] is True
@@ -1056,7 +1070,8 @@ class TestTranslationFault:
         dcache_store_fired = []
         dut.dcache_store_pa_req.method = lambda *a, **k: dcache_store_fired.append(a)
         sq_idx = dut.insert_store(seqnum=5, tid=0, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()  # parent processes execute_store, issues translate_req
         sq_tag = (1 << (dut.cfg_tag_n + 1))  # ADR 0022: SQ frag0 tag
         dut.translate_result(sq_tag, 0, fault=1, l1_hit=False, l1_data=0)
@@ -1113,7 +1128,8 @@ class TestTwoStageStoreWriteback:
     def _setup_store(self, dut, seqnum=1, vaddr=0x2000, data=0xDEAD):
         """Helper: execute_store + DTLB translation → SQ entry ready for commit."""
         sq_idx = dut.insert_store(seqnum=seqnum, tid=0, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=vaddr, data=data, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=vaddr, tid=0)
+        dut.execute_store_data(sq_idx, data=data, tid=0)
         dut.sim_tick(); dut.sim_tick()  # insert + DTLB translate_req
         sq_tag = (1 << (dut.cfg_tag_n + 1))  # ADR 0022: SQ frag0 tag
         dut.translate_result(sq_tag, vaddr, 0, False, 0)  # DTLB hit, paddr=vaddr
@@ -1240,7 +1256,8 @@ class TestVaddrPropagation:
         dut = make_lsq_parent()
         dut.dcache_store_pa_req.method = lambda *a, **k: None
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0xCAFE, data=0, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0xCAFE, tid=0)
+        dut.execute_store_data(sq_idx, data=0, tid=0)
         dut.sim_tick(); dut.sim_tick()  # insert processed
         # SQ entry must have vaddr = 0xCAFE (not 0)
         assert dut.sq_store.state_sq[0]["vaddr"] == 0xCAFE, (
@@ -1360,7 +1377,8 @@ class TestParentDcacheResp:
         # Set up a store at SQ index 0 so store_complete has a valid entry
         # to act on.  tid=0 by default.
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick(); dut.sim_tick()
         sq_tag = (1 << (dut.cfg_tag_n + 1))  # ADR 0022: SQ frag0 tag, idx=0
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)
@@ -1383,7 +1401,8 @@ class TestParentDcacheResp:
         dut = make_lsq_parent()
         # Set up a split store at SQ index 0 (crosses page boundary)
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0xFFE, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0xFFE, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick(); dut.sim_tick()
         # Both fragments translated
         sq_frag0_tag = (1 << (dut.cfg_tag_n + 1))
@@ -1412,7 +1431,8 @@ class TestParentDcacheResp:
         dut = make_lsq_parent(cfg_max_threads=2)
         # Insert a store on tid=1 (partition starts at index cfg_sq_per_thread)
         sq_idx = dut.insert_store(seqnum=1, tid=1, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=1)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=1)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=1)
         dut.sim_tick(); dut.sim_tick()
         # SQ entry for tid=1 is at global index cfg_sq_per_thread
         sq_idx = dut.cfg_sq_per_thread
@@ -1523,7 +1543,8 @@ class TestExecuteLoadStoreRefined:
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x2000, mem_size=4)
         dut.sim_tick(); dut.sim_tick()  # commit insert_store alloc
         assert dut.state_sq_alloc[0] == 1
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick(); dut.sim_tick()  # process execute_store
         assert dut.state_sq_alloc[0] == 1  # execute_store must NOT increment
 
@@ -1544,7 +1565,8 @@ class TestExecuteLoadStoreRefined:
         dut = make_lsq_parent()
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x2000, mem_size=4)
         dut.sim_tick(); dut.sim_tick()
-        dut.execute_store(sq_idx, vaddr=0x3000, data=0xBEEF, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x3000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xBEEF, tid=0)
         dut.sim_tick(); dut.sim_tick()
         entry = dut.sq_store.state_sq[sq_idx]
         assert entry["vaddr"] == 0x3000
@@ -1595,7 +1617,8 @@ class TestExecuteLoadStoreRefined:
         overwritten by insert's entry population."""
         dut = make_lsq_parent()
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0xBEEF, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0xBEEF, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick(); dut.sim_tick()
         entry = dut.sq_store.state_sq[sq_idx]
         assert entry["vaddr"] == 0xBEEF, (
@@ -1624,7 +1647,9 @@ class TestStoreSetIntegration:
         # Core StoreSet state structures exist (Spec §2)
         assert hasattr(dut.store_set, "state_SSIT_valid")
         assert hasattr(dut.store_set, "state_LFST")
-        assert hasattr(dut.store_set, "state_storeList")
+        assert hasattr(dut.store_set, "state_storeList_valid")
+        assert hasattr(dut.store_set, "state_storeList_seqnum")
+        assert hasattr(dut.store_set, "state_storeList_ssid")
         assert hasattr(dut.store_set, "state_clearCounter")
         # CalleeIfcCL methods exist (Spec §1.2-§1.4)
         assert hasattr(dut.store_set, "violation")
@@ -1865,7 +1890,8 @@ class TestDependentLoadsIntegration:
         )
         assert len(dcache_fired) == 0  # NO D-Cache request (gated)
         # 5. Execute the store → SQ fsm='executed' → broadcast → un-stall
-        dut.execute_store(0, vaddr=0x2000, data=0xCAFE, tid=0)
+        dut.execute_store_addr(0, vaddr=0x2000, tid=0)
+        dut.execute_store_data(0, data=0xCAFE, tid=0)
         dut.sim_tick()  # DTLB translate_req for store
         # SQ DTLB tag = [is_sq:1][is_frag1:1][idx:N] = (1<<(N+1))|sq_idx
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | 0
@@ -1887,7 +1913,8 @@ class TestDependentLoadsIntegration:
 
 class TestNonSpeculativeHandling:
     """C4: non-speculative handling — nonSpecInstReady, fence_complete,
-    insert_fence, barrier SN sets, non_spec flag (Spec §1.3, §1.13)."""
+    non_spec flag (Spec §1.3, §1.13).  ADR 0029: FENCE tracks via LQ/SQ
+    entries (insert_load/insert_store with is_fence_load/is_fence_store)."""
 
     def test_nonSpecInstReady_callee_ifc_exists(self):
         dut = make_lsq_parent()
@@ -1897,60 +1924,21 @@ class TestNonSpeculativeHandling:
         dut = make_lsq_parent()
         assert hasattr(dut, "fence_complete")
 
-    def test_insert_fence_callee_ifc_exists(self):
-        dut = make_lsq_parent()
-        assert hasattr(dut, "insert_fence")
-
-    def test_barrier_sn_sets_exist(self):
-        dut = make_lsq_parent()
-        assert hasattr(dut, "state_loadBarrierSNs")
-        assert hasattr(dut, "state_storeBarrierSNs")
-        assert dut.state_loadBarrierSNs == set()
-        assert dut.state_storeBarrierSNs == set()
-
-    def test_insert_fence_adds_to_both_barrier_sets(self):
-        dut = make_lsq_parent()
-        dut.insert_fence(seqnum=5, is_load_barrier=True, is_store_barrier=True)
-        dut.sim_tick()
-        assert 5 in dut.state_loadBarrierSNs
-        assert 5 in dut.state_storeBarrierSNs
-
-    def test_insert_fence_load_only(self):
-        dut = make_lsq_parent()
-        dut.insert_fence(seqnum=5, is_load_barrier=True, is_store_barrier=False)
-        dut.sim_tick()
-        assert 5 in dut.state_loadBarrierSNs
-        assert 5 not in dut.state_storeBarrierSNs
-
-    def test_insert_fence_store_only(self):
-        dut = make_lsq_parent()
-        dut.insert_fence(seqnum=5, is_load_barrier=False, is_store_barrier=True)
-        dut.sim_tick()
-        assert 5 not in dut.state_loadBarrierSNs
-        assert 5 in dut.state_storeBarrierSNs
-
-    def test_fence_complete_removes_from_barrier_sets(self):
-        dut = make_lsq_parent()
-        dut.insert_fence(seqnum=5, is_load_barrier=True, is_store_barrier=True)
-        dut.sim_tick()
-        dut.fence_complete(seqnum=5)
-        dut.sim_tick()
-        assert 5 not in dut.state_loadBarrierSNs
-        assert 5 not in dut.state_storeBarrierSNs
-
     def test_is_load_barred_blocks_younger_loads(self):
-        """A load with seqnum > barrier_sn is barred (older barrier blocks
-        younger load)."""
+        """A load with seqnum > fence entry seqnum is barred (older fence
+        blocks younger load)."""
         dut = make_lsq_parent()
-        dut.insert_fence(seqnum=5, is_load_barrier=True, is_store_barrier=False)
-        dut.sim_tick()
+        dut.insert_load(seqnum=5, tid=0, pc=0x1000, mem_size=0,
+                        is_fence_load=True)
+        dut.sim_tick(); dut.sim_tick()  # parent buffers + sub-block sets valid
         assert dut.is_load_barred(10) is True   # younger load barred
         assert dut.is_load_barred(3) is False   # older load not barred
 
     def test_is_store_barred_blocks_younger_stores(self):
         dut = make_lsq_parent()
-        dut.insert_fence(seqnum=5, is_load_barrier=False, is_store_barrier=True)
-        dut.sim_tick()
+        dut.insert_store(seqnum=5, tid=0, pc=0x2000, mem_size=0,
+                         is_fence_store=True)
+        dut.sim_tick(); dut.sim_tick()  # parent buffers + sub-block sets valid
         assert dut.is_store_barred(10) is True
         assert dut.is_store_barred(3) is False
 
@@ -1988,8 +1976,9 @@ class TestNonSpeculativeHandling:
         (the per-port load slot stays occupied and not processed — polling
         pattern)."""
         dut = make_lsq_parent()
-        dut.insert_fence(seqnum=5, is_load_barrier=True, is_store_barrier=False)
-        dut.sim_tick()
+        dut.insert_load(seqnum=5, tid=0, pc=0x1000, mem_size=0,
+                        is_fence_load=True)
+        dut.sim_tick(); dut.sim_tick()  # parent buffers + sub-block sets valid
         # Insert + execute a younger load (seqnum=10)
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
         dut.sim_tick()
@@ -2002,8 +1991,9 @@ class TestNonSpeculativeHandling:
     def test_load_execute_unblocks_after_fence_complete(self):
         """After fence_complete, the barred load proceeds."""
         dut = make_lsq_parent()
-        dut.insert_fence(seqnum=5, is_load_barrier=True, is_store_barrier=False)
-        dut.sim_tick()
+        dut.insert_load(seqnum=5, tid=0, pc=0x1000, mem_size=0,
+                        is_fence_load=True)
+        dut.sim_tick(); dut.sim_tick()  # parent buffers + sub-block sets valid
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
         dut.sim_tick()
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
@@ -2019,11 +2009,13 @@ class TestNonSpeculativeHandling:
     def test_store_execute_stalled_by_barrier(self):
         """When a store is barred by a fence, execute_store does not proceed."""
         dut = make_lsq_parent()
-        dut.insert_fence(seqnum=5, is_load_barrier=False, is_store_barrier=True)
-        dut.sim_tick()
+        dut.insert_store(seqnum=5, tid=0, pc=0x2000, mem_size=0,
+                         is_fence_store=True)
+        dut.sim_tick(); dut.sim_tick()  # parent buffers + sub-block sets valid
         sq_idx = dut.insert_store(seqnum=10, tid=0, pc=0x2000, mem_size=4)
         dut.sim_tick()
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
         # The store should be barred — slot occupied and not processed.
         assert any(slot is not None and not slot["processed"]
@@ -2032,11 +2024,13 @@ class TestNonSpeculativeHandling:
     def test_store_execute_unblocks_after_fence_complete(self):
         """After fence_complete, the barred store proceeds."""
         dut = make_lsq_parent()
-        dut.insert_fence(seqnum=5, is_load_barrier=False, is_store_barrier=True)
-        dut.sim_tick()
+        dut.insert_store(seqnum=5, tid=0, pc=0x2000, mem_size=0,
+                         is_fence_store=True)
+        dut.sim_tick(); dut.sim_tick()  # parent buffers + sub-block sets valid
         sq_idx = dut.insert_store(seqnum=10, tid=0, pc=0x2000, mem_size=4)
         dut.sim_tick()
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
         assert any(slot is not None and not slot["processed"]
                    for slot in dut.pending_exec_store_slots)  # barred
@@ -2116,9 +2110,7 @@ class TestSquashedBypass:
         sq_idx = dut.insert_store(seqnum=20, tid=0, pc=0x200, mem_size=4)
         dut.sim_tick(); dut.sim_tick()
         assert dut.sq_store.state_sq[sq_idx]["seqnum"] == 20
-        dut.execute_store(
-            sq_idx, vaddr=0x3000, data=0xDEAD, tid=0,
-            inst_list_idx=99, squashed=True)
+        dut.execute_store_addr(sq_idx, vaddr=0x3000, tid=0, inst_list_idx=99, squashed=True)
         dut.sim_tick()  # bypass fires in up_process
         assert len(resp_calls) == 1, (
             f"execute_resp should fire exactly once (resp_calls={resp_calls})"
@@ -2159,9 +2151,7 @@ class TestSquashedBypass:
         sq_idx = dut.insert_store(seqnum=20, tid=0, pc=0x200, mem_size=4)
         dut.sim_tick(); dut.sim_tick()
         assert dut.sq_store.state_sq[sq_idx]["canWB"] is False
-        dut.execute_store(
-            sq_idx, vaddr=0x3000, data=0xDEAD, tid=0,
-            inst_list_idx=99, squashed=True)
+        dut.execute_store_addr(sq_idx, vaddr=0x3000, tid=0, inst_list_idx=99, squashed=True)
         dut.sim_tick()
         assert dut.sq_store.state_sq[sq_idx]["canWB"] is False, (
             "squashed store bypass must NOT set canWB (no memory access)"
@@ -2302,8 +2292,8 @@ class TestRoInstExecuted:
         STORE_SEQNUM = 9
         STORE_TID = 0
         sq_idx = dut.insert_store(seqnum=STORE_SEQNUM, tid=STORE_TID, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD,
-                          tid=STORE_TID, inst_list_idx=99)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=STORE_TID, inst_list_idx=99)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=STORE_TID, inst_list_idx=99)
         dut.sim_tick()  # process execute_store
         sq_tag = (1 << (dut.cfg_tag_n + 1))
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)  # DTLB hit
@@ -2372,7 +2362,8 @@ class TestAmoLqSqPair:
         # range), then the paired AMO SQ (same seqnum=10).
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x100, is_atomic=True, mem_size=4)
         sq_idx = dut.insert_store(seqnum=10, tid=0, pc=0x100, is_atomic=True, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.execute_load(lq_idx, vaddr=0x2000, tid=0)
         dut.sim_tick()  # process execute_store + execute_load
         # Translate the STORE first so eff_addr_valid is set before the load's
@@ -2404,7 +2395,8 @@ class TestAmoLqSqPair:
         # seqnum (5 < 10 = "older" in program order, dispatched after the load).
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x200, is_atomic=True, mem_size=4)
         sq_idx = dut.insert_store(seqnum=5, tid=0, pc=0x100, mem_size=4)  # NOT is_atomic
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.execute_load(lq_idx, vaddr=0x2000, tid=0)
         dut.sim_tick()  # process execute_store + execute_load
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
@@ -2434,7 +2426,8 @@ class TestAmoLqSqPair:
         # Normal load first (sq_head=0), then AMO store (different seqnum).
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x200, mem_size=4)  # NOT is_atomic
         sq_idx = dut.insert_store(seqnum=5, tid=0, pc=0x100, is_atomic=True, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.execute_load(lq_idx, vaddr=0x2000, tid=0)
         dut.sim_tick()  # process execute_store + execute_load
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
@@ -2543,8 +2536,13 @@ class TestPerPortExecuteArrays:
         )
 
     def test_multiple_stores_accepted_per_cycle(self):
-        """Multiple execute_store calls in the same cycle are all buffered and
-        all processed in the next tick (StorePorts=2)."""
+        """Multiple store execute micro-ops in the same cycle are all buffered
+        and all processed in the next tick (StorePorts=2).
+
+        ADR 0027: stores are decomposed into STA + STD micro-ops.  With
+        StorePorts=2, two STA micro-ops (one per store) fill both slots in
+        a single cycle, each triggering a DTLB translate_req.  STD micro-ops
+        for the same stores are issued in the following cycle."""
         dut = make_lsq_parent()
         translate_calls = []
         dut.parent_translate_req.method = lambda *a, **k: translate_calls.append(a)
@@ -2553,9 +2551,10 @@ class TestPerPortExecuteArrays:
         for sn in (1, 2):
             sq_idxs.append(dut.insert_store(seqnum=sn, tid=0, pc=0, mem_size=4))
             dut.sim_tick(); dut.sim_tick()
-        # Issue 2 execute_store calls in the SAME cycle.
+        # Issue 2 STA (execute_store_addr) micro-ops in the SAME cycle —
+        # fills both StorePorts slots (2 micro-ops = 2 slots).
         for i, sq_idx in enumerate(sq_idxs):
-            dut.execute_store(sq_idx, vaddr=0x3000 + i * 0x10, data=0xDEAD + i, tid=0)
+            dut.execute_store_addr(sq_idx, vaddr=0x3000 + i * 0x10, tid=0)
         non_none = [p for p in range(dut.cfg_store_ports)
                     if dut.pending_exec_store_slots[p] is not None]
         assert len(non_none) == 2, (
@@ -2573,6 +2572,25 @@ class TestPerPortExecuteArrays:
         assert len(translate_calls) == 2, (
             f"expected 2 DTLB translate_req calls, got {len(translate_calls)}"
         )
+        # Next cycle: issue 2 STD (execute_store_data) micro-ops — fills
+        # both slots again, sets data_valid on each SQ entry.
+        dut.sim_tick()  # clear processed slots
+        for i, sq_idx in enumerate(sq_idxs):
+            dut.execute_store_data(sq_idx, data=0xDEAD + i, tid=0)
+        non_none = [p for p in range(dut.cfg_store_ports)
+                    if dut.pending_exec_store_slots[p] is not None]
+        assert len(non_none) == 2, (
+            f"expected 2 buffered STD slots, got {len(non_none)} "
+            f"(slots={dut.pending_exec_store_slots})"
+        )
+        dut.sim_tick(); dut.sim_tick()  # process STD + commit data_valid
+        for i, sq_idx in enumerate(sq_idxs):
+            assert dut.sq_store.state_sq[sq_idx]["data_valid"] is True, (
+                f"SQ entry {sq_idx} data_valid should be True after STD"
+            )
+            assert dut.sq_store.state_sq[sq_idx]["store_data"] == 0xDEAD + i, (
+                f"SQ entry {sq_idx} store_data mismatch"
+            )
 
     def test_load_ports_capacity(self):
         """Default config: cfg_load_ports == 4 (O3Params.LoadPorts),
@@ -2674,8 +2692,9 @@ class TestPerPortExecuteArrays:
         dut = make_lsq_parent()
         translate_calls = []
         dut.parent_translate_req.method = lambda *a, **k: translate_calls.append(a)
-        dut.insert_fence(seqnum=5, is_load_barrier=True, is_store_barrier=False)
-        dut.sim_tick()
+        dut.insert_load(seqnum=5, tid=0, pc=0x1000, mem_size=0,
+                        is_fence_load=True)
+        dut.sim_tick(); dut.sim_tick()  # parent buffers + sub-block sets valid
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
         dut.sim_tick()
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
@@ -2859,8 +2878,8 @@ class TestStatusSignalsM2:
         dut.ro_inst_executed.method = lambda *a, **k: None
         dut.dcache_store_pa_req.method = lambda *a, **k: None
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=0,
-                          inst_list_idx=99)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0, inst_list_idx=99)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0, inst_list_idx=99)
         dut.sim_tick()  # process execute_store
         sq_tag = (1 << (dut.cfg_tag_n + 1))
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)  # DTLB hit
@@ -3003,7 +3022,8 @@ class TestN1IssueStoreWiring:
         dut.sim_tick(); dut.sim_tick()  # insert commits
         assert dut.sq_store.state_sq[sq_idx]["ssid"] == ssid
         # 3. Execute the store — triggers DTLB, then set_phys_addr → fsm='executed'
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xCAFE, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xCAFE, tid=0)
         dut.sim_tick()  # process execute_store + DTLB translate_req
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)  # DTLB hit
@@ -3022,12 +3042,19 @@ class TestN1IssueStoreWiring:
             f"LFST[{ssid}] should be 5 (the store's seqnum), got "
             f"{dut.store_set.state_LFST[ssid]}"
         )
-        # 5. storeList should contain the entry
-        assert 5 in dut.store_set.state_storeList, (
+        # 5. storeList should contain the entry (3 parallel arrays: R24/R23 fix)
+        sl_valid = dut.store_set.state_storeList_valid
+        sl_seqnum = dut.store_set.state_storeList_seqnum
+        sl_ssid = dut.store_set.state_storeList_ssid
+        found_5 = any(sl_valid[i] and sl_seqnum[i] == 5
+                      for i in range(len(sl_valid)))
+        assert found_5, (
             f"storeList should contain seqnum=5, got "
-            f"{dut.store_set.state_storeList}"
+            f"{[sl_seqnum[i] for i in range(len(sl_valid)) if sl_valid[i]]}"
         )
-        assert dut.store_set.state_storeList[5] == ssid
+        idx_5 = next(i for i in range(len(sl_valid))
+                     if sl_valid[i] and sl_seqnum[i] == 5)
+        assert sl_ssid[idx_5] == ssid
 
     def test_check_inst_returns_valid_after_store_executes(self):
         """N1 (END-TO-END): After violation training + store execution,
@@ -3040,7 +3067,8 @@ class TestN1IssueStoreWiring:
         # 2. insert_store + execute → issue_store fires → LFST populated
         sq_idx = dut.insert_store(seqnum=5, tid=0, pc=0x8000, mem_size=4)
         dut.sim_tick(); dut.sim_tick()  # insert commits
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xCAFE, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xCAFE, tid=0)
         dut.sim_tick()  # process execute_store
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)
@@ -3069,7 +3097,8 @@ class TestN1IssueStoreWiring:
         dut.sim_tick(); dut.sim_tick()  # insert commits
         assert dut.sq_store.state_sq[sq_idx]["non_spec"] is True
         # 3. Execute the store — fsm does NOT transition to 'executed'
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xCAFE, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xCAFE, tid=0)
         dut.sim_tick()  # process execute_store (stalls on non_spec)
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)
@@ -3098,7 +3127,8 @@ class TestN1IssueStoreWiring:
         ssid = self._train_via_violation_only(dut, 0x8000, 0x4000)
         sq_idx = dut.insert_store(seqnum=5, tid=0, pc=0x8000, mem_size=4)
         dut.sim_tick(); dut.sim_tick()
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xCAFE, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xCAFE, tid=0)
         dut.sim_tick()
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)
@@ -3106,12 +3136,21 @@ class TestN1IssueStoreWiring:
         dut.sim_tick()  # sq_store processes set_phys_addr → fsm='executed' → store_executed fires
         dut.sim_tick()  # up_commit processes pending_issue → LFST populated
         assert dut.store_set.state_validLFST[ssid] is True
-        # Capture storeList state
-        storeList_after_first = dict(dut.store_set.state_storeList)
+        # Capture storeList state (3 parallel arrays: R24/R23 fix)
+        storeList_after_first = (
+            list(dut.store_set.state_storeList_valid),
+            list(dut.store_set.state_storeList_seqnum),
+            list(dut.store_set.state_storeList_ssid),
+        )
         # Advance several more cycles — issue_store should NOT fire again
         for _ in range(3):
             dut.sim_tick()
-        assert dut.store_set.state_storeList == storeList_after_first, (
+        storeList_now = (
+            list(dut.store_set.state_storeList_valid),
+            list(dut.store_set.state_storeList_seqnum),
+            list(dut.store_set.state_storeList_ssid),
+        )
+        assert storeList_now == storeList_after_first, (
             "storeList should not change after issue_store already fired"
         )
 
@@ -3137,7 +3176,8 @@ class TestN1IssueStoreWiring:
         # 2. Insert + execute the store → issue_store fires
         sq_idx = dut.insert_store(seqnum=5, tid=0, pc=0x8000, mem_size=4)
         dut.sim_tick(); dut.sim_tick()  # insert commits
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xCAFE, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xCAFE, tid=0)
         dut.sim_tick()
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)
@@ -3257,8 +3297,8 @@ class TestN2DecodeInfoAtInsert:
         dut.sim_tick(); dut.sim_tick()
         # execute_store should NOT accept size anymore.
         try:
-            dut.execute_store(sq_idx, vaddr=0x2000, data=0xCAFE, tid=0,
-                              inst_list_idx=0, squashed=False)
+            dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0, inst_list_idx=0)
+            dut.execute_store_data(sq_idx, data=0xCAFE, tid=0, inst_list_idx=0)
             # If this succeeds, the signature is correct (no size)
         except TypeError as e:
             if "size" in str(e):
@@ -3279,7 +3319,8 @@ class TestN2DecodeInfoAtInsert:
         dut.sim_tick(); dut.sim_tick()
         assert dut.sq_store.state_sq[sq_idx]["is_sc"] is True
         # 2. Execute the store (DTLB → fsm='executed')
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xCAFE, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xCAFE, tid=0)
         dut.sim_tick()
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)
@@ -3372,8 +3413,8 @@ class TestEndToEndIntegration:
         STORE_ILIDX = 99
         sq_idx = dut.insert_store(seqnum=STORE_SEQNUM, tid=STORE_TID, pc=0,
                                   mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=STORE_TID,
-                          inst_list_idx=STORE_ILIDX)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=STORE_TID, inst_list_idx=STORE_ILIDX)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=STORE_TID, inst_list_idx=STORE_ILIDX)
         dut.sim_tick()  # process insert + execute + DTLB req
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)  # DTLB hit
@@ -3435,7 +3476,8 @@ class TestEndToEndIntegration:
         # so the store at sq_idx=0 is in the forward CAM scan range.
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x8000, mem_size=4)
         lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x4000, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=PA, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.execute_load(lq_idx, vaddr=PA, tid=0,
                          inst_list_idx=LOAD_ILIDX)
         dut.sim_tick()  # process all 4 callee calls: insert+execute store+load
@@ -3490,7 +3532,8 @@ class TestEndToEndIntegration:
 
         sq_v = dut.insert_store(seqnum=2, tid=0, pc=STORE_PC, mem_size=4)
         dut.sim_tick(); dut.sim_tick()
-        dut.execute_store(sq_v, vaddr=PA, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_v, vaddr=PA, tid=0)
+        dut.execute_store_data(sq_v, data=0xDEAD, tid=0)
         dut.sim_tick()
         sq_tag_v = (1 << (dut.cfg_tag_n + 1)) | sq_v
         dut.translate_result(sq_tag_v, PA, 0, False, 0)
@@ -3500,7 +3543,8 @@ class TestEndToEndIntegration:
         # (b) Store A (STORE_PC, seq=5) executes → issue_store → LFST
         sq_a = dut.insert_store(seqnum=5, tid=0, pc=STORE_PC, mem_size=4)
         dut.sim_tick(); dut.sim_tick()
-        dut.execute_store(sq_a, vaddr=PA, data=0xCAFE, tid=0)
+        dut.execute_store_addr(sq_a, vaddr=PA, tid=0)
+        dut.execute_store_data(sq_a, data=0xCAFE, tid=0)
         dut.sim_tick()
         sq_tag_a = (1 << (dut.cfg_tag_n + 1)) | sq_a
         dut.translate_result(sq_tag_a, PA, 0, False, 0)
@@ -3590,8 +3634,8 @@ class TestEndToEndIntegration:
         sq_idx = dut.insert_store(seqnum=AMO_SEQNUM, tid=0, pc=0x100,
                                   is_atomic=True, mem_size=4)
         # Execute store first (so eff_addr_valid set before load's forward CAM)
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=0,
-                          inst_list_idx=AMO_ILIDX)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0, inst_list_idx=AMO_ILIDX)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0, inst_list_idx=AMO_ILIDX)
         dut.execute_load(lq_idx, vaddr=0x2000, tid=0,
                          inst_list_idx=AMO_ILIDX)
         dut.sim_tick()  # process execute_store + execute_load
@@ -3659,8 +3703,8 @@ class TestEndToEndIntegration:
                                   mem_size=4, is_sc=True)
         dut.sim_tick(); dut.sim_tick()  # insert commits
         assert dut.sq_store.state_sq[sq_idx]["is_sc"] is True
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xCAFE, tid=0,
-                          inst_list_idx=SC_ILIDX)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0, inst_list_idx=SC_ILIDX)
+        dut.execute_store_data(sq_idx, data=0xCAFE, tid=0, inst_list_idx=SC_ILIDX)
         dut.sim_tick()  # process execute_store
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)
@@ -3700,7 +3744,8 @@ class TestEndToEndIntegration:
         dut.dcache_store_pa_req.method = \
             lambda *a, **k: store_fired.append(a)
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()  # process execute_store
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)
@@ -3748,19 +3793,19 @@ class TestEndToEndIntegration:
     # Test 9: Fence barrier gating
     # ------------------------------------------------------------------
     def test_e2e_fence_barrier_gating(self):
-        """FENCE barrier: insert_fence (load barrier). Younger load is
-        barred (is_load_barred). fence_complete removes barrier. Younger
-        load proceeds to completion."""
+        """FENCE barrier: insert_load with is_fence_load (load barrier).
+        Younger load is barred (is_load_barred). fence_complete marks the
+        fence entry completed. Younger load proceeds to completion."""
         dut = make_lsq_parent()
         done_calls = []
         dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         LOAD_ILIDX = 33
-        # Insert fence (load barrier, seqnum=5)
-        dut.insert_fence(seqnum=5, is_load_barrier=True,
-                         is_store_barrier=False)
-        dut.sim_tick()  # fence inserted
+        # Insert fence (load barrier, seqnum=5) via insert_load with fence flag
+        dut.insert_load(seqnum=5, tid=0, pc=0x1000, mem_size=0,
+                        is_fence_load=True)
+        dut.sim_tick(); dut.sim_tick()  # parent buffers + sub-block sets valid
         # Insert younger load (seqnum=10, barred by fence)
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x1000, mem_size=4)
         dut.sim_tick()  # load inserted
@@ -3774,10 +3819,10 @@ class TestEndToEndIntegration:
         # Complete the fence -> barrier removed -> load proceeds
         dut.fence_complete(seqnum=5)
         dut.sim_tick()  # barrier removed, load processed (DTLB req fires)
-        dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB hit
+        dut.translate_result(lq_idx, 0x1000, 0, False, 0)  # DTLB hit
         dut.sim_tick()  # set_phys_addr (buffered)
         dut.sim_tick()  # commit set_phys_addr -> up_once_load_translated -> dcache_req
-        dut.dcache_resp(0, 0xCAFE, 0)  # D-Cache response
+        dut.dcache_resp(lq_idx, 0xCAFE, 0)  # D-Cache response
         dut.sim_tick()  # completed=True
         dut.sim_tick()  # scan fires
         assert dut.lq_core.state_lq[lq_idx]["completed"] is True, (
@@ -3824,8 +3869,8 @@ class TestEndToEndIntegration:
         )
         # Thread 1: store at SQ[4] (partition 1, base=4)
         sq_idx = dut.insert_store(seqnum=20, tid=1, pc=0, mem_size=4)
-        dut.execute_store(sq_idx, vaddr=0x2000, data=0xDEAD, tid=1,
-                          inst_list_idx=20)
+        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=1, inst_list_idx=20)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=1, inst_list_idx=20)
         dut.sim_tick()  # process insert + execute + DTLB req
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, 0x2000, 0, False, 1)  # DTLB hit (tid=1)
@@ -3880,7 +3925,8 @@ class TestEndToEndIntegration:
         # Younger store (seqnum=2): dispatch + execute + DTLB
         sq_idx = dut.insert_store(seqnum=2, tid=0, pc=0x200, mem_size=4)
         dut.sim_tick(); dut.sim_tick()  # insert commits
-        dut.execute_store(sq_idx, vaddr=PA, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()  # process execute → DTLB req
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, PA, 0, False, 0)
@@ -3965,8 +4011,8 @@ class TestEndToEndIntegration:
         sq_idx = dut.insert_store(seqnum=SC_SEQ, tid=0, pc=0x200,
                                   mem_size=4, is_sc=True)
         dut.sim_tick(); dut.sim_tick()
-        dut.execute_store(sq_idx, vaddr=PA, data=0xCAFE, tid=0,
-                          inst_list_idx=SC_ILIDX)
+        dut.execute_store_addr(sq_idx, vaddr=PA, tid=0, inst_list_idx=SC_ILIDX)
+        dut.execute_store_data(sq_idx, data=0xCAFE, tid=0, inst_list_idx=SC_ILIDX)
         dut.sim_tick()
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, PA, 0, False, 0)
@@ -3995,7 +4041,8 @@ class TestEndToEndIntegration:
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x100,
                                   is_atomic=True, mem_size=4)
         dut.sim_tick(); dut.sim_tick()
-        dut.execute_store(sq_idx, vaddr=PA, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, PA, 0, False, 0)
@@ -4069,7 +4116,8 @@ class TestEndToEndIntegration:
         # Set up a store in SQ (same PA) → would normally forward
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
         dut.sim_tick(); dut.sim_tick()
-        dut.execute_store(sq_idx, vaddr=PA, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, PA, 0, False, 0)
@@ -4146,7 +4194,8 @@ class TestEndToEndIntegration:
 
         sq_idx = dut.insert_store(seqnum=2, tid=0, pc=0x200, mem_size=4)
         dut.sim_tick(); dut.sim_tick()
-        dut.execute_store(sq_idx, vaddr=PA_S, data=0xDEAD, tid=0)
+        dut.execute_store_addr(sq_idx, vaddr=PA_S, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick()
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, PA_S, 0, False, 0)
@@ -4336,12 +4385,33 @@ class TestEndToEndIntegration:
     # ADR 0027: STA/STD Store Decomposition Tests
     # ==================================================================
     class TestSTA_STD_StoreDecomposition:
-        """ADR 0027: Split store micro-ops (STA=address, STD=data).
-        Gated by cfg_split_store_micro_ops=False (default)."""
+        """ADR 0027: Stores are ALWAYS decomposed into STA + STD. The legacy
+        unified execute_store CalleeIfcCL is REMOVED. All stores use
+        execute_store_addr (STA) + execute_store_data (STD).
 
-        def test_split_store_execute_store_addr_pa_in_sq(self):
+        SQ entry FSM: idle → translated → waiting_data → executed → committed
+        (waiting_addr is transient — DTLB provides the wait).
+        """
+
+        def test_execute_store_unified_removed(self):
+            """The legacy unified execute_store CalleeIfcCL is REMOVED
+            (2026-07-10 grilling — no backward compat)."""
+            dut = make_lsq_parent()
+            assert not hasattr(dut, "execute_store"), (
+                "execute_store unified CalleeIfcCL should be REMOVED per ADR 0027"
+            )
+
+        def test_sq_entry_has_data_valid_field(self):
+            """SQ entry has a data_valid boolean field (default False).
+            Checking store_data != 0 is wrong (0 is valid data)."""
+            dut = make_lsq_parent()
+            e = dut.sq_store.state_sq[0]
+            assert "data_valid" in e, "SQ entry must have data_valid field"
+            assert e["data_valid"] is False, "data_valid defaults to False"
+
+        def test_sta_sets_fsm_to_waiting_data(self):
             """STA: execute_store_addr sets vaddr → DTLB → PA in SQ.
-            Store stays in waiting_data FSM until STD arrives."""
+            After STA + DTLB, fsm='waiting_data', data_valid=False."""
             dut = make_lsq_parent()
             dut.fu_or_lsq_done_idx.method = lambda *a: None
             dut.dcache_store_pa_req.method = lambda *a: None
@@ -4362,10 +4432,14 @@ class TestEndToEndIntegration:
             assert e["eff_addr_valid"] is True, "STA should set PA"
             assert e["phys_addr"] == PA
             assert e["store_data"] == 0, "No data yet from STD"
+            assert e["data_valid"] is False, "data_valid=False until STD"
+            assert e["fsm"] == "waiting_data", (
+                f"After STA+DTLB, fsm should be 'waiting_data', got {e['fsm']!r}"
+            )
 
-        def test_split_store_std_arrives_after_sta(self):
+        def test_std_transitions_waiting_data_to_executed(self):
             """STD: execute_store_data after STA → fsm='executed'.
-            Dependents_broadcast + store_executed fire."""
+            data_valid=True after STD arrives."""
             dut = make_lsq_parent()
             dut.fu_or_lsq_done_idx.method = lambda *a: None
             dut.dcache_store_pa_req.method = lambda *a: None
@@ -4387,21 +4461,327 @@ class TestEndToEndIntegration:
 
             e = dut.sq_store.state_sq[sq_idx]
             assert e["store_data"] == DATA, "STD should set data"
+            assert e["data_valid"] is True, "data_valid=True after STD"
             assert e["eff_addr_valid"] is True, "PA preserved from STA"
+            assert e["fsm"] == "executed", (
+                f"After STD, fsm should be 'executed', got {e['fsm']!r}"
+            )
 
-        def test_split_store_unified_backward_compat(self):
-            """execute_store (FULL) still works as before (backward compat)."""
+        def test_std_before_sta(self):
+            """STD-before-STA: STD first (data_valid=True), then STA + DTLB
+            → fsm goes directly to 'executed' (data already present)."""
             dut = make_lsq_parent()
             dut.fu_or_lsq_done_idx.method = lambda *a: None
             dut.dcache_store_pa_req.method = lambda *a: None
 
+            PA = 0x2000; DATA = 0xCAFE
             sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
             dut.sim_tick(); dut.sim_tick()
-            dut.execute_store(sq_idx, vaddr=0x2000, data=0xCAFE, tid=0)
+
+            # STD FIRST (data arrives before address)
+            dut.execute_store_data(sq_idx, data=DATA, tid=0)
+            dut.sim_tick(); dut.sim_tick()  # data_valid=True, no FSM transition
+
+            e = dut.sq_store.state_sq[sq_idx]
+            assert e["data_valid"] is True, "STD sets data_valid=True"
+            assert e["store_data"] == DATA
+            assert e["fsm"] == "idle", "STD alone does not transition FSM"
+
+            # STA arrives
+            dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
             dut.sim_tick()
             sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
-            dut.translate_result(sq_tag, 0x2000, 0, False, 0)
-            dut.sim_tick(); dut.sim_tick()
+            dut.translate_result(sq_tag, PA, 0, False, 0)
+            dut.sim_tick(); dut.sim_tick()  # translated → executed (data present)
+
             e = dut.sq_store.state_sq[sq_idx]
-            assert e["store_data"] == 0xCAFE, "Unified execute_store sets data"
-            assert e["eff_addr_valid"] is True, "Unified execute_store sets PA"
+            assert e["eff_addr_valid"] is True, "STA sets PA"
+            assert e["data_valid"] is True, "Data preserved from STD"
+            assert e["store_data"] == DATA
+            assert e["fsm"] == "executed", (
+                f"STD-before-STA: data present → direct to 'executed', "
+                f"got {e['fsm']!r}"
+            )
+
+        def test_forward_query_waiting_data_registers_dependency(self):
+            """A waiting_data store (PA valid, data NOT valid) matched by a
+            load's forward_query registers a dynamic dependency: SQ sets
+            dependents[lq_idx]=True, forward_query returns
+            found_waiting_data=True, and the load increments pending_producers
+            and stalls.
+
+            forward_query scans SQ entries in [sq_head, tail-1] where sq_head
+            = store tail at load dispatch (Spec §2.4).  To put the SQ entry
+            in the scan range, the LQ is inserted FIRST (sq_head=0), then the
+            SQ."""
+            dut = make_lsq_parent()
+            dut.fu_or_lsq_done_idx.method = lambda *a: None
+            dut.dcache_store_pa_req.method = lambda *a: None
+            dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
+            dut.lq_core.dcache_load_pa_req.method = lambda *a, **k: None
+
+            PA = 0x1000; SIZE = 4
+            # Insert LQ FIRST (sq_head=0 so SQ is in forward scan range)
+            lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x4000, mem_size=SIZE)
+            # Insert SQ (at index 0, dispatched after load)
+            sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x8000, mem_size=SIZE)
+            dut.sim_tick(); dut.sim_tick()
+
+            # STA: bring store to waiting_data (no STD yet)
+            dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
+            dut.sim_tick()
+            sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
+            dut.translate_result(sq_tag, PA, 0, False, 0)
+            dut.sim_tick(); dut.sim_tick()  # fsm='waiting_data'
+            assert dut.sq_store.state_sq[sq_idx]["fsm"] == "waiting_data"
+
+            # Execute a load to the SAME PA (overlapping store)
+            dut.execute_load(lq_idx, vaddr=PA, tid=0)
+            dut.sim_tick()
+            dut.translate_result(lq_idx, PA, 0, False, 0)  # load DTLB
+            dut.sim_tick(); dut.sim_tick()  # load fsm='translated', forward_query runs
+
+            # forward_query should have found waiting_data store
+            load_entry = dut.lq_core.state_lq[lq_idx]
+            assert dut.sq_store.state_sq[sq_idx]["dependents"][lq_idx] is True, (
+                "SQ should set dependents[lq_idx]=True for waiting_data match"
+            )
+            assert load_entry["pending_producers"] >= 1, (
+                f"Load should have pending_producers>=1 (dynamic dep), "
+                f"got {load_entry['pending_producers']}"
+            )
+            assert load_entry["stalled"] is True, "Load should be stalled"
+            assert load_entry["fsm"] == "stalled", (
+                f"Load fsm should be 'stalled', got {load_entry['fsm']!r}"
+            )
+
+        def test_std_arrival_unstalls_dependent_load(self):
+            """After a load is stalled on a waiting_data store, STD arrives →
+            store fsm='executed' → dependents_broadcast fires → load un-stalls
+            → re-runs forward_query → found_hit=True.
+
+            LQ is inserted FIRST (sq_head=0) so the SQ is in the forward
+            scan range."""
+            dut = make_lsq_parent()
+            dut.fu_or_lsq_done_idx.method = lambda *a: None
+            dut.dcache_store_pa_req.method = lambda *a: None
+            dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
+            dut.lq_core.dcache_load_pa_req.method = lambda *a, **k: None
+
+            PA = 0x1000; SIZE = 4; DATA = 0xBEEF
+            # Insert LQ FIRST (sq_head=0 so SQ is in forward scan range)
+            lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x4000, mem_size=SIZE)
+            sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x8000, mem_size=SIZE)
+            dut.sim_tick(); dut.sim_tick()
+
+            # STA → waiting_data
+            dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
+            dut.sim_tick()
+            sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
+            dut.translate_result(sq_tag, PA, 0, False, 0)
+            dut.sim_tick(); dut.sim_tick()
+            assert dut.sq_store.state_sq[sq_idx]["fsm"] == "waiting_data"
+
+            # Load to same PA → stalls on waiting_data
+            dut.execute_load(lq_idx, vaddr=PA, tid=0)
+            dut.sim_tick()
+            dut.translate_result(lq_idx, PA, 0, False, 0)
+            dut.sim_tick(); dut.sim_tick()
+            assert dut.lq_core.state_lq[lq_idx]["stalled"] is True
+            assert dut.lq_core.state_lq[lq_idx]["pending_producers"] >= 1
+
+            # STD arrives → store fsm='executed' → dependents_broadcast
+            dut.execute_store_data(sq_idx, data=DATA, tid=0)
+            dut.sim_tick(); dut.sim_tick()  # data_valid → executed → broadcast
+
+            assert dut.sq_store.state_sq[sq_idx]["fsm"] == "executed", (
+                f"Store fsm should be 'executed' after STD, "
+                f"got {dut.sq_store.state_sq[sq_idx]['fsm']!r}"
+            )
+            load_entry = dut.lq_core.state_lq[lq_idx]
+            assert load_entry["pending_producers"] == 0, (
+                f"Load should be un-stalled (pending_producers=0), "
+                f"got {load_entry['pending_producers']}"
+            )
+            assert load_entry["stalled"] is False, "Load should be un-stalled"
+            # After un-stall, forward_query re-runs and finds the data (hit)
+            assert load_entry["completed"] is True, (
+                f"Load should complete via forwarded data, "
+                f"fsm={load_entry['fsm']!r}"
+            )
+            assert load_entry["data"] == DATA, (
+                f"Load should receive forwarded store data, "
+                f"got {load_entry['data']}"
+            )
+
+        def test_no_data_zero_forwarding_in_waiting_data(self):
+            """A waiting_data store (data not valid) must NOT forward data=0
+            to a younger load. The load must stall on the dynamic dependency,
+            not receive a spurious zero forward."""
+            dut = make_lsq_parent()
+            dut.fu_or_lsq_done_idx.method = lambda *a: None
+            dut.dcache_store_pa_req.method = lambda *a: None
+            dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
+            dut.lq_core.dcache_load_pa_req.method = lambda *a, **k: None
+
+            PA = 0x2000; SIZE = 4
+            # Insert LQ FIRST (sq_head=0 so SQ is in forward scan range)
+            lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x4000, mem_size=SIZE)
+            # Insert SQ (at index 0, dispatched after load)
+            sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x8000, mem_size=SIZE)
+            dut.sim_tick(); dut.sim_tick()
+
+            # STA → waiting_data (no STD)
+            dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
+            dut.sim_tick()
+            sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
+            dut.translate_result(sq_tag, PA, 0, False, 0)
+            dut.sim_tick(); dut.sim_tick()
+            assert dut.sq_store.state_sq[sq_idx]["fsm"] == "waiting_data"
+            assert dut.sq_store.state_sq[sq_idx]["data_valid"] is False
+
+            # Load to same PA (overlapping store)
+            dut.execute_load(lq_idx, vaddr=PA, tid=0)
+            dut.sim_tick()
+            dut.translate_result(lq_idx, PA, 0, False, 0)  # load DTLB
+            dut.sim_tick(); dut.sim_tick()  # load fsm='translated', forward_query runs
+
+            load_entry = dut.lq_core.state_lq[lq_idx]
+            # The load must NOT have completed with data=0 (spurious forward)
+            assert load_entry["completed"] is False, (
+                "Load must NOT complete via spurious data=0 forward from "
+                "a waiting_data store with no valid data"
+            )
+            assert load_entry["stalled"] is True, (
+                "Load must stall on the waiting_data dynamic dependency"
+            )
+
+
+class TestADR0029FenceViaLsqEntries:
+    """ADR 0029: FENCE tracks via LSQ entries (not separate barrier SN sets).
+
+    A full FENCE allocates BOTH an LQ entry (is_fence_load=True) and an SQ
+    entry (is_fence_store=True), sharing the same seqnum.  is_load_barred /
+    is_store_barred scan LQ/SQ entries for older un-completed fence entries.
+    fence_complete marks fence entries completed=True (early barrier release).
+    The separate state_loadBarrierSNs/state_storeBarrierSNs Python sets and the
+    insert_fence CalleeIfcCL are eliminated.
+    """
+
+    def test_lq_entry_has_is_fence_load_field(self):
+        """LQ entry struct has is_fence_load field defaulting to False."""
+        dut = make_lsq_parent()
+        e = dut.lq_core.state_lq[0]
+        assert "is_fence_load" in e
+        assert e["is_fence_load"] is False
+
+    def test_sq_entry_has_is_fence_store_field(self):
+        """SQ entry struct has is_fence_store field defaulting to False."""
+        dut = make_lsq_parent()
+        e = dut.sq_store.state_sq[0]
+        assert "is_fence_store" in e
+        assert e["is_fence_store"] is False
+
+    def test_insert_load_accepts_is_fence_load_kwarg(self):
+        """insert_load accepts is_fence_load kwarg (backward-compatible)."""
+        dut = make_lsq_parent()
+        lq_idx = dut.insert_load(seqnum=5, tid=0, pc=0x1000,
+                                 mem_size=4, is_fence_load=True)
+        dut.sim_tick()
+        assert dut.lq_core.state_lq[lq_idx]["is_fence_load"] is True
+
+    def test_insert_store_accepts_is_fence_store_kwarg(self):
+        """insert_store accepts is_fence_store kwarg (backward-compatible)."""
+        dut = make_lsq_parent()
+        sq_idx = dut.insert_store(seqnum=5, tid=0, pc=0x2000,
+                                  mem_size=4, is_fence_store=True)
+        dut.sim_tick()
+        assert dut.sq_store.state_sq[sq_idx]["is_fence_store"] is True
+
+    def test_full_fence_allocates_both_lq_and_sq_entries(self):
+        """A full FENCE (rw,rw) allocates both an LQ fence entry and an SQ
+        fence entry, both sharing the same seqnum."""
+        dut = make_lsq_parent()
+        lq_idx = dut.insert_load(seqnum=7, tid=0, pc=0x1000,
+                                 mem_size=0, is_fence_load=True)
+        sq_idx = dut.insert_store(seqnum=7, tid=0, pc=0x2000,
+                                  mem_size=0, is_fence_store=True)
+        dut.sim_tick(); dut.sim_tick()  # 2 ticks: parent buffers + sub-block sets valid
+        assert dut.lq_core.state_lq[lq_idx]["is_fence_load"] is True
+        assert dut.lq_core.state_lq[lq_idx]["seqnum"] == 7
+        assert dut.sq_store.state_sq[sq_idx]["is_fence_store"] is True
+        assert dut.sq_store.state_sq[sq_idx]["seqnum"] == 7
+
+    def test_is_load_barred_scans_lq_fence_entries(self):
+        """is_load_barred returns True when an older un-completed LQ fence
+        entry exists (entry.seqnum < queried seqnum)."""
+        dut = make_lsq_parent()
+        dut.insert_load(seqnum=5, tid=0, pc=0x1000, mem_size=0,
+                        is_fence_load=True)
+        dut.sim_tick(); dut.sim_tick()  # 2 ticks: parent buffers + sub-block sets valid
+        assert dut.is_load_barred(10) is True   # younger load barred
+        assert dut.is_load_barred(3) is False    # older op not barred
+
+    def test_is_store_barred_scans_sq_fence_entries(self):
+        """is_store_barred returns True when an older un-completed SQ fence
+        entry exists."""
+        dut = make_lsq_parent()
+        dut.insert_store(seqnum=5, tid=0, pc=0x2000, mem_size=0,
+                         is_fence_store=True)
+        dut.sim_tick(); dut.sim_tick()  # 2 ticks: parent buffers + sub-block sets valid
+        assert dut.is_store_barred(10) is True
+        assert dut.is_store_barred(3) is False
+
+    def test_is_load_barred_false_when_no_fence_entries(self):
+        """No fence entries -> is_load_barred returns False."""
+        dut = make_lsq_parent()
+        assert dut.is_load_barred(10) is False
+
+    def test_is_store_barred_false_when_no_fence_entries(self):
+        """No fence entries -> is_store_barred returns False."""
+        dut = make_lsq_parent()
+        assert dut.is_store_barred(10) is False
+
+    def test_fence_complete_marks_lq_fence_entry_completed(self):
+        """fence_complete(seqnum) finds the LQ fence entry by seqnum and
+        marks completed=True (early barrier release)."""
+        dut = make_lsq_parent()
+        lq_idx = dut.insert_load(seqnum=5, tid=0, pc=0x1000, mem_size=0,
+                                 is_fence_load=True)
+        dut.sim_tick(); dut.sim_tick()  # 2 ticks: parent buffers + sub-block sets valid
+        assert dut.lq_core.state_lq[lq_idx]["completed"] is False
+        dut.fence_complete(seqnum=5)
+        dut.sim_tick()
+        assert dut.lq_core.state_lq[lq_idx]["completed"] is True
+
+    def test_fence_complete_marks_sq_fence_entry_completed(self):
+        """fence_complete(seqnum) finds the SQ fence entry by seqnum and
+        marks completed=True."""
+        dut = make_lsq_parent()
+        sq_idx = dut.insert_store(seqnum=5, tid=0, pc=0x2000, mem_size=0,
+                                  is_fence_store=True)
+        dut.sim_tick(); dut.sim_tick()  # 2 ticks: parent buffers + sub-block sets valid
+        assert dut.sq_store.state_sq[sq_idx]["completed"] is False
+        dut.fence_complete(seqnum=5)
+        dut.sim_tick()
+        assert dut.sq_store.state_sq[sq_idx]["completed"] is True
+
+    def test_fence_complete_unblocks_barred_load(self):
+        """After fence_complete marks the LQ fence entry completed, younger
+        loads are no longer barred (scan skips completed fence entries)."""
+        dut = make_lsq_parent()
+        dut.insert_load(seqnum=5, tid=0, pc=0x1000, mem_size=0,
+                        is_fence_load=True)
+        dut.sim_tick(); dut.sim_tick()  # 2 ticks: parent buffers + sub-block sets valid
+        assert dut.is_load_barred(10) is True   # barred
+        dut.fence_complete(seqnum=5)
+        dut.sim_tick()
+        assert dut.is_load_barred(10) is False  # unblocked
+
+    def test_no_separate_barrier_sets_or_insert_fence(self):
+        """ADR 0029 eliminates state_loadBarrierSNs/state_storeBarrierSNs
+        Python sets and the insert_fence CalleeIfcCL."""
+        dut = make_lsq_parent()
+        assert not hasattr(dut, "state_loadBarrierSNs")
+        assert not hasattr(dut, "state_storeBarrierSNs")
+        assert not hasattr(dut, "insert_fence")
