@@ -45,12 +45,15 @@ class TestInvSent:
     """Step 3: @update_once sends lsq_tlbi_inv when in_flight and not inv_sent."""
 
     def test_inv_sent_after_in_flight(self):
-        """tlbi_req(0) + tick -> lsq_tlbi_inv(0) called, state_inv_sent[0]=True."""
+        """tlbi_req(0) + tick -> lsq_tlbi_inv(0) called, state_inv_sent[0]=True.
+        Note: state_inv_sent is committed one tick after lsq_tlbi_inv fires
+        (pending_inv_sent -> @update_ff -> state_inv_sent)."""
         dut = make_tlbi_controller()
         inv_calls = []
         dut.lsq_tlbi_inv.method = lambda *a, **k: inv_calls.append(a)
         dut.tlbi_req(0)
-        dut.sim_tick()
+        dut.sim_tick()  # commit in_flight, @update_once sends inv + sets pending_inv_sent
+        dut.sim_tick()  # @update_ff commits pending_inv_sent -> state_inv_sent
         assert len(inv_calls) >= 1
         assert inv_calls[0][0] == 0  # tid=0
         assert dut.state_inv_sent[0] is True
@@ -73,12 +76,15 @@ class TestTlbiComplete:
         assert complete_calls[0][0] == 0  # tid=0
 
     def test_state_cleared_after_complete(self):
-        """After full flow, state_tlbi_in_flight[0]=False, state_inv_sent[0]=False."""
+        """After full flow, state_tlbi_in_flight[0]=False, state_inv_sent[0]=False.
+        Note: state clear is committed one tick after tlbi_complete fires
+        (pending_complete -> @update_ff -> state clear)."""
         dut = make_tlbi_controller()
         dut.tlbi_req(0)
-        dut.sim_tick()
+        dut.sim_tick()  # commit in_flight + send inv + pending_inv_sent
         dut.lsq_tlbi_sync_comp(0)
-        dut.sim_tick()
+        dut.sim_tick()  # commit inv_sent + sync_comp, fire tlbi_complete + pending_complete
+        dut.sim_tick()  # @update_ff commits pending_complete -> state cleared
         assert dut.state_tlbi_in_flight[0] is False
         assert dut.state_inv_sent[0] is False
 
@@ -112,7 +118,9 @@ class TestEdgeCases:
         assert len(complete_calls) == 0
 
     def test_second_tlbi_req_after_first_completes(self):
-        """First TLBI completes, then a second tlbi_req(0) works end-to-end."""
+        """First TLBI completes, then a second tlbi_req(0) works end-to-end.
+        Note: state transitions go through pending_* -> @update_ff -> state_*,
+        so extra ticks are needed for state to be observable."""
         dut = make_tlbi_controller()
         inv_calls = []
         dut.lsq_tlbi_inv.method = lambda *a, **k: inv_calls.append(a)
@@ -120,9 +128,10 @@ class TestEdgeCases:
         dut.tlbi_complete.method = lambda *a, **k: complete_calls.append(a)
         # First TLBI
         dut.tlbi_req(0)
-        dut.sim_tick()
+        dut.sim_tick()  # commit in_flight + send inv + pending_inv_sent
         dut.lsq_tlbi_sync_comp(0)
-        dut.sim_tick()
+        dut.sim_tick()  # commit inv_sent + sync_comp, fire tlbi_complete + pending_complete
+        dut.sim_tick()  # @update_ff commits pending_complete -> state cleared
         assert len(complete_calls) == 1
         assert dut.state_tlbi_in_flight[0] is False
         assert dut.state_inv_sent[0] is False
@@ -130,12 +139,14 @@ class TestEdgeCases:
         inv_calls.clear()
         complete_calls.clear()
         dut.tlbi_req(0)
-        dut.sim_tick()
+        dut.sim_tick()  # commit in_flight + send inv + pending_inv_sent
+        dut.sim_tick()  # @update_ff commits pending_inv_sent -> state_inv_sent
         assert dut.state_tlbi_in_flight[0] is True
         assert dut.state_inv_sent[0] is True
         assert len(inv_calls) >= 1
         dut.lsq_tlbi_sync_comp(0)
-        dut.sim_tick()
+        dut.sim_tick()  # commit sync_comp, fire tlbi_complete + pending_complete
+        dut.sim_tick()  # @update_ff commits pending_complete -> state cleared
         assert len(complete_calls) == 1
 
 
@@ -143,13 +154,16 @@ class TestMultipleTids:
     """Per-tid independence (ADR 0013: per-tid state arrays)."""
 
     def test_multiple_tids_independent(self):
-        """tlbi_req(0) + tlbi_req(1) -> both flow independently."""
+        """tlbi_req(0) + tlbi_req(1) -> both flow independently.
+        Note: state_inv_sent is committed one tick after lsq_tlbi_inv fires
+        (pending_inv_sent -> @update_ff -> state_inv_sent)."""
         dut = make_tlbi_controller(cfg_max_threads=2)
         inv_calls = []
         dut.lsq_tlbi_inv.method = lambda *a, **k: inv_calls.append(a)
         dut.tlbi_req(0)
         dut.tlbi_req(1)
-        dut.sim_tick()
+        dut.sim_tick()  # commit in_flight + send inv + pending_inv_sent
+        dut.sim_tick()  # @update_ff commits pending_inv_sent -> state_inv_sent
         assert dut.state_tlbi_in_flight[0] is True
         assert dut.state_tlbi_in_flight[1] is True
         assert dut.state_inv_sent[0] is True
@@ -160,7 +174,8 @@ class TestMultipleTids:
         complete_calls = []
         dut.tlbi_complete.method = lambda *a, **k: complete_calls.append(a)
         dut.lsq_tlbi_sync_comp(0)
-        dut.sim_tick()
+        dut.sim_tick()  # commit sync_comp, fire tlbi_complete + pending_complete
+        dut.sim_tick()  # @update_ff commits pending_complete -> state cleared for tid=0
         assert len(complete_calls) == 1
         assert complete_calls[0][0] == 0
         assert dut.state_tlbi_in_flight[0] is False

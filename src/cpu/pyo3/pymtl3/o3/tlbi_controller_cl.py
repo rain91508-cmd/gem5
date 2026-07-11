@@ -5,19 +5,21 @@ tlbi_inv to the LSQ, waits for tlbi_sync_comp, then signals tlbi_complete.
 
 Spec reference: ADR 0013, LSQ_Block_Spec.md §1.9, §3.3
 
-5-Layer Design Pattern:
+5-Layer Design Pattern (CL-checker compliant):
   Layer 1: tlbi_req / lsq_tlbi_sync_comp CalleeIfcCL -> pending_*
-  Layer 2-4: @update_once — send lsq_tlbi_inv, fire tlbi_complete
-  Layer 5: @update_ff — commit pending_* -> state_*
+  Layer 2-4: @update_once — send lsq_tlbi_inv, fire tlbi_complete, set pending_*
+  Layer 5: @update_ff — commit all pending_* -> state_*
 
 4-step sync barrier flow (per ADR 0013):
   1. tlbi_req(tid) -> pending_tlbi_req[tid]=True           (Layer 1)
   2. @update_ff   -> state_tlbi_in_flight[tid]=True        (Layer 5 commit)
-  3. @update_once -> lsq_tlbi_inv(tid), state_inv_sent=True (Layer 4 caller)
-  4. @update_once -> tlbi_complete(tid), clear state        (Layer 4 caller)
+  3. @update_once -> lsq_tlbi_inv(tid), pending_inv_sent    (Layer 4 caller + buffer)
+  4. @update_ff   -> state_inv_sent[tid]=True              (Layer 5 commit)
+  5. @update_once -> tlbi_complete(tid), pending_complete  (Layer 4 caller + buffer)
+  6. @update_ff   -> clear all state for tid               (Layer 5 commit)
 
-Both pending_tlbi_req and pending_sync_comp are committed through @update_ff
-to state_* before being read by @update_once. This breaks the cross-component
+All state_* variables are ONLY written in @update_ff (R15 compliant).
+pending_sync_comp is committed through @update_ff to break the cross-component
 @update_once cycle: up_once_barrier calls lsq.tlbi_inv (Caller -> LSQ), and
 lsq.up_process calls controller.lsq_tlbi_sync_comp (Caller -> controller).
 Buffering sync_comp through @update_ff (which runs in a separate phase from
@@ -46,13 +48,16 @@ class TlbiControllerCL(Component):
     def construct(s, cfg_max_threads=P.MaxThreads):
         s.cfg_max_threads = cfg_max_threads
 
-        # Per-tid pending buffers (Layer 1 callee -> Layer 5 commit)
-        s.pending_tlbi_req = [False] * cfg_max_threads
-        s.pending_sync_comp = [False] * cfg_max_threads
-        # Per-tid persistent state (committed by @update_ff, acted on by @update_once)
-        s.state_tlbi_in_flight = [False] * cfg_max_threads
-        s.state_inv_sent = [False] * cfg_max_threads
-        s.state_sync_comp = [False] * cfg_max_threads
+        # Layer 1 pending buffers (set by CalleeIfcCL, committed by @update_ff)
+        s.pending_tlbi_req = [False] * s.cfg_max_threads
+        s.pending_sync_comp = [False] * s.cfg_max_threads
+        # Layer 2-4 pending buffers (set by @update_once, committed by @update_ff)
+        s.pending_inv_sent = [False] * s.cfg_max_threads
+        s.pending_complete = [False] * s.cfg_max_threads
+        # Layer 5 persistent state (ONLY written by @update_ff — R15 compliant)
+        s.state_tlbi_in_flight = [False] * s.cfg_max_threads
+        s.state_inv_sent = [False] * s.cfg_max_threads
+        s.state_sync_comp = [False] * s.cfg_max_threads
 
         # --- Layer 1: tlbi_req CalleeIfcCL (Commit -> Controller) ---
         # Commit calls tlbi_req(tid) when SFENCE.VMA commits.
@@ -76,33 +81,46 @@ class TlbiControllerCL(Component):
         s.tlbi_complete = CallerIfcCL()   # Controller -> Commit
         s.lsq_tlbi_inv = CallerIfcCL()    # Controller -> LSQ
 
-        # --- Layer 5: @update_ff — commit pending_* -> state_* ---
-        # Runs before @update_once (CL schedule), so committed state is
-        # visible to up_once_barrier in the same tick. Buffering both
-        # pending_tlbi_req and pending_sync_comp through @update_ff breaks
-        # the cross-component @update_once cycle (see module docstring).
+        # --- Layer 5: @update_ff — commit ALL pending_* -> state_* ---
+        # All state_* writes happen here (R15 compliant).  Runs before
+        # @update_once in the CL schedule, so committed state is visible
+        # to up_once_barrier in the same tick.
         @update_ff
         def up_ff_commit_req():
             if s.reset:
-                for tid in range(s.cfg_max_threads):
-                    s.pending_tlbi_req[tid] = False
-                    s.pending_sync_comp[tid] = False
-                    s.state_tlbi_in_flight[tid] = False
-                    s.state_inv_sent[tid] = False
-                    s.state_sync_comp[tid] = False
+                s.pending_tlbi_req = [False] * s.cfg_max_threads
+                s.pending_sync_comp = [False] * s.cfg_max_threads
+                s.pending_inv_sent = [False] * s.cfg_max_threads
+                s.pending_complete = [False] * s.cfg_max_threads
+                s.state_tlbi_in_flight = [False] * s.cfg_max_threads
+                s.state_inv_sent = [False] * s.cfg_max_threads
+                s.state_sync_comp = [False] * s.cfg_max_threads
             else:
                 for tid in range(s.cfg_max_threads):
+                    # Commit tlbi_req -> in_flight
                     if s.pending_tlbi_req[tid]:
                         s.state_tlbi_in_flight[tid] = True
                         s.pending_tlbi_req[tid] = False
+                    # Commit sync_comp -> state_sync_comp
                     if s.pending_sync_comp[tid]:
                         s.state_sync_comp[tid] = True
                         s.pending_sync_comp[tid] = False
+                    # Commit inv_sent (set by up_once_barrier when tlbi_inv sent)
+                    if s.pending_inv_sent[tid]:
+                        s.state_inv_sent[tid] = True
+                        s.pending_inv_sent[tid] = False
+                    # Commit complete (clear all state for this tid)
+                    if s.pending_complete[tid]:
+                        s.state_tlbi_in_flight[tid] = False
+                        s.state_inv_sent[tid] = False
+                        s.state_sync_comp[tid] = False
+                        s.pending_complete[tid] = False
 
         s.up_ff_commit_req = up_ff_commit_req
 
-        # --- Layer 2-4: @update_once — send tlbi_inv + handle sync_comp ---
+        # --- Layer 2-4: @update_once — send tlbi_inv + fire tlbi_complete ---
         # Reads state_* (committed by @update_ff), NOT pending_* directly.
+        # Writes ONLY to pending_* (R15 compliant — no state_ writes here).
         # This avoids a cross-component @update_once cycle: up_once_barrier
         # calls lsq.tlbi_inv (-> lsq.up_process), which calls
         # controller.lsq_tlbi_sync_comp (sets pending_sync_comp). Reading
@@ -114,13 +132,11 @@ class TlbiControllerCL(Component):
                 # Step 3: send tlbi_inv to LSQ when in_flight and not yet sent
                 if s.state_tlbi_in_flight[tid] and not s.state_inv_sent[tid]:
                     s.lsq_tlbi_inv(tid)
-                    s.state_inv_sent[tid] = True
-                # Step 4: sync_comp received -> signal tlbi_complete, clear state
+                    s.pending_inv_sent[tid] = True  # buffer for @update_ff
+                # Step 4: sync_comp received -> signal tlbi_complete, buffer clear
                 if s.state_inv_sent[tid] and s.state_sync_comp[tid]:
                     s.tlbi_complete(tid)
-                    s.state_tlbi_in_flight[tid] = False
-                    s.state_inv_sent[tid] = False
-                    s.state_sync_comp[tid] = False
+                    s.pending_complete[tid] = True  # buffer for @update_ff
 
         s.up_once_barrier = up_once_barrier
 

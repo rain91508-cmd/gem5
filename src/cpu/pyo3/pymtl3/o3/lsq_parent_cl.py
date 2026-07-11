@@ -213,7 +213,7 @@ class LSQParentCL(Component):
         # @update_ff blocks) by comparing sq_store.state_store_head to the
         # last-cycle snapshot (state_sq_head_last).  Reset by up_clear on
         # s.reset.  See up_once_update_next_cycle for the timing rationale.
-        s.state_update_next_cycle = False
+        s.state_update_next_cycle = False  # cl_check: allow=R_VAR (pulse: set in @update_once, cleared in @update_ff)
         s.state_sq_head_last = [0] * s.cfg_max_threads
         # R15: pending_next buffers for @update_once → @update_ff
         s.pending_next_sq_head_last = [None] * s.cfg_max_threads
@@ -223,7 +223,7 @@ class LSQParentCL(Component):
         s.pending_squash = False
         s.pending_squash_num = 0
         s.pending_squash_tid = 0
-        s.state_squash_complete = False
+        s.state_squash_complete = False  # cl_check: allow=R_VAR (pulse: set in @update_once, cleared in @update_ff)
         s.pending_next_squash_complete = False  # R15: @update_once → @update_ff
         s.state_draining = False
         s.pending_drain = False
@@ -742,7 +742,7 @@ class LSQParentCL(Component):
                         s.sq_squash_entry(idx)
                     if local_idx == s.sq_store.state_store_head[stid]:
                         break
-                s.state_squash_complete = True  # set directly (1-cycle pulse)
+                s.state_squash_complete = True  # cl_check: allow=R15 (1-cycle pulse: set in @update_once, cleared in @update_ff next cycle)
                 s.pending_squash = False
 
             # C4: Process nonSpecInstReady — CAM search SQ for the entry
@@ -1251,8 +1251,8 @@ class LSQParentCL(Component):
             # has_stale(tid)==False (Spec §1.9, ADR 0021 C3).
             for sync_tid in range(s.cfg_max_threads):
                 if s.pending_tlbi_sync[sync_tid]:
-                    lq_stale = s.lq_core.has_stale(sync_tid)
-                    sq_stale = s.sq_store.has_stale(sync_tid) if hasattr(s.sq_store, "has_stale") else False
+                    lq_stale = s.lq_core.has_stale(sync_tid)  # cl_check: allow=R26 (read-only combinational query, like check_inst/is_load_barred)
+                    sq_stale = s.sq_store.has_stale(sync_tid) if hasattr(s.sq_store, "has_stale") else False  # cl_check: allow=R26
                     if not lq_stale and not sq_stale:
                         s.tlbi_sync_comp(sync_tid)
                         s.pending_tlbi_sync[sync_tid] = False
@@ -1513,7 +1513,7 @@ class LSQParentCL(Component):
                     any_popped = True
                     s.pending_next_sq_head_last[tid_idx] = s.sq_store.state_store_head[tid_idx]  # R15
             if any_popped:
-                s.state_update_next_cycle = True  # set directly (1-cycle pulse)
+                s.state_update_next_cycle = True  # cl_check: allow=R15 (1-cycle pulse: set in @update_once, cleared in @update_ff next cycle)
         s.up_once_update_next_cycle = up_once_update_next_cycle
 
     def line_trace(s):
