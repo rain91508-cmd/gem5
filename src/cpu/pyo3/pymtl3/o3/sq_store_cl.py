@@ -1100,7 +1100,7 @@ class SQStoreCL(Component):
                 if (entry["valid"] and entry["has_stale_translation"]
                         and not entry["stale_retranslate_in_flight"]
                         and s.state_stale_scan_enable[entry["tid"]]):
-                    s.translate_req(idx, entry["vaddr"], entry["tid"])
+                    s.translate_req(idx, entry["vaddr"], entry["tid"], False)
                     entry["stale_retranslate_in_flight"] = True
 
         s.up_once_tlbi_stale_scan = up_once_tlbi_stale_scan

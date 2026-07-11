@@ -3991,7 +3991,10 @@ class TestEndToEndIntegration:
         dut.dcache_store_pa_req.method = lambda *a, **k: store_fired.append(a)
 
         PA = 0x2000
-        # LR load
+        # LR load: dispatch + execute + DTLB + D-Cache completion.
+        # Reservation is SET internally by LQ completion path (GAP-4A):
+        # dcache_resp → completed=True → set_reservation(PA, tid) fires
+        # via lq_core.set_reservation //= sq_store.set_reservation wire.
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4,
                                  is_lr=True)
         dut.sim_tick(); dut.sim_tick()
@@ -3999,11 +4002,12 @@ class TestEndToEndIntegration:
         dut.sim_tick()
         dut.translate_result(lq_idx, PA, 0, False, 0)
         dut.sim_tick(); dut.sim_tick()
-        # Set reservation (parent interface)
-        dut.sq_store.set_reservation(addr=PA, tid=0)
-        dut.sim_tick()
+        dut.sim_tick()  # up_once_load_translated → dcache_load_pa_req (mocked)
+        dut.dcache_resp(lq_idx, 0xBEEF, 0)  # D-Cache response completes LR load
+        dut.sim_tick()  # dcache_resp processed → reservation SET
+        dut.sim_tick()  # commit in @update_ff
         assert dut.sq_store.state_reservation_valid[0] is True, (
-            "LR should set reservation"
+            "LR load completion should SET reservation"
         )
 
         # SC store
@@ -4380,6 +4384,950 @@ class TestEndToEndIntegration:
         assert dut.state_lq_alloc[0] == 1, "T0: 1 LQ entry"
         assert dut.state_lq_alloc[1] == 1, "T1: 1 LQ entry"
         assert 10 in done_calls and 20 in done_calls, "Both loads completed"
+
+    # ------------------------------------------------------------------
+    # E2E: TLBI full flow (tlbi_inv → stale → re-translation → sync)
+    # ------------------------------------------------------------------
+    def test_e2e_tlbi_full_flow(self):
+        """TLBI invalidation marks in-flight load as stale, re-translates
+        via DTLB, re-executes via D-Cache, then fires tlbi_sync_comp.
+        Parent interfaces only: tlbi_inv, translate_result, dcache_resp,
+        tlbi_sync_comp (captured). Gray-box: inspects lq_core state for
+        assertions only."""
+        dut = make_lsq_parent()
+        sync_calls = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: None
+        dut.ro_inst_executed.method = lambda *a, **k: None
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dcache_load_pa_req.method = lambda *a, **k: None
+        dut.tlbi_sync_comp.method = lambda tid: sync_calls.append(tid)
+
+        PA_OLD = 0x1000
+        PA_NEW = 0x2000  # re-translation yields different PA
+
+        # Setup: dispatch + execute + translate load to in-flight state
+        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=0, inst_list_idx=0)
+        dut.sim_tick()  # insert + execute + DTLB req
+        dut.translate_result(lq_idx, PA_OLD, 0, False, 0)  # DTLB hit
+        dut.sim_tick()  # set_phys_addr buffered
+        dut.sim_tick()  # commit → up_once_load_translated → dcache_load_pa_req
+        # Load is now in-flight: eff_addr_valid=True, completed=False
+        assert dut.lq_core.state_lq[lq_idx]["eff_addr_valid"] is True
+        assert dut.lq_core.state_lq[lq_idx]["completed"] is False
+
+        # TLBI invalidation
+        dut.tlbi_inv(tid=0)
+        dut.sim_tick()  # parent forwards → LQ marks stale + scans → translate_req
+
+        # Verify entry marked stale
+        assert dut.lq_core.state_lq[lq_idx]["has_stale_translation"] is True, (
+            "LQ entry should be marked stale after tlbi_inv"
+        )
+        assert dut.lq_core.state_lq[lq_idx]["eff_addr_valid"] is False, (
+            "eff_addr_valid should be cleared by stale_mark"
+        )
+        # tlbi_sync_comp must NOT fire while entry is stale
+        assert len(sync_calls) == 0, (
+            f"tlbi_sync_comp must not fire while stale entries exist "
+            f"(sync_calls={sync_calls})"
+        )
+
+        # dtlb_probe fires dtlb_req (next cycle, mocked no-op)
+        dut.sim_tick()
+
+        # Test responds with re-translation (new PA)
+        dut.translate_result(lq_idx, PA_NEW, 0, False, 0)
+        dut.sim_tick()  # parent routes → set_phys_addr buffered
+        dut.sim_tick()  # commit → fsm='translated' → dcache_load_pa_req
+
+        # Verify new PA is set
+        assert dut.lq_core.state_lq[lq_idx]["phys_addr"] == PA_NEW, (
+            "phys_addr should be updated to new PA after re-translation"
+        )
+
+        # D-Cache response clears stale flag and completes load
+        dut.dcache_resp(lq_idx, 0xCAFE, 0)
+        dut.sim_tick()  # dcache_resp processed → completed=True, has_stale=False
+        # parent checks has_stale → both False → tlbi_sync_comp fires
+
+        # Verify completion and sync
+        assert dut.lq_core.state_lq[lq_idx]["completed"] is True
+        assert dut.lq_core.state_lq[lq_idx]["has_stale_translation"] is False, (
+            "has_stale_translation should be cleared after D-Cache response"
+        )
+        assert 0 in sync_calls, (
+            f"tlbi_sync_comp should fire for tid=0 after re-translation "
+            f"completes (sync_calls={sync_calls})"
+        )
+
+    # ------------------------------------------------------------------
+    # E2E: TLBI with no in-flight entries (immediate sync)
+    # ------------------------------------------------------------------
+    def test_e2e_tlbi_empty_immediate_sync(self):
+        """TLBI with no in-flight entries fires tlbi_sync_comp immediately
+        (both sub-blocks report has_stale=False)."""
+        dut = make_lsq_parent()
+        sync_calls = []
+        dut.tlbi_sync_comp.method = lambda tid: sync_calls.append(tid)
+
+        dut.tlbi_inv(tid=0)
+        dut.sim_tick()  # parent forwards → no entries to mark → sync fires
+        dut.sim_tick()  # extra tick for safety
+
+        assert 0 in sync_calls, (
+            f"tlbi_sync_comp should fire for tid=0 when no entries exist "
+            f"(sync_calls={sync_calls})"
+        )
+
+    # ------------------------------------------------------------------
+    # E2E: Snoop ReExec via parent snoop_inv
+    # ------------------------------------------------------------------
+    def test_e2e_snoop_reexec_via_parent(self):
+        """Snoop invalidation via parent snoop_inv re-issues in-flight load
+        with EXISTING PA (no DTLB re-trigger). Verifies the parent-level
+        snoop_inv CalleeIfcCL alias forwards to LQCoreCL.snoop_inv.
+        Parent interfaces only: snoop_inv, translate_result, dcache_resp,
+        dcache_load_pa_req (captured). Gray-box: inspects lq_core state
+        for assertions only."""
+        dut = make_lsq_parent()
+        pa_req_calls = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: None
+        dut.ro_inst_executed.method = lambda *a, **k: None
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dcache_load_pa_req.method = lambda *a, **k: pa_req_calls.append(a)
+        dut.tlbi_sync_comp.method = lambda tid: None
+
+        PA = 0x1000
+
+        # Setup: dispatch + execute + translate load to in-flight state
+        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=0, inst_list_idx=0)
+        dut.sim_tick()  # insert + execute + DTLB req
+        dut.translate_result(lq_idx, PA, 0, False, 0)  # DTLB hit
+        dut.sim_tick()  # set_phys_addr buffered
+        dut.sim_tick()  # commit → up_once_load_translated → dcache_load_pa_req
+        # Load is now in-flight: eff_addr_valid=True, completed=False
+        assert dut.lq_core.state_lq[lq_idx]["eff_addr_valid"] is True
+        assert dut.lq_core.state_lq[lq_idx]["completed"] is False
+        assert len(pa_req_calls) == 1, (
+            f"Initial dcache_load_pa_req should fire once "
+            f"(pa_req_calls={pa_req_calls})"
+        )
+
+        # Snoop invalidation via PARENT snoop_inv (not lq_core.snoop_inv)
+        dut.snoop_inv(addr=PA, is_resp=False)
+        dut.sim_tick()  # parent forwards → LQ snoop scan → re-issue
+
+        # Verify possible_load_violation set and dcache_load_pa_req re-fired
+        assert dut.lq_core.state_lq[lq_idx]["possible_load_violation"] is True, (
+            "possible_load_violation should be set after snoop hit"
+        )
+        assert len(pa_req_calls) == 2, (
+            f"dcache_load_pa_req should re-fire after snoop "
+            f"(pa_req_calls={pa_req_calls})"
+        )
+        # Re-issue uses EXISTING PA (no DTLB re-trigger)
+        re_args = pa_req_calls[1]
+        assert re_args[0] == PA, (
+            f"Re-issued dcache_load_pa_req should use existing PA={PA:#x} "
+            f"(got {re_args[0]:#x})"
+        )
+
+        # D-Cache response completes the load
+        dut.dcache_resp(lq_idx, 0xCAFE, 0)
+        dut.sim_tick()  # dcache_resp processed → completed=True
+
+        assert dut.lq_core.state_lq[lq_idx]["completed"] is True, (
+            "Load should complete after D-Cache response to snoop ReExec"
+        )
+
+    def test_e2e_snoop_lr_clears_reservation_via_parent(self):
+        """Snoop hit on an in-flight LR load clears LL/SC reservation via
+        the internal ll_sc_clear_reservation wire.  Two LR loads at the
+        same PA: load #1 completes (sets reservation), load #2 stays
+        in-flight; snoop hits load #2 → clears reservation.
+        Parent interfaces only: snoop_inv, translate_result, dcache_resp.
+        Gray-box: inspects lq_core/sq_store state for assertions only."""
+        dut = make_lsq_parent()
+        pa_req_calls = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: None
+        dut.ro_inst_executed.method = lambda *a, **k: None
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dcache_load_pa_req.method = lambda *a, **k: pa_req_calls.append(a)
+        dut.tlbi_sync_comp.method = lambda tid: None
+
+        PA = 0x1000
+
+        # LR load #1: will complete → sets reservation
+        lq1 = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4, is_lr=True)
+        dut.execute_load(lq1, vaddr=0x1000, tid=0, inst_list_idx=0)
+        dut.sim_tick()  # insert + execute + DTLB req
+        dut.translate_result(lq1, PA, 0, False, 0)
+        dut.sim_tick()  # set_phys_addr buffered
+        dut.sim_tick()  # up_once_load_translated → dcache_load_pa_req
+        dut.dcache_resp(lq1, 0xBEEF, 0)
+        dut.sim_tick()  # dcache_resp pushed to FIFO
+        dut.sim_tick()  # FIFO drained → completed=True, set_reservation fires
+        dut.sim_tick()  # SQStoreCL @update_ff commits reservation state
+        assert dut.lq_core.state_lq[lq1]["completed"] is True
+        assert dut.sq_store.state_reservation_valid[0] is True, (
+            "LR load #1 completion should set reservation"
+        )
+
+        # LR load #2 at same PA: stays in-flight (no dcache_resp yet)
+        lq2 = dut.insert_load(seqnum=2, tid=0, pc=0x100, mem_size=4, is_lr=True)
+        dut.execute_load(lq2, vaddr=0x1000, tid=0, inst_list_idx=0)
+        dut.sim_tick()  # insert + execute + DTLB req
+        dut.translate_result(lq2, PA, 0, False, 0)
+        dut.sim_tick()  # set_phys_addr buffered
+        dut.sim_tick()  # up_once_load_translated → dcache_load_pa_req
+        assert dut.lq_core.state_lq[lq2]["eff_addr_valid"] is True
+        assert dut.lq_core.state_lq[lq2]["completed"] is False
+
+        # Snoop via parent hits in-flight load #2 → clears reservation
+        dut.snoop_inv(addr=PA, is_resp=False)
+        dut.sim_tick()  # snoop scan → ll_sc_clear_reservation fires
+        dut.sim_tick()  # SQStoreCL @update_ff commits reservation clear
+
+        assert dut.sq_store.state_reservation_valid[0] is False, (
+            "LL/SC reservation should be cleared on snoop hit of in-flight "
+            "LR load"
+        )
+        assert dut.lq_core.state_lq[lq2]["possible_load_violation"] is True
+
+    # ------------------------------------------------------------------
+    # E2E: violation_ack full handshake (sticky+ack, ADR 0003)
+    # ------------------------------------------------------------------
+    def test_e2e_violation_ack_handshake_via_parent(self):
+        """Store-on-load violation detection → violation_signal (sticky) →
+        violation_ack clears sticky state. Uses translate_result BEFORE
+        STA so violation_check fires from up_once_store_translated.
+        Parent interfaces only: insert_load/store, execute_load,
+        translate_result, violation_signal (captured), violation_ack.
+        Gray-box: inspects lq_core state for assertions only."""
+        dut = make_lsq_parent()
+        viol_calls = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: None
+        dut.ro_inst_executed.method = lambda *a, **k: None
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dcache_load_pa_req.method = lambda *a, **k: None
+        dut.dcache_store_pa_req.method = lambda *a, **k: None
+        dut.dcache_store_pa_req.rdy = lambda: True
+        dut.tlbi_sync_comp.method = lambda tid: None
+        dut.violation_signal.method = lambda *a, **k: viol_calls.append(a)
+
+        PA = 0x1000
+
+        # Load: in-flight (eff_addr_valid=True, completed=False)
+        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=0, inst_list_idx=0)
+        dut.sim_tick()
+        dut.translate_result(lq_idx, PA, 0, False, 0)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.lq_core.state_lq[lq_idx]["eff_addr_valid"] is True
+        assert dut.lq_core.state_lq[lq_idx]["completed"] is False
+
+        # Store at overlapping PA — translate BEFORE STA so violation_check
+        # fires from up_once_store_translated (PA known before execute).
+        sq_idx = dut.insert_store(seqnum=2, tid=0, pc=0x200, mem_size=4)
+        dut.sim_tick()  # insert processed → fsm="idle"
+        sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
+        dut.translate_result(sq_tag, PA, 0, False, 0)
+        dut.sim_tick()  # set_phys_addr → fsm="translated", eff_addr_valid=True
+        dut.sim_tick()  # up_once_store_translated → violation_check fires
+        dut.sim_tick()  # LQ up_process processes → violation_signal fires
+        dut.sim_tick()  # @update_ff commits state_violation_valid=True
+
+        assert len(viol_calls) >= 1, (
+            f"violation_signal should fire on store-on-load overlap "
+            f"(viol_calls={viol_calls})"
+        )
+        assert dut.lq_core.state_violation_valid[0] is True, (
+            "state_violation_valid should be sticky True after violation"
+        )
+
+        # Ack clears sticky
+        dut.violation_ack(tid=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.lq_core.state_violation_valid[0] is False, (
+            "state_violation_valid should be cleared after violation_ack"
+        )
+
+    # ------------------------------------------------------------------
+    # E2E: commit_loads in E2E flow
+    # ------------------------------------------------------------------
+    def test_e2e_commit_loads_via_parent(self):
+        """commit_loads via parent pops completed LQ head entries.
+        Parent interfaces only: insert_load, execute_load,
+        translate_result, dcache_resp, commit_loads. Gray-box: inspects
+        lq_core state_lq_count for assertions only."""
+        dut = make_lsq_parent()
+        dut.fu_or_lsq_done_idx.method = lambda idx: None
+        dut.ro_inst_executed.method = lambda *a, **k: None
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dcache_load_pa_req.method = lambda *a, **k: None
+        dut.tlbi_sync_comp.method = lambda tid: None
+
+        PA = 0x1000
+        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
+        dut.execute_load(lq_idx, vaddr=0x1000, tid=0, inst_list_idx=0)
+        dut.sim_tick()
+        dut.translate_result(lq_idx, PA, 0, False, 0)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.dcache_resp(lq_idx, 0xCAFE, 0)
+        dut.sim_tick()
+        assert dut.lq_core.state_lq[lq_idx]["completed"] is True
+        assert dut.lq_core.state_lq_count[0] == 1, (
+            "LQ count should be 1 before commit_loads"
+        )
+
+        dut.commit_loads(tid=0, youngest_seqnum=1)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.lq_core.state_lq_count[0] == 0, (
+            "LQ count should be 0 after commit_loads"
+        )
+
+    # ------------------------------------------------------------------
+    # E2E: ic_drain in E2E flow
+    # ------------------------------------------------------------------
+    def test_e2e_ic_drain_via_parent(self):
+        """ic_drain via parent sets state_draining=True. drain_done is
+        computed from LQ+SQ counts. Parent interfaces only: insert_load,
+        ic_drain. Gray-box: inspects parent state_draining/state_drain_done
+        for assertions only."""
+        dut = make_lsq_parent()
+        dut.fu_or_lsq_done_idx.method = lambda idx: None
+        dut.ro_inst_executed.method = lambda *a, **k: None
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dcache_load_pa_req.method = lambda *a, **k: None
+        dut.tlbi_sync_comp.method = lambda tid: None
+
+        # With no entries, drain_done should be True
+        assert dut.state_drain_done is True, (
+            "drain_done should be True with empty LSQ"
+        )
+
+        # Insert a load → drain_done becomes False.
+        # Multi-tick insert flow (parent CalleeIfcCL → LQCoreCL pending →
+        # LQCoreCL up_process → LQCoreCL up_clear commits state_lq_count):
+        #   tick 1: parent up_process forwards insert to LQCoreCL pending
+        #   tick 2: LQCoreCL up_process sets pending_insert_processed
+        #   tick 3: LQCoreCL up_clear commits state_lq_count=1 → parent
+        #           up_clear sees count>0 → state_drain_done=False
+        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.state_drain_done is False, (
+            "drain_done should be False with pending LQ entry"
+        )
+
+        # ic_drain sets state_draining=True
+        dut.ic_drain(tid=0)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.state_draining is True, (
+            "state_draining should be True after ic_drain"
+        )
+
+    # ------------------------------------------------------------------
+    # E2E: Zero-size store (skips D-Cache entirely)
+    # ------------------------------------------------------------------
+    def test_e2e_zero_size_store_via_parent(self):
+        """Zero-size store (mem_size=0) skips D-Cache send and completes
+        immediately at commit_stores time. Parent interfaces only:
+        insert_store, execute_store_addr, execute_store_data,
+        translate_result, commit_stores, dcache_store_pa_req (captured).
+        Gray-box: inspects sq_store state for assertions only."""
+        dut = make_lsq_parent()
+        store_reqs = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: None
+        dut.ro_inst_executed.method = lambda *a, **k: None
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dcache_load_pa_req.method = lambda *a, **k: None
+        dut.dcache_store_pa_req.method = lambda *a, **k: store_reqs.append(a)
+        dut.dcache_store_pa_req.rdy = lambda: True
+        dut.tlbi_sync_comp.method = lambda tid: None
+
+        sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x100, mem_size=0)
+        dut.execute_store_addr(sq_idx, vaddr=0x1000, tid=0)
+        dut.execute_store_data(sq_idx, data=0, tid=0)
+        dut.sim_tick()
+        sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
+        dut.translate_result(sq_tag, 0x1000, 0, False, 0)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.sq_store.state_sq[sq_idx]["fsm"] in ("executed", "waiting_data")
+
+        # Commit the store — zero-size should complete without D-Cache
+        dut.commit_stores(tid=0, youngest_seqnum=1)
+        dut.sim_tick()
+        dut.sim_tick()
+        assert dut.sq_store.state_sq[sq_idx]["completed"] is True, (
+            "Zero-size store should complete immediately at commit"
+        )
+        assert len(store_reqs) == 0, (
+            f"Zero-size store must NOT send D-Cache request "
+            f"(store_reqs={store_reqs})"
+        )
+
+    # ------------------------------------------------------------------
+    # E2E: FENCE full barrier (rw,rw) — both LQ+SQ entries
+    # ------------------------------------------------------------------
+    def test_e2e_fence_full_barrier_via_parent(self):
+        """FENCE allocates both LQ (is_fence_load) and SQ (is_fence_store)
+        entries with the same seqnum. is_load_barred / is_store_barred
+        return True for younger ops while fence entries are un-completed.
+        fence_complete(seqnum) marks both entries completed=True, unblocking
+        younger ops. Parent interfaces only: insert_load(is_fence_load=True),
+        insert_store(is_fence_store=True), fence_complete, is_load_barred,
+        is_store_barred (plain methods)."""
+        dut = make_lsq_parent()
+        dut.fu_or_lsq_done_idx.method = lambda idx: None
+        dut.ro_inst_executed.method = lambda *a, **k: None
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dcache_load_pa_req.method = lambda *a, **k: None
+        dut.dcache_store_pa_req.method = lambda *a, **k: None
+        dut.dcache_store_pa_req.rdy = lambda: True
+        dut.tlbi_sync_comp.method = lambda tid: None
+
+        FENCE_SEQ = 10
+
+        # FENCE: both LQ + SQ fence entries
+        dut.insert_load(seqnum=FENCE_SEQ, tid=0, pc=0, mem_size=0,
+                        is_fence_load=True)
+        dut.insert_store(seqnum=FENCE_SEQ, tid=0, pc=0, mem_size=0,
+                         is_fence_store=True)
+        dut.sim_tick()
+        dut.sim_tick()
+
+        # Younger ops (seqnum > FENCE_SEQ) should be barred
+        assert dut.is_load_barred(FENCE_SEQ + 1) is True, (
+            "is_load_barred should be True while fence entry un-completed"
+        )
+        assert dut.is_store_barred(FENCE_SEQ + 1) is True, (
+            "is_store_barred should be True while fence entry un-completed"
+        )
+
+        # fence_complete marks both entries completed → unblocks
+        dut.fence_complete(seqnum=FENCE_SEQ)
+        dut.sim_tick()
+        dut.sim_tick()
+
+        assert dut.is_load_barred(FENCE_SEQ + 1) is False, (
+            "is_load_barred should be False after fence_complete"
+        )
+        assert dut.is_store_barred(FENCE_SEQ + 1) is False, (
+            "is_store_barred should be False after fence_complete"
+        )
+
+    # ------------------------------------------------------------------
+    # E2E: CBO-as-store (cache maintenance, ADR 0018)
+    # ------------------------------------------------------------------
+    def test_e2e_cbo_as_store_via_parent(self):
+        """CBO.FLUSH (cbo_type=2) allocates an SQ entry with
+        cache_maintenance=True. At commit-writeback, dcache_store_pa_req
+        carries cbo_type=2 so the D-Cache can distinguish CLEAN/FLUSH/ZERO.
+        CBOs are excluded from forwarding CAM and violation scan.
+        Parent interfaces only: insert_store(cache_maintenance=True,
+        cbo_type=2), execute_store_addr, execute_store_data,
+        translate_result, commit_stores, dcache_store_pa_req (captured),
+        dcache_resp (store ack). Gray-box: inspects sq_store state for
+        assertions only."""
+        dut = make_lsq_parent()
+        store_reqs = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: None
+        dut.ro_inst_executed.method = lambda *a, **k: None
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dcache_load_pa_req.method = lambda *a, **k: None
+        dut.dcache_store_pa_req.method = lambda *a, **k: store_reqs.append(a)
+        dut.dcache_store_pa_req.rdy = lambda: True
+        dut.tlbi_sync_comp.method = lambda tid: None
+
+        PA = 0x4000
+        # CBO.FLUSH: cbo_type=2, cache_maintenance=True
+        sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x100, mem_size=4,
+                                  cache_maintenance=True, cbo_type=2)
+        dut.sim_tick(); dut.sim_tick()
+        # Confirm CBO flags set at insert (dispatch) time
+        assert dut.sq_store.state_sq[sq_idx]["cache_maintenance"] is True
+        assert dut.sq_store.state_sq[sq_idx]["cbo_type"] == 2
+
+        dut.execute_store_addr(sq_idx, vaddr=PA, tid=0)
+        dut.execute_store_data(sq_idx, data=0, tid=0)
+        dut.sim_tick()
+        sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
+        dut.translate_result(sq_tag, PA, 0, False, 0)
+        dut.sim_tick(); dut.sim_tick()  # fsm='executed'
+        dut.commit_stores(tid=0, youngest_seqnum=1)
+        dut.sim_tick(); dut.sim_tick()  # commit + canWB
+        dut.sim_tick()  # writeback: dcache_store_pa_req fires
+
+        assert len(store_reqs) >= 1, (
+            f"CBO.FLUSH should issue D-Cache write (store_reqs={store_reqs})"
+        )
+        # dcache_store_pa_req(paddr, size, data, cbo_type, tag)
+        # cbo_type is the 4th positional arg (index 3)
+        assert store_reqs[0][3] == 2, (
+            f"CBO.FLUSH must carry cbo_type=2 in D-Cache request "
+            f"(got {store_reqs[0]})"
+        )
+        assert store_reqs[0][0] == PA, (
+            f"CBO.FLUSH D-Cache request PA mismatch (got {store_reqs[0][0]})"
+        )
+
+        # D-Cache ack completes the CBO store.
+        # Note: completed=True at tick 1 after ack; by tick 2 the SQ head
+        # advances and the entry is popped/reset (entry reuse).  Capture
+        # done_calls to verify completion was signaled to the parent.
+        done_calls = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
+        dut.dcache_resp(sq_tag, 0, 0)
+        dut.sim_tick()  # store_complete → completed=True
+        assert dut.sq_store.state_sq[sq_idx]["completed"] is True, (
+            "CBO store should complete after D-Cache ack"
+        )
+
+    # ------------------------------------------------------------------
+    # E2E: Load-on-load violation — TSO force-squash (RVWMO, Spec §3.7)
+    # ------------------------------------------------------------------
+    def test_e2e_load_on_load_violation_tso_force_squash_via_parent(self):
+        """Snoop invalidation hits one in-flight load (Load A). TSO
+        force-squash requires ALL younger same-tid loads to be re-issued
+        even if their PA does NOT overlap the snooped cache block
+        (preserve TSO memory ordering — Spec §3.7, project_memory mandate).
+
+        Setup: Load A (seqnum=1, PA=0x1000) + Load B (seqnum=2, PA=0x2000),
+        both in-flight (translated, not yet completed). Snoop hits 0x1000.
+        Both A and B are re-issued with their EXISTING PAs (no DTLB
+        re-trigger). possible_load_violation set on both.
+
+        Parent interfaces only: insert_load, execute_load, translate_result,
+        snoop_inv, dcache_load_pa_req (captured). Gray-box: inspects
+        lq_core state for assertions only."""
+        dut = make_lsq_parent()
+        pa_req_calls = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: None
+        dut.ro_inst_executed.method = lambda *a, **k: None
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dcache_load_pa_req.method = lambda *a, **k: pa_req_calls.append(a)
+        dut.tlbi_sync_comp.method = lambda tid: None
+
+        PA_A = 0x1000  # Load A — will be snoop-hit
+        PA_B = 0x2000  # Load B — younger, same tid, NO PA overlap
+
+        # Load A: dispatch + execute + translate (in-flight, not completed)
+        lq_a = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
+        dut.execute_load(lq_a, vaddr=PA_A, tid=0, inst_list_idx=0)
+        dut.sim_tick()
+        dut.translate_result(lq_a, PA_A, 0, False, 0)
+        dut.sim_tick(); dut.sim_tick()
+        # dcache_load_pa_req fired for A (initial issue)
+        pa_req_calls.clear()
+
+        # Load B: dispatch + execute + translate (in-flight, not completed)
+        lq_b = dut.insert_load(seqnum=2, tid=0, pc=0x200, mem_size=4)
+        dut.execute_load(lq_b, vaddr=PA_B, tid=0, inst_list_idx=1)
+        dut.sim_tick()
+        dut.translate_result(lq_b, PA_B, 0, False, 0)
+        dut.sim_tick(); dut.sim_tick()
+        # dcache_load_pa_req fired for B (initial issue)
+        pa_req_calls.clear()
+
+        # Verify both loads are in-flight (not completed)
+        assert dut.lq_core.state_lq[lq_a]["completed"] is False
+        assert dut.lq_core.state_lq[lq_b]["completed"] is False
+        assert dut.lq_core.state_lq[lq_a]["eff_addr_valid"] is True
+        assert dut.lq_core.state_lq[lq_b]["eff_addr_valid"] is True
+
+        # Snoop hits PA_A's cache block — TSO force-squash should re-issue
+        # BOTH loads (A: direct hit, B: force-squash, same tid, younger).
+        dut.snoop_inv(addr=PA_A, is_resp=False)
+        dut.sim_tick()
+
+        # Both loads re-issued with EXISTING PAs (no DTLB re-trigger)
+        assert len(pa_req_calls) == 2, (
+            f"TSO force-squash should re-issue BOTH loads "
+            f"(got {len(pa_req_calls)} reqs: {pa_req_calls})"
+        )
+        reissue_pas = sorted([pa_req_calls[0][0], pa_req_calls[1][0]])
+        assert reissue_pas == [PA_A, PA_B], (
+            f"Both PAs should be re-issued with existing addrs "
+            f"(got {reissue_pas})"
+        )
+        # possible_load_violation set on both
+        assert dut.lq_core.state_lq[lq_a]["possible_load_violation"] is True
+        assert dut.lq_core.state_lq[lq_b]["possible_load_violation"] is True
+
+    # ------------------------------------------------------------------
+    # E2E: Split/unaligned load — page-crossing (ADR 0005, ADR 0021 C10)
+    # ------------------------------------------------------------------
+    def test_e2e_split_load_via_parent(self):
+        """Split load crosses a 4KB page boundary. Parent detects the split
+        at execute_load time, issues TWO translate_req (frag0 + frag1).
+        Two translate_result calls merge translations, then
+        up_once_load_translated issues TWO dcache_load_pa_req. Two
+        dcache_resp calls (frag0 + frag1) merge data:
+            data = frag0_data | (frag1_data << (frag0_size*8))
+
+        Setup: vaddr=0x0FFE, size=4 → frag0=2 bytes at 0x0FFE,
+        frag1=2 bytes at 0x1000.
+
+        Parent interfaces only: insert_load, execute_load,
+        translate_result (x2), dcache_resp (x2), dcache_load_pa_req
+        (captured), lsq_execute_resp (captured). Gray-box: inspects
+        lq_core state for assertions only."""
+        dut = make_lsq_parent()
+        pa_req_calls = []
+        resp_calls = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: None
+        dut.ro_inst_executed.method = lambda *a, **k: None
+        dut.lsq_execute_resp.method = lambda *a, **k: resp_calls.append(a)
+        dut.dcache_load_pa_req.method = lambda *a, **k: pa_req_calls.append(a)
+        dut.tlbi_sync_comp.method = lambda tid: None
+
+        N = dut.cfg_tag_n  # tag bit width for idx
+        # vaddr=0x0FFE, size=4 → crosses 4KB boundary at 0x1000
+        # frag0: 2 bytes at 0x0FFE (PA=0x0FFE)
+        # frag1: 2 bytes at 0x1000 (PA=0x1000)
+        VADDR = 0x0FFE
+        SIZE = 4
+        FRAG0_PA = 0x0FFE
+        FRAG1_PA = 0x1000
+        FRAG0_SIZE = 2  # 0x1000 - 0x0FFE
+        FRAG1_SIZE = 2  # 4 - 2
+
+        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=SIZE)
+        dut.sim_tick(); dut.sim_tick()  # insert processed
+        dut.execute_load(lq_idx, vaddr=VADDR, tid=0, inst_list_idx=0)
+        dut.sim_tick()  # execute_load processed → split detected, 2 translate_req
+
+        # Verify split detected
+        assert dut.lq_core.state_lq[lq_idx]["split"] is not None, (
+            "Split should be detected for page-crossing load"
+        )
+        sp = dut.lq_core.state_lq[lq_idx]["split"]
+        assert sp["frag0_size"] == FRAG0_SIZE
+        assert sp["frag1_size"] == FRAG1_SIZE
+
+        # Provide BOTH fragment translations.  translate_result buffers to
+        # a single pending slot, so each call needs its own sim_tick to be
+        # processed before the next is queued.
+        frag0_tag = lq_idx  # is_sq=0, is_frag1=0
+        frag1_tag = (1 << N) | lq_idx  # is_sq=0, is_frag1=1
+        dut.translate_result(frag0_tag, FRAG0_PA, 0, False, 0)
+        dut.sim_tick()  # process frag0 translation
+        dut.translate_result(frag1_tag, FRAG1_PA, 0, False, 0)
+        dut.sim_tick()  # process frag1 translation → merge → set_phys_addr
+        dut.sim_tick()  # fsm="translated" → up_once_load_translated → 2 dcache_load_pa_req
+
+        # Verify TWO D-Cache requests issued (frag0 + frag1)
+        assert len(pa_req_calls) == 2, (
+            f"Split load should issue 2 D-Cache requests "
+            f"(got {len(pa_req_calls)}): {pa_req_calls}"
+        )
+        req_pas = sorted([pa_req_calls[0][0], pa_req_calls[1][0]])
+        assert req_pas == [FRAG0_PA, FRAG1_PA], (
+            f"D-Cache request PAs should be [{FRAG0_PA}, {FRAG1_PA}] "
+            f"(got {req_pas})"
+        )
+
+        # Provide BOTH fragment D-Cache responses.  dcache_resp buffers to
+        # a single pending slot + FIFO (depth=1), so each call needs its
+        # own sim_tick to be pushed and drained before the next is queued.
+        # frag0_data=0xBEEF (2 bytes), frag1_data=0xCAFE (2 bytes)
+        # merged = 0xBEEF | (0xCAFE << 16) = 0xCAFEBEEF
+        FRAG0_DATA = 0xBEEF
+        FRAG1_DATA = 0xCAFE
+        EXPECTED_MERGED = FRAG0_DATA | (FRAG1_DATA << (FRAG0_SIZE * 8))
+        dut.dcache_resp(frag0_tag, FRAG0_DATA, 0)
+        dut.sim_tick()  # frag0 resp pushed to FIFO
+        dut.sim_tick()  # frag0 resp drained → frag0_received=True
+        dut.dcache_resp(frag1_tag, FRAG1_DATA, 0)
+        dut.sim_tick()  # frag1 resp pushed to FIFO
+        dut.sim_tick()  # frag1 resp drained → merge → completed=True
+
+        assert dut.lq_core.state_lq[lq_idx]["completed"] is True, (
+            "Split load should complete after both fragment responses"
+        )
+        assert dut.lq_core.state_lq[lq_idx]["data"] == EXPECTED_MERGED, (
+            f"Merged data mismatch: got "
+            f"0x{dut.lq_core.state_lq[lq_idx]['data']:X}, "
+            f"expected 0x{EXPECTED_MERGED:X}"
+        )
+        # lsq_execute_resp should fire with merged data
+        assert len(resp_calls) >= 1, (
+            f"lsq_execute_resp should fire with merged data"
+        )
+        assert resp_calls[0][1] == EXPECTED_MERGED, (
+            f"lsq_execute_resp merged data mismatch: "
+            f"got 0x{resp_calls[0][1]:X}, expected 0x{EXPECTED_MERGED:X}"
+        )
+
+    # ------------------------------------------------------------------
+    # E2E: Split/unaligned store — page-crossing (ADR 0005, ADR 0021 C10)
+    # ------------------------------------------------------------------
+    def test_e2e_split_store_via_parent(self):
+        """Split store crosses a 4KB page boundary. Parent detects the
+        split at execute_store_addr (STA) time, issues TWO translate_req.
+        Two translate_result calls merge translations. At commit-writeback,
+        up_once_writeback_stores issues TWO dcache_store_pa_req (frag0 +
+        frag1). Two dcache_resp acks (frag0 + frag1) are required:
+        completed=True only when BOTH acks arrive.
+
+        Setup: vaddr=0x0FFE, size=4 → frag0=2 bytes at 0x0FFE,
+        frag1=2 bytes at 0x1000.
+
+        Parent interfaces only: insert_store, execute_store_addr (STA),
+        execute_store_data (STD), translate_result (x2), commit_stores,
+        dcache_store_pa_req (captured), dcache_resp (x2 acks).
+        Gray-box: inspects sq_store state for assertions only."""
+        dut = make_lsq_parent()
+        store_reqs = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: None
+        dut.ro_inst_executed.method = lambda *a, **k: None
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dcache_load_pa_req.method = lambda *a, **k: None
+        dut.dcache_store_pa_req.method = lambda *a, **k: store_reqs.append(a)
+        dut.dcache_store_pa_req.rdy = lambda: True
+        dut.tlbi_sync_comp.method = lambda tid: None
+
+        N = dut.cfg_tag_n
+        VADDR = 0x0FFE
+        SIZE = 4
+        FRAG0_PA = 0x0FFE
+        FRAG1_PA = 0x1000
+
+        sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x100, mem_size=SIZE)
+        dut.sim_tick(); dut.sim_tick()  # insert processed
+        dut.execute_store_addr(sq_idx, vaddr=VADDR, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEADBEEF, tid=0)
+        dut.sim_tick()  # STA+STD processed → split detected, 2 translate_req
+
+        # Verify split detected
+        assert dut.sq_store.state_sq[sq_idx]["split"] is not None, (
+            "Split should be detected for page-crossing store"
+        )
+
+        # Provide BOTH fragment translations (interleaved with sim_ticks —
+        # translate_result uses a single pending slot).
+        frag0_tag = (1 << (N + 1)) | sq_idx  # is_sq=1, is_frag1=0
+        frag1_tag = frag0_tag | (1 << N)      # is_sq=1, is_frag1=1
+        dut.translate_result(frag0_tag, FRAG0_PA, 0, False, 0)
+        dut.sim_tick()  # process frag0 translation
+        dut.translate_result(frag1_tag, FRAG1_PA, 0, False, 0)
+        dut.sim_tick(); dut.sim_tick()  # merge → set_phys_addr → fsm="executed"
+
+        # Commit + writeback
+        dut.commit_stores(tid=0, youngest_seqnum=1)
+        dut.sim_tick(); dut.sim_tick()  # commit + canWB
+        dut.sim_tick()  # writeback: 2 dcache_store_pa_req (frag0 + frag1)
+
+        # Verify TWO D-Cache requests issued
+        assert len(store_reqs) == 2, (
+            f"Split store should issue 2 D-Cache requests "
+            f"(got {len(store_reqs)}): {store_reqs}"
+        )
+        req_pas = sorted([store_reqs[0][0], store_reqs[1][0]])
+        assert req_pas == [FRAG0_PA, FRAG1_PA], (
+            f"D-Cache request PAs should be [{FRAG0_PA}, {FRAG1_PA}] "
+            f"(got {req_pas})"
+        )
+
+        # Send frag0 ack — completed should still be False (need BOTH acks)
+        dut.dcache_resp(frag0_tag, 0, 0)
+        dut.sim_tick()
+        assert dut.sq_store.state_sq[sq_idx]["completed"] is False, (
+            "Split store should NOT complete after only frag0 ack"
+        )
+
+        # Send frag1 ack — now completed=True (both acks received)
+        dut.dcache_resp(frag1_tag, 0, 0)
+        dut.sim_tick()
+        assert dut.sq_store.state_sq[sq_idx]["completed"] is True, (
+            "Split store should complete after BOTH fragment acks"
+        )
+
+    # ------------------------------------------------------------------
+    # E2E: VIPT speculative L1 load (ADR 0015 — parallel DTLB + L1 probe)
+    # ------------------------------------------------------------------
+    def test_e2e_vipt_speculative_l1_load_via_parent(self):
+        """VIPT speculative L1 load: translate_req triggers BOTH dtlb_req
+        AND dcache_va_probe_req IN PARALLEL (same cycle). DTLB hit →
+        dcache_va_probe_pa fires (PA for L1 tag comparison). L1 probe
+        response → translate_result fires with l1_hit/l1_data. Parent
+        forwards to set_phys_addr → load proceeds via dcache_load_pa_req.
+
+        Verifies the parallel DTLB + L1 probe mechanism (ADR 0015).
+        Parent interfaces only: insert_load, execute_load, dtlb_resp,
+        dcache_va_probe_resp, dtlb_req (captured), dcache_va_probe_req
+        (captured), dcache_va_probe_pa (captured), dcache_load_pa_req
+        (captured), dcache_resp. Gray-box: inspects lq_core state."""
+        dut = make_lsq_parent()
+        dtlb_reqs = []
+        va_probe_reqs = []
+        va_probe_pas = []
+        pa_req_calls = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: None
+        dut.ro_inst_executed.method = lambda *a, **k: None
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dtlb_req.method = lambda *a, **k: dtlb_reqs.append(a)
+        dut.dcache_va_probe_req.method = lambda *a, **k: va_probe_reqs.append(a)
+        dut.dcache_va_probe_pa.method = lambda *a, **k: va_probe_pas.append(a)
+        dut.dcache_load_pa_req.method = lambda *a, **k: pa_req_calls.append(a)
+        dut.tlbi_sync_comp.method = lambda tid: None
+
+        PA = 0x2000
+        VADDR = 0x2000
+
+        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
+        dut.sim_tick(); dut.sim_tick()  # insert processed
+        dut.execute_load(lq_idx, vaddr=VADDR, tid=0, inst_list_idx=0)
+        dut.sim_tick()  # execute_load → translate_req → DTLBProbeCL
+
+        # DTLBProbeCL up_process: send dtlb_req AND dcache_va_probe_req
+        # IN PARALLEL (same cycle — ADR 0015).
+        dut.sim_tick()
+        assert len(dtlb_reqs) == 1, (
+            f"dtlb_req should fire once (got {len(dtlb_reqs)})"
+        )
+        assert len(va_probe_reqs) == 1, (
+            f"dcache_va_probe_req should fire once in PARALLEL with dtlb_req "
+            f"(got {len(va_probe_reqs)})"
+        )
+        # Both should use the same tag (= lq_idx for non-split LQ)
+        assert dtlb_reqs[0][0] == lq_idx, (
+            f"dtlb_req tag mismatch: got {dtlb_reqs[0][0]}, expected {lq_idx}"
+        )
+        assert va_probe_reqs[0][0] == lq_idx, (
+            f"dcache_va_probe_req tag mismatch: "
+            f"got {va_probe_reqs[0][0]}, expected {lq_idx}"
+        )
+        assert dtlb_reqs[0][1] == VADDR, (
+            f"dtlb_req vaddr mismatch: got {dtlb_reqs[0][1]}"
+        )
+
+        # DTLB hit → dtlb_resp(tag, paddr, fault=0, miss=False)
+        dut.dtlb_resp(lq_idx, PA, 0, False)
+        dut.sim_tick()
+        # DTLBProbeCL processes dtlb_resp → fires dcache_va_probe_pa (PA for tag comparison)
+        assert len(va_probe_pas) == 1, (
+            f"dcache_va_probe_pa should fire after DTLB hit "
+            f"(got {len(va_probe_pas)})"
+        )
+        assert va_probe_pas[0][1] == PA, (
+            f"dcache_va_probe_pa PA mismatch: "
+            f"got {va_probe_pas[0][1]}, expected {PA}"
+        )
+
+        # L1 probe response (hit) → dcache_va_probe_resp(tag, hit=True, data)
+        dut.dcache_va_probe_resp(lq_idx, True, 0xBEEF)
+        dut.sim_tick()
+        # DTLBProbeCL fires translate_result(tag, paddr, fault, l1_hit, l1_data)
+        # Parent processes → set_phys_addr → fsm="translated"
+        dut.sim_tick(); dut.sim_tick()  # up_once_load_translated → dcache_load_pa_req
+
+        # Load should proceed via dcache_load_pa_req (normal path —
+        # the l1_hit shortcut is not fully wired through the parent yet,
+        # but the VIPT parallel probe mechanism is verified above).
+        assert len(pa_req_calls) >= 1, (
+            f"dcache_load_pa_req should fire after translate_result "
+            f"(got {len(pa_req_calls)})"
+        )
+        assert pa_req_calls[0][0] == PA, (
+            f"dcache_load_pa_req PA mismatch: got {pa_req_calls[0][0]}"
+        )
+
+        # Complete the load via dcache_resp
+        dut.dcache_resp(lq_idx, 0xCAFE, 0)
+        dut.sim_tick(); dut.sim_tick()
+        assert dut.lq_core.state_lq[lq_idx]["completed"] is True, (
+            "Load should complete after D-Cache response"
+        )
+
+    # ------------------------------------------------------------------
+    # E2E: Split store non-forwardable (ADR 0021 C10, project_memory)
+    # ------------------------------------------------------------------
+    def test_e2e_split_store_non_forwardable_via_parent(self):
+        """Split stores are non-forwardable: forward_query must skip SQ
+        entries with split is not None (ADR 0021 C10, project_memory
+        mandate). A load at the same PA as a split store must NOT get
+        forwarded data — it goes to D-Cache instead.
+
+        Setup: split store at vaddr=0x0FFE (crosses 4KB boundary),
+        then a load at PA=0x0FFE (same PA as frag0). forward_query
+        skips the split store → dcache_load_pa_req fires for the load.
+
+        Parent interfaces only: insert_store, execute_store_addr/data,
+        translate_result (x2 for split store), insert_load, execute_load,
+        translate_result (for load), dcache_load_pa_req (captured).
+        Gray-box: inspects sq_store/lq_core state for assertions only."""
+        dut = make_lsq_parent()
+        pa_req_calls = []
+        dut.fu_or_lsq_done_idx.method = lambda idx: None
+        dut.ro_inst_executed.method = lambda *a, **k: None
+        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.dcache_load_pa_req.method = lambda *a, **k: pa_req_calls.append(a)
+        dut.dcache_store_pa_req.method = lambda *a, **k: None
+        dut.tlbi_sync_comp.method = lambda tid: None
+
+        N = dut.cfg_tag_n
+        VADDR_STORE = 0x0FFE  # crosses 4KB boundary
+        SIZE = 4
+        FRAG0_PA = 0x0FFE
+        FRAG1_PA = 0x1000
+
+        # Split store: insert + STA + STD + translate (both frags)
+        sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0x100, mem_size=SIZE)
+        dut.sim_tick(); dut.sim_tick()
+        dut.execute_store_addr(sq_idx, vaddr=VADDR_STORE, tid=0)
+        dut.execute_store_data(sq_idx, data=0xDEADBEEF, tid=0)
+        dut.sim_tick()  # split detected, 2 translate_req
+        frag0_tag = (1 << (N + 1)) | sq_idx
+        frag1_tag = frag0_tag | (1 << N)
+        dut.translate_result(frag0_tag, FRAG0_PA, 0, False, 0)
+        dut.sim_tick()
+        dut.translate_result(frag1_tag, FRAG1_PA, 0, False, 0)
+        dut.sim_tick(); dut.sim_tick()  # merge → fsm="executed"
+
+        # Verify split store is in executed state with split is not None
+        assert dut.sq_store.state_sq[sq_idx]["split"] is not None, (
+            "Split store should have split field set"
+        )
+        assert dut.sq_store.state_sq[sq_idx]["fsm"] == "executed", (
+            f"Split store should be in 'executed' state, "
+            f"got {dut.sq_store.state_sq[sq_idx]['fsm']!r}"
+        )
+
+        # Load at PA=FRAG1_PA (0x1000) — same PA as the split store's
+        # frag1, but the load itself does NOT cross the page boundary
+        # (vaddr=0x1000, size=4 → 0x1000+4=0x1004 ≤ 0x2000, no crossing).
+        # forward_query should SKIP the split store (non-forwardable) →
+        # load goes to D-Cache.
+        LOAD_PA = FRAG1_PA  # 0x1000
+        pa_req_calls.clear()
+        lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0x200, mem_size=4)
+        dut.sim_tick(); dut.sim_tick()
+        dut.execute_load(lq_idx, vaddr=LOAD_PA, tid=0, inst_list_idx=0)
+        dut.sim_tick()
+        dut.translate_result(lq_idx, LOAD_PA, 0, False, 0)
+        dut.sim_tick(); dut.sim_tick()
+        dut.sim_tick()  # up_once_load_translated → forward_query + dcache_load_pa_req
+
+        # dcache_load_pa_req should fire (forward_query skipped split store)
+        assert len(pa_req_calls) >= 1, (
+            f"Load should go to D-Cache (split store non-forwardable) — "
+            f"dcache_load_pa_req should fire (got {len(pa_req_calls)})"
+        )
+        assert pa_req_calls[0][0] == LOAD_PA, (
+            f"dcache_load_pa_req PA should be {LOAD_PA} "
+            f"(got {pa_req_calls[0][0]})"
+        )
 
     # ==================================================================
     # ADR 0027: STA/STD Store Decomposition Tests

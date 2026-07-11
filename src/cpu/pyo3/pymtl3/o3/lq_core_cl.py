@@ -933,7 +933,7 @@ class LQCoreCL(Component):
                 if not entry["has_stale_translation"]:
                     continue
                 # Eager re-translation: re-issue DTLB with stored vaddr.
-                s.translate_req(idx, entry["vaddr"], entry["tid"])
+                s.translate_req(idx, entry["vaddr"], entry["tid"], True)
 
         s.up_once_tlbi_stale_scan = up_once_tlbi_stale_scan
 

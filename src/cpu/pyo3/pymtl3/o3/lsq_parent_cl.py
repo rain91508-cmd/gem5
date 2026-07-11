@@ -326,6 +326,10 @@ class LSQParentCL(Component):
         # C4: non_spec flag for atomics/SC (Spec §1.13).  Computed in
         # insert_store Layer 1 from is_atomic; forwarded to sq_store.insert.
         s.pending_insert_store_non_spec = False
+        # ADR 0018: CBO-as-store — cache_maintenance flag + cbo_type field.
+        # Forwarded to sq_store.insert; dcache_store_pa_req carries cbo_type.
+        s.pending_insert_store_cache_maintenance = False
+        s.pending_insert_store_cbo_type = 0
 
         # LQ/SQ allocation (per-thread local index within partition, Spec §2.1)
         # Global tag for DTLB = tid * cfg_lq_per_thread + state_lq_alloc[tid]
@@ -472,7 +476,7 @@ class LSQParentCL(Component):
         # SQStoreCL.insert; up_clear commits the alloc increment.
         def _insert_store_method():
             def method(seqnum, tid, pc, is_atomic=False, mem_size=0, is_sc=False,
-                       is_fence_store=False):
+                       is_fence_store=False, cache_maintenance=False, cbo_type=0):
                 sq_idx = tid * s.cfg_sq_per_thread + s.state_sq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
                 # check_inst is a plain method (combinational SSIT+LFST read),
@@ -498,6 +502,9 @@ class LSQParentCL(Component):
                 # C4: atomics are non-speculative (Spec §1.13).  Computed
                 # here and forwarded to sq_store.insert in up_process.
                 s.pending_insert_store_non_spec = is_atomic
+                # ADR 0018: CBO-as-store fields forwarded to sq_store.insert.
+                s.pending_insert_store_cache_maintenance = cache_maintenance
+                s.pending_insert_store_cbo_type = cbo_type
                 return sq_idx
             return method
         s.insert_store = CalleeIfcCL(method=_insert_store_method(), rdy=lambda: True)
@@ -714,6 +721,23 @@ class LSQParentCL(Component):
             method=_dcache_resp_method(), rdy=lambda: True,
         )
 
+        # --- Layer 1: snoop_inv CalleeIfcCL (Spec §1.7, ADR 0016) ---
+        # D-Cache snoop invalidation for in-flight loads. Direct-forward to
+        # LQCoreCL.snoop_inv (same pattern as commit_loads / violation_ack).
+        # LQCoreCL owns the snoop scan logic: scans in-flight LQ entries for
+        # PA overlap, clears completed, sets possible_load_violation, and
+        # re-issues dcache_load_pa_req with the EXISTING PA (no DTLB
+        # re-trigger — Spec §1.7, project_memory mandate).  LL/SC
+        # reservation is cleared via the internal ll_sc_clear_reservation
+        # wire if the snoop-hit load is is_lr.
+        def _snoop_inv_method():
+            def method(addr, is_resp=False):
+                s.lq_core.snoop_inv(addr=addr, is_resp=is_resp)
+            return method
+        s.snoop_inv = CalleeIfcCL(
+            method=_snoop_inv_method(), rdy=lambda: True,
+        )
+
         # --- Layer 2-4: @update_once — forward to sub-blocks ---
         @update_once
         def up_process():
@@ -876,6 +900,8 @@ class LSQParentCL(Component):
                     ssid=s.pending_insert_store_ssid,  # ADR 0024 D5 (N1)
                     size=s.pending_insert_store_mem_size,  # N2: ADR 0024 D6
                     is_sc=s.pending_insert_store_is_sc,  # N2: ADR 0024 D6
+                    cache_maintenance=s.pending_insert_store_cache_maintenance,  # ADR 0018
+                    cbo_type=s.pending_insert_store_cbo_type,  # ADR 0018
                 )
                 # C2: Persist StoreSet predicted_producer_seq on the SQ entry
                 # (set combinationally by check_inst in insert_store Layer 1).
@@ -1238,6 +1264,13 @@ class LSQParentCL(Component):
             # §1.10, ADR 0021 C3).  Each sub-block owns its stale flag and
             # scan logic.  Full flush only (addr ignored).
             # G7: Now that SQStoreCL C3 is implemented, forward to both.
+            # Timing fix: track the tid just forwarded so the has_stale
+            # sync check below skips it THIS cycle.  Sub-block stale_mark
+            # (@update_once) runs AFTER this up_process, so has_stale would
+            # return False prematurely for the just-forwarded tid.  The
+            # sync check will pick it up next cycle when stale entries
+            # are actually marked.
+            just_forwarded_tid = -1
             if s.pending_tlbi_inv:
                 tlbi_tid = s.pending_tlbi_inv_tid
                 s.lq_tlbi_inv(tid=tlbi_tid)
@@ -1246,10 +1279,15 @@ class LSQParentCL(Component):
                 s.pending_tlbi_inv = False
                 # G7: Track per-tid sync state for tlbi_sync_comp
                 s.pending_tlbi_sync[tlbi_tid] = True
+                just_forwarded_tid = tlbi_tid
 
             # G7: Assert tlbi_sync_comp(tid) when both sub-blocks report
             # has_stale(tid)==False (Spec §1.9, ADR 0021 C3).
+            # Skip the tid just forwarded this cycle — its stale entries
+            # haven't been marked yet (stale_mark runs after this block).
             for sync_tid in range(s.cfg_max_threads):
+                if sync_tid == just_forwarded_tid:
+                    continue
                 if s.pending_tlbi_sync[sync_tid]:
                     lq_stale = s.lq_core.has_stale(sync_tid)  # cl_check: allow=R26 (read-only combinational query, like check_inst/is_load_barred)
                     sq_stale = s.sq_store.has_stale(sync_tid) if hasattr(s.sq_store, "has_stale") else False  # cl_check: allow=R26
@@ -1382,6 +1420,8 @@ class LSQParentCL(Component):
                 s.pending_insert_store_is_fence_store = False  # ADR 0029
                 s.pending_insert_store_producer_seq = 0  # C2
                 s.pending_insert_store_ssid = 0  # ADR 0024 D5 (N1)
+                s.pending_insert_store_cache_maintenance = False  # ADR 0018
+                s.pending_insert_store_cbo_type = 0  # ADR 0018
                 s.state_lq_alloc = [0] * s.cfg_max_threads
                 s.state_sq_alloc = [0] * s.cfg_max_threads
                 s.pending_lq_alloc_next = 0
