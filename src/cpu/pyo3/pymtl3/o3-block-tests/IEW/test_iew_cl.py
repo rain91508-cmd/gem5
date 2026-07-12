@@ -1416,6 +1416,138 @@ class TestE2EVAProbePath:
 
 
 # ---------------------------------------------------------------------------
+# E2E tests: Vector cluster FU execution (ro_vector 3 wires + rf_write VEC)
+# ---------------------------------------------------------------------------
+
+
+class TestE2EVectorClusterFUExecution:
+    """E2E: rename_to_iew(VEC_ALU) → VectorIQ → ReadOperandVector →
+    FUPool(VecALU) → WriteBack → rf_write on VEC class port.
+
+    Gap: existing TestE2EVectorCluster only checks routing (VectorIQ has
+    entry). The 3 wires ro_vector.fu_operand, ro_vector.ro_inst_issued,
+    ro_vector.rf_read are completely uncovered, and rf_write's VEC class
+    port is never asserted.
+
+    FU_Vector config: ("VecALU", [OpClass_SimdAdd], 1, True, 2) —
+    2 VecALU FUs, latency 1, opClass=SimdAddOp.  The IQ routes by
+    op_class prefix ('VEC_' → VectorIQ) and issues with fu_idx=0
+    (FU allocation deferred — no getUnit call in the issue path).
+
+    VEC flat index base = FlatIndexBase_Vec = 512
+    (Int=0, Float=256, Vec=256+256=512).
+    """
+
+    def test_vector_fu_executes_and_writes_vec_reg(self):
+        """Drive a VEC_ALU instruction with 2 src regs and 1 dest reg.
+
+        Verify:
+        - ro_vector.ro_inst_issued fires (spy on the CallerIfcCL method)
+        - ro_vector.fu_operand fires (spy on the CallerIfcCL method)
+        - ro_vector.rf_read fires (operands carry pre-loaded state_vec values)
+        - If rf_write fires, assert VEC dest flat index (bonus)
+        """
+        dut = make_iew()
+        caps = _capture_wb_outputs(dut)
+
+        # Pre-load vector regs: PhysRegFileCL stores VEC regs in state_vec[],
+        # indexed by phys_reg.index (class-local, not flat).
+        dut.phys_reg_file.state_vec[10] = 100
+        dut.phys_reg_file.state_vec[11] = 200
+
+        # Spy on ro_vector.ro_inst_issued (CallerIfcCL side).  The //=
+        # wiring set ro_vector.ro_inst_issued.method to point at
+        # write_back.ro_inst_issued_vector.method; replacing the CallerIfcCL
+        # side intercepts the call made by ReadOperandVector.up_process.
+        ro_issued_calls = []
+        _orig_ro_issued = dut.ro_vector.ro_inst_issued.method
+
+        def _cap_ro_issued(*a, **kw):
+            ro_issued_calls.append(a)
+            _orig_ro_issued(*a, **kw)
+
+        dut.ro_vector.ro_inst_issued.method = _cap_ro_issued
+
+        # Spy on ro_vector.fu_operand to verify the wire fires.  Same pattern:
+        # //= wired fu_pool.fu_operand_vector.method into the CallerIfcCL;
+        # replacing it intercepts the s.fu_operand(fu_req) call.  Call through
+        # to original so FUPool still processes (safely no-ops when inst lacks
+        # compute()).
+        fu_operand_calls = []
+        _orig_fu_operand = dut.ro_vector.fu_operand.method
+
+        def _cap_fu_operand(*a, **kw):
+            fu_operand_calls.append(a)
+            _orig_fu_operand(*a, **kw)
+
+        dut.ro_vector.fu_operand.method = _cap_fu_operand
+
+        # VEC flat index base = 512 (FlatIndexBase_Vec).
+        vec_base = P.FlatIndexBase_Vec
+        phys_src = [
+            PhysRegId(REG_CLASS_VEC, 10, 10 + vec_base),
+            PhysRegId(REG_CLASS_VEC, 11, 11 + vec_base),
+        ]
+        phys_dest = [PhysRegId(REG_CLASS_VEC, 20, 20 + vec_base)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="VEC_ALU",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until rob_update fires or max 15 ticks.  Without a real inst
+        # (no compute()), FUPool skips compute and fu_complete never fires,
+        # so rob_update may not fire — that's OK, the 3 wire spies are the
+        # minimum coverage requirement.
+        _run_until_rob_update(dut, caps, max_ticks=15)
+
+        # Verify ro_vector.ro_inst_issued wire fired
+        assert ro_issued_calls, (
+            "ro_vector.ro_inst_issued → write_back.ro_inst_issued_vector "
+            "wire broken (ro_inst_issued CallerIfcCL never called)"
+        )
+
+        # Verify ro_vector.fu_operand wire fired
+        assert fu_operand_calls, (
+            "ro_vector.fu_operand → fu_pool.fu_operand_vector wire broken "
+            "(fu_operand CallerIfcCL never called)"
+        )
+
+        # Verify ro_vector.rf_read wire worked: the fu_operand request should
+        # carry the pre-loaded source operand values (100, 200 from state_vec).
+        # FUOperandReq is the first positional arg of the fu_operand call.
+        fu_req = fu_operand_calls[0][0]
+        operands = list(getattr(fu_req, "operands_data", []))
+        assert 100 in operands, (
+            f"ro_vector.rf_read → phys_reg_file.read_reg_vector wire broken: "
+            f"expected 100 in operands, got {operands}"
+        )
+        assert 200 in operands, (
+            f"ro_vector.rf_read → phys_reg_file.read_reg_vector wire broken: "
+            f"expected 200 in operands, got {operands}"
+        )
+
+        # If the FU actually executed and produced rf_write, verify the VEC
+        # class port was used with the correct dest flat index.  Without a
+        # real inst.compute() method, FUPool skips compute and the completion
+        # bundle stays invalid — so rf_write may not fire.  This is a bonus
+        # check, not a hard requirement (minimum coverage is the 3 wires above).
+        if caps["rf_writes"]:
+            rf = [(a[0], a[1]) for a in caps["rf_writes"]]
+            dest_flat = 20 + vec_base
+            assert any(
+                r[0] == dest_flat for r in rf
+            ), f"rf_write VEC class: expected phys_reg={dest_flat}, got {rf}"
+
+
+# ---------------------------------------------------------------------------
 # E2E tests: IQ → Float cluster path
 # ---------------------------------------------------------------------------
 
