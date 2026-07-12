@@ -1695,6 +1695,202 @@ class TestE2EMemClusterFUExecution:
 
 
 # ---------------------------------------------------------------------------
+# E2E tests: ic_squash functional verification on IQ and LSQ entries
+# ---------------------------------------------------------------------------
+
+
+class TestE2EIcSquashFunctional:
+    """Verify ic_squash functionally squashes entries in IQ and LSQ,
+    not just "doesn't crash".
+
+    Gap: existing TestIcSquashFanOut only checks pending_squash_boundary
+    on WriteBack and pending_ic_squash_seqnum on the IEW parent. IQ and
+    LSQ entry-level squash effects are not verified.
+
+    IQ squash behavior (IntIQCL): lazy invalidation via state_squash_boundary.
+    Entries are NOT removed from state_entries; instead, at issue time,
+    entries with seqnum > boundary are issued with squashed=True. The
+    boundary is set by up_commit (@update_ff) from pending_squash[tid].
+
+    LSQ squash behavior (LSQParentCL): eager invalidation. The squash walk
+    in up_process (@update_once) calls lq_squash_entry(idx) for entries
+    with seqnum > squashed_num. Then lq_core.up_clear (@update_ff) sets
+    state_lq[idx]["valid"] = False.
+
+    Both IQ and LSQ use strictly-greater-than (>) semantics: an entry with
+    seqnum=S is squashed by bc_iew_squash(tid, B) only when S > B. Tests
+    therefore insert entries with seqnum one above the boundary.
+    """
+
+    def test_ic_squash_clears_iq_entries(self):
+        """Insert an IntALU instruction (seqnum=51), then squash with
+        boundary=50. Verify:
+        - IQ state_squash_boundary[0] == 50 (squash received)
+        - Entry is issued with squashed=True (functional lazy squash)
+
+        Sources are initially marked not-ready (ready_idx=[False,False]) to
+        prevent the IQ from issuing the entry before the squash boundary is
+        set. After the boundary is applied, all_srcs_ready is set directly
+        on the entry to trigger issue.
+
+        Note: wb_wake_destreg cannot be used here because the IQ wakeup
+        path checks all_srcs_ready over cfg_max_src_regs (4) slots rather
+        than numSrcRegs (2), so slots [2] and [3] remain False and
+        all_srcs_ready never becomes True via wakeup. This is a pre-
+        existing IQ implementation limitation, not under test here.
+        """
+        dut = make_iew()
+
+        # Spy on IQ issue output to capture the squashed flag
+        issue_calls = []
+
+        def _cap_issue(*a, **kw):
+            issue_calls.append(a[0] if a else None)
+            # Don't forward — prevent FU execution of squashed inst
+
+        dut.iq.iq_issue_int.method = _cap_issue
+
+        inst = _make_add_inst()
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 11, 11),
+        ]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=51,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    ready_idx=[False, False],  # prevent issue before squash
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick to insert into IQ (2 ticks: dispatch → pending_insert →
+        # up_commit applies insert to state_entries)
+        dut.sim_tick()  # dispatch.up_process → iq_dispatch → pending_insert
+        dut.sim_tick()  # IQ up_commit → state_entries[i].valid = True
+
+        # Find the IQ entry to set up for issue after squash
+        iq_entry_idx = None
+        for i, e in enumerate(dut.iq.int_iq.state_entries):
+            if e["valid"] and e["inst"] is not None and e["inst"].seqnum == 51:
+                iq_entry_idx = i
+                break
+        assert (
+            iq_entry_idx is not None
+        ), "IQ should have valid entry with seqnum=51 before squash"
+
+        # Squash with boundary=50 (entries with seqnum > 50 are squashed)
+        dut.bc_iew_squash(0, 50)
+        dut.sim_tick()  # up_control → ic_squash_iq → pending_squash[0]=50
+        dut.sim_tick()  # IQ up_commit → state_squash_boundary[0]=50
+
+        # Verify squash boundary is set (IQ lazy invalidation marker)
+        assert dut.iq.int_iq.state_squash_boundary[0] == 50, (
+            f"IQ state_squash_boundary should be 50 after squash, "
+            f"got {dut.iq.int_iq.state_squash_boundary[0]}"
+        )
+
+        # Trigger issue: set all_srcs_ready directly (see docstring note on
+        # why wb_wake_destreg is unsuitable). The entry should be issued
+        # with squashed=True because seqnum=51 > boundary=50.
+        dut.iq.int_iq.state_entries[iq_entry_idx]["all_srcs_ready"] = True
+        dut.sim_tick()  # up_process → iq_issue(squashed=True)
+
+        # Verify the entry was issued with squashed=True
+        assert (
+            issue_calls
+        ), "IQ should have issued the squashed entry after wakeup"
+        issue_req = issue_calls[0]
+        assert getattr(issue_req, "squashed", False) is True, (
+            f"IQ issue request should have squashed=True for seqnum=51 > "
+            f"boundary=50, got squashed={getattr(issue_req, 'squashed', 'N/A')}"
+        )
+
+    def test_ic_squash_clears_lsq_load_entry(self):
+        """Insert a load into LSQ (seqnum=61), then squash with boundary=60.
+        Verify the LQ entry is invalidated (valid=False).
+
+        LSQ uses eager invalidation: the squash walk in up_process calls
+        lq_squash_entry(idx) for entries with seqnum > squashed_num, and
+        lq_core.up_clear sets state_lq[idx]["valid"] = False.
+
+        Sources are marked not-ready to prevent MemIQ from issuing the
+        load (which would trigger the FUPool LSU_INT_LOAD crash found in
+        Task 5/9). The LQ entry exists regardless of MemIQ issue state.
+        """
+        dut = make_iew()
+
+        # Stub ro_mem.fu_operand to prevent FUPool crash on LSU_INT_LOAD
+        # (LSU_* categories crash _build_operands — found in Task 5/9)
+        dut.ro_mem.fu_operand.method = lambda *a, **kw: None
+
+        inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+        phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=61,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    is_load=True,
+                    mem_size=4,
+                    ready_idx=[False, False],  # prevent MemIQ issue
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Multi-tick insert flow (3 ticks for LSQ insert to complete)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.sim_tick()
+
+        # Verify LSQ has the load entry
+        assert dut.lsq.state_lq_alloc[0] >= 1, (
+            f"LSQ should have LQ entry before squash, "
+            f"state_lq_alloc[0]={dut.lsq.state_lq_alloc[0]}"
+        )
+
+        # Find the valid LQ entry with seqnum=61
+        lq_idx = None
+        for i in range(len(dut.lsq.lq_core.state_lq)):
+            e = dut.lsq.lq_core.state_lq[i]
+            if e["valid"] and e["seqnum"] == 61:
+                lq_idx = i
+                break
+        assert (
+            lq_idx is not None
+        ), "LQ entry with seqnum=61 not found — insert did not complete"
+
+        # Squash with boundary=60 (entries with seqnum > 60 are squashed)
+        dut.bc_iew_squash(0, 60)
+        # T1: up_control → ic_squash_lsq → pending_squash=True.
+        #     Same tick: lsq.up_process → squash walk → lq_squash_entry(idx)
+        #     → lq_core.pending_squash_entries.append(idx)
+        dut.sim_tick()
+        # T2: lq_core.up_clear → state_lq[lq_idx]["valid"] = False
+        dut.sim_tick()
+
+        # Verify LQ entry is invalidated
+        entry = dut.lsq.lq_core.state_lq[lq_idx]
+        assert not entry["valid"], (
+            f"LQ entry [{lq_idx}] should be invalidated (valid=False) after "
+            f"squash, got valid={entry['valid']}"
+        )
+
+
+# ---------------------------------------------------------------------------
 # E2E tests: IQ → Float cluster path
 # ---------------------------------------------------------------------------
 
