@@ -1123,6 +1123,299 @@ class TestE2EStoreMemoryPath:
 
 
 # ---------------------------------------------------------------------------
+# E2E tests: VA probe path (dcache_va_probe_req/pa/resp — 7 signals)
+# ---------------------------------------------------------------------------
+
+
+class TestE2EVAProbePath:
+    """Verify the VIPT speculative L1 probe path fires alongside DTLB.
+
+    Gap: lsq_dcache_va_probe_req (2 signals), lsq_dcache_va_probe_pa
+    (2 signals), and dcache_va_probe_resp (3 signals) are completely
+    uncovered.
+
+    DTLBProbeCL sends va_probe_req(tag, vaddr) in parallel with
+    dtlb_req. When DTLB hits, it sends va_probe_pa(tag, paddr) for
+    PA-indexed tag comparison. The L1 D-Cache responds via
+    dcache_va_probe_resp(tag, hit, data).
+
+    Reuses the Task 5 gray-box load path setup: stub ro_mem.fu_operand,
+    fix dispatch size bug, inject execute_load on the LSQ sub-block.
+    """
+
+    def test_va_probe_req_fires_with_load(self):
+        """When a load triggers DTLB translation, va_probe_req must fire
+        with the same tag and vaddr as dtlb_req."""
+        dut = make_iew()
+
+        # Stub ro_mem.fu_operand to prevent FUPool crash on LSU_INT_LOAD
+        # (same gray-box pattern as Task 5).
+        dut.ro_mem.fu_operand.method = lambda *a, **kw: None
+
+        # Spy on va_probe_req output
+        va_probe_req_calls = []
+        _orig_req = dut.lsq_dcache_va_probe_req.method
+
+        def _cap_req(*a, **kw):
+            va_probe_req_calls.append(a)
+            _orig_req(*a, **kw)
+
+        dut.lsq_dcache_va_probe_req.method = _cap_req
+
+        # Spy on DTLB req to get the tag
+        dtlb_req_calls = []
+        _orig_dtlb = dut.lsq_dtlb_req.method
+
+        def _cap_dtlb(*a, **kw):
+            dtlb_req_calls.append(a)
+            _orig_dtlb(*a, **kw)
+
+        dut.lsq_dtlb_req.method = _cap_dtlb
+
+        # Pre-load base address: p11 = 0x1000
+        dut.phys_reg_file.state_int[11] = 0x1000
+        inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+        phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    is_load=True,
+                    mem_size=4,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick to dispatch + LSQ insert (3 ticks for parent→pending→process)
+        for _ in range(3):
+            dut.sim_tick()
+
+        # Gray-box: fix dispatch size bug (same as Task 5)
+        dut.lsq.lq_core.state_lq[0]["size"] = 4
+
+        # Tick a few more times to see if DTLB req fires naturally
+        for _ in range(5):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+
+        # Gray-box fallback: inject execute_load if DTLB req didn't fire
+        if not dtlb_req_calls:
+            dut.lsq.execute_load(0, vaddr=0x1000, tid=0, inst_list_idx=0)
+
+        # Tick until va_probe_req fires (fires alongside dtlb_req in the
+        # same @update_once block in DTLBProbeCL.up_process)
+        for _ in range(12):
+            if va_probe_req_calls:
+                break
+            dut.sim_tick()
+
+        assert va_probe_req_calls, "lsq_dcache_va_probe_req never fired"
+        assert (
+            dtlb_req_calls
+        ), "lsq_dtlb_req never fired (va_probe_req fired without dtlb_req)"
+        args = va_probe_req_calls[0]
+        # Signal 1: tag (must match DTLB req tag)
+        assert args[0] == dtlb_req_calls[0][0], (
+            f"va_probe_req tag: expected {dtlb_req_calls[0][0]}, "
+            f"got {args[0]}"
+        )
+        # Signal 2: vaddr (must match DTLB req vaddr)
+        assert (
+            args[1] == 0x1000
+        ), f"va_probe_req vaddr: expected 0x1000, got {args[1]}"
+
+    def test_va_probe_pa_fires_on_dtlb_hit(self):
+        """When DTLB responds with a hit, va_probe_pa must fire with
+        the tag and translated paddr."""
+        dut = make_iew()
+
+        # Stub ro_mem.fu_operand (same gray-box pattern as Task 5)
+        dut.ro_mem.fu_operand.method = lambda *a, **kw: None
+
+        # Spy on va_probe_pa output
+        va_probe_pa_calls = []
+        _orig_pa = dut.lsq_dcache_va_probe_pa.method
+
+        def _cap_pa(*a, **kw):
+            va_probe_pa_calls.append(a)
+            _orig_pa(*a, **kw)
+
+        dut.lsq_dcache_va_probe_pa.method = _cap_pa
+
+        # Spy on DTLB req to get the tag
+        dtlb_req_calls = []
+        _orig_dtlb = dut.lsq_dtlb_req.method
+
+        def _cap_dtlb(*a, **kw):
+            dtlb_req_calls.append(a)
+            _orig_dtlb(*a, **kw)
+
+        dut.lsq_dtlb_req.method = _cap_dtlb
+
+        # Pre-load base address: p11 = 0x1000
+        dut.phys_reg_file.state_int[11] = 0x1000
+        inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+        phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    is_load=True,
+                    mem_size=4,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick to dispatch + LSQ insert (3 ticks)
+        for _ in range(3):
+            dut.sim_tick()
+
+        # Gray-box: fix dispatch size bug (same as Task 5)
+        dut.lsq.lq_core.state_lq[0]["size"] = 4
+
+        # Tick a few more times to see if DTLB req fires
+        for _ in range(5):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+
+        # Gray-box fallback: inject execute_load if DTLB req didn't fire
+        if not dtlb_req_calls:
+            dut.lsq.execute_load(0, vaddr=0x1000, tid=0, inst_list_idx=0)
+
+        # Tick until DTLB req fires
+        for _ in range(12):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+
+        assert dtlb_req_calls, "DTLB req never fired"
+        tag = dtlb_req_calls[0][0]
+
+        # Respond with DTLB hit (tag, paddr, fault=0, miss=False)
+        dut.dtlb_resp(tag, 0x1000, 0, False)
+        # Drive L1 VA-probe response (VIPT path) — DTLBProbeCL waits for
+        # the L1 probe response before firing translate_result (same as
+        # Task 5).  hit=False forces a D-Cache lookup (no L1 hit shortcut).
+        dut.dcache_va_probe_resp(tag, False, 0)
+
+        # va_probe_pa fires in up_process when DTLB hit is processed
+        # (before translate_result, which requires the L1 response)
+        for _ in range(5):
+            if va_probe_pa_calls:
+                break
+            dut.sim_tick()
+
+        assert (
+            va_probe_pa_calls
+        ), "lsq_dcache_va_probe_pa never fired on DTLB hit"
+        args = va_probe_pa_calls[0]
+        # Signal 1: tag
+        assert (
+            args[0] == tag
+        ), f"va_probe_pa tag: expected {tag}, got {args[0]}"
+        # Signal 2: paddr (translated physical address)
+        assert (
+            args[1] == 0x1000
+        ), f"va_probe_pa paddr: expected 0x1000, got {args[1]}"
+
+    def test_dcache_va_probe_resp_accepted(self):
+        """Verify dcache_va_probe_resp(tag, hit, data) is accepted without
+        error and the L1 hit/data is stored on the DTLBProbeCL entry."""
+        dut = make_iew()
+
+        # Stub ro_mem.fu_operand (same gray-box pattern as Task 5)
+        dut.ro_mem.fu_operand.method = lambda *a, **kw: None
+
+        # Spy on DTLB req to get the tag
+        dtlb_req_calls = []
+        _orig_dtlb = dut.lsq_dtlb_req.method
+
+        def _cap_dtlb(*a, **kw):
+            dtlb_req_calls.append(a)
+            _orig_dtlb(*a, **kw)
+
+        dut.lsq_dtlb_req.method = _cap_dtlb
+
+        # Pre-load base address: p11 = 0x1000
+        dut.phys_reg_file.state_int[11] = 0x1000
+        inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+        phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    is_load=True,
+                    mem_size=4,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick to dispatch + LSQ insert (3 ticks)
+        for _ in range(3):
+            dut.sim_tick()
+
+        # Gray-box: fix dispatch size bug (same as Task 5)
+        dut.lsq.lq_core.state_lq[0]["size"] = 4
+
+        # Tick a few more times to see if DTLB req fires
+        for _ in range(5):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+
+        # Gray-box fallback: inject execute_load if DTLB req didn't fire
+        if not dtlb_req_calls:
+            dut.lsq.execute_load(0, vaddr=0x1000, tid=0, inst_list_idx=0)
+
+        # Tick until DTLB req fires
+        for _ in range(15):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+
+        assert dtlb_req_calls, "DTLB req never fired"
+        tag = dtlb_req_calls[0][0]
+
+        # Drive VA probe response: hit=True, data=0xBEEF.
+        # This must not crash and must be processed by DTLBProbeCL.
+        dut.dcache_va_probe_resp(tag, True, 0xBEEF)
+        dut.sim_tick()  # process VA probe response in up_process
+
+        # Verify signal acceptance: the DTLBProbeCL entry should have
+        # the L1 hit/data stored (pending_l1_resp was processed).
+        entry = dut.lsq.dtlb_probe.state_in_flight[tag]
+        assert (
+            entry["l1_hit"] is True
+        ), f"dcache_va_probe_resp not accepted: l1_hit={entry['l1_hit']}"
+        assert (
+            entry["l1_data"] == 0xBEEF
+        ), f"dcache_va_probe_resp not accepted: l1_data={entry['l1_data']}"
+
+
+# ---------------------------------------------------------------------------
 # E2E tests: IQ → Float cluster path
 # ---------------------------------------------------------------------------
 
