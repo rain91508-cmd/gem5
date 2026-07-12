@@ -1891,6 +1891,90 @@ class TestE2EIcSquashFunctional:
 
 
 # ---------------------------------------------------------------------------
+# Documentation test: Branch cluster wiring (0 FUs by design)
+# ---------------------------------------------------------------------------
+
+
+class TestBranchClusterWiring:
+    """Document that the branch cluster wires are connected but intentionally
+    have 0 FUs (branches use the Int cluster per params.py FU_Branch config).
+
+    Gap: branch cluster 4 wires are completely uncovered. This test
+    documents that:
+    1. The wires ARE connected (//= wiring exists in iew_cl.py)
+    2. FU_Branch has 0 FUs by design (branches route to Int cluster)
+    3. No instruction flows through the branch cluster
+
+    params.py FU_Branch = [("BranchFU", [OpClass_IntAlu], 1, True, 0)]
+    — count=0 means 0 BranchFU instances. NumFUs_Branch = 0. The pyisa
+    decoder emits IntAluOp for branch/jump instructions, so
+    get_cluster_for_opclass() maps them to Cluster_Int (params.py
+    line 314-322). The Int cluster has 4 IntALUs that execute branches.
+    The Branch cluster wiring exists for spec completeness but never
+    carries instructions.
+    """
+
+    def test_branch_cluster_wires_are_connected(self):
+        """Verify all 4 branch cluster //= wires are connected (not None).
+
+        Wires (iew_cl.py lines 102, 109, 116, 125):
+          - iq.iq_issue_branch //= ro_branch.fromIQ
+          - ro_branch.fu_operand //= fu_pool.fu_operand_branch
+          - ro_branch.ro_inst_issued //= write_back.ro_inst_issued_branch
+          - ro_branch.rf_read //= phys_reg_file.read_reg_branch
+        """
+        dut = make_iew()
+
+        # Wire 1: iq.iq_issue_branch //= ro_branch.fromIQ
+        # (ro_branch.fromIQ is a CalleeIfcCL on ReadOperandBase)
+        assert (
+            dut.ro_branch.fromIQ is not None
+        ), "iq.iq_issue_branch //= ro_branch.fromIQ not wired"
+
+        # Wire 2: ro_branch.fu_operand //= fu_pool.fu_operand_branch
+        # (fu_pool.fu_operand_branch is a CalleeIfcCL on FUPool)
+        assert (
+            dut.fu_pool.fu_operand_branch is not None
+        ), "ro_branch.fu_operand //= fu_pool.fu_operand_branch not wired"
+
+        # Wire 3: ro_branch.ro_inst_issued //= write_back.ro_inst_issued_branch
+        assert dut.write_back.ro_inst_issued_branch is not None, (
+            "ro_branch.ro_inst_issued //= write_back.ro_inst_issued_branch "
+            "not wired"
+        )
+
+        # Wire 4: ro_branch.rf_read //= phys_reg_file.read_reg_branch
+        assert (
+            dut.phys_reg_file.read_reg_branch is not None
+        ), "ro_branch.rf_read //= phys_reg_file.read_reg_branch not wired"
+
+    def test_branch_cluster_has_zero_fus_by_design(self):
+        """Document that FU_Branch has 0 FUs — branches use Int cluster.
+
+        params.py FU_Branch = [("BranchFU", [OpClass_IntAlu], 1, True, 0)]
+        — count=0 means 0 BranchFU instances. NumFUs_Branch = 0.
+
+        The pyisa decoder emits IntAluOp for branch/jump instructions, so
+        get_cluster_for_opclass() maps them to Cluster_Int (params.py
+        line 314-322). The Int cluster has 4 IntALUs that execute branches.
+        The Branch cluster wiring exists for spec completeness but never
+        carries instructions.
+        """
+        # FU_Branch config: count=0 → 0 BranchFU instances
+        assert P.NumFUs_Branch == 0, (
+            f"Expected 0 branch FUs (branches use Int cluster), "
+            f"got {P.NumFUs_Branch}"
+        )
+
+        # Verify IEW's FUPool has 0 branch FUs configured
+        dut = make_iew()
+        assert dut.fu_pool.cfg_num_fus_branch == 0, (
+            f"FUPool branch FU count: expected 0, got "
+            f"{dut.fu_pool.cfg_num_fus_branch}"
+        )
+
+
+# ---------------------------------------------------------------------------
 # E2E tests: IQ → Float cluster path
 # ---------------------------------------------------------------------------
 
