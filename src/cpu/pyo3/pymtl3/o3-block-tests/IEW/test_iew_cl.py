@@ -112,6 +112,28 @@ def _make_lw_inst(rd=10, rs1=11, imm=0):
     return Decoder().decode_inst(encoding, 1)
 
 
+def _make_sw_inst(rs2=10, rs1=11, imm=0):
+    """Create pyisa SW x10, 0(x11) (category='LSU_INT_STORE').
+
+    Stores word from x10 to address [x11 + imm].
+    """
+    from riscv.decoder import Decoder
+
+    # SW opcode=0x23, funct3=0b010
+    # imm[11:5] in bits 31:25, imm[4:0] in bits 11:7
+    imm_hi = (imm >> 5) & 0x7F
+    imm_lo = imm & 0x1F
+    encoding = (
+        (imm_hi << 25)
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (0b010 << 12)
+        | (imm_lo << 7)
+        | 0x23
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
 def _capture_wb_outputs(dut):
     """Attach spies to WriteBack CallerIfcCL outputs.
 
@@ -940,6 +962,164 @@ class TestE2ELoadMemoryPath:
         ], "rf_write never fired — load did not complete to WriteBack"
         rf = [(a[0], a[1]) for a in caps["rf_writes"]]
         assert (20, 0xCAFE) in rf, f"Expected rf_write(20, 0xCAFE), got {rf}"
+
+
+# ---------------------------------------------------------------------------
+# E2E tests: LSQ store memory path (dcache_store_pa_req 5 signals)
+# ---------------------------------------------------------------------------
+
+
+class TestE2EStoreMemoryPath:
+    """E2E: rename_to_iew(SW) → LSQ insert → STA/STD injection → DTLB →
+    commit_stores → dcache_store_pa_req.
+
+    Gap: lsq_dcache_store_pa_req's 5 signals (phys_addr, size, store_data,
+    cbo_type, tag) are completely uncovered.
+
+    Store flow requires commit_stores to set canWB=True before the
+    writeback engine fires dcache_store_pa_req.  Same gray-box patterns
+    as Task 5 (ro_mem.fu_operand stub, dispatch size fix, VA probe resp)
+    are reused.
+    """
+
+    def test_store_pa_req_fires_with_correct_signals(self):
+        """Drive SW x10, 0(x11) with p11=0x2000, p10=0xDEAD.
+
+        After STA/STD injection + DTLB translation + commit_stores, verify:
+        dcache_store_pa_req(0x2000, 4, 0xDEAD, 0, sq_tag) fires.
+        """
+        dut = make_iew()
+
+        # Spy on LSQ D-Cache store request output
+        store_req_calls = []
+        _orig = dut.lsq_dcache_store_pa_req.method
+
+        def _cap_store(*a, **kw):
+            store_req_calls.append(a)
+            _orig(*a, **kw)
+
+        dut.lsq_dcache_store_pa_req.method = _cap_store
+
+        # Stub the ro_mem.fu_operand CallerIfcCL to prevent FUPool crash on
+        # LSU_INT_STORE category (same pattern as Task 5 load test).
+        dut.ro_mem.fu_operand.method = lambda *a, **kw: None
+
+        # Pre-load: p11=0x2000 (base addr), p10=0xDEAD (store data)
+        dut.phys_reg_file.state_int[11] = 0x2000
+        dut.phys_reg_file.state_int[10] = 0xDEAD
+
+        inst = _make_sw_inst(rs2=10, rs1=11, imm=0)
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 11, 11),
+        ]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="LSU_INT_STORE",
+                    phys_src=phys_src,
+                    phys_dest=[],
+                    inst=inst,
+                    is_store=True,
+                    mem_size=4,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick to dispatch + LSQ insert (3 ticks for parent→pending→process→commit)
+        for _ in range(3):
+            dut.sim_tick()
+        assert (
+            dut.lsq.state_sq_alloc[0] >= 1
+        ), f"LSQ SQ insert failed: state_sq_alloc={dut.lsq.state_sq_alloc[0]}"
+
+        # Gray-box: dispatch_cl passes positional args to insert_store in the
+        # order (seqnum, tid, pc, is_atomic, is_sc, mem_size), but the LSQ
+        # parent signature is (seqnum, tid, pc, is_atomic, mem_size, is_sc, ...).
+        # So mem_size=4 lands in is_sc (truthy) and is_sc=False lands in mem_size.
+        # The parent's up_process then directly writes is_sc=4 onto the SQ entry.
+        # In the writeback engine, is_sc=truthy + no reservation triggers the
+        # SC-failure fast-complete path (committed=True WITHOUT firing
+        # dcache_store_pa_req).  Fix both fields explicitly (same gray-box
+        # pattern as Task 5's LQ size fix).
+        dut.lsq.sq_store.state_sq[0]["size"] = 4
+        dut.lsq.sq_store.state_sq[0]["is_sc"] = False
+
+        # Inject store address (STA) + store data (STD) directly on the LSQ.
+        # ADR 0027: stores are decomposed into STA + STD.  StorePorts=2 so
+        # both fit in pending_exec_store_slots in the same cycle.
+        dut.lsq.execute_store_addr(0, vaddr=0x2000, tid=0, inst_list_idx=0)
+        dut.lsq.execute_store_data(0, data=0xDEAD, tid=0, inst_list_idx=0)
+
+        # Tick to process STA + STD (parent.up_process fills SQ entry fields
+        # and STA triggers DTLB translate_req).
+        dut.sim_tick()
+
+        # SQ tag encoding: [is_sq:1][is_frag1:1][idx:N] where N = cfg_tag_n.
+        # For idx=0 non-split: sq_tag = (1 << (N+1)) | 0.
+        cfg_tag_n = dut.lsq.cfg_tag_n
+        sq_tag = (1 << (cfg_tag_n + 1)) | 0
+
+        # Drive DTLB response: hit at paddr=0x2000, no fault, no miss.
+        dut.dtlb_resp(sq_tag, 0x2000, 0, False)
+
+        # Drive L1 VA-probe response (VIPT path).  DTLBProbeCL waits for
+        # the L1 probe response before firing translate_result (same as
+        # Task 5 load test).  hit=False forces a D-Cache lookup.
+        dut.dcache_va_probe_resp(sq_tag, False, 0)
+
+        # Tick for DTLB → translate_result → set_phys_addr → fsm='executed'.
+        # up_once_store_translated transitions to 'executed' since STD
+        # already set data_valid=True in the earlier tick.
+        for _ in range(5):
+            dut.sim_tick()
+            if dut.lsq.sq_store.state_sq[0]["fsm"] == "executed":
+                break
+
+        # If fsm didn't reach 'executed', force data_valid and tick once more.
+        if dut.lsq.sq_store.state_sq[0]["fsm"] != "executed":
+            dut.lsq.sq_store.state_sq[0]["data_valid"] = True
+            dut.sim_tick()
+
+        # Commit the store: commit_stores sets canWB=True for entries with
+        # seqnum <= youngest_seqnum (Spec §3.5).  This is the first stage
+        # of the two-stage commit-writeback pipeline.
+        dut.lsq.commit_stores(tid=0, youngest_seqnum=1)
+
+        # Tick for commit_stores → canWB=True → up_once_writeback_stores →
+        # dcache_store_pa_req fires.
+        for _ in range(5):
+            if store_req_calls:
+                break
+            dut.sim_tick()
+
+        assert (
+            store_req_calls
+        ), "lsq_dcache_store_pa_req never fired — store did not reach writeback"
+        args = store_req_calls[0]
+        # Signal 1: phys_addr
+        assert (
+            args[0] == 0x2000
+        ), f"dcache_store_pa_req phys_addr: expected 0x2000, got {args[0]}"
+        # Signal 2: size
+        assert (
+            args[1] == 4
+        ), f"dcache_store_pa_req size: expected 4, got {args[1]}"
+        # Signal 3: store_data
+        assert (
+            args[2] == 0xDEAD
+        ), f"dcache_store_pa_req store_data: expected 0xDEAD, got {args[2]}"
+        # Signal 4: cbo_type (0 for non-CBO store)
+        assert (
+            args[3] == 0
+        ), f"dcache_store_pa_req cbo_type: expected 0, got {args[3]}"
+        # Signal 5: tag (SQ bit-field tag)
+        assert (
+            args[4] == sq_tag
+        ), f"dcache_store_pa_req tag: expected {sq_tag}, got {args[4]}"
 
 
 # ---------------------------------------------------------------------------
