@@ -336,6 +336,10 @@ class O3Params:
             cls.OpClass_FloatMemRead, cls.OpClass_FloatMemWrite,
         ):
             return cls.Cluster_Mem
+        # LSU_* categories (pyisa decoder output for LW/SW/FLW/FSW per
+        # phase_executor.py) also route to Mem cluster for AddressCalcFU.
+        if op_class.startswith("LSU_"):
+            return cls.Cluster_Mem
         # No_OpClass or unknown → no FU
         return -1
 
@@ -382,9 +386,14 @@ class O3Params:
     NumFUs_Vector = sum(fu[4] for fu in FU_Vector)  # 3
 
     # Mem cluster FUs (Spec §6: AddressCalcFU — address calc only, access via LSQ)
+    # ADR 0027 Routing B: STA/LDA uops route here for eff_addr computation.
+    # LSU_INT_LOAD/LSU_INT_STORE/LSU_FLOAT_LOAD/LSU_FLOAT_STORE are the
+    # pyisa-decoded categories for LW/SW/FLW/FSW (per phase_executor.py).
     FU_Mem = [
         ("AddressCalcFU", [OpClass_MemRead, OpClass_MemWrite,
-                           OpClass_FloatMemRead, OpClass_FloatMemWrite], 1, True, 2),
+                           OpClass_FloatMemRead, OpClass_FloatMemWrite,
+                           "LSU_INT_LOAD", "LSU_INT_STORE",
+                           "LSU_FLOAT_LOAD", "LSU_FLOAT_STORE"], 1, True, 2),
     ]
     NumFUs_Mem = sum(fu[4] for fu in FU_Mem)  # 2
 

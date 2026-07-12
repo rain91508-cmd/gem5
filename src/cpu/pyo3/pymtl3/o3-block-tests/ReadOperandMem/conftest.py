@@ -59,7 +59,7 @@ def make_read_operand_mem(**kwargs):
     dut.sim_reset()
     # Mock CallerIfcCL outputs
     dut.fu_operand.method = lambda req: None
-    dut.ro_inst_issued.method = lambda payload: None
+    dut.ro_inst_issued.method = lambda seqnum, tid: None
     dut.direct_complete.method = lambda bundle: None
     # Expose capture list for tests
     dut._test_lsq_calls = lsq_calls

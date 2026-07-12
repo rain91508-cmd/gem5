@@ -35,6 +35,6 @@ def make_read_operand_int(**kwargs):
     dut.sim_reset()
     # Mock CallerIfcCL outputs
     dut.fu_operand.method = lambda req: None
-    dut.ro_inst_issued.method = lambda payload: None
+    dut.ro_inst_issued.method = lambda seqnum, tid: None
     dut.direct_complete.method = lambda bundle: None
     return dut

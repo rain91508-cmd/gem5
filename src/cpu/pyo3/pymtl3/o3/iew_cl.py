@@ -220,7 +220,7 @@ class IEWCL(Component):
         # ================================================================
         # cl_check: const_func
         def _make_iew_to_commit_req():
-            return IEWToCommitReq()
+            return IEWToCommitReq(max_threads=s.cfg_max_threads)
 
         # cl_check: const_func
         def _make_iew_commit_mispredict_inst(seqnum, tid, pc, pred_pc):

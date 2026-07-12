@@ -33,14 +33,43 @@ class IEWCommitMispredictInst:
 
 @dataclass
 class IEWToCommitReq:
-    """IEW → Commit request (Section 3.1.7)"""
+    """IEW → Commit request (Section 3.1.7)
 
-    ic_squash: List[bool] = field(default_factory=lambda: [False] * P.MaxThreads)
+    The per-thread lists (ic_squash, ic_next_pc, ic_squash_seqnum,
+    ic_include_squash_inst, ic_branch_taken) are sized to max_threads
+    via __post_init__. Callers should pass max_threads=cfg_max_threads
+    to match the IEW instance's thread count (default P.MaxThreads=1
+    preserves backward compatibility).
+    """
+
+    # Controls per-thread list sizing (not serialized by to_dict).
+    max_threads: int = P.MaxThreads
+
+    ic_squash: List[bool] = field(default_factory=list)
     ic_mispredict_inst: List[IEWCommitMispredictInst] = field(default_factory=list)
-    ic_next_pc: List[int] = field(default_factory=lambda: [0] * P.MaxThreads)
-    ic_squash_seqnum: List[int] = field(default_factory=lambda: [0] * P.MaxThreads)
-    ic_include_squash_inst: List[bool] = field(default_factory=lambda: [False] * P.MaxThreads)
-    ic_branch_taken: List[bool] = field(default_factory=lambda: [False] * P.MaxThreads)
+    ic_next_pc: List[int] = field(default_factory=list)
+    ic_squash_seqnum: List[int] = field(default_factory=list)
+    ic_include_squash_inst: List[bool] = field(default_factory=list)
+    ic_branch_taken: List[bool] = field(default_factory=list)
+
+    def __post_init__(self):
+        # Size per-thread lists to max_threads, preserving explicitly-passed
+        # values (e.g., from from_dict). Only extends if shorter.
+        if len(self.ic_squash) < self.max_threads:
+            self.ic_squash.extend(
+                [False] * (self.max_threads - len(self.ic_squash)))
+        if len(self.ic_next_pc) < self.max_threads:
+            self.ic_next_pc.extend(
+                [0] * (self.max_threads - len(self.ic_next_pc)))
+        if len(self.ic_squash_seqnum) < self.max_threads:
+            self.ic_squash_seqnum.extend(
+                [0] * (self.max_threads - len(self.ic_squash_seqnum)))
+        if len(self.ic_include_squash_inst) < self.max_threads:
+            self.ic_include_squash_inst.extend(
+                [False] * (self.max_threads - len(self.ic_include_squash_inst)))
+        if len(self.ic_branch_taken) < self.max_threads:
+            self.ic_branch_taken.extend(
+                [False] * (self.max_threads - len(self.ic_branch_taken)))
 
     def to_dict(self) -> Dict[str, Any]:
         return {

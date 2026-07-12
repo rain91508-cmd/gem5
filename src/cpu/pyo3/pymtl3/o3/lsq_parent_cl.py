@@ -33,6 +33,7 @@ if _pymtl3_dir not in sys.path:
 from pymtl3 import (
     CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
 )
+from .interfaces.fu_complete_ifc import LSQExecuteRespBundle
 from .params import O3Params as P
 from .dtlb_probe_cl import DTLBProbeCL
 from .sq_store_cl import SQStoreCL
@@ -299,6 +300,10 @@ class LSQParentCL(Component):
         s.pending_insert_load_is_lr = False
         s.pending_insert_load_is_data_prefetch = False  # GAP-R3-2
         s.pending_insert_load_is_fence_load = False  # ADR 0029
+        # Bug 5: dest_phys_reg for WriteBack (plumbed from dispatch).
+        # Written directly to state_lq[lq_idx] in up_process (same
+        # direct-write pattern as predicted_producer_seq below).
+        s.pending_insert_load_dest_phys_reg = 0
         # C2: StoreSet predicted producer seqnum (from check_inst at dispatch).
         s.pending_insert_load_producer_seq = 0
         # C3: Two-phase dependents setup (Spec §1.13, ADR 0024 D3).  In
@@ -450,7 +455,7 @@ class LSQParentCL(Component):
         def _insert_load_method():
             def method(seqnum, tid, pc, strictly_ordered=False, is_atomic=False,
                        mem_size=0, is_lr=False, is_data_prefetch=False,
-                       is_fence_load=False):
+                       is_fence_load=False, dest_phys_reg=0):
                 lq_idx = tid * s.cfg_lq_per_thread + s.state_lq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
                 # check_inst is a plain method (combinational SSIT+LFST read),
@@ -470,6 +475,7 @@ class LSQParentCL(Component):
                 s.pending_insert_load_is_lr = is_lr  # N2: ADR 0024 D6
                 s.pending_insert_load_is_data_prefetch = is_data_prefetch  # GAP-R3-2
                 s.pending_insert_load_is_fence_load = is_fence_load  # ADR 0029
+                s.pending_insert_load_dest_phys_reg = dest_phys_reg  # Bug 5
                 s.pending_insert_load_lq_idx = lq_idx
                 s.pending_insert_load_processed = False
                 return lq_idx
@@ -875,6 +881,14 @@ class LSQParentCL(Component):
                 s.lq_core.state_lq[s.pending_insert_load_lq_idx][
                     "is_fence_load"
                 ] = s.pending_insert_load_is_fence_load  # ADR 0029
+                # Bug 5: Persist dest_phys_reg on the LQ entry for
+                # LSQExecuteRespBundle construction at execute_resp call sites.
+                # Direct write (same pattern as predicted_producer_seq above)
+                # so the value is available immediately for execute_load
+                # processing in the same cycle (combined-call pattern).
+                s.lq_core.state_lq[s.pending_insert_load_lq_idx][
+                    "dest_phys_reg"
+                ] = s.pending_insert_load_dest_phys_reg
                 # C3: Buffer dependents setup for Cycle N+1 (two-phase
                 # pattern).  LQCoreCL's insert handler resets
                 # pending_producers=0 for entry reuse safety; the parent
@@ -966,7 +980,14 @@ class LSQParentCL(Component):
                 # prevents the C5 scan from re-firing if the entry is still
                 # valid (pyisa ADR 0002 — keeps the wakeup chain alive).
                 if slot["squashed"]:
-                    s.lsq_execute_resp(load_seqnum, 0, 0)
+                    # Bug 5: fire LSQExecuteRespBundle with squashed=True.
+                    # dest_phys_reg still needed so WriteBack can wake dependents.
+                    # is_async=False: no D-Cache access (squash short-circuit).
+                    s.lsq_execute_resp(LSQExecuteRespBundle.create_load(
+                        load_seqnum, slot["tid"], 0, 0,
+                        s.lq_core.state_lq[lq_idx]["dest_phys_reg"],
+                        squashed=True, is_async=False,
+                    ))
                     s.fu_or_lsq_done_idx(slot["inst_list_idx"])
                     # H5 (Spec §1.4): fire ro_inst_executed alongside the
                     # direct fu_or_lsq_done_idx call (C6 squashed bypass).
@@ -977,7 +998,13 @@ class LSQParentCL(Component):
                 elif slot.get("predicated"):  # GAP-R3-1: predicated-false fast path
                     # Skip DTLB/CAM/D-Cache; same short-circuit as squashed-bypass.
                     # Result=0 per spec §3.3 "execute_resp with zero result".
-                    s.lsq_execute_resp(load_seqnum, 0, 0)
+                    # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
+                    # squashed=False: predicated-false still writes 0 to dest reg.
+                    s.lsq_execute_resp(LSQExecuteRespBundle.create_load(
+                        load_seqnum, slot["tid"], 0, 0,
+                        s.lq_core.state_lq[lq_idx]["dest_phys_reg"],
+                        is_async=False,
+                    ))
                     s.fu_or_lsq_done_idx(slot["inst_list_idx"])
                     s.ro_inst_executed(load_seqnum, slot["tid"])
                     s.lq_core.state_lq[lq_idx]["completed"] = True
@@ -1058,7 +1085,12 @@ class LSQParentCL(Component):
                 # access, short-circuit to execute_resp + fu_or_lsq_done_idx.
                 # See the execute_load block above for the full rationale.
                 if slot["squashed"]:
-                    s.lsq_execute_resp(store_seqnum, 0, 0)
+                    # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
+                    # Stores have dest_count=0 (no PhysRegFile write).
+                    # create_store_bypass sets squashed=True, dest_count=0.
+                    s.lsq_execute_resp(LSQExecuteRespBundle.create_store_bypass(
+                        store_seqnum, slot["tid"], squashed=True,
+                    ))
                     s.fu_or_lsq_done_idx(slot["inst_list_idx"])
                     # H5 (Spec §1.4): fire ro_inst_executed alongside the
                     # direct fu_or_lsq_done_idx call (C6 squashed bypass).
@@ -1201,7 +1233,12 @@ class LSQParentCL(Component):
                                     fault_val = f0_fault if f0_fault != 0 else f1_fault
                                     entry["completed"] = True
                                     entry["fsm"] = "complete"
-                                    s.lsq_execute_resp(entry["seqnum"], 0, fault_val)
+                                    # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
+                                    # is_async=False: translation fault is combinational.
+                                    s.lsq_execute_resp(LSQExecuteRespBundle.create_load(
+                                        entry["seqnum"], entry["tid"], 0, fault_val,
+                                        entry["dest_phys_reg"], is_async=False,
+                                    ))
                                 else:
                                     entry["eff_addr_valid"] = True
                                     entry["phys_addr"] = entry["split"]["frag0_paddr"]
@@ -1222,7 +1259,12 @@ class LSQParentCL(Component):
                                     fault_val = f0_fault if f0_fault != 0 else f1_fault
                                     entry["completed"] = True
                                     entry["fsm"] = "complete"
-                                    s.lsq_execute_resp(entry["seqnum"], 0, fault_val)
+                                    # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
+                                    # is_async=False: translation fault is combinational.
+                                    s.lsq_execute_resp(LSQExecuteRespBundle.create_load(
+                                        entry["seqnum"], entry["tid"], 0, fault_val,
+                                        entry["dest_phys_reg"], is_async=False,
+                                    ))
                                 else:
                                     entry["eff_addr_valid"] = True
                                     entry["phys_addr"] = paddr  # frag0_paddr
@@ -1235,7 +1277,12 @@ class LSQParentCL(Component):
                                 # with fault, skip D-Cache access.
                                 entry["completed"] = True
                                 entry["fsm"] = "complete"
-                                s.lsq_execute_resp(entry["seqnum"], 0, fault)
+                                # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
+                                # is_async=False: translation fault is combinational.
+                                s.lsq_execute_resp(LSQExecuteRespBundle.create_load(
+                                    entry["seqnum"], entry["tid"], 0, fault,
+                                    entry["dest_phys_reg"], is_async=False,
+                                ))
                             else:
                                 s.parent_lq_set_phys_addr(actual_idx, paddr)
                 s.pending_translate_result_processed = True

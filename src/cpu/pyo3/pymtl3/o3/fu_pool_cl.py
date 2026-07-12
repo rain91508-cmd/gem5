@@ -81,6 +81,8 @@ from pyisa.riscv.phase_dataclasses import (
     VecWholeRegMoveOperands, VecScalarMoveOperands, VecExtractToScalarOperands,
     VecLsuUnitStrideLoadOperands, VecLsuUnitStrideStoreOperands,
     VecLsuStubOperands,
+    LsuIntLoadOperands, LsuIntStoreOperands,
+    LsuFloatLoadOperands, LsuFloatStoreOperands,
 )
 
 # R33: Use Enum instead of string literals for cluster names.
@@ -496,7 +498,9 @@ class FUPoolCL(Component):
         def _build_operands(inst, operands_data):
             """Build a category-typed Operands dataclass from raw operands_data.
 
-            D4: Handles all ~18 non-Mem categories (LSU_* go to LSQ, not FUPool).
+            D4: Handles all categories including LSU_* (STA/LDA uops route to
+            FUPool's AddressCalcFU per ADR 0027 Routing B; STD bypasses FUPool
+            via ReadOperandMemCL._route_handoff and goes directly to LSQ).
             CSR/System → Int/Branch clusters per IQ spec §2.1.
             Imports are at module level (no runtime ImportError catching).
             """
@@ -661,6 +665,28 @@ class FUPoolCL(Component):
             elif category == 'VEC_EXTRACT_TO_SCALAR':
                 return VecExtractToScalarOperands(
                     src_val_0=od[0] if len(od) > 0 else 0,
+                )
+
+            # --- LSU (Mem cluster — AddressCalcFU per ADR 0027 Routing B) ---
+            # STA/LDA uops route here for eff_addr computation. STD bypasses
+            # FUPool via ReadOperandMemCL._route_handoff (goes to LSQ directly).
+            elif category == 'LSU_INT_LOAD':
+                return LsuIntLoadOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                )
+            elif category == 'LSU_INT_STORE':
+                return LsuIntStoreOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                    src_val_1=od[1] if len(od) > 1 else 0,
+                )
+            elif category == 'LSU_FLOAT_LOAD':
+                return LsuFloatLoadOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                )
+            elif category == 'LSU_FLOAT_STORE':
+                return LsuFloatStoreOperands(
+                    src_val_0=od[0] if len(od) > 0 else 0,
+                    src_val_1=od[1] if len(od) > 1 else 0,
                 )
 
             # Unhandled category — fail hard (D3)

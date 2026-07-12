@@ -14,6 +14,20 @@ sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_store_set
 
 
+def _storelist_seqnums(dut):
+    """Return set of seqnums from valid storeList entries.
+
+    Implementation uses separate arrays (state_storeList_valid,
+    state_storeList_seqnum, state_storeList_ssid) per PyMTL3 CL
+    conventions for registered state.
+    """
+    return {
+        dut.state_storeList_seqnum[i]
+        for i in range(len(dut.state_storeList_valid))
+        if dut.state_storeList_valid[i]
+    }
+
+
 class TestReset:
     def test_ssit_all_invalid_after_reset(self):
         dut = make_store_set()
@@ -25,7 +39,7 @@ class TestReset:
 
     def test_storelist_empty_after_reset(self):
         dut = make_store_set()
-        assert len(dut.state_storeList) == 0
+        assert len(_storelist_seqnums(dut)) == 0
 
     def test_clearcounter_zero_after_reset(self):
         dut = make_store_set()
@@ -121,7 +135,7 @@ class TestIssueStore:
         dut.sim_tick()
         assert dut.state_validLFST[ssid] is True
         assert dut.state_LFST[ssid] == 5
-        assert 5 in dut.state_storeList
+        assert 5 in _storelist_seqnums(dut)
 
     def test_issue_store_accumulates_multiple(self):
         """Two issue_store calls accumulate two storeList entries."""
@@ -133,8 +147,8 @@ class TestIssueStore:
         dut.sim_tick()
         dut.issue_store(seqnum=10, ssid=ssid)
         dut.sim_tick()
-        assert 5 in dut.state_storeList
-        assert 10 in dut.state_storeList
+        assert 5 in _storelist_seqnums(dut)
+        assert 10 in _storelist_seqnums(dut)
         # LFST points to the most-recently-issued store
         assert dut.state_LFST[ssid] == 10
 
@@ -155,8 +169,8 @@ class TestSquash:
         dut.sim_tick()
         dut.squash(squashed_num=7, tid=0)
         dut.sim_tick()
-        assert 5 in dut.state_storeList
-        assert 10 not in dut.state_storeList
+        assert 5 in _storelist_seqnums(dut)
+        assert 10 not in _storelist_seqnums(dut)
         # LFST should point to seqnum 5 (the surviving store), not 10
         assert dut.state_LFST[ssid] == 5
 
@@ -170,7 +184,7 @@ class TestSquash:
         dut.sim_tick()
         dut.squash(squashed_num=100, tid=0)
         dut.sim_tick()
-        assert 5 in dut.state_storeList
+        assert 5 in _storelist_seqnums(dut)
         assert dut.state_LFST[ssid] == 5
 
     def test_squash_invalidates_lfst_when_no_survivors(self):
@@ -183,7 +197,7 @@ class TestSquash:
         dut.sim_tick()
         dut.squash(squashed_num=4, tid=0)
         dut.sim_tick()
-        assert 5 not in dut.state_storeList
+        assert 5 not in _storelist_seqnums(dut)
         assert dut.state_validLFST[ssid] is False
 
 

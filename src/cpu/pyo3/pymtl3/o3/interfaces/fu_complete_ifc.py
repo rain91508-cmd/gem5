@@ -272,6 +272,63 @@ class LSQExecuteRespBundle:
             bundle.result_data[0] = FUDestResult(valid=True, data=self.result)
         return bundle
 
+    # ------------------------------------------------------------------
+    # Factory methods — used by LSQ call sites to construct bundles with
+    # correct dest_count / wbinfo.dest_phys_reg for WriteBack.
+    # Bug 5 fix: LSQ previously fired lsq_execute_resp(seqnum, data, fault)
+    # with 3 positional args, but WriteBack expects an LSQExecuteRespBundle.
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def create_load(cls, seqnum, tid, result, fault, dest_phys_reg,
+                    squashed=False, is_async=True, is_sc=False):
+        """Factory for load/AMO execute responses (dest_count=1).
+
+        Loads/AMOs write one physical register (dest_count=1).  Even for
+        squashed/predicated bypass, dest_phys_reg must be valid so WriteBack
+        can call wb_wake_destreg to wake dependent instructions.
+
+        Args:
+            seqnum:         SeqNum of completing load
+            tid:            Thread ID
+            result:         Load data (0 for squashed/predicated bypass)
+            fault:          Fault code (0 = NoFault)
+            dest_phys_reg:  Physical register flat index for the destination
+            squashed:       True for squashed-bypass / predicated-false path
+            is_async:       True for D-Cache response (latency);
+                            False for forward hit / translation fault
+            is_sc:          True for SC result bit (load returns SC success)
+        """
+        return cls(
+            valid=True,
+            seqnum=seqnum,
+            tid=tid,
+            result=result,
+            fault=fault,
+            is_sc=is_sc,
+            is_async=is_async,
+            squashed=squashed,
+            dest_count=1,
+            wbinfo=WBInfo(dest_phys_reg=[dest_phys_reg, 0]),
+        )
+
+    @classmethod
+    def create_store_bypass(cls, seqnum, tid, squashed=True):
+        """Factory for store execute responses (dest_count=0).
+
+        Stores do not write a physical register (dest_count=0).  Used for
+        the squashed-store bypass path — WriteBack calls wb_wake_destreg
+        with an empty dest_phys_reg list (no-op wakeup).
+        """
+        return cls(
+            valid=True,
+            seqnum=seqnum,
+            tid=tid,
+            squashed=squashed,
+            dest_count=0,
+            wbinfo=WBInfo(),
+        )
+
 
 @dataclass
 class ROInstExecutedReq:

@@ -19,6 +19,7 @@ if _pymtl3_dir not in sys.path:
 from pymtl3 import (
     CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
 )
+from .interfaces.fu_complete_ifc import LSQExecuteRespBundle
 from .params import O3Params as P
 
 
@@ -56,6 +57,12 @@ class LQCoreCL(Component):
                     "strictly_ordered": False, "possible_load_violation": False,
                     "split": None,
                     "fsm": "idle", "tid": 0,
+                    # Bug 5: dest_phys_reg for WriteBack. Set at dispatch by
+                    # parent.up_process (same direct-write pattern as
+                    # predicted_producer_seq).  Used by LSQExecuteRespBundle
+                    # construction at execute_resp call sites so WriteBack
+                    # knows which physical register to write load data to.
+                    "dest_phys_reg": 0,
                     # ADR 0021 (C4): is_lr flag for LL/SC reservation clear on
                     # snoop ReExec (Spec §3.7).  Set by insert when the load is
                     # a load-reserved (LR) instruction.
@@ -647,9 +654,11 @@ class LQCoreCL(Component):
                             entry["has_stale_translation"] = False
                             entry["frag0_received"] = False
                             entry["frag1_received"] = False
-                            s.lsq_execute_resp(
-                                entry["seqnum"], merged_data, merged_fault
-                            )
+                            # Bug 5: fire LSQExecuteRespBundle (not 3 positional args)
+                            s.lsq_execute_resp(LSQExecuteRespBundle.create_load(
+                                entry["seqnum"], entry["tid"], merged_data,
+                                merged_fault, entry["dest_phys_reg"],
+                            ))
                             # GAP-4A: LR completion sets reservation
                             if entry.get("is_lr"):
                                 s.set_reservation(entry["phys_addr"], entry["tid"])
@@ -678,9 +687,11 @@ class LQCoreCL(Component):
                             entry["has_stale_translation"] = False
                             entry["frag0_received"] = False
                             entry["frag1_received"] = False
-                            s.lsq_execute_resp(
-                                entry["seqnum"], merged_data, merged_fault
-                            )
+                            # Bug 5: fire LSQExecuteRespBundle (not 3 positional args)
+                            s.lsq_execute_resp(LSQExecuteRespBundle.create_load(
+                                entry["seqnum"], entry["tid"], merged_data,
+                                merged_fault, entry["dest_phys_reg"],
+                            ))
                             # GAP-4A: LR completion sets reservation
                             if entry.get("is_lr"):
                                 s.set_reservation(entry["phys_addr"], entry["tid"])
@@ -695,8 +706,14 @@ class LQCoreCL(Component):
                         # Spec §3.11).  This is the ONLY site that clears
                         # has_stale_translation.
                         entry["has_stale_translation"] = False
-                        # Send execute response to WriteBack (C9: separate args, no try/except)
-                        s.lsq_execute_resp(entry["seqnum"], s.pending_dcache_resp_data, s.pending_dcache_resp_fault)
+                        # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
+                        # C9: no try/except — direct factory call.
+                        s.lsq_execute_resp(LSQExecuteRespBundle.create_load(
+                            entry["seqnum"], entry["tid"],
+                            s.pending_dcache_resp_data,
+                            s.pending_dcache_resp_fault,
+                            entry["dest_phys_reg"],
+                        ))
                         # GAP-4A: LR completion sets reservation
                         if entry.get("is_lr"):
                             s.set_reservation(entry["phys_addr"], entry["tid"])
@@ -1050,8 +1067,13 @@ class LQCoreCL(Component):
                     entry["data"] = fwd_data
                     entry["completed"] = True
                     entry["fsm"] = "complete"
-                    # C9: separate args, no try/except
-                    s.lsq_execute_resp(seqnum, fwd_data, 0)
+                    # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
+                    # C9: no try/except — direct factory call.
+                    # is_async=False: forward hit is combinational (no D-Cache).
+                    s.lsq_execute_resp(LSQExecuteRespBundle.create_load(
+                        seqnum, entry["tid"], fwd_data, 0,
+                        entry["dest_phys_reg"], is_async=False,
+                    ))
                 elif fwd_partial:
                     # C1: Partial overlap from a younger store → stall internally
                     # (ADR 0020: LSQ-owns-re-execution).  Clear eff_addr_valid

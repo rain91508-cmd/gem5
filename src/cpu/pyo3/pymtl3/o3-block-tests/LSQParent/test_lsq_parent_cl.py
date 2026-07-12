@@ -908,22 +908,17 @@ class TestWiringIntegration:
         assert dut.sq_store.state_sq[0]["seqnum"] == 99
 
     def test_lsq_execute_resp_delivered_with_separate_args(self):
-        """C9: lsq_execute_resp must be called with separate args
-        (seqnum, data, fault), NOT a single tuple.
+        """Bug 5: lsq_execute_resp must be called with an LSQExecuteRespBundle
+        (not 3 positional args, not a tuple).
 
-        Currently the code does:
-            s.lsq_execute_resp((seqnum, data, fault))  # tuple-wrapped
-        When connected to a real CalleeIfcCL whose method expects 3 separate
-        args, this raises TypeError (method gets 1 tuple, expects 3). The
-        try/except swallows it, so the call is silently dropped.
-
-        This test connects a separate-arg mock and verifies the call reaches
-        it. Fails with current tuple-wrapped call.
+        WriteBack's CalleeIfcCL expects a bundle with to_fu_complete_bundle().
+        This test connects a bundle-accepting mock and verifies the call reaches
+        it with correct fields.
         """
         dut = make_lsq_parent()
         fired = []
-        def capture(seqnum, data, fault):  # separate args, like real CalleeIfcCL
-            fired.append((seqnum, data, fault))
+        def capture(bundle):  # bundle, like real WriteBack CalleeIfcCL
+            fired.append(bundle)
         dut.lq_core.lsq_execute_resp.method = capture
         # Drive a load to completion: execute -> DTLB -> D-Cache response
         lq_idx = dut.insert_load(seqnum=7, tid=0, pc=0, mem_size=4)
@@ -935,9 +930,9 @@ class TestWiringIntegration:
         dut.lq_core.dcache_resp(0, 0xCAFE, 0)
         dut.sim_tick()  # LQCoreCL processes dcache_resp, fires lsq_execute_resp
         assert len(fired) == 1, f"lsq_execute_resp not delivered (fired={fired})"
-        assert fired[0][0] == 7       # seqnum
-        assert fired[0][1] == 0xCAFE  # data
-        assert fired[0][2] == 0       # fault
+        assert fired[0].seqnum == 7       # seqnum
+        assert fired[0].result == 0xCAFE  # data
+        assert fired[0].fault == 0        # fault
 
     def test_store_set_violation_delivered_with_separate_args(self):
         """C9 + ADR 0024 D2: store_set.violation must be called with separate
@@ -1017,12 +1012,12 @@ class TestTranslationFault:
 
     def test_translation_fault_load_completes_with_fault(self):
         """When translate_result returns fault != 0 for a load, the LSQ must
-        fire lsq_execute_resp(seqnum, data=0, fault) and mark the LQ entry
+        fire lsq_execute_resp(bundle) with fault and mark the LQ entry
         complete. The load must NOT proceed to D-Cache."""
         dut = make_lsq_parent()
         resp_fired = []
-        def capture_resp(seqnum, data, fault):
-            resp_fired.append((seqnum, data, fault))
+        def capture_resp(bundle):
+            resp_fired.append(bundle)
         dut.lq_core.lsq_execute_resp.method = capture_resp
         dcache_fired = []
         dut.lq_core.dcache_load_pa_req.method = lambda *a, **k: dcache_fired.append(a)
@@ -1038,9 +1033,9 @@ class TestTranslationFault:
         assert len(resp_fired) == 1, (
             f"lsq_execute_resp not fired on fault (resp_fired={resp_fired})"
         )
-        assert resp_fired[0][0] == 7   # seqnum
-        assert resp_fired[0][1] == 0   # data (0 on fault)
-        assert resp_fired[0][2] == 1   # fault
+        assert resp_fired[0].seqnum == 7   # seqnum
+        assert resp_fired[0].result == 0   # data (0 on fault)
+        assert resp_fired[0].fault == 1    # fault
         # Entry must be completed
         assert dut.lq_core.state_lq[0]["completed"] is True
         assert dut.lq_core.state_lq[0]["fsm"] == "complete"
@@ -2058,7 +2053,7 @@ class TestSquashedBypass:
 
     def test_squashed_load_bypass(self):
         """C6: execute_load(squashed=True) skips DTLB/CAM/D-Cache and fires
-        execute_resp(seqnum, 0, 0) + fu_or_lsq_done_idx(inst_list_idx) directly
+        execute_resp(bundle) + fu_or_lsq_done_idx(inst_list_idx) directly
         (Spec §3.11)."""
         dut = make_lsq_parent()
         resp_calls = []
@@ -2077,12 +2072,26 @@ class TestSquashedBypass:
         dut.execute_load(
             lq_idx, vaddr=0x2000, tid=0, inst_list_idx=42, squashed=True)
         dut.sim_tick()  # bypass fires in up_process
-        # execute_resp must fire with (seqnum=10, data=0, fault=0)
+        # execute_resp must fire with a bundle (seqnum=10, result=0, fault=0,
+        # squashed=True, dest_count=1)
         assert len(resp_calls) == 1, (
             f"execute_resp should fire exactly once (resp_calls={resp_calls})"
         )
-        assert resp_calls[0] == (10, 0, 0), (
-            f"execute_resp args mismatch: got {resp_calls[0]}, want (10, 0, 0)"
+        bundle = resp_calls[0][0]
+        assert bundle.seqnum == 10, (
+            f"execute_resp seqnum: got {bundle.seqnum}, want 10"
+        )
+        assert bundle.result == 0, (
+            f"execute_resp result: got {bundle.result}, want 0"
+        )
+        assert bundle.fault == 0, (
+            f"execute_resp fault: got {bundle.fault}, want 0"
+        )
+        assert bundle.squashed is True, (
+            f"execute_resp squashed: got {bundle.squashed}, want True"
+        )
+        assert bundle.dest_count == 1, (
+            f"execute_resp dest_count: got {bundle.dest_count}, want 1"
         )
         # fu_or_lsq_done_idx must fire with inst_list_idx=42
         assert done_calls == [42], (
@@ -2096,7 +2105,7 @@ class TestSquashedBypass:
 
     def test_squashed_store_bypass(self):
         """C6: execute_store(squashed=True) skips DTLB/CAM/D-Cache and fires
-        execute_resp(seqnum, 0, 0) + fu_or_lsq_done_idx(inst_list_idx) directly
+        execute_resp(bundle) + fu_or_lsq_done_idx(inst_list_idx) directly
         (Spec §3.11)."""
         dut = make_lsq_parent()
         resp_calls = []
@@ -2115,8 +2124,21 @@ class TestSquashedBypass:
         assert len(resp_calls) == 1, (
             f"execute_resp should fire exactly once (resp_calls={resp_calls})"
         )
-        assert resp_calls[0] == (20, 0, 0), (
-            f"execute_resp args mismatch: got {resp_calls[0]}, want (20, 0, 0)"
+        bundle = resp_calls[0][0]
+        assert bundle.seqnum == 20, (
+            f"execute_resp seqnum: got {bundle.seqnum}, want 20"
+        )
+        assert bundle.result == 0, (
+            f"execute_resp result: got {bundle.result}, want 0"
+        )
+        assert bundle.fault == 0, (
+            f"execute_resp fault: got {bundle.fault}, want 0"
+        )
+        assert bundle.squashed is True, (
+            f"execute_resp squashed: got {bundle.squashed}, want True"
+        )
+        assert bundle.dest_count == 0, (
+            f"execute_resp dest_count: got {bundle.dest_count}, want 0 (store)"
         )
         assert done_calls == [99], (
             f"fu_or_lsq_done_idx should fire with 99 (done_calls={done_calls})"
@@ -2406,7 +2428,7 @@ class TestAmoLqSqPair:
         dut.sim_tick(); dut.sim_tick()  # LQ set_phys_addr + forward_query
         dut.sim_tick()  # extra safety
         # Forward path taken: lsq_execute_resp fired with forwarded data, NOT D-Cache
-        forwarded = [c for c in resp_calls if len(c) >= 2 and c[1] == 0xDEAD]
+        forwarded = [c for c in resp_calls if c[0].result == 0xDEAD]
         assert len(forwarded) > 0, (
             "AMO LQ should forward from the different-seqnum store "
             f"(resp_calls={resp_calls}, dcache_calls={dcache_calls})"
@@ -5065,9 +5087,9 @@ class TestEndToEndIntegration:
         assert len(resp_calls) >= 1, (
             f"lsq_execute_resp should fire with merged data"
         )
-        assert resp_calls[0][1] == EXPECTED_MERGED, (
+        assert resp_calls[0][0].result == EXPECTED_MERGED, (
             f"lsq_execute_resp merged data mismatch: "
-            f"got 0x{resp_calls[0][1]:X}, expected 0x{EXPECTED_MERGED:X}"
+            f"got 0x{resp_calls[0][0].result:X}, expected 0x{EXPECTED_MERGED:X}"
         )
 
     # ------------------------------------------------------------------

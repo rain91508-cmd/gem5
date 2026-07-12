@@ -296,21 +296,29 @@ class DispatchCL(Component):
                 dispatched_count += 1
                 iq_req = _build_iq_req(head_inst)
                 if is_load:
+                    # Bug 5: pass dest_phys_reg so LSQ can construct
+                    # LSQExecuteRespBundle with correct wbinfo.dest_phys_reg
+                    # for WriteBack.  Loads have exactly 1 dest reg (even
+                    # lw x0 maps to a phys reg); default 0 if list is empty.
+                    dest_phys_reg = (
+                        iq_req.phys_dest_reg[0].flat_index
+                        if iq_req.phys_dest_reg else 0
+                    )
                     lq_idx = s.lsq_insert_load(
                         head_inst.get("seqnum", 0), tid,
                         head_inst.get("pc", 0),
-                        head_inst.get("mem_size", 0),
-                        head_inst.get("IsLR", False),
-                        False,
+                        mem_size=head_inst.get("mem_size", 0),
+                        is_lr=head_inst.get("IsLR", False),
+                        dest_phys_reg=dest_phys_reg,
                     )
                     iq_req.lq_idx = lq_idx
                 elif is_store:
                     sq_idx = s.lsq_insert_store(
                         head_inst.get("seqnum", 0), tid,
                         head_inst.get("pc", 0),
-                        head_inst.get("IsAtomic", False),
-                        head_inst.get("IsSC", False),
-                        head_inst.get("mem_size", 0),
+                        is_atomic=head_inst.get("IsAtomic", False),
+                        mem_size=head_inst.get("mem_size", 0),
+                        is_sc=head_inst.get("IsSC", False),
                     )
                     iq_req.sq_idx = sq_idx
                 s.iq_dispatch(iq_req)

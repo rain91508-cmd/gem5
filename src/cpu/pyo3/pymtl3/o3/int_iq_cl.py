@@ -299,13 +299,18 @@ class IntIQCL(Component):
                                             if srcs[s_idx].flat_index == flat_idx:
                                                 s.state_entries[dep_idx]["src_ready"][s_idx] = True
                                                 break
-                                    # R_FV08: explicit loop instead of all()
-                                    _all_ready = True
-                                    for s_idx in range(s.cfg_max_src_regs):
-                                        if not s.state_entries[dep_idx]["src_ready"][s_idx]:
-                                            _all_ready = False
-                                            break
-                                    s.state_entries[dep_idx]["all_srcs_ready"] = _all_ready
+                                        # R_FV08: explicit loop instead of all()
+                                        # Bug fix: bound by ns (actual src reg count),
+                                        # not cfg_max_src_regs — unused slots default
+                                        # to False and would block wakeup forever.
+                                        _all_ready = True
+                                        for s_idx in range(s.cfg_max_src_regs):
+                                            if s_idx >= ns:
+                                                break
+                                            if not s.state_entries[dep_idx]["src_ready"][s_idx]:
+                                                _all_ready = False
+                                                break
+                                        s.state_entries[dep_idx]["all_srcs_ready"] = _all_ready
                 s.pending_wakeup_dests.clear()
 
                 # --- 3. Apply dispatch insert ---

@@ -17,7 +17,6 @@ from conftest import make_iew
 from o3.interfaces.fu_complete_ifc import (
     FUCompleteBundle,
     FUDestResult,
-    LSQExecuteRespBundle,
     WBInfo,
 )
 from o3.interfaces.rename_iew_ifc import RenameToIEWReq
@@ -761,11 +760,7 @@ class TestE2ELoadMemoryPath:
     Note: execute_load is not yet wired from ReadOperandMem in IEWCL (the
     load FU path is a known gap). We use gray-box injection of execute_load
     on the LSQ sub-block to drive the DTLB req, consistent with the plan's
-    fallback strategy. Additionally, the LSQ fires lsq_execute_resp with
-    3 positional args (seqnum, data, fault) but WriteBack expects an
-    LSQExecuteRespBundle. A bridge wrapper constructs the bundle from the
-    3 args (using the known dest_phys_reg from the rename request) so the
-    rf_write path can be verified end-to-end.
+    fallback strategy.
     """
 
     def test_load_completes_through_memory_path(self):
@@ -837,15 +832,6 @@ class TestE2ELoadMemoryPath:
         assert (
             dut.lsq.state_lq_alloc[0] >= 1
         ), f"LSQ insert failed: state_lq_alloc={dut.lsq.state_lq_alloc[0]}"
-
-        # Gray-box: dispatch_cl.py passes mem_size as the strictly_ordered
-        # positional arg (positional arg mismatch in lsq_insert_load call),
-        # so the LQ entry's size field ends up False instead of 4, and
-        # strictly_ordered ends up truthy (4). Set both to their intended
-        # values so the D-Cache req size signal is verified correctly.
-        # This is a pre-existing dispatch bug, not the focus of this test.
-        dut.lsq.lq_core.state_lq[0]["size"] = 4
-        dut.lsq.lq_core.state_lq[0]["strictly_ordered"] = False
 
         # Tick a few more times to see if the full E2E path triggers DTLB req
         for _ in range(5):
@@ -925,28 +911,6 @@ class TestE2ELoadMemoryPath:
         assert (
             load_args[3] == 0
         ), f"dcache_load_pa_req tag: expected 0, got {load_args[3]}"
-
-        # Bridge the lsq_execute_resp arg mismatch: LSQ fires (seqnum, data,
-        # fault) with 3 positional args, but WriteBack's CalleeIfcCL expects
-        # an LSQExecuteRespBundle. Replace the CallerIfcCL method to construct
-        # the bundle from the 3 args (using the known dest_phys_reg from the
-        # rename request) so the rf_write path can be verified.
-        _dest_phys_reg = 20  # from phys_dest in the rename req above
-        _orig_lsq_resp = dut.lsq.lsq_execute_resp.method
-
-        def _bridge_lsq_resp(seqnum, data, fault, *a, **kw):
-            bundle = LSQExecuteRespBundle(
-                valid=True,
-                seqnum=seqnum,
-                tid=0,
-                result=data,
-                fault=fault,
-                dest_count=1,
-                wbinfo=WBInfo(dest_phys_reg=[_dest_phys_reg, 0]),
-            )
-            _orig_lsq_resp(bundle)
-
-        dut.lsq.lsq_execute_resp.method = _bridge_lsq_resp
 
         # Respond to D-Cache: return data=0xCAFE
         dut.lsq_dcache_resp(tag, 0xCAFE, 0)  # tag, data, fault
@@ -1035,18 +999,6 @@ class TestE2EStoreMemoryPath:
         assert (
             dut.lsq.state_sq_alloc[0] >= 1
         ), f"LSQ SQ insert failed: state_sq_alloc={dut.lsq.state_sq_alloc[0]}"
-
-        # Gray-box: dispatch_cl passes positional args to insert_store in the
-        # order (seqnum, tid, pc, is_atomic, is_sc, mem_size), but the LSQ
-        # parent signature is (seqnum, tid, pc, is_atomic, mem_size, is_sc, ...).
-        # So mem_size=4 lands in is_sc (truthy) and is_sc=False lands in mem_size.
-        # The parent's up_process then directly writes is_sc=4 onto the SQ entry.
-        # In the writeback engine, is_sc=truthy + no reservation triggers the
-        # SC-failure fast-complete path (committed=True WITHOUT firing
-        # dcache_store_pa_req).  Fix both fields explicitly (same gray-box
-        # pattern as Task 5's LQ size fix).
-        dut.lsq.sq_store.state_sq[0]["size"] = 4
-        dut.lsq.sq_store.state_sq[0]["is_sc"] = False
 
         # Inject store address (STA) + store data (STD) directly on the LSQ.
         # ADR 0027: stores are decomposed into STA + STD.  StorePorts=2 so
@@ -1197,9 +1149,6 @@ class TestE2EVAProbePath:
         for _ in range(3):
             dut.sim_tick()
 
-        # Gray-box: fix dispatch size bug (same as Task 5)
-        dut.lsq.lq_core.state_lq[0]["size"] = 4
-
         # Tick a few more times to see if DTLB req fires naturally
         for _ in range(5):
             if dtlb_req_calls:
@@ -1284,9 +1233,6 @@ class TestE2EVAProbePath:
         # Tick to dispatch + LSQ insert (3 ticks)
         for _ in range(3):
             dut.sim_tick()
-
-        # Gray-box: fix dispatch size bug (same as Task 5)
-        dut.lsq.lq_core.state_lq[0]["size"] = 4
 
         # Tick a few more times to see if DTLB req fires
         for _ in range(5):
@@ -1376,9 +1322,6 @@ class TestE2EVAProbePath:
         # Tick to dispatch + LSQ insert (3 ticks)
         for _ in range(3):
             dut.sim_tick()
-
-        # Gray-box: fix dispatch size bug (same as Task 5)
-        dut.lsq.lq_core.state_lq[0]["size"] = 4
 
         # Tick a few more times to see if DTLB req fires
         for _ in range(5):

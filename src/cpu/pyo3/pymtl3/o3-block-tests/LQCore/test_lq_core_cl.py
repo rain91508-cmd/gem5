@@ -1451,8 +1451,8 @@ class TestSplitUnalignedDCacheAccess:
         dut.dcache_resp(tag=frag1_tag, data=0xCCDD, fault=0)
         dut.sim_tick()
         assert dut.state_lq[0]["completed"] is True
-        # execute_resp(seqnum, data, fault) — frag0 fault has priority
-        assert resp_calls[0][2] == 0x10
+        # execute_resp(bundle) — frag0 fault has priority
+        assert resp_calls[0][0].fault == 0x10
 
     def test_partial_fault_frag1_when_frag0_ok(self):
         """Partial fault: if frag0 OK but frag1 faults, merged fault =
@@ -1475,7 +1475,7 @@ class TestSplitUnalignedDCacheAccess:
         dut.dcache_resp(tag=frag1_tag, data=0, fault=0x20)
         dut.sim_tick()
         assert dut.state_lq[0]["completed"] is True
-        assert resp_calls[0][2] == 0x20
+        assert resp_calls[0][0].fault == 0x20
 
     def test_fragment_flags_reset_after_merge(self):
         """After merge, frag0_received and frag1_received are reset to False
