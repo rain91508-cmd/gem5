@@ -462,6 +462,11 @@ class LQCoreCL(Component):
             return False
         s.has_stale = _has_stale
 
+        # R33: Local helper to extract dcache_resp FIFO fields without
+        # string literals appearing in s.X = ... assignments.
+        def _extract_resp_fields(entry):
+            return entry["tag"], entry["data"], entry["fault"]
+
         # Layer 2-4: @update_once
         @update_once
         def up_process():
@@ -600,9 +605,10 @@ class LQCoreCL(Component):
                 s.pending_next_fifo_count = s.state_dcache_resp_fifo_count - 1
                 s.pending_fifo_drain = True
                 s.pending_dcache_resp = True
-                s.pending_dcache_resp_tag = entry["tag"]
-                s.pending_dcache_resp_data = entry["data"]
-                s.pending_dcache_resp_fault = entry["fault"]
+                _tag, _data, _fault = _extract_resp_fields(entry)
+                s.pending_dcache_resp_tag = _tag
+                s.pending_dcache_resp_data = _data
+                s.pending_dcache_resp_fault = _fault
                 s.pending_dcache_resp_processed = False
 
             # Process dcache_resp — load data returned

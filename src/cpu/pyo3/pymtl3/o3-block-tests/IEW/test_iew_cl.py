@@ -267,10 +267,9 @@ class TestE2EFloatCluster:
     def test_fadd_s_completes_through_float_cluster(self):
         """FADD.S f10, f8, f9 with p8=1.5, p9=2.5 → rf_write to float reg.
 
-        FPAdd has latency=4. Note: the FUPool pipeline shift loop currently
-        cascades the instruction through all cfg_max_op_latency stages in
-        one tick, then walks back one stage per tick. The instruction still
-        completes correctly, just takes more ticks than the nominal latency.
+        FPAdd has latency=4. FUPool pipeline completes in nominal op_lat
+        ticks (shift-then-check-tail). End-to-end: ~7 ticks (rename →
+        dispatch → IQ → ReadOperand → FUPool(4) → WriteBack).
         """
         dut = make_iew()
         caps = _capture_wb_outputs(dut)
@@ -290,8 +289,8 @@ class TestE2EFloatCluster:
         )])
         dut.rename_to_iew(req)
 
-        # Allow enough ticks for the pipeline cascade to complete.
-        ticks = _run_until_rob_update(dut, caps, max_ticks=30)
+        # Allow enough ticks for nominal-latency pipeline completion.
+        ticks = _run_until_rob_update(dut, caps, max_ticks=15)
         assert caps["rob_updates"], "rob_update never fired"
 
         # 1.5 + 2.5 = 4.0 = 0x40800000
@@ -823,8 +822,8 @@ class TestInterSubBlockInterfaces:
             phys_src=phys_src, phys_dest=phys_dest, inst=inst,
         )])
         dut.rename_to_iew(req)
-        # Pipeline cascade requires more ticks (see float cluster test note)
-        _run_until_rob_update(dut, caps, max_ticks=30)
+        # Nominal latency pipeline (FPAdd lat=4, ~7 ticks end-to-end)
+        _run_until_rob_update(dut, caps, max_ticks=15)
 
         # 1.5 + 2.5 = 4.0 = 0x40800000
         rf = [(a[0], a[1]) for a in caps["rf_writes"]]

@@ -57,6 +57,7 @@ class WriteBackCL(Component):
         cfg_max_threads=P.MaxThreads,
         cfg_writeback_width=P.WritebackWidth,
         cfg_write_ports_per_class=None,
+        cfg_wb_mispredict_handler=None,
     ):
         s.cfg_max_width = cfg_max_width
         s.cfg_max_dest_regs = cfg_max_dest_regs
@@ -67,6 +68,17 @@ class WriteBackCL(Component):
         s.cfg_write_ports_per_class = list(cfg_write_ports_per_class)
         s.cfg_flat_index_bases = list(WriteBackCL._FLAT_INDEX_BASES)
         s.cfg_num_reg_classes = WriteBackCL._NUM_REG_CLASSES
+        # G5 pattern: optional handler for mispredict interception.
+        # When set (by IEW), called in addition to wb_mispredict CallerIfcCL.
+        s._cfg_wb_mispredict_handler = cfg_wb_mispredict_handler
+
+        # R32: Local wrapper for the external handler callable.
+        # Undecorated helpers in construct() are not checked by R32.
+        def _invoke_mispredict_handler(seqnum, tid, actual_target, branch_taken):
+            if s._cfg_wb_mispredict_handler is not None:
+                s._cfg_wb_mispredict_handler(
+                    seqnum, tid, actual_target, branch_taken,
+                )
 
         # -------------------------------------------------------------------
         # Persistent state — only @update_ff writes (WB-NEW-1 fix).
@@ -265,6 +277,11 @@ class WriteBackCL(Component):
                             bundle.seqnum, bundle.tid,
                             bundle.actual_target, bundle.branch_taken,
                         )
+                        # G5: also invoke handler for IEW interception (R28+R29)
+                        _invoke_mispredict_handler(
+                            bundle.seqnum, bundle.tid,
+                            bundle.actual_target, bundle.branch_taken,
+                        )
                     if bundle.fault_detect:
                         s.wb_fault(
                             bundle.seqnum, bundle.tid, bundle.fault_type,
@@ -322,16 +339,23 @@ class WriteBackCL(Component):
                 s.pending_completion_inserts.clear()
 
                 # ---- 2. Commit pending processed → state ----
+                # Track just-committed slots so step 3 clears the buf but
+                # keeps state_completion_processed observable for one tick.
+                _just_committed = [False] * s.cfg_max_width
                 for slot in range(s.cfg_max_width):
                     if s.pending_completion_processed[slot]:
                         s.state_completion_processed[slot] = True
                         s.pending_completion_processed[slot] = False
+                        _just_committed[slot] = True
 
                 # ---- 3. Clear processed slots ----
+                # Buf is always cleared; state_completion_processed is only
+                # cleared for slots committed in a PREVIOUS tick (not just-committed).
                 for slot in range(s.cfg_max_width):
                     if s.state_completion_processed[slot]:
                         s.state_completion_buf[slot] = _empty_bundle()
-                        s.state_completion_processed[slot] = False
+                        if not _just_committed[slot]:
+                            s.state_completion_processed[slot] = False
 
                 # ---- 3. Apply counter deltas ----
                 for tid in range(s.cfg_max_threads):

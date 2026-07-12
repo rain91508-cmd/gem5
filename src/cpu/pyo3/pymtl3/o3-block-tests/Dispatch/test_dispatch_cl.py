@@ -166,7 +166,11 @@ class TestBackpressure:
 
     def test_iq_not_ready_skips_dispatch(self):
         """RED: iq_dispatch.rdy()=False → instruction stays in FIFO,
-        iq_dispatch.method is NOT called."""
+        iq_dispatch.method is NOT called.
+
+        Pending-ops: rename push deferred to @update_ff. Entry visible in
+        state_fifos at tick N+1 (not N).
+        """
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
         dut.iq_dispatch.method = lambda req: iq_calls.append(req)
@@ -177,12 +181,20 @@ class TestBackpressure:
         dut.sim_tick()
 
         assert len(iq_calls) == 0, "Dispatched despite iq_dispatch not ready"
+        # Pending-ops: entry in pending_rename_entries, not yet in state_fifos
+        assert len(dut.state_fifos[0]) == 0, "Push deferred to @update_ff"
+        dut.sim_tick()
         assert len(dut.state_fifos[0]) == 1, "Instruction lost from FIFO"
 
     def test_iq_ready_dispatches_normally(self):
         """Sanity: iq_dispatch.rdy()=True → instruction dispatched.
-        DISPATCH-2: pops are deferred to @update_ff, so the FIFO entry
-        persists for one extra tick after dispatch."""
+
+        Pending-ops: both push and pop deferred to @update_ff. They cancel
+        out in the same tick (push then pop), so the entry is never visible
+        in state_fifos. Pop-deferral visibility is tested by
+        test_backpressure_then_ready_dispatches (where push and pop happen
+        in different ticks).
+        """
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
         dut.iq_dispatch.method = lambda req: iq_calls.append(req)
@@ -193,14 +205,18 @@ class TestBackpressure:
         dut.sim_tick()
 
         assert len(iq_calls) == 1, "Instruction not dispatched"
-        # Pop deferred: entry still in FIFO until next @update_ff
-        assert len(dut.state_fifos[0]) == 1, "FIFO entry should persist (pop deferred)"
+        # Push+pop cancel in same @update_ff: entry never visible in state_fifos
+        assert len(dut.state_fifos[0]) == 0, "Push+pop cancel in same @update_ff"
         dut.sim_tick()
-        assert len(dut.state_fifos[0]) == 0, "Pop should be applied after extra tick"
+        assert len(dut.state_fifos[0]) == 0, "Entry already consumed"
 
     def test_lsq_load_not_ready_skips_dispatch(self):
         """RED: lsq_insert_load.rdy()=False → load stays in FIFO,
-        neither lsq_insert_load nor iq_dispatch is called."""
+        neither lsq_insert_load nor iq_dispatch is called.
+
+        Pending-ops: rename push deferred to @update_ff. Entry visible in
+        state_fifos at tick N+1 (not N).
+        """
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
         load_calls = []
@@ -216,11 +232,18 @@ class TestBackpressure:
 
         assert len(load_calls) == 0, "LSQ insert called despite not ready"
         assert len(iq_calls) == 0, "IQ dispatch called despite LSQ not ready"
+        # Pending-ops: entry in pending_rename_entries, not yet in state_fifos
+        assert len(dut.state_fifos[0]) == 0, "Push deferred to @update_ff"
+        dut.sim_tick()
         assert len(dut.state_fifos[0]) == 1, "Load lost from FIFO"
 
     def test_lsq_store_not_ready_skips_dispatch(self):
         """RED: lsq_insert_store.rdy()=False → store stays in FIFO,
-        neither lsq_insert_store nor iq_dispatch is called."""
+        neither lsq_insert_store nor iq_dispatch is called.
+
+        Pending-ops: rename push deferred to @update_ff. Entry visible in
+        state_fifos at tick N+1 (not N).
+        """
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
         store_calls = []
@@ -236,6 +259,9 @@ class TestBackpressure:
 
         assert len(store_calls) == 0, "LSQ insert called despite not ready"
         assert len(iq_calls) == 0, "IQ dispatch called despite LSQ not ready"
+        # Pending-ops: entry in pending_rename_entries, not yet in state_fifos
+        assert len(dut.state_fifos[0]) == 0, "Push deferred to @update_ff"
+        dut.sim_tick()
         assert len(dut.state_fifos[0]) == 1, "Store lost from FIFO"
 
     def test_lsq_load_uses_caller_ifc_port(self):
@@ -301,7 +327,14 @@ class TestSquash:
     def test_squash_discards_younger_entries(self):
         # Block dispatch via IQ backpressure (not manual FSM) so the new
         # FSM logic correctly detects the block and skips dispatch.
+        #
+        # Pending-ops: rename push, squash filter, and pop all deferred to
+        # @update_ff. The dispatch view (up_process) applies the squash
+        # filter immediately, so seq60 is never dispatched. But state_fifos
+        # filter+pop are applied in the next up_commit.
         dut = make_dispatch(cfg_dispatch_width=4)
+        iq_calls = []
+        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
 
         # Fill FIFO with block active.
         save_rdy = dut.iq_dispatch.rdy
@@ -312,24 +345,31 @@ class TestSquash:
         ])
         dut.rename_to_iew(req)
         dut.sim_tick()
-        assert len(dut.state_fifos[0]) == 2, "Rename items not buffered"
         # FSM transition is pending (committed next @update_ff).
         assert dut.pending_fsm_next[0] == FSM_BLOCKED, (
             "Pending FSM transition to Blocked expected"
         )
+        # Pending-ops: entries in pending_rename_entries, not yet in state_fifos
+        assert len(dut.state_fifos[0]) == 0, "Push deferred to @update_ff"
+        dut.sim_tick()
+        assert len(dut.state_fifos[0]) == 2, "Rename items not buffered"
         dut.iq_dispatch.rdy = save_rdy  # restore
 
         # Squash: boundary=50 → discard seqnum 60.
-        # FSM is BLOCKED. Squash filtering runs then the block clears
-        # and seqnum 10 is dispatched immediately (BLOCKED→RUNNING).
+        # FSM is BLOCKED. Squash filter applied to dispatch view in
+        # up_process → only seq10 is dispatched (BLOCKED→RUNNING).
         dut.ic_squash(tid=0, seqnum=50)
         dut.sim_tick()
-        # Pop deferred to @update_ff → fifo still holds [10]
-        assert len(dut.state_fifos[0]) == 1
-        assert dut.state_fifos[0][0]["seqnum"] == 10
-        # Next tick: pop applied → fifo empty
+        # seq10 dispatched, seq60 squashed (not dispatched)
+        assert len(iq_calls) == 1, "seq10 should be dispatched"
+        assert iq_calls[0].inst.seqnum == 10, (
+            "seq60 should be squashed, seq10 dispatched"
+        )
+        # Filter+pop deferred to next @update_ff — state_fifos unchanged
+        assert len(dut.state_fifos[0]) == 2, "Filter+pop deferred"
         dut.sim_tick()
-        assert len(dut.state_fifos[0]) == 0
+        # Filter removes seq60, pop removes seq10 — both applied in up_commit
+        assert len(dut.state_fifos[0]) == 0, "Filter+pop applied"
 
 
 class TestFSMSquashTransitions:

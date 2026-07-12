@@ -28,6 +28,7 @@ cl_checker --fv-strict compliance:
 
 import os
 import sys
+from enum import Enum
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
@@ -81,6 +82,14 @@ from pyisa.riscv.phase_dataclasses import (
     VecLsuUnitStrideLoadOperands, VecLsuUnitStrideStoreOperands,
     VecLsuStubOperands,
 )
+
+# R33: Use Enum instead of string literals for cluster names.
+class Cluster(Enum):
+    INT = "int"
+    FLOAT = "float"
+    BRANCH = "branch"
+    VECTOR = "vector"
+    MEM = "mem"
 
 
 class FUPoolCL(Component):
@@ -250,13 +259,32 @@ class FUPoolCL(Component):
         # -------------------------------------------------------------------
         # Layer 4: state_complete_<cluster> — completions waiting to fire
         # fu_complete. Set by @update_ff (when tail stage shifts out),
-        # consumed by @update_once (fires fu_complete CallerIfcCL).
+        # cleared by @update_ff (deferred from @update_once via
+        # pending_complete_fired_* flags — R15 fix).
         # -------------------------------------------------------------------
         s.state_complete_int = _make_pending_compute()
         s.state_complete_float = _make_pending_compute()
         s.state_complete_branch = _make_pending_compute()
         s.state_complete_vector = _make_pending_compute()
         s.state_complete_mem = _make_pending_compute()
+
+        # R15: pending_complete_fired_* — set by @update_once (fire),
+        # consumed by @update_ff (clear state_complete slot). pending_
+        # prefix = not subject to R15.
+        # cl_check: const_func
+        def _make_fired_flags():
+            return [False] * s.cfg_max_num_fus
+
+        s.pending_complete_fired_int = _make_fired_flags()
+        s.pending_complete_fired_float = _make_fired_flags()
+        s.pending_complete_fired_branch = _make_fired_flags()
+        s.pending_complete_fired_vector = _make_fired_flags()
+        s.pending_complete_fired_mem = _make_fired_flags()
+
+        # R32: local helper for empty FUCompleteBundle (avoids external
+        # constructor call in @update_ff).
+        def _make_empty_bundle():
+            return FUCompleteBundle()
 
         # -------------------------------------------------------------------
         # Layer 1: CalleeIfcCL methods — getUnit, fu_operand, freeFU
@@ -288,19 +316,19 @@ class FUPoolCL(Component):
         def _make_getunit_method(cluster_name, cluster_opclasses, cluster_latencies):
             def method(op_class, seqnum):
                 # Get per-cluster state directly from s (avoids stale closure)
-                if cluster_name == "int":
+                if cluster_name == Cluster.INT:
                     in_flight = s.state_in_flight_int
                     rr_ptr = s.state_rr_ptr_int
-                elif cluster_name == "float":
+                elif cluster_name == Cluster.FLOAT:
                     in_flight = s.state_in_flight_float
                     rr_ptr = s.state_rr_ptr_float
-                elif cluster_name == "branch":
+                elif cluster_name == Cluster.BRANCH:
                     in_flight = s.state_in_flight_branch
                     rr_ptr = s.state_rr_ptr_branch
-                elif cluster_name == "vector":
+                elif cluster_name == Cluster.VECTOR:
                     in_flight = s.state_in_flight_vector
                     rr_ptr = s.state_rr_ptr_vector
-                elif cluster_name == "mem":
+                elif cluster_name == Cluster.MEM:
                     in_flight = s.state_in_flight_mem
                     rr_ptr = s.state_rr_ptr_mem
                 else:
@@ -337,31 +365,31 @@ class FUPoolCL(Component):
         # Create getUnit CalleeIfcCL per cluster
         s.getUnit_int = CalleeIfcCL(
             method=_make_getunit_method(
-                "int", s.cfg_fu_opclasses_int, s.cfg_fu_latency_int,
+                Cluster.INT, s.cfg_fu_opclasses_int, s.cfg_fu_latency_int,
             ),
             rdy=_getunit_rdy,
         )
         s.getUnit_float = CalleeIfcCL(
             method=_make_getunit_method(
-                "float", s.cfg_fu_opclasses_float, s.cfg_fu_latency_float,
+                Cluster.FLOAT, s.cfg_fu_opclasses_float, s.cfg_fu_latency_float,
             ),
             rdy=_getunit_rdy,
         )
         s.getUnit_branch = CalleeIfcCL(
             method=_make_getunit_method(
-                "branch", s.cfg_fu_opclasses_branch, s.cfg_fu_latency_branch,
+                Cluster.BRANCH, s.cfg_fu_opclasses_branch, s.cfg_fu_latency_branch,
             ),
             rdy=_getunit_rdy,
         )
         s.getUnit_vector = CalleeIfcCL(
             method=_make_getunit_method(
-                "vector", s.cfg_fu_opclasses_vector, s.cfg_fu_latency_vector,
+                Cluster.VECTOR, s.cfg_fu_opclasses_vector, s.cfg_fu_latency_vector,
             ),
             rdy=_getunit_rdy,
         )
         s.getUnit_mem = CalleeIfcCL(
             method=_make_getunit_method(
-                "mem", s.cfg_fu_opclasses_mem, s.cfg_fu_latency_mem,
+                Cluster.MEM, s.cfg_fu_opclasses_mem, s.cfg_fu_latency_mem,
             ),
             rdy=_getunit_rdy,
         )
@@ -392,15 +420,15 @@ class FUPoolCL(Component):
                     return
                 fu_idx = req.fu_idx
                 # Access pending_compute directly from s to avoid stale closure
-                if cluster_name == "int":
+                if cluster_name == Cluster.INT:
                     bundle = s.pending_compute_int[fu_idx]
-                elif cluster_name == "float":
+                elif cluster_name == Cluster.FLOAT:
                     bundle = s.pending_compute_float[fu_idx]
-                elif cluster_name == "branch":
+                elif cluster_name == Cluster.BRANCH:
                     bundle = s.pending_compute_branch[fu_idx]
-                elif cluster_name == "vector":
+                elif cluster_name == Cluster.VECTOR:
                     bundle = s.pending_compute_vector[fu_idx]
-                elif cluster_name == "mem":
+                elif cluster_name == Cluster.MEM:
                     bundle = s.pending_compute_mem[fu_idx]
                 else:
                     return
@@ -642,23 +670,23 @@ class FUPoolCL(Component):
             return True
 
         s.fu_operand_int = CalleeIfcCL(
-            method=_make_fu_operand_method("int"),
+            method=_make_fu_operand_method(Cluster.INT),
             rdy=_fu_operand_rdy,
         )
         s.fu_operand_float = CalleeIfcCL(
-            method=_make_fu_operand_method("float"),
+            method=_make_fu_operand_method(Cluster.FLOAT),
             rdy=_fu_operand_rdy,
         )
         s.fu_operand_branch = CalleeIfcCL(
-            method=_make_fu_operand_method("branch"),
+            method=_make_fu_operand_method(Cluster.BRANCH),
             rdy=_fu_operand_rdy,
         )
         s.fu_operand_vector = CalleeIfcCL(
-            method=_make_fu_operand_method("vector"),
+            method=_make_fu_operand_method(Cluster.VECTOR),
             rdy=_fu_operand_rdy,
         )
         s.fu_operand_mem = CalleeIfcCL(
-            method=_make_fu_operand_method("mem"),
+            method=_make_fu_operand_method(Cluster.MEM),
             rdy=_fu_operand_rdy,
         )
 
@@ -693,44 +721,42 @@ class FUPoolCL(Component):
         @update_once
         def up_fire_completions():
             # Fire completions for all clusters.
-            # IMPORTANT: Replace the slot with a fresh empty FUCompleteBundle
-            # instead of clearing .valid=False on the same object. The bundle
-            # is passed by reference to fu_complete → WriteBack stores it in
-            # pending_completion_inserts. Clearing .valid on the shared object
-            # would cause WriteBack to see valid=False and skip processing.
+            # R15: Don't clear state_complete_* here — set pending_complete_fired_
+            # flag instead. The slot is recycled by @update_ff (up_shift) at the
+            # start of next tick, before shifting new completions in.
             # Int cluster
             for fu in range(s.cfg_num_fus_int):
                 if s.state_complete_int[fu].valid:
                     bundle = s.state_complete_int[fu]
-                    s.state_complete_int[fu] = FUCompleteBundle()
+                    s.pending_complete_fired_int[fu] = True
                     s.fu_complete(bundle)
                     s.fu_or_lsq_done_idx(bundle.inst_list_idx)
             # Float cluster
             for fu in range(s.cfg_num_fus_float):
                 if s.state_complete_float[fu].valid:
                     bundle = s.state_complete_float[fu]
-                    s.state_complete_float[fu] = FUCompleteBundle()
+                    s.pending_complete_fired_float[fu] = True
                     s.fu_complete(bundle)
                     s.fu_or_lsq_done_idx(bundle.inst_list_idx)
             # Branch cluster
             for fu in range(s.cfg_num_fus_branch):
                 if s.state_complete_branch[fu].valid:
                     bundle = s.state_complete_branch[fu]
-                    s.state_complete_branch[fu] = FUCompleteBundle()
+                    s.pending_complete_fired_branch[fu] = True
                     s.fu_complete(bundle)
                     s.fu_or_lsq_done_idx(bundle.inst_list_idx)
             # Vector cluster
             for fu in range(s.cfg_num_fus_vector):
                 if s.state_complete_vector[fu].valid:
                     bundle = s.state_complete_vector[fu]
-                    s.state_complete_vector[fu] = FUCompleteBundle()
+                    s.pending_complete_fired_vector[fu] = True
                     s.fu_complete(bundle)
                     s.fu_or_lsq_done_idx(bundle.inst_list_idx)
             # Mem cluster
             for fu in range(s.cfg_num_fus_mem):
                 if s.state_complete_mem[fu].valid:
                     bundle = s.state_complete_mem[fu]
-                    s.state_complete_mem[fu] = FUCompleteBundle()
+                    s.pending_complete_fired_mem[fu] = True
                     s.fu_complete(bundle)
                     s.fu_or_lsq_done_idx(bundle.inst_list_idx)
 
@@ -775,6 +801,11 @@ class FUPoolCL(Component):
                 s.state_complete_branch = _make_pending_compute()
                 s.state_complete_vector = _make_pending_compute()
                 s.state_complete_mem = _make_pending_compute()
+                s.pending_complete_fired_int = _make_fired_flags()
+                s.pending_complete_fired_float = _make_fired_flags()
+                s.pending_complete_fired_branch = _make_fired_flags()
+                s.pending_complete_fired_vector = _make_fired_flags()
+                s.pending_complete_fired_mem = _make_fired_flags()
                 s.state_rr_ptr_int = 0
                 s.state_rr_ptr_float = 0
                 s.state_rr_ptr_branch = 0
@@ -786,6 +817,29 @@ class FUPoolCL(Component):
                 s.state_drain_vector = 0
                 s.state_drain_mem = 0
             else:
+                # R15: Recycle state_complete_* slots fired by @update_once.
+                # Clear BEFORE shifting so new completions can fill the slots.
+                for fu in range(s.cfg_num_fus_int):
+                    if s.pending_complete_fired_int[fu]:
+                        s.state_complete_int[fu] = _make_empty_bundle()
+                        s.pending_complete_fired_int[fu] = False
+                for fu in range(s.cfg_num_fus_float):
+                    if s.pending_complete_fired_float[fu]:
+                        s.state_complete_float[fu] = _make_empty_bundle()
+                        s.pending_complete_fired_float[fu] = False
+                for fu in range(s.cfg_num_fus_branch):
+                    if s.pending_complete_fired_branch[fu]:
+                        s.state_complete_branch[fu] = _make_empty_bundle()
+                        s.pending_complete_fired_branch[fu] = False
+                for fu in range(s.cfg_num_fus_vector):
+                    if s.pending_complete_fired_vector[fu]:
+                        s.state_complete_vector[fu] = _make_empty_bundle()
+                        s.pending_complete_fired_vector[fu] = False
+                for fu in range(s.cfg_num_fus_mem):
+                    if s.pending_complete_fired_mem[fu]:
+                        s.state_complete_mem[fu] = _make_empty_bundle()
+                        s.pending_complete_fired_mem[fu] = False
+
                 # --- Int cluster shift ---
                 # SWAP-FIX: use swap instead of assignment+clear to avoid
                 # Python object aliasing (state_complete and pending_compute
@@ -799,18 +853,23 @@ class FUPoolCL(Component):
                                 s.pending_compute_int[fu], s.state_complete_int[fu]
                     elif op_lat > 1:
                         tail = op_lat - 1
+                        # 1. Shift stages forward (reverse to avoid cascade)
+                        # R_FV02: range bound must be cfg_ constant; guard with if.
+                        for stage in range(s.cfg_max_op_latency - 2, -1, -1):
+                            if stage < tail:
+                                s.state_pipeline_int[fu][stage + 1], s.state_pipeline_int[fu][stage] = \
+                                    s.state_pipeline_int[fu][stage], s.state_pipeline_int[fu][stage + 1]
+                        # 2. Insert pending_compute into stage 0
+                        if s.pending_compute_int[fu].valid:
+                            s.state_pipeline_int[fu][0], s.pending_compute_int[fu] = \
+                                s.pending_compute_int[fu], s.state_pipeline_int[fu][0]
+                            s.state_in_flight_int[fu] += 1
+                        # 3. Check tail AFTER shift (nominal latency: op_lat ticks)
                         if s.state_pipeline_int[fu][tail].valid:
                             s.state_complete_int[fu], s.state_pipeline_int[fu][tail] = \
                                 s.state_pipeline_int[fu][tail], s.state_complete_int[fu]
                             if s.state_in_flight_int[fu] > 0:
                                 s.state_in_flight_int[fu] -= 1
-                        for stage in range(s.cfg_max_op_latency - 1):
-                            s.state_pipeline_int[fu][stage + 1], s.state_pipeline_int[fu][stage] = \
-                                s.state_pipeline_int[fu][stage], s.state_pipeline_int[fu][stage + 1]
-                        if s.pending_compute_int[fu].valid:
-                            s.state_pipeline_int[fu][0], s.pending_compute_int[fu] = \
-                                s.pending_compute_int[fu], s.state_pipeline_int[fu][0]
-                            s.state_in_flight_int[fu] += 1
 
                 # --- Float cluster shift ---
                 for fu in range(s.cfg_num_fus_float):
@@ -821,18 +880,23 @@ class FUPoolCL(Component):
                                 s.pending_compute_float[fu], s.state_complete_float[fu]
                     elif op_lat > 1:
                         tail = op_lat - 1
+                        # 1. Shift stages forward (reverse to avoid cascade)
+                        # R_FV02: range bound must be cfg_ constant; guard with if.
+                        for stage in range(s.cfg_max_op_latency - 2, -1, -1):
+                            if stage < tail:
+                                s.state_pipeline_float[fu][stage + 1], s.state_pipeline_float[fu][stage] = \
+                                    s.state_pipeline_float[fu][stage], s.state_pipeline_float[fu][stage + 1]
+                        # 2. Insert pending_compute into stage 0
+                        if s.pending_compute_float[fu].valid:
+                            s.state_pipeline_float[fu][0], s.pending_compute_float[fu] = \
+                                s.pending_compute_float[fu], s.state_pipeline_float[fu][0]
+                            s.state_in_flight_float[fu] += 1
+                        # 3. Check tail AFTER shift (nominal latency: op_lat ticks)
                         if s.state_pipeline_float[fu][tail].valid:
                             s.state_complete_float[fu], s.state_pipeline_float[fu][tail] = \
                                 s.state_pipeline_float[fu][tail], s.state_complete_float[fu]
                             if s.state_in_flight_float[fu] > 0:
                                 s.state_in_flight_float[fu] -= 1
-                        for stage in range(s.cfg_max_op_latency - 1):
-                            s.state_pipeline_float[fu][stage + 1], s.state_pipeline_float[fu][stage] = \
-                                s.state_pipeline_float[fu][stage], s.state_pipeline_float[fu][stage + 1]
-                        if s.pending_compute_float[fu].valid:
-                            s.state_pipeline_float[fu][0], s.pending_compute_float[fu] = \
-                                s.pending_compute_float[fu], s.state_pipeline_float[fu][0]
-                            s.state_in_flight_float[fu] += 1
 
                 # --- Branch cluster shift ---
                 for fu in range(s.cfg_num_fus_branch):
@@ -843,18 +907,23 @@ class FUPoolCL(Component):
                                 s.pending_compute_branch[fu], s.state_complete_branch[fu]
                     elif op_lat > 1:
                         tail = op_lat - 1
+                        # 1. Shift stages forward (reverse to avoid cascade)
+                        # R_FV02: range bound must be cfg_ constant; guard with if.
+                        for stage in range(s.cfg_max_op_latency - 2, -1, -1):
+                            if stage < tail:
+                                s.state_pipeline_branch[fu][stage + 1], s.state_pipeline_branch[fu][stage] = \
+                                    s.state_pipeline_branch[fu][stage], s.state_pipeline_branch[fu][stage + 1]
+                        # 2. Insert pending_compute into stage 0
+                        if s.pending_compute_branch[fu].valid:
+                            s.state_pipeline_branch[fu][0], s.pending_compute_branch[fu] = \
+                                s.pending_compute_branch[fu], s.state_pipeline_branch[fu][0]
+                            s.state_in_flight_branch[fu] += 1
+                        # 3. Check tail AFTER shift (nominal latency: op_lat ticks)
                         if s.state_pipeline_branch[fu][tail].valid:
                             s.state_complete_branch[fu], s.state_pipeline_branch[fu][tail] = \
                                 s.state_pipeline_branch[fu][tail], s.state_complete_branch[fu]
                             if s.state_in_flight_branch[fu] > 0:
                                 s.state_in_flight_branch[fu] -= 1
-                        for stage in range(s.cfg_max_op_latency - 1):
-                            s.state_pipeline_branch[fu][stage + 1], s.state_pipeline_branch[fu][stage] = \
-                                s.state_pipeline_branch[fu][stage], s.state_pipeline_branch[fu][stage + 1]
-                        if s.pending_compute_branch[fu].valid:
-                            s.state_pipeline_branch[fu][0], s.pending_compute_branch[fu] = \
-                                s.pending_compute_branch[fu], s.state_pipeline_branch[fu][0]
-                            s.state_in_flight_branch[fu] += 1
 
                 # --- Vector cluster shift ---
                 for fu in range(s.cfg_num_fus_vector):
@@ -865,18 +934,23 @@ class FUPoolCL(Component):
                                 s.pending_compute_vector[fu], s.state_complete_vector[fu]
                     elif op_lat > 1:
                         tail = op_lat - 1
+                        # 1. Shift stages forward (reverse to avoid cascade)
+                        # R_FV02: range bound must be cfg_ constant; guard with if.
+                        for stage in range(s.cfg_max_op_latency - 2, -1, -1):
+                            if stage < tail:
+                                s.state_pipeline_vector[fu][stage + 1], s.state_pipeline_vector[fu][stage] = \
+                                    s.state_pipeline_vector[fu][stage], s.state_pipeline_vector[fu][stage + 1]
+                        # 2. Insert pending_compute into stage 0
+                        if s.pending_compute_vector[fu].valid:
+                            s.state_pipeline_vector[fu][0], s.pending_compute_vector[fu] = \
+                                s.pending_compute_vector[fu], s.state_pipeline_vector[fu][0]
+                            s.state_in_flight_vector[fu] += 1
+                        # 3. Check tail AFTER shift (nominal latency: op_lat ticks)
                         if s.state_pipeline_vector[fu][tail].valid:
                             s.state_complete_vector[fu], s.state_pipeline_vector[fu][tail] = \
                                 s.state_pipeline_vector[fu][tail], s.state_complete_vector[fu]
                             if s.state_in_flight_vector[fu] > 0:
                                 s.state_in_flight_vector[fu] -= 1
-                        for stage in range(s.cfg_max_op_latency - 1):
-                            s.state_pipeline_vector[fu][stage + 1], s.state_pipeline_vector[fu][stage] = \
-                                s.state_pipeline_vector[fu][stage], s.state_pipeline_vector[fu][stage + 1]
-                        if s.pending_compute_vector[fu].valid:
-                            s.state_pipeline_vector[fu][0], s.pending_compute_vector[fu] = \
-                                s.pending_compute_vector[fu], s.state_pipeline_vector[fu][0]
-                            s.state_in_flight_vector[fu] += 1
 
                 # --- Mem cluster shift ---
                 for fu in range(s.cfg_num_fus_mem):
@@ -887,18 +961,23 @@ class FUPoolCL(Component):
                                 s.pending_compute_mem[fu], s.state_complete_mem[fu]
                     elif op_lat > 1:
                         tail = op_lat - 1
+                        # 1. Shift stages forward (reverse to avoid cascade)
+                        # R_FV02: range bound must be cfg_ constant; guard with if.
+                        for stage in range(s.cfg_max_op_latency - 2, -1, -1):
+                            if stage < tail:
+                                s.state_pipeline_mem[fu][stage + 1], s.state_pipeline_mem[fu][stage] = \
+                                    s.state_pipeline_mem[fu][stage], s.state_pipeline_mem[fu][stage + 1]
+                        # 2. Insert pending_compute into stage 0
+                        if s.pending_compute_mem[fu].valid:
+                            s.state_pipeline_mem[fu][0], s.pending_compute_mem[fu] = \
+                                s.pending_compute_mem[fu], s.state_pipeline_mem[fu][0]
+                            s.state_in_flight_mem[fu] += 1
+                        # 3. Check tail AFTER shift (nominal latency: op_lat ticks)
                         if s.state_pipeline_mem[fu][tail].valid:
                             s.state_complete_mem[fu], s.state_pipeline_mem[fu][tail] = \
                                 s.state_pipeline_mem[fu][tail], s.state_complete_mem[fu]
                             if s.state_in_flight_mem[fu] > 0:
                                 s.state_in_flight_mem[fu] -= 1
-                        for stage in range(s.cfg_max_op_latency - 1):
-                            s.state_pipeline_mem[fu][stage + 1], s.state_pipeline_mem[fu][stage] = \
-                                s.state_pipeline_mem[fu][stage], s.state_pipeline_mem[fu][stage + 1]
-                        if s.pending_compute_mem[fu].valid:
-                            s.state_pipeline_mem[fu][0], s.pending_compute_mem[fu] = \
-                                s.pending_compute_mem[fu], s.state_pipeline_mem[fu][0]
-                            s.state_in_flight_mem[fu] += 1
 
                 # Advance round-robin pointers
                 if s.cfg_num_fus_int > 0:

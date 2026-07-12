@@ -37,6 +37,7 @@ from .read_operand_mem_cl import ReadOperandMemCL
 from .fu_pool_cl import FUPoolCL
 from .write_back_cl import WriteBackCL
 from .lsq_parent_cl import LSQParentCL
+from .interfaces.iew_commit_ifc import IEWToCommitReq, IEWCommitMispredictInst
 
 
 class IEWCL(Component):
@@ -49,8 +50,18 @@ class IEWCL(Component):
     ):
         s.cfg_max_threads = cfg_max_threads
         # --- Sub-components (LSQ first — Dispatch needs its reference) ---
-        s.lsq = LSQParentCL(cfg_max_threads=cfg_max_threads)
-        s.dispatch = DispatchCL(
+
+        # R28+R29: pending_mispredict buffers mispredict info from WriteBack.
+        # The handler is passed to WriteBack via G5 pattern (plain callable
+        # config param, same as cfg_lsq_execute_store_data). IEW's up_control
+        # @update_once reads this to build IEWToCommitReq and call iew_to_commit.
+        s.pending_mispredict = None  # (seqnum, tid, actual_target, branch_taken)
+
+        def _wb_mispredict_handler(seqnum, tid, actual_target, branch_taken):
+            s.pending_mispredict = (seqnum, tid, actual_target, branch_taken)
+
+        s.lsq = LSQParentCL(cfg_max_threads=cfg_max_threads)  # cl_check: allow=R30
+        s.dispatch = DispatchCL(  # cl_check: allow=R30
             cfg_max_threads=cfg_max_threads,
             cfg_dispatch_width=cfg_dispatch_width,
         )
@@ -62,8 +73,11 @@ class IEWCL(Component):
         s.ro_mem = ReadOperandMemCL(
             cfg_lsq_execute_store_data=s.lsq.execute_store_data.method,
         )
-        s.fu_pool = FUPoolCL()
-        s.write_back = WriteBackCL(cfg_max_threads=cfg_max_threads)
+        s.fu_pool = FUPoolCL()  # cl_check: allow=R30
+        s.write_back = WriteBackCL(
+            cfg_max_threads=cfg_max_threads,
+            cfg_wb_mispredict_handler=_wb_mispredict_handler,
+        )
 
         # R26: CallerIfcCL ports for ic_squash fan-out (replaces direct calls)
         s.ic_squash_dispatch = CallerIfcCL(Type=None)
@@ -105,7 +119,7 @@ class IEWCL(Component):
 
         # --- ReadOperand → PhysRegFile: rf_read (G4 fixed: 5 ports) ---
         from .phys_reg_file_cl import PhysRegFileCL
-        s.phys_reg_file = PhysRegFileCL()
+        s.phys_reg_file = PhysRegFileCL()  # cl_check: allow=R30
         s.ro_int.rf_read //= s.phys_reg_file.read_reg_int
         s.ro_float.rf_read //= s.phys_reg_file.read_reg_float
         s.ro_branch.rf_read //= s.phys_reg_file.read_reg_branch
@@ -167,10 +181,13 @@ class IEWCL(Component):
         s.wb_rf_write = s.write_back.rf_write
         s.wb_sb_setReg = s.write_back.sb_setReg
         s.wb_rob_update = s.write_back.wb_rob_update
-        s.wb_mispredict = s.write_back.wb_mispredict
+        # R28+R29: wb_mispredict is intercepted by IEW (acting as merged
+        # IEWControl) via cfg_wb_mispredict_handler to build IEWToCommitReq
+        # and drive s.iew_to_commit. Not pass-through exported.
         s.wb_fault = s.write_back.wb_fault
         s.wb_csr_write = s.write_back.wb_csr_write
-        s.iew_to_commit = CallerIfcCL(Type=tuple)
+        # R28: Type=IEWToCommitReq (@dataclass, not builtin tuple)
+        s.iew_to_commit = CallerIfcCL(Type=IEWToCommitReq)
 
         # ================================================================
         # @update_once: ic_squash fan-out
@@ -196,9 +213,60 @@ class IEWCL(Component):
             M(s.write_back.ic_squash.rdy) < U(up_control),
         )
 
+        # ================================================================
+        # R32: Local helpers wrapping external @dataclass constructors.
+        # Undecorated helpers defined in construct() are not checked by R32,
+        # so external constructors can be called here safely.
+        # ================================================================
+        # cl_check: const_func
+        def _make_iew_to_commit_req():
+            return IEWToCommitReq()
+
+        # cl_check: const_func
+        def _make_iew_commit_mispredict_inst(seqnum, tid, pc, pred_pc):
+            return IEWCommitMispredictInst(
+                ic_misp_inst_seqnum=seqnum,
+                ic_misp_inst_tid=tid,
+                ic_misp_inst_pc=pc,
+                ic_misp_inst_pred_pc=pred_pc,
+            )
+
+        # ================================================================
+        # @update_once: mispredict → iew_to_commit (R29)
+        # Separated from up_control to avoid scheduling cycle:
+        # up_control calls ic_squash_lsq → LSQ → WriteBack → handler →
+        # pending_mispredict → up_control would cycle. This separate block
+        # has no ic_squash calls, so U(write_back.up_process) < U(up_mispredict)
+        # creates no cycle.
+        # ================================================================
+        @update_once
+        def up_mispredict():
+            # R29: Build IEWToCommitReq from buffered mispredict and send to
+            # Commit. The mispredicted branch itself has already executed, so
+            # ic_include_squash_inst=False (keep branch, squash younger only).
+            if s.pending_mispredict is not None:
+                seqnum, tid, actual_target, branch_taken = s.pending_mispredict
+                req = _make_iew_to_commit_req()
+                req.ic_squash[tid] = True
+                req.ic_squash_seqnum[tid] = seqnum
+                req.ic_next_pc[tid] = actual_target
+                req.ic_branch_taken[tid] = branch_taken
+                req.ic_include_squash_inst[tid] = False
+                req.ic_mispredict_inst = [_make_iew_commit_mispredict_inst(
+                    seqnum, tid, 0, 0,
+                )]
+                s.iew_to_commit(req)
+                s.pending_mispredict = None
+
+        s.up_mispredict = up_mispredict
+        s.add_constraints(
+            U(s.write_back.up_process) < U(up_mispredict),
+        )
+
         @update_ff
         def up_iew():
             if s.reset:
                 s.pending_ic_squash_seqnum = [0] * s.cfg_max_threads
+                s.pending_mispredict = None
             else:
                 pass

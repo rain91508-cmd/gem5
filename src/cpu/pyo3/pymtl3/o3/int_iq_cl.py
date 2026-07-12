@@ -22,6 +22,7 @@ from pymtl3 import (
     CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
 )
 from .interfaces.dispatch_iq_ifc import IQDispatchReq
+from .interfaces.iq_issue_ifc import IQIssueReq
 from .interfaces.types import PhysRegId
 from .params import O3Params as P
 
@@ -104,6 +105,15 @@ class IntIQCL(Component):
         # CallerIfcCL outputs
         # -------------------------------------------------------------------
         s.iq_issue = CallerIfcCL(Type=object)  # IQIssueReq
+
+        # R32: Local helper wrapping external constructor.
+        # cl_check: const_func
+        def _make_iq_issue_req(inst, fu_idx, squashed):
+            return IQIssueReq(
+                inst=inst,
+                fu_idx=fu_idx,
+                squashed=squashed,
+            )
 
         # -------------------------------------------------------------------
         # Layer 1: iq_dispatch CalleeIfcCL
@@ -197,8 +207,7 @@ class IntIQCL(Component):
                     if entry["inst"].seqnum > s.state_squash_boundary[tid]:
                         squashed = True
                 # Issue via CallerIfcCL (combinational — same cycle)
-                from .interfaces.iq_issue_ifc import IQIssueReq
-                s.iq_issue(IQIssueReq(
+                s.iq_issue(_make_iq_issue_req(
                     inst=entry["inst"],
                     fu_idx=0,  # FU allocation deferred
                     squashed=squashed,

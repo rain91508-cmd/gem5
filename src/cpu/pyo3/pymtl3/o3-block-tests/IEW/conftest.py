@@ -61,7 +61,8 @@ def make_iew(**kwargs):
             port.method = lambda *a, **kw: None
     dut.wb_sb_setReg.method = lambda *a, **kw: None
     dut.wb_rob_update.method = lambda *a, **kw: None
-    dut.wb_mispredict.method = lambda *a, **kw: None
+    # R28+R29: wb_mispredict is now intercepted internally by IEW (drives
+    # iew_to_commit) — no longer an exported CallerIfcCL. Do NOT stub it.
     dut.wb_fault.method = lambda *a, **kw: None
     dut.wb_csr_write.method = lambda *a, **kw: None
     dut.iew_to_commit.method = lambda *a, **kw: None

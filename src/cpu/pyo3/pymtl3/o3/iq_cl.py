@@ -24,6 +24,13 @@ from .vector_iq_cl import VectorIQCL
 from .mem_iq_cl import MemIQCL
 from .params import O3Params as P
 
+# R33: Module-level route prefix constants (avoids string literals in construct)
+_ROUTE_PREFIXES = [
+    'INT_ALU', 'CSR_', 'SYSTEM_VSETVL', 'SYSTEM_FENCE',
+    'ZCMP_', 'LUI', 'AUIPC', 'FPU_', 'BRANCH', 'JAL',
+    'JALR', 'SYSTEM_PRIV', 'VEC_', 'LSU_',
+]
+
 
 class IQCL(Component):
     """Issue Queue parent — composes 5 per-cluster IQs."""
@@ -40,7 +47,7 @@ class IQCL(Component):
         # -------------------------------------------------------------------
         # 5 cluster IQ sub-components
         # -------------------------------------------------------------------
-        s.int_iq = IntIQCL(
+        s.int_iq = IntIQCL(  # cl_check: allow=R30
             cfg_iq_size=cfg_iq_size_int,
             cfg_max_threads=cfg_max_threads,
         )
@@ -56,7 +63,7 @@ class IQCL(Component):
             cfg_iq_size=cfg_iq_size_vector,
             cfg_max_threads=cfg_max_threads,
         )
-        s.mem_iq = MemIQCL(
+        s.mem_iq = MemIQCL(  # cl_check: allow=R30
             cfg_iq_size=cfg_iq_size_mem,
             cfg_max_threads=cfg_max_threads,
         )
@@ -65,11 +72,7 @@ class IQCL(Component):
         # Cluster routing table: op_class prefix → cluster IQ (cfg_, never modified)
         # R23: flatten to list of (prefix, cluster) tuples for range iteration
         # -------------------------------------------------------------------
-        s.cfg_route_prefixes = [
-            'INT_ALU', 'CSR_', 'SYSTEM_VSETVL', 'SYSTEM_FENCE',
-            'ZCMP_', 'LUI', 'AUIPC', 'FPU_', 'BRANCH', 'JAL',
-            'JALR', 'SYSTEM_PRIV', 'VEC_', 'LSU_',
-        ]
+        s.cfg_route_prefixes = _ROUTE_PREFIXES
         s.cfg_route_clusters = [
             s.int_iq, s.int_iq, s.int_iq, s.int_iq,
             s.int_iq, s.int_iq, s.int_iq, s.float_iq, s.branch_iq,

@@ -133,6 +133,42 @@ class MemIQCL(Component):
 
         s.ic_squash = CalleeIfcCL(method=_squash_method, rdy=_squash_rdy)
 
+        # R32: local helpers (defined in construct, not module-level)
+        def _select_oldest_ready(claimed):
+            """N×N age matrix: return index of oldest ready entry, or -1."""
+            for i in range(s.cfg_iq_size):
+                if claimed[i]:
+                    continue
+                e = s.state_entries[i]
+                if not e["valid"] or not e["all_srcs_ready"]:
+                    continue
+                oldest = True
+                for j in range(s.cfg_iq_size):
+                    if j != i and not claimed[j]:
+                        ej = s.state_entries[j]
+                        if ej["valid"] and ej["all_srcs_ready"]:
+                            if s.state_age_matrix[j][i]:
+                                oldest = False
+                                break
+                if oldest:
+                    return i
+            return -1
+
+        def _check_squash(entry):
+            """Lazy squash: check seqnum against squash_boundary[tid]."""
+            tid = entry["tid"]
+            inst = entry["inst"]
+            if inst and s.state_squash_boundary[tid] > 0:
+                return inst.seqnum > s.state_squash_boundary[tid]
+            return False
+
+        def _make_iq_issue_req(inst, squashed, uop_type, lq_idx, sq_idx):
+            return IQIssueReq(
+                inst=inst, fu_idx=0,
+                squashed=squashed, uop_type=uop_type,
+                lq_idx=lq_idx, sq_idx=sq_idx,
+            )
+
         # -------------------------------------------------------------------
         # @update_once: select + issue (reads state_* only, MEMIQ-3 fix)
         # -------------------------------------------------------------------
@@ -142,12 +178,12 @@ class MemIQCL(Component):
             # R24: pre-allocated claimed array instead of set()
             claimed = [False] * s.cfg_iq_size
             for _ in range(s.cfg_issue_width):
-                best = _select_oldest_ready(s, claimed)
+                best = _select_oldest_ready(claimed)
                 if best < 0:
                     break
                 claimed[best] = True
                 entry = s.state_entries[best]
-                squashed = _check_squash(s, entry)
+                squashed = _check_squash(entry)
                 uop_str = entry.get("uop_type")
                 uop = MemUopType.NONE
                 if uop_str == "STA":
@@ -157,11 +193,10 @@ class MemIQCL(Component):
                 elif uop_str == "LDA":
                     uop = MemUopType.LDA
                 inst = entry["inst"]
-                s.iq_issue(IQIssueReq(
-                    inst=inst, fu_idx=0,
-                    squashed=squashed, uop_type=uop,
-                    lq_idx=entry.get("lq_idx", -1),
-                    sq_idx=entry.get("sq_idx", -1),
+                s.iq_issue(_make_iq_issue_req(
+                    inst, squashed, uop,
+                    entry.get("lq_idx", -1),
+                    entry.get("sq_idx", -1),
                 ))
                 # Buffer deallocation for @update_ff (R24: += instead of .append)
                 s.pending_issues += [{
@@ -404,46 +439,6 @@ class MemIQCL(Component):
             M(s.ic_squash) < U(up_process),
             M(s.ic_squash.rdy) < U(up_process),
         )
-
-
-# =========================================================================
-# Internal helpers — read-only (used by @update_once)
-# =========================================================================
-
-def _select_oldest_ready(s, claimed=None):
-    """N×N age matrix: return index of oldest ready entry, or -1.
-    Reads state_* only. `claimed` is a boolean list (R24: pre-allocated array).
-    """
-    if claimed is None:
-        claimed = [False] * s.cfg_iq_size
-    for i in range(s.cfg_iq_size):
-        if claimed[i]:
-            continue
-        e = s.state_entries[i]
-        if not e["valid"] or not e["all_srcs_ready"]:
-            continue
-        oldest = True
-        for j in range(s.cfg_iq_size):
-            if j != i and not claimed[j]:
-                ej = s.state_entries[j]
-                if ej["valid"] and ej["all_srcs_ready"]:
-                    if s.state_age_matrix[j][i]:
-                        oldest = False
-                        break
-        if oldest:
-            return i
-    return -1
-
-
-def _check_squash(s, entry):
-    """Lazy squash: check seqnum against squash_boundary[tid].
-    Reads state_* only.
-    """
-    tid = entry["tid"]
-    inst = entry["inst"]
-    if inst and s.state_squash_boundary[tid] > 0:
-        return inst.seqnum > s.state_squash_boundary[tid]
-    return False
 
 
 # =========================================================================

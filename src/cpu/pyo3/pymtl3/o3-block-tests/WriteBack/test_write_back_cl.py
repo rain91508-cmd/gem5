@@ -58,15 +58,16 @@ class TestProcessing:
         bundle.result_data[0] = FUDestResult(valid=True, data=100)
         dut.fu_complete(bundle)
         assert dut.state_completion_processed[0] is False
-        dut.sim_tick()
+        dut.sim_tick()  # insert applied to state_completion_buf
+        dut.sim_tick()  # up_process processes, up_clear commits state_completion_processed
         assert dut.state_completion_processed[0] is True
 
     def test_process_clears_after_next_tick(self):
         dut = make_write_back()
         bundle = FUCompleteBundle(valid=True, seqnum=42, dest_count=1)
         dut.fu_complete(bundle)
-        dut.sim_tick()  # process
-        dut.sim_tick()  # clear
+        dut.sim_tick()  # insert applied
+        dut.sim_tick()  # process + commit + clear buf
         assert dut.state_completion_buf[0].valid is False
 
     def test_invalid_slot_skipped(self):
@@ -83,7 +84,8 @@ class TestSquashedBypass:
         dut = make_write_back()
         bundle = FUCompleteBundle(valid=True, seqnum=99, squashed=True, dest_count=0)
         dut.fu_complete(bundle)
-        dut.sim_tick()
+        dut.sim_tick()  # insert applied
+        dut.sim_tick()  # process + commit
         assert dut.state_completion_processed[0] is True
 
 

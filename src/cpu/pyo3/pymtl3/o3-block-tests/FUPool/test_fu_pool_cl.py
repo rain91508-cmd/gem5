@@ -216,12 +216,20 @@ class TestCompletionTiming:
         bundle = captured[0]
         assert bundle.seqnum == 1
         assert bundle.result_data[0].data == 300  # 100 + 200
-        # state_complete slot was replaced with fresh empty bundle
-        assert dut.state_complete_int[fu_idx].valid is False
+        # R15: state_complete slot is NOT cleared in @update_once —
+        # the clear is deferred to the next tick's @update_ff via
+        # pending_complete_fired flag.
+        assert dut.state_complete_int[fu_idx].valid is True  # fired but not yet recycled
+        assert dut.pending_complete_fired_int[fu_idx] is True
         # pending_compute was consumed
         assert dut.pending_compute_int[fu_idx].valid is False
         # Pipeline is empty (1-cycle op bypassed pipeline)
         assert dut.state_in_flight_int[fu_idx] == 0
+
+        # Tick again: @update_ff recycles the slot (deferred clear)
+        dut.sim_tick()
+        assert dut.state_complete_int[fu_idx].valid is False
+        assert dut.pending_complete_fired_int[fu_idx] is False
 
     def test_fu_drained_false_when_pipeline_occupied(self):
         """Spec §1.8: fu_drained=False when multi-cycle op in pipeline."""

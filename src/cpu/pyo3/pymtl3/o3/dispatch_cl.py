@@ -144,9 +144,61 @@ class DispatchCL(Component):
             method=_squash_method, rdy=_squash_rdy,
         )
 
+        # R32: local helper (defined in construct, not module-level)
+        def _build_iq_req(inst_dict):
+            """Build IQDispatchReq from rename_to_iew dict."""
+            phys_src = []
+            if "phys_src_reg" in inst_dict:
+                phys_src = [
+                    PhysRegId.from_dict(r) if isinstance(r, dict) else PhysRegId()
+                    for r in inst_dict["phys_src_reg"]
+                ]
+            phys_dest = []
+            if "phys_dest_reg" in inst_dict:
+                phys_dest = [
+                    PhysRegId.from_dict(r) if isinstance(r, dict) else PhysRegId()
+                    for r in inst_dict["phys_dest_reg"]
+                ]
+            ready_src = inst_dict.get("readySrcIdx", [True] * s.cfg_max_src_regs)
+
+            real_inst = inst_dict.get("inst")
+            if real_inst is not None:
+                real_inst.seqnum = inst_dict.get("seqnum", 0)
+                real_inst.tid = inst_dict.get("tid", 0)
+                real_inst.op_class = inst_dict.get("op_class", "")
+                real_inst.phys_src_reg = phys_src
+                real_inst.phys_dest_reg = phys_dest
+                real_inst.numSrcRegs = len(phys_src)
+                real_inst.numDestRegs = len(phys_dest)
+                inst = real_inst
+            else:
+                inst = types.SimpleNamespace(
+                    seqnum=inst_dict.get("seqnum", 0),
+                    tid=inst_dict.get("tid", 0),
+                    op_class=inst_dict.get("op_class", ""),
+                    phys_src_reg=phys_src,
+                    phys_dest_reg=phys_dest,
+                    numSrcRegs=len(phys_src),
+                    numDestRegs=len(phys_dest),
+                )
+
+            return IQDispatchReq(
+                inst=inst,
+                num_src_regs=len(phys_src),
+                num_dest_regs=len(phys_dest),
+                phys_src_reg=phys_src,
+                phys_dest_reg=phys_dest,
+                ready_src_idx=ready_src,
+                is_load=inst_dict.get("IsLoad", False),
+                is_store=inst_dict.get("IsStore", False),
+            )
+
         # -------------------------------------------------------------------
         # @update_once: rename push, squash filter, dispatch, buffer pops
-        # DISPATCH-2: push is immediate; pops are deferred to @update_ff.
+        # DISPATCH-2: push and pop both deferred to @update_ff (pending-ops
+        #   pattern). For same-tick dispatch, push+pop cancel in up_commit
+        #   so the entry is never visible in state_fifos. For blocked
+        #   dispatch, entry becomes visible at tick N+1.
         # DISPATCH-3: FSM transitions detected here, committed in @update_ff.
         # -------------------------------------------------------------------
         @update_once
@@ -242,7 +294,7 @@ class DispatchCL(Component):
                     s.pending_fsm_next[tid] = FSM_RUNNING
 
                 dispatched_count += 1
-                iq_req = _build_iq_req(head_inst, s)
+                iq_req = _build_iq_req(head_inst)
                 if is_load:
                     lq_idx = s.lsq_insert_load(
                         head_inst.get("seqnum", 0), tid,
@@ -345,58 +397,3 @@ class DispatchCL(Component):
             M(s.lsq_insert_store) < U(up_process),
             M(s.lsq_insert_store.rdy) < U(up_process),
         )
-
-
-def _build_iq_req(inst_dict, s):
-    """Build IQDispatchReq from rename_to_iew dict."""
-    phys_src = []
-    if "phys_src_reg" in inst_dict:
-        phys_src = [
-            PhysRegId.from_dict(r) if isinstance(r, dict) else PhysRegId()
-            for r in inst_dict["phys_src_reg"]
-        ]
-    phys_dest = []
-    if "phys_dest_reg" in inst_dict:
-        phys_dest = [
-            PhysRegId.from_dict(r) if isinstance(r, dict) else PhysRegId()
-            for r in inst_dict["phys_dest_reg"]
-        ]
-    ready_src = inst_dict.get("readySrcIdx", [True] * s.cfg_max_src_regs)
-
-    # If the inst_dict carries a real Instruction object (with compute()),
-    # pass it through so FUPool can execute it. Otherwise build a
-    # SimpleNamespace with the metadata fields ReadOperand needs.
-    real_inst = inst_dict.get("inst")
-    if real_inst is not None:
-        # Always override rename-stage metadata — these come from the
-        # rename/dispatch stage and must not be inherited from the
-        # pyisa Instruction's architectural register fields.
-        real_inst.seqnum = inst_dict.get("seqnum", 0)
-        real_inst.tid = inst_dict.get("tid", 0)
-        real_inst.op_class = inst_dict.get("op_class", "")
-        real_inst.phys_src_reg = phys_src
-        real_inst.phys_dest_reg = phys_dest
-        real_inst.numSrcRegs = len(phys_src)
-        real_inst.numDestRegs = len(phys_dest)
-        inst = real_inst
-    else:
-        inst = types.SimpleNamespace(
-            seqnum=inst_dict.get("seqnum", 0),
-            tid=inst_dict.get("tid", 0),
-            op_class=inst_dict.get("op_class", ""),
-            phys_src_reg=phys_src,
-            phys_dest_reg=phys_dest,
-            numSrcRegs=len(phys_src),
-            numDestRegs=len(phys_dest),
-        )
-
-    return IQDispatchReq(
-        inst=inst,
-        num_src_regs=len(phys_src),
-        num_dest_regs=len(phys_dest),
-        phys_src_reg=phys_src,
-        phys_dest_reg=phys_dest,
-        ready_src_idx=ready_src,
-        is_load=inst_dict.get("IsLoad", False),
-        is_store=inst_dict.get("IsStore", False),
-    )

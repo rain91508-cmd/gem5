@@ -4717,9 +4717,10 @@ class TestEndToEndIntegration:
         # LQCoreCL up_process → LQCoreCL up_clear commits state_lq_count):
         #   tick 1: parent up_process forwards insert to LQCoreCL pending
         #   tick 2: LQCoreCL up_process sets pending_insert_processed
-        #   tick 3: LQCoreCL up_clear commits state_lq_count=1 → parent
-        #           up_clear sees count>0 → state_drain_done=False
+        #   tick 3: LQCoreCL up_clear commits state_lq_count=1 (parent reads OLD value=0)
+        #   tick 4: parent up_clear sees state_lq_count=1 → state_drain_done=False
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0x100, mem_size=4)
+        dut.sim_tick()
         dut.sim_tick()
         dut.sim_tick()
         dut.sim_tick()

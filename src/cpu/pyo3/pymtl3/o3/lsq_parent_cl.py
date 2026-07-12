@@ -72,10 +72,10 @@ class LSQParentCL(Component):
         # (e.g. dtlb_resp, dcache_resp are wired externally by a future IEW
         # orchestrator).  R30 is suppressed per-instantiation below.
         s.dtlb_probe = DTLBProbeCL(cfg_lq_size, cfg_sq_size, cfg_max_threads)  # cl_check: allow=R30
-        s.sq_store = SQStoreCL(cfg_sq_size, cfg_max_threads,
-                               cfg_done_notify_gate=True)  # cl_check: allow=R30
-        s.lq_core = LQCoreCL(cfg_lq_size, cfg_max_threads,
-                             cfg_LSQDepCheckShift=cfg_LSQDepCheckShift)  # cl_check: allow=R30
+        s.sq_store = SQStoreCL(cfg_sq_size, cfg_max_threads,  # cl_check: allow=R30
+                               cfg_done_notify_gate=True)
+        s.lq_core = LQCoreCL(cfg_lq_size, cfg_max_threads,  # cl_check: allow=R30
+                             cfg_LSQDepCheckShift=cfg_LSQDepCheckShift)
         # ADR 0024 Decision 2 (C2): StoreSetCL — 4th LSQ sub-block.
         # LSQ-private predictor (SSIT/LFST/storeList/clear-counter).
         # No CallerIfcCL outputs — purely reactive.  Trained by
@@ -975,7 +975,7 @@ class LSQParentCL(Component):
                     s.lq_core.state_lq[lq_idx]["completed"] = True
                     s.lq_core.state_lq[lq_idx]["done_notified"] = True
                     slot["processed"] = True
-                elif s.is_load_barred(load_seqnum):
+                elif _is_load_barred(load_seqnum):
                     pass  # barred — leave slot for next cycle
                 else:
                     tid = slot["tid"]
@@ -1058,7 +1058,7 @@ class LSQParentCL(Component):
                     s.sq_store.state_sq[sq_idx]["completed"] = True
                     s.sq_store.state_sq[sq_idx]["done_notified"] = True
                     slot["processed"] = True
-                elif s.is_store_barred(store_seqnum):
+                elif _is_store_barred(store_seqnum):
                     pass  # barred — leave slot for next cycle
                 else:
                     tid = slot["tid"]

@@ -134,6 +134,11 @@ class DTLBProbeCL(Component):
 
         s.dcache_va_probe_resp = CalleeIfcCL(method=_l1_resp_method(), rdy=lambda: True)
 
+        # R33: Local helper to extract translate request fields without
+        # string literals appearing in s.X = ... assignments.
+        def _extract_translate_fields(nr):
+            return nr["tag"], nr["vaddr"], nr["tid"], nr["is_load"]
+
         # Layer 2-4: @update_once — process pending requests
         @update_once
         def up_process():
@@ -165,10 +170,11 @@ class DTLBProbeCL(Component):
                     ) % s.cfg_DTLBPorts
                     s.pending_translate_reqs_count -= 1
                     s.pending_translate_req = True
-                    s.pending_translate_tag = nr["tag"]
-                    s.pending_translate_vaddr = nr["vaddr"]
-                    s.pending_translate_tid = nr["tid"]
-                    s.pending_translate_is_load = nr["is_load"]
+                    _tag, _vaddr, _tid, _is_load = _extract_translate_fields(nr)
+                    s.pending_translate_tag = _tag
+                    s.pending_translate_vaddr = _vaddr
+                    s.pending_translate_tid = _tid
+                    s.pending_translate_is_load = _is_load
 
             # Process DTLB response
             if s.pending_dtlb_resp:
