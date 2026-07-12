@@ -8,22 +8,37 @@ CallerIfcCL outputs (wb_rf_write, wb_rob_update, wb_sb_setReg,
 wb_wake_destreg). White-box assertions on sub-block state are allowed.
 """
 
-import os, sys
+import os
+import sys
+
 sys.path.insert(0, os.path.dirname(__file__))
 
 from conftest import make_iew
 from o3.interfaces.rename_iew_ifc import RenameToIEWReq
-from o3.interfaces.types import PhysRegId, REG_CLASS_INT, REG_CLASS_FLOAT, REG_CLASS_VEC
-
+from o3.interfaces.types import (
+    REG_CLASS_FLOAT,
+    REG_CLASS_INT,
+    REG_CLASS_VEC,
+    PhysRegId,
+)
 
 # ---------------------------------------------------------------------------
 # Instruction helpers
 # ---------------------------------------------------------------------------
 
-def _make_inst_dict(seqnum=42, tid=0, op_class='INT_ALU_RR',
-                    phys_src=None, phys_dest=None, ready_idx=None,
-                    is_load=False, is_store=False, inst=None,
-                    mem_size=0):
+
+def _make_inst_dict(
+    seqnum=42,
+    tid=0,
+    op_class="INT_ALU_RR",
+    phys_src=None,
+    phys_dest=None,
+    ready_idx=None,
+    is_load=False,
+    is_store=False,
+    inst=None,
+    mem_size=0,
+):
     d = {"seqnum": seqnum, "tid": tid, "op_class": op_class}
     if phys_src:
         d["phys_src_reg"] = [r.to_dict() for r in phys_src]
@@ -53,20 +68,27 @@ def _make_rename_req(insts, thread_id=0):
 def _make_add_inst():
     """Create pyisa ADD x10, x10, x11 (category='INT_ALU_RR')."""
     from riscv.decoder import Decoder
-    encoding = (0 << 25) | (11 << 20) | (10 << 15) | (0 << 12) | (10 << 7) | 0x33
+
+    encoding = (
+        (0 << 25) | (11 << 20) | (10 << 15) | (0 << 12) | (10 << 7) | 0x33
+    )
     return Decoder().decode_inst(encoding, 1)
 
 
 def _make_fadd_s_inst(rd=10, rs1=8, rs2=9):
     """Create pyisa FADD.S f10, f8, f9 (category='FPU_RR')."""
     from riscv.decoder import Decoder
-    encoding = (0x00 << 25) | (rs2 << 20) | (rs1 << 15) | (0 << 12) | (rd << 7) | 0x53
+
+    encoding = (
+        (0x00 << 25) | (rs2 << 20) | (rs1 << 15) | (0 << 12) | (rd << 7) | 0x53
+    )
     return Decoder().decode_inst(encoding, 1)
 
 
 def _make_addi_inst(rd=10, rs1=10, imm=5):
     """Create pyisa ADDI x10, x10, 5 (category='INT_ALU_RI')."""
     from riscv.decoder import Decoder
+
     encoding = (imm << 20) | (rs1 << 15) | (0 << 12) | (rd << 7) | 0x13
     return Decoder().decode_inst(encoding, 1)
 
@@ -85,31 +107,40 @@ def _capture_wb_outputs(dut):
     for cls_ports in dut.wb_rf_write:
         for port in cls_ports:
             _orig = port.method
+
             def _make_cap(_o):
                 def _cap(*a, **kw):
                     rf_writes.append(a)
                     _o(*a, **kw)
+
                 return _cap
+
             port.method = _make_cap(_orig)
 
     _orig_rob = dut.wb_rob_update.method
+
     def _cap_rob(*a, **kw):
         rob_updates.append(a)
         _orig_rob(*a, **kw)
+
     dut.wb_rob_update.method = _cap_rob
 
     _orig_sb = dut.wb_sb_setReg.method
+
     def _cap_sb(*a, **kw):
         sb_setregs.append(a)
         _orig_sb(*a, **kw)
+
     dut.wb_sb_setReg.method = _cap_sb
 
     # wb_wake_destreg is internal (WriteBack→IQ), not exported at IEWCL level.
     # Spy on the WriteBack sub-block's CallerIfcCL port.
     _orig_wake = dut.write_back.wb_wake_destreg.method
+
     def _cap_wake(*a, **kw):
         wake_calls.append(a)
         _orig_wake(*a, **kw)
+
     dut.write_back.wb_wake_destreg.method = _cap_wake
 
     return {
@@ -132,6 +163,7 @@ def _run_until_rob_update(dut, caps, max_ticks=15):
 # ---------------------------------------------------------------------------
 # Existing tests: ic_squash fan-out
 # ---------------------------------------------------------------------------
+
 
 class TestIcSquashFanOut:
     """IEW-2: ic_squash from IEWControl must fan out to WriteBack.
@@ -164,9 +196,11 @@ class TestIcSquashFanOut:
         dut = make_iew()
         captured = []
         original = dut.ic_squash_wb.method
+
         def _spy(tid, seqnum):
             captured.append((tid, seqnum))
             original(tid, seqnum)
+
         dut.ic_squash_wb.method = _spy
         dut.bc_iew_squash(0, 555)
         dut.sim_tick()
@@ -176,6 +210,7 @@ class TestIcSquashFanOut:
 # ---------------------------------------------------------------------------
 # E2E tests: IQ → Int cluster path
 # ---------------------------------------------------------------------------
+
 
 class TestE2EIntCluster:
     """E2E: rename_to_iew → Dispatch → IntIQ → ReadOperandInt →
@@ -202,13 +237,23 @@ class TestE2EIntCluster:
         dut.phys_reg_file.state_int[11] = 200
 
         inst = _make_add_inst()
-        phys_src = [PhysRegId(REG_CLASS_INT, 10, 10),
-                    PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 11, 11),
+        ]
         phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=1, tid=0, op_class="INT_ALU_RR",
-            phys_src=phys_src, phys_dest=phys_dest, inst=inst,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
 
         ticks = _run_until_rob_update(dut, caps)
@@ -236,10 +281,18 @@ class TestE2EIntCluster:
         inst = _make_addi_inst(rd=10, rs1=10, imm=5)
         phys_src = [PhysRegId(REG_CLASS_INT, 10, 10)]
         phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=2, tid=0, op_class="INT_ALU_RI",
-            phys_src=phys_src, phys_dest=phys_dest, inst=inst,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=2,
+                    tid=0,
+                    op_class="INT_ALU_RI",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
 
         _run_until_rob_update(dut, caps)
@@ -250,8 +303,151 @@ class TestE2EIntCluster:
 
 
 # ---------------------------------------------------------------------------
+# E2E tests: WriteBack output signal coverage (wb_rob_update full 9 args,
+# sb_setReg, wb_wake_destreg decr_wb_outstanding)
+# ---------------------------------------------------------------------------
+
+
+class TestE2EWbRobUpdateFullSignals:
+    """E2E: assert all 9 wb_rob_update positional args, sb_setReg fires
+    with the correct phys_reg flat index, and wb_wake_destreg carries a
+    bool decr_wb_outstanding signal.
+
+    The existing TestE2EIntCluster only checks 2 of 9 wb_rob_update
+    signals (seqnum, tid) and never asserts sb_setReg or
+    decr_wb_outstanding.
+    """
+
+    def test_rob_update_carries_all_9_signals(self):
+        """ADD x10, x10, x11 with p10=100, p11=200, dest=p20.
+
+        After rob_update fires, assert all 9 positional args:
+          [0] seqnum=1, [1] tid=0, [2] dest_phys_reg_list contains 20,
+          [3] fault_type=0, [4] completed=True, [5] branch_taken=False,
+          [6] branch_mispredict=False, [7] actual_target=0,
+          [8] eff_addr=0.
+        """
+        dut = make_iew()
+        caps = _capture_wb_outputs(dut)
+
+        dut.phys_reg_file.state_int[10] = 100
+        dut.phys_reg_file.state_int[11] = 200
+
+        inst = _make_add_inst()
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 11, 11),
+        ]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        _run_until_rob_update(dut, caps)
+        assert caps["rob_updates"], "rob_update never fired"
+
+        rob_args = caps["rob_updates"][0]
+        assert (
+            len(rob_args) == 9
+        ), f"Expected 9 positional args, got {len(rob_args)}: {rob_args}"
+        assert rob_args[0] == 1, f"seqnum: {rob_args[0]}"
+        assert rob_args[1] == 0, f"tid: {rob_args[1]}"
+        assert 20 in list(
+            rob_args[2]
+        ), f"dest_phys_reg_list missing 20: {rob_args[2]}"
+        assert rob_args[3] == 0, f"fault_type: {rob_args[3]}"
+        assert rob_args[4] is True, f"completed: {rob_args[4]}"
+        assert rob_args[5] is False, f"branch_taken: {rob_args[5]}"
+        assert rob_args[6] is False, f"branch_mispredict: {rob_args[6]}"
+        assert rob_args[7] == 0, f"actual_target: {rob_args[7]}"
+        assert rob_args[8] == 0, f"eff_addr: {rob_args[8]}"
+
+    def test_sb_setreg_fires_with_correct_phys_reg(self):
+        """Same ADD instruction. sb_setReg must fire with the dest
+        phys_reg flat index 20."""
+        dut = make_iew()
+        caps = _capture_wb_outputs(dut)
+
+        dut.phys_reg_file.state_int[10] = 100
+        dut.phys_reg_file.state_int[11] = 200
+
+        inst = _make_add_inst()
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 11, 11),
+        ]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        _run_until_rob_update(dut, caps)
+        assert caps["sb_setregs"], "sb_setReg never fired"
+        assert (
+            caps["sb_setregs"][0][0] == 20
+        ), f"Expected sb_setReg(20), got {caps['sb_setregs'][0][0]}"
+
+    def test_wb_wake_destreg_decr_wb_outstanding_is_set(self):
+        """Same ADD instruction. wb_wake_destreg[1] must be a bool
+        (the decr_wb_outstanding signal)."""
+        dut = make_iew()
+        caps = _capture_wb_outputs(dut)
+
+        dut.phys_reg_file.state_int[10] = 100
+        dut.phys_reg_file.state_int[11] = 200
+
+        inst = _make_add_inst()
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 11, 11),
+        ]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        _run_until_rob_update(dut, caps)
+        assert caps["wake_calls"], "wb_wake_destreg never fired"
+        assert isinstance(caps["wake_calls"][0][1], bool), (
+            f"decr_wb_outstanding not a bool: "
+            f"{type(caps['wake_calls'][0][1])} = {caps['wake_calls'][0][1]}"
+        )
+
+
+# ---------------------------------------------------------------------------
 # E2E tests: IQ → Float cluster path
 # ---------------------------------------------------------------------------
+
 
 class TestE2EFloatCluster:
     """E2E: rename_to_iew → Dispatch → FloatIQ → ReadOperandFloat →
@@ -280,13 +476,23 @@ class TestE2EFloatCluster:
         dut.phys_reg_file.state_float[9] = 0x40200000  # 2.5
 
         inst = _make_fadd_s_inst(rd=10, rs1=8, rs2=9)
-        phys_src = [PhysRegId(REG_CLASS_FLOAT, 8, 8 + 256),
-                    PhysRegId(REG_CLASS_FLOAT, 9, 9 + 256)]
+        phys_src = [
+            PhysRegId(REG_CLASS_FLOAT, 8, 8 + 256),
+            PhysRegId(REG_CLASS_FLOAT, 9, 9 + 256),
+        ]
         phys_dest = [PhysRegId(REG_CLASS_FLOAT, 20, 20 + 256)]
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=3, tid=0, op_class="FPU_RR",
-            phys_src=phys_src, phys_dest=phys_dest, inst=inst,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=3,
+                    tid=0,
+                    op_class="FPU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
 
         # Allow enough ticks for nominal-latency pipeline completion.
@@ -296,14 +502,16 @@ class TestE2EFloatCluster:
         # 1.5 + 2.5 = 4.0 = 0x40800000
         rf = [(a[0], a[1]) for a in caps["rf_writes"]]
         dest_flat = 20 + 256  # float base
-        assert (dest_flat, 0x40800000) in rf, (
-            f"Expected rf_write({dest_flat}, 0x40800000), got {rf}"
-        )
+        assert (
+            dest_flat,
+            0x40800000,
+        ) in rf, f"Expected rf_write({dest_flat}, 0x40800000), got {rf}"
 
 
 # ---------------------------------------------------------------------------
 # E2E tests: IQ → Vector cluster path
 # ---------------------------------------------------------------------------
+
 
 class TestE2EVectorCluster:
     """E2E: rename_to_iew → Dispatch → VectorIQ → ReadOperandVector →
@@ -327,29 +535,41 @@ class TestE2EVectorCluster:
         # Use a simple inst_dict without real inst — just test routing
         phys_src = [PhysRegId(REG_CLASS_INT, 10, 10)]
         phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=5, tid=0, op_class="VEC_ALU",
-            phys_src=phys_src, phys_dest=phys_dest,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=5,
+                    tid=0,
+                    op_class="VEC_ALU",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
         dut.sim_tick()  # Dispatch → IQ
 
         # VectorIQ should have the entry (or pending insert)
         vector_iq_has_entry = (
-            dut.iq.vector_iq.pending_insert is not None or
-            any(getattr(e, 'valid', False) for e in dut.iq.vector_iq.state_entries)
+            dut.iq.vector_iq.pending_insert is not None
+            or any(
+                getattr(e, "valid", False)
+                for e in dut.iq.vector_iq.state_entries
+            )
         )
-        int_iq_has_entry = (
-            dut.iq.int_iq.pending_insert is not None or
-            any(getattr(e, 'valid', False) for e in dut.iq.int_iq.state_entries)
+        int_iq_has_entry = dut.iq.int_iq.pending_insert is not None or any(
+            getattr(e, "valid", False) for e in dut.iq.int_iq.state_entries
         )
         assert vector_iq_has_entry, "VEC_ op_class did not route to VectorIQ"
-        assert not int_iq_has_entry, "VEC_ op_class incorrectly routed to IntIQ"
+        assert (
+            not int_iq_has_entry
+        ), "VEC_ op_class incorrectly routed to IntIQ"
 
 
 # ---------------------------------------------------------------------------
 # E2E tests: IQ → Mem cluster (LSQ load) path
 # ---------------------------------------------------------------------------
+
 
 class TestE2EMemLoadPath:
     """E2E: rename_to_iew → Dispatch → MemIQ + LSQ(insert_load) →
@@ -370,11 +590,19 @@ class TestE2EMemLoadPath:
 
         phys_src = [PhysRegId(REG_CLASS_INT, 10, 10)]
         phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=10, tid=0, op_class="LSU_INT_LOAD",
-            phys_src=phys_src, phys_dest=phys_dest,
-            is_load=True, mem_size=4,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=10,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    is_load=True,
+                    mem_size=4,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
         # Multi-tick insert flow: parent→pending→process→commit (3 ticks)
         dut.sim_tick()
@@ -382,16 +610,15 @@ class TestE2EMemLoadPath:
         dut.sim_tick()
 
         # LSQ should have a load entry in LQ
-        assert dut.lsq.state_lq_alloc[0] == 1, (
-            f"LSQ LQ alloc not incremented: {dut.lsq.state_lq_alloc[0]}"
-        )
+        assert (
+            dut.lsq.state_lq_alloc[0] == 1
+        ), f"LSQ LQ alloc not incremented: {dut.lsq.state_lq_alloc[0]}"
 
         # MemIQ entry is consumed quickly (issued to ReadOperandMem as soon
         # as sources are ready). Verify routing by checking IntIQ has no
         # entry (LSU_ must not route to IntIQ).
-        int_iq_has_entry = (
-            dut.iq.int_iq.pending_insert is not None or
-            any(getattr(e, 'valid', False) for e in dut.iq.int_iq.state_entries)
+        int_iq_has_entry = dut.iq.int_iq.pending_insert is not None or any(
+            getattr(e, "valid", False) for e in dut.iq.int_iq.state_entries
         )
         assert not int_iq_has_entry, "Load incorrectly routed to IntIQ"
 
@@ -401,24 +628,34 @@ class TestE2EMemLoadPath:
 
         phys_src = [PhysRegId(REG_CLASS_INT, 10, 10)]
         phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=11, tid=0, op_class="LSU_INT_LOAD",
-            phys_src=phys_src, phys_dest=phys_dest,
-            is_load=True, mem_size=4,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=11,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    is_load=True,
+                    mem_size=4,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
         dut.sim_tick()
 
-        int_iq_has_entry = (
-            dut.iq.int_iq.pending_insert is not None or
-            any(getattr(e, 'valid', False) for e in dut.iq.int_iq.state_entries)
+        int_iq_has_entry = dut.iq.int_iq.pending_insert is not None or any(
+            getattr(e, "valid", False) for e in dut.iq.int_iq.state_entries
         )
-        assert not int_iq_has_entry, "LSU_ op_class incorrectly routed to IntIQ"
+        assert (
+            not int_iq_has_entry
+        ), "LSU_ op_class incorrectly routed to IntIQ"
 
 
 # ---------------------------------------------------------------------------
 # E2E tests: LSQ store path through IEW
 # ---------------------------------------------------------------------------
+
 
 class TestE2EStorePath:
     """E2E: rename_to_iew → Dispatch → MemIQ + LSQ(insert_store).
@@ -431,14 +668,24 @@ class TestE2EStorePath:
         """Store instruction must insert into both LSQ (SQ) and MemIQ."""
         dut = make_iew()
 
-        phys_src = [PhysRegId(REG_CLASS_INT, 10, 10),
-                    PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 11, 11),
+        ]
         phys_dest = []
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=20, tid=0, op_class="LSU_INT_STORE",
-            phys_src=phys_src, phys_dest=phys_dest,
-            is_store=True, mem_size=4,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=20,
+                    tid=0,
+                    op_class="LSU_INT_STORE",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    is_store=True,
+                    mem_size=4,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
         # Multi-tick insert flow: parent→pending→process→commit (3 ticks)
         dut.sim_tick()
@@ -446,15 +693,14 @@ class TestE2EStorePath:
         dut.sim_tick()
 
         # LSQ should have a store entry in SQ
-        assert dut.lsq.state_sq_alloc[0] == 1, (
-            f"LSQ SQ alloc not incremented: {dut.lsq.state_sq_alloc[0]}"
-        )
+        assert (
+            dut.lsq.state_sq_alloc[0] == 1
+        ), f"LSQ SQ alloc not incremented: {dut.lsq.state_sq_alloc[0]}"
 
         # MemIQ entry is consumed quickly. Verify routing by checking
         # IntIQ has no entry (LSU_ must not route to IntIQ).
-        int_iq_has_entry = (
-            dut.iq.int_iq.pending_insert is not None or
-            any(getattr(e, 'valid', False) for e in dut.iq.int_iq.state_entries)
+        int_iq_has_entry = dut.iq.int_iq.pending_insert is not None or any(
+            getattr(e, "valid", False) for e in dut.iq.int_iq.state_entries
         )
         assert not int_iq_has_entry, "Store incorrectly routed to IntIQ"
 
@@ -462,6 +708,7 @@ class TestE2EStorePath:
 # ---------------------------------------------------------------------------
 # E2E tests: WriteBack → IQ wake (wb_wake_destreg)
 # ---------------------------------------------------------------------------
+
 
 class TestE2EWriteBackWake:
     """E2E: WriteBack completion → wb_wake_destreg → IQ wakeup.
@@ -480,13 +727,23 @@ class TestE2EWriteBackWake:
         dut.phys_reg_file.state_int[11] = 200
 
         inst = _make_add_inst()
-        phys_src = [PhysRegId(REG_CLASS_INT, 10, 10),
-                    PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 11, 11),
+        ]
         phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=1, tid=0, op_class="INT_ALU_RR",
-            phys_src=phys_src, phys_dest=phys_dest, inst=inst,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
 
         _run_until_rob_update(dut, caps)
@@ -495,14 +752,15 @@ class TestE2EWriteBackWake:
         # wake_calls[0] = (dest_regs_list, decr_wb_outstanding)
         wake_args = caps["wake_calls"][0]
         dest_regs = wake_args[0]
-        assert 20 in dest_regs, (
-            f"Expected dest_phys_reg 20 in wake call, got {dest_regs}"
-        )
+        assert (
+            20 in dest_regs
+        ), f"Expected dest_phys_reg 20 in wake call, got {dest_regs}"
 
 
 # ---------------------------------------------------------------------------
 # E2E tests: Inter-sub-block interface coverage
 # ---------------------------------------------------------------------------
+
 
 class TestInterSubBlockInterfaces:
     """Verify each internal //= wire in IEWCL is connected and functional.
@@ -520,57 +778,78 @@ class TestInterSubBlockInterfaces:
         dut = make_iew()
         phys_src = [PhysRegId(REG_CLASS_INT, 10, 10)]
         phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=1, tid=0, op_class="INT_ALU_RR",
-            phys_src=phys_src, phys_dest=phys_dest,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
         dut.sim_tick()
 
         # IntIQ should have pending_insert or a valid entry
-        assert (dut.iq.int_iq.pending_insert is not None or
-                any(getattr(e, 'valid', False)
-                    for e in dut.iq.int_iq.state_entries)), (
-            "dispatch.iq_dispatch → iq.iq_dispatch wire broken"
-        )
+        assert dut.iq.int_iq.pending_insert is not None or any(
+            getattr(e, "valid", False) for e in dut.iq.int_iq.state_entries
+        ), "dispatch.iq_dispatch → iq.iq_dispatch wire broken"
 
     def test_dispatch_to_lsq_insert_load_wire(self):
         """dispatch.lsq_insert_load //= lsq.insert_load"""
         dut = make_iew()
         phys_src = [PhysRegId(REG_CLASS_INT, 10, 10)]
         phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=1, tid=0, op_class="LSU_INT_LOAD",
-            phys_src=phys_src, phys_dest=phys_dest,
-            is_load=True, mem_size=4,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    is_load=True,
+                    mem_size=4,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
         # Multi-tick insert flow (3 ticks)
         dut.sim_tick()
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.lsq.state_lq_alloc[0] == 1, (
-            "dispatch.lsq_insert_load → lsq.insert_load wire broken"
-        )
+        assert (
+            dut.lsq.state_lq_alloc[0] == 1
+        ), "dispatch.lsq_insert_load → lsq.insert_load wire broken"
 
     def test_dispatch_to_lsq_insert_store_wire(self):
         """dispatch.lsq_insert_store //= lsq.insert_store"""
         dut = make_iew()
         phys_src = [PhysRegId(REG_CLASS_INT, 10, 10)]
         phys_dest = []
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=1, tid=0, op_class="LSU_INT_STORE",
-            phys_src=phys_src, phys_dest=phys_dest,
-            is_store=True, mem_size=4,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="LSU_INT_STORE",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    is_store=True,
+                    mem_size=4,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
         # Multi-tick insert flow (3 ticks)
         dut.sim_tick()
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.lsq.state_sq_alloc[0] == 1, (
-            "dispatch.lsq_insert_store → lsq.insert_store wire broken"
-        )
+        assert (
+            dut.lsq.state_sq_alloc[0] == 1
+        ), "dispatch.lsq_insert_store → lsq.insert_store wire broken"
 
     def test_iq_to_readoperand_int_wire(self):
         """iq.iq_issue_int //= ro_int.fromIQ
@@ -582,13 +861,23 @@ class TestInterSubBlockInterfaces:
         dut.phys_reg_file.state_int[10] = 100
         dut.phys_reg_file.state_int[11] = 200
         inst = _make_add_inst()
-        phys_src = [PhysRegId(REG_CLASS_INT, 10, 10),
-                    PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 11, 11),
+        ]
         phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=1, tid=0, op_class="INT_ALU_RR",
-            phys_src=phys_src, phys_dest=phys_dest, inst=inst,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
 
         # After 2 ticks: Dispatch → IQ, IQ → ReadOperand
@@ -596,7 +885,9 @@ class TestInterSubBlockInterfaces:
         dut.sim_tick()
 
         # FUPool should have pending_compute (proving RO → FU wire works)
-        assert dut.fu_pool.pending_compute_int[0].valid, (
+        assert dut.fu_pool.pending_compute_int[
+            0
+        ].valid, (
             "iq.iq_issue_int → ro_int.fromIQ → ro_int.fu_operand wire broken"
         )
 
@@ -609,19 +900,29 @@ class TestInterSubBlockInterfaces:
         dut.phys_reg_file.state_int[10] = 100
         dut.phys_reg_file.state_int[11] = 200
         inst = _make_add_inst()
-        phys_src = [PhysRegId(REG_CLASS_INT, 10, 10),
-                    PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 11, 11),
+        ]
         phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=1, tid=0, op_class="INT_ALU_RR",
-            phys_src=phys_src, phys_dest=phys_dest, inst=inst,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
         dut.sim_tick()
         dut.sim_tick()
-        assert dut.fu_pool.pending_compute_int[0].valid, (
-            "ro_int.fu_operand → fu_pool.fu_operand_int wire broken"
-        )
+        assert dut.fu_pool.pending_compute_int[
+            0
+        ].valid, "ro_int.fu_operand → fu_pool.fu_operand_int wire broken"
 
     def test_readoperand_to_physregfile_int_wire(self):
         """ro_int.rf_read //= phys_reg_file.read_reg_int
@@ -634,13 +935,23 @@ class TestInterSubBlockInterfaces:
         dut.phys_reg_file.state_int[10] = 100
         dut.phys_reg_file.state_int[11] = 200
         inst = _make_add_inst()
-        phys_src = [PhysRegId(REG_CLASS_INT, 10, 10),
-                    PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 11, 11),
+        ]
         phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=1, tid=0, op_class="INT_ALU_RR",
-            phys_src=phys_src, phys_dest=phys_dest, inst=inst,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
         _run_until_rob_update(dut, caps)
 
@@ -660,21 +971,31 @@ class TestInterSubBlockInterfaces:
         dut.phys_reg_file.state_int[10] = 100
         dut.phys_reg_file.state_int[11] = 200
         inst = _make_add_inst()
-        phys_src = [PhysRegId(REG_CLASS_INT, 10, 10),
-                    PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 11, 11),
+        ]
         phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=1, tid=0, op_class="INT_ALU_RR",
-            phys_src=phys_src, phys_dest=phys_dest, inst=inst,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
         dut.sim_tick()
         dut.sim_tick()
 
         # pending_issued[0] should be 1 (incremented by ro_inst_issued)
-        assert dut.write_back.pending_issued[0] >= 1, (
-            "ro_int.ro_inst_issued → write_back.ro_inst_issued_int wire broken"
-        )
+        assert (
+            dut.write_back.pending_issued[0] >= 1
+        ), "ro_int.ro_inst_issued → write_back.ro_inst_issued_int wire broken"
 
     def test_fupool_to_writeback_fu_complete_wire(self):
         """fu_pool.fu_complete //= write_back.fu_complete
@@ -686,13 +1007,23 @@ class TestInterSubBlockInterfaces:
         dut.phys_reg_file.state_int[10] = 100
         dut.phys_reg_file.state_int[11] = 200
         inst = _make_add_inst()
-        phys_src = [PhysRegId(REG_CLASS_INT, 10, 10),
-                    PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 11, 11),
+        ]
         phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=1, tid=0, op_class="INT_ALU_RR",
-            phys_src=phys_src, phys_dest=phys_dest, inst=inst,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
         # T1: Dispatch → IQ
         dut.sim_tick()
@@ -702,10 +1033,10 @@ class TestInterSubBlockInterfaces:
         dut.sim_tick()
 
         # WriteBack should have received the completion
-        assert len(dut.write_back.pending_completion_inserts) > 0 or \
-               dut.write_back.state_completion_buf[0].valid, (
-            "fu_pool.fu_complete → write_back.fu_complete wire broken"
-        )
+        assert (
+            len(dut.write_back.pending_completion_inserts) > 0
+            or dut.write_back.state_completion_buf[0].valid
+        ), "fu_pool.fu_complete → write_back.fu_complete wire broken"
 
     def test_writeback_to_iq_wake_wire(self):
         """write_back.wb_wake_destreg //= iq.wb_wake_destreg
@@ -717,18 +1048,28 @@ class TestInterSubBlockInterfaces:
         dut.phys_reg_file.state_int[10] = 100
         dut.phys_reg_file.state_int[11] = 200
         inst = _make_add_inst()
-        phys_src = [PhysRegId(REG_CLASS_INT, 10, 10),
-                    PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 11, 11),
+        ]
         phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=1, tid=0, op_class="INT_ALU_RR",
-            phys_src=phys_src, phys_dest=phys_dest, inst=inst,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
         _run_until_rob_update(dut, caps)
-        assert caps["wake_calls"], (
-            "write_back.wb_wake_destreg → iq.wb_wake_destreg wire broken"
-        )
+        assert caps[
+            "wake_calls"
+        ], "write_back.wb_wake_destreg → iq.wb_wake_destreg wire broken"
 
     def test_lsq_to_writeback_execute_resp_wire(self):
         """lsq.lsq_execute_resp //= write_back.lsq_execute_resp
@@ -741,9 +1082,9 @@ class TestInterSubBlockInterfaces:
         # The wire is internal — check that write_back.lsq_execute_resp
         # has a real method (not None). The //= wiring connects the
         # CallerPort to the CalleePort's method.
-        assert dut.write_back.lsq_execute_resp is not None, (
-            "lsq.lsq_execute_resp //= write_back.lsq_execute_resp not wired"
-        )
+        assert (
+            dut.write_back.lsq_execute_resp is not None
+        ), "lsq.lsq_execute_resp //= write_back.lsq_execute_resp not wired"
 
     def test_readoperand_mem_to_writeback_direct_complete_wire(self):
         """ro_mem.direct_complete //= write_back.direct_complete
@@ -752,9 +1093,9 @@ class TestInterSubBlockInterfaces:
         short-circuit (zero-cycle completion). Verify the wire exists.
         """
         dut = make_iew()
-        assert dut.write_back.direct_complete is not None, (
-            "ro_mem.direct_complete //= write_back.direct_complete not wired"
-        )
+        assert (
+            dut.write_back.direct_complete is not None
+        ), "ro_mem.direct_complete //= write_back.direct_complete not wired"
 
     def test_ic_squash_fanout_to_all_sub_blocks(self):
         """ic_squash_dispatch, ic_squash_iq, ic_squash_lsq, ic_squash_wb
@@ -766,15 +1107,15 @@ class TestInterSubBlockInterfaces:
         dut.sim_tick()
 
         # Dispatch should have received it
-        assert dut.dispatch.pending_squash_seqnum[0] == 999 or \
-               dut.dispatch.state_fsm[0] is not None, (
-            "ic_squash_dispatch wire broken"
-        )
+        assert (
+            dut.dispatch.pending_squash_seqnum[0] == 999
+            or dut.dispatch.state_fsm[0] is not None
+        ), "ic_squash_dispatch wire broken"
 
         # WriteBack should have received it
-        assert dut.write_back.pending_squash_boundary[0] == 999, (
-            "ic_squash_wb wire broken"
-        )
+        assert (
+            dut.write_back.pending_squash_boundary[0] == 999
+        ), "ic_squash_wb wire broken"
 
         # IQ should have received it (squash is broadcast to all cluster IQs)
         # Check via IQ state — all cluster IQs should have processed squash
@@ -787,13 +1128,23 @@ class TestInterSubBlockInterfaces:
         dut.phys_reg_file.state_float[8] = 0x3FC00000  # 1.5
         dut.phys_reg_file.state_float[9] = 0x40200000  # 2.5
         inst = _make_fadd_s_inst(rd=10, rs1=8, rs2=9)
-        phys_src = [PhysRegId(REG_CLASS_FLOAT, 8, 8 + 256),
-                    PhysRegId(REG_CLASS_FLOAT, 9, 9 + 256)]
+        phys_src = [
+            PhysRegId(REG_CLASS_FLOAT, 8, 8 + 256),
+            PhysRegId(REG_CLASS_FLOAT, 9, 9 + 256),
+        ]
         phys_dest = [PhysRegId(REG_CLASS_FLOAT, 20, 20 + 256)]
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=1, tid=0, op_class="FPU_RR",
-            phys_src=phys_src, phys_dest=phys_dest, inst=inst,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="FPU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
         dut.sim_tick()  # Dispatch → IQ
         dut.sim_tick()  # IQ → RO → FUPool
@@ -803,9 +1154,9 @@ class TestInterSubBlockInterfaces:
             dut.fu_pool.pending_compute_float[fu].valid
             for fu in range(dut.fu_pool.cfg_num_fus_float)
         )
-        assert float_pending, (
-            "ro_float.fu_operand → fu_pool.fu_operand_float wire broken"
-        )
+        assert (
+            float_pending
+        ), "ro_float.fu_operand → fu_pool.fu_operand_float wire broken"
 
     def test_readoperand_float_to_physregfile_wire(self):
         """ro_float.rf_read //= phys_reg_file.read_reg_float"""
@@ -814,13 +1165,23 @@ class TestInterSubBlockInterfaces:
         dut.phys_reg_file.state_float[8] = 0x3FC00000  # 1.5
         dut.phys_reg_file.state_float[9] = 0x40200000  # 2.5
         inst = _make_fadd_s_inst(rd=10, rs1=8, rs2=9)
-        phys_src = [PhysRegId(REG_CLASS_FLOAT, 8, 8 + 256),
-                    PhysRegId(REG_CLASS_FLOAT, 9, 9 + 256)]
+        phys_src = [
+            PhysRegId(REG_CLASS_FLOAT, 8, 8 + 256),
+            PhysRegId(REG_CLASS_FLOAT, 9, 9 + 256),
+        ]
         phys_dest = [PhysRegId(REG_CLASS_FLOAT, 20, 20 + 256)]
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=1, tid=0, op_class="FPU_RR",
-            phys_src=phys_src, phys_dest=phys_dest, inst=inst,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="FPU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
         # Nominal latency pipeline (FPAdd lat=4, ~7 ticks end-to-end)
         _run_until_rob_update(dut, caps, max_ticks=15)
@@ -839,17 +1200,27 @@ class TestInterSubBlockInterfaces:
         dut.phys_reg_file.state_float[8] = 0x3FC00000
         dut.phys_reg_file.state_float[9] = 0x40200000
         inst = _make_fadd_s_inst(rd=10, rs1=8, rs2=9)
-        phys_src = [PhysRegId(REG_CLASS_FLOAT, 8, 8 + 256),
-                    PhysRegId(REG_CLASS_FLOAT, 9, 9 + 256)]
+        phys_src = [
+            PhysRegId(REG_CLASS_FLOAT, 8, 8 + 256),
+            PhysRegId(REG_CLASS_FLOAT, 9, 9 + 256),
+        ]
         phys_dest = [PhysRegId(REG_CLASS_FLOAT, 20, 20 + 256)]
-        req = _make_rename_req([_make_inst_dict(
-            seqnum=1, tid=0, op_class="FPU_RR",
-            phys_src=phys_src, phys_dest=phys_dest, inst=inst,
-        )])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="FPU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
         dut.sim_tick()
         dut.sim_tick()
 
-        assert dut.write_back.pending_issued[0] >= 1, (
-            "ro_float.ro_inst_issued → write_back.ro_inst_issued_float wire broken"
-        )
+        assert (
+            dut.write_back.pending_issued[0] >= 1
+        ), "ro_float.ro_inst_issued → write_back.ro_inst_issued_float wire broken"
