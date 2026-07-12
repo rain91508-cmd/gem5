@@ -169,7 +169,7 @@ class TestSquashHandling:
         dut.sim_tick()
         dut.ic_squash(squashed_num=0, tid=0)
         dut.sim_tick()  # squash walk runs, pulse set
-        assert dut.state_squash_complete is True
+        assert dut.pending_squash_complete is True
 
 
 class TestFuOrLsqDoneIdx:
@@ -2757,7 +2757,7 @@ class TestStatusSignalsM2:
       ``sq_store.state_store_count[tid]``.
     - ``update_next_cycle``: 1-bit pulse — True on the cycle the SQ head is
       popped (by ``sq_store.up_ff_store_complete``), False otherwise.  Exposed
-      as ``dut.state_update_next_cycle`` (committed by the parent's
+      as ``dut.pending_update_next_cycle`` (committed by the parent's
       ``up_clear`` @update_ff).
 
     Timing notes (CL 5-Layer, verified against existing tests):
@@ -2842,11 +2842,11 @@ class TestStatusSignalsM2:
     # --- M2 Part 2: update_next_cycle ---
 
     def test_update_next_cycle_false_after_reset(self):
-        """After reset, state_update_next_cycle == False (no SQ head popped)."""
+        """After reset, pending_update_next_cycle == False (no SQ head popped)."""
         dut = make_lsq_parent()
-        assert dut.state_update_next_cycle is False, (
-            f"state_update_next_cycle should be False after reset, "
-            f"got {dut.state_update_next_cycle}"
+        assert dut.pending_update_next_cycle is False, (
+            f"pending_update_next_cycle should be False after reset, "
+            f"got {dut.pending_update_next_cycle}"
         )
 
     def test_update_next_cycle_false_when_no_store_popped(self):
@@ -2855,9 +2855,9 @@ class TestStatusSignalsM2:
         dut = make_lsq_parent()
         dut.insert_load(seqnum=1, tid=0, pc=0)
         dut.sim_tick(); dut.sim_tick()
-        assert dut.state_update_next_cycle is False, (
-            f"state_update_next_cycle should be False when no store is popped, "
-            f"got {dut.state_update_next_cycle}"
+        assert dut.pending_update_next_cycle is False, (
+            f"pending_update_next_cycle should be False when no store is popped, "
+            f"got {dut.pending_update_next_cycle}"
         )
 
     def test_update_next_cycle_true_when_store_popped(self):
@@ -2891,20 +2891,20 @@ class TestStatusSignalsM2:
         # D-Cache ack (store_complete) via parent dcache_resp routing
         dut.dcache_resp(sq_tag, 0, 0)
         dut.sim_tick()  # completed=True, scan sets done_notified=True (no pop)
-        assert dut.state_update_next_cycle is False, (
+        assert dut.pending_update_next_cycle is False, (
             f"update_next_cycle should be False BEFORE the pop tick, "
-            f"got {dut.state_update_next_cycle}"
+            f"got {dut.pending_update_next_cycle}"
         )
         dut.sim_tick()  # SQ head POP — update_next_cycle pulses True
-        assert dut.state_update_next_cycle is True, (
+        assert dut.pending_update_next_cycle is True, (
             f"update_next_cycle should pulse True on the cycle SQ head is "
-            f"popped, got {dut.state_update_next_cycle} "
+            f"popped, got {dut.pending_update_next_cycle} "
             f"(store_head={dut.sq_store.state_store_head[0]})"
         )
         dut.sim_tick()  # no further pops
-        assert dut.state_update_next_cycle is False, (
+        assert dut.pending_update_next_cycle is False, (
             f"update_next_cycle should return to False when no SQ head is "
-            f"popped, got {dut.state_update_next_cycle}"
+            f"popped, got {dut.pending_update_next_cycle}"
         )
 
 

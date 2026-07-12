@@ -111,10 +111,11 @@ class TestSetPhysAddr:
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.state_sq[0]["data_valid"] = True
         dut.sim_tick()
         assert dut.state_sq[0]["phys_addr"] == 0x1000
         assert dut.state_sq[0]["eff_addr_valid"] is True
-        # fsm transitions through translated -> executed (continuation fires same cycle)
+        # ADR 0027: with data_valid=True, fsm transitions through translated -> executed (continuation fires same cycle)
         assert dut.state_sq[0]["fsm"] == "executed"
 
 
@@ -126,6 +127,7 @@ class TestForwardQuery:
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.state_sq[0]["data_valid"] = True
         dut.sim_tick()
         dut.sim_tick()
         # Load at same address, size 4 (fully covered by store size 8)
@@ -154,6 +156,7 @@ class TestForwardQuery:
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.state_sq[0]["data_valid"] = True
         dut.sim_tick()
         dut.sim_tick()
         # Load at same address, size 8 (partially covered by store size 4)
@@ -260,6 +263,7 @@ class TestForwardingCAMMatrix:
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.state_sq[0]["data_valid"] = True
         dut.sim_tick()
         dut.sim_tick()
         result = dut.forward_query(tag=0, phys_addr=0x1000, size=4, sq_head=0)
@@ -409,6 +413,7 @@ class TestStoreTranslatedContinuation:
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.state_sq[0]["data_valid"] = True
         dut.sim_tick()  # fsm -> translated
         dut.sim_tick()  # continuation fires
         assert dut.state_sq[0]["fsm"] == "executed"
@@ -845,10 +850,11 @@ class TestStoreCompleteBatchPop:
     when D-Cache acknowledges a store). Pops up to WritebackWidth per cycle.
     """
 
-    def test_up_ff_store_complete_exists(self):
-        """The up_ff_store_complete @update_ff block exists (ADR 0021 C7)."""
+    def test_store_complete_batch_pop_in_up_clear_exists(self):
+        """The up_clear @update_ff block exists and handles store complete batch-pop (ADR 0021 C7)."""
         dut = make_sq_store()
-        assert hasattr(dut, "up_ff_store_complete")
+        assert hasattr(dut, "up_clear")
+        assert hasattr(dut, "pending_store_complete")
 
     def test_batch_pop_single_completed_entry(self):
         """Single completed entry at head → popped on store_complete.
@@ -973,19 +979,21 @@ class TestPartialForwardStallSeqnum:
     wait on.
     """
 
-    def test_forward_query_returns_4_tuple_on_partial(self):
-        """forward_query returns (hit, partial, data, stalling_seq) on partial."""
+    def test_forward_query_returns_6_tuple_on_partial(self):
+        """forward_query returns (hit, partial, data, stalling_seq, found_waiting_data, waiting_sq_idx) on partial."""
         dut = make_sq_store()
         dut.insert(0, seqnum=42, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.state_sq[0]["data_valid"] = True
         dut.sim_tick(); dut.sim_tick()
         # Load size 8 partially overlaps store size 4 at 0x1000
         result = dut.forward_query(tag=0, phys_addr=0x1000, size=8, sq_head=0)
-        assert len(result) == 4  # 4-tuple (hit, partial, data, stalling_seq)
+        assert len(result) == 6  # 6-tuple (hit, partial, data, stalling_seq, found_waiting_data, waiting_sq_idx)
         assert result[0] is False  # hit
         assert result[1] is True   # partial
         assert result[3] == 42     # stalling store seqnum
+        assert result[4] is False  # found_waiting_data (store is executed, not waiting_data)
 
     def test_forward_query_returns_zero_seqnum_on_full_hit(self):
         """forward_query returns stalling_seq=0 on full hit (no stall)."""
@@ -993,6 +1001,7 @@ class TestPartialForwardStallSeqnum:
         dut.insert(0, seqnum=42, size=8, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.state_sq[0]["data_valid"] = True
         dut.sim_tick(); dut.sim_tick()
         # Load size 4 fully covered by store size 8
         result = dut.forward_query(tag=0, phys_addr=0x1000, size=4, sq_head=0)
@@ -1584,8 +1593,9 @@ class TestDependentsBroadcast:
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.state_sq[0]["data_valid"] = True
         dut.sim_tick(); dut.sim_tick()
-        # set_phys_addr triggers up_once_store_translated → fsm='executed'
+        # set_phys_addr + data_valid triggers up_once_store_translated → fsm='executed'
         # Set a dependent bit so the broadcast has a payload
         dut.state_sq[0]["dependents"][3] = True
         broadcast_calls.clear()
@@ -1607,6 +1617,7 @@ class TestDependentsBroadcast:
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.state_sq[0]["data_valid"] = True
         dut.sim_tick(); dut.sim_tick()
         dut.state_sq[0]["dependents"][0] = True
         # First broadcast
@@ -1630,6 +1641,7 @@ class TestDependentsBroadcast:
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.state_sq[0]["data_valid"] = True
         dut.sim_tick(); dut.sim_tick()
         # No dependents bits set — broadcast should NOT fire
         assert all(not b for b in dut.state_sq[0]["dependents"])
@@ -1648,6 +1660,7 @@ class TestDependentsBroadcast:
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
+        dut.state_sq[0]["data_valid"] = True
         dut.sim_tick(); dut.sim_tick()
         dut.state_sq[0]["dependents"][5] = True
         dut.state_sq[0]["dependents"][10] = True

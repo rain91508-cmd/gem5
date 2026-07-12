@@ -580,6 +580,8 @@ class SQStoreCL(Component):
         # C3: has_stale(tid) — combinational read (Spec §1.12, ADR 0021 C3).
         # Returns True if any SQ entry for the given tid has
         # has_stale_translation=True.  Read-only — no pending buffer needed.
+        # Exposed as CalleeIfcCL (R26) — parent wires via //= and calls
+        # through a CallerIfcCL port.
         def _has_stale(tid=0):
             for idx in range(s.cfg_sq_size):
                 entry = s.state_sq[idx]
@@ -587,7 +589,7 @@ class SQStoreCL(Component):
                     if entry["has_stale_translation"]:
                         return True
             return False
-        s.has_stale = _has_stale
+        s.has_stale = CalleeIfcCL(method=_has_stale, rdy=lambda: True)
 
         # G4: clear_reservation CalleeIfcCL (Spec §3.7, ADR 0021 C4).
         # Clears state_reservation_valid[tid] via pending buffer processed

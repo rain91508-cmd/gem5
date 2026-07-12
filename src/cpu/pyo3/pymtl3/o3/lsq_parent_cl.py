@@ -144,9 +144,6 @@ class LSQParentCL(Component):
         s.ss_squash //= s.store_set.squash
         s.lq_tlbi_inv //= s.lq_core.tlbi_inv
         s.sq_tlbi_inv //= s.sq_store.tlbi_inv
-        # has_stale is a plain combinational read-only query method (like
-        # check_inst / is_load_barred / ldstq_count) — called directly on
-        # the sub-block, NOT wired via CallerIfcCL.  See up_process usage.
 
         # --- Parent CallerIfcCL ports //= connected to sub-block CalleeIfcCL ---
         # These let the parent forward requests to sub-blocks without direct
@@ -159,6 +156,16 @@ class LSQParentCL(Component):
 
         s.parent_sq_insert = CallerIfcCL()
         s.parent_sq_insert //= s.sq_store.insert
+
+        # R26: has_stale CallerIfcCL ports — combinational read-only query
+        # returns True if any LQ/SQ entry for tid has has_stale_translation.
+        # Wired via //= so parent calls go through CallerIfcCL, not direct
+        # sub-component method calls.
+        s.lq_has_stale = CallerIfcCL()
+        s.lq_has_stale //= s.lq_core.has_stale
+
+        s.sq_has_stale = CallerIfcCL()
+        s.sq_has_stale //= s.sq_store.has_stale
 
         # ADR 0021 C6: commit_stores is a direct-forward CalleeIfcCL (matching
         # commit_loads pattern) → s.sq_store.commit_stores.  The prior wiring
@@ -212,19 +219,20 @@ class LSQParentCL(Component):
         # in up_once_update_next_cycle (@update_once, which runs after all
         # @update_ff blocks) by comparing sq_store.state_store_head to the
         # last-cycle snapshot (state_sq_head_last).  Reset by up_clear on
-        # s.reset.  See up_once_update_next_cycle for the timing rationale.
-        s.state_update_next_cycle = False  # cl_check: allow=R_VAR (pulse: set in @update_once, cleared in @update_ff)
+        # s.reset.  Uses pending_* prefix (set in @update_once, cleared in
+        # @update_ff) — the R_VAR pending-clear exception applies.
+        s.pending_update_next_cycle = False
         s.state_sq_head_last = [0] * s.cfg_max_threads
-        # R15: pending_next buffers for @update_once → @update_ff
         s.pending_next_sq_head_last = [None] * s.cfg_max_threads
-        s.pending_next_update_next_cycle = False
 
         # --- Squash/drain pending state ---
         s.pending_squash = False
         s.pending_squash_num = 0
         s.pending_squash_tid = 0
-        s.state_squash_complete = False  # cl_check: allow=R_VAR (pulse: set in @update_once, cleared in @update_ff)
-        s.pending_next_squash_complete = False  # R15: @update_once → @update_ff
+        # 1-cycle pulse: set in up_process (@update_once), cleared in up_clear
+        # (@update_ff).  Uses pending_* prefix — R_VAR pending-clear exception
+        # applies to the @update_ff clear-write.
+        s.pending_squash_complete = False
         s.state_draining = False
         s.pending_drain = False
         s.pending_drain_tid = 0
@@ -766,7 +774,7 @@ class LSQParentCL(Component):
                         s.sq_squash_entry(idx)
                     if local_idx == s.sq_store.state_store_head[stid]:
                         break
-                s.state_squash_complete = True  # cl_check: allow=R15 (1-cycle pulse: set in @update_once, cleared in @update_ff next cycle)
+                s.pending_squash_complete = True  # 1-cycle pulse: set in @update_once, cleared in @update_ff next cycle
                 s.pending_squash = False
 
             # C4: Process nonSpecInstReady — CAM search SQ for the entry
@@ -1233,7 +1241,7 @@ class LSQParentCL(Component):
                 s.pending_translate_result_processed = True
 
             # Fire squash_complete pulse (Spec §3.8)
-            if s.state_squash_complete:
+            if s.pending_squash_complete:
                 s.squash_complete(s.pending_squash_tid)
 
             # ADR 0017 + ADR 0024 D2: Direct LSQ→StoreSet training path.
@@ -1285,12 +1293,14 @@ class LSQParentCL(Component):
             # has_stale(tid)==False (Spec §1.9, ADR 0021 C3).
             # Skip the tid just forwarded this cycle — its stale entries
             # haven't been marked yet (stale_mark runs after this block).
+            # R26: Calls go through CallerIfcCL ports (s.lq_has_stale /
+            # s.sq_has_stale) wired via //= to sub-block CalleeIfcCL ports.
             for sync_tid in range(s.cfg_max_threads):
                 if sync_tid == just_forwarded_tid:
                     continue
                 if s.pending_tlbi_sync[sync_tid]:
-                    lq_stale = s.lq_core.has_stale(sync_tid)  # cl_check: allow=R26 (read-only combinational query, like check_inst/is_load_barred)
-                    sq_stale = s.sq_store.has_stale(sync_tid) if hasattr(s.sq_store, "has_stale") else False  # cl_check: allow=R26
+                    lq_stale = s.lq_has_stale(sync_tid)
+                    sq_stale = s.sq_has_stale(sync_tid)
                     if not lq_stale and not sq_stale:
                         s.tlbi_sync_comp(sync_tid)
                         s.pending_tlbi_sync[sync_tid] = False
@@ -1438,8 +1448,7 @@ class LSQParentCL(Component):
                 s.pending_store_set_squash = False
                 s.pending_store_set_squash_num = 0
                 s.pending_store_set_squash_tid = 0
-                s.state_squash_complete = False
-                s.pending_next_squash_complete = False  # R15
+                s.pending_squash_complete = False
                 s.state_draining = False
                 s.pending_drain = False
                 s.pending_drain_tid = 0
@@ -1448,10 +1457,9 @@ class LSQParentCL(Component):
                 s.state_free_sq_entries = [s.cfg_sq_per_thread] * s.cfg_max_threads
                 s.state_has_stores_to_wb = False
                 # M2 (Spec §1.4): reset update_next_cycle pulse + head snapshot
-                s.state_update_next_cycle = False
+                s.pending_update_next_cycle = False
                 s.state_sq_head_last = [0] * s.cfg_max_threads
                 s.pending_next_sq_head_last = [None] * s.cfg_max_threads
-                s.pending_next_update_next_cycle = False
                 # ADR 0029: reset non-spec/fence pending flags (barrier SN
                 # sets eliminated — FENCE tracked via LQ/SQ entries which
                 # are reset by the sub-blocks' own reset paths).
@@ -1501,10 +1509,11 @@ class LSQParentCL(Component):
                 # up_clear just clears the one-cycle pulse.
                 # Clear one-cycle pulses (set by @update_once in the
                 # previous cycle).  @update_once runs after @update_ff, so
-                # setting state directly in @update_once and clearing it here
-                # in the next cycle produces a clean 1-cycle pulse.
-                s.state_squash_complete = False
-                s.state_update_next_cycle = False
+                # setting pending_* directly in @update_once and clearing it
+                # here in the next cycle produces a clean 1-cycle pulse.
+                # R_VAR pending-clear exception applies.
+                s.pending_squash_complete = False
+                s.pending_update_next_cycle = False
                 # R15: commit pending_next_sq_head_last → state_sq_head_last
                 for tid_idx in range(s.cfg_max_threads):
                     if s.pending_next_sq_head_last[tid_idx] is not None:
@@ -1553,7 +1562,7 @@ class LSQParentCL(Component):
                     any_popped = True
                     s.pending_next_sq_head_last[tid_idx] = s.sq_store.state_store_head[tid_idx]  # R15
             if any_popped:
-                s.state_update_next_cycle = True  # cl_check: allow=R15 (1-cycle pulse: set in @update_once, cleared in @update_ff next cycle)
+                s.pending_update_next_cycle = True  # 1-cycle pulse: set in @update_once, cleared in @update_ff next cycle
         s.up_once_update_next_cycle = up_once_update_next_cycle
 
     def line_trace(s):

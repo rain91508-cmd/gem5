@@ -1138,8 +1138,8 @@ class TestTLBIStaleRetranslation:
         the entry's stored vaddr (eager re-translation, Spec §3.9)."""
         dut = make_lq_core()
         translate_calls = []
-        def capture(tag, vaddr, tid):
-            translate_calls.append((tag, vaddr, tid))
+        def capture(tag, vaddr, tid, is_load):
+            translate_calls.append((tag, vaddr, tid, is_load))
         dut.translate_req.method = capture
         dut.insert(0, seqnum=1, size=4, sq_head=0, vaddr=0x2000)
         dut.sim_tick(); dut.sim_tick()
@@ -1153,6 +1153,7 @@ class TestTLBIStaleRetranslation:
         assert translate_calls[0][0] == 0      # tag = idx
         assert translate_calls[0][1] == 0x2000 # vaddr
         assert translate_calls[0][2] == 0      # tid
+        assert translate_calls[0][3] is True   # is_load (re-translation of a load)
 
     def test_non_stale_entry_does_not_trigger_translate_req(self):
         """An entry without has_stale_translation does NOT trigger

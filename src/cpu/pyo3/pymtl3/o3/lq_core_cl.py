@@ -452,7 +452,8 @@ class LQCoreCL(Component):
         # (Spec §1.12).  Parent polls both lq_core.has_stale(tid) and
         # sq_store.has_stale(tid); asserts tlbi_sync_comp(tid) when both
         # return False.  Returns True if any entry for tid has
-        # has_stale_translation=1.
+        # has_stale_translation=1.  Exposed as CalleeIfcCL (R26) — parent
+        # wires via //= and calls through a CallerIfcCL port.
         def _has_stale(tid=0):
             for idx in range(s.cfg_lq_size):
                 entry = s.state_lq[idx]
@@ -460,7 +461,7 @@ class LQCoreCL(Component):
                     if entry["has_stale_translation"]:
                         return True
             return False
-        s.has_stale = _has_stale
+        s.has_stale = CalleeIfcCL(method=_has_stale, rdy=lambda: True)
 
         # R33: Local helper to extract dcache_resp FIFO fields without
         # string literals appearing in s.X = ... assignments.
@@ -1205,6 +1206,16 @@ class LQCoreCL(Component):
                     s.state_violator_load_seq[atid] = 0
                     s.state_violator_load_pc[atid] = 0
                     s.pending_violation_ack = False
+                # R15: commit pending_next drain → state ring buffer.
+                # MUST run BEFORE push commit: when both drain and push happen
+                # in the same @update_ff cycle, drain's count assignment (from
+                # pending_next_fifo_count, computed in the prior @update_once)
+                # would overwrite push's count increment. Committing drain
+                # first ensures push's += 1 applies to the post-drain count.
+                if s.pending_fifo_drain:
+                    s.state_dcache_resp_fifo_head = s.pending_next_fifo_head
+                    s.state_dcache_resp_fifo_count = s.pending_next_fifo_count
+                    s.pending_fifo_drain = False
                 # R15/R19 fix: commit pending_push → state ring buffer
                 if s.pending_dcache_resp_push:
                     tail = s.state_dcache_resp_fifo_tail
@@ -1216,11 +1227,6 @@ class LQCoreCL(Component):
                     s.state_dcache_resp_fifo_tail = (tail + 1) % s.cfg_ResponseBufferDepth
                     s.state_dcache_resp_fifo_count += 1
                     s.pending_dcache_resp_push = False
-                # R15: commit pending_next drain → state ring buffer
-                if s.pending_fifo_drain:
-                    s.state_dcache_resp_fifo_head = s.pending_next_fifo_head
-                    s.state_dcache_resp_fifo_count = s.pending_next_fifo_count
-                    s.pending_fifo_drain = False
                 if s.pending_dcache_resp_processed:
                     s.pending_dcache_resp = False
                     s.pending_dcache_resp_processed = False
