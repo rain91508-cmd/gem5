@@ -14,6 +14,11 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 
 from conftest import make_iew
+from o3.interfaces.fu_complete_ifc import (
+    FUCompleteBundle,
+    FUDestResult,
+    WBInfo,
+)
 from o3.interfaces.rename_iew_ifc import RenameToIEWReq
 from o3.interfaces.types import (
     REG_CLASS_FLOAT,
@@ -442,6 +447,58 @@ class TestE2EWbRobUpdateFullSignals:
             f"decr_wb_outstanding not a bool: "
             f"{type(caps['wake_calls'][0][1])} = {caps['wake_calls'][0][1]}"
         )
+
+
+# ---------------------------------------------------------------------------
+# E2E tests: wb_fault path via fu_complete injection
+# ---------------------------------------------------------------------------
+
+
+class TestE2EWbFaultPath:
+    """Verify wb_fault(seqnum, tid, fault_type) fires when a completing
+    instruction has fault_detect=True.
+
+    Gap: no test triggers a fault — wb_fault's 3 signals are completely
+    uncovered. We inject a FUCompleteBundle with fault_detect=True directly
+    into WriteBack.fu_complete (gray-box, same pattern as WriteBack sub-block
+    tests).
+    """
+
+    def test_wb_fault_fires_with_correct_signals(self):
+        """Inject a FUCompleteBundle with fault_detect=True, fault_type=5.
+        Verify wb_fault(seqnum=42, tid=0, fault_type=5) fires."""
+        dut = make_iew()
+        fault_calls = []
+        _orig = dut.wb_fault.method
+
+        def _cap_fault(*a, **kw):
+            fault_calls.append(a)
+            _orig(*a, **kw)
+
+        dut.wb_fault.method = _cap_fault
+
+        bundle = FUCompleteBundle(
+            valid=True,
+            seqnum=42,
+            tid=0,
+            dest_count=0,
+            fault_detect=True,
+            fault_type=5,
+            wbinfo=WBInfo(dest_phys_reg=[0, 0]),
+        )
+        dut.write_back.fu_complete(bundle)
+        # Tick to let WriteBack process: insert → up_process → fire wb_fault
+        dut.sim_tick()  # insert applied
+        dut.sim_tick()  # up_process fires wb_fault
+
+        assert fault_calls, "wb_fault never fired"
+        args = fault_calls[0]
+        # Signal 1: seqnum
+        assert args[0] == 42, f"wb_fault seqnum: expected 42, got {args[0]}"
+        # Signal 2: tid
+        assert args[1] == 0, f"wb_fault tid: expected 0, got {args[1]}"
+        # Signal 3: fault_type
+        assert args[2] == 5, f"wb_fault fault_type: expected 5, got {args[2]}"
 
 
 # ---------------------------------------------------------------------------
