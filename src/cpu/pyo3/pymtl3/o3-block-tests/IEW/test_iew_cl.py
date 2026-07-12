@@ -1548,6 +1548,153 @@ class TestE2EVectorClusterFUExecution:
 
 
 # ---------------------------------------------------------------------------
+# E2E tests: Mem cluster FU execution (ro_mem 3 wires)
+# ---------------------------------------------------------------------------
+
+
+class TestE2EMemClusterFUExecution:
+    """E2E: rename_to_iew(LW) → MemIQ → ReadOperandMem → FUPool(AddressCalcFU).
+
+    Gap: existing tests only check LSQ insert + MemIQ routing. The 3 wires
+    ro_mem.fu_operand, ro_mem.ro_inst_issued, ro_mem.rf_read are completely
+    uncovered.
+
+    FU_Mem config: ("AddressCalcFU", [OpClass_MemRead, ...], 1, True, 2) —
+    2 AddressCalcFUs, latency 1. Computes effective address from base+offset.
+
+    Note: FUPool crashes on LSU_INT_LOAD category (found in Task 5) because
+    _build_operands raises ValueError for LSU_* categories (they should go to
+    LSQ, not FUPool).  So the fu_operand spy captures the call but does NOT
+    forward to FUPool — this proves the wire is functional without triggering
+    the crash.  The rf_read and ro_inst_issued spies DO forward (capture +
+    call original) so downstream components (PhysRegFile, WriteBack) still
+    receive the calls and ReadOperand can proceed to build the fu_operand
+    request with the correct operand values.
+
+    Wire directions (verified in iew_cl.py):
+      - s.ro_mem.rf_read //= s.phys_reg_file.read_reg_mem  (CallerIfcCL on ro_mem)
+      - s.ro_mem.fu_operand //= s.fu_pool.fu_operand_mem   (CallerIfcCL on ro_mem)
+      - s.ro_mem.ro_inst_issued //= s.write_back.ro_inst_issued_mem (CallerIfcCL)
+    """
+
+    def test_mem_cluster_wires_fire_on_load(self):
+        """Drive LW x10, 0(x11) with p11=0x1000. Verify:
+        - ro_mem.rf_read fires (spy captures + forwards to PhysRegFile)
+        - ro_mem.fu_operand fires (spy captures, does NOT forward — prevents
+          FUPool crash on LSU_INT_LOAD)
+        - ro_mem.ro_inst_issued fires (spy captures + forwards to WriteBack)
+        - fu_operand request carries operand value 0x1000 (proves rf_read
+          → PhysRegFile → value-return wire is functional end-to-end)
+        """
+        dut = make_iew()
+
+        # Spy on ro_mem.rf_read (CallerIfcCL side).  The //= wiring set
+        # ro_mem.rf_read.method to point at phys_reg_file.read_reg_mem.method;
+        # replacing the CallerIfcCL side intercepts the s.rf_read(phys_reg)
+        # call made by ReadOperandMem.up_process.  Call through to original so
+        # PhysRegFile returns the pre-loaded value (0x1000) and ReadOperand
+        # can proceed to build the fu_operand request.
+        rf_read_calls = []
+        _orig_rf_read = dut.ro_mem.rf_read.method
+
+        def _cap_rf_read(*a, **kw):
+            rf_read_calls.append(a)
+            return _orig_rf_read(*a, **kw)
+
+        dut.ro_mem.rf_read.method = _cap_rf_read
+
+        # Spy on ro_mem.fu_operand (CallerIfcCL side).  Capture but do NOT
+        # forward — prevents FUPool crash on LSU_INT_LOAD category
+        # (_build_operands raises ValueError for LSU_* categories).  This
+        # proves the wire is functional (the call was made) without invoking
+        # the broken FUPool path.  Task 5 used a no-op stub here; Task 9
+        # captures the call so we can assert on the wire firing and verify
+        # the operand values carried through from rf_read.
+        fu_operand_calls = []
+
+        def _cap_fu_operand(*a, **kw):
+            fu_operand_calls.append(a)
+
+        dut.ro_mem.fu_operand.method = _cap_fu_operand
+
+        # Spy on ro_mem.ro_inst_issued (CallerIfcCL side).  Capture + forward
+        # so WriteBack.pending_issued is incremented (downstream state stays
+        # consistent).  Per Task 8 finding: pending_issued is cleared every
+        # tick by @update_ff, so spying on the CallerIfcCL method directly
+        # (.method = cap_fn) is the correct pattern — checking internal
+        # counters is unreliable.
+        ro_issued_calls = []
+        _orig_ro_issued = dut.ro_mem.ro_inst_issued.method
+
+        def _cap_ro_issued(*a, **kw):
+            ro_issued_calls.append(a)
+            _orig_ro_issued(*a, **kw)
+
+        dut.ro_mem.ro_inst_issued.method = _cap_ro_issued
+
+        # Pre-load base address: p11 = 0x1000
+        dut.phys_reg_file.state_int[11] = 0x1000
+
+        inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+        phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    is_load=True,
+                    mem_size=4,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until all 3 wires fire or max 15 ticks.  The flow:
+        # T1: rename_to_iew → Dispatch pending
+        # T2: Dispatch → IQ + LSQ insert
+        # T3+: IQ issues to ro_mem.fromIQ → up_process fires rf_read +
+        #      ro_inst_issued + fu_operand (in that order within up_process)
+        for _ in range(15):
+            dut.sim_tick()
+            if fu_operand_calls and rf_read_calls and ro_issued_calls:
+                break
+
+        # Verify ro_mem.rf_read wire fired
+        assert rf_read_calls, (
+            "ro_mem.rf_read → phys_reg_file.read_reg_mem wire broken "
+            "(rf_read CallerIfcCL never called)"
+        )
+
+        # Verify ro_mem.ro_inst_issued wire fired
+        assert ro_issued_calls, (
+            "ro_mem.ro_inst_issued → write_back.ro_inst_issued_mem wire "
+            "broken (ro_inst_issued CallerIfcCL never called)"
+        )
+
+        # Verify ro_mem.fu_operand wire fired
+        assert fu_operand_calls, (
+            "ro_mem.fu_operand → fu_pool.fu_operand_mem wire broken "
+            "(fu_operand CallerIfcCL never called)"
+        )
+
+        # Bonus: verify rf_read returned the correct value (0x1000) by
+        # checking the fu_operand request's operands_data.  This proves
+        # rf_read → PhysRegFile → value-return wire is functional end-to-end.
+        # FUOperandReq is the first positional arg of the fu_operand call.
+        fu_req = fu_operand_calls[0][0]
+        operands = list(getattr(fu_req, "operands_data", []))
+        assert 0x1000 in operands, (
+            f"ro_mem.rf_read → phys_reg_file.read_reg_mem wire broken: "
+            f"expected 0x1000 in operands, got {operands}"
+        )
+
+
+# ---------------------------------------------------------------------------
 # E2E tests: IQ → Float cluster path
 # ---------------------------------------------------------------------------
 
