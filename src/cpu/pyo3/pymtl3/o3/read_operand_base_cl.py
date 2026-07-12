@@ -94,7 +94,7 @@ class ReadOperandBaseCL(Component):
             )
 
             # Notify WriteBack
-            s.ro_inst_issued((inst.seqnum, inst.tid))
+            s.ro_inst_issued(inst.seqnum, inst.tid)
 
             # Handoff: ask routing hook whether to send to fu_operand.
             # ReadOperandMemCL overrides _route_handoff to intercept STD

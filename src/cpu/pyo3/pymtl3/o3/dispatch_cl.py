@@ -363,15 +363,32 @@ def _build_iq_req(inst_dict, s):
         ]
     ready_src = inst_dict.get("readySrcIdx", [True] * s.cfg_max_src_regs)
 
-    inst = types.SimpleNamespace(
-        seqnum=inst_dict.get("seqnum", 0),
-        tid=inst_dict.get("tid", 0),
-        op_class=inst_dict.get("op_class", ""),
-        phys_src_reg=phys_src,
-        phys_dest_reg=phys_dest,
-        numSrcRegs=len(phys_src),
-        numDestRegs=len(phys_dest),
-    )
+    # If the inst_dict carries a real Instruction object (with compute()),
+    # pass it through so FUPool can execute it. Otherwise build a
+    # SimpleNamespace with the metadata fields ReadOperand needs.
+    real_inst = inst_dict.get("inst")
+    if real_inst is not None:
+        # Always override rename-stage metadata — these come from the
+        # rename/dispatch stage and must not be inherited from the
+        # pyisa Instruction's architectural register fields.
+        real_inst.seqnum = inst_dict.get("seqnum", 0)
+        real_inst.tid = inst_dict.get("tid", 0)
+        real_inst.op_class = inst_dict.get("op_class", "")
+        real_inst.phys_src_reg = phys_src
+        real_inst.phys_dest_reg = phys_dest
+        real_inst.numSrcRegs = len(phys_src)
+        real_inst.numDestRegs = len(phys_dest)
+        inst = real_inst
+    else:
+        inst = types.SimpleNamespace(
+            seqnum=inst_dict.get("seqnum", 0),
+            tid=inst_dict.get("tid", 0),
+            op_class=inst_dict.get("op_class", ""),
+            phys_src_reg=phys_src,
+            phys_dest_reg=phys_dest,
+            numSrcRegs=len(phys_src),
+            numDestRegs=len(phys_dest),
+        )
 
     return IQDispatchReq(
         inst=inst,

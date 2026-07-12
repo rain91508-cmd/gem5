@@ -249,10 +249,10 @@ class MemIQCL(Component):
                                     # R_FV08: explicit loop instead of all()
                                     _all_ready = True
                                     ns2 = len(inst.phys_src_reg) if inst else 0
-                                    for s in range(s.cfg_max_src_regs):
-                                        if s >= ns2:
+                                    for sri2 in range(s.cfg_max_src_regs):
+                                        if sri2 >= ns2:
                                             break
-                                        if not e["src_ready"][s]:
+                                        if not e["src_ready"][sri2]:
                                             _all_ready = False
                                             break
                                     e["all_srcs_ready"] = _all_ready if ns2 > 0 else True

@@ -188,6 +188,14 @@ class TestCompletionTiming:
         fu_idx = resp.fu_idx
         assert resp.actual_latency == 1  # IntALU is 1-cycle
 
+        # Spy on fu_complete to capture the fired bundle
+        captured = []
+        _orig = dut.fu_complete.method
+        def _spy(bundle, _o=_orig):
+            captured.append(bundle)
+            _o(bundle)
+        dut.fu_complete.method = _spy
+
         inst = make_add_instruction(rs1_val=100, rs2_val=200)
         req = FUOperandReq(
             valid=True, inst=inst, operands_data=[100, 200, 0, 0],
@@ -200,14 +208,16 @@ class TestCompletionTiming:
         assert dut.state_complete_int[fu_idx].valid is False
 
         # Tick (cycle N → N+1): @update_ff moves pending_compute → state_complete,
-        # then @update_once fires fu_complete and clears state_complete.valid.
+        # then @update_once fires fu_complete and clears state_complete.
         dut.sim_tick()
 
-        # After tick: state_complete was processed by @update_once (valid=False),
-        # but the seqnum and result_data show the completion was correct.
-        # The compute result (300 = 100+200) is in result_data[0].data.
-        assert dut.state_complete_int[fu_idx].seqnum == 1
-        assert dut.state_complete_int[fu_idx].result_data[0].data == 300
+        # After tick: fu_complete fired with the correct bundle.
+        assert len(captured) == 1, f"Expected 1 fu_complete, got {len(captured)}"
+        bundle = captured[0]
+        assert bundle.seqnum == 1
+        assert bundle.result_data[0].data == 300  # 100 + 200
+        # state_complete slot was replaced with fresh empty bundle
+        assert dut.state_complete_int[fu_idx].valid is False
         # pending_compute was consumed
         assert dut.pending_compute_int[fu_idx].valid is False
         # Pipeline is empty (1-cycle op bypassed pipeline)

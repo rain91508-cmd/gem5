@@ -183,7 +183,8 @@ class IEWCL(Component):
                     # R26: CallerIfcCL calls instead of direct sub-component calls
                     s.ic_squash_dispatch(tid, seqnum)
                     s.ic_squash_iq(seqnum, tid)
-                    s.ic_squash_lsq(tid, seqnum)
+                    # LSQ expects (squashed_num, tid) — same convention as IQ
+                    s.ic_squash_lsq(seqnum, tid)
                     s.ic_squash_wb(tid, seqnum)
                     s.pending_ic_squash_seqnum[tid] = 0
 

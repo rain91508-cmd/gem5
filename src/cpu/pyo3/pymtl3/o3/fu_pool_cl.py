@@ -409,9 +409,11 @@ class FUPoolCL(Component):
                     # Squashed bypass: skip compute, set squashed=True
                     bundle.valid = True
                     bundle.seqnum = req.seqnum
+                    bundle.tid = getattr(req.inst, 'tid', 0) if req.inst else 0
                     bundle.squashed = True
                     bundle.inst_list_idx = req.inst_list_idx
                     bundle.dest_count = 0
+                    bundle.wbinfo = req.wbinfo
                     return
 
                 # Normal path: call inst.compute(operands) + extract_results
@@ -431,9 +433,11 @@ class FUPoolCL(Component):
                     # Populate bundle
                     bundle.valid = True
                     bundle.seqnum = req.seqnum
+                    bundle.tid = getattr(req.inst, 'tid', 0)
                     bundle.squashed = False
                     bundle.inst_list_idx = req.inst_list_idx
                     bundle.dest_count = req.dest_count
+                    bundle.wbinfo = req.wbinfo
 
                     if extracted is not None:
                         # Copy dest_vals
@@ -688,43 +692,47 @@ class FUPoolCL(Component):
         # -------------------------------------------------------------------
         @update_once
         def up_fire_completions():
-            # Fire completions for all clusters
+            # Fire completions for all clusters.
+            # IMPORTANT: Replace the slot with a fresh empty FUCompleteBundle
+            # instead of clearing .valid=False on the same object. The bundle
+            # is passed by reference to fu_complete → WriteBack stores it in
+            # pending_completion_inserts. Clearing .valid on the shared object
+            # would cause WriteBack to see valid=False and skip processing.
             # Int cluster
             for fu in range(s.cfg_num_fus_int):
                 if s.state_complete_int[fu].valid:
                     bundle = s.state_complete_int[fu]
+                    s.state_complete_int[fu] = FUCompleteBundle()
                     s.fu_complete(bundle)
                     s.fu_or_lsq_done_idx(bundle.inst_list_idx)
-                    # Clear after firing
-                    s.state_complete_int[fu].valid = False
             # Float cluster
             for fu in range(s.cfg_num_fus_float):
                 if s.state_complete_float[fu].valid:
                     bundle = s.state_complete_float[fu]
+                    s.state_complete_float[fu] = FUCompleteBundle()
                     s.fu_complete(bundle)
                     s.fu_or_lsq_done_idx(bundle.inst_list_idx)
-                    s.state_complete_float[fu].valid = False
             # Branch cluster
             for fu in range(s.cfg_num_fus_branch):
                 if s.state_complete_branch[fu].valid:
                     bundle = s.state_complete_branch[fu]
+                    s.state_complete_branch[fu] = FUCompleteBundle()
                     s.fu_complete(bundle)
                     s.fu_or_lsq_done_idx(bundle.inst_list_idx)
-                    s.state_complete_branch[fu].valid = False
             # Vector cluster
             for fu in range(s.cfg_num_fus_vector):
                 if s.state_complete_vector[fu].valid:
                     bundle = s.state_complete_vector[fu]
+                    s.state_complete_vector[fu] = FUCompleteBundle()
                     s.fu_complete(bundle)
                     s.fu_or_lsq_done_idx(bundle.inst_list_idx)
-                    s.state_complete_vector[fu].valid = False
             # Mem cluster
             for fu in range(s.cfg_num_fus_mem):
                 if s.state_complete_mem[fu].valid:
                     bundle = s.state_complete_mem[fu]
+                    s.state_complete_mem[fu] = FUCompleteBundle()
                     s.fu_complete(bundle)
                     s.fu_or_lsq_done_idx(bundle.inst_list_idx)
-                    s.state_complete_mem[fu].valid = False
 
         s.up_fire_completions = up_fire_completions
 
@@ -779,123 +787,117 @@ class FUPoolCL(Component):
                 s.state_drain_mem = 0
             else:
                 # --- Int cluster shift ---
+                # SWAP-FIX: use swap instead of assignment+clear to avoid
+                # Python object aliasing (state_complete and pending_compute
+                # pointing to the same FUCompleteBundle object).
                 for fu in range(s.cfg_num_fus_int):
                     op_lat = s.cfg_fu_latency_int[fu]
                     if op_lat == 1:
-                        # 1-cycle op: bypass pipeline, pending_compute → state_complete
+                        # 1-cycle: swap pending_compute ↔ state_complete
                         if s.pending_compute_int[fu].valid:
-                            s.state_complete_int[fu] = s.pending_compute_int[fu]
-                            s.pending_compute_int[fu].valid = False
+                            s.state_complete_int[fu], s.pending_compute_int[fu] = \
+                                s.pending_compute_int[fu], s.state_complete_int[fu]
                     elif op_lat > 1:
-                        # Multi-cycle: use shift-register pipeline
                         tail = op_lat - 1
                         if s.state_pipeline_int[fu][tail].valid:
-                            s.state_complete_int[fu] = s.state_pipeline_int[fu][tail]
-                            s.state_pipeline_int[fu][tail].valid = False
+                            s.state_complete_int[fu], s.state_pipeline_int[fu][tail] = \
+                                s.state_pipeline_int[fu][tail], s.state_complete_int[fu]
                             if s.state_in_flight_int[fu] > 0:
                                 s.state_in_flight_int[fu] -= 1
                         for stage in range(s.cfg_max_op_latency - 1):
-                            s.state_pipeline_int[fu][stage + 1] = s.state_pipeline_int[fu][stage]
-                            s.state_pipeline_int[fu][stage].valid = False
+                            s.state_pipeline_int[fu][stage + 1], s.state_pipeline_int[fu][stage] = \
+                                s.state_pipeline_int[fu][stage], s.state_pipeline_int[fu][stage + 1]
                         if s.pending_compute_int[fu].valid:
-                            s.state_pipeline_int[fu][0] = s.pending_compute_int[fu]
-                            s.pending_compute_int[fu].valid = False
+                            s.state_pipeline_int[fu][0], s.pending_compute_int[fu] = \
+                                s.pending_compute_int[fu], s.state_pipeline_int[fu][0]
                             s.state_in_flight_int[fu] += 1
 
                 # --- Float cluster shift ---
                 for fu in range(s.cfg_num_fus_float):
                     op_lat = s.cfg_fu_latency_float[fu]
                     if op_lat == 1:
-                        # 1-cycle op: bypass pipeline, pending_compute → state_complete
                         if s.pending_compute_float[fu].valid:
-                            s.state_complete_float[fu] = s.pending_compute_float[fu]
-                            s.pending_compute_float[fu].valid = False
+                            s.state_complete_float[fu], s.pending_compute_float[fu] = \
+                                s.pending_compute_float[fu], s.state_complete_float[fu]
                     elif op_lat > 1:
-                        # Multi-cycle: use shift-register pipeline
                         tail = op_lat - 1
                         if s.state_pipeline_float[fu][tail].valid:
-                            s.state_complete_float[fu] = s.state_pipeline_float[fu][tail]
-                            s.state_pipeline_float[fu][tail].valid = False
+                            s.state_complete_float[fu], s.state_pipeline_float[fu][tail] = \
+                                s.state_pipeline_float[fu][tail], s.state_complete_float[fu]
                             if s.state_in_flight_float[fu] > 0:
                                 s.state_in_flight_float[fu] -= 1
                         for stage in range(s.cfg_max_op_latency - 1):
-                            s.state_pipeline_float[fu][stage + 1] = s.state_pipeline_float[fu][stage]
-                            s.state_pipeline_float[fu][stage].valid = False
+                            s.state_pipeline_float[fu][stage + 1], s.state_pipeline_float[fu][stage] = \
+                                s.state_pipeline_float[fu][stage], s.state_pipeline_float[fu][stage + 1]
                         if s.pending_compute_float[fu].valid:
-                            s.state_pipeline_float[fu][0] = s.pending_compute_float[fu]
-                            s.pending_compute_float[fu].valid = False
+                            s.state_pipeline_float[fu][0], s.pending_compute_float[fu] = \
+                                s.pending_compute_float[fu], s.state_pipeline_float[fu][0]
                             s.state_in_flight_float[fu] += 1
 
                 # --- Branch cluster shift ---
                 for fu in range(s.cfg_num_fus_branch):
                     op_lat = s.cfg_fu_latency_branch[fu]
                     if op_lat == 1:
-                        # 1-cycle op: bypass pipeline, pending_compute → state_complete
                         if s.pending_compute_branch[fu].valid:
-                            s.state_complete_branch[fu] = s.pending_compute_branch[fu]
-                            s.pending_compute_branch[fu].valid = False
+                            s.state_complete_branch[fu], s.pending_compute_branch[fu] = \
+                                s.pending_compute_branch[fu], s.state_complete_branch[fu]
                     elif op_lat > 1:
-                        # Multi-cycle: use shift-register pipeline
                         tail = op_lat - 1
                         if s.state_pipeline_branch[fu][tail].valid:
-                            s.state_complete_branch[fu] = s.state_pipeline_branch[fu][tail]
-                            s.state_pipeline_branch[fu][tail].valid = False
+                            s.state_complete_branch[fu], s.state_pipeline_branch[fu][tail] = \
+                                s.state_pipeline_branch[fu][tail], s.state_complete_branch[fu]
                             if s.state_in_flight_branch[fu] > 0:
                                 s.state_in_flight_branch[fu] -= 1
                         for stage in range(s.cfg_max_op_latency - 1):
-                            s.state_pipeline_branch[fu][stage + 1] = s.state_pipeline_branch[fu][stage]
-                            s.state_pipeline_branch[fu][stage].valid = False
+                            s.state_pipeline_branch[fu][stage + 1], s.state_pipeline_branch[fu][stage] = \
+                                s.state_pipeline_branch[fu][stage], s.state_pipeline_branch[fu][stage + 1]
                         if s.pending_compute_branch[fu].valid:
-                            s.state_pipeline_branch[fu][0] = s.pending_compute_branch[fu]
-                            s.pending_compute_branch[fu].valid = False
+                            s.state_pipeline_branch[fu][0], s.pending_compute_branch[fu] = \
+                                s.pending_compute_branch[fu], s.state_pipeline_branch[fu][0]
                             s.state_in_flight_branch[fu] += 1
 
                 # --- Vector cluster shift ---
                 for fu in range(s.cfg_num_fus_vector):
                     op_lat = s.cfg_fu_latency_vector[fu]
                     if op_lat == 1:
-                        # 1-cycle op: bypass pipeline, pending_compute → state_complete
                         if s.pending_compute_vector[fu].valid:
-                            s.state_complete_vector[fu] = s.pending_compute_vector[fu]
-                            s.pending_compute_vector[fu].valid = False
+                            s.state_complete_vector[fu], s.pending_compute_vector[fu] = \
+                                s.pending_compute_vector[fu], s.state_complete_vector[fu]
                     elif op_lat > 1:
-                        # Multi-cycle: use shift-register pipeline
                         tail = op_lat - 1
                         if s.state_pipeline_vector[fu][tail].valid:
-                            s.state_complete_vector[fu] = s.state_pipeline_vector[fu][tail]
-                            s.state_pipeline_vector[fu][tail].valid = False
+                            s.state_complete_vector[fu], s.state_pipeline_vector[fu][tail] = \
+                                s.state_pipeline_vector[fu][tail], s.state_complete_vector[fu]
                             if s.state_in_flight_vector[fu] > 0:
                                 s.state_in_flight_vector[fu] -= 1
                         for stage in range(s.cfg_max_op_latency - 1):
-                            s.state_pipeline_vector[fu][stage + 1] = s.state_pipeline_vector[fu][stage]
-                            s.state_pipeline_vector[fu][stage].valid = False
+                            s.state_pipeline_vector[fu][stage + 1], s.state_pipeline_vector[fu][stage] = \
+                                s.state_pipeline_vector[fu][stage], s.state_pipeline_vector[fu][stage + 1]
                         if s.pending_compute_vector[fu].valid:
-                            s.state_pipeline_vector[fu][0] = s.pending_compute_vector[fu]
-                            s.pending_compute_vector[fu].valid = False
+                            s.state_pipeline_vector[fu][0], s.pending_compute_vector[fu] = \
+                                s.pending_compute_vector[fu], s.state_pipeline_vector[fu][0]
                             s.state_in_flight_vector[fu] += 1
 
                 # --- Mem cluster shift ---
                 for fu in range(s.cfg_num_fus_mem):
                     op_lat = s.cfg_fu_latency_mem[fu]
                     if op_lat == 1:
-                        # 1-cycle op: bypass pipeline, pending_compute → state_complete
                         if s.pending_compute_mem[fu].valid:
-                            s.state_complete_mem[fu] = s.pending_compute_mem[fu]
-                            s.pending_compute_mem[fu].valid = False
+                            s.state_complete_mem[fu], s.pending_compute_mem[fu] = \
+                                s.pending_compute_mem[fu], s.state_complete_mem[fu]
                     elif op_lat > 1:
-                        # Multi-cycle: use shift-register pipeline
                         tail = op_lat - 1
                         if s.state_pipeline_mem[fu][tail].valid:
-                            s.state_complete_mem[fu] = s.state_pipeline_mem[fu][tail]
-                            s.state_pipeline_mem[fu][tail].valid = False
+                            s.state_complete_mem[fu], s.state_pipeline_mem[fu][tail] = \
+                                s.state_pipeline_mem[fu][tail], s.state_complete_mem[fu]
                             if s.state_in_flight_mem[fu] > 0:
                                 s.state_in_flight_mem[fu] -= 1
                         for stage in range(s.cfg_max_op_latency - 1):
-                            s.state_pipeline_mem[fu][stage + 1] = s.state_pipeline_mem[fu][stage]
-                            s.state_pipeline_mem[fu][stage].valid = False
+                            s.state_pipeline_mem[fu][stage + 1], s.state_pipeline_mem[fu][stage] = \
+                                s.state_pipeline_mem[fu][stage], s.state_pipeline_mem[fu][stage + 1]
                         if s.pending_compute_mem[fu].valid:
-                            s.state_pipeline_mem[fu][0] = s.pending_compute_mem[fu]
-                            s.pending_compute_mem[fu].valid = False
+                            s.state_pipeline_mem[fu][0], s.pending_compute_mem[fu] = \
+                                s.pending_compute_mem[fu], s.state_pipeline_mem[fu][0]
                             s.state_in_flight_mem[fu] += 1
 
                 # Advance round-robin pointers

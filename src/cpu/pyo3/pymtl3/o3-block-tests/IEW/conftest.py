@@ -13,6 +13,14 @@ _o3_dir = os.path.abspath(_o3_dir)
 if _o3_dir not in sys.path:
     sys.path.insert(0, _o3_dir)
 
+# pyisa paths for real Instruction object construction (FUPool compute)
+_pyisa_dir = os.path.join(_o3_dir, "pyisa")
+_pyisa_out_dir = os.path.join(_pyisa_dir, "out")
+if _pyisa_dir not in sys.path:
+    sys.path.insert(0, _pyisa_dir)
+if _pyisa_out_dir not in sys.path:
+    sys.path.insert(0, _pyisa_out_dir)
+
 _o3_module = types.ModuleType("o3")
 _o3_module.__path__ = [os.path.join(_o3_dir, "o3")]
 _o3_module.__package__ = "o3"
@@ -58,10 +66,23 @@ def make_iew(**kwargs):
     dut.wb_csr_write.method = lambda *a, **kw: None
     dut.iew_to_commit.method = lambda *a, **kw: None
 
+    # FUPool CallerIfcCL output (fu_complete is wired to WriteBack internally;
+    # fu_or_lsq_done_idx is not wired by IEWCL — mock to avoid NoneType call)
+    dut.fu_pool.fu_or_lsq_done_idx.method = lambda *a, **kw: None
+
     # LSQ CallerIfcCL outputs (not exported by IEWCL but exist on LSQ)
     dut.lsq.fu_or_lsq_done_idx.method = lambda *a, **kw: None
     dut.lsq.ro_inst_executed.method = lambda *a, **kw: None
     dut.lsq.squash_complete.method = lambda *a, **kw: None
     dut.lsq.tlbi_sync_comp.method = lambda *a, **kw: None
+
+    # LSQ D-Cache/DTLB CallerIfcCL outputs (exported by IEWCL as aliases)
+    dut.lsq_dcache_load_pa_req.method = lambda *a, **kw: None
+    dut.lsq_dcache_store_pa_req.method = lambda *a, **kw: None
+    dut.lsq_dcache_store_pa_req.rdy = lambda: True
+    dut.lsq_dtlb_req.method = lambda *a, **kw: None
+    dut.lsq_dcache_va_probe_req.method = lambda *a, **kw: None
+    dut.lsq_dcache_va_probe_pa.method = lambda *a, **kw: None
+    # lsq_execute_resp is internal (LSQ //= WriteBack) — do NOT mock.
 
     return dut
