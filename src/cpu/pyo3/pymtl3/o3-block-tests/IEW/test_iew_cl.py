@@ -501,6 +501,58 @@ class TestE2EWbFaultPath:
         assert args[2] == 5, f"wb_fault fault_type: expected 5, got {args[2]}"
 
 
+class TestE2EWbCsrWritePath:
+    """Verify wb_csr_write(csr_num, data) fires when a completing
+    instruction has wbinfo.csr_write_valid=True.
+
+    Gap: no test triggers a CSR write — wb_csr_write's 2 signals are
+    completely uncovered. Inject FUCompleteBundle with csr_write_valid=True.
+    """
+
+    def test_wb_csr_write_fires_with_correct_signals(self):
+        """Inject FUCompleteBundle with csr_write_valid=True, csr_num=0xC0,
+        result_data[0].data=0xDEAD. Verify wb_csr_write(0xC0, 0xDEAD) fires."""
+        dut = make_iew()
+        csr_calls = []
+        _orig = dut.wb_csr_write.method
+
+        def _cap_csr(*a, **kw):
+            csr_calls.append(a)
+            _orig(*a, **kw)
+
+        dut.wb_csr_write.method = _cap_csr
+
+        bundle = FUCompleteBundle(
+            valid=True,
+            seqnum=99,
+            tid=0,
+            dest_count=1,
+            result_data=[
+                FUDestResult(valid=True, data=0xDEAD),
+                FUDestResult(),
+            ],
+            wbinfo=WBInfo(
+                dest_phys_reg=[30, 0],
+                csr_num=0xC0,
+                csr_write_valid=True,
+            ),
+        )
+        dut.write_back.fu_complete(bundle)
+        dut.sim_tick()  # insert applied
+        dut.sim_tick()  # up_process fires wb_csr_write
+
+        assert csr_calls, "wb_csr_write never fired"
+        args = csr_calls[0]
+        # Signal 1: csr_num
+        assert (
+            args[0] == 0xC0
+        ), f"wb_csr_write csr_num: expected 0xC0, got {args[0]}"
+        # Signal 2: data (from result_data[0].data)
+        assert (
+            args[1] == 0xDEAD
+        ), f"wb_csr_write data: expected 0xDEAD, got {args[1]}"
+
+
 # ---------------------------------------------------------------------------
 # E2E tests: IQ → Float cluster path
 # ---------------------------------------------------------------------------
