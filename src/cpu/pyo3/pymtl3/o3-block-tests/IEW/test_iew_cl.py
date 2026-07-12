@@ -26,6 +26,7 @@ from o3.interfaces.types import (
     REG_CLASS_VEC,
     PhysRegId,
 )
+from o3.params import O3Params as P
 
 # ---------------------------------------------------------------------------
 # Instruction helpers
@@ -551,6 +552,151 @@ class TestE2EWbCsrWritePath:
         assert (
             args[1] == 0xDEAD
         ), f"wb_csr_write data: expected 0xDEAD, got {args[1]}"
+
+
+class TestE2EMispredictToCommit:
+    """Verify the full mispredict → iew_to_commit path.
+
+    Gap: no test triggers a branch mispredict. wb_mispredict's 4 signals
+    (seqnum, tid, actual_target, branch_taken) and iew_to_commit's 6
+    IEWToCommitReq dataclass fields are completely uncovered.
+
+    The IEW parent intercepts wb_mispredict via cfg_wb_mispredict_handler
+    (iew_cl.py line 60-61), buffers it in pending_mispredict, then
+    up_mispredict (@update_once, line 242-259) builds an IEWToCommitReq
+    and fires s.iew_to_commit(req).
+    """
+
+    def test_mispredict_fires_iew_to_commit_with_all_fields(self):
+        """Inject FUCompleteBundle with branch_mispredict=True.
+        Verify iew_to_commit fires with IEWToCommitReq containing:
+          ic_squash[tid]=True, ic_squash_seqnum[tid]=77,
+          ic_next_pc[tid]=0x2000, ic_branch_taken[tid]=True,
+          ic_include_squash_inst[tid]=False,
+          ic_mispredict_inst[0] = (seqnum=77, tid=0, pc=0, pred_pc=0)
+        """
+        dut = make_iew()
+        commit_calls = []
+        _orig = dut.iew_to_commit.method
+
+        def _cap_commit(*a, **kw):
+            commit_calls.append(a[0] if a else kw.get("req"))
+            _orig(*a, **kw)
+
+        dut.iew_to_commit.method = _cap_commit
+        # wb_mispredict CallerIfcCL on WriteBack is not exported by IEW
+        # (intercepted internally by _wb_mispredict_handler). Stub to no-op
+        # so WriteBack.up_process call doesn't crash on None .method.
+        dut.write_back.wb_mispredict.method = lambda *a, **kw: None
+
+        bundle = FUCompleteBundle(
+            valid=True,
+            seqnum=77,
+            tid=0,
+            dest_count=0,
+            branch_taken=True,
+            branch_mispredict=True,
+            actual_target=0x2000,
+            wbinfo=WBInfo(dest_phys_reg=[0, 0]),
+        )
+        dut.write_back.fu_complete(bundle)
+        dut.sim_tick()  # insert applied
+        dut.sim_tick()  # up_process fires wb_mispredict → handler → pending_mispredict
+        dut.sim_tick()  # up_mispredict fires iew_to_commit
+
+        assert commit_calls, "iew_to_commit never fired"
+        req = commit_calls[0]
+
+        # Field 1: ic_squash[tid] — must be True for tid=0
+        assert (
+            req.ic_squash[0] is True
+        ), f"ic_squash[0]: expected True, got {req.ic_squash[0]}"
+        # Field 2: ic_squash_seqnum[tid] — must be the mispredicted seqnum
+        assert (
+            req.ic_squash_seqnum[0] == 77
+        ), f"ic_squash_seqnum[0]: expected 77, got {req.ic_squash_seqnum[0]}"
+        # Field 3: ic_next_pc[tid] — must be actual_target
+        assert (
+            req.ic_next_pc[0] == 0x2000
+        ), f"ic_next_pc[0]: expected 0x2000, got {req.ic_next_pc[0]}"
+        # Field 4: ic_branch_taken[tid] — must be actual branch_taken
+        assert (
+            req.ic_branch_taken[0] is True
+        ), f"ic_branch_taken[0]: expected True, got {req.ic_branch_taken[0]}"
+        # Field 5: ic_include_squash_inst[tid] — must be False
+        # (mispredicted branch itself already executed; squash younger only)
+        assert req.ic_include_squash_inst[0] is False, (
+            f"ic_include_squash_inst[0]: expected False, "
+            f"got {req.ic_include_squash_inst[0]}"
+        )
+        # Field 6: ic_mispredict_inst[] — must have 1 entry with 4 sub-signals
+        assert len(req.ic_mispredict_inst) == 1, (
+            f"ic_mispredict_inst: expected 1 entry, "
+            f"got {len(req.ic_mispredict_inst)}"
+        )
+        mip = req.ic_mispredict_inst[0]
+        # Sub-signal 1: seqnum
+        assert (
+            mip.ic_misp_inst_seqnum == 77
+        ), f"ic_misp_inst_seqnum: expected 77, got {mip.ic_misp_inst_seqnum}"
+        # Sub-signal 2: tid
+        assert (
+            mip.ic_misp_inst_tid == 0
+        ), f"ic_misp_inst_tid: expected 0, got {mip.ic_misp_inst_tid}"
+        # Sub-signal 3: pc (passed as 0 from up_mispredict)
+        assert (
+            mip.ic_misp_inst_pc == 0
+        ), f"ic_misp_inst_pc: expected 0, got {mip.ic_misp_inst_pc}"
+        # Sub-signal 4: pred_pc (passed as 0 from up_mispredict)
+        assert (
+            mip.ic_misp_inst_pred_pc == 0
+        ), f"ic_misp_inst_pred_pc: expected 0, got {mip.ic_misp_inst_pred_pc}"
+
+    def test_mispredict_per_thread_isolation(self):
+        """Mispredict on tid=1 must set ic_squash[1]=True and
+        ic_squash[0]=False (no cross-thread squash)."""
+        # IEWToCommitReq dataclass sizes its per-thread lists from P.MaxThreads
+        # (global default=1). Temporarily raise to 2 so the req built inside
+        # up_mispredict can hold tid=1 entries. Restored in finally.
+        _saved_mt = P.MaxThreads
+        P.MaxThreads = 2
+        try:
+            dut = make_iew(cfg_max_threads=2)
+            commit_calls = []
+            _orig = dut.iew_to_commit.method
+
+            def _cap_commit(*a, **kw):
+                commit_calls.append(a[0] if a else kw.get("req"))
+                _orig(*a, **kw)
+
+            dut.iew_to_commit.method = _cap_commit
+            # wb_mispredict CallerIfcCL on WriteBack is not exported by IEW
+            # (intercepted internally by _wb_mispredict_handler). Stub to no-op.
+            dut.write_back.wb_mispredict.method = lambda *a, **kw: None
+
+            bundle = FUCompleteBundle(
+                valid=True,
+                seqnum=300,
+                tid=1,
+                dest_count=0,
+                branch_taken=True,
+                branch_mispredict=True,
+                actual_target=0x4000,
+                wbinfo=WBInfo(dest_phys_reg=[0, 0]),
+            )
+            dut.write_back.fu_complete(bundle)
+            dut.sim_tick()
+            dut.sim_tick()
+            dut.sim_tick()
+
+            assert commit_calls, "iew_to_commit never fired"
+            req = commit_calls[0]
+            assert req.ic_squash[1] is True, "ic_squash[1] should be True"
+            assert req.ic_squash[0] is False, "ic_squash[0] should be False"
+            assert req.ic_squash_seqnum[1] == 300
+            assert req.ic_next_pc[1] == 0x4000
+        finally:
+            P.MaxThreads = _saved_mt
 
 
 # ---------------------------------------------------------------------------
