@@ -123,7 +123,7 @@ $ python -m cl_checker --fv-strict o3/fu_pool_cl.py
 
 4. **1-cycle op bypass:** For opLatency==1, pending_compute goes directly to state_complete (bypasses shift-register). This ensures fu_complete fires at N+1 (not N+2).
 
-5. **Branch cluster has 0 FUs:** The pyisa decoder assigns `opClass='IntAluOp'` to branches/jumps, so they route to the Int cluster. The Branch cluster is defined for spec completeness but has no FUs.
+5. **Branch cluster has 0 FUs** (Round 3 state; UPDATED by ADR 0031, implemented 2026-07-12): The pyisa decoder now assigns `opClass='CondBranchOp'` for BEQ/BNE and `opClass='DirectBranchOp'` for JAL/JALR. FU_Branch has 2 BranchFUs. IQ routing key-mismatch bug (2026-07-13) means instructions still default-route to IntIQ until Dispatch is fixed to use `ri_inst_op_class`.
 
 6. **SystemPrivResult keeps deprecated trap_* fields:** The generated `isa_header.py` still sets `_result.trap_detect` etc. Removing the fields would break generated code. Kept as deprecated; extractor ignores them.
 

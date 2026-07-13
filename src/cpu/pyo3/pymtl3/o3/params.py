@@ -343,8 +343,58 @@ class O3Params:
         # phase_executor.py) also route to Mem cluster for AddressCalcFU.
         if op_class.startswith("LSU_"):
             return cls.Cluster_Mem
+        # Backward compatibility: pyisa category strings used by test harness.
+        # These are NOT gem5-standard opClass values but are used in gray-box
+        # tests to exercise cluster-specific routing.  Map by prefix.
+        if op_class.startswith("INT_ALU") or op_class.startswith("CSR_") or \
+           op_class.startswith("SYSTEM_VSETVL") or op_class.startswith("SYSTEM_FENCE") or \
+           op_class.startswith("ZCMP_") or op_class in ("LUI", "AUIPC"):
+            return cls.Cluster_Int
+        if op_class.startswith("FPU_"):
+            return cls.Cluster_Float
+        if op_class.startswith("BRANCH") or op_class.startswith("JAL") or \
+           op_class.startswith("SYSTEM_PRIV"):
+            return cls.Cluster_Branch
+        if op_class.startswith("VEC_"):
+            return cls.Cluster_Vector
         # No_OpClass or unknown → no FU
         return -1
+
+    # --- Int opClass → string (reverse of _OPCLASS_MAP in decode_cl.py) ---
+    # Used by Dispatch to convert ri_inst_op_class (int) to gem5 opClass string
+    # for IQ cluster routing.
+    # Note: indices 14/15 were reassigned from IprAccessOp/InstPrefetchOp to
+    # CondBranchOp/DirectBranchOp (ADR 0031). The old IprAccessOp/InstPrefetchOp
+    # are now at 16/17.
+    @classmethod
+    def get_opclass_str_for_int(cls, op_class_int):
+        """Map an opClass integer (from Decode) to its gem5 string name."""
+        _MAP = {
+            0: cls.OpClass_NoOp,
+            1: cls.OpClass_IntAlu,
+            2: cls.OpClass_IntMult,
+            3: cls.OpClass_IntDiv,
+            4: cls.OpClass_FloatAdd,
+            5: cls.OpClass_FloatCmp,
+            6: cls.OpClass_FloatCvt,
+            7: cls.OpClass_FloatMult,
+            8: cls.OpClass_FloatDiv,
+            9: cls.OpClass_FloatSqrt,
+            10: cls.OpClass_FloatMemRead,
+            11: cls.OpClass_FloatMemWrite,
+            12: cls.OpClass_MemRead,
+            13: cls.OpClass_MemWrite,
+            14: cls.OpClass_CondBranch,     # ADR 0031
+            15: cls.OpClass_DirectBranch,   # ADR 0031
+            18: cls.OpClass_SimdAdd,
+        }
+        return _MAP.get(op_class_int, cls.OpClass_NoOp)
+
+    @classmethod
+    def get_cluster_for_opclass_int(cls, op_class_int):
+        """Map an opClass integer to cluster ID. Returns -1 for NoNeedFU."""
+        op_str = cls.get_opclass_str_for_int(op_class_int)
+        return cls.get_cluster_for_opclass(op_str)
 
     # --- Per-cluster FU configuration (Spec §6, §7, gem5 defaults) ---
     # Each FU: (name, supported_opClasses, op_latency, pipelined, count)

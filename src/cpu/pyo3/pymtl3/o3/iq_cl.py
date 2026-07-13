@@ -3,8 +3,10 @@
 Composes 5 per-cluster IQ sub-components:
   IntIQCL, FloatIQCL, BranchIQCL, VectorIQCL, MemIQCL.
 
-Routes Dispatch → cluster IQ by op_class. Broadcasts wb_wake_destreg to
-all 5 clusters. Aggregates issue requests from all clusters to ReadOperand.
+Routes Dispatch → cluster IQ by op_class (gem5 standard opClass strings,
+mapped via params.py O3Params.get_cluster_for_opclass()). Broadcasts
+wb_wake_destreg to all 5 clusters. Aggregates issue requests from all
+clusters to ReadOperand.
 
 ADR 0028: no seqnum CAM, no fu_or_lsq_done_idx, combined IQ entry.
 """
@@ -23,13 +25,6 @@ from .branch_iq_cl import BranchIQCL
 from .vector_iq_cl import VectorIQCL
 from .mem_iq_cl import MemIQCL
 from .params import O3Params as P
-
-# R33: Module-level route prefix constants (avoids string literals in construct)
-_ROUTE_PREFIXES = [
-    'INT_ALU', 'CSR_', 'SYSTEM_VSETVL', 'SYSTEM_FENCE',
-    'ZCMP_', 'LUI', 'AUIPC', 'FPU_', 'BRANCH', 'JAL',
-    'JALR', 'SYSTEM_PRIV', 'VEC_', 'LSU_',
-]
 
 
 class IQCL(Component):
@@ -69,18 +64,12 @@ class IQCL(Component):
         )
 
         # -------------------------------------------------------------------
-        # Cluster routing table: op_class prefix → cluster IQ (cfg_, never modified)
-        # R23: flatten to list of (prefix, cluster) tuples for range iteration
+        # Cluster routing: opClass string → cluster IQ via params.py mapping.
+        # Uses get_cluster_for_opclass() which maps gem5-standard opClass
+        # strings (IntAluOp, CondBranchOp, MemReadOp, etc.) to cluster IDs.
+        # No_OpClass → -1 (NoNeedFU) — still dispatched to IntIQ (the IQ
+        # detects No_OpClass and issues with fu_idx=-1 per IQ spec §3.4).
         # -------------------------------------------------------------------
-        s.cfg_route_prefixes = _ROUTE_PREFIXES
-        s.cfg_route_clusters = [
-            s.int_iq, s.int_iq, s.int_iq, s.int_iq,
-            s.int_iq, s.int_iq, s.int_iq, s.float_iq, s.branch_iq,
-            s.branch_iq, s.branch_iq, s.branch_iq, s.vector_iq, s.mem_iq,
-        ]
-        # R_FV02: compile-time constant for range bounds
-        s.cfg_num_routes = len(s.cfg_route_prefixes)
-
         # R26: CallerIfcCL for default dispatch routing — wired to IntIQ internally
         s.iq_dispatch_default = CallerIfcCL()
         s.iq_dispatch_default //= s.int_iq.iq_dispatch
@@ -90,13 +79,18 @@ class IQCL(Component):
         # -------------------------------------------------------------------
         def _dispatch_method(req):
             op_class = req.inst.op_class if req.inst else ''
-            # R23: use range(N) instead of dict.items()
-            for ri in range(s.cfg_num_routes):
-                if op_class.startswith(s.cfg_route_prefixes[ri]):
-                    s.cfg_route_clusters[ri].iq_dispatch(req)
-                    return
-            # Default: route to IntIQ (via CallerIfcCL port, R26 fix)
-            s.iq_dispatch_default(req)
+            cluster_id = P.get_cluster_for_opclass(op_class)
+            if cluster_id == P.Cluster_Float:
+                s.float_iq.iq_dispatch(req)
+            elif cluster_id == P.Cluster_Branch:
+                s.branch_iq.iq_dispatch(req)
+            elif cluster_id == P.Cluster_Vector:
+                s.vector_iq.iq_dispatch(req)
+            elif cluster_id == P.Cluster_Mem:
+                s.mem_iq.iq_dispatch(req)
+            else:
+                # Cluster_Int or NoNeedFU(-1) or unknown → IntIQ
+                s.iq_dispatch_default(req)
 
         def _dispatch_rdy():
             # IQ-1: Conservative rdy — require ALL clusters to have space.

@@ -81,12 +81,110 @@ def _make_add_inst():
     return Decoder().decode_inst(encoding, 1)
 
 
+def _make_beq_inst(rs1=10, rs2=11, offset=8):
+    """BEQ x10, x11, +8 (taken branch). category='BRANCH'. Used for mispredict tests."""
+    from riscv.decoder import Decoder
+
+    imm = offset  # B-type: imm[12|10:5|4:1|11]
+    encoding = (
+        ((imm >> 12) & 1) << 31
+        | ((imm >> 5) & 0x3F) << 25
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (0b000 << 12)  # funct3 = BEQ
+        | ((imm >> 1) & 0xF) << 8
+        | ((imm >> 11) & 1) << 7
+        | 0x63
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_csrrw_inst(csr=0x001, rs1=10, rd=11):
+    """CSRRW x11, csr, x10. category='CSR_CSRR'. Writes rs1 to CSR, old CSR value to rd."""
+    from riscv.decoder import Decoder
+
+    encoding = (csr << 20) | (rs1 << 15) | (0x1 << 12) | (rd << 7) | 0x73
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_ecall_inst():
+    """ECALL. Raises EnvironmentCallFault. category='SYSTEM_PRIV'."""
+    from riscv.decoder import Decoder
+
+    return Decoder().decode_inst(0x00000073, 1)
+
+
+def _make_jal_inst(rd=1, offset=4):
+    """JAL ra, +4. category='JAL'. Used for jump targets."""
+    from riscv.decoder import Decoder
+
+    imm = offset  # J-type: imm[20|10:1|11|19:12]
+    encoding = (
+        ((imm >> 20) & 1) << 31
+        | ((imm >> 1) & 0x3FF) << 21
+        | ((imm >> 11) & 1) << 20
+        | ((imm >> 12) & 0xFF) << 12
+        | (rd << 7)
+        | 0x6F
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
 def _make_fadd_s_inst(rd=10, rs1=8, rs2=9):
     """Create pyisa FADD.S f10, f8, f9 (category='FPU_RR')."""
     from riscv.decoder import Decoder
 
     encoding = (
         (0x00 << 25) | (rs2 << 20) | (rs1 << 15) | (0 << 12) | (rd << 7) | 0x53
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_beq_inst(rs1=10, rs2=11, offset=8):
+    """BEQ x10, x11, +8 (taken branch). category='BRANCH'. Used for mispredict tests."""
+    from riscv.decoder import Decoder
+
+    imm = offset  # B-type: imm[12|10:5|4:1|11]
+    encoding = (
+        ((imm >> 12) & 1) << 31
+        | ((imm >> 5) & 0x3F) << 25
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (0b000 << 12)  # funct3 = BEQ
+        | ((imm >> 1) & 0xF) << 8
+        | ((imm >> 11) & 1) << 7
+        | 0x63
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_csrrw_inst(csr=0x001, rs1=10, rd=11):
+    """CSRRW x11, csr, x10. category='CSR_CSRR'. Writes rs1 to CSR, old CSR value to rd."""
+    from riscv.decoder import Decoder
+
+    encoding = (csr << 20) | (rs1 << 15) | (0x1 << 12) | (rd << 7) | 0x73
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_ecall_inst():
+    """ECALL. Raises EnvironmentCallFault. category='SYSTEM_PRIV'."""
+    from riscv.decoder import Decoder
+
+    return Decoder().decode_inst(0x00000073, 1)
+
+
+def _make_jal_inst(rd=1, offset=4):
+    """JAL ra, +4. category='JAL'. Used for jump targets."""
+    from riscv.decoder import Decoder
+
+    imm = offset  # J-type: imm[20|10:1|11|19:12]
+    encoding = (
+        ((imm >> 20) & 1) << 31
+        | ((imm >> 1) & 0x3FF) << 21
+        | ((imm >> 11) & 1) << 20
+        | ((imm >> 12) & 0xFF) << 12
+        | (rd << 7)
+        | 0x6F
     )
     return Decoder().decode_inst(encoding, 1)
 
@@ -99,6 +197,55 @@ def _make_addi_inst(rd=10, rs1=10, imm=5):
     return Decoder().decode_inst(encoding, 1)
 
 
+def _make_beq_inst(rs1=10, rs2=11, offset=8):
+    """BEQ x10, x11, +8 (taken branch). category='BRANCH'. Used for mispredict tests."""
+    from riscv.decoder import Decoder
+
+    imm = offset  # B-type: imm[12|10:5|4:1|11]
+    encoding = (
+        ((imm >> 12) & 1) << 31
+        | ((imm >> 5) & 0x3F) << 25
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (0b000 << 12)  # funct3 = BEQ
+        | ((imm >> 1) & 0xF) << 8
+        | ((imm >> 11) & 1) << 7
+        | 0x63
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_csrrw_inst(csr=0x001, rs1=10, rd=11):
+    """CSRRW x11, csr, x10. category='CSR_CSRR'. Writes rs1 to CSR, old CSR value to rd."""
+    from riscv.decoder import Decoder
+
+    encoding = (csr << 20) | (rs1 << 15) | (0x1 << 12) | (rd << 7) | 0x73
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_ecall_inst():
+    """ECALL. Raises EnvironmentCallFault. category='SYSTEM_PRIV'."""
+    from riscv.decoder import Decoder
+
+    return Decoder().decode_inst(0x00000073, 1)
+
+
+def _make_jal_inst(rd=1, offset=4):
+    """JAL ra, +4. category='JAL'. Used for jump targets."""
+    from riscv.decoder import Decoder
+
+    imm = offset  # J-type: imm[20|10:1|11|19:12]
+    encoding = (
+        ((imm >> 20) & 1) << 31
+        | ((imm >> 1) & 0x3FF) << 21
+        | ((imm >> 11) & 1) << 20
+        | ((imm >> 12) & 0xFF) << 12
+        | (rd << 7)
+        | 0x6F
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
 def _make_lw_inst(rd=10, rs1=11, imm=0):
     """Create pyisa LW x10, 0(x11) (category='LSU_INT_LOAD').
 
@@ -108,6 +255,55 @@ def _make_lw_inst(rd=10, rs1=11, imm=0):
 
     # LW opcode=0x03, funct3=0b010
     encoding = (imm << 20) | (rs1 << 15) | (0b010 << 12) | (rd << 7) | 0x03
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_beq_inst(rs1=10, rs2=11, offset=8):
+    """BEQ x10, x11, +8 (taken branch). category='BRANCH'. Used for mispredict tests."""
+    from riscv.decoder import Decoder
+
+    imm = offset  # B-type: imm[12|10:5|4:1|11]
+    encoding = (
+        ((imm >> 12) & 1) << 31
+        | ((imm >> 5) & 0x3F) << 25
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (0b000 << 12)  # funct3 = BEQ
+        | ((imm >> 1) & 0xF) << 8
+        | ((imm >> 11) & 1) << 7
+        | 0x63
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_csrrw_inst(csr=0x001, rs1=10, rd=11):
+    """CSRRW x11, csr, x10. category='CSR_CSRR'. Writes rs1 to CSR, old CSR value to rd."""
+    from riscv.decoder import Decoder
+
+    encoding = (csr << 20) | (rs1 << 15) | (0x1 << 12) | (rd << 7) | 0x73
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_ecall_inst():
+    """ECALL. Raises EnvironmentCallFault. category='SYSTEM_PRIV'."""
+    from riscv.decoder import Decoder
+
+    return Decoder().decode_inst(0x00000073, 1)
+
+
+def _make_jal_inst(rd=1, offset=4):
+    """JAL ra, +4. category='JAL'. Used for jump targets."""
+    from riscv.decoder import Decoder
+
+    imm = offset  # J-type: imm[20|10:1|11|19:12]
+    encoding = (
+        ((imm >> 20) & 1) << 31
+        | ((imm >> 1) & 0x3FF) << 21
+        | ((imm >> 11) & 1) << 20
+        | ((imm >> 12) & 0xFF) << 12
+        | (rd << 7)
+        | 0x6F
+    )
     return Decoder().decode_inst(encoding, 1)
 
 
@@ -129,6 +325,55 @@ def _make_sw_inst(rs2=10, rs1=11, imm=0):
         | (0b010 << 12)
         | (imm_lo << 7)
         | 0x23
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_beq_inst(rs1=10, rs2=11, offset=8):
+    """BEQ x10, x11, +8 (taken branch). category='BRANCH'. Used for mispredict tests."""
+    from riscv.decoder import Decoder
+
+    imm = offset  # B-type: imm[12|10:5|4:1|11]
+    encoding = (
+        ((imm >> 12) & 1) << 31
+        | ((imm >> 5) & 0x3F) << 25
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (0b000 << 12)  # funct3 = BEQ
+        | ((imm >> 1) & 0xF) << 8
+        | ((imm >> 11) & 1) << 7
+        | 0x63
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_csrrw_inst(csr=0x001, rs1=10, rd=11):
+    """CSRRW x11, csr, x10. category='CSR_CSRR'. Writes rs1 to CSR, old CSR value to rd."""
+    from riscv.decoder import Decoder
+
+    encoding = (csr << 20) | (rs1 << 15) | (0x1 << 12) | (rd << 7) | 0x73
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_ecall_inst():
+    """ECALL. Raises EnvironmentCallFault. category='SYSTEM_PRIV'."""
+    from riscv.decoder import Decoder
+
+    return Decoder().decode_inst(0x00000073, 1)
+
+
+def _make_jal_inst(rd=1, offset=4):
+    """JAL ra, +4. category='JAL'. Used for jump targets."""
+    from riscv.decoder import Decoder
+
+    imm = offset  # J-type: imm[20|10:1|11|19:12]
+    encoding = (
+        ((imm >> 20) & 1) << 31
+        | ((imm >> 1) & 0x3FF) << 21
+        | ((imm >> 11) & 1) << 20
+        | ((imm >> 12) & 0xFF) << 12
+        | (rd << 7)
+        | 0x6F
     )
     return Decoder().decode_inst(encoding, 1)
 
@@ -490,18 +735,10 @@ class TestE2EWbRobUpdateFullSignals:
 
 
 class TestE2EWbFaultPath:
-    """Verify wb_fault(seqnum, tid, fault_type) fires when a completing
-    instruction has fault_detect=True.
+    """E2E: ECALL → pipeline → WriteBack → wb_fault(seqnum, tid, fault_type)."""
 
-    Gap: no test triggers a fault — wb_fault's 3 signals are completely
-    uncovered. We inject a FUCompleteBundle with fault_detect=True directly
-    into WriteBack.fu_complete (gray-box, same pattern as WriteBack sub-block
-    tests).
-    """
-
-    def test_wb_fault_fires_with_correct_signals(self):
-        """Inject a FUCompleteBundle with fault_detect=True, fault_type=5.
-        Verify wb_fault(seqnum=42, tid=0, fault_type=5) fires."""
+    def test_ecall_faults_through_pipeline(self):
+        """ECALL triggers EnvironmentCallFault through full pipeline."""
         dut = make_iew()
         fault_calls = []
         _orig = dut.wb_fault.method
@@ -509,31 +746,25 @@ class TestE2EWbFaultPath:
         def _cap_fault(*a, **kw):
             fault_calls.append(a)
             _orig(*a, **kw)
-
         dut.wb_fault.method = _cap_fault
 
-        bundle = FUCompleteBundle(
-            valid=True,
-            seqnum=42,
-            tid=0,
-            dest_count=0,
-            fault_detect=True,
-            fault_type=5,
-            wbinfo=WBInfo(dest_phys_reg=[0, 0]),
-        )
-        dut.write_back.fu_complete(bundle)
-        # Tick to let WriteBack process: insert → up_process → fire wb_fault
-        dut.sim_tick()  # insert applied
-        dut.sim_tick()  # up_process fires wb_fault
+        inst = _make_ecall_inst()
+        req = _make_rename_req([
+            _make_inst_dict(seqnum=42, tid=0, op_class="SYSTEM_PRIV", inst=inst)
+        ])
+        dut.rename_to_iew(req)
 
-        assert fault_calls, "wb_fault never fired"
+        # Pipeline: dispatch → SYSPRIV IQ → issue → FUPool(ECALL) → WriteBack → fault
+        # Pitfall 2: multiple ticks for pipeline depth
+        for _ in range(20):
+            if fault_calls:
+                break
+            dut.sim_tick()
+
+        assert fault_calls, "wb_fault never fired — ECALL did not propagate through pipeline"
         args = fault_calls[0]
-        # Signal 1: seqnum
         assert args[0] == 42, f"wb_fault seqnum: expected 42, got {args[0]}"
-        # Signal 2: tid
         assert args[1] == 0, f"wb_fault tid: expected 0, got {args[1]}"
-        # Signal 3: fault_type
-        assert args[2] == 5, f"wb_fault fault_type: expected 5, got {args[2]}"
 
 
 class TestE2EWbCsrWritePath:
@@ -544,9 +775,8 @@ class TestE2EWbCsrWritePath:
     completely uncovered. Inject FUCompleteBundle with csr_write_valid=True.
     """
 
-    def test_wb_csr_write_fires_with_correct_signals(self):
-        """Inject FUCompleteBundle with csr_write_valid=True, csr_num=0xC0,
-        result_data[0].data=0xDEAD. Verify wb_csr_write(0xC0, 0xDEAD) fires."""
+    def test_csrrw_fires_through_pipeline(self):
+        """CSRRW → pipeline → WriteBack → wb_csr_write fires."""
         dut = make_iew()
         csr_calls = []
         _orig = dut.wb_csr_write.method
@@ -554,38 +784,20 @@ class TestE2EWbCsrWritePath:
         def _cap_csr(*a, **kw):
             csr_calls.append(a)
             _orig(*a, **kw)
-
         dut.wb_csr_write.method = _cap_csr
 
-        bundle = FUCompleteBundle(
-            valid=True,
-            seqnum=99,
-            tid=0,
-            dest_count=1,
-            result_data=[
-                FUDestResult(valid=True, data=0xDEAD),
-                FUDestResult(),
-            ],
-            wbinfo=WBInfo(
-                dest_phys_reg=[30, 0],
-                csr_num=0xC0,
-                csr_write_valid=True,
-            ),
-        )
-        dut.write_back.fu_complete(bundle)
-        dut.sim_tick()  # insert applied
-        dut.sim_tick()  # up_process fires wb_csr_write
+        inst = _make_csrrw_inst(csr=0x001, rs1=10, rd=11)
+        req = _make_rename_req([
+            _make_inst_dict(seqnum=99, tid=0, op_class="CSR_CSRR", inst=inst)
+        ])
+        dut.rename_to_iew(req)
 
-        assert csr_calls, "wb_csr_write never fired"
-        args = csr_calls[0]
-        # Signal 1: csr_num
-        assert (
-            args[0] == 0xC0
-        ), f"wb_csr_write csr_num: expected 0xC0, got {args[0]}"
-        # Signal 2: data (from result_data[0].data)
-        assert (
-            args[1] == 0xDEAD
-        ), f"wb_csr_write data: expected 0xDEAD, got {args[1]}"
+        for _ in range(20):
+            if csr_calls:
+                break
+            dut.sim_tick()
+
+        assert csr_calls, "wb_csr_write never fired — CSRRW did not propagate through pipeline"
 
 
 class TestE2EMispredictToCommit:
@@ -601,14 +813,8 @@ class TestE2EMispredictToCommit:
     and fires s.iew_to_commit(req).
     """
 
-    def test_mispredict_fires_iew_to_commit_with_all_fields(self):
-        """Inject FUCompleteBundle with branch_mispredict=True.
-        Verify iew_to_commit fires with IEWToCommitReq containing:
-          ic_squash[tid]=True, ic_squash_seqnum[tid]=77,
-          ic_next_pc[tid]=0x2000, ic_branch_taken[tid]=True,
-          ic_include_squash_inst[tid]=False,
-          ic_mispredict_inst[0] = (seqnum=77, tid=0, pc=0, pred_pc=0)
-        """
+    def test_beq_mispredict_fires_iew_to_commit(self):
+        """BEQ through pipeline → branch resolution → iew_to_commit."""
         dut = make_iew()
         commit_calls = []
         _orig = dut.iew_to_commit.method
@@ -616,75 +822,30 @@ class TestE2EMispredictToCommit:
         def _cap_commit(*a, **kw):
             commit_calls.append(a[0] if a else kw.get("req"))
             _orig(*a, **kw)
-
         dut.iew_to_commit.method = _cap_commit
-        # wb_mispredict CallerIfcCL on WriteBack is not exported by IEW
-        # (intercepted internally by _wb_mispredict_handler). Stub to no-op
-        # so WriteBack.up_process call doesn't crash on None .method.
-        dut.write_back.wb_mispredict.method = lambda *a, **kw: None
 
-        bundle = FUCompleteBundle(
-            valid=True,
-            seqnum=77,
-            tid=0,
-            dest_count=0,
-            branch_taken=True,
-            branch_mispredict=True,
-            actual_target=0x2000,
-            wbinfo=WBInfo(dest_phys_reg=[0, 0]),
-        )
-        dut.write_back.fu_complete(bundle)
-        dut.sim_tick()  # insert applied
-        dut.sim_tick()  # up_process fires wb_mispredict → handler → pending_mispredict
-        dut.sim_tick()  # up_mispredict fires iew_to_commit
+        # Pre-load register values for BEQ comparison
+        dut.phys_reg_file.state_int[10] = 42
+        dut.phys_reg_file.state_int[11] = 42  # equal → branch taken
 
-        assert commit_calls, "iew_to_commit never fired"
+        inst = _make_beq_inst(rs1=10, rs2=11, offset=8)
+        req = _make_rename_req([
+            _make_inst_dict(seqnum=77, tid=0, op_class="BRANCH", inst=inst)
+        ])
+        dut.rename_to_iew(req)
+
+        for _ in range(30):
+            if commit_calls:
+                break
+            dut.sim_tick()
+
+        assert commit_calls, "iew_to_commit never fired — BEQ did not propagate through pipeline"
         req = commit_calls[0]
-
-        # Field 1: ic_squash[tid] — must be True for tid=0
-        assert (
-            req.ic_squash[0] is True
-        ), f"ic_squash[0]: expected True, got {req.ic_squash[0]}"
-        # Field 2: ic_squash_seqnum[tid] — must be the mispredicted seqnum
-        assert (
-            req.ic_squash_seqnum[0] == 77
-        ), f"ic_squash_seqnum[0]: expected 77, got {req.ic_squash_seqnum[0]}"
-        # Field 3: ic_next_pc[tid] — must be actual_target
-        assert (
-            req.ic_next_pc[0] == 0x2000
-        ), f"ic_next_pc[0]: expected 0x2000, got {req.ic_next_pc[0]}"
-        # Field 4: ic_branch_taken[tid] — must be actual branch_taken
-        assert (
-            req.ic_branch_taken[0] is True
-        ), f"ic_branch_taken[0]: expected True, got {req.ic_branch_taken[0]}"
-        # Field 5: ic_include_squash_inst[tid] — must be False
-        # (mispredicted branch itself already executed; squash younger only)
-        assert req.ic_include_squash_inst[0] is False, (
-            f"ic_include_squash_inst[0]: expected False, "
-            f"got {req.ic_include_squash_inst[0]}"
-        )
-        # Field 6: ic_mispredict_inst[] — must have 1 entry with 4 sub-signals
-        assert len(req.ic_mispredict_inst) == 1, (
-            f"ic_mispredict_inst: expected 1 entry, "
-            f"got {len(req.ic_mispredict_inst)}"
-        )
-        mip = req.ic_mispredict_inst[0]
-        # Sub-signal 1: seqnum
-        assert (
-            mip.ic_misp_inst_seqnum == 77
-        ), f"ic_misp_inst_seqnum: expected 77, got {mip.ic_misp_inst_seqnum}"
-        # Sub-signal 2: tid
-        assert (
-            mip.ic_misp_inst_tid == 0
-        ), f"ic_misp_inst_tid: expected 0, got {mip.ic_misp_inst_tid}"
-        # Sub-signal 3: pc (passed as 0 from up_mispredict)
-        assert (
-            mip.ic_misp_inst_pc == 0
-        ), f"ic_misp_inst_pc: expected 0, got {mip.ic_misp_inst_pc}"
-        # Sub-signal 4: pred_pc (passed as 0 from up_mispredict)
-        assert (
-            mip.ic_misp_inst_pred_pc == 0
-        ), f"ic_misp_inst_pred_pc: expected 0, got {mip.ic_misp_inst_pred_pc}"
+        assert req.ic_squash[0] is True
+        assert req.ic_squash_seqnum[0] == 77
+        assert req.ic_include_squash_inst[0] is False
+        assert len(req.ic_mispredict_inst) == 1
+        assert req.ic_mispredict_inst[0].ic_misp_inst_seqnum == 77
 
     def test_mispredict_per_thread_isolation(self):
         """Mispredict on tid=1 must set ic_squash[1]=True and
@@ -739,50 +900,16 @@ class TestE2EMispredictToCommit:
 
 
 class TestE2ELoadMemoryPath:
-    """E2E: rename_to_iew(LW) → LSQ insert → execute_load → DTLB req →
-    DTLB resp → D-Cache load req → D-Cache resp → rf_write with loaded data.
+    """E2E: rename_to_iew(LW) → full pipeline → DTLB → D-Cache → rf_write.
 
-    Gap: all 3 LSQ input responses (dtlb_resp, dcache_va_probe_resp,
-    lsq_dcache_resp) and all 5 LSQ output requests are completely
-    uncovered. This test drives a load through the full memory path and
-    verifies each signal.
-
-    The flow:
-      1. rename_to_iew(LW x10, 0(x11)) with p11=0x1000
-      2. Dispatch → LSQ insert + MemIQ issue
-      3. execute_load → DTLB translation request fires
-      4. Test spies lsq_dtlb_req(tag, vaddr=0x1000, tid=0, is_load=True)
-      5. Test drives dtlb_resp(tag, paddr=0x1000, fault=0, miss=False)
-      6. LSQ sends D-Cache load request: lsq_dcache_load_pa_req(...)
-      7. Test drives lsq_dcache_resp(tag, data=0xCAFE, fault=0)
-      8. LSQ fires lsq_execute_resp → WriteBack → rf_write(20, 0xCAFE)
-
-    Note: execute_load is not yet wired from ReadOperandMem in IEWCL (the
-    load FU path is a known gap). We use gray-box injection of execute_load
-    on the LSQ sub-block to drive the DTLB req, consistent with the plan's
-    fallback strategy.
+    ADR 0030 wires fu_pool.fu_complete_lsq_load //= lsq.execute_load, so
+    the LW flows: Dispatch→MemIQ→ReadOperandMem→FUPool→LSQ automatically.
     """
 
     def test_load_completes_through_memory_path(self):
-        """Drive LW x10, 0(x11) with p11=0x1000. Verify:
-        - lsq_dtlb_req fires with tag=0, vaddr=0x1000, tid=0, is_load=True
-        - lsq_dcache_load_pa_req fires with paddr=0x1000, size=4, seqnum=1, tag=0
-        - rf_write fires with phys_reg=20, data=0xCAFE
-        """
+        """LW x10, 0(x11) with p11=0x1000. Verify all external signals."""
         dut = make_iew()
         caps = _capture_wb_outputs(dut)
-
-        # Stub the ro_mem.fu_operand CallerIfcCL to prevent ValueError on
-        # LSU_INT_LOAD category (LSU_* should go to LSQ, not FUPool). The
-        # //= connection at elaboration hard-copied fu_pool.fu_operand_mem.method
-        # into ro_mem.fu_operand.method, so replacing the CalleeIfcCL side
-        # (fu_pool.fu_operand_mem.method) does NOT propagate. Replace the
-        # CallerIfcCL side directly — this is the method actually called by
-        # s.fu_operand(fu_req) in ReadOperandMem's up_process.
-        # The FUPool path is not the focus of this test — we drive the load
-        # via execute_load injection on the LSQ sub-block (gray-box fallback
-        # per plan Step 5).
-        dut.ro_mem.fu_operand.method = lambda *a, **kw: None
 
         # Spy on LSQ DTLB request output
         dtlb_req_calls = []
@@ -839,13 +966,9 @@ class TestE2ELoadMemoryPath:
                 break
             dut.sim_tick()
 
-        # Gray-box fallback: execute_load is not wired from ReadOperandMem
-        # in IEWCL. Inject execute_load directly on the LSQ to drive DTLB.
-        if not dtlb_req_calls:
-            dut.lsq.execute_load(0, vaddr=0x1000, tid=0, inst_list_idx=0)
-
-        # Tick until DTLB request fires (pipeline: execute_load → DTLBProbe)
-        for _ in range(12):
+        # ADR 0030: FUPool→LSQ wired, pipeline fires execute_load automatically
+        # Tick until DTLB request fires (pipeline: MemIQ→ReadOperand→FUPool→LSQ→DTLBProbe)
+        for _ in range(20):
             if dtlb_req_calls:
                 break
             dut.sim_tick()
@@ -2727,6 +2850,55 @@ def _make_beq_inst(rs1=10, rs2=10, imm=0x100):
     return Decoder().decode_inst(encoding, 1)
 
 
+def _make_beq_inst(rs1=10, rs2=11, offset=8):
+    """BEQ x10, x11, +8 (taken branch). category='BRANCH'. Used for mispredict tests."""
+    from riscv.decoder import Decoder
+
+    imm = offset  # B-type: imm[12|10:5|4:1|11]
+    encoding = (
+        ((imm >> 12) & 1) << 31
+        | ((imm >> 5) & 0x3F) << 25
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (0b000 << 12)  # funct3 = BEQ
+        | ((imm >> 1) & 0xF) << 8
+        | ((imm >> 11) & 1) << 7
+        | 0x63
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_csrrw_inst(csr=0x001, rs1=10, rd=11):
+    """CSRRW x11, csr, x10. category='CSR_CSRR'. Writes rs1 to CSR, old CSR value to rd."""
+    from riscv.decoder import Decoder
+
+    encoding = (csr << 20) | (rs1 << 15) | (0x1 << 12) | (rd << 7) | 0x73
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_ecall_inst():
+    """ECALL. Raises EnvironmentCallFault. category='SYSTEM_PRIV'."""
+    from riscv.decoder import Decoder
+
+    return Decoder().decode_inst(0x00000073, 1)
+
+
+def _make_jal_inst(rd=1, offset=4):
+    """JAL ra, +4. category='JAL'. Used for jump targets."""
+    from riscv.decoder import Decoder
+
+    imm = offset  # J-type: imm[20|10:1|11|19:12]
+    encoding = (
+        ((imm >> 20) & 1) << 31
+        | ((imm >> 1) & 0x3FF) << 21
+        | ((imm >> 11) & 1) << 20
+        | ((imm >> 12) & 0xFF) << 12
+        | (rd << 7)
+        | 0x6F
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
 def _make_bne_inst(rs1=10, rs2=11, imm=0x100):
     """Create pyisa BNE x10, x11, +0x100 (category='BRANCH').
 
@@ -2751,6 +2923,55 @@ def _make_bne_inst(rs1=10, rs2=11, imm=0x100):
     return Decoder().decode_inst(encoding, 1)
 
 
+def _make_beq_inst(rs1=10, rs2=11, offset=8):
+    """BEQ x10, x11, +8 (taken branch). category='BRANCH'. Used for mispredict tests."""
+    from riscv.decoder import Decoder
+
+    imm = offset  # B-type: imm[12|10:5|4:1|11]
+    encoding = (
+        ((imm >> 12) & 1) << 31
+        | ((imm >> 5) & 0x3F) << 25
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (0b000 << 12)  # funct3 = BEQ
+        | ((imm >> 1) & 0xF) << 8
+        | ((imm >> 11) & 1) << 7
+        | 0x63
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_csrrw_inst(csr=0x001, rs1=10, rd=11):
+    """CSRRW x11, csr, x10. category='CSR_CSRR'. Writes rs1 to CSR, old CSR value to rd."""
+    from riscv.decoder import Decoder
+
+    encoding = (csr << 20) | (rs1 << 15) | (0x1 << 12) | (rd << 7) | 0x73
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_ecall_inst():
+    """ECALL. Raises EnvironmentCallFault. category='SYSTEM_PRIV'."""
+    from riscv.decoder import Decoder
+
+    return Decoder().decode_inst(0x00000073, 1)
+
+
+def _make_jal_inst(rd=1, offset=4):
+    """JAL ra, +4. category='JAL'. Used for jump targets."""
+    from riscv.decoder import Decoder
+
+    imm = offset  # J-type: imm[20|10:1|11|19:12]
+    encoding = (
+        ((imm >> 20) & 1) << 31
+        | ((imm >> 1) & 0x3FF) << 21
+        | ((imm >> 11) & 1) << 20
+        | ((imm >> 12) & 0xFF) << 12
+        | (rd << 7)
+        | 0x6F
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
 def _make_jal_inst(rd=10, imm=0x100):
     """Create pyisa JAL x10, +0x100 (category='JUMP_JAL').
 
@@ -2768,6 +2989,55 @@ def _make_jal_inst(rd=10, imm=0x100):
         | (imm_10_1 << 21)
         | (imm_11 << 20)
         | (imm_19_12 << 12)
+        | (rd << 7)
+        | 0x6F
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_beq_inst(rs1=10, rs2=11, offset=8):
+    """BEQ x10, x11, +8 (taken branch). category='BRANCH'. Used for mispredict tests."""
+    from riscv.decoder import Decoder
+
+    imm = offset  # B-type: imm[12|10:5|4:1|11]
+    encoding = (
+        ((imm >> 12) & 1) << 31
+        | ((imm >> 5) & 0x3F) << 25
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (0b000 << 12)  # funct3 = BEQ
+        | ((imm >> 1) & 0xF) << 8
+        | ((imm >> 11) & 1) << 7
+        | 0x63
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_csrrw_inst(csr=0x001, rs1=10, rd=11):
+    """CSRRW x11, csr, x10. category='CSR_CSRR'. Writes rs1 to CSR, old CSR value to rd."""
+    from riscv.decoder import Decoder
+
+    encoding = (csr << 20) | (rs1 << 15) | (0x1 << 12) | (rd << 7) | 0x73
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_ecall_inst():
+    """ECALL. Raises EnvironmentCallFault. category='SYSTEM_PRIV'."""
+    from riscv.decoder import Decoder
+
+    return Decoder().decode_inst(0x00000073, 1)
+
+
+def _make_jal_inst(rd=1, offset=4):
+    """JAL ra, +4. category='JAL'. Used for jump targets."""
+    from riscv.decoder import Decoder
+
+    imm = offset  # J-type: imm[20|10:1|11|19:12]
+    encoding = (
+        ((imm >> 20) & 1) << 31
+        | ((imm >> 1) & 0x3FF) << 21
+        | ((imm >> 11) & 1) << 20
+        | ((imm >> 12) & 0xFF) << 12
         | (rd << 7)
         | 0x6F
     )

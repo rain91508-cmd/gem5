@@ -181,7 +181,7 @@ At dispatch, MemIQ receives a store instruction and internally creates STA + STD
 _Avoid_: "Rename pre-splits memory ops", "MemIQ sees unified store"
 
 **Cluster routing (op_class → cluster)**:
-Dispatch sends `IQDispatchReq` to IQ parent. Parent routes to cluster IQ by `op_class`. Mapping: INT_ALU/CSR_*/SYSTEM_VSETVL/SYSTEM_FENCE/ZCMP_/LUI/AUIPC → IntIQ; FPU_* → FloatIQ; BRANCH/JAL/JALR/SYSTEM_PRIV → BranchIQ; VEC_* → VectorIQ; LSU_* → MemIQ.
+Dispatch sends `IQDispatchReq` to IQ parent. Parent routes to cluster IQ by `op_class`. Canonical mapping: `params.py O3Params.get_cluster_for_opclass()` — IntAluOp/IntMultOp/IntDivOp → IntIQ; CondBranchOp/DirectBranchOp → BranchIQ (ADR 0031); Float*Op → FloatIQ; SimdAddOp → VectorIQ; MemReadOp/MemWriteOp/FloatMem*Op/LSU_* → MemIQ; No_OpClass → NoNeedFU(-1). **Note (2026-07-13):** The IQ parent's `_ROUTE_PREFIXES` table uses category strings (INT_ALU, BRANCH, etc.) for prefix matching, but Dispatch currently passes `""` due to a key-mismatch bug between Rename's `"ri_inst_op_class"` and Dispatch's `"op_class"` — all instructions default-route to IntIQ until fixed.
 
 **IQ parent ⇔ siblings**:
 IQCL parent composes 5 sub-IQ clusters. Sibling blocks: FUPoolCL (5 sub-clusters, instantiated separately), ReadOperandCL (single, future per-cluster decomposition), LSQParentCL. IQCL wires `wb_wake_destreg` CalleeIfcCL (broadcast to all 5 clusters for dependGraph wakeup) and `iq_issue` CallerIfcCL (aggregated issue to ReadOperand).
@@ -442,8 +442,8 @@ _Avoid_: "eff_addr through WriteBack", "WriteBack triggers LSQ execute", "single
 IEWCL exports 7 simple aliases for LSQ CalleeIfcCL inputs that were previously missing: `s.commit_stores = s.lsq.commit_stores`, `s.commit_loads`, `s.nonSpecInstReady`, `s.fence_complete`, `s.violation_ack`, `s.tlbi_inv`, `s.snoop_inv`. Pattern is a direct alias (not a re-declared CalleeIfcCL) - the sub-block's port is exposed at parent level so external callers connect directly. Same pattern as existing `s.wb_csr_write = s.write_back.wb_csr_write`.
 _Avoid_: "re-declare CalleeIfcCL at parent", "wrapper method for pass-through"
 
-**Branch cluster own FU (pyisa decoder change)**:
-The pyisa decoder currently assigns `opClass = "IntAluOp"` to branches (BEQ/BNE) and jumps (JAL/JALR), shared with Int ALU. This causes branches to route to the Int cluster (4 IntALU FUs) and leaves the Branch cluster with 0 FUs (dead wiring). Fix: pyisa decoder assigns `opClass = "CondBranchOp"` for BEQ/BNE and `opClass = "DirectBranchOp"` for JAL/JALR; Branch cluster FU config supports both with `count > 0`. The `category = "BRANCH"` field (used by `extract_results` to dispatch to `_extract_branch`) is unchanged - it already correctly extracts `branch_taken`/`actual_target`. See ADR 0031.
+**Branch cluster own FU (ADR 0031 — IMPLEMENTED 2026-07-12)**:
+pyisa decoder now assigns `opClass = "CondBranchOp"` for BEQ/BNE/etc and `opClass = "DirectBranchOp"` for JAL/JALR. `FU_Branch` has 2 BranchFUs supporting `[CondBranchOp, DirectBranchOp, IntAluOp]`. The `category = "BRANCH"` field (used by `extract_results` to dispatch to `_extract_branch`) is unchanged - it already correctly extracts `branch_taken`/`actual_target`. **Note (2026-07-13): IQ routing bug discovered** — Dispatch reads `inst_dict["op_class"]` (string key) but Rename emits `"ri_inst_op_class"` (int key). This key mismatch causes all pyisa instructions to get `op_class = ""` and default-route to IntIQ, so the multi-cluster routing is not yet exercised in practice. Fix pending.
 _Avoid_: "branches share IntAluOp with Int ALU", "Branch cluster 0 FUs by design"
 
 **direct_complete fire (IMPLEMENTED 2026-07-12)**:

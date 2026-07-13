@@ -6,6 +6,8 @@
 
 **Architecture:** All tests are added to the existing `test_iew_cl.py` file, following its established patterns: drive through `rename_to_iew` / `bc_iew_squash` / `dtlb_resp` / `dcache_resp` external CalleeIfcCL inputs, spy on external CallerIfcCL outputs via `_capture_wb_outputs` and custom spies, assert on individual signal values. Gray-box injection via `dut.write_back.fu_complete(bundle)` is used for fault/CSR/mispredict paths that require specific FU execution results difficult to trigger via real instruction decoding.
 
+> **Known bug (2026-07-13): IQ routing key mismatch.** Dispatch's `_build_iq_req()` reads `inst_dict.get("op_class", "")` but Rename's `to_dict()` emits `"ri_inst_op_class"` (int). This causes all pyisa instructions to get `op_class = ""` and default-route to IntIQ. Once fixed, Branch/Float/Mem cluster routing will work, and gray-box injection for fault/CSR/mispredict paths can be replaced with true E2E pyisa-driven tests.
+
 **Tech Stack:** PyMTL3 CL modeling, pyisa instruction decoder, pytest. Test file: `src/cpu/pyo3/pymtl3/o3-block-tests/IEW/test_iew_cl.py`. Conftest: `src/cpu/pyo3/pymtl3/o3-block-tests/IEW/conftest.py`.
 
 ---
@@ -19,7 +21,9 @@
   - `src/cpu/pyo3/pymtl3/o3/interfaces/fu_complete_ifc.py` — FUCompleteBundle/WBInfo dataclasses
   - `src/cpu/pyo3/pymtl3/o3/interfaces/iew_commit_ifc.py` — IEWToCommitReq dataclass (6 fields)
   - `src/cpu/pyo3/pymtl3/o3/lsq_parent_cl.py` — LSQ external interface signatures
-  - `src/cpu/pyo3/pymtl3/o3/params.py` — FU_Branch (0 FUs), FU_Vector, FU_Mem configs
+  - `src/cpu/pyo3/pymtl3/o3/params.py` — FU_Branch (2 FUs post-ADR 0031), FU_Vector, FU_Mem configs
+  - `src/cpu/pyo3/pymtl3/o3/iq_cl.py` — IQ routing table (_ROUTE_PREFIXES, cluster dispatch)
+  - `src/cpu/pyo3/pymtl3/o3/dispatch_cl.py` — Dispatch _build_iq_req (op_class key mismatch bug, 2026-07-13)
 
 ## Key Signal Signatures (reference for all tasks)
 
@@ -1317,88 +1321,21 @@ git commit -m "test(iew): functional ic_squash assertion on IQ and LSQ entries"
 
 ---
 
-### Task 11: Branch Cluster Wiring Documentation Test
+### Task 11: Branch Cluster Wiring Documentation Test — OBSOLETE (ADR 0031)
 
-**Gap covered:** Branch cluster 4 wires (`iq.iq_issue_branch`, `ro_branch.fu_operand`, `ro_branch.ro_inst_issued`, `ro_branch.rf_read`) — documented as dead-by-design (FU_Branch has 0 FUs).
+**STATUS (2026-07-13): OBSOLETE.** ADR 0031 has been implemented:
+- pyisa decoder now generates `opClass = "CondBranchOp"` for BEQ/BNE and `opClass = "DirectBranchOp"` for JAL/JALR
+- `FU_Branch` has 2 BranchFUs: `[("BranchFU", [OpClass_CondBranch, OpClass_DirectBranch, OpClass_IntAlu], 1, True, 2)]`
+- `NumFUs_Branch == 2` (was 0)
+- Branch cluster is now **live**, not dead-by-design
 
-**Files:**
-- Modify: `src/cpu/pyo3/pymtl3/o3-block-tests/IEW/test_iew_cl.py`
+This task (documenting "0 FUs by design") is no longer applicable.
+The branch cluster wires should be exercised by real mispredict E2E tests instead.
 
-- [ ] **Step 1: Write the test**
-
-Add this test class after `TestE2EIcSquashFunctional`:
-
-```python
-class TestBranchClusterWiring:
-    """Document that the branch cluster wires are connected but intentionally
-    have 0 FUs (branches use the Int cluster per params.py FU_Branch config).
-
-    Gap: branch cluster 4 wires are completely uncovered. This test
-    documents that:
-    1. The wires ARE connected (//= wiring exists)
-    2. FU_Branch has 0 FUs by design (branches route to Int cluster)
-    3. No instruction flows through the branch cluster
-
-    params.py FU_Branch = [("BranchFU", [OpClass_IntAlu], 1, True, 0)]
-    — count=0 means 0 BranchFU instances. Branch instructions with
-    op_class=IntAlu route to the Int cluster (which has 4 IntALUs).
-    """
-
-    def test_branch_cluster_wires_are_connected(self):
-        """Verify all 4 branch cluster //= wires are connected (not None)."""
-        dut = make_iew()
-
-        # Wire 1: iq.iq_issue_branch //= ro_branch.fromIQ
-        # Verified by ro_branch having a fromIQ CalleeIfcCL
-        assert dut.ro_branch.fromIQ is not None, (
-            "iq.iq_issue_branch //= ro_branch.fromIQ not wired"
-        )
-
-        # Wire 2: ro_branch.fu_operand //= fu_pool.fu_operand_branch
-        assert dut.fu_pool.fu_operand_branch is not None, (
-            "ro_branch.fu_operand //= fu_pool.fu_operand_branch not wired"
-        )
-
-        # Wire 3: ro_branch.ro_inst_issued //= write_back.ro_inst_issued_branch
-        assert dut.write_back.ro_inst_issued_branch is not None, (
-            "ro_branch.ro_inst_issued //= write_back.ro_inst_issued_branch not wired"
-        )
-
-        # Wire 4: ro_branch.rf_read //= phys_reg_file.read_reg_branch
-        assert dut.phys_reg_file.read_reg_branch is not None, (
-            "ro_branch.rf_read //= phys_reg_file.read_reg_branch not wired"
-        )
-
-    def test_branch_cluster_has_zero_fus_by_design(self):
-        """Document that FU_Branch has 0 FUs — branches use Int cluster."""
-        from o3.params import O3Params as P
-        # FU_Branch = [("BranchFU", [OpClass_IntAlu], 1, True, 0)]
-        # count=0 — no physical BranchFU instances
-        assert P.NumFUs_Branch == 0, (
-            f"Expected 0 branch FUs (branches use Int cluster), "
-            f"got {P.NumFUs_Branch}"
-        )
-
-        # Verify IEW's FUPool has 0 branch FUs configured
-        dut = make_iew()
-        assert dut.fu_pool.cfg_num_fus_branch == 0, (
-            f"FUPool branch FU count: expected 0, got "
-            f"{dut.fu_pool.cfg_num_fus_branch}"
-        )
-```
-
-- [ ] **Step 2: Run tests to verify they pass**
-
-Run: `cd /home/cp/gem5/src/cpu/pyo3/pymtl3/o3-block-tests/IEW && python -m pytest test_iew_cl.py::TestBranchClusterWiring -v`
-Expected: PASS (2 tests). If `cfg_num_fus_branch` attribute name differs, check `fu_pool_cl.py` for the actual attribute name.
-
-- [ ] **Step 3: Commit**
-
-```bash
-cd /home/cp/gem5
-git add src/cpu/pyo3/pymtl3/o3-block-tests/IEW/test_iew_cl.py
-git commit -m "test(iew): document branch cluster wiring (0 FUs by design)"
-```
+**Replacement:** Once the IQ routing key-mismatch bug is fixed (Dispatch reads
+`inst_dict["op_class"]` but Rename emits `"ri_inst_op_class"`), BEQ/JAL
+instructions will route through BranchIQ → ReadOperandBranch → FUPool Branch
+cluster → WriteBack, covering all 4 branch cluster wires.
 
 ---
 
@@ -1455,7 +1392,7 @@ git commit -m "test(iew): fix signal assertion mismatches from final verificatio
 | `ro_mem` 3 wires | Task 9 |
 | `ic_squash_iq` functional | Task 10 |
 | `ic_squash_lsq` functional | Task 10 |
-| Branch cluster 4 wires | Task 11 (documented as 0-FU by design) |
+| Branch cluster 4 wires | Task 11 (OBSOLETE — ADR 0031: Branch cluster now has 2 FUs, routing pending IQ key-mismatch fix) |
 
 All gaps from the coverage analysis are addressed.
 

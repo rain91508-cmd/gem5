@@ -485,10 +485,18 @@ One `MemDepUnitCL` instance per thread, instantiated and connected internally by
 The IQ parent routes each incoming instruction to exactly one cluster by op-class, using the ADR 0008 cluster table (§2.1):
 
 ```
-CLUSTER_OF_OP_CLASS : const map<OpClass → ClusterId>   # populated at construction from §2.1 table
+# Canonical mapping: params.py O3Params.get_cluster_for_opclass(op_class_string)
+# Returns: Cluster_Int(0), Cluster_Float(1), Cluster_Branch(2),
+#          Cluster_Vector(3), Cluster_Mem(4), or -1 (NoNeedFU)
+# Note (2026-07-13): IQ routing currently uses _ROUTE_PREFIXES with
+# startswith() matching on a category string, not opClass. The intended
+# fix is to call get_cluster_for_opclass() directly from Dispatch.
+# Unmapped opClass → default route to IntIQ (R26 fix), not fatal error.
 
 def route_to_cluster(inst):
-    c = CLUSTER_OF_OP_CLASS[inst.opClass]    # fatal error if unmapped
+    c = CLUSTER_OF_OP_CLASS[inst.opClass]
+    if c is None:
+        c = Cluster_Int    # default: IntIQ (R26)
     return c
 ```
 

@@ -146,26 +146,66 @@ class DispatchCL(Component):
 
         # R32: local helper (defined in construct, not module-level)
         def _build_iq_req(inst_dict):
-            """Build IQDispatchReq from rename_to_iew dict."""
+            """Build IQDispatchReq from rename_to_iew dict.
+
+            Reads both Rename's native keys (ri_inst_*) and test-harness
+            keys (seqnum, tid, op_class, IsLoad, IsStore) for backward
+            compatibility with gray-box tests that inject inst_dicts
+            directly.
+            """
+            # --- Physical register sources ---
             phys_src = []
-            if "phys_src_reg" in inst_dict:
+            src_key = "ri_inst_phys_src_reg" if "ri_inst_phys_src_reg" in inst_dict else "phys_src_reg"
+            if src_key in inst_dict:
                 phys_src = [
                     PhysRegId.from_dict(r) if isinstance(r, dict) else PhysRegId()
-                    for r in inst_dict["phys_src_reg"]
+                    for r in inst_dict[src_key]
                 ]
+            # --- Physical register destinations ---
             phys_dest = []
-            if "phys_dest_reg" in inst_dict:
+            dest_key = "ri_inst_phys_dest_reg" if "ri_inst_phys_dest_reg" in inst_dict else "phys_dest_reg"
+            if dest_key in inst_dict:
                 phys_dest = [
                     PhysRegId.from_dict(r) if isinstance(r, dict) else PhysRegId()
-                    for r in inst_dict["phys_dest_reg"]
+                    for r in inst_dict[dest_key]
                 ]
-            ready_src = inst_dict.get("readySrcIdx", [True] * s.cfg_max_src_regs)
+            # --- Source ready flags ---
+            ready_key = "ri_inst_src_ready" if "ri_inst_src_ready" in inst_dict else "readySrcIdx"
+            ready_src = inst_dict.get(ready_key, [True] * s.cfg_max_src_regs)
+            # Bool-to-int conversion: Rename emits booleans, downstream
+            # expects ints (0/1) for bitwise operations.
+            ready_src = [1 if v else 0 for v in ready_src]
+
+            # --- Sequence number & thread ID ---
+            seqnum = inst_dict.get("ri_inst_seqnum", inst_dict.get("seqnum", 0))
+            tid = inst_dict.get("ri_inst_tid", inst_dict.get("tid", 0))
+
+            # --- opClass: convert int (Rename) to string for IQ routing ---
+            # Priority: ri_inst_op_class (int, from real Rename) → op_class
+            # (string, from test harness) → default No_OpClass
+            if "ri_inst_op_class" in inst_dict:
+                op_class_int = inst_dict["ri_inst_op_class"]
+                op_class_str = P.get_opclass_str_for_int(op_class_int)
+            elif "op_class" in inst_dict:
+                op_class_str = inst_dict["op_class"]
+            else:
+                op_class_str = P.OpClass_NoOp
+
+            # --- Load/store flags ---
+            is_load = inst_dict.get("ri_inst_is_load", inst_dict.get("IsLoad", False))
+            is_store = inst_dict.get("ri_inst_is_store", inst_dict.get("IsStore", False))
+
+            # --- Memory size ---
+            mem_size = inst_dict.get("mem_size", 0)
+
+            # --- PC ---
+            pc = inst_dict.get("ri_inst_pc", inst_dict.get("pc", 0))
 
             real_inst = inst_dict.get("inst")
             if real_inst is not None:
-                real_inst.seqnum = inst_dict.get("seqnum", 0)
-                real_inst.tid = inst_dict.get("tid", 0)
-                real_inst.op_class = inst_dict.get("op_class", "")
+                real_inst.seqnum = seqnum
+                real_inst.tid = tid
+                real_inst.op_class = op_class_str
                 real_inst.phys_src_reg = phys_src
                 real_inst.phys_dest_reg = phys_dest
                 real_inst.numSrcRegs = len(phys_src)
@@ -173,9 +213,9 @@ class DispatchCL(Component):
                 inst = real_inst
             else:
                 inst = types.SimpleNamespace(
-                    seqnum=inst_dict.get("seqnum", 0),
-                    tid=inst_dict.get("tid", 0),
-                    op_class=inst_dict.get("op_class", ""),
+                    seqnum=seqnum,
+                    tid=tid,
+                    op_class=op_class_str,
                     phys_src_reg=phys_src,
                     phys_dest_reg=phys_dest,
                     numSrcRegs=len(phys_src),
@@ -189,8 +229,8 @@ class DispatchCL(Component):
                 phys_src_reg=phys_src,
                 phys_dest_reg=phys_dest,
                 ready_src_idx=ready_src,
-                is_load=inst_dict.get("IsLoad", False),
-                is_store=inst_dict.get("IsStore", False),
+                is_load=is_load,
+                is_store=is_store,
             )
 
         # -------------------------------------------------------------------
@@ -244,7 +284,8 @@ class DispatchCL(Component):
                     if ei >= len(s.state_fifos[tid]):
                         break
                     entry = s.state_fifos[tid][ei]
-                    if boundary > 0 and entry.get("seqnum", 0) > boundary:
+                    entry_seqnum = entry.get("ri_inst_seqnum", entry.get("seqnum", 0))
+                    if boundary > 0 and entry_seqnum > boundary:
                         continue
                     s.next_dispatch_view[base + count] = entry
                     count += 1
@@ -254,7 +295,8 @@ class DispatchCL(Component):
                         break
                     if s.pending_rename_entries_tid[pi] == tid:
                         entry = s.pending_rename_entries[pi]
-                        if boundary > 0 and entry.get("seqnum", 0) > boundary:
+                        entry_seqnum = entry.get("ri_inst_seqnum", entry.get("seqnum", 0))
+                        if boundary > 0 and entry_seqnum > boundary:
                             continue
                         s.next_dispatch_view[base + count] = entry
                         count += 1
@@ -278,8 +320,8 @@ class DispatchCL(Component):
 
                 base = tid * s.cfg_rename_width
                 head_inst = s.next_dispatch_view[base]
-                is_load = head_inst.get("IsLoad", False)
-                is_store = head_inst.get("IsStore", False)
+                is_load = head_inst.get("ri_inst_is_load", head_inst.get("IsLoad", False))
+                is_store = head_inst.get("ri_inst_is_store", head_inst.get("IsStore", False))
 
                 load_blocked = is_load and not s.lsq_insert_load.rdy()
                 store_blocked = is_store and not s.lsq_insert_store.rdy()
@@ -295,6 +337,9 @@ class DispatchCL(Component):
 
                 dispatched_count += 1
                 iq_req = _build_iq_req(head_inst)
+                head_seqnum = head_inst.get("ri_inst_seqnum", head_inst.get("seqnum", 0))
+                head_pc = head_inst.get("ri_inst_pc", head_inst.get("pc", 0))
+                head_mem_size = head_inst.get("mem_size", 0)
                 if is_load:
                     # Bug 5: pass dest_phys_reg so LSQ can construct
                     # LSQExecuteRespBundle with correct wbinfo.dest_phys_reg
@@ -305,19 +350,19 @@ class DispatchCL(Component):
                         if iq_req.phys_dest_reg else 0
                     )
                     lq_idx = s.lsq_insert_load(
-                        head_inst.get("seqnum", 0), tid,
-                        head_inst.get("pc", 0),
-                        mem_size=head_inst.get("mem_size", 0),
+                        head_seqnum, tid,
+                        head_pc,
+                        mem_size=head_mem_size,
                         is_lr=head_inst.get("IsLR", False),
                         dest_phys_reg=dest_phys_reg,
                     )
                     iq_req.lq_idx = lq_idx
                 elif is_store:
                     sq_idx = s.lsq_insert_store(
-                        head_inst.get("seqnum", 0), tid,
-                        head_inst.get("pc", 0),
+                        head_seqnum, tid,
+                        head_pc,
                         is_atomic=head_inst.get("IsAtomic", False),
-                        mem_size=head_inst.get("mem_size", 0),
+                        mem_size=head_mem_size,
                         is_sc=head_inst.get("IsSC", False),
                     )
                     iq_req.sq_idx = sq_idx
