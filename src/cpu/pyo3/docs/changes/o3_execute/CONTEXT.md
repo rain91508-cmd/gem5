@@ -427,3 +427,29 @@ PyMTL3 forbids sub-components holding sibling component references. Workaround: 
 
 **IEWCL composes:** PhysRegFile + Dispatch + IQ(5) + ReadOperand(5) + FUPool + WriteBack + LSQ + merged IEWControl (ic_squash fan-out).
 _Avoid_: "IEWControl as separate block", "remaining rounds", "unimplemented blocks"
+
+### IEW E2E Test Coverage Grilling (2026-07-12)
+
+**Pure E2E test bar (lenient)**:
+Tests drive the IEW parent exclusively through external CalleeIfcCL inputs (`rename_to_iew`, `bc_iew_squash`, and the 7 Commit/external->LSQ pass-through inputs) and assert primarily on external CallerIfcCL outputs (`wb_rf_write`, `wb_rob_update`, `wb_sb_setReg`, `wb_fault`, `wb_csr_write`, `iew_to_commit`, `lsq_dtlb_req`, `lsq_dcache_*`). Pragmatic setup is allowed (e.g., pre-loading `phys_reg_file.state_int[N]` with source values). Peeking at sub-block state for supplementary assertions is allowed (e.g., `dut.write_back.pending_squash_boundary[tid]`), but the PRIMARY assertion must be on an external output. Internal stimulus injection (e.g., `dut.write_back.fu_complete(bundle)`, `dut.lsq.execute_load(...)`) disqualifies a test from the "pure E2E" tier - those tests are kept as a separate "gray-box" tier.
+_Avoid_: "pure E2E must not peek at sub-block state", "gray-box tests must be deleted"
+
+**FUPool fires eff_addr directly to LSQ (NOT through WriteBack)**:
+When FUPool's Mem-cluster AddressCalcFU computes `eff_addr` for STA/LDA micro-ops, FUPool fires TWO new CallerIfcCLs: `fu_complete_lsq_load` (for LDA -> LSQ.execute_load) and `fu_complete_lsq_store` (for STA -> LSQ.execute_store_addr). These fire ALONGSIDE the existing `fu_complete` (which still goes to WriteBack for PhysRegFile write + ROB update). The eff_addr path is direct FUPool->LSQ, NOT routed through WriteBack - WriteBack's job is PhysRegFile writes + ROB/IQ signaling, not LSQ execute triggering. Requires adding `lq_idx`/`sq_idx`/`uop_type` fields to `FUOperandReq` and `FUCompleteBundle` (ReadOperand sets them from `IQIssueReq`, FUPool copies them through). See ADR 0030.
+_Avoid_: "eff_addr through WriteBack", "WriteBack triggers LSQ execute", "single unified CallerIfcCL for load+store eff_addr"
+
+**7 Commit/external->LSQ pass-through aliases**:
+IEWCL exports 7 simple aliases for LSQ CalleeIfcCL inputs that were previously missing: `s.commit_stores = s.lsq.commit_stores`, `s.commit_loads`, `s.nonSpecInstReady`, `s.fence_complete`, `s.violation_ack`, `s.tlbi_inv`, `s.snoop_inv`. Pattern is a direct alias (not a re-declared CalleeIfcCL) - the sub-block's port is exposed at parent level so external callers connect directly. Same pattern as existing `s.wb_csr_write = s.write_back.wb_csr_write`.
+_Avoid_: "re-declare CalleeIfcCL at parent", "wrapper method for pass-through"
+
+**Branch cluster own FU (pyisa decoder change)**:
+The pyisa decoder currently assigns `opClass = "IntAluOp"` to branches (BEQ/BNE) and jumps (JAL/JALR), shared with Int ALU. This causes branches to route to the Int cluster (4 IntALU FUs) and leaves the Branch cluster with 0 FUs (dead wiring). Fix: pyisa decoder assigns `opClass = "CondBranchOp"` for BEQ/BNE and `opClass = "DirectBranchOp"` for JAL/JALR; Branch cluster FU config supports both with `count > 0`. The `category = "BRANCH"` field (used by `extract_results` to dispatch to `_extract_branch`) is unchanged - it already correctly extracts `branch_taken`/`actual_target`. See ADR 0031.
+_Avoid_: "branches share IntAluOp with Int ALU", "Branch cluster 0 FUs by design"
+
+**direct_complete fire (impl TODO)**:
+The `direct_complete` CallerIfcCL is declared on ReadOperandBaseCL ([read_operand_base_cl.py#L51](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/read_operand_base_cl.py#L51)), wired for ro_mem ([iew_cl.py#L139](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/iew_cl.py#L139)), and the WriteBack consumer exists ([write_back_cl.py#L209](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/write_back_cl.py#L209)). But ReadOperand's `up_process` NEVER fires it - always routes to `fu_operand` (or skips for STD). Intent: short-circuit completion for pre-execution faults (detected at operand read) and predicate-false instructions, bypassing FUPool compute. NOT for squashed instructions (those go through FUPool with `squashed=True`). Filed as impl TODO - keep the wiring for future use.
+_Avoid_: "direct_complete for squashed instructions", "remove direct_complete wiring"
+
+**SRET-from-U-mode fault (pyisa extension TODO)**:
+No pyisa instruction currently sets `fault_detect=True` via `compute()`. The `SystemPrivResult` docstring ([phase_dataclasses.py#L546-L547](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/pyisa/riscv/phase_dataclasses.py#L546-L547)) mentions "illegal SRET from U-mode" as a future case but it's not implemented. To enable pure E2E coverage of the `wb_fault` path, pyisa must be extended: SRET executed in U-mode (privilege < M/S) sets `fault_detect=True` + `fault_type=FAULT_ILLEGAL_SRET` on `SystemPrivResult`. Filed as impl TODO.
+_Avoid_: "synthetic faulting instruction for testability", "fault_detect=True on IntAluRRResult"

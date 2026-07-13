@@ -2696,4 +2696,472 @@ class TestInterSubBlockInterfaces:
 
         assert (
             dut.write_back.pending_issued[0] >= 1
-        ), "ro_float.ro_inst_issued → write_back.ro_inst_issued_float wire broken"
+        ), "ro_float.ro_inst_issued -> write_back.ro_inst_issued_float wire broken"
+
+
+# ---------------------------------------------------------------------------
+# Pure E2E tests: Mispredict -> iew_to_commit (Grilling 2026-07-12)
+#
+# Drive real pyisa branch instructions via rename_to_iew (external input).
+# Set inst.pred_target / inst.pred_taken to WRONG values. FUPool computes
+# actual branch_taken / actual_target via inst.compute(), compares against
+# pred_* metadata, sets branch_mispredict=True. WriteBack fires
+# wb_mispredict -> IEW intercepts via cfg_wb_mispredict_handler ->
+# up_mispredict builds IEWToCommitReq -> iew_to_commit fires.
+#
+# Assert all 6 IEWToCommitReq fields on the EXTERNAL iew_to_commit output.
+# No internal stimulus injection (pure E2E tier).
+# ---------------------------------------------------------------------------
+
+
+def _make_beq_inst(rs1=10, rs2=10, imm=0x100):
+    """Create pyisa BEQ x10, x10, +0x100 (category='BRANCH').
+
+    BEQ: if rs1 == rs2, branch to pc + imm. Encoding:
+      imm[12:10] in bits 31:25, imm[4:1] in bits 11:8,
+      imm[11] in bit 7, imm[4:0] in bits 11:7 (overlaps).
+    Simplified: use small positive imm (fits in 12-bit signed).
+    """
+    from riscv.decoder import Decoder
+
+    # B-type encoding: imm[12|10:5] | rs2 | rs1 | funct3 | imm[4:1|11] | opcode
+    # funct3=000 (BEQ), opcode=0x63
+    imm_12 = (imm >> 12) & 0x1
+    imm_10_5 = (imm >> 5) & 0x3F
+    imm_4_1 = (imm >> 1) & 0xF
+    imm_11 = (imm >> 11) & 0x1
+    encoding = (
+        (imm_12 << 31)
+        | (imm_10_5 << 25)
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (0b000 << 12)
+        | (imm_4_1 << 8)
+        | (imm_11 << 7)
+        | 0x63
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_bne_inst(rs1=10, rs2=11, imm=0x100):
+    """Create pyisa BNE x10, x11, +0x100 (category='BRANCH').
+
+    BNE: if rs1 != rs2, branch to pc + imm. funct3=001.
+    """
+    from riscv.decoder import Decoder
+
+    imm_12 = (imm >> 12) & 0x1
+    imm_10_5 = (imm >> 5) & 0x3F
+    imm_4_1 = (imm >> 1) & 0xF
+    imm_11 = (imm >> 11) & 0x1
+    encoding = (
+        (imm_12 << 31)
+        | (imm_10_5 << 25)
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (0b001 << 12)
+        | (imm_4_1 << 8)
+        | (imm_11 << 7)
+        | 0x63
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _make_jal_inst(rd=10, imm=0x100):
+    """Create pyisa JAL x10, +0x100 (category='JUMP_JAL').
+
+    JAL: unconditional jump to pc + imm, link in rd. opcode=0x6F.
+    J-type encoding: imm[20|10:1|11|19:12] | rd | opcode
+    """
+    from riscv.decoder import Decoder
+
+    imm_20 = (imm >> 20) & 0x1
+    imm_10_1 = (imm >> 1) & 0x3FF
+    imm_11 = (imm >> 11) & 0x1
+    imm_19_12 = (imm >> 12) & 0xFF
+    encoding = (
+        (imm_20 << 31)
+        | (imm_10_1 << 21)
+        | (imm_11 << 20)
+        | (imm_19_12 << 12)
+        | (rd << 7)
+        | 0x6F
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
+def _capture_iew_to_commit(dut):
+    """Spy on the external iew_to_commit CallerIfcCL output.
+
+    Also stub dut.write_back.wb_mispredict.method to no-op. WriteBack fires
+    BOTH wb_mispredict (CallerIfcCL) AND the G5 handler (cfg_wb_mispredict_handler,
+    which IEW intercepts to drive iew_to_commit). The wb_mispredict CallerIfcCL
+    is not exported by IEWCL and has no external consumer in tests, so it needs
+    a no-op mock to avoid NoneType call. This is a mock on a sub-block output
+    (not an input injection) - compatible with the pure E2E bar.
+    """
+    calls = []
+    _orig = dut.iew_to_commit.method
+
+    def _cap(*a, **kw):
+        calls.append(a[0] if a else kw.get("req"))
+        _orig(*a, **kw)
+
+    dut.iew_to_commit.method = _cap
+    # Stub wb_mispredict (not exported by IEWCL, no external consumer)
+    dut.write_back.wb_mispredict.method = lambda *a, **kw: None
+    return calls
+
+
+def _run_until_iew_to_commit(dut, calls, max_ticks=15):
+    """Tick until iew_to_commit fires or max_ticks reached."""
+    for t in range(max_ticks):
+        dut.sim_tick()
+        if calls:
+            return t + 1
+    return max_ticks
+
+
+class TestE2EPureMispredictToCommit:
+    """Pure E2E: drive real pyisa branch via rename_to_iew, set wrong
+    prediction metadata, assert iew_to_commit fires with all 6 fields.
+
+    No internal stimulus injection. Branch executes on Int cluster (current
+    pyisa opClass=IntAluOp). ADR 0031 will move branches to Branch cluster
+    in a future round.
+    """
+
+    def test_beq_taken_pred_not_taken_fires_iew_to_commit(self):
+        """BEQ x10, x10, +0x100 with p10=7 (rs1==rs2 -> taken).
+
+        Set inst.pred_taken=False, inst.pred_target=0 (wrong).
+        Actual: branch_taken=True, actual_target=pc+0x100.
+        Mispredict on taken-vs-not-taken.
+
+        Assert iew_to_commit fires with IEWToCommitReq containing:
+          ic_squash[0]=True, ic_squash_seqnum[0]=seqnum,
+          ic_next_pc[0]=actual_target, ic_branch_taken[0]=True,
+          ic_include_squash_inst[0]=False, ic_mispredict_inst[0] populated.
+        """
+        dut = make_iew()
+        calls = _capture_iew_to_commit(dut)
+
+        # Pre-load PhysRegFile: p10=7 (rs1==rs2==10 -> taken)
+        dut.phys_reg_file.state_int[10] = 7
+
+        inst = _make_beq_inst(rs1=10, rs2=10, imm=0x100)
+        # Set WRONG prediction: not taken
+        inst.pred_taken = False
+        inst.pred_target = 0
+        inst.pc = 0x1000
+        inst.npc = 0x1004
+
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 10, 10),
+        ]
+        phys_dest = []  # BEQ has no dest reg
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=50,
+                    tid=0,
+                    op_class="IntAluOp",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        ticks = _run_until_iew_to_commit(dut, calls)
+        assert calls, f"iew_to_commit never fired after {ticks} ticks"
+
+        req_out = calls[0]
+        # Field 1: ic_squash[tid] - must be True for tid=0
+        assert req_out.ic_squash[0] is True, (
+            f"ic_squash[0]: expected True, got {req_out.ic_squash[0]}"
+        )
+        # Field 2: ic_squash_seqnum[tid] - must be the mispredicted seqnum
+        assert req_out.ic_squash_seqnum[0] == 50, (
+            f"ic_squash_seqnum[0]: expected 50, got {req_out.ic_squash_seqnum[0]}"
+        )
+        # Field 3: ic_next_pc[tid] - must be actual_target (pc + imm)
+        expected_target = 0x1000 + 0x100
+        assert req_out.ic_next_pc[0] == expected_target, (
+            f"ic_next_pc[0]: expected {hex(expected_target)}, "
+            f"got {hex(req_out.ic_next_pc[0])}"
+        )
+        # Field 4: ic_branch_taken[tid] - must be True (branch was taken)
+        assert req_out.ic_branch_taken[0] is True, (
+            f"ic_branch_taken[0]: expected True, got {req_out.ic_branch_taken[0]}"
+        )
+        # Field 5: ic_include_squash_inst[tid] - False (branch already executed)
+        assert req_out.ic_include_squash_inst[0] is False, (
+            f"ic_include_squash_inst[0]: expected False, "
+            f"got {req_out.ic_include_squash_inst[0]}"
+        )
+        # Field 6: ic_mispredict_inst[] - must have 1 entry
+        assert len(req_out.ic_mispredict_inst) == 1, (
+            f"ic_mispredict_inst: expected 1 entry, "
+            f"got {len(req_out.ic_mispredict_inst)}"
+        )
+
+    def test_bne_not_taken_pred_taken_fires_iew_to_commit(self):
+        """BNE x10, x11, +0x100 with p10=7, p11=9 (rs1!=rs2 -> taken).
+
+        Wait - we want NOT-TAKEN mispredict. Use rs1==rs2 for BNE -> not taken.
+        BNE x10, x10, +0x100 with p10=7 (rs1==rs2 -> not taken, falls to pc+4).
+        Set inst.pred_taken=True, inst.pred_target=pc+imm (wrong).
+        Actual: branch_taken=False, actual_target=pc+4.
+        Mispredict on taken-vs-not-taken.
+        """
+        dut = make_iew()
+        calls = _capture_iew_to_commit(dut)
+
+        dut.phys_reg_file.state_int[10] = 7
+
+        inst = _make_bne_inst(rs1=10, rs2=10, imm=0x100)
+        # Set WRONG prediction: taken
+        inst.pred_taken = True
+        inst.pred_target = 0x1000 + 0x100
+        inst.pc = 0x1000
+        inst.npc = 0x1004
+
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 10, 10),
+        ]
+        phys_dest = []
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=51,
+                    tid=0,
+                    op_class="IntAluOp",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        ticks = _run_until_iew_to_commit(dut, calls)
+        assert calls, f"iew_to_commit never fired after {ticks} ticks"
+
+        req_out = calls[0]
+        assert req_out.ic_squash[0] is True
+        assert req_out.ic_squash_seqnum[0] == 51
+        # Not taken -> next_pc = pc + 4
+        assert req_out.ic_next_pc[0] == 0x1004, (
+            f"ic_next_pc[0]: expected 0x1004, got {hex(req_out.ic_next_pc[0])}"
+        )
+        assert req_out.ic_branch_taken[0] is False, (
+            f"ic_branch_taken[0]: expected False (not taken), "
+            f"got {req_out.ic_branch_taken[0]}"
+        )
+        assert req_out.ic_include_squash_inst[0] is False
+        assert len(req_out.ic_mispredict_inst) == 1
+
+    def test_jal_unconditional_pred_not_taken_fires_iew_to_commit(self):
+        """JAL x10, +0x100 (unconditional jump -> always taken).
+
+        Set inst.pred_taken=False (wrong).
+        Actual: branch_taken=True, actual_target=pc+imm.
+        Mispredict on taken-vs-not-taken.
+        """
+        dut = make_iew()
+        calls = _capture_iew_to_commit(dut)
+
+        inst = _make_jal_inst(rd=10, imm=0x100)
+        # Set WRONG prediction: not taken
+        inst.pred_taken = False
+        inst.pred_target = 0
+        inst.pc = 0x1000
+        inst.npc = 0x1004
+
+        # JAL has no src regs, 1 dest reg (link register)
+        phys_src = []
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=52,
+                    tid=0,
+                    op_class="IntAluOp",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        ticks = _run_until_iew_to_commit(dut, calls)
+        assert calls, f"iew_to_commit never fired after {ticks} ticks"
+
+        req_out = calls[0]
+        assert req_out.ic_squash[0] is True
+        assert req_out.ic_squash_seqnum[0] == 52
+        expected_target = 0x1000 + 0x100
+        assert req_out.ic_next_pc[0] == expected_target, (
+            f"ic_next_pc[0]: expected {hex(expected_target)}, "
+            f"got {hex(req_out.ic_next_pc[0])}"
+        )
+        assert req_out.ic_branch_taken[0] is True
+        assert req_out.ic_include_squash_inst[0] is False
+        assert len(req_out.ic_mispredict_inst) == 1
+
+
+# ---------------------------------------------------------------------------
+# Pure E2E tests: Squash effect (Grilling 2026-07-12)
+#
+# Drive an instruction via rename_to_iew, then call bc_iew_squash (external
+# input) to squash it. Assert the squashed instruction does NOT produce
+# wb_rf_write (negative assertion on external output).
+# ---------------------------------------------------------------------------
+
+
+class TestE2EPureSquashEffect:
+    """Pure E2E: squash via bc_iew_squash, assert wb_rf_write does NOT fire.
+
+    Two timing windows:
+      1. IntMult (3-cycle latency) - squash mid-flight (in FUPool pipeline)
+      2. ADD with unready sources - squash before issue (in IQ)
+    """
+
+    def test_intmult_squash_mid_flight_suppresses_rf_write(self):
+        """IntMult x10, x10, x11 with p10=7, p11=6 (3-cycle latency).
+
+        Dispatch via rename_to_iew. After it issues into the FUPool pipeline
+        but before completion (2-tick window), call bc_iew_squash(0, seqnum).
+        Tick until completion would have happened. Assert wb_rf_write never
+        fired for that seqnum's dest reg.
+        """
+        dut = make_iew()
+        caps = _capture_wb_outputs(dut)
+
+        dut.phys_reg_file.state_int[10] = 7
+        dut.phys_reg_file.state_int[11] = 6
+
+        # IntMult: opcode=0x33, funct3=000, funct7=0x01 (MUL)
+        # MUL x10, x10, x11
+        from riscv.decoder import Decoder
+
+        encoding = (
+            (0x01 << 25)
+            | (11 << 20)
+            | (10 << 15)
+            | (0b000 << 12)
+            | (10 << 7)
+            | 0x33
+        )
+        inst = Decoder().decode_inst(encoding, 1)
+        inst.pc = 0x1000
+        inst.npc = 0x1004
+
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 11, 11),
+        ]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=60,
+                    tid=0,
+                    op_class="IntMultOp",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick to let it dispatch + issue into FUPool pipeline
+        dut.sim_tick()  # dispatch -> IQ
+        dut.sim_tick()  # IQ issue -> ReadOperand -> FUPool fu_operand
+
+        # Squash mid-flight (instruction is in FUPool pipeline, 3-cycle latency)
+        # bc_iew_squash(tid, boundary) uses EXCLUSIVE semantics: instructions
+        # with seqnum > boundary are squashed. To squash seqnum=60, pass 59.
+        dut.bc_iew_squash(0, 59)
+
+        # Tick enough for completion to have happened (3-cycle + margin)
+        for _ in range(8):
+            dut.sim_tick()
+
+        # Assert wb_rf_write did NOT fire for dest reg 20
+        rf_writes_flat = [a[0] for a in caps["rf_writes"]]
+        assert 20 not in rf_writes_flat, (
+            f"Squashed IntMult produced rf_write for dest 20: {caps['rf_writes']}"
+        )
+        # Supplementary: verify rob_update fired (squashed completions still
+        # signal rob_update for wbOutstanding decrement)
+        # Note: rob_update may or may not fire depending on squash timing.
+        # The primary assertion is the negative on rf_write.
+
+    def test_add_squash_before_issue_suppresses_rf_write(self):
+        """ADD x10, x10, x11 with readySrcIdx=[False, False] (sources not ready).
+
+        Instruction sits in IQ. Call bc_iew_squash before sources become ready.
+        Then make sources ready (write phys_reg). Tick. Assert wb_rf_write
+        never fired for that seqnum's dest reg.
+
+        This tests lazy squash at IQ pop time: the IQ stores squash_boundary,
+        and at issue time compares inst.seqnum against it. If squashed, the
+        instruction issues with squashed=True, FUPool skips compute, WriteBack
+        skips rf_write.
+        """
+        dut = make_iew()
+        caps = _capture_wb_outputs(dut)
+
+        # Do NOT pre-load phys_reg_file - sources are not ready
+        inst = _make_add_inst()
+        inst.pc = 0x1000
+        inst.npc = 0x1004
+
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 11, 11),
+        ]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=61,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    ready_idx=[False, False],  # sources not ready
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick to dispatch into IQ
+        dut.sim_tick()
+
+        # Squash before issue (instruction still in IQ, sources not ready)
+        # bc_iew_squash(tid, boundary) uses EXCLUSIVE semantics: instructions
+        # with seqnum > boundary are squashed. To squash seqnum=61, pass 60.
+        dut.bc_iew_squash(0, 60)
+
+        # Now make sources ready - but instruction is squashed
+        dut.phys_reg_file.state_int[10] = 100
+        dut.phys_reg_file.state_int[11] = 200
+
+        # Tick enough for issue + completion
+        for _ in range(8):
+            dut.sim_tick()
+
+        # Assert wb_rf_write did NOT fire for dest reg 20
+        rf_writes_flat = [a[0] for a in caps["rf_writes"]]
+        assert 20 not in rf_writes_flat, (
+            f"Squashed ADD produced rf_write for dest 20: {caps['rf_writes']}"
+        )

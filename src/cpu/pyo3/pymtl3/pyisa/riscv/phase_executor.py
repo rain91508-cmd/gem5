@@ -973,6 +973,7 @@ def _extract_jump_jal(result):
     return ExtractedResult(
         dest_vals=[result.result_0],
         actual_target=result.new_npc,
+        branch_taken=True,  # JAL is unconditional - always taken
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
@@ -981,6 +982,7 @@ def _extract_jump_jalr(result):
     return ExtractedResult(
         dest_vals=[result.result_0],
         actual_target=result.new_npc,
+        branch_taken=True,  # JALR is unconditional - always taken
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
@@ -988,6 +990,7 @@ def _extract_jump_jalr(result):
 def _extract_jump_cj(result):
     return ExtractedResult(
         actual_target=result.new_npc,
+        branch_taken=True,  # C_J is unconditional - always taken
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
@@ -995,6 +998,7 @@ def _extract_jump_cj(result):
 def _extract_jump_cjr(result):
     return ExtractedResult(
         actual_target=result.new_npc,
+        branch_taken=True,  # C_JR is unconditional - always taken
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )
