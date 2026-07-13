@@ -30,7 +30,8 @@ class ReadOperandBaseCL(Component):
       - fu_operand CallerIfcCL (handoff to FUPool)
       - ro_inst_issued CallerIfcCL (notify WriteBack)
       - direct_complete CallerIfcCL (short-circuit)
-      - @update_once: process pending_fromiq → rf_read → handoff
+      - @update_once: process state_fromiq → rf_read → handoff
+        (1-tick buffered: fromIQ → @update_ff → state_fromiq → @update_once)
     """
 
     def construct(
@@ -42,7 +43,13 @@ class ReadOperandBaseCL(Component):
         s.cfg_max_dest_regs = cfg_max_dest_regs
 
         # --- State ---
-        s.pending_fromiq = None  # IQIssueReq or None
+        # 1-tick buffered path: fromIQ() stores into _next_fromiq,
+        # @update_ff commits to state_fromiq, @update_once reads state_fromiq.
+        # This avoids the combinational IQ→ReadOperand timing path:
+        # IQ fires iq_issue() in its @update_once, ReadOperand's fromIQ()
+        # buffers it, and ReadOperand processes it in the NEXT tick.
+        s.state_fromiq = None        # committed IQIssueReq (read by @update_once)
+        s._next_fromiq = None        # pending from this tick's fromIQ() calls
 
         # --- CallerIfcCL outputs (wired by parent) ---
         s.rf_read = CallerIfcCL(Type=object)      # returns int value
@@ -51,11 +58,13 @@ class ReadOperandBaseCL(Component):
         s.direct_complete = CallerIfcCL(Type=object)  # FUCompleteBundle → WriteBack
 
         # --- Layer 1: fromIQ CalleeIfcCL ---
+        # Buffers the IQ issue request. Committed to state_fromiq by
+        # @update_ff, processed by @update_once in the next tick.
         def _fromiq_method(req):
-            s.pending_fromiq = req
+            s._next_fromiq = req
 
         def _fromiq_rdy():
-            return s.pending_fromiq is None
+            return s._next_fromiq is None and s.state_fromiq is None
 
         s.fromIQ = CalleeIfcCL(method=_fromiq_method, rdy=_fromiq_rdy)
 
@@ -72,11 +81,13 @@ class ReadOperandBaseCL(Component):
         s._route_handoff = _route_handoff
 
         # --- Layer 2-4: @update_once ---
+        # Reads committed state_fromiq (set by @update_ff from previous
+        # tick's fromIQ() calls). This is a 1-tick buffered path.
         @update_once
         def up_process():
-            if s.pending_fromiq is None:
+            if s.state_fromiq is None:
                 return
-            req = s.pending_fromiq
+            req = s.state_fromiq
             inst = req.inst
 
             # Read source operands from PhysRegFile
@@ -97,6 +108,13 @@ class ReadOperandBaseCL(Component):
                 wbinfo.csr_num = getattr(inst, 'csr_num', 0)
                 wbinfo.csr_write_valid = getattr(inst, 'csr_write_valid', False)
                 wbinfo.flags = getattr(inst, 'flags', 0)
+                # CSR instructions: decode csr_num and write_valid from
+                # machInst if not already set on the instruction object.
+                # CSRRW/CSRRS/CSRRC/CSRRWI/CSRRSI/CSRRCI have category='CSR'.
+                if getattr(inst, 'category', '') == 'CSR' and not wbinfo.csr_num:
+                    raw_mach = int(inst.machInst._value) if hasattr(inst.machInst, '_value') else int(inst.machInst)
+                    wbinfo.csr_num = (raw_mach >> 20) & 0xFFF
+                    wbinfo.csr_write_valid = True
 
             # Notify WriteBack
             s.ro_inst_issued(inst.seqnum, inst.tid)
@@ -125,7 +143,7 @@ class ReadOperandBaseCL(Component):
                     fault_type=fault if fault is not None else 0,
                 )
                 s.direct_complete(bundle)
-                s.pending_fromiq = None
+                s.state_fromiq = None
                 return
 
             # Handoff: ask routing hook whether to send to fu_operand.
@@ -149,12 +167,25 @@ class ReadOperandBaseCL(Component):
                 )
                 s.fu_operand(fu_req)
 
-            s.pending_fromiq = None
+            s.state_fromiq = None
 
         s.up_process = up_process
 
         # --- Constraints ---
-        s.add_constraints(
-            M(s.fromIQ) < U(up_process),
-            M(s.fromIQ.rdy) < U(up_process),
-        )
+        # fromIQ stores _next_fromiq (pending buffer). up_process reads
+        # state_fromiq (committed by @update_ff). No constraint needed
+        # between them — they operate on different variables in different
+        # phases (@update_ff commits _next_fromiq → state_fromiq before
+        # @update_once runs).
+        # No constraint needed: fromIQ and up_process operate on different
+        # variables in different phases.
+
+        # --- Layer 5: @update_ff — commit pending fromIQ → state ---
+        @update_ff
+        def up_commit():
+            if s.reset:
+                s.state_fromiq = None
+                s._next_fromiq = None
+            else:
+                s.state_fromiq = s._next_fromiq
+                s._next_fromiq = None

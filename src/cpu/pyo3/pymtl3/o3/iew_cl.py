@@ -203,6 +203,28 @@ class IEWCL(Component):
         s.tlbi_inv = s.lsq.tlbi_inv
         s.snoop_inv = s.lsq.snoop_inv
 
+        # --- Commit → IQ scheduleNonSpec (non-speculative ECALL/CSRRW release) ---
+        # Broadcasts to all IQ clusters (each cluster checks if it owns the seqnum).
+        def _schedule_non_spec_method(seqnum):
+            s.iq.int_iq.scheduleNonSpec(seqnum)
+            s.iq.branch_iq.scheduleNonSpec(seqnum)
+            s.iq.float_iq.scheduleNonSpec(seqnum)
+            s.iq.vector_iq.scheduleNonSpec(seqnum)
+            s.iq.mem_iq.scheduleNonSpec(seqnum)
+
+        def _schedule_non_spec_rdy():
+            return (
+                s.iq.int_iq.scheduleNonSpec.rdy() and
+                s.iq.branch_iq.scheduleNonSpec.rdy() and
+                s.iq.float_iq.scheduleNonSpec.rdy() and
+                s.iq.vector_iq.scheduleNonSpec.rdy() and
+                s.iq.mem_iq.scheduleNonSpec.rdy()
+            )
+
+        s.scheduleNonSpec = CalleeIfcCL(
+            method=_schedule_non_spec_method, rdy=_schedule_non_spec_rdy,
+        )
+
         # ================================================================
         # @update_once: ic_squash fan-out
         # ================================================================

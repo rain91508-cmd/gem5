@@ -397,7 +397,7 @@ decode QUADRANT default Unknown::unknown() {
                         # NB: Semihosting spec requires uncompressed ebreak,
                         # so this instruction does not check for semihosting.
                         raise BreakpointFault(xc.pcState(), virtualized)
-                    }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
+                    }}, IsSerializeAfter, IsNonSpeculative, IprAccessOp);
                     default: CJump::c_jalr({{
                         ra = rvSext(NPC)
                         NPC = rvSext(Rc1 & ~0x1)
@@ -8971,13 +8971,13 @@ decode QUADRANT default Unknown::unknown() {
                             else:  # PRV_U
                                 trap_cause = 8
                         }}, IsSerializeAfter, IsNonSpeculative, IsSyscall,
-                            No_OpClass);
+                            IprAccessOp);
                         0x1: ebreak({{
                             # Trap-at-Commit: detect trap
                             trap_detect = True
                             trap_type = 2  # EBREAK
                             trap_cause = 3  # Breakpoint
-                        }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
+                        }}, IsSerializeAfter, IsNonSpeculative, IprAccessOp);
                     }
                     0x8: decode RS2 {
                         0x2: sret({{
@@ -8992,7 +8992,7 @@ decode QUADRANT default Unknown::unknown() {
                             trap_type = 5  # WFI
                             trap_cause = 0
                         }}, IsNonSpeculative, IsQuiesce,
-                            IsSerializeAfter, No_OpClass, IsSquashAfter);
+                            IsSerializeAfter, IprAccessOp, IsSquashAfter);
                     }
                     0x9: sfence_vma({{
                         # SFENCE.VMA - memory fence for VM (simplified)
@@ -9069,7 +9069,7 @@ decode QUADRANT default Unknown::unknown() {
                     0x33: decode FUNCT3 {
                         0x0: hinval_gvma({{
                             warn("hinval_gvma unimplemented")
-                        }}, IsSerializeAfter, IsNonSpeculative, No_OpClass);
+                        }}, IsSerializeAfter, IsNonSpeculative, IprAccessOp);
                     }
                 }
             }
@@ -9082,42 +9082,42 @@ decode QUADRANT default Unknown::unknown() {
                     # New value to write (overwrite csr_val for result)
                     csr_val = Rs1 & 0xFFFFFFFFFFFFFFFF
                 }}, 'RD != 0', 'true'
-                  , IsSerializeAfter, IsNonSpeculative, No_OpClass);
+                  , IsSerializeAfter, IsNonSpeculative, IprAccessOp);
                 0x2: csrrs({{
                     csr_num = bits(self.machInst, 31, 20)
                     data = operands.csr_val
                     Rd = rvSext(data)
                     csr_val = data | Rs1 & 0xFFFFFFFFFFFFFFFF
                 }}, 'true', 'RS1 != 0'
-                  , IsSerializeAfter, IsNonSpeculative, No_OpClass);
+                  , IsSerializeAfter, IsNonSpeculative, IprAccessOp);
                 0x3: csrrc({{
                     csr_num = bits(self.machInst, 31, 20)
                     data = operands.csr_val
                     Rd = rvSext(data)
                     csr_val = data & ~Rs1 & 0xFFFFFFFFFFFFFFFF
                 }}, 'true', 'RS1 != 0'
-                  , IsSerializeAfter, IsNonSpeculative, No_OpClass);
+                  , IsSerializeAfter, IsNonSpeculative, IprAccessOp);
                 0x5: csrrwi({{
                     csr_num = bits(self.machInst, 31, 20)
                     data = operands.csr_val
                     Rd = rvSext(data)
                     csr_val = CSRIMMrvSext(self.machInst)
                 }}, 'RD != 0', 'true'
-                  , IsSerializeAfter, IsNonSpeculative, No_OpClass);
+                  , IsSerializeAfter, IsNonSpeculative, IprAccessOp);
                 0x6: csrrsi({{
                     csr_num = bits(self.machInst, 31, 20)
                     data = operands.csr_val
                     Rd = rvSext(data)
                     csr_val = data | rvSext(CSRIMM(self.machInst))
                 }}, 'true', 'uimm != 0'
-                  , IsSerializeAfter, IsNonSpeculative, No_OpClass);
+                  , IsSerializeAfter, IsNonSpeculative, IprAccessOp);
                 0x7: csrrci({{
                     csr_num = bits(self.machInst, 31, 20)
                     data = operands.csr_val
                     Rd = rvSext(data)
                     csr_val = data & ~rvSext(CSRIMM(self.machInst))
                 }}, 'true', 'uimm != 0'
-                  , IsSerializeAfter, IsNonSpeculative, No_OpClass);
+                  , IsSerializeAfter, IsNonSpeculative, IprAccessOp);
             }
             0x4: decode FUNCT7{
                 0x30: decode RS2 {

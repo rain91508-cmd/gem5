@@ -36,6 +36,7 @@ class IQDispatchReq:
     ready_src_idx: List[bool] = field(default_factory=list)
     is_load: bool = False
     is_store: bool = False
+    is_non_speculative: bool = False  # Non-speculative: wait for commit head
     lq_idx: int = -1   # allocated LQ entry index (for LDA/STA load ops)
     sq_idx: int = -1   # allocated SQ entry index (for STA/STD store ops)
 
@@ -49,6 +50,7 @@ class IQDispatchReq:
             "ready_src_idx": [bool(v) for v in self.ready_src_idx],
             "is_load": bool(self.is_load),
             "is_store": bool(self.is_store),
+            "is_non_speculative": bool(self.is_non_speculative),
         }
 
     @classmethod
@@ -62,4 +64,5 @@ class IQDispatchReq:
             ready_src_idx=d.get("ready_src_idx", []),
             is_load=d.get("is_load", False),
             is_store=d.get("is_store", False),
+            is_non_speculative=d.get("is_non_speculative", False),
         )

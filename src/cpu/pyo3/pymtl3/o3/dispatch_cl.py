@@ -195,6 +195,12 @@ class DispatchCL(Component):
             is_load = inst_dict.get("ri_inst_is_load", inst_dict.get("IsLoad", False))
             is_store = inst_dict.get("ri_inst_is_store", inst_dict.get("IsStore", False))
 
+            # --- Non-speculative flag ---
+            is_non_spec = inst_dict.get(
+                "ri_inst_is_non_speculative",
+                inst_dict.get("IsNonSpeculative", False)
+            )
+
             # --- Memory size ---
             mem_size = inst_dict.get("mem_size", 0)
 
@@ -231,6 +237,7 @@ class DispatchCL(Component):
                 ready_src_idx=ready_src,
                 is_load=is_load,
                 is_store=is_store,
+                is_non_speculative=is_non_spec,
             )
 
         # -------------------------------------------------------------------

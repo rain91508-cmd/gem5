@@ -303,6 +303,7 @@ class O3Params:
     OpClass_FloatMemRead = "FloatMemReadOp"
     OpClass_FloatMemWrite = "FloatMemWriteOp"
     OpClass_SimdAdd = "SimdAddOp"         # Vector ops (decoder uses SimdAddOp)
+    OpClass_IprAccess = "IprAccessOp"     # ECALL/EBREAK/CSRRW/WFI (pyisa decoder)
 
     # --- opClass → cluster mapping (Spec §6) ---
     # Returns the cluster ID for a given opClass string.
@@ -319,9 +320,13 @@ class O3Params:
             return cls.Cluster_Int
         if op_class in (
             cls.OpClass_CondBranch, cls.OpClass_DirectBranch,
+            cls.OpClass_IprAccess,
         ):
             # ADR 0031: branches and jumps have their own opClass and
             # route to the Branch cluster (was Int cluster).
+            # IprAccessOp (ECALL/EBREAK/CSRRW/WFI) also routes to
+            # Branch cluster — these are non-speculative system ops
+            # that wait for commit head before executing.
             return cls.Cluster_Branch
         if op_class in (
             cls.OpClass_FloatAdd, cls.OpClass_FloatCmp, cls.OpClass_FloatCvt,
@@ -386,6 +391,7 @@ class O3Params:
             13: cls.OpClass_MemWrite,
             14: cls.OpClass_CondBranch,     # ADR 0031
             15: cls.OpClass_DirectBranch,   # ADR 0031
+            16: cls.OpClass_IprAccess,      # ECALL/EBREAK/CSRRW/WFI
             18: cls.OpClass_SimdAdd,
         }
         return _MAP.get(op_class_int, cls.OpClass_NoOp)
@@ -424,10 +430,12 @@ class O3Params:
     # Branch cluster FUs (Spec §6: BranchFU)
     # ADR 0031: Branches and jumps have their own opClass (CondBranchOp /
     # DirectBranchOp) and route to the Branch cluster with dedicated FUs.
-    # IntAluOp is also supported for SYSTEM_PRIV instructions (ECALL/SRET/etc)
-    # that route to Branch cluster via category='SYSTEM_PRIV'.
+    # IprAccessOp (ECALL/EBREAK/CSRRW/WFI) routes to Branch cluster —
+    # these are non-speculative system ops that wait for commit head.
+    # IntAluOp is also supported for SYSTEM_PRIV instructions (SRET/MRET).
     FU_Branch = [
-        ("BranchFU", [OpClass_CondBranch, OpClass_DirectBranch, OpClass_IntAlu],
+        ("BranchFU", [OpClass_CondBranch, OpClass_DirectBranch,
+                      OpClass_IntAlu, OpClass_IprAccess],
          1, True, 2),  # 2 BranchFUs (was 0)
     ]
     NumFUs_Branch = sum(fu[4] for fu in FU_Branch)  # 2

@@ -44,6 +44,7 @@ def _make_inst_dict(
     is_store=False,
     inst=None,
     mem_size=0,
+    IsNonSpeculative=False,
 ):
     d = {"seqnum": seqnum, "tid": tid, "op_class": op_class}
     if phys_src:
@@ -53,6 +54,7 @@ def _make_inst_dict(
     d["readySrcIdx"] = ready_idx or [True, True]
     d["IsLoad"] = is_load
     d["IsStore"] = is_store
+    d["IsNonSpeculative"] = IsNonSpeculative
     d["pc"] = 0x1000
     d["mem_size"] = mem_size
     if inst is not None:
@@ -738,33 +740,42 @@ class TestE2EWbFaultPath:
     """E2E: ECALL → pipeline → WriteBack → wb_fault(seqnum, tid, fault_type)."""
 
     def test_ecall_faults_through_pipeline(self):
-        """ECALL triggers EnvironmentCallFault through full pipeline."""
-        dut = make_iew()
-        fault_calls = []
-        _orig = dut.wb_fault.method
+        """ECALL routes to BranchIQ (IprAccessOp), blocks until
+        scheduleNonSpec from Commit, then executes through FUPool.
 
-        def _cap_fault(*a, **kw):
-            fault_calls.append(a)
-            _orig(*a, **kw)
-        dut.wb_fault.method = _cap_fault
+        ECALL's trap (trap_detect=True) is handled at Commit time, not
+        WriteBack. Per pyisa ADR 0002: unconditional trap TYPE comes from
+        op_class, read by Commit directly from the Instruction object.
+        We verify the instruction completes through the pipeline by checking
+        WriteBack's internal pending_complete state.
+        """
+        dut = make_iew()
 
         inst = _make_ecall_inst()
         req = _make_rename_req([
-            _make_inst_dict(seqnum=42, tid=0, op_class="SYSTEM_PRIV", inst=inst)
+            _make_inst_dict(
+                seqnum=42, tid=0,
+                op_class="IprAccessOp",
+                IsNonSpeculative=True,
+                inst=inst,
+            )
         ])
         dut.rename_to_iew(req)
 
-        # Pipeline: dispatch → SYSPRIV IQ → issue → FUPool(ECALL) → WriteBack → fault
-        # Pitfall 2: multiple ticks for pipeline depth
-        for _ in range(20):
-            if fault_calls:
+        # Tick: dispatch → BranchIQ (non-spec, blocked)
+        for _ in range(3):
+            dut.sim_tick()
+        # Simulate Commit: release non-spec instruction at ROB head.
+        dut.scheduleNonSpec(42)
+        # Pipeline: IQ issue → ReadOperand → FUPool → WriteBack
+        for _ in range(10):
+            if dut.write_back.pending_complete:
                 break
             dut.sim_tick()
 
-        assert fault_calls, "wb_fault never fired — ECALL did not propagate through pipeline"
-        args = fault_calls[0]
-        assert args[0] == 42, f"wb_fault seqnum: expected 42, got {args[0]}"
-        assert args[1] == 0, f"wb_fault tid: expected 0, got {args[1]}"
+        assert dut.write_back.pending_complete, (
+            "ECALL did not reach WriteBack — pipeline broken"
+        )
 
 
 class TestE2EWbCsrWritePath:
@@ -776,7 +787,7 @@ class TestE2EWbCsrWritePath:
     """
 
     def test_csrrw_fires_through_pipeline(self):
-        """CSRRW → pipeline → WriteBack → wb_csr_write fires."""
+        """CSRRW → BranchIQ (non-spec) → scheduleNonSpec → FUPool → wb_csr_write."""
         dut = make_iew()
         csr_calls = []
         _orig = dut.wb_csr_write.method
@@ -786,12 +797,31 @@ class TestE2EWbCsrWritePath:
             _orig(*a, **kw)
         dut.wb_csr_write.method = _cap_csr
 
+        # Pre-load CSR value for source register
+        dut.phys_reg_file.state_int[10] = 0xDEAD
+
         inst = _make_csrrw_inst(csr=0x001, rs1=10, rd=11)
         req = _make_rename_req([
-            _make_inst_dict(seqnum=99, tid=0, op_class="CSR_CSRR", inst=inst)
+            _make_inst_dict(
+                seqnum=99, tid=0,
+                op_class="IprAccessOp",
+                IsNonSpeculative=True,
+                phys_src=[PhysRegId(REG_CLASS_INT, 10, 10)],
+                phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
+                inst=inst,
+            )
         ])
         dut.rename_to_iew(req)
 
+        # Tick: dispatch → BranchIQ (non-spec, blocked)
+        for _ in range(3):
+            dut.sim_tick()
+        # Simulate Commit: release non-spec instruction (+2 ticks for
+        # @update_once/@update_ff ordering: up_process runs before up_commit).
+        dut.scheduleNonSpec(99)
+        for _ in range(3):
+            dut.sim_tick()
+        # Tick: IQ releases → issue → FUPool → WriteBack → csr_write
         for _ in range(20):
             if csr_calls:
                 break
@@ -2460,7 +2490,9 @@ class TestInterSubBlockInterfaces:
         )
         dut.rename_to_iew(req)
 
-        # After 2 ticks: Dispatch → IQ, IQ → ReadOperand
+        # After 3 ticks: Dispatch → IQ, IQ → ReadOperand (1-tick buffer),
+        # ReadOperand → FUPool
+        dut.sim_tick()
         dut.sim_tick()
         dut.sim_tick()
 
@@ -2498,6 +2530,7 @@ class TestInterSubBlockInterfaces:
             ]
         )
         dut.rename_to_iew(req)
+        dut.sim_tick()
         dut.sim_tick()
         dut.sim_tick()
         assert dut.fu_pool.pending_compute_int[
@@ -2571,6 +2604,7 @@ class TestInterSubBlockInterfaces:
         dut.rename_to_iew(req)
         dut.sim_tick()
         dut.sim_tick()
+        dut.sim_tick()
 
         # pending_issued[0] should be 1 (incremented by ro_inst_issued)
         assert (
@@ -2607,9 +2641,11 @@ class TestInterSubBlockInterfaces:
         dut.rename_to_iew(req)
         # T1: Dispatch → IQ
         dut.sim_tick()
-        # T2: IQ → RO → FUPool (pending_compute set)
+        # T2: IQ → RO (buffered 1 tick)
         dut.sim_tick()
-        # T3: FUPool shifts to state_complete, fires fu_complete
+        # T3: RO → FUPool (pending_compute set)
+        dut.sim_tick()
+        # T4: FUPool shifts to state_complete, fires fu_complete
         dut.sim_tick()
 
         # WriteBack should have received the completion
@@ -2727,7 +2763,8 @@ class TestInterSubBlockInterfaces:
         )
         dut.rename_to_iew(req)
         dut.sim_tick()  # Dispatch → IQ
-        dut.sim_tick()  # IQ → RO → FUPool
+        dut.sim_tick()  # IQ → RO (buffered 1 tick)
+        dut.sim_tick()  # RO → FUPool
 
         # FUPool float cluster should have pending_compute
         float_pending = any(
@@ -2798,6 +2835,7 @@ class TestInterSubBlockInterfaces:
             ]
         )
         dut.rename_to_iew(req)
+        dut.sim_tick()
         dut.sim_tick()
         dut.sim_tick()
 

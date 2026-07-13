@@ -57,6 +57,8 @@ class IntIQCL(Component):
                 "tid": 0,
                 "src_ready": [False] * s.cfg_max_src_regs,
                 "all_srcs_ready": False,
+                "is_non_spec": False,     # Non-speculative: wait for commit head
+                "seqnum": 0,              # For scheduleNonSpec CAM lookup
             }
 
         # cl_check: const_func
@@ -92,6 +94,7 @@ class IntIQCL(Component):
         s.pending_insert = None  # IQDispatchReq or None
         s.pending_wakeup_dests = []  # list of (flat_indices, decr_wb_outstanding)
         s.pending_squash = [0] * s.cfg_max_threads
+        s.pending_non_spec_release = 0  # seqnum to unblock (from Commit)
 
         # -------------------------------------------------------------------
         # Pending ops: @update_once → @update_ff
@@ -166,6 +169,19 @@ class IntIQCL(Component):
         )
 
         # -------------------------------------------------------------------
+        # Layer 1: scheduleNonSpec CalleeIfcCL (Commit → IQ)
+        # -------------------------------------------------------------------
+        def _non_spec_method(seqnum):
+            s.pending_non_spec_release = seqnum
+
+        def _non_spec_rdy():
+            return s.pending_non_spec_release == 0
+
+        s.scheduleNonSpec = CalleeIfcCL(
+            method=_non_spec_method, rdy=_non_spec_rdy,
+        )
+
+        # -------------------------------------------------------------------
         # Layer 2-4: @update_once — select + issue (reads state_* only)
         #
         # INTIQ-1 fix: @update_once does NOT mutate state_*.
@@ -187,6 +203,9 @@ class IntIQCL(Component):
                     entry = s.state_entries[i]
                     if not entry["valid"] or not entry["all_srcs_ready"]:
                         continue
+                    # Non-speculative entries: skip until released by Commit
+                    if entry["is_non_spec"]:
+                        continue
                     is_oldest = True
                     for j in range(s.cfg_iq_size):
                         if j != i and s.state_entries[j]["valid"] and s.state_entries[j]["all_srcs_ready"]:
@@ -206,7 +225,10 @@ class IntIQCL(Component):
                 if entry["inst"] and s.state_squash_boundary[tid] > 0:
                     if entry["inst"].seqnum > s.state_squash_boundary[tid]:
                         squashed = True
-                # Issue via CallerIfcCL (combinational — same cycle)
+                # Issue via CallerIfcCL (combinational — same cycle).
+                # ReadOperand buffers into _next_fromiq in fromIQ(),
+                # committed to state_fromiq by @update_ff, processed
+                # in the NEXT tick's @update_once (1-tick buffered path).
                 s.iq_issue(_make_iq_issue_req(
                     inst=entry["inst"],
                     fu_idx=0,  # FU allocation deferred
@@ -239,6 +261,7 @@ class IntIQCL(Component):
                 s.pending_squash = [0] * s.cfg_max_threads
                 s.pending_issues = []
                 s.pending_free_indices = []  # R17
+                s.pending_non_spec_release = 0
             else:
                 # --- 1. Deallocate issued entries ---
                 # R23: use range(N) instead of iterating list
@@ -322,6 +345,11 @@ class IntIQCL(Component):
                             entry["valid"] = True
                             entry["inst"] = req.inst
                             entry["tid"] = req.inst.tid if req.inst else 0
+                            entry["seqnum"] = req.inst.seqnum if req.inst else 0
+                            # Non-speculative: set flag, mark all srcs ready
+                            # (no real data dependencies), block issue until
+                            # scheduleNonSpec from Commit.
+                            entry["is_non_spec"] = getattr(req, "is_non_speculative", False)
                             # R_FV02: use cfg_max_src_regs
                             for s_idx in range(s.cfg_max_src_regs):
                                 if s_idx >= req.num_src_regs:
@@ -336,16 +364,17 @@ class IntIQCL(Component):
                                     _all_ready = False
                                     break
                             entry["all_srcs_ready"] = _all_ready
-                            # Register as dependent of not-ready producers
-                            # R_FV02: use cfg_max_src_regs; R24: += instead of .append()
-                            nps = len(req.phys_src_reg)
-                            for s_idx in range(s.cfg_max_src_regs):
-                                if s_idx >= nps:
-                                    break
-                                if s_idx < len(req.ready_src_idx) and not req.ready_src_idx[s_idx]:
-                                    src_reg = req.phys_src_reg[s_idx]
-                                    if 0 <= src_reg.flat_index < s.cfg_num_phys_regs:
-                                        s.state_depend_graph[src_reg.flat_index] += [i]
+                            # Non-spec: no dependGraph registration (no real deps)
+                            if not entry["is_non_spec"]:
+                                # Register as dependent of not-ready producers
+                                nps = len(req.phys_src_reg)
+                                for s_idx in range(s.cfg_max_src_regs):
+                                    if s_idx >= nps:
+                                        break
+                                    if s_idx < len(req.ready_src_idx) and not req.ready_src_idx[s_idx]:
+                                        src_reg = req.phys_src_reg[s_idx]
+                                        if 0 <= src_reg.flat_index < s.cfg_num_phys_regs:
+                                            s.state_depend_graph[src_reg.flat_index] += [i]
                             # Update age matrix: new entry is youngest
                             for j in range(s.cfg_iq_size):
                                 if s.state_entries[j]["valid"] and j != i:
@@ -353,7 +382,17 @@ class IntIQCL(Component):
                             break
                     s.pending_insert = None
 
-                # --- 4. Apply squash ---
+                # --- 4. Apply non-spec release (Commit → IQ) ---
+                if s.pending_non_spec_release > 0:
+                    target_seq = s.pending_non_spec_release
+                    for i in range(s.cfg_iq_size):
+                        entry = s.state_entries[i]
+                        if entry["valid"] and entry["is_non_spec"] and entry["seqnum"] == target_seq:
+                            entry["is_non_spec"] = False
+                            break
+                    s.pending_non_spec_release = 0
+
+                # --- 5. Apply squash ---
                 for tid in range(s.cfg_max_threads):
                     if s.pending_squash[tid] > 0:
                         s.state_squash_boundary[tid] = s.pending_squash[tid]
@@ -371,4 +410,6 @@ class IntIQCL(Component):
             M(s.wb_wake_destreg.rdy) < U(up_process),
             M(s.ic_squash) < U(up_process),
             M(s.ic_squash.rdy) < U(up_process),
+            M(s.scheduleNonSpec) < U(up_process),
+            M(s.scheduleNonSpec.rdy) < U(up_process),
         )

@@ -133,6 +133,18 @@ class MemIQCL(Component):
 
         s.ic_squash = CalleeIfcCL(method=_squash_method, rdy=_squash_rdy)
 
+        # --- scheduleNonSpec CalleeIfcCL (Commit → IQ, broadcast to all clusters) ---
+        def _non_spec_method(seqnum):
+            # MemIQ: non-spec instructions don't route here; stub is a no-op.
+            pass
+
+        def _non_spec_rdy():
+            return True
+
+        s.scheduleNonSpec = CalleeIfcCL(
+            method=_non_spec_method, rdy=_non_spec_rdy,
+        )
+
         # R32: local helpers (defined in construct, not module-level)
         def _select_oldest_ready(claimed):
             """N×N age matrix: return index of oldest ready entry, or -1."""
