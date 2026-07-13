@@ -651,6 +651,10 @@ class ExtractedResult:
         predicted target from Instruction object metadata).
       - store_data ADDED (LSU store compute produces store_data alongside
         eff_addr; LSQ consumes it for the actual mem_write).
+      - new_csr_val ADDED (CSR compute produces the new value to write to
+        the CSR alongside result_0=old CSR value for rd; WriteBack fires
+        wb_csr_write(csr_num, new_csr_val) — NOT result_data[0].data which
+        is the old CSR value for rd).
     """
     dest_vals: list = field(default_factory=lambda: [0] * 2)  # MaxDestRegs
     eff_addr: int = 0
@@ -660,3 +664,4 @@ class ExtractedResult:
     actual_target: int = 0
     fault_detect: bool = False
     fault_type: int = 0
+    new_csr_val: int = 0

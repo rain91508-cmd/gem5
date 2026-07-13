@@ -57,6 +57,15 @@ class IEWCL(Component):
         # @update_once reads this to build IEWToCommitReq and call iew_to_commit.
         s.pending_mispredict = None  # (seqnum, tid, actual_target, branch_taken)
 
+        # ADR 0028 (2026-07-13): pending_mem_violation buffers memory-ordering
+        # violation info from LSQ. up_violation (@update_once) reads
+        # lq_core.pending_violation_commit and stores the (tid, load_seq,
+        # load_pc) tuple here. up_mispredict (@update_once) consumes it with
+        # PRIORITY over branch mispredicts (Spec §2.5: memory violation >
+        # branch mispredict). This wires the missing violation_signal →
+        # iew_to_commit path (spec §2.5 line 142).
+        s.pending_mem_violation = None  # (tid, load_seq, load_pc) or None
+
         def _wb_mispredict_handler(seqnum, tid, actual_target, branch_taken):
             s.pending_mispredict = (seqnum, tid, actual_target, branch_taken)
 
@@ -271,19 +280,62 @@ class IEWCL(Component):
             )
 
         # ================================================================
-        # @update_once: mispredict → iew_to_commit (R29)
+        # @update_once: memory violation → pending_mem_violation buffer
+        # (ADR 0028, 2026-07-13 fix: wires missing violation_signal →
+        # iew_to_commit path per Spec §2.5 line 142).
+        #
+        # Reads LQCoreCL.pending_violation_commit (set by LQCoreCL's
+        # up_process/up_once_load_translated @update_once, cleared by
+        # @update_ff). Buffers (tid, load_seq, load_pc) for up_mispredict
+        # to consume with priority over branch mispredicts.
+        # ================================================================
+        @update_once
+        def up_violation():
+            if s.lsq.lq_core.pending_violation_commit:
+                tid = s.lsq.lq_core.pending_violation_commit_tid
+                load_seq = s.lsq.lq_core.pending_violation_commit_load_seq
+                load_pc = s.lsq.lq_core.pending_violation_commit_load_pc
+                s.pending_mem_violation = (tid, load_seq, load_pc)
+
+        s.up_violation = up_violation
+
+        # ================================================================
+        # @update_once: squash → iew_to_commit (R29 + ADR 0028)
         # Separated from up_control to avoid scheduling cycle:
         # up_control calls ic_squash_lsq → LSQ → WriteBack → handler →
         # pending_mispredict → up_control would cycle. This separate block
         # has no ic_squash calls, so U(write_back.up_process) < U(up_mispredict)
         # creates no cycle.
+        #
+        # ADR 0028 (2026-07-13): now also handles memory-ordering violations
+        # from up_violation's pending_mem_violation buffer. Priority per
+        # Spec §2.5: memory violation > branch mispredict. Only ONE squash
+        # direction per thread per cycle (avoids iew_to_commit multi-writer).
         # ================================================================
         @update_once
         def up_mispredict():
-            # R29: Build IEWToCommitReq from buffered mispredict and send to
-            # Commit. The mispredicted branch itself has already executed, so
+            # Priority 1: memory-ordering violation (Spec §2.5).
+            # The violating load itself is re-executed by LSQ (ADR 0020:
+            # LSQ-owns-re-execution), so ic_include_squash_inst=False
+            # (keep load, squash younger instructions that consumed its
+            # stale result). ic_next_pc=load_pc redirects fetch to re-fetch
+            # from the load onwards (younger instructions are squashed).
+            # ic_mispredict_inst stays empty (not a branch mispredict).
+            if s.pending_mem_violation is not None:
+                tid, load_seq, load_pc = s.pending_mem_violation
+                req = _make_iew_to_commit_req()
+                req.ic_squash[tid] = True
+                req.ic_squash_seqnum[tid] = load_seq
+                req.ic_next_pc[tid] = load_pc
+                req.ic_include_squash_inst[tid] = False
+                # ic_mispredict_inst stays [] (memory violation, not mispredict)
+                # ic_branch_taken stays False
+                s.iew_to_commit(req)
+                s.pending_mem_violation = None
+            # Priority 2: branch mispredict (R29).
+            # The mispredicted branch itself has already executed, so
             # ic_include_squash_inst=False (keep branch, squash younger only).
-            if s.pending_mispredict is not None:
+            elif s.pending_mispredict is not None:
                 seqnum, tid, actual_target, branch_taken = s.pending_mispredict
                 req = _make_iew_to_commit_req()
                 req.ic_squash[tid] = True
@@ -300,6 +352,14 @@ class IEWCL(Component):
         s.up_mispredict = up_mispredict
         s.add_constraints(
             U(s.write_back.up_process) < U(up_mispredict),
+            # ADR 0028: up_violation must buffer before up_mispredict consumes
+            U(up_violation) < U(up_mispredict),
+            # ADR 0028: LQCoreCL's violation detection (@update_once blocks
+            # that set pending_violation_commit) must run before up_violation
+            # reads it. up_once_load_translated runs after up_process
+            # (LQCoreCL internal constraint), so constraining against the
+            # later one suffices.
+            U(s.lsq.lq_core.up_once_load_translated) < U(up_violation),
         )
 
         @update_ff
@@ -307,5 +367,6 @@ class IEWCL(Component):
             if s.reset:
                 s.pending_ic_squash_seqnum = [0] * s.cfg_max_threads
                 s.pending_mispredict = None
+                s.pending_mem_violation = None  # ADR 0028
             else:
                 pass

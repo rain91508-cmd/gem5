@@ -462,10 +462,14 @@ writebackInsts():
         # 7. CSR write (ADR 0002 — new_csr_val from Result + csr_num/csr_write_valid from
         #    Instruction object; skipped when inst.csr_write_valid is false, e.g. CSRRS/CSRRC
         #    with rs1=x0. CSR read (old value → IntReg dest) already handled by step 3 rf_write.)
+        # ADR 0028 (2026-07-13 fix): wb_csr_write_data comes from
+        #    WBInfo.new_csr_val (the NEW CSR value = rs1, propagated by FUPool
+        #    from ExtractedResult.new_csr_val after CSR compute), NOT from
+        #    result_data[0].data (which holds the OLD CSR value for rd).
         if inst.flags.is_csr and inst.csr_write_valid:
             wb_csr_write_valid[slot] = 1
             wb_csr_write_num[slot]   = inst.csr_num           # decode-scope, from Instruction object
-            wb_csr_write_data[slot]  = inst.result_data[0].data  # new_csr_val from Result (compute())
+            wb_csr_write_data[slot]  = inst.wbinfo.new_csr_val  # NEW CSR value (rs1) from Result (compute())
 
         advance_pointer(slot)
 

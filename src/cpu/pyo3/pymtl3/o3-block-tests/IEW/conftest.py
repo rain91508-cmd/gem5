@@ -78,6 +78,11 @@ def make_iew(**kwargs):
     dut.lsq.ro_inst_executed.method = lambda *a, **kw: None
     dut.lsq.squash_complete.method = lambda *a, **kw: None
     dut.lsq.tlbi_sync_comp.method = lambda *a, **kw: None
+    # ADR 0028: violation_signal is exposed on LSQ parent but not wired by
+    # IEWCL (IEW intercepts via pending_violation_commit instead). Mock to
+    # avoid NoneType call when LQCoreCL.up_process fires it on violation
+    # detection.
+    dut.lsq.violation_signal.method = lambda *a, **kw: None
 
     # LSQ D-Cache/DTLB CallerIfcCL outputs (exported by IEWCL as aliases)
     dut.lsq_dcache_load_pa_req.method = lambda *a, **kw: None

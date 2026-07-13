@@ -45,6 +45,7 @@ def _make_inst_dict(
     inst=None,
     mem_size=0,
     IsNonSpeculative=False,
+    IsAtomic=False,
 ):
     d = {"seqnum": seqnum, "tid": tid, "op_class": op_class}
     if phys_src:
@@ -55,6 +56,7 @@ def _make_inst_dict(
     d["IsLoad"] = is_load
     d["IsStore"] = is_store
     d["IsNonSpeculative"] = IsNonSpeculative
+    d["IsAtomic"] = IsAtomic
     d["pc"] = 0x1000
     d["mem_size"] = mem_size
     if inst is not None:
@@ -1051,22 +1053,27 @@ class TestE2ELoadMemoryPath:
 
 
 class TestE2EStoreMemoryPath:
-    """E2E: rename_to_iew(SW) → LSQ insert → STA/STD injection → DTLB →
-    commit_stores → dcache_store_pa_req.
+    """E2E: rename_to_iew(SW) → LSQ insert → IQ issue → ReadOperandMem →
+    FUPool(STA eff_addr) + LSQ(STD data) → DTLB → commit_stores →
+    dcache_store_pa_req.
 
     Gap: lsq_dcache_store_pa_req's 5 signals (phys_addr, size, store_data,
     cbo_type, tag) are completely uncovered.
 
+    Pure E2E (2026-07-13): transparent spy on ro_mem.fu_operand forwards
+    to FUPool, which handles LSU_INT_STORE per ADR 0030. STA uop computes
+    eff_addr via FUPool's AddressCalcFU → fu_complete_lsq_store →
+    lsq.execute_store_addr. STD uop routes directly to lsq.execute_store_data
+    via ReadOperandMemCL G5 callable. No injections or state mutations.
+
     Store flow requires commit_stores to set canWB=True before the
-    writeback engine fires dcache_store_pa_req.  Same gray-box patterns
-    as Task 5 (ro_mem.fu_operand stub, dispatch size fix, VA probe resp)
-    are reused.
+    writeback engine fires dcache_store_pa_req.
     """
 
     def test_store_pa_req_fires_with_correct_signals(self):
-        """Drive SW x10, 0(x11) with p11=0x2000, p10=0xDEAD.
+        """Drive SW x10, 0(x11) with p11=0x2000 (base), p10=0xDEAD (data).
 
-        After STA/STD injection + DTLB translation + commit_stores, verify:
+        After natural STA/STD flow + DTLB translation + commit_stores, verify:
         dcache_store_pa_req(0x2000, 4, 0xDEAD, 0, sq_tag) fires.
         """
         dut = make_iew()
@@ -1081,18 +1088,25 @@ class TestE2EStoreMemoryPath:
 
         dut.lsq_dcache_store_pa_req.method = _cap_store
 
-        # Stub the ro_mem.fu_operand CallerIfcCL to prevent FUPool crash on
-        # LSU_INT_STORE category (same pattern as Task 5 load test).
-        dut.ro_mem.fu_operand.method = lambda *a, **kw: None
+        # Transparent spy on ro_mem.fu_operand (capture + forward to FUPool).
+        # R28+R29 (2026-07-13): FUPool handles LSU_INT_STORE per ADR 0030.
+        _orig_fu_op = dut.ro_mem.fu_operand.method
+
+        def _cap_fu_op(*a, **kw):
+            return _orig_fu_op(*a, **kw)
+
+        dut.ro_mem.fu_operand.method = _cap_fu_op
 
         # Pre-load: p11=0x2000 (base addr), p10=0xDEAD (store data)
         dut.phys_reg_file.state_int[11] = 0x2000
         dut.phys_reg_file.state_int[10] = 0xDEAD
 
         inst = _make_sw_inst(rs2=10, rs1=11, imm=0)
+        # phys_src order: rs1 (base addr) first, rs2 (store data) second.
+        # LsuIntStoreOperands: src_val_0=base, src_val_1=store_data.
         phys_src = [
-            PhysRegId(REG_CLASS_INT, 10, 10),
             PhysRegId(REG_CLASS_INT, 11, 11),
+            PhysRegId(REG_CLASS_INT, 10, 10),
         ]
         req = _make_rename_req(
             [
@@ -1110,53 +1124,59 @@ class TestE2EStoreMemoryPath:
         )
         dut.rename_to_iew(req)
 
-        # Tick to dispatch + LSQ insert (3 ticks for parent→pending→process→commit)
-        for _ in range(3):
-            dut.sim_tick()
-        assert (
-            dut.lsq.state_sq_alloc[0] >= 1
-        ), f"LSQ SQ insert failed: state_sq_alloc={dut.lsq.state_sq_alloc[0]}"
-
-        # Inject store address (STA) + store data (STD) directly on the LSQ.
-        # ADR 0027: stores are decomposed into STA + STD.  StorePorts=2 so
-        # both fit in pending_exec_store_slots in the same cycle.
-        dut.lsq.execute_store_addr(0, vaddr=0x2000, tid=0, inst_list_idx=0)
-        dut.lsq.execute_store_data(0, data=0xDEAD, tid=0, inst_list_idx=0)
-
-        # Tick to process STA + STD (parent.up_process fills SQ entry fields
-        # and STA triggers DTLB translate_req).
-        dut.sim_tick()
-
+        # Tick to dispatch + LSQ insert + IQ issue + ReadOperand + FUPool
+        # compute + fu_complete_lsq_store → execute_store_addr (STA) +
+        # execute_store_data (STD). STA triggers DTLB translate_req.
         # SQ tag encoding: [is_sq:1][is_frag1:1][idx:N] where N = cfg_tag_n.
         # For idx=0 non-split: sq_tag = (1 << (N+1)) | 0.
         cfg_tag_n = dut.lsq.cfg_tag_n
         sq_tag = (1 << (cfg_tag_n + 1)) | 0
 
+        # Wait for DTLB req to fire (STA → DTLBProbeCL → dtlb_req).
+        dtlb_req_calls = []
+        _orig_dtlb = dut.lsq_dtlb_req.method
+
+        def _cap_dtlb(*a, **kw):
+            dtlb_req_calls.append(a)
+            _orig_dtlb(*a, **kw)
+
+        dut.lsq_dtlb_req.method = _cap_dtlb
+
+        for _ in range(15):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+
+        assert dtlb_req_calls, "DTLB req never fired for store"
+        assert (
+            dtlb_req_calls[0][0] == sq_tag
+        ), f"DTLB req tag: expected {sq_tag}, got {dtlb_req_calls[0][0]}"
+
         # Drive DTLB response: hit at paddr=0x2000, no fault, no miss.
         dut.dtlb_resp(sq_tag, 0x2000, 0, False)
 
         # Drive L1 VA-probe response (VIPT path).  DTLBProbeCL waits for
-        # the L1 probe response before firing translate_result (same as
-        # Task 5 load test).  hit=False forces a D-Cache lookup.
+        # the L1 probe response before firing translate_result.
+        # hit=False forces a D-Cache lookup.
         dut.dcache_va_probe_resp(sq_tag, False, 0)
 
         # Tick for DTLB → translate_result → set_phys_addr → fsm='executed'.
-        # up_once_store_translated transitions to 'executed' since STD
-        # already set data_valid=True in the earlier tick.
-        for _ in range(5):
+        for _ in range(8):
             dut.sim_tick()
             if dut.lsq.sq_store.state_sq[0]["fsm"] == "executed":
                 break
 
-        # If fsm didn't reach 'executed', force data_valid and tick once more.
-        if dut.lsq.sq_store.state_sq[0]["fsm"] != "executed":
-            dut.lsq.sq_store.state_sq[0]["data_valid"] = True
-            dut.sim_tick()
+        assert (
+            dut.lsq.sq_store.state_sq[0]["fsm"] == "executed"
+        ), f"Store fsm never reached 'executed': {dut.lsq.sq_store.state_sq[0]['fsm']}"
+        assert dut.lsq.sq_store.state_sq[0][
+            "data_valid"
+        ], "STD did not set data_valid naturally"
 
         # Commit the store: commit_stores sets canWB=True for entries with
         # seqnum <= youngest_seqnum (Spec §3.5).  This is the first stage
         # of the two-stage commit-writeback pipeline.
-        dut.lsq.commit_stores(tid=0, youngest_seqnum=1)
+        dut.commit_stores(tid=0, youngest_seqnum=1)
 
         # Tick for commit_stores → canWB=True → up_once_writeback_stores →
         # dcache_store_pa_req fires.
@@ -1208,8 +1228,10 @@ class TestE2EVAProbePath:
     PA-indexed tag comparison. The L1 D-Cache responds via
     dcache_va_probe_resp(tag, hit, data).
 
-    Reuses the Task 5 gray-box load path setup: stub ro_mem.fu_operand,
-    fix dispatch size bug, inject execute_load on the LSQ sub-block.
+    Pure E2E (2026-07-13): transparent spy on ro_mem.fu_operand forwards
+    to FUPool, which handles LSU_INT_LOAD per ADR 0030. The natural
+    pipeline flow (IQ → FUPool → fu_complete_lsq_load → LSQ.execute_load
+    → DTLBProbeCL) fires DTLB req at ~tick 5.
     """
 
     def test_va_probe_req_fires_with_load(self):
@@ -1217,9 +1239,14 @@ class TestE2EVAProbePath:
         with the same tag and vaddr as dtlb_req."""
         dut = make_iew()
 
-        # Stub ro_mem.fu_operand to prevent FUPool crash on LSU_INT_LOAD
-        # (same gray-box pattern as Task 5).
-        dut.ro_mem.fu_operand.method = lambda *a, **kw: None
+        # Transparent spy on ro_mem.fu_operand (capture + forward to FUPool).
+        # R28+R29 (2026-07-13): FUPool handles LSU_INT_LOAD per ADR 0030.
+        _orig_fu_op = dut.ro_mem.fu_operand.method
+
+        def _cap_fu_op(*a, **kw):
+            return _orig_fu_op(*a, **kw)
+
+        dut.ro_mem.fu_operand.method = _cap_fu_op
 
         # Spy on va_probe_req output
         va_probe_req_calls = []
@@ -1262,23 +1289,11 @@ class TestE2EVAProbePath:
         )
         dut.rename_to_iew(req)
 
-        # Tick to dispatch + LSQ insert (3 ticks for parent→pending→process)
-        for _ in range(3):
-            dut.sim_tick()
-
-        # Tick a few more times to see if DTLB req fires naturally
-        for _ in range(5):
-            if dtlb_req_calls:
-                break
-            dut.sim_tick()
-
-        # Gray-box fallback: inject execute_load if DTLB req didn't fire
-        if not dtlb_req_calls:
-            dut.lsq.execute_load(0, vaddr=0x1000, tid=0, inst_list_idx=0)
-
-        # Tick until va_probe_req fires (fires alongside dtlb_req in the
-        # same @update_once block in DTLBProbeCL.up_process)
-        for _ in range(12):
+        # Tick until DTLB req + va_probe_req fire naturally (DTLB req fires
+        # at ~tick 5 via IQ → FUPool(AddressCalcFU) → fu_complete_lsq_load
+        # → LSQ.execute_load → DTLBProbeCL.up_process fires dtlb_req +
+        # va_probe_req in the same @update_once block).
+        for _ in range(15):
             if va_probe_req_calls:
                 break
             dut.sim_tick()
@@ -1303,8 +1318,14 @@ class TestE2EVAProbePath:
         the tag and translated paddr."""
         dut = make_iew()
 
-        # Stub ro_mem.fu_operand (same gray-box pattern as Task 5)
-        dut.ro_mem.fu_operand.method = lambda *a, **kw: None
+        # Transparent spy on ro_mem.fu_operand (capture + forward to FUPool).
+        # R28+R29 (2026-07-13): FUPool handles LSU_* per ADR 0030.
+        _orig_fu_op = dut.ro_mem.fu_operand.method
+
+        def _cap_fu_op(*a, **kw):
+            return _orig_fu_op(*a, **kw)
+
+        dut.ro_mem.fu_operand.method = _cap_fu_op
 
         # Spy on va_probe_pa output
         va_probe_pa_calls = []
@@ -1347,22 +1368,10 @@ class TestE2EVAProbePath:
         )
         dut.rename_to_iew(req)
 
-        # Tick to dispatch + LSQ insert (3 ticks)
-        for _ in range(3):
-            dut.sim_tick()
-
-        # Tick a few more times to see if DTLB req fires
-        for _ in range(5):
-            if dtlb_req_calls:
-                break
-            dut.sim_tick()
-
-        # Gray-box fallback: inject execute_load if DTLB req didn't fire
-        if not dtlb_req_calls:
-            dut.lsq.execute_load(0, vaddr=0x1000, tid=0, inst_list_idx=0)
-
-        # Tick until DTLB req fires
-        for _ in range(12):
+        # Tick until DTLB req fires naturally (fires at ~tick 5 via
+        # IQ → FUPool(AddressCalcFU) → fu_complete_lsq_load → LSQ.execute_load
+        # → DTLBProbeCL.up_process fires dtlb_req).
+        for _ in range(15):
             if dtlb_req_calls:
                 break
             dut.sim_tick()
@@ -1402,8 +1411,14 @@ class TestE2EVAProbePath:
         error and the L1 hit/data is stored on the DTLBProbeCL entry."""
         dut = make_iew()
 
-        # Stub ro_mem.fu_operand (same gray-box pattern as Task 5)
-        dut.ro_mem.fu_operand.method = lambda *a, **kw: None
+        # Transparent spy on ro_mem.fu_operand (capture + forward to FUPool).
+        # R28+R29 (2026-07-13): FUPool handles LSU_* per ADR 0030.
+        _orig_fu_op = dut.ro_mem.fu_operand.method
+
+        def _cap_fu_op(*a, **kw):
+            return _orig_fu_op(*a, **kw)
+
+        dut.ro_mem.fu_operand.method = _cap_fu_op
 
         # Spy on DTLB req to get the tag
         dtlb_req_calls = []
@@ -1436,21 +1451,9 @@ class TestE2EVAProbePath:
         )
         dut.rename_to_iew(req)
 
-        # Tick to dispatch + LSQ insert (3 ticks)
-        for _ in range(3):
-            dut.sim_tick()
-
-        # Tick a few more times to see if DTLB req fires
-        for _ in range(5):
-            if dtlb_req_calls:
-                break
-            dut.sim_tick()
-
-        # Gray-box fallback: inject execute_load if DTLB req didn't fire
-        if not dtlb_req_calls:
-            dut.lsq.execute_load(0, vaddr=0x1000, tid=0, inst_list_idx=0)
-
-        # Tick until DTLB req fires
+        # Tick until DTLB req fires naturally (fires at ~tick 5 via
+        # IQ → FUPool(AddressCalcFU) → fu_complete_lsq_load → LSQ.execute_load
+        # → DTLBProbeCL.up_process fires dtlb_req).
         for _ in range(15):
             if dtlb_req_calls:
                 break
@@ -1622,14 +1625,10 @@ class TestE2EMemClusterFUExecution:
     FU_Mem config: ("AddressCalcFU", [OpClass_MemRead, ...], 1, True, 2) —
     2 AddressCalcFUs, latency 1. Computes effective address from base+offset.
 
-    Note: FUPool crashes on LSU_INT_LOAD category (found in Task 5) because
-    _build_operands raises ValueError for LSU_* categories (they should go to
-    LSQ, not FUPool).  So the fu_operand spy captures the call but does NOT
-    forward to FUPool — this proves the wire is functional without triggering
-    the crash.  The rf_read and ro_inst_issued spies DO forward (capture +
-    call original) so downstream components (PhysRegFile, WriteBack) still
-    receive the calls and ReadOperand can proceed to build the fu_operand
-    request with the correct operand values.
+    R28+R29 (2026-07-13): FUPool's _build_operands now handles LSU_* categories
+    (LSU_INT_LOAD/STORE/FLOAT_LOAD/STORE) per ADR 0027 Routing B + ADR 0030.
+    All 3 wires use transparent spying (capture + forward to original) —
+    pure E2E under the strict bar.
 
     Wire directions (verified in iew_cl.py):
       - s.ro_mem.rf_read //= s.phys_reg_file.read_reg_mem  (CallerIfcCL on ro_mem)
@@ -1639,10 +1638,9 @@ class TestE2EMemClusterFUExecution:
 
     def test_mem_cluster_wires_fire_on_load(self):
         """Drive LW x10, 0(x11) with p11=0x1000. Verify:
-        - ro_mem.rf_read fires (spy captures + forwards to PhysRegFile)
-        - ro_mem.fu_operand fires (spy captures, does NOT forward — prevents
-          FUPool crash on LSU_INT_LOAD)
-        - ro_mem.ro_inst_issued fires (spy captures + forwards to WriteBack)
+        - ro_mem.rf_read fires (transparent spy: capture + forward to PhysRegFile)
+        - ro_mem.fu_operand fires (transparent spy: capture + forward to FUPool)
+        - ro_mem.ro_inst_issued fires (transparent spy: capture + forward to WriteBack)
         - fu_operand request carries operand value 0x1000 (proves rf_read
           → PhysRegFile → value-return wire is functional end-to-end)
         """
@@ -1663,17 +1661,15 @@ class TestE2EMemClusterFUExecution:
 
         dut.ro_mem.rf_read.method = _cap_rf_read
 
-        # Spy on ro_mem.fu_operand (CallerIfcCL side).  Capture but do NOT
-        # forward — prevents FUPool crash on LSU_INT_LOAD category
-        # (_build_operands raises ValueError for LSU_* categories).  This
-        # proves the wire is functional (the call was made) without invoking
-        # the broken FUPool path.  Task 5 used a no-op stub here; Task 9
-        # captures the call so we can assert on the wire firing and verify
-        # the operand values carried through from rf_read.
+        # Spy on ro_mem.fu_operand (CallerIfcCL side).  Transparent spy:
+        # capture + forward to FUPool.  FUPool's _build_operands handles
+        # LSU_INT_LOAD (computes eff_addr from base register value).
         fu_operand_calls = []
+        _orig_fu_operand = dut.ro_mem.fu_operand.method
 
         def _cap_fu_operand(*a, **kw):
             fu_operand_calls.append(a)
+            return _orig_fu_operand(*a, **kw)
 
         dut.ro_mem.fu_operand.method = _cap_fu_operand
 
@@ -1788,25 +1784,27 @@ class TestE2EIcSquashFunctional:
         - IQ state_squash_boundary[0] == 50 (squash received)
         - Entry is issued with squashed=True (functional lazy squash)
 
-        Sources are initially marked not-ready (ready_idx=[False,False]) to
-        prevent the IQ from issuing the entry before the squash boundary is
-        set. After the boundary is applied, all_srcs_ready is set directly
-        on the entry to trigger issue.
+        Pure E2E (2026-07-13): uses IsNonSpeculative=True to block issue
+        until the squash boundary is set, then scheduleNonSpec(51) releases
+        the entry. The IQ issues it with squashed=True because seqnum=51 >
+        boundary=50.
 
-        Note: wb_wake_destreg cannot be used here because the IQ wakeup
-        path checks all_srcs_ready over cfg_max_src_regs (4) slots rather
-        than numSrcRegs (2), so slots [2] and [3] remain False and
-        all_srcs_ready never becomes True via wakeup. This is a pre-
-        existing IQ implementation limitation, not under test here.
+        The iq_issue_int CallerIfcCL is wrapped with a transparent spy
+        (capture + forward) so the squashed instruction flows naturally
+        through ReadOperand → FUPool → WriteBack. FUPool's squashed bypass
+        (fu_pool_cl.py line 439) skips compute and sets bundle.squashed=True,
+        so no spurious wb_rf_write fires.
         """
         dut = make_iew()
 
-        # Spy on IQ issue output to capture the squashed flag
+        # Transparent spy on IQ issue output (capture + forward).
+        # FUPool handles squashed=True via bypass path (skip compute).
         issue_calls = []
+        _orig_issue = dut.iq.iq_issue_int.method
 
         def _cap_issue(*a, **kw):
             issue_calls.append(a[0] if a else None)
-            # Don't forward — prevent FU execution of squashed inst
+            return _orig_issue(*a, **kw)
 
         dut.iq.iq_issue_int.method = _cap_issue
 
@@ -1825,18 +1823,21 @@ class TestE2EIcSquashFunctional:
                     phys_src=phys_src,
                     phys_dest=phys_dest,
                     inst=inst,
-                    ready_idx=[False, False],  # prevent issue before squash
+                    ready_idx=[True, True],  # sources ready
+                    IsNonSpeculative=True,   # block issue until released
                 )
             ]
         )
         dut.rename_to_iew(req)
 
         # Tick to insert into IQ (2 ticks: dispatch → pending_insert →
-        # up_commit applies insert to state_entries)
+        # up_commit applies insert to state_entries).
+        # Entry inserts with is_non_spec=True, all_srcs_ready=True.
+        # IQ up_process skips issue because is_non_spec=True.
         dut.sim_tick()  # dispatch.up_process → iq_dispatch → pending_insert
         dut.sim_tick()  # IQ up_commit → state_entries[i].valid = True
 
-        # Find the IQ entry to set up for issue after squash
+        # Verify entry inserted with is_non_spec=True (blocks issue)
         iq_entry_idx = None
         for i, e in enumerate(dut.iq.int_iq.state_entries):
             if e["valid"] and e["inst"] is not None and e["inst"].seqnum == 51:
@@ -1845,6 +1846,10 @@ class TestE2EIcSquashFunctional:
         assert (
             iq_entry_idx is not None
         ), "IQ should have valid entry with seqnum=51 before squash"
+        assert dut.iq.int_iq.state_entries[iq_entry_idx]["is_non_spec"], (
+            "IQ entry should have is_non_spec=True (blocking issue until "
+            "scheduleNonSpec releases it)"
+        )
 
         # Squash with boundary=50 (entries with seqnum > 50 are squashed)
         dut.bc_iew_squash(0, 50)
@@ -1857,16 +1862,17 @@ class TestE2EIcSquashFunctional:
             f"got {dut.iq.int_iq.state_squash_boundary[0]}"
         )
 
-        # Trigger issue: set all_srcs_ready directly (see docstring note on
-        # why wb_wake_destreg is unsuitable). The entry should be issued
-        # with squashed=True because seqnum=51 > boundary=50.
-        dut.iq.int_iq.state_entries[iq_entry_idx]["all_srcs_ready"] = True
-        dut.sim_tick()  # up_process → iq_issue(squashed=True)
+        # Release the non-speculative block via external interface.
+        # scheduleNonSpec sets pending_non_spec_release on IntIQCL.
+        # Next tick: up_commit clears is_non_spec, then up_process issues
+        # the entry with squashed=True (seqnum=51 > boundary=50).
+        dut.scheduleNonSpec(51)
+        dut.sim_tick()  # up_commit → is_non_spec=False; up_process → iq_issue(squashed=True)
 
         # Verify the entry was issued with squashed=True
         assert (
             issue_calls
-        ), "IQ should have issued the squashed entry after wakeup"
+        ), "IQ should have issued the squashed entry after scheduleNonSpec"
         issue_req = issue_calls[0]
         assert getattr(issue_req, "squashed", False) is True, (
             f"IQ issue request should have squashed=True for seqnum=51 > "
@@ -1887,9 +1893,14 @@ class TestE2EIcSquashFunctional:
         """
         dut = make_iew()
 
-        # Stub ro_mem.fu_operand to prevent FUPool crash on LSU_INT_LOAD
-        # (LSU_* categories crash _build_operands — found in Task 5/9)
-        dut.ro_mem.fu_operand.method = lambda *a, **kw: None
+        # Transparent spy on ro_mem.fu_operand (capture + forward to FUPool).
+        # R28+R29 (2026-07-13): FUPool handles LSU_* per ADR 0030.
+        _orig_fu_op = dut.ro_mem.fu_operand.method
+
+        def _cap_fu_op(*a, **kw):
+            return _orig_fu_op(*a, **kw)
+
+        dut.ro_mem.fu_operand.method = _cap_fu_op
 
         inst = _make_lw_inst(rd=10, rs1=11, imm=0)
         phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
@@ -3569,4 +3580,1799 @@ class TestE2EPureSRETFault:
         assert args[2] == 1, (
             f"wb_fault fault_type: expected 1 (FAULT_ILLEGAL_SRET), "
             f"got {args[2]}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Pure E2E tests for Priority 1+2 coverage gaps (2026-07-13)
+# ---------------------------------------------------------------------------
+
+
+class TestE2EPureCommitLoadsPath:
+    """Pure E2E: rename_to_iew(LW) → full pipeline → D-Cache resp →
+    commit_loads → LQ entry freed.
+
+    Gap: commit_loads external input is NEVER driven by any existing test.
+
+    Flow:
+      rename_to_iew(LW) → Dispatch → MemIQ → ReadOperandMem → FUPool →
+      LSQ.execute_load → DTLB → D-Cache → load completed →
+      commit_loads(tid=0, youngest_seqnum=1) → LQ entry popped.
+    """
+
+    def test_commit_loads_frees_lq_entry(self):
+        """Drive LW x10, 0(x11) with p11=0x1000.
+
+        Complete the load through D-Cache, then call commit_loads.
+        Verify the LQ entry is freed (valid=False, head advanced).
+        """
+        dut = make_iew()
+
+        # Spy on DTLB req to get the tag
+        dtlb_req_calls = []
+        _orig_dtlb = dut.lsq_dtlb_req.method
+
+        def _cap_dtlb(*a, **kw):
+            dtlb_req_calls.append(a)
+            _orig_dtlb(*a, **kw)
+
+        dut.lsq_dtlb_req.method = _cap_dtlb
+
+        # Spy on D-Cache load req to know when load is in-flight
+        dcache_load_calls = []
+        _orig_load = dut.lsq_dcache_load_pa_req.method
+
+        def _cap_load(*a, **kw):
+            dcache_load_calls.append(a)
+            _orig_load(*a, **kw)
+
+        dut.lsq_dcache_load_pa_req.method = _cap_load
+
+        # Pre-load base address: p11 = 0x1000
+        dut.phys_reg_file.state_int[11] = 0x1000
+        inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+        phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    is_load=True,
+                    mem_size=4,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until DTLB req fires
+        for _ in range(20):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+
+        assert dtlb_req_calls, "DTLB req never fired"
+        tag = dtlb_req_calls[0][0]
+
+        # Respond to DTLB + VA probe
+        dut.dtlb_resp(tag, 0x1000, 0, False)
+        dut.dcache_va_probe_resp(tag, False, 0)
+
+        # Tick until D-Cache load req fires
+        for _ in range(10):
+            if dcache_load_calls:
+                break
+            dut.sim_tick()
+
+        assert dcache_load_calls, "D-Cache load req never fired"
+
+        # Respond to D-Cache: load completes
+        dut.lsq_dcache_resp(tag, 0xCAFE, 0)
+
+        # Tick for completion
+        for _ in range(5):
+            dut.sim_tick()
+
+        # Find the LQ entry and verify it's completed
+        lq_idx = None
+        for i in range(len(dut.lsq.lq_core.state_lq)):
+            e = dut.lsq.lq_core.state_lq[i]
+            if e["valid"] and e["seqnum"] == 1:
+                lq_idx = i
+                break
+        assert lq_idx is not None, "LQ entry with seqnum=1 not found before commit_loads"
+
+        # Record head before commit_loads
+        head_before = dut.lsq.lq_core.state_lq_head[0]
+
+        # Call commit_loads (external interface)
+        dut.commit_loads(tid=0, youngest_seqnum=1)
+        dut.sim_tick()
+
+        # Verify LQ entry is freed
+        entry = dut.lsq.lq_core.state_lq[lq_idx]
+        assert not entry["valid"], (
+            f"LQ entry [{lq_idx}] should be freed (valid=False) after "
+            f"commit_loads, got valid={entry['valid']}"
+        )
+        head_after = dut.lsq.lq_core.state_lq_head[0]
+        assert head_after == (head_before + 1) % dut.lsq.lq_core.cfg_lq_per_thread, (
+            f"LQ head should advance by 1: before={head_before}, "
+            f"after={head_after}"
+        )
+
+
+class TestE2EPureNonSpecInstReady:
+    """Pure E2E: rename_to_iew(SW, IsAtomic=True) → LSQ insert →
+    nonSpecInstReady → SQ entry non_spec cleared.
+
+    Gap: nonSpecInstReady external input is NEVER driven.
+
+    Flow:
+      rename_to_iew(SW, IsAtomic=True) → Dispatch → LSQ insert_store with
+      non_spec=True (is_atomic maps to non_spec per Spec §1.13) →
+      nonSpecInstReady(seqnum=1) → up_process CAM-searches SQ →
+      clears non_spec flag.
+    """
+
+    def test_non_spec_inst_ready_clears_sq_entry(self):
+        """Drive SW x10, 0(x11) with IsAtomic=True (seqnum=1).
+
+        Verify SQ entry has non_spec=True after insert, then call
+        nonSpecInstReady(1) and verify non_spec=False.
+        """
+        dut = make_iew()
+
+        # Pre-load: p11=0x2000 (base), p10=0xDEAD (data)
+        dut.phys_reg_file.state_int[11] = 0x2000
+        dut.phys_reg_file.state_int[10] = 0xDEAD
+
+        inst = _make_sw_inst(rs2=10, rs1=11, imm=0)
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 11, 11),
+            PhysRegId(REG_CLASS_INT, 10, 10),
+        ]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="LSU_INT_STORE",
+                    phys_src=phys_src,
+                    phys_dest=[],
+                    inst=inst,
+                    is_store=True,
+                    mem_size=4,
+                    IsAtomic=True,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick to dispatch + LSQ insert (3 ticks)
+        for _ in range(3):
+            dut.sim_tick()
+
+        # Find the SQ entry and verify non_spec=True
+        sq_idx = None
+        for i in range(len(dut.lsq.sq_store.state_sq)):
+            e = dut.lsq.sq_store.state_sq[i]
+            if e["valid"] and e["seqnum"] == 1:
+                sq_idx = i
+                break
+        assert sq_idx is not None, "SQ entry with seqnum=1 not found after insert"
+        assert dut.lsq.sq_store.state_sq[sq_idx]["non_spec"], (
+            f"SQ entry should have non_spec=True (IsAtomic=True maps to "
+            f"non_spec via insert_store), got non_spec={dut.lsq.sq_store.state_sq[sq_idx]['non_spec']}"
+        )
+
+        # Call nonSpecInstReady (external interface)
+        dut.nonSpecInstReady(1)
+        dut.sim_tick()
+
+        # Verify non_spec is cleared
+        assert not dut.lsq.sq_store.state_sq[sq_idx]["non_spec"], (
+            f"SQ entry non_spec should be False after nonSpecInstReady(1), "
+            f"got non_spec={dut.lsq.sq_store.state_sq[sq_idx]['non_spec']}"
+        )
+
+
+class TestE2EPureViolationAck:
+    """Pure E2E: violation_ack clears sticky violation flag.
+
+    Gap: violation_ack external input is NEVER driven.
+
+    The violation flag (state_violation_valid) is set by the LSQ's load
+    violation detection logic when an older store's address matches a
+    younger already-executed load. violation_ack(tid) clears this sticky
+    flag so younger loads can proceed after ReExec.
+
+    This test uses one-time initial state setup (allowed by the strict
+    bar) to set state_violation_valid[0]=True before any ticks, then
+    verifies violation_ack clears it.
+    """
+
+    def test_violation_ack_clears_sticky_flag(self):
+        """Set state_violation_valid[0]=True (initial state), call
+        violation_ack(tid=0), verify state_violation_valid[0]=False.
+        """
+        dut = make_iew()
+
+        # One-time initial state setup (allowed by strict bar)
+        dut.lsq.lq_core.state_violation_valid[0] = True
+        assert dut.lsq.lq_core.state_violation_valid[0], (
+            "Pre-condition: state_violation_valid[0] should be True"
+        )
+
+        # Call violation_ack (external interface)
+        dut.violation_ack(tid=0)
+        dut.sim_tick()
+
+        # Verify sticky flag is cleared
+        assert not dut.lsq.lq_core.state_violation_valid[0], (
+            f"state_violation_valid[0] should be False after violation_ack(0), "
+            f"got {dut.lsq.lq_core.state_violation_valid[0]}"
+        )
+
+
+class TestE2EPureTLBIInv:
+    """Pure E2E: rename_to_iew(LW) → DTLB translation → tlbi_inv →
+    LQ entries marked stale.
+
+    Gap: tlbi_inv external input is NEVER driven.
+
+    Flow:
+      rename_to_iew(LW) → full pipeline → DTLB hit → eff_addr_valid=True →
+      tlbi_inv(tid=0) → up_once_tlbi_stale_mark marks entries with
+      has_stale_translation=True, clears eff_addr_valid.
+    """
+
+    def test_tlbi_inv_marks_lq_entries_stale(self):
+        """Drive LW x10, 0(x11) with p11=0x1000.
+
+        Complete DTLB translation (eff_addr_valid=True), then call
+        tlbi_inv(tid=0). Verify LQ entry has has_stale_translation=True
+        and eff_addr_valid=False.
+        """
+        dut = make_iew()
+
+        # Spy on DTLB req
+        dtlb_req_calls = []
+        _orig_dtlb = dut.lsq_dtlb_req.method
+
+        def _cap_dtlb(*a, **kw):
+            dtlb_req_calls.append(a)
+            _orig_dtlb(*a, **kw)
+
+        dut.lsq_dtlb_req.method = _cap_dtlb
+
+        # Pre-load base address
+        dut.phys_reg_file.state_int[11] = 0x1000
+        inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+        phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    is_load=True,
+                    mem_size=4,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until DTLB req fires
+        for _ in range(20):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+
+        assert dtlb_req_calls, "DTLB req never fired"
+        tag = dtlb_req_calls[0][0]
+
+        # Respond to DTLB + VA probe to complete translation
+        dut.dtlb_resp(tag, 0x1000, 0, False)
+        dut.dcache_va_probe_resp(tag, False, 0)
+
+        # Tick for translation to complete (eff_addr_valid=True)
+        for _ in range(5):
+            dut.sim_tick()
+
+        # Find the LQ entry and verify eff_addr_valid=True
+        lq_idx = None
+        for i in range(len(dut.lsq.lq_core.state_lq)):
+            e = dut.lsq.lq_core.state_lq[i]
+            if e["valid"] and e["seqnum"] == 1:
+                lq_idx = i
+                break
+        assert lq_idx is not None, "LQ entry with seqnum=1 not found"
+        assert dut.lsq.lq_core.state_lq[lq_idx]["eff_addr_valid"], (
+            "Pre-condition: LQ entry should have eff_addr_valid=True after DTLB translation"
+        )
+
+        # Call tlbi_inv (external interface)
+        dut.tlbi_inv(tid=0, addr=0)
+        dut.sim_tick()
+
+        # Verify LQ entry is marked stale
+        entry = dut.lsq.lq_core.state_lq[lq_idx]
+        assert entry["has_stale_translation"], (
+            f"LQ entry [{lq_idx}] should have has_stale_translation=True "
+            f"after tlbi_inv, got {entry['has_stale_translation']}"
+        )
+        assert not entry["eff_addr_valid"], (
+            f"LQ entry [{lq_idx}] should have eff_addr_valid=False "
+            f"after tlbi_inv, got {entry['eff_addr_valid']}"
+        )
+
+
+class TestE2EPureSnoopInv:
+    """Pure E2E: rename_to_iew(LW) → DTLB translation → snoop_inv →
+    in-flight load re-issued via dcache_load_pa_req.
+
+    Gap: snoop_inv external input is NEVER driven.
+
+    Flow:
+      rename_to_iew(LW) → full pipeline → DTLB hit → dcache_load_pa_req
+      fires (load in-flight, not completed) → snoop_inv(addr=0x1000) →
+      LQCoreCL.up_process scans entries, finds PA overlap, re-issues
+      dcache_load_pa_req (ReExec with existing PA, no DTLB re-trigger).
+    """
+
+    def test_snoop_inv_reissues_inflight_load(self):
+        """Drive LW x10, 0(x11) with p11=0x1000.
+
+        Complete DTLB translation and let dcache_load_pa_req fire (load
+        in-flight). Then call snoop_inv(addr=0x1000). Verify
+        dcache_load_pa_req fires again (re-issue).
+        """
+        dut = make_iew()
+
+        # Spy on DTLB req
+        dtlb_req_calls = []
+        _orig_dtlb = dut.lsq_dtlb_req.method
+
+        def _cap_dtlb(*a, **kw):
+            dtlb_req_calls.append(a)
+            _orig_dtlb(*a, **kw)
+
+        dut.lsq_dtlb_req.method = _cap_dtlb
+
+        # Spy on D-Cache load req (capture all fires)
+        dcache_load_calls = []
+        _orig_load = dut.lsq_dcache_load_pa_req.method
+
+        def _cap_load(*a, **kw):
+            dcache_load_calls.append(a)
+            _orig_load(*a, **kw)
+
+        dut.lsq_dcache_load_pa_req.method = _cap_load
+
+        # Pre-load base address
+        dut.phys_reg_file.state_int[11] = 0x1000
+        inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+        phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    is_load=True,
+                    mem_size=4,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until DTLB req fires
+        for _ in range(20):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+
+        assert dtlb_req_calls, "DTLB req never fired"
+        tag = dtlb_req_calls[0][0]
+
+        # Respond to DTLB + VA probe
+        dut.dtlb_resp(tag, 0x1000, 0, False)
+        dut.dcache_va_probe_resp(tag, False, 0)
+
+        # Tick until first D-Cache load req fires (load is now in-flight)
+        for _ in range(10):
+            if dcache_load_calls:
+                break
+            dut.sim_tick()
+
+        first_load_count = len(dcache_load_calls)
+        assert first_load_count >= 1, (
+            "First dcache_load_pa_req should have fired (load in-flight)"
+        )
+
+        # Call snoop_inv with matching address (external interface)
+        dut.snoop_inv(addr=0x1000)
+        dut.sim_tick()
+
+        # Verify dcache_load_pa_req fired again (re-issue)
+        assert len(dcache_load_calls) > first_load_count, (
+            f"dcache_load_pa_req should have re-fired after snoop_inv: "
+            f"before={first_load_count}, after={len(dcache_load_calls)}"
+        )
+
+
+class TestE2EPureStoreDTLBFullSignals:
+    """Pure E2E: rename_to_iew(SW) → DTLB req with all 4 signals verified.
+
+    Gap: lsq_dtlb_req for stores only checks tag (1/4 sigs). This test
+    verifies all 4: tag, vaddr, tid, is_load=False.
+    """
+
+    def test_store_dtlb_req_all_signals(self):
+        """Drive SW x10, 0(x11) with p11=0x2000.
+
+        Verify lsq_dtlb_req fires with:
+        - Signal 1: tag (SQ bit-field tag)
+        - Signal 2: vaddr (0x2000)
+        - Signal 3: tid (0)
+        - Signal 4: is_load (False for stores)
+        """
+        dut = make_iew()
+
+        # Transparent spy on ro_mem.fu_operand
+        _orig_fu_op = dut.ro_mem.fu_operand.method
+
+        def _cap_fu_op(*a, **kw):
+            return _orig_fu_op(*a, **kw)
+
+        dut.ro_mem.fu_operand.method = _cap_fu_op
+
+        # Spy on DTLB req
+        dtlb_req_calls = []
+        _orig_dtlb = dut.lsq_dtlb_req.method
+
+        def _cap_dtlb(*a, **kw):
+            dtlb_req_calls.append(a)
+            _orig_dtlb(*a, **kw)
+
+        dut.lsq_dtlb_req.method = _cap_dtlb
+
+        # Pre-load: p11=0x2000 (base), p10=0xDEAD (data)
+        dut.phys_reg_file.state_int[11] = 0x2000
+        dut.phys_reg_file.state_int[10] = 0xDEAD
+
+        inst = _make_sw_inst(rs2=10, rs1=11, imm=0)
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 11, 11),
+            PhysRegId(REG_CLASS_INT, 10, 10),
+        ]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="LSU_INT_STORE",
+                    phys_src=phys_src,
+                    phys_dest=[],
+                    inst=inst,
+                    is_store=True,
+                    mem_size=4,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until DTLB req fires
+        for _ in range(15):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+
+        assert dtlb_req_calls, "DTLB req never fired for store"
+        args = dtlb_req_calls[0]
+
+        # SQ tag encoding: [is_sq:1][is_frag1:1][idx:N]
+        cfg_tag_n = dut.lsq.cfg_tag_n
+        sq_tag = (1 << (cfg_tag_n + 1)) | 0
+
+        # Signal 1: tag
+        assert args[0] == sq_tag, (
+            f"dtlb_req tag: expected {sq_tag}, got {args[0]}"
+        )
+        # Signal 2: vaddr (base address)
+        assert args[1] == 0x2000, (
+            f"dtlb_req vaddr: expected 0x2000, got {hex(args[1])}"
+        )
+        # Signal 3: tid
+        assert args[2] == 0, (
+            f"dtlb_req tid: expected 0, got {args[2]}"
+        )
+        # Signal 4: is_load (False for stores)
+        assert args[3] is False, (
+            f"dtlb_req is_load: expected False for store, got {args[3]}"
+        )
+
+
+class TestE2EPureWbFaultFullSignals:
+    """Pure E2E: SRET U-mode → wb_fault with all 3 signals verified.
+
+    Gap: wb_fault only checks fault_type (1/3 sigs). This test verifies
+    all 3: seqnum, tid, fault_type.
+    """
+
+    def test_sret_wb_fault_all_signals(self):
+        """Drive SRET with priv_mode=0 (seqnum=4, tid=0).
+
+        Assert wb_fault fires with:
+        - Signal 1: seqnum (4)
+        - Signal 2: tid (0)
+        - Signal 3: fault_type (1 = FAULT_ILLEGAL_SRET)
+        """
+        from riscv.decoder import Decoder
+
+        dut = make_iew()
+
+        fault_calls = []
+        _orig_fault = dut.wb_fault.method
+
+        def _cap_fault(*a, **kw):
+            fault_calls.append(a)
+            _orig_fault(*a, **kw)
+
+        dut.wb_fault.method = _cap_fault
+
+        # SRET encoding
+        encoding = (0x08 << 25) | (0x02 << 20) | 0x73
+        inst = Decoder().decode_inst(encoding, 1)
+        inst.pc = 0x1000
+        inst.npc = 0x1004
+        inst.priv_mode = 0  # U-mode triggers fault
+
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=4,
+                    tid=0,
+                    op_class="IntAluOp",
+                    phys_src=[],
+                    phys_dest=[],
+                    inst=inst,
+                    ready_idx=[True],
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        for _ in range(15):
+            if fault_calls:
+                break
+            dut.sim_tick()
+
+        assert fault_calls, "wb_fault never fired"
+        args = fault_calls[0]
+        # Signal 1: seqnum
+        assert args[0] == 4, (
+            f"wb_fault seqnum: expected 4, got {args[0]}"
+        )
+        # Signal 2: tid
+        assert args[1] == 0, (
+            f"wb_fault tid: expected 0, got {args[1]}"
+        )
+        # Signal 3: fault_type
+        assert args[2] == 1, (
+            f"wb_fault fault_type: expected 1 (FAULT_ILLEGAL_SRET), "
+            f"got {args[2]}"
+        )
+
+
+class TestE2EPureCsrWriteFullSignals:
+    """Pure E2E: CSRRW → wb_csr_write with both signals verified.
+
+    Gap: wb_csr_write only checks csr_num (1/2 sigs). This test verifies
+    both: csr_num and data.
+    """
+
+    def test_csrrw_wb_csr_write_all_signals(self):
+        """Drive CSRRW x10, 0x300, x11 with p11=0x1234 (seqnum=3, tid=0).
+
+        Assert wb_csr_write fires with:
+        - Signal 1: csr_num (0x300)
+        - Signal 2: data (0x1234 from p11)
+        """
+        from riscv.decoder import Decoder
+
+        dut = make_iew()
+
+        csr_write_calls = []
+        _orig_csr = dut.wb_csr_write.method
+
+        def _cap_csr(*a, **kw):
+            csr_write_calls.append(a)
+            _orig_csr(*a, **kw)
+
+        dut.wb_csr_write.method = _cap_csr
+
+        # Pre-load CSR new value: p11 = 0x1234
+        dut.phys_reg_file.state_int[11] = 0x1234
+
+        csr_num = 0x300
+        encoding = (csr_num << 20) | (11 << 15) | (0b001 << 12) | (10 << 7) | 0x73
+        inst = Decoder().decode_inst(encoding, 1)
+        inst.csr_num = csr_num
+        inst.csr_write_valid = True
+        inst.pc = 0x1000
+        inst.npc = 0x1004
+
+        phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=3,
+                    tid=0,
+                    op_class="IntAluOp",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    ready_idx=[True],
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        for _ in range(15):
+            if csr_write_calls:
+                break
+            dut.sim_tick()
+
+        assert csr_write_calls, "wb_csr_write never fired"
+        args = csr_write_calls[0]
+        # Signal 1: csr_num
+        assert args[0] == 0x300, (
+            f"wb_csr_write csr_num: expected 0x300, got {hex(args[0])}"
+        )
+        # Signal 2: data (the value from rs1 = p11 = 0x1234)
+        assert args[1] == 0x1234, (
+            f"wb_csr_write data: expected 0x1234, got {hex(args[1])}"
+        )
+
+
+class TestE2EPureMemViolationToCommit:
+    """Pure E2E: memory-ordering violation → iew_to_commit squash.
+
+    Gap (ADR 0028): the violation_signal → iew_to_commit wire was missing
+    from IEWCL. up_violation (@update_once) reads LQCoreCL's
+    pending_violation_commit and buffers to pending_mem_violation;
+    up_mispredict (@update_once) fires iew_to_commit with priority over
+    branch mispredicts (Spec §2.5).
+
+    This test uses one-time initial state setup (allowed by the strict
+    bar) to set up an in-flight LQ entry + pending_violation fields
+    (simulating violation_check being called by SQ with an overlapping
+    store PA), then verifies iew_to_commit fires with all 6 fields.
+
+    Flow (single tick):
+      pending_violation (initial state)
+        → LQCoreCL.up_process scans LQ, finds PA overlap
+        → sets pending_violation_commit = True
+        → IEWCL.up_violation reads it, buffers pending_mem_violation
+        → IEWCL.up_mispredict fires iew_to_commit(req)
+    """
+
+    def test_mem_violation_fires_iew_to_commit(self):
+        """Set up LQ entry[0] with PA=0x1000 (in-flight load, seqnum=5,
+        pc=0x2000) + pending_violation (store PA=0x1000, seqnum=10,
+        pc=0x3000). Tick once. Assert iew_to_commit fires with:
+        - ic_squash[0] = True
+        - ic_squash_seqnum[0] = 5 (load seqnum — squash younger than load)
+        - ic_next_pc[0] = 0x2000 (load PC — re-fetch from load onwards)
+        - ic_include_squash_inst[0] = False (keep load, squash younger)
+        - ic_mispredict_inst = [] (not a branch mispredict)
+        - ic_branch_taken[0] = False
+        """
+        dut = make_iew()
+
+        # --- One-time initial state setup (strict bar: allowed) ---
+
+        # LQ entry[0]: in-flight load (translated, not completed)
+        lq = dut.lsq.lq_core.state_lq[0]
+        lq["valid"] = True
+        lq["eff_addr_valid"] = True
+        lq["completed"] = False
+        lq["phys_addr"] = 0x1000
+        lq["size"] = 4
+        lq["seqnum"] = 5
+        lq["pc"] = 0x2000
+        lq["tid"] = 0
+        lq["fsm"] = "translated"
+
+        # Per-thread head/tail/count so up_process scan loop works
+        dut.lsq.lq_core.state_lq_head[0] = 0
+        dut.lsq.lq_core.state_lq_tail[0] = 1
+        dut.lsq.lq_core.state_lq_count[0] = 1
+
+        # pending_violation: simulates violation_check being called by SQ
+        # with a store whose PA overlaps the in-flight load.
+        # pending_violation_processed=False so @update_ff does NOT clear
+        # pending_violation before up_process (@update_once) reads it.
+        dut.lsq.lq_core.pending_violation = True
+        dut.lsq.lq_core.pending_violation_store_pa = 0x1000
+        dut.lsq.lq_core.pending_violation_store_size = 4
+        dut.lsq.lq_core.pending_violation_lq_head = 0
+        dut.lsq.lq_core.pending_violation_store_seq = 10
+        dut.lsq.lq_core.pending_violation_store_pc = 0x3000
+        dut.lsq.lq_core.pending_violation_tid = 0
+        dut.lsq.lq_core.pending_violation_processed = False
+
+        # state_violation_valid[0] must be False so up_process proceeds
+        # with the scan (sticky guard, Spec §3.7).
+        assert not dut.lsq.lq_core.state_violation_valid[0]
+
+        # --- Spy on iew_to_commit (transparent capture+forward) ---
+        commit_calls = _capture_iew_to_commit(dut)
+
+        # --- Tick once ---
+        dut.sim_tick()
+
+        # --- Assertions ---
+        assert commit_calls, (
+            "iew_to_commit never fired — violation→commit wire is broken"
+        )
+        req = commit_calls[0]
+
+        # ic_squash[0] = True
+        assert req.ic_squash[0] is True, (
+            f"ic_squash[0]: expected True, got {req.ic_squash[0]}"
+        )
+
+        # ic_squash_seqnum[0] = 5 (load seqnum)
+        assert req.ic_squash_seqnum[0] == 5, (
+            f"ic_squash_seqnum[0]: expected 5 (load seqnum), "
+            f"got {req.ic_squash_seqnum[0]}"
+        )
+
+        # ic_next_pc[0] = 0x2000 (load PC)
+        assert req.ic_next_pc[0] == 0x2000, (
+            f"ic_next_pc[0]: expected 0x2000 (load PC), "
+            f"got {hex(req.ic_next_pc[0])}"
+        )
+
+        # ic_include_squash_inst[0] = False (keep load, squash younger)
+        assert req.ic_include_squash_inst[0] is False, (
+            f"ic_include_squash_inst[0]: expected False, "
+            f"got {req.ic_include_squash_inst[0]}"
+        )
+
+        # ic_mispredict_inst = [] (not a branch mispredict)
+        assert req.ic_mispredict_inst == [], (
+            f"ic_mispredict_inst: expected [], got {req.ic_mispredict_inst}"
+        )
+
+        # ic_branch_taken[0] = False
+        assert req.ic_branch_taken[0] is False, (
+            f"ic_branch_taken[0]: expected False, "
+            f"got {req.ic_branch_taken[0]}"
+        )
+
+
+# ===========================================================================
+# Phase 3: Priority 3 gap tests (Branch cluster, Mem cluster wires,
+#          lsq_execute_resp, direct_complete, ic_squash functional)
+# ===========================================================================
+
+
+class TestE2EPureBranchClusterFUExecution:
+    """Pure E2E: BEQ with CondBranchOp → Branch cluster → ro_branch.* wires.
+
+    Gap (P3): Branch cluster wires (iq_issue_branch, ro_branch.fu_operand,
+    ro_branch.ro_inst_issued, ro_branch.rf_read) are structural-only.
+    ADR 0031 routes CondBranchOp to Branch cluster with dedicated FUs.
+
+    This test drives a real BEQ with op_class="CondBranchOp" and verifies
+    the ro_branch.ro_inst_issued and ro_branch.fu_operand CallerIfcCL wires
+    fire (transparent spy, capture+forward).
+    """
+
+    def test_beq_through_branch_cluster_wires_fire(self):
+        """Drive BEQ x10, x10, +8 with p10=7 (rs1==rs2 → taken).
+
+        op_class="CondBranchOp" routes to Branch cluster (ADR 0031).
+        Verify:
+        - ro_branch.ro_inst_issued fires (wire to WriteBack)
+        - ro_branch.fu_operand fires (wire to FUPool Branch FU)
+        - ro_branch.rf_read works (operands carry pre-loaded p10=7)
+        """
+        dut = make_iew()
+
+        # Pre-load phys reg: p10=7 (rs1==rs2==10 → branch taken)
+        dut.phys_reg_file.state_int[10] = 7
+
+        # Spy on ro_branch.ro_inst_issued (CallerIfcCL side)
+        ro_issued_calls = []
+        _orig_ro_issued = dut.ro_branch.ro_inst_issued.method
+
+        def _cap_ro_issued(*a, **kw):
+            ro_issued_calls.append(a)
+            _orig_ro_issued(*a, **kw)
+
+        dut.ro_branch.ro_inst_issued.method = _cap_ro_issued
+
+        # Spy on ro_branch.fu_operand (CallerIfcCL side)
+        fu_operand_calls = []
+        _orig_fu_operand = dut.ro_branch.fu_operand.method
+
+        def _cap_fu_operand(*a, **kw):
+            fu_operand_calls.append(a)
+            _orig_fu_operand(*a, **kw)
+
+        dut.ro_branch.fu_operand.method = _cap_fu_operand
+
+        inst = _make_beq_inst(rs1=10, rs2=10, imm=8)
+        inst.pc = 0x1000
+        inst.npc = 0x1004
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 10, 10),
+        ]
+        phys_dest = []
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="CondBranchOp",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until ro_inst_issued fires or max ticks
+        for _ in range(15):
+            if ro_issued_calls:
+                break
+            dut.sim_tick()
+
+        # Verify ro_branch.ro_inst_issued wire fired
+        assert ro_issued_calls, (
+            "ro_branch.ro_inst_issued → write_back.ro_inst_issued_branch "
+            "wire broken (never called)"
+        )
+
+        # Verify ro_branch.fu_operand wire fired
+        assert fu_operand_calls, (
+            "ro_branch.fu_operand → fu_pool.fu_operand_branch wire broken "
+            "(never called)"
+        )
+
+        # Verify ro_branch.rf_read worked: fu_operand request should carry
+        # the pre-loaded source value (7 from state_int[10])
+        fu_req = fu_operand_calls[0][0]
+        operands = list(getattr(fu_req, "operands_data", []))
+        assert 7 in operands, (
+            f"ro_branch.rf_read → phys_reg_file.read_reg_branch wire broken: "
+            f"expected 7 in operands, got {operands}"
+        )
+
+
+class TestE2EPureMemClusterWiresFunctional:
+    """Pure E2E: LW with LSU_INT_LOAD → Mem cluster → ro_mem.* wires.
+
+    Gap (P3): Mem cluster wires (ro_mem.fu_operand, ro_mem.ro_inst_issued,
+    ro_mem.rf_read) are gray-box-only. This test drives a real LW through
+    rename_to_iew and verifies the ro_mem.* CallerIfcCL wires fire
+    (transparent spy, capture+forward).
+    """
+
+    def test_lw_through_mem_cluster_wires_fire(self):
+        """Drive LW x10, 0(x11) with p11=0x1000.
+
+        op_class="LSU_INT_LOAD" routes to Mem cluster.
+        Verify:
+        - ro_mem.ro_inst_issued fires (wire to WriteBack)
+        - ro_mem.fu_operand fires (wire to FUPool Mem FU)
+        - ro_mem.rf_read works (operands carry pre-loaded p11=0x1000)
+        """
+        dut = make_iew()
+
+        # Pre-load phys reg: p11=0x1000 (base address)
+        dut.phys_reg_file.state_int[11] = 0x1000
+
+        # Spy on ro_mem.ro_inst_issued (CallerIfcCL side)
+        ro_issued_calls = []
+        _orig_ro_issued = dut.ro_mem.ro_inst_issued.method
+
+        def _cap_ro_issued(*a, **kw):
+            ro_issued_calls.append(a)
+            _orig_ro_issued(*a, **kw)
+
+        dut.ro_mem.ro_inst_issued.method = _cap_ro_issued
+
+        # Spy on ro_mem.fu_operand (CallerIfcCL side)
+        fu_operand_calls = []
+        _orig_fu_operand = dut.ro_mem.fu_operand.method
+
+        def _cap_fu_operand(*a, **kw):
+            fu_operand_calls.append(a)
+            _orig_fu_operand(*a, **kw)
+
+        dut.ro_mem.fu_operand.method = _cap_fu_operand
+
+        inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+        phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    is_load=True,
+                    mem_size=4,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until ro_inst_issued fires or max ticks
+        for _ in range(15):
+            if ro_issued_calls:
+                break
+            dut.sim_tick()
+
+        # Verify ro_mem.ro_inst_issued wire fired
+        assert ro_issued_calls, (
+            "ro_mem.ro_inst_issued → write_back.ro_inst_issued_mem "
+            "wire broken (never called)"
+        )
+
+        # Verify ro_mem.fu_operand wire fired
+        assert fu_operand_calls, (
+            "ro_mem.fu_operand → fu_pool.fu_operand_mem wire broken "
+            "(never called)"
+        )
+
+        # Verify ro_mem.rf_read worked: fu_operand request should carry
+        # the pre-loaded source value (0x1000 from state_int[11])
+        fu_req = fu_operand_calls[0][0]
+        operands = list(getattr(fu_req, "operands_data", []))
+        assert 0x1000 in operands, (
+            f"ro_mem.rf_read → phys_reg_file.read_reg_mem wire broken: "
+            f"expected 0x1000 in operands, got {operands}"
+        )
+
+
+class TestE2EPureLoadDataReturnPath:
+    """Pure E2E: LW → DTLB → D-Cache → lsq_execute_resp → WriteBack → rf_write.
+
+    Gap (P3): lsq_execute_resp internal wire (LSQ → WriteBack) carries load
+    data but is never explicitly verified. This test spies on
+    write_back.lsq_execute_resp to capture the bundle and verifies it
+    carries the load data, then confirms wb_rf_write fires with the same
+    data.
+    """
+
+    def test_load_data_flows_through_lsq_execute_resp(self):
+        """Drive LW x10, 0(x11) with p11=0x1000. Complete DTLB + D-Cache.
+
+        Assert:
+        - lsq_execute_resp fires with load data (0xCAFE)
+        - wb_rf_write fires with (dest_reg=20, data=0xCAFE)
+        """
+        dut = make_iew()
+        caps = _capture_wb_outputs(dut)
+
+        # Spy on DTLB req to get tag
+        dtlb_req_calls = []
+        _orig_dtlb = dut.lsq_dtlb_req.method
+
+        def _cap_dtlb(*a, **kw):
+            dtlb_req_calls.append(a)
+            _orig_dtlb(*a, **kw)
+
+        dut.lsq_dtlb_req.method = _cap_dtlb
+
+        # Spy on lsq_execute_resp — Pitfall 4: must spy on CallerIfcCL side
+        # (dut.lsq.lsq_execute_resp), NOT CalleeIfcCL side (WriteBack).
+        # GenDAGPass hard-copies CalleeIfcCL.method to CallerIfcCL.method at
+        # elaboration; replacing CalleeIfcCL.method post-elaboration does NOT
+        # update the CallerIfcCL's copy.
+        lsq_resp_calls = []
+        _orig_lsq_resp = dut.lsq.lsq_execute_resp.method
+
+        def _cap_lsq_resp(*a, **kw):
+            lsq_resp_calls.append(a[0] if a else kw.get("bundle"))
+            _orig_lsq_resp(*a, **kw)
+
+        dut.lsq.lsq_execute_resp.method = _cap_lsq_resp
+
+        # Pre-load base address
+        dut.phys_reg_file.state_int[11] = 0x1000
+
+        inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+        phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    is_load=True,
+                    mem_size=4,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until DTLB req fires
+        for _ in range(20):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+        assert dtlb_req_calls, "DTLB req never fired"
+        tag = dtlb_req_calls[0][0]
+
+        # Complete DTLB + VA probe
+        dut.dtlb_resp(tag, 0x1000, 0, False)
+        dut.dcache_va_probe_resp(tag, False, 0)
+
+        # Tick until D-Cache load req fires
+        dcache_load_calls = []
+        _orig_load = dut.lsq_dcache_load_pa_req.method
+
+        def _cap_load(*a, **kw):
+            dcache_load_calls.append(a)
+            _orig_load(*a, **kw)
+
+        dut.lsq_dcache_load_pa_req.method = _cap_load
+
+        for _ in range(10):
+            if dcache_load_calls:
+                break
+            dut.sim_tick()
+        assert dcache_load_calls, "D-Cache load req never fired"
+
+        # Respond to D-Cache with data=0xCAFE
+        dut.lsq_dcache_resp(tag, 0xCAFE, 0)
+
+        # Tick until lsq_execute_resp fires
+        for _ in range(10):
+            if lsq_resp_calls:
+                break
+            dut.sim_tick()
+
+        # Verify lsq_execute_resp fired
+        assert lsq_resp_calls, (
+            "lsq_execute_resp never fired — load data did not reach WriteBack"
+        )
+
+        # Verify the bundle carries load data
+        bundle = lsq_resp_calls[0]
+        # LSQExecuteRespBundle stores load data in .result field.
+        load_data = getattr(bundle, "result", None)
+        assert load_data == 0xCAFE, (
+            f"lsq_execute_resp result: expected 0xCAFE, got {hex(load_data) if load_data is not None else 'None'}"
+        )
+
+        # Tick until rf_write fires
+        for _ in range(10):
+            if caps["rf_writes"]:
+                break
+            dut.sim_tick()
+
+        # Verify rf_write fires with load data
+        assert caps["rf_writes"], (
+            "rf_write never fired — WriteBack did not process load completion"
+        )
+        rf = [(a[0], a[1]) for a in caps["rf_writes"]]
+        assert (20, 0xCAFE) in rf, (
+            f"Expected rf_write(20, 0xCAFE), got {rf}"
+        )
+
+
+class TestE2EPureDirectCompletePath:
+    """Pure E2E: LW with pre-exec fault → direct_complete → WriteBack.
+
+    Gap (P3): direct_complete wire (ro_mem → WriteBack) is structural-only.
+    direct_complete fires when fu_idx==NoNeedFU, inst.fault is not None,
+    or predicate is false (bypasses FUPool compute). This test sets
+    inst.fault=1 on a LW to trigger the short-circuit path.
+    """
+
+    def test_faulted_lw_fires_direct_complete(self):
+        """Drive LW x10, 0(x11) with inst.fault=1 (pre-exec fault).
+
+        op_class="LSU_INT_LOAD" routes to Mem cluster. ReadOperandMem
+        sees fault is not None and fires direct_complete instead of
+        fu_operand.
+
+        Assert:
+        - direct_complete fires (spy on write_back.direct_complete)
+        - wb_rob_update fires (WriteBack processed the completion)
+        """
+        dut = make_iew()
+        caps = _capture_wb_outputs(dut)
+
+        # Spy on direct_complete — Pitfall 4: must spy on CallerIfcCL side
+        # (dut.ro_mem.direct_complete), NOT CalleeIfcCL side (WriteBack).
+        direct_complete_calls = []
+        _orig_dc = dut.ro_mem.direct_complete.method
+
+        def _cap_dc(*a, **kw):
+            direct_complete_calls.append(a[0] if a else kw.get("bundle"))
+            _orig_dc(*a, **kw)
+
+        dut.ro_mem.direct_complete.method = _cap_dc
+
+        # Pre-load base address
+        dut.phys_reg_file.state_int[11] = 0x1000
+
+        inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+        # Set pre-exec fault to trigger direct_complete short-circuit
+        inst.fault = 1
+        phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    is_load=True,
+                    mem_size=4,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until direct_complete fires
+        for _ in range(15):
+            if direct_complete_calls:
+                break
+            dut.sim_tick()
+
+        # Verify direct_complete fired
+        assert direct_complete_calls, (
+            "direct_complete never fired — pre-exec fault short-circuit "
+            "wire broken"
+        )
+
+        # Verify the bundle carries fault info
+        bundle = direct_complete_calls[0]
+        assert getattr(bundle, "fault_detect", False) is True, (
+            f"direct_complete bundle fault_detect: expected True, "
+            f"got {getattr(bundle, 'fault_detect', 'MISSING')}"
+        )
+
+        # Tick until rob_update fires
+        for _ in range(10):
+            if caps["rob_updates"]:
+                break
+            dut.sim_tick()
+
+        # Verify WriteBack processed the completion
+        assert caps["rob_updates"], (
+            "rob_update never fired — WriteBack did not process "
+            "direct_complete bundle"
+        )
+
+
+class TestE2EPureIcSquashFunctional:
+    """Pure E2E: rename_to_iew(ADD) + bc_iew_squash → IQ issues squashed.
+
+    Gap (P3/G5 conversion): existing TestE2EIcSquashFunctional stubs
+    iq_issue_int/ro_mem.fu_operand and mutates state_entries (gray-box).
+    This pure E2E test drives a real ADD through rename_to_iew, then
+    calls bc_iew_squash to squash it. The IQ issues the entry with
+    squashed=True (verified via transparent spy on iq_issue_int).
+
+    Timing design: IsNonSpeculative=True blocks issue until the squash
+    boundary is set. Then scheduleNonSpec (IEW external interface) releases
+    the entry. The IQ issues it with squashed=True because seqnum > boundary.
+
+    No stubs, no internal state mutation — only transparent spying.
+    """
+
+    def test_squashed_add_issues_with_squashed_flag(self):
+        """Drive ADD x10, x10, x11 (seqnum=5, IsNonSpeculative=True).
+
+        Sequence:
+        1. rename_to_iew → ADD enters IQ with is_non_spec=True (blocks issue)
+        2. bc_iew_squash(tid=0, seqnum=4) → sets squash boundary to 4
+        3. scheduleNonSpec(5) → releases the ADD (clears is_non_spec)
+        4. IQ up_process selects the ADD, checks seqnum=5 > boundary=4,
+           issues with squashed=True
+
+        Spy on iq_issue_int to capture the IQIssueReq and verify
+        squashed=True.
+        """
+        dut = make_iew()
+
+        # Spy on iq_issue_int (CallerIfcCL side)
+        issue_calls = []
+        _orig_issue = dut.iq.iq_issue_int.method
+
+        def _cap_issue(*a, **kw):
+            issue_calls.append(a[0] if a else kw.get("req"))
+            _orig_issue(*a, **kw)
+
+        dut.iq.iq_issue_int.method = _cap_issue
+
+        # Pre-load phys regs: p10=1, p11=2
+        dut.phys_reg_file.state_int[10] = 1
+        dut.phys_reg_file.state_int[11] = 2
+
+        inst = _make_add_inst()
+        inst.pc = 0x1000
+        inst.npc = 0x1004
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 11, 11),
+        ]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=5,
+                    tid=0,
+                    op_class="IntAluOp",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    IsNonSpeculative=True,  # block issue until released
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick to insert ADD into IQ (2 ticks: dispatch → pending_insert →
+        # up_commit applies insert to state_entries).
+        dut.sim_tick()
+        dut.sim_tick()
+
+        # Squash with boundary=4 (entries with seqnum > 4 are squashed).
+        # ADD has seqnum=5 > 4, so it will be squashed at issue time.
+        dut.bc_iew_squash(tid=0, seqnum=4)
+        # Tick to propagate squash: up_control → ic_squash_iq →
+        # pending_squash → up_commit → state_squash_boundary.
+        dut.sim_tick()
+        dut.sim_tick()
+
+        # Release the non-speculative entry. The IQ now selects it for
+        # issue. Since seqnum=5 > boundary=4, it's issued with squashed=True.
+        dut.scheduleNonSpec(5)
+
+        # Tick until iq_issue fires or max ticks
+        for _ in range(15):
+            if issue_calls:
+                break
+            dut.sim_tick()
+
+        # Verify iq_issue_int fired
+        assert issue_calls, (
+            "iq_issue_int never fired — ADD was not selected for issue"
+        )
+
+        # Verify the issue request has squashed=True
+        issue_req = issue_calls[0]
+        squashed = getattr(issue_req, "squashed", None)
+        assert squashed is True, (
+            f"iq_issue_int squashed flag: expected True, "
+            f"got {squashed}"
+        )
+
+
+class TestE2EPureFenceExecution:
+    """Pure E2E: fence_complete clears LQ/SQ fence entries + nonSpecInstReady.
+
+    Gap (P5): existing TestE2EPureFencePassThrough only verifies the
+    fence_complete alias and pending state. It does NOT verify that
+    fence_complete actually CLEARS fence entries (sets completed=True) in
+    LQ/SQ. This test sets up fence entries (one-time initial state) and
+    verifies the full clearing datapath:
+      fence_complete(seqnum) → up_process scans LQ/SQ → completed=True
+
+    Also verifies nonSpecInstReady clears non_spec on the SQ fence entry,
+    testing the combined FENCE release flow.
+    """
+
+    def test_fence_complete_clears_lq_sq_fence_entries(self):
+        """Set up LQ[0] as fence_load + SQ[0] as fence_store (seqnum=42).
+
+        Call nonSpecInstReady(42) → SQ non_spec cleared.
+        Call fence_complete(42) → LQ/SQ completed=True.
+
+        Assert:
+        - SQ[0] non_spec=False after nonSpecInstReady
+        - LQ[0] completed=True after fence_complete
+        - SQ[0] completed=True after fence_complete
+        """
+        dut = make_iew()
+
+        # One-time initial state setup: LQ[0] as fence_load entry
+        lq = dut.lsq.lq_core.state_lq[0]
+        lq["valid"] = True
+        lq["seqnum"] = 42
+        lq["tid"] = 0
+        lq["is_fence_load"] = True
+        lq["completed"] = False
+        dut.lsq.lq_core.state_lq_head[0] = 0
+        dut.lsq.lq_core.state_lq_tail[0] = 1
+        dut.lsq.lq_core.state_lq_count[0] = 1
+
+        # SQ[0] as fence_store entry with non_spec=True
+        sq = dut.lsq.sq_store.state_sq[0]
+        sq["valid"] = True
+        sq["seqnum"] = 42
+        sq["tid"] = 0
+        sq["is_fence_store"] = True
+        sq["non_spec"] = True
+        sq["completed"] = False
+        dut.lsq.sq_store.state_store_head[0] = 0
+        dut.lsq.sq_store.state_store_tail[0] = 1
+
+        # Step 1: Call nonSpecInstReady to clear non_spec on SQ entry
+        dut.nonSpecInstReady(42)
+        dut.sim_tick()
+
+        assert not dut.lsq.sq_store.state_sq[0]["non_spec"], (
+            "SQ[0] non_spec should be False after nonSpecInstReady(42)"
+        )
+
+        # Step 2: Call fence_complete to clear fence entries (completed=True)
+        dut.fence_complete(42)
+        dut.sim_tick()
+
+        assert dut.lsq.lq_core.state_lq[0]["completed"], (
+            "LQ[0] completed should be True after fence_complete(42) — "
+            "fence_load entry not cleared"
+        )
+        assert dut.lsq.sq_store.state_sq[0]["completed"], (
+            "SQ[0] completed should be True after fence_complete(42) — "
+            "fence_store entry not cleared"
+        )
+
+
+class TestE2EPureSplitLoadPath:
+    """Pure E2E: LW crossing 4KB page boundary → two dcache_load_pa_req fires.
+
+    Gap (P5): split/unaligned access path (ADR 0005) is never driven E2E.
+    A split load issues TWO DTLB translate_reqs (frag0 + frag1 with
+    different tags), and after both translations complete, issues TWO
+    dcache_load_pa_req calls (one per fragment).
+
+    This test drives LW x10, 0(x11) with p11=0xFFD (vaddr=0xFFD, size=4).
+    page_offset=0xFFD, is_split=(0xFFD+4)>0x1000=True. The LSQ issues
+    two DTLB reqs and two D-Cache reqs.
+    """
+
+    def test_split_load_issues_two_dcache_reqs(self):
+        """Drive LW at vaddr=0xFFD (crosses 4KB boundary).
+
+        Assert: two dcache_load_pa_req calls fire with different PAs
+        (frag0_pa=0xFFD, frag1_pa=0x1000) and different tags
+        (frag0 tag=0, frag1 tag=(1<<N)|0=32).
+        """
+        dut = make_iew()
+
+        # Capture DTLB reqs
+        dtlb_req_calls = []
+        _orig_dtlb = dut.lsq_dtlb_req.method
+
+        def _cap_dtlb(*a, **kw):
+            dtlb_req_calls.append(a)
+            _orig_dtlb(*a, **kw)
+
+        dut.lsq_dtlb_req.method = _cap_dtlb
+
+        # Capture dcache_load_pa_req calls
+        dcache_load_calls = []
+        _orig_load = dut.lsq_dcache_load_pa_req.method
+
+        def _cap_load(*a, **kw):
+            dcache_load_calls.append(a)
+            _orig_load(*a, **kw)
+
+        dut.lsq_dcache_load_pa_req.method = _cap_load
+
+        # Pre-load base address: p11 = 0xFFD (crosses 4KB boundary)
+        dut.phys_reg_file.state_int[11] = 0xFFD
+
+        inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+        phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    is_load=True,
+                    mem_size=4,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until both DTLB reqs fire (frag0 + frag1)
+        for _ in range(20):
+            if len(dtlb_req_calls) >= 2:
+                break
+            dut.sim_tick()
+
+        assert len(dtlb_req_calls) >= 2, (
+            f"Expected 2 DTLB reqs for split load, got {len(dtlb_req_calls)}"
+        )
+
+        # Extract tags and respond to each DTLB req + VA probe
+        # Note: must interleave with sim_tick() — single pending slot
+        tags = [dtlb_req_calls[0][0], dtlb_req_calls[1][0]]
+        paddrs = [0xFFD, 0x1000]  # frag0 PA, frag1 PA
+
+        for i in range(2):
+            tag = tags[i]
+            paddr = paddrs[i]
+            dut.dtlb_resp(tag, paddr, 0, False)
+            dut.sim_tick()
+            dut.dcache_va_probe_resp(tag, False, 0)
+            dut.sim_tick()
+
+        # Tick until both dcache_load_pa_req calls fire
+        for _ in range(20):
+            if len(dcache_load_calls) >= 2:
+                break
+            dut.sim_tick()
+
+        assert len(dcache_load_calls) >= 2, (
+            f"Expected 2 dcache_load_pa_req for split load, "
+            f"got {len(dcache_load_calls)}"
+        )
+
+        # Verify the two calls have different PAs and tags
+        # dcache_load_pa_req signature: (phys_addr, size, seqnum, tag)
+        call0 = dcache_load_calls[0]
+        call1 = dcache_load_calls[1]
+
+        # frag0: PA=0xFFD, tag=0 (lq_idx)
+        # frag1: PA=0x1000, tag=(1<<N)|0 = 32 (N=5 for LQSize=32)
+        assert call0[0] == 0xFFD, (
+            f"frag0 PA: expected 0xFFD, got {hex(call0[0])}"
+        )
+        assert call1[0] == 0x1000, (
+            f"frag1 PA: expected 0x1000, got {hex(call1[0])}"
+        )
+        assert call0[3] != call1[3], (
+            f"frag0 and frag1 tags should differ: "
+            f"frag0={call0[3]}, frag1={call1[3]}"
+        )
+
+
+class TestE2EPureTLBMissDefer:
+    """Pure E2E: DTLB miss → load deferred → DTLB re-translation → D-Cache req.
+
+    Gap (P5): DTLB miss defer path (ADR 0015, spec §3.4) is never driven E2E.
+    On DTLB miss, the speculative L1 probe is cancelled (l1_cancelled=True)
+    and the load stays in-flight (no dcache_load_pa_req fires). When the DTLB
+    re-translation completes (miss=False), translate_result fires with
+    l1_hit=False and the parent re-issues via dcache_load_pa_req.
+
+    This test drives LW x10, 0(x11) with p11=0x1000. The first DTLB resp
+    carries miss=True; the load must NOT trigger dcache_load_pa_req yet.
+    The second DTLB resp carries miss=False with paddr=0x1000; the load
+    then triggers dcache_load_pa_req with PA=0x1000.
+    """
+
+    def test_dtlb_miss_defers_load_then_reissue(self):
+        """Drive LW, DTLB miss first, then DTLB hit.
+
+        Assert:
+        - After DTLB miss, dcache_load_pa_req does NOT fire (load deferred)
+        - After DTLB re-translation (miss=False), dcache_load_pa_req fires
+          with PA=0x1000
+        """
+        dut = make_iew()
+
+        # Spy on DTLB req to capture tag
+        dtlb_req_calls = []
+        _orig_dtlb = dut.lsq_dtlb_req.method
+
+        def _cap_dtlb(*a, **kw):
+            dtlb_req_calls.append(a)
+            _orig_dtlb(*a, **kw)
+
+        dut.lsq_dtlb_req.method = _cap_dtlb
+
+        # Spy on dcache_load_pa_req
+        dcache_load_calls = []
+        _orig_load = dut.lsq_dcache_load_pa_req.method
+
+        def _cap_load(*a, **kw):
+            dcache_load_calls.append(a)
+            _orig_load(*a, **kw)
+
+        dut.lsq_dcache_load_pa_req.method = _cap_load
+
+        # Pre-load base address
+        dut.phys_reg_file.state_int[11] = 0x1000
+
+        inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+        phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    is_load=True,
+                    mem_size=4,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until DTLB req fires
+        for _ in range(20):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+        assert dtlb_req_calls, "DTLB req never fired"
+        tag = dtlb_req_calls[0][0]
+
+        # --- Phase 1: DTLB miss ---
+        # Respond with miss=True — L1 probe is cancelled, load deferred
+        dut.dtlb_resp(tag, 0, 0, True)  # tag, paddr=0, fault=0, miss=True
+
+        # Tick a few cycles to let the miss be processed
+        for _ in range(5):
+            dut.sim_tick()
+
+        # Assert: dcache_load_pa_req must NOT have fired (load is deferred)
+        assert not dcache_load_calls, (
+            f"dcache_load_pa_req fired during DTLB miss — load should be "
+            f"deferred. Got {len(dcache_load_calls)} calls."
+        )
+
+        # Respond to the (cancelled) L1 probe — must be ignored
+        dut.dcache_va_probe_resp(tag, False, 0)
+        dut.sim_tick()
+
+        # Still no dcache_load_pa_req (L1 resp ignored due to l1_cancelled)
+        assert not dcache_load_calls, (
+            f"dcache_load_pa_req fired after ignored L1 resp — load should "
+            f"still be deferred. Got {len(dcache_load_calls)} calls."
+        )
+
+        # --- Phase 2: DTLB re-translation completes (miss=False) ---
+        dut.dtlb_resp(tag, 0x1000, 0, False)  # tag, paddr=0x1000, fault=0, miss=False
+
+        # Tick until dcache_load_pa_req fires
+        for _ in range(20):
+            if dcache_load_calls:
+                break
+            dut.sim_tick()
+
+        assert dcache_load_calls, (
+            "dcache_load_pa_req never fired after DTLB re-translation — "
+            "load should be re-issued"
+        )
+
+        # Verify the PA is correct
+        # dcache_load_pa_req signature: (phys_addr, size, seqnum, tag)
+        call = dcache_load_calls[0]
+        assert call[0] == 0x1000, (
+            f"dcache_load_pa_req PA: expected 0x1000, got {hex(call[0])}"
+        )
+
+
+class TestE2EPureSCPath:
+    """Pure E2E: LR → reservation set → SC → commit_stores → dcache_store_pa_req.
+
+    Gap (P5): SC (Store-Conditional) path (Spec §3.9) is never driven E2E.
+    LR (Load-Reserved) sets a per-thread reservation on completion. SC checks
+    the reservation at writeback time; if valid, it proceeds with the normal
+    D-Cache writeback path (dcache_store_pa_req fires). If invalid, SC
+    fast-completes without writing.
+
+    This test drives LR x10, 0(x11) with p11=0x2000, completes the load,
+    verifies reservation is set, then drives SC x10, 0(x11), completes the
+    store execution, calls commit_stores, and verifies dcache_store_pa_req
+    fires (SC succeeded because reservation was valid).
+    """
+
+    def test_lr_then_sc_succeeds_with_reservation(self):
+        """Drive LR then SC. SC should succeed (dcache_store_pa_req fires).
+
+        Assert:
+        - After LR completes, state_reservation_valid[0]==True
+        - After SC + commit_stores, dcache_store_pa_req fires
+        """
+        dut = make_iew()
+
+        # --- Spy on dcache_store_pa_req ---
+        store_req_calls = []
+        _orig_store = dut.lsq_dcache_store_pa_req.method
+
+        def _cap_store(*a, **kw):
+            store_req_calls.append(a)
+            _orig_store(*a, **kw)
+
+        dut.lsq_dcache_store_pa_req.method = _cap_store
+
+        # --- Phase 1: Drive LR (Load-Reserved) ---
+        # Pre-load base address
+        dut.phys_reg_file.state_int[11] = 0x2000
+
+        lr_inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+        lr_phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        lr_phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        lr_dict = _make_inst_dict(
+            seqnum=1,
+            tid=0,
+            op_class="LSU_INT_LOAD",
+            phys_src=lr_phys_src,
+            phys_dest=lr_phys_dest,
+            inst=lr_inst,
+            is_load=True,
+            mem_size=4,
+        )
+        lr_dict["IsLR"] = True  # Set LR flag
+        dut.rename_to_iew(_make_rename_req([lr_dict]))
+
+        # Spy on DTLB req to capture tag
+        dtlb_req_calls = []
+        _orig_dtlb = dut.lsq_dtlb_req.method
+
+        def _cap_dtlb(*a, **kw):
+            dtlb_req_calls.append(a)
+            _orig_dtlb(*a, **kw)
+
+        dut.lsq_dtlb_req.method = _cap_dtlb
+
+        # Tick until DTLB req fires for LR
+        for _ in range(20):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+        assert dtlb_req_calls, "DTLB req never fired for LR"
+        lr_tag = dtlb_req_calls[0][0]
+
+        # Complete DTLB + VA probe for LR
+        dut.dtlb_resp(lr_tag, 0x2000, 0, False)
+        dut.dcache_va_probe_resp(lr_tag, False, 0)
+
+        # Spy on dcache_load_pa_req
+        dcache_load_calls = []
+        _orig_load = dut.lsq_dcache_load_pa_req.method
+
+        def _cap_load(*a, **kw):
+            dcache_load_calls.append(a)
+            _orig_load(*a, **kw)
+
+        dut.lsq_dcache_load_pa_req.method = _cap_load
+
+        # Tick until dcache_load_pa_req fires
+        for _ in range(10):
+            if dcache_load_calls:
+                break
+            dut.sim_tick()
+        assert dcache_load_calls, "dcache_load_pa_req never fired for LR"
+
+        # Respond to D-Cache with data=0xCAFE
+        dut.lsq_dcache_resp(lr_tag, 0xCAFE, 0)
+
+        # Tick until LR completes and sets reservation
+        for _ in range(10):
+            dut.sim_tick()
+            if dut.lsq.sq_store.state_reservation_valid[0]:
+                break
+
+        assert dut.lsq.sq_store.state_reservation_valid[0], (
+            "LR did not set reservation — state_reservation_valid[0] is False"
+        )
+
+        # --- Phase 2: Drive SC (Store-Conditional) ---
+        # Pre-load store data: p10=0xDEAD
+        dut.phys_reg_file.state_int[10] = 0xDEAD
+
+        sc_inst = _make_sw_inst(rs2=10, rs1=11, imm=0)
+        sc_phys_src = [
+            PhysRegId(REG_CLASS_INT, 11, 11),
+            PhysRegId(REG_CLASS_INT, 10, 10),
+        ]
+        sc_dict = _make_inst_dict(
+            seqnum=2,
+            tid=0,
+            op_class="LSU_INT_STORE",
+            phys_src=sc_phys_src,
+            phys_dest=[],
+            inst=sc_inst,
+            is_store=True,
+            mem_size=4,
+        )
+        sc_dict["IsSC"] = True  # Set SC flag
+        dut.rename_to_iew(_make_rename_req([sc_dict]))
+
+        # Clear DTLB req spy for SC
+        dtlb_req_calls.clear()
+
+        # SQ tag for SC at idx=0: [is_sq:1][is_frag1:1][idx:N]
+        cfg_tag_n = dut.lsq.cfg_tag_n
+        sc_sq_tag = (1 << (cfg_tag_n + 1)) | 0
+
+        # Tick until DTLB req fires for SC (STA path)
+        for _ in range(20):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+        assert dtlb_req_calls, "DTLB req never fired for SC"
+        assert dtlb_req_calls[0][0] == sc_sq_tag, (
+            f"SC DTLB req tag: expected {sc_sq_tag}, got {dtlb_req_calls[0][0]}"
+        )
+
+        # Complete DTLB + VA probe for SC
+        dut.dtlb_resp(sc_sq_tag, 0x2000, 0, False)
+        dut.dcache_va_probe_resp(sc_sq_tag, False, 0)
+
+        # Tick until SC store reaches fsm='executed'
+        for _ in range(10):
+            dut.sim_tick()
+            sq_entry = dut.lsq.sq_store.state_sq[0]
+            if sq_entry.get("fsm") == "executed":
+                break
+
+        assert dut.lsq.sq_store.state_sq[0]["fsm"] == "executed", (
+            f"SC store fsm never reached 'executed': "
+            f"{dut.lsq.sq_store.state_sq[0]['fsm']}"
+        )
+
+        # Commit the SC store: commit_stores sets canWB=True
+        dut.commit_stores(tid=0, youngest_seqnum=2)
+
+        # Tick for commit_stores → canWB=True → writeback → dcache_store_pa_req
+        for _ in range(10):
+            if store_req_calls:
+                break
+            dut.sim_tick()
+
+        assert store_req_calls, (
+            "dcache_store_pa_req never fired — SC did not succeed "
+            "(reservation check may have failed)"
+        )
+
+        # Verify the store PA
+        args = store_req_calls[0]
+        assert args[0] == 0x2000, (
+            f"dcache_store_pa_req PA: expected 0x2000, got {hex(args[0])}"
         )

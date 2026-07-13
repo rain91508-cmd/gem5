@@ -997,14 +997,23 @@ class TestCSRWrite:
         assert hasattr(dut, "wb_csr_write")
 
     def test_csr_write_called_when_csr_write_valid_true(self):
-        """csr_write_valid=True → wb_csr_write(num, data) called."""
+        """csr_write_valid=True → wb_csr_write(num, new_csr_val) called.
+
+        ADR 0028 fix (2026-07-13): wb_csr_write data is wbinfo.new_csr_val
+        (NEW CSR value = rs1), NOT result_data[0].data (which is the OLD
+        CSR value for rd). result_data[0] still carries the OLD CSR value
+        for the rd PhysReg write.
+        """
         dut = make_write_back()
         csr_calls = []
         dut.wb_csr_write.method = lambda *args: csr_calls.append(args)
 
-        w = WBInfo(dest_phys_reg=[7, 0], csr_num=0x305, csr_write_valid=True)
+        w = WBInfo(dest_phys_reg=[7, 0], csr_num=0x305, csr_write_valid=True,
+                   new_csr_val=0xCAFE)
         bundle = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=1, wbinfo=w)
-        bundle.result_data[0] = FUDestResult(valid=True, data=0xCAFE)
+        # result_data[0] is the OLD CSR value (goes to rd=7), distinct from
+        # new_csr_val (0xCAFE) which goes to the CSR itself.
+        bundle.result_data[0] = FUDestResult(valid=True, data=0xBEEF)
         dut.fu_complete(bundle)
         dut.sim_tick()
 

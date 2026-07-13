@@ -273,9 +273,13 @@ class WriteBackCL(Component):
                                     phys_reg, bundle.result_data[d].data)
                                 port_alloc[cls] += 1
                     if bundle.wbinfo.csr_write_valid:
+                        # Use new_csr_val (NEW CSR value = rs1) from WBInfo,
+                        # NOT result_data[0].data (OLD CSR value for rd).
+                        # FUPool populates wbinfo.new_csr_val from
+                        # ExtractedResult.new_csr_val after CSR compute.
                         s.wb_csr_write(
                             bundle.wbinfo.csr_num,
-                            bundle.result_data[0].data,
+                            bundle.wbinfo.new_csr_val,
                         )
                     if bundle.branch_mispredict:
                         # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL

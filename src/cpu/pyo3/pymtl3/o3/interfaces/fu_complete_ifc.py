@@ -71,6 +71,13 @@ class WBInfo:
         flags:           instruction flags (is_atomic, is_store, etc.)
         csr_num:         CSR address (valid when csr_write_valid=True)
         csr_write_valid: True if this instruction writes a CSR
+        new_csr_val:     new value to write to the CSR (populated by FUPool
+                         after compute from ExtractedResult.new_csr_val).
+                         WriteBack fires wb_csr_write(csr_num, new_csr_val).
+                         NOTE: this is distinct from result_data[0].data,
+                         which holds the OLD CSR value for the rd register
+                         write (CSR semantics: rd = old CSR value,
+                         CSR[csr_num] = rs1/computed new value).
     """
     dest_phys_reg: List[int] = field(
         default_factory=lambda: [0, 0]  # MaxDestRegs
@@ -78,6 +85,7 @@ class WBInfo:
     flags: int = 0
     csr_num: int = 0
     csr_write_valid: bool = False
+    new_csr_val: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -85,6 +93,7 @@ class WBInfo:
             "flags": int(self.flags),
             "csr_num": int(self.csr_num),
             "csr_write_valid": bool(self.csr_write_valid),
+            "new_csr_val": int(self.new_csr_val),
         }
 
     @classmethod
@@ -94,6 +103,7 @@ class WBInfo:
             flags=d.get("flags", 0),
             csr_num=d.get("csr_num", 0),
             csr_write_valid=d.get("csr_write_valid", False),
+            new_csr_val=d.get("new_csr_val", 0),
         )
 
 

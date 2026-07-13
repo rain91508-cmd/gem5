@@ -488,6 +488,10 @@ class FUPoolCL(Component):
                         bundle.fault_type = extracted.fault_type
                         bundle.branch_taken = extracted.branch_taken
                         bundle.actual_target = extracted.actual_target
+                        # Propagate new_csr_val to WBInfo so WriteBack fires
+                        # wb_csr_write(csr_num, new_csr_val) with the NEW CSR
+                        # value (rs1), NOT the OLD CSR value (result_data[0]).
+                        bundle.wbinfo.new_csr_val = extracted.new_csr_val
 
                         # Compute branch_mispredict (grilling decision)
                         # FUPool compares actual vs. predicted target

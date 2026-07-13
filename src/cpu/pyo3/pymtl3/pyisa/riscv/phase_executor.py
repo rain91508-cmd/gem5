@@ -1004,8 +1004,13 @@ def _extract_jump_cjr(result):
     )
 
 def _extract_csr(result):
+    # new_csr_val is the value to write to the CSR (rs1 for CSRRW, computed
+    # for CSRRS/CSRRC). result_0 is the OLD CSR value for rd. WriteBack must
+    # fire wb_csr_write(csr_num, new_csr_val), NOT use result_data[0] (which
+    # is the old CSR value for the rd register write).
     return ExtractedResult(
         dest_vals=[result.result_0],
+        new_csr_val=result.new_csr_val,
         fault_detect=result.fault_detect,
         fault_type=result.fault_type,
     )

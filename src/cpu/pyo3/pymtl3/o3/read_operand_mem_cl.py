@@ -28,9 +28,13 @@ class ReadOperandMemCL(ReadOperandBaseCL):
             if req.uop_type == MemUopType.STD:
                 # STD: send store data to LSQ directly via G5 callable.
                 # execute_store_data signature: (sq_idx, data, tid, inst_list_idx=0)
+                # Store data is rs2 (last source register for stores).
+                # Both int stores (SW: [rs1=base, rs2=data]) and float
+                # stores (FSW: [rs1=base, rs2=float_data]) have rs2 as
+                # the last operand. Use operands[-1] for correctness.
                 if s._cfg_lsq_execute_store_data is not None:
                     tid = req.inst.tid if req.inst else 0
-                    data = operands[0] if operands else 0
+                    data = operands[-1] if operands else 0
                     s._cfg_lsq_execute_store_data(
                         req.sq_idx, data, tid, 0,
                     )
