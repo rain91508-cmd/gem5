@@ -630,6 +630,12 @@ class InstObjParams:
                 self.op_class = "SimdAddOp"
             elif "IsMatrix" in self.flags:
                 self.op_class = "MatrixOp"
+            elif "IsBranch" in self.flags:
+                # ADR 0031: Conditional branches get their own opClass
+                self.op_class = "CondBranchOp"
+            elif "IsJump" in self.flags:
+                # ADR 0031: Direct/indirect jumps get their own opClass
+                self.op_class = "DirectBranchOp"
             else:
                 self.op_class = "IntAluOp"
 
@@ -690,6 +696,9 @@ class InstObjParams:
             # Vector instruction transformation: replace xc.* calls with
             # VecBits get/set and operand references for pure compute()
             if self.category and self.category.startswith('VEC_'):
+                # Dedent first so _transform_vector_code appends match indent
+                import textwrap as _tw
+                phased_code = _tw.dedent(phased_code)
                 phased_code = _transform_vector_code(phased_code, self.category)
                 # Set phased_post_code to return _result (set by transformed code)
                 self.phased_post_code = '\n        return _result\n'

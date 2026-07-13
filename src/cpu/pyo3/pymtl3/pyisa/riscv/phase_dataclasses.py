@@ -234,7 +234,7 @@ class JumpCmJaltOperands:
 # --- CSR ---
 @dataclass
 class CsrOperands:
-    src_val: int = 0
+    src_val_0: int = 0
     csr_val: int = 0
     csr_num: int = 0
 

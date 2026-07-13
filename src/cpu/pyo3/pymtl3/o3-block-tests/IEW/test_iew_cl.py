@@ -1839,22 +1839,11 @@ class TestE2EIcSquashFunctional:
 
 
 class TestBranchClusterWiring:
-    """Document that the branch cluster wires are connected but intentionally
-    have 0 FUs (branches use the Int cluster per params.py FU_Branch config).
+    """ADR 0031: Branch cluster has dedicated FUs for branch/jump instructions.
 
-    Gap: branch cluster 4 wires are completely uncovered. This test
-    documents that:
-    1. The wires ARE connected (//= wiring exists in iew_cl.py)
-    2. FU_Branch has 0 FUs by design (branches route to Int cluster)
-    3. No instruction flows through the branch cluster
-
-    params.py FU_Branch = [("BranchFU", [OpClass_IntAlu], 1, True, 0)]
-    — count=0 means 0 BranchFU instances. NumFUs_Branch = 0. The pyisa
-    decoder emits IntAluOp for branch/jump instructions, so
-    get_cluster_for_opclass() maps them to Cluster_Int (params.py
-    line 314-322). The Int cluster has 4 IntALUs that execute branches.
-    The Branch cluster wiring exists for spec completeness but never
-    carries instructions.
+    The branch cluster wires are connected and the cluster has 2 BranchFUs.
+    The pyisa decoder emits CondBranchOp for BEQ/BNE/etc and DirectBranchOp
+    for JAL/JALR/etc, so get_cluster_for_opclass() maps them to Cluster_Branch.
     """
 
     def test_branch_cluster_wires_are_connected(self):
@@ -1891,28 +1880,23 @@ class TestBranchClusterWiring:
             dut.phys_reg_file.read_reg_branch is not None
         ), "ro_branch.rf_read //= phys_reg_file.read_reg_branch not wired"
 
-    def test_branch_cluster_has_zero_fus_by_design(self):
-        """Document that FU_Branch has 0 FUs — branches use Int cluster.
+    def test_branch_cluster_has_dedicated_fus(self):
+        """ADR 0031: FU_Branch has 2 FUs for branch/jump instructions.
 
-        params.py FU_Branch = [("BranchFU", [OpClass_IntAlu], 1, True, 0)]
-        — count=0 means 0 BranchFU instances. NumFUs_Branch = 0.
-
-        The pyisa decoder emits IntAluOp for branch/jump instructions, so
-        get_cluster_for_opclass() maps them to Cluster_Int (params.py
-        line 314-322). The Int cluster has 4 IntALUs that execute branches.
-        The Branch cluster wiring exists for spec completeness but never
-        carries instructions.
+        The pyisa decoder emits CondBranchOp for BEQ/BNE/etc and
+        DirectBranchOp for JAL/JALR/etc. IntAluOp also supported for
+        SYSTEM_PRIV instructions (SRET/ECALL).
         """
-        # FU_Branch config: count=0 → 0 BranchFU instances
-        assert P.NumFUs_Branch == 0, (
-            f"Expected 0 branch FUs (branches use Int cluster), "
+        # FU_Branch config: count=2 -> 2 BranchFU instances
+        assert P.NumFUs_Branch == 2, (
+            f"Expected 2 branch FUs (ADR 0031), "
             f"got {P.NumFUs_Branch}"
         )
 
-        # Verify IEW's FUPool has 0 branch FUs configured
+        # Verify IEW's FUPool has 2 branch FUs configured
         dut = make_iew()
-        assert dut.fu_pool.cfg_num_fus_branch == 0, (
-            f"FUPool branch FU count: expected 0, got "
+        assert dut.fu_pool.cfg_num_fus_branch == 2, (
+            f"FUPool branch FU count: expected 2, got "
             f"{dut.fu_pool.cfg_num_fus_branch}"
         )
 
@@ -3164,4 +3148,361 @@ class TestE2EPureSquashEffect:
         rf_writes_flat = [a[0] for a in caps["rf_writes"]]
         assert 20 not in rf_writes_flat, (
             f"Squashed ADD produced rf_write for dest 20: {caps['rf_writes']}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Pure E2E tests: LSQ load/store/CSR/fence/SRET paths (Grilling 2026-07-12)
+#
+# These tests exercise the full rename_to_iew -> ... -> external output path
+# without gray-box injection. ADR 0030 (FUPool->LSQ direct eff_addr) and
+# ADR 0031 (Branch cluster) are exercised.
+# ---------------------------------------------------------------------------
+
+
+class TestE2EPureLSQLoadPath:
+    """Pure E2E: LW through FUPool(AddressCalcFU) -> LSQ.execute_load -> DTLB.
+
+    ADR 0030: FUPool fires fu_complete_lsq_load for LDA uops, wired to
+    LSQ.execute_load. No gray-box injection of execute_load.
+
+    Flow:
+      rename_to_iew(LW) -> Dispatch -> MemIQ(LDA) + LSQ(insert_load) ->
+      ReadOperandMem -> FUPool(AddressCalcFU) computes eff_addr=0x1000 ->
+      fu_complete_lsq_load -> LSQ.execute_load -> DTLB translate_req ->
+      lsq_dtlb_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
+    """
+
+    def test_lw_load_path_fires_dtlb_req(self):
+        """Drive LW x10, 0(x11) with p11=0x1000.
+
+        Assert lsq_dtlb_req fires with tag=0, vaddr=0x1000, tid=0,
+        is_load=True.
+        """
+        dut = make_iew()
+
+        # Spy on lsq_dtlb_req (already mocked to no-op by conftest)
+        dtlb_req_calls = []
+        _orig_dtlb = dut.lsq_dtlb_req.method
+
+        def _cap_dtlb(*a, **kw):
+            dtlb_req_calls.append(a)
+            _orig_dtlb(*a, **kw)
+
+        dut.lsq_dtlb_req.method = _cap_dtlb
+
+        # Pre-load base address: p11 = 0x1000
+        dut.phys_reg_file.state_int[11] = 0x1000
+
+        inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+        inst.pc = 0x1000
+        inst.npc = 0x1004
+        phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    is_load=True,
+                    mem_size=4,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until DTLB req fires (up to 15 ticks)
+        for _ in range(15):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+
+        assert dtlb_req_calls, (
+            "lsq_dtlb_req never fired - LW load did not reach LSQ execute"
+        )
+        args = dtlb_req_calls[0]
+        assert args[0] == 0, (
+            f"dtlb_req tag: expected 0, got {args[0]}"
+        )
+        assert args[1] == 0x1000, (
+            f"dtlb_req vaddr: expected 0x1000, got {hex(args[1])}"
+        )
+        assert args[2] == 0, (
+            f"dtlb_req tid: expected 0, got {args[2]}"
+        )
+        assert args[3] is True, (
+            f"dtlb_req is_load: expected True, got {args[3]}"
+        )
+
+
+class TestE2EPureLSQStorePath:
+    """Pure E2E: SW through FUPool(AddressCalcFU) -> LSQ.execute_store_addr.
+
+    ADR 0030: FUPool fires fu_complete_lsq_store for STA uops, wired to
+    LSQ.execute_store_addr. STD routes via ReadOperandMem._route_handoff
+    to LSQ.execute_store_data. No gray-box injection.
+
+    Flow:
+      rename_to_iew(SW) -> Dispatch -> MemIQ(STA+STD) + LSQ(insert_store) ->
+      ReadOperandMem(STA) -> FUPool computes eff_addr=0x2000 ->
+      fu_complete_lsq_store -> LSQ.execute_store_addr -> DTLB translate_req ->
+      lsq_dtlb_req(vaddr=0x2000)
+    """
+
+    def test_sw_store_path_fires_dtlb_req(self):
+        """Drive SW x10, 0(x11) with p11=0x2000, p10=0xDEAD.
+
+        Assert lsq_dtlb_req fires with vaddr=0x2000.
+        """
+        dut = make_iew()
+
+        # Spy on lsq_dtlb_req (already mocked to no-op by conftest)
+        dtlb_req_calls = []
+        _orig_dtlb = dut.lsq_dtlb_req.method
+
+        def _cap_dtlb(*a, **kw):
+            dtlb_req_calls.append(a)
+            _orig_dtlb(*a, **kw)
+
+        dut.lsq_dtlb_req.method = _cap_dtlb
+
+        # Pre-load: p11=0x2000 (base addr), p10=0xDEAD (store data)
+        dut.phys_reg_file.state_int[11] = 0x2000
+        dut.phys_reg_file.state_int[10] = 0xDEAD
+
+        inst = _make_sw_inst(rs2=10, rs1=11, imm=0)
+        inst.pc = 0x1000
+        inst.npc = 0x1004
+        # SW srcRegSpecs = ['RS1', 'RS2']: RS1=base(x11), RS2=data(x10).
+        # phys_src[0] must be base addr reg, phys_src[1] must be store data reg.
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 11, 11),  # RS1: base address
+            PhysRegId(REG_CLASS_INT, 10, 10),  # RS2: store data
+        ]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=2,
+                    tid=0,
+                    op_class="LSU_INT_STORE",
+                    phys_src=phys_src,
+                    phys_dest=[],
+                    inst=inst,
+                    is_store=True,
+                    mem_size=4,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until DTLB req fires (up to 15 ticks)
+        for _ in range(15):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+
+        assert dtlb_req_calls, (
+            "lsq_dtlb_req never fired - SW store did not reach LSQ execute"
+        )
+        args = dtlb_req_calls[0]
+        assert args[1] == 0x2000, (
+            f"dtlb_req vaddr: expected 0x2000, got {hex(args[1])}"
+        )
+
+
+class TestE2EPureCSRWrite:
+    """Pure E2E: CSRRW through Int cluster -> FUPool -> WriteBack -> wb_csr_write.
+
+    ReadOperand populates WBInfo.csr_num/csr_write_valid from the instruction
+    object. FUPool computes. WriteBack fires wb_csr_write(csr_num, data) when
+    wbinfo.csr_write_valid is True.
+
+    Flow:
+      rename_to_iew(CSRRW) -> Dispatch -> IntIQ -> ReadOperandInt ->
+      FUPool(IntALU) computes -> fu_complete -> WriteBack ->
+      wb_csr_write(csr_num=0x300, data)
+    """
+
+    def test_csrrw_fires_wb_csr_write(self):
+        """Drive CSRRW x10, 0x300, x11 with p11=0x1234.
+
+        Pre-set inst.csr_num=0x300, inst.csr_write_valid=True so ReadOperand
+        populates WBInfo correctly. Assert wb_csr_write fires with csr_num=0x300.
+        """
+        from riscv.decoder import Decoder
+
+        dut = make_iew()
+
+        # Spy on wb_csr_write (already mocked to no-op by conftest)
+        csr_write_calls = []
+        _orig_csr = dut.wb_csr_write.method
+
+        def _cap_csr(*a, **kw):
+            csr_write_calls.append(a)
+            _orig_csr(*a, **kw)
+
+        dut.wb_csr_write.method = _cap_csr
+
+        # Pre-load CSR new value: p11 = 0x1234
+        dut.phys_reg_file.state_int[11] = 0x1234
+
+        # CSRRW x10, 0x300, x11: write x11 to mstatus, old value in x10
+        csr_num = 0x300
+        encoding = (csr_num << 20) | (11 << 15) | (0b001 << 12) | (10 << 7) | 0x73
+        inst = Decoder().decode_inst(encoding, 1)
+        inst.csr_num = csr_num
+        inst.csr_write_valid = True
+        inst.pc = 0x1000
+        inst.npc = 0x1004
+
+        phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=3,
+                    tid=0,
+                    op_class="IntAluOp",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    ready_idx=[True],
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until wb_csr_write fires (up to 15 ticks)
+        for _ in range(15):
+            if csr_write_calls:
+                break
+            dut.sim_tick()
+
+        assert csr_write_calls, (
+            "wb_csr_write never fired - CSRRW did not complete to WriteBack"
+        )
+        args = csr_write_calls[0]
+        assert args[0] == 0x300, (
+            f"wb_csr_write csr_num: expected 0x300, got {hex(args[0])}"
+        )
+
+
+class TestE2EPureFencePassThrough:
+    """Pure E2E: verify the fence_complete pass-through alias is wired correctly.
+
+    ADR 0031 grilling: IEWCL exports 7 LSQ pass-through aliases including
+    fence_complete. This test verifies the alias is the same object and
+    that calling it drives the LSQ's pending buffer.
+    """
+
+    def test_fence_complete_alias_and_forwarding(self):
+        """Assert dut.fence_complete is dut.lsq.fence_complete (alias check).
+
+        Also call dut.fence_complete(0, 42) and verify the LSQ received it
+        by checking pending_fence_complete changed.
+        """
+        dut = make_iew()
+
+        # Alias check: same CalleeIfcCL object
+        assert dut.fence_complete is dut.lsq.fence_complete, (
+            "fence_complete pass-through alias is not the same object as "
+            "lsq.fence_complete"
+        )
+
+        # Verify LSQ's pending buffer is clean before the call
+        assert not dut.lsq.pending_fence_complete, (
+            "pending_fence_complete should be False before fence_complete call"
+        )
+
+        # Call the alias - should drive the LSQ directly.
+        # fence_complete takes a single seqnum argument.
+        dut.fence_complete(42)
+
+        # Verify the LSQ received it
+        assert dut.lsq.pending_fence_complete, (
+            "pending_fence_complete not set after fence_complete(42) call"
+        )
+        assert dut.lsq.pending_fence_complete_seqnum == 42, (
+            f"pending_fence_complete_seqnum: expected 42, "
+            f"got {dut.lsq.pending_fence_complete_seqnum}"
+        )
+
+
+class TestE2EPureSRETFault:
+    """Pure E2E: SRET with priv_mode=0 -> FUPool computes fault -> wb_fault.
+
+    ADR 0031: Sret.compute() sets fault_detect=True when priv_mode==0 (U-mode).
+    The SRET routes to the Int cluster (opClass='IntAluOp'). FUPool computes
+    and gets fault_detect=True. WriteBack fires wb_fault(seqnum, tid, fault_type).
+
+    Flow:
+      rename_to_iew(SRET) -> Dispatch -> IntIQ -> ReadOperandInt ->
+      FUPool(IntALU) computes SystemPriv -> fault_detect=True ->
+      fu_complete -> WriteBack -> wb_fault(seqnum, tid, fault_type=1)
+    """
+
+    def test_sret_u_mode_fires_wb_fault(self):
+        """Drive SRET with priv_mode=0 (U-mode).
+
+        Assert wb_fault fires with fault_type=1 (FAULT_ILLEGAL_SRET).
+        """
+        from riscv.decoder import Decoder
+
+        dut = make_iew()
+
+        # Spy on wb_fault (already mocked to no-op by conftest)
+        fault_calls = []
+        _orig_fault = dut.wb_fault.method
+
+        def _cap_fault(*a, **kw):
+            fault_calls.append(a)
+            _orig_fault(*a, **kw)
+
+        dut.wb_fault.method = _cap_fault
+
+        # Stub wb_mispredict to no-op (WriteBack fires both wb_mispredict
+        # CallerIfcCL and the G5 handler; the CallerIfcCL is not exported)
+        dut.write_back.wb_mispredict.method = lambda *a, **kw: None
+
+        # SRET encoding: funct7=0x08, rs2=0x02, rs1=0, funct3=0, rd=0, opcode=0x73
+        encoding = (0x08 << 25) | (0x02 << 20) | 0x73
+        inst = Decoder().decode_inst(encoding, 1)
+        inst.pc = 0x1000
+        inst.npc = 0x1004
+        inst.priv_mode = 0  # U-mode - triggers fault
+
+        phys_src = []
+        phys_dest = []
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=4,
+                    tid=0,
+                    op_class="IntAluOp",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    ready_idx=[True],
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until wb_fault fires (up to 15 ticks)
+        for _ in range(15):
+            if fault_calls:
+                break
+            dut.sim_tick()
+
+        assert fault_calls, (
+            "wb_fault never fired - SRET U-mode fault did not reach WriteBack"
+        )
+        args = fault_calls[0]
+        assert args[2] == 1, (
+            f"wb_fault fault_type: expected 1 (FAULT_ILLEGAL_SRET), "
+            f"got {args[2]}"
         )

@@ -9077,7 +9077,7 @@ decode QUADRANT default Unknown::unknown() {
                 0x1: csrrw({{
                     csr_num = bits(self.machInst, 31, 20)
                     # CSR value pre-read at Phase A -> csr_val
-                    data = csr_val
+                    data = operands.csr_val
                     Rd = rvSext(data)
                     # New value to write (overwrite csr_val for result)
                     csr_val = Rs1 & 0xFFFFFFFFFFFFFFFF
@@ -9085,35 +9085,35 @@ decode QUADRANT default Unknown::unknown() {
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);
                 0x2: csrrs({{
                     csr_num = bits(self.machInst, 31, 20)
-                    data = csr_val
+                    data = operands.csr_val
                     Rd = rvSext(data)
                     csr_val = data | Rs1 & 0xFFFFFFFFFFFFFFFF
                 }}, 'true', 'RS1 != 0'
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);
                 0x3: csrrc({{
                     csr_num = bits(self.machInst, 31, 20)
-                    data = csr_val
+                    data = operands.csr_val
                     Rd = rvSext(data)
                     csr_val = data & ~Rs1 & 0xFFFFFFFFFFFFFFFF
                 }}, 'true', 'RS1 != 0'
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);
                 0x5: csrrwi({{
                     csr_num = bits(self.machInst, 31, 20)
-                    data = csr_val
+                    data = operands.csr_val
                     Rd = rvSext(data)
                     csr_val = CSRIMMrvSext(self.machInst)
                 }}, 'RD != 0', 'true'
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);
                 0x6: csrrsi({{
                     csr_num = bits(self.machInst, 31, 20)
-                    data = csr_val
+                    data = operands.csr_val
                     Rd = rvSext(data)
                     csr_val = data | rvSext(CSRIMM(self.machInst))
                 }}, 'true', 'uimm != 0'
                   , IsSerializeAfter, IsNonSpeculative, No_OpClass);
                 0x7: csrrci({{
                     csr_num = bits(self.machInst, 31, 20)
-                    data = csr_val
+                    data = operands.csr_val
                     Rd = rvSext(data)
                     csr_val = data & ~rvSext(CSRIMM(self.machInst))
                 }}, 'true', 'uimm != 0'

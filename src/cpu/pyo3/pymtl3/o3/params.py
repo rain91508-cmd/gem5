@@ -285,7 +285,9 @@ class O3Params:
     # --- OpClass constants (matching pyisa decoder output) ---
     # These are the opClass strings set on generated Instruction subclasses.
     OpClass_NoOp = "No_OpClass"           # NOPs, system instructions
-    OpClass_IntAlu = "IntAluOp"           # Int ALU + branches + jumps (decoder)
+    OpClass_IntAlu = "IntAluOp"           # Int ALU (decoder)
+    OpClass_CondBranch = "CondBranchOp"   # Conditional branches (BEQ/BNE/...) ADR 0031
+    OpClass_DirectBranch = "DirectBranchOp"  # Direct jumps (JAL/JALR/...) ADR 0031
     OpClass_IntMult = "IntMultOp"
     OpClass_IntDiv = "IntDivOp"
     OpClass_FloatAdd = "FloatAddOp"
@@ -314,12 +316,13 @@ class O3Params:
         if op_class in (
             cls.OpClass_IntAlu, cls.OpClass_IntMult, cls.OpClass_IntDiv,
         ):
-            # Branches and jumps use IntAluOp in the pyisa decoder, so they
-            # route to the Int cluster. The spec §6 separates Branch, but
-            # the decoder doesn't — we follow the decoder.
-            # TODO: if Branch cluster separation is needed, update decoder
-            # to emit 'BranchOp' for branch/jump instructions.
             return cls.Cluster_Int
+        if op_class in (
+            cls.OpClass_CondBranch, cls.OpClass_DirectBranch,
+        ):
+            # ADR 0031: branches and jumps have their own opClass and
+            # route to the Branch cluster (was Int cluster).
+            return cls.Cluster_Branch
         if op_class in (
             cls.OpClass_FloatAdd, cls.OpClass_FloatCmp, cls.OpClass_FloatCvt,
             cls.OpClass_FloatDiv, cls.OpClass_FloatMult,
@@ -369,14 +372,15 @@ class O3Params:
     NumFUs_Float = sum(fu[4] for fu in FU_Float)  # 4
 
     # Branch cluster FUs (Spec §6: BranchFU)
-    # NOTE: In the current pyisa decoder, branches use IntAluOp and route to
-    # the Int cluster. This Branch cluster is defined for spec completeness
-    # but has no FUs by default (IssueWidth_Branch=1 but branches use IntALU).
-    # To activate: update decoder to emit 'BranchOp' and add it to the mapping.
+    # ADR 0031: Branches and jumps have their own opClass (CondBranchOp /
+    # DirectBranchOp) and route to the Branch cluster with dedicated FUs.
+    # IntAluOp is also supported for SYSTEM_PRIV instructions (ECALL/SRET/etc)
+    # that route to Branch cluster via category='SYSTEM_PRIV'.
     FU_Branch = [
-        ("BranchFU", [OpClass_IntAlu], 1, True, 0),  # 0 FUs (branches use Int cluster)
+        ("BranchFU", [OpClass_CondBranch, OpClass_DirectBranch, OpClass_IntAlu],
+         1, True, 2),  # 2 BranchFUs (was 0)
     ]
-    NumFUs_Branch = sum(fu[4] for fu in FU_Branch)  # 0
+    NumFUs_Branch = sum(fu[4] for fu in FU_Branch)  # 2
 
     # Vector cluster FUs (Spec §6: VecALU, VecMult)
     FU_Vector = [

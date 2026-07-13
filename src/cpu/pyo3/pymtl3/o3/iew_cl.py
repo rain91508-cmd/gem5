@@ -131,8 +131,12 @@ class IEWCL(Component):
         # cfg_lsq_execute_store_data=s.lsq.execute_store_data.method
         # (wired in ReadOperandMemCL construct above).
 
-        # --- Internal wiring: FUPool → WriteBack ---
+        # --- Internal wiring: FUPool -> WriteBack ---
         s.fu_pool.fu_complete //= s.write_back.fu_complete
+
+        # --- Internal wiring: FUPool -> LSQ (ADR 0030: direct eff_addr) ---
+        s.fu_pool.fu_complete_lsq_load //= s.lsq.execute_load
+        s.fu_pool.fu_complete_lsq_store //= s.lsq.execute_store_addr
 
         # --- Internal wiring: LSQ → WriteBack ---
         s.lsq.lsq_execute_resp //= s.write_back.lsq_execute_resp
@@ -188,6 +192,16 @@ class IEWCL(Component):
         s.wb_csr_write = s.write_back.wb_csr_write
         # R28: Type=IEWToCommitReq (@dataclass, not builtin tuple)
         s.iew_to_commit = CallerIfcCL(Type=IEWToCommitReq)
+
+        # --- 7 Commit/external->LSQ pass-through aliases (grilling 2026-07-12) ---
+        # Direct alias pattern: sub-block's CalleeIfcCL exposed at parent level.
+        s.commit_stores = s.lsq.commit_stores
+        s.commit_loads = s.lsq.commit_loads
+        s.nonSpecInstReady = s.lsq.nonSpecInstReady
+        s.fence_complete = s.lsq.fence_complete
+        s.violation_ack = s.lsq.violation_ack
+        s.tlbi_inv = s.lsq.tlbi_inv
+        s.snoop_inv = s.lsq.snoop_inv
 
         # ================================================================
         # @update_once: ic_squash fan-out

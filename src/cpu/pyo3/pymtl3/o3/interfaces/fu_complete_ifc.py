@@ -23,7 +23,11 @@ from typing import (
     Any,
     Dict,
     List,
+    TYPE_CHECKING,
 )
+
+if TYPE_CHECKING:
+    from .iq_issue_ifc import MemUopType
 
 
 @dataclass
@@ -145,6 +149,12 @@ class FUCompleteBundle:
     actual_target: int = 0
     inst_list_idx: int = 0
     decr_wb_outstanding: bool = False
+    # ADR 0030: Mem micro-op routing info for FUPool->LSQ direct eff_addr.
+    # Copied from FUOperandReq by FUPool at compute-latch time. Used by
+    # up_fire_completions to fire fu_complete_lsq_load/store.
+    uop_type: "MemUopType" = None
+    lq_idx: int = -1
+    sq_idx: int = -1
     wbinfo: "WBInfo" = field(default_factory=WBInfo)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -163,6 +173,9 @@ class FUCompleteBundle:
             "actual_target": int(self.actual_target),
             "inst_list_idx": int(self.inst_list_idx),
             "decr_wb_outstanding": bool(self.decr_wb_outstanding),
+            "uop_type": str(self.uop_type) if self.uop_type is not None else None,
+            "lq_idx": int(self.lq_idx),
+            "sq_idx": int(self.sq_idx),
             "wbinfo": self.wbinfo.to_dict(),
         }
 
@@ -186,6 +199,9 @@ class FUCompleteBundle:
             actual_target=d.get("actual_target", 0),
             inst_list_idx=d.get("inst_list_idx", 0),
             decr_wb_outstanding=d.get("decr_wb_outstanding", False),
+            uop_type=None,  # MemUopType not serializable; skip on from_dict
+            lq_idx=d.get("lq_idx", -1),
+            sq_idx=d.get("sq_idx", -1),
             wbinfo=WBInfo.from_dict(d.get("wbinfo", {})),
         )
 

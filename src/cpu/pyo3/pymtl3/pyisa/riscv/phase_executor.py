@@ -262,7 +262,7 @@ def _read_csr(inst, xc):
     from pyisa.riscv.runtime import bits
     csr_num = bits(inst.machInst, 31, 20)
     csr_val = xc.read_csr(csr_num)
-    return CsrOperands(src_val=src_val, csr_val=csr_val, csr_num=csr_num)
+    return CsrOperands(src_val_0=src_val, csr_val=csr_val, csr_num=csr_num)
 
 def _read_system_priv(inst, xc):
     from pyisa.riscv.riscv_isa import RiscvISA

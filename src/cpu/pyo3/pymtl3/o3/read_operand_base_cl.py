@@ -16,7 +16,7 @@ from pymtl3 import (
     CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
 )
 from .interfaces.fu_operand_ifc import FUOperandReq
-from .interfaces.fu_complete_ifc import WBInfo
+from .interfaces.fu_complete_ifc import WBInfo, FUCompleteBundle
 from .params import O3Params as P
 
 
@@ -92,9 +92,41 @@ class ReadOperandBaseCL(Component):
                     for d in range(inst.numDestRegs if inst else 0)
                 ],
             )
+            # Populate CSR/flags fields from instruction object
+            if inst:
+                wbinfo.csr_num = getattr(inst, 'csr_num', 0)
+                wbinfo.csr_write_valid = getattr(inst, 'csr_write_valid', False)
+                wbinfo.flags = getattr(inst, 'flags', 0)
 
             # Notify WriteBack
             s.ro_inst_issued(inst.seqnum, inst.tid)
+
+            # direct_complete: short-circuit for NoNeedFU / pre-exec fault /
+            # predicate-false (bypasses FUPool compute).
+            # NOT for squashed instructions (those go through FUPool with
+            # squashed=True per the lazy squash design).
+            fu_idx = req.fu_idx
+            fault = getattr(inst, 'fault', None) if inst else None
+            predicate = (
+                inst.readPredicate()
+                if inst and hasattr(inst, 'readPredicate')
+                else True
+            )
+
+            if fu_idx == P.NoNeedFU or (fault is not None) or (not predicate):
+                # Short-circuit: fire direct_complete instead of fu_operand
+                bundle = FUCompleteBundle(
+                    valid=True,
+                    seqnum=inst.seqnum if inst else 0,
+                    tid=inst.tid if inst else 0,
+                    dest_count=inst.numDestRegs if inst else 0,
+                    wbinfo=wbinfo,
+                    fault_detect=(fault is not None),
+                    fault_type=fault if fault is not None else 0,
+                )
+                s.direct_complete(bundle)
+                s.pending_fromiq = None
+                return
 
             # Handoff: ask routing hook whether to send to fu_operand.
             # ReadOperandMemCL overrides _route_handoff to intercept STD
@@ -110,6 +142,9 @@ class ReadOperandBaseCL(Component):
                     fu_idx=req.fu_idx,
                     squashed=req.squashed,
                     inst_list_idx=0,  # ADR 0028: eliminated, placeholder
+                    uop_type=req.uop_type,      # ADR 0030
+                    lq_idx=req.lq_idx,           # ADR 0030
+                    sq_idx=req.sq_idx,           # ADR 0030
                     wbinfo=wbinfo,
                 )
                 s.fu_operand(fu_req)

@@ -266,7 +266,9 @@ class %(class_name)s(Instruction):
         # Execute (using phased_code with xc refs replaced)
 %(phased_code)s
         # Construct and return result dataclass (new_npc for branches)
-        return %(result_class)s(%(phased_op_wb)s)
+        _result = %(result_class)s(%(phased_op_wb)s)
+%(phased_post_code)s
+        return _result
 
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
@@ -352,7 +354,9 @@ class %(class_name)s(Instruction):
         # Execute (using phased_code with xc refs replaced)
 %(phased_code)s
         # Construct and return result dataclass
-        return %(result_class)s(%(phased_op_wb)s)
+        _result = %(result_class)s(%(phased_op_wb)s)
+%(phased_post_code)s
+        return _result
 
     def branch_target(self, pc: int, rs1_val: int | None = None) -> int:
         if rs1_val is None:
@@ -577,6 +581,8 @@ def format BOp(code, *opt_flags) {{
     iop = InstObjParams(name, Name, 'ImmOp<int64_t>',
         {'code': code, 'imm_code': imm_code,
          'regs': ','.join(regs)}, opt_flags)
+    # Set branch_taken: compare resolved NPC vs predicted npc_val
+    iop.phased_post_code = '        _result.branch_taken = (NPC != operands.npc_val)\n'
     header_output = BranchPhasedDeclare.subst(iop)
     decoder_output = ImmConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)
@@ -634,6 +640,9 @@ def format SystemOp(code, *opt_flags) {{
     trap_names = {'ecall', 'ebreak', 'mret', 'sret', 'wfi', 'mnret'}
     is_trap = name in trap_names
     post = '        _result.trap_detect = trap_detect\n        _result.trap_type = trap_type\n        _result.trap_cause = trap_cause\n' if is_trap else ''
+    # SRET-from-U-mode fault: SRET in U-mode (priv_mode==0) is illegal
+    if name == 'sret':
+        post += '        if operands.priv_mode == 0:\n            _result.fault_detect = True\n            _result.fault_type = 1  # FAULT_ILLEGAL_SRET\n'
     iop = InstObjParams(name, Name, 'SystemOp',
         {'code': code}, opt_flags)
     iop.phased_post_code = post
@@ -644,14 +653,16 @@ def format SystemOp(code, *opt_flags) {{
 }};
 
 def format CSROp(code, read_cond, write_cond, *opt_flags) {{
+    # Translate lowercase true/false to Python True/False
+    write_cond_py = write_cond.replace('true', 'True').replace('false', 'False')
     enhanced_code = (
         '                    self.csr_num = bits(self.machInst, 31, 20)\n'
-        '                    self.csr_write_valid = (' + write_cond + ')\n'
+        '                    self.csr_write_valid = (' + write_cond_py + ')\n'
     ) + code
     iop = InstObjParams(name, Name, 'CSROp',
         {'code': enhanced_code, 'read_cond': read_cond,
          'write_cond': write_cond}, opt_flags)
-    iop.phased_post_code = '        _result.csr_num = csr_num\n'
+    iop.phased_post_code = '        _result.csr_num = self.csr_num\n        _result.new_csr_val = csr_val\n'
     header_output = BasicPhasedDeclare.subst(iop)
     decoder_output = BasicConstructor.subst(iop)
     decode_block = BasicDecode.subst(iop)

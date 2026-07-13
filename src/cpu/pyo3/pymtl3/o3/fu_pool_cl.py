@@ -60,6 +60,7 @@ from .interfaces.fu_complete_ifc import (
     ROInstExecutedReq,
 )
 from .interfaces.fu_operand_ifc import FUOperandReq
+from .interfaces.iq_issue_ifc import MemUopType
 from .params import O3Params as P
 
 # D4: Module-level imports for per-category Operands dataclasses
@@ -444,6 +445,10 @@ class FUPoolCL(Component):
                     bundle.inst_list_idx = req.inst_list_idx
                     bundle.dest_count = 0
                     bundle.wbinfo = req.wbinfo
+                    # ADR 0030: copy mem uop routing info for LSQ firing
+                    bundle.uop_type = req.uop_type
+                    bundle.lq_idx = req.lq_idx
+                    bundle.sq_idx = req.sq_idx
                     return
 
                 # Normal path: call inst.compute(operands) + extract_results
@@ -468,6 +473,10 @@ class FUPoolCL(Component):
                     bundle.inst_list_idx = req.inst_list_idx
                     bundle.dest_count = req.dest_count
                     bundle.wbinfo = req.wbinfo
+                    # ADR 0030: copy mem uop routing info for LSQ firing
+                    bundle.uop_type = req.uop_type
+                    bundle.lq_idx = req.lq_idx
+                    bundle.sq_idx = req.sq_idx
 
                     if extracted is not None:
                         # Copy dest_vals
@@ -532,7 +541,7 @@ class FUPoolCL(Component):
                 )
 
             # --- CSR/System (Int cluster per IQ spec §2.1) ---
-            elif category.startswith('CSR_'):
+            elif category == 'CSR' or category.startswith('CSR_'):
                 return CsrOperands(
                     src_val_0=od[0] if len(od) > 0 else 0,
                     csr_val=od[1] if len(od) > 1 else 0,
@@ -736,8 +745,11 @@ class FUPoolCL(Component):
 
         # -------------------------------------------------------------------
         # CallerIfcCL outputs: fu_complete, fu_or_lsq_done_idx, fu_drained
+        # ADR 0030: fu_complete_lsq_load/store - direct FUPool->LSQ eff_addr
         # -------------------------------------------------------------------
         s.fu_complete = CallerIfcCL(Type=FUCompleteBundle)
+        s.fu_complete_lsq_load = CallerIfcCL(Type=None)   # ADR 0030: LDA -> LSQ.execute_load
+        s.fu_complete_lsq_store = CallerIfcCL(Type=None)  # ADR 0030: STA -> LSQ.execute_store_addr
         s.fu_or_lsq_done_idx = CallerIfcCL(Type=int)
 
         # -------------------------------------------------------------------
@@ -785,6 +797,17 @@ class FUPoolCL(Component):
                     s.pending_complete_fired_mem[fu] = True
                     s.fu_complete(bundle)
                     s.fu_or_lsq_done_idx(bundle.inst_list_idx)
+                    # ADR 0030: fire eff_addr directly to LSQ for STA/LDA uops
+                    if bundle.uop_type == MemUopType.LDA:
+                        s.fu_complete_lsq_load(
+                            bundle.lq_idx, bundle.eff_addr, bundle.tid,
+                            bundle.inst_list_idx, bundle.squashed, False,
+                        )
+                    elif bundle.uop_type == MemUopType.STA:
+                        s.fu_complete_lsq_store(
+                            bundle.sq_idx, bundle.eff_addr, bundle.tid,
+                            bundle.inst_list_idx, bundle.squashed,
+                        )
 
         s.up_fire_completions = up_fire_completions
 

@@ -28,6 +28,7 @@ from typing import (
 
 if TYPE_CHECKING:
     from .fu_complete_ifc import WBInfo
+    from .iq_issue_ifc import MemUopType
 
 
 @dataclass
@@ -69,7 +70,13 @@ class FUOperandReq:
     fu_idx: int = 0
     squashed: bool = False
     inst_list_idx: int = 0
-    # ADR 0025 — WBInfo sub-bundle populated by ReadOperand at dispatch time.
+    # ADR 0030: Mem micro-op routing info for FUPool->LSQ direct eff_addr.
+    # Set by ReadOperandMem from IQIssueReq. FUPool copies to FUCompleteBundle
+    # and uses uop_type to fire fu_complete_lsq_load/store at completion.
+    uop_type: "MemUopType" = None  # MemUopType.NONE/STA/STD/LDA
+    lq_idx: int = -1               # for LDA: load queue index
+    sq_idx: int = -1               # for STA: store queue index
+    # ADR 0025 - WBInfo sub-bundle populated by ReadOperand at dispatch time.
     # Forwarded through FUPool to WriteBack on the completion bundle.
     wbinfo: "WBInfo" = None  # set by ReadOperand at dispatch (lazy import below)
 
@@ -91,5 +98,8 @@ class FUOperandReq:
             "fu_idx": int(self.fu_idx),
             "squashed": bool(self.squashed),
             "inst_list_idx": int(self.inst_list_idx),
+            "uop_type": str(self.uop_type) if self.uop_type is not None else None,
+            "lq_idx": int(self.lq_idx),
+            "sq_idx": int(self.sq_idx),
             "wbinfo": self.wbinfo.to_dict() if self.wbinfo is not None else {},
         }
