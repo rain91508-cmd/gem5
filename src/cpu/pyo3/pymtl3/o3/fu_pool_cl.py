@@ -795,9 +795,13 @@ class FUPoolCL(Component):
                 if s.state_complete_mem[fu].valid:
                     bundle = s.state_complete_mem[fu]
                     s.pending_complete_fired_mem[fu] = True
-                    s.fu_complete(bundle)
                     s.fu_or_lsq_done_idx(bundle.inst_list_idx)
-                    # ADR 0030: fire eff_addr directly to LSQ for STA/LDA uops
+                    # ADR 0030: fire eff_addr directly to LSQ for STA/LDA uops.
+                    # For LDA/STA, skip fu_complete — the address calc FU
+                    # produces eff_addr, not register data. The real register
+                    # write comes from lsq_execute_resp (load data) or is not
+                    # needed (store address). Only fire fu_complete for
+                    # non-LDA/STA uops (e.g. Zcmp push/pop that update sp).
                     if bundle.uop_type == MemUopType.LDA:
                         s.fu_complete_lsq_load(
                             bundle.lq_idx, bundle.eff_addr, bundle.tid,
@@ -808,6 +812,10 @@ class FUPoolCL(Component):
                             bundle.sq_idx, bundle.eff_addr, bundle.tid,
                             bundle.inst_list_idx, bundle.squashed,
                         )
+                    else:
+                        # Non-LDA/STA mem uops (e.g. Zcmp push/pop with
+                        # sp update): fire normal fu_complete for reg write.
+                        s.fu_complete(bundle)
 
         s.up_fire_completions = up_fire_completions
 

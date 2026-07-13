@@ -83,19 +83,27 @@ def _make_add_inst():
     return Decoder().decode_inst(encoding, 1)
 
 
-def _make_beq_inst(rs1=10, rs2=11, offset=8):
-    """BEQ x10, x11, +8 (taken branch). category='BRANCH'. Used for mispredict tests."""
+def _make_beq_inst(rs1=10, rs2=11, offset=None, imm=None):
+    """BEQ x10, x11, offset. category='BRANCH'. Used for mispredict tests.
+
+    Accepts either ``offset`` (default 8) or ``imm`` keyword for compatibility
+    with tests that use either parameter name.
+    """
     from riscv.decoder import Decoder
 
-    imm = offset  # B-type: imm[12|10:5|4:1|11]
+    if imm is not None:
+        offset = imm
+    if offset is None:
+        offset = 8
+    # B-type encoding: imm[12|10:5|4:1|11]
     encoding = (
-        ((imm >> 12) & 1) << 31
-        | ((imm >> 5) & 0x3F) << 25
+        ((offset >> 12) & 1) << 31
+        | ((offset >> 5) & 0x3F) << 25
         | (rs2 << 20)
         | (rs1 << 15)
         | (0b000 << 12)  # funct3 = BEQ
-        | ((imm >> 1) & 0xF) << 8
-        | ((imm >> 11) & 1) << 7
+        | ((offset >> 1) & 0xF) << 8
+        | ((offset >> 11) & 1) << 7
         | 0x63
     )
     return Decoder().decode_inst(encoding, 1)
@@ -116,16 +124,23 @@ def _make_ecall_inst():
     return Decoder().decode_inst(0x00000073, 1)
 
 
-def _make_jal_inst(rd=1, offset=4):
-    """JAL ra, +4. category='JAL'. Used for jump targets."""
+def _make_jal_inst(rd=1, offset=None, imm=None):
+    """JAL ra, offset. category='JAL'. Used for jump targets.
+
+    Accepts either ``offset`` (default 4) or ``imm`` keyword for compatibility.
+    """
     from riscv.decoder import Decoder
 
-    imm = offset  # J-type: imm[20|10:1|11|19:12]
+    if imm is not None:
+        offset = imm
+    if offset is None:
+        offset = 4
+    # J-type: imm[20|10:1|11|19:12]
     encoding = (
-        ((imm >> 20) & 1) << 31
-        | ((imm >> 1) & 0x3FF) << 21
-        | ((imm >> 11) & 1) << 20
-        | ((imm >> 12) & 0xFF) << 12
+        ((offset >> 20) & 1) << 31
+        | ((offset >> 1) & 0x3FF) << 21
+        | ((offset >> 11) & 1) << 20
+        | ((offset >> 12) & 0xFF) << 12
         | (rd << 7)
         | 0x6F
     )
@@ -142,10 +157,6 @@ def _make_fadd_s_inst(rd=10, rs1=8, rs2=9):
     return Decoder().decode_inst(encoding, 1)
 
 
-def _make_beq_inst(rs1=10, rs2=11, offset=8):
-    """BEQ x10, x11, +8 (taken branch). category='BRANCH'. Used for mispredict tests."""
-    from riscv.decoder import Decoder
-
     imm = offset  # B-type: imm[12|10:5|4:1|11]
     encoding = (
         ((imm >> 12) & 1) << 31
@@ -160,24 +171,12 @@ def _make_beq_inst(rs1=10, rs2=11, offset=8):
     return Decoder().decode_inst(encoding, 1)
 
 
-def _make_csrrw_inst(csr=0x001, rs1=10, rd=11):
-    """CSRRW x11, csr, x10. category='CSR_CSRR'. Writes rs1 to CSR, old CSR value to rd."""
-    from riscv.decoder import Decoder
-
     encoding = (csr << 20) | (rs1 << 15) | (0x1 << 12) | (rd << 7) | 0x73
     return Decoder().decode_inst(encoding, 1)
 
 
-def _make_ecall_inst():
-    """ECALL. Raises EnvironmentCallFault. category='SYSTEM_PRIV'."""
-    from riscv.decoder import Decoder
-
     return Decoder().decode_inst(0x00000073, 1)
 
-
-def _make_jal_inst(rd=1, offset=4):
-    """JAL ra, +4. category='JAL'. Used for jump targets."""
-    from riscv.decoder import Decoder
 
     imm = offset  # J-type: imm[20|10:1|11|19:12]
     encoding = (
@@ -199,10 +198,6 @@ def _make_addi_inst(rd=10, rs1=10, imm=5):
     return Decoder().decode_inst(encoding, 1)
 
 
-def _make_beq_inst(rs1=10, rs2=11, offset=8):
-    """BEQ x10, x11, +8 (taken branch). category='BRANCH'. Used for mispredict tests."""
-    from riscv.decoder import Decoder
-
     imm = offset  # B-type: imm[12|10:5|4:1|11]
     encoding = (
         ((imm >> 12) & 1) << 31
@@ -217,24 +212,12 @@ def _make_beq_inst(rs1=10, rs2=11, offset=8):
     return Decoder().decode_inst(encoding, 1)
 
 
-def _make_csrrw_inst(csr=0x001, rs1=10, rd=11):
-    """CSRRW x11, csr, x10. category='CSR_CSRR'. Writes rs1 to CSR, old CSR value to rd."""
-    from riscv.decoder import Decoder
-
     encoding = (csr << 20) | (rs1 << 15) | (0x1 << 12) | (rd << 7) | 0x73
     return Decoder().decode_inst(encoding, 1)
 
 
-def _make_ecall_inst():
-    """ECALL. Raises EnvironmentCallFault. category='SYSTEM_PRIV'."""
-    from riscv.decoder import Decoder
-
     return Decoder().decode_inst(0x00000073, 1)
 
-
-def _make_jal_inst(rd=1, offset=4):
-    """JAL ra, +4. category='JAL'. Used for jump targets."""
-    from riscv.decoder import Decoder
 
     imm = offset  # J-type: imm[20|10:1|11|19:12]
     encoding = (
@@ -260,10 +243,6 @@ def _make_lw_inst(rd=10, rs1=11, imm=0):
     return Decoder().decode_inst(encoding, 1)
 
 
-def _make_beq_inst(rs1=10, rs2=11, offset=8):
-    """BEQ x10, x11, +8 (taken branch). category='BRANCH'. Used for mispredict tests."""
-    from riscv.decoder import Decoder
-
     imm = offset  # B-type: imm[12|10:5|4:1|11]
     encoding = (
         ((imm >> 12) & 1) << 31
@@ -278,24 +257,12 @@ def _make_beq_inst(rs1=10, rs2=11, offset=8):
     return Decoder().decode_inst(encoding, 1)
 
 
-def _make_csrrw_inst(csr=0x001, rs1=10, rd=11):
-    """CSRRW x11, csr, x10. category='CSR_CSRR'. Writes rs1 to CSR, old CSR value to rd."""
-    from riscv.decoder import Decoder
-
     encoding = (csr << 20) | (rs1 << 15) | (0x1 << 12) | (rd << 7) | 0x73
     return Decoder().decode_inst(encoding, 1)
 
 
-def _make_ecall_inst():
-    """ECALL. Raises EnvironmentCallFault. category='SYSTEM_PRIV'."""
-    from riscv.decoder import Decoder
-
     return Decoder().decode_inst(0x00000073, 1)
 
-
-def _make_jal_inst(rd=1, offset=4):
-    """JAL ra, +4. category='JAL'. Used for jump targets."""
-    from riscv.decoder import Decoder
 
     imm = offset  # J-type: imm[20|10:1|11|19:12]
     encoding = (
@@ -331,10 +298,6 @@ def _make_sw_inst(rs2=10, rs1=11, imm=0):
     return Decoder().decode_inst(encoding, 1)
 
 
-def _make_beq_inst(rs1=10, rs2=11, offset=8):
-    """BEQ x10, x11, +8 (taken branch). category='BRANCH'. Used for mispredict tests."""
-    from riscv.decoder import Decoder
-
     imm = offset  # B-type: imm[12|10:5|4:1|11]
     encoding = (
         ((imm >> 12) & 1) << 31
@@ -349,24 +312,12 @@ def _make_beq_inst(rs1=10, rs2=11, offset=8):
     return Decoder().decode_inst(encoding, 1)
 
 
-def _make_csrrw_inst(csr=0x001, rs1=10, rd=11):
-    """CSRRW x11, csr, x10. category='CSR_CSRR'. Writes rs1 to CSR, old CSR value to rd."""
-    from riscv.decoder import Decoder
-
     encoding = (csr << 20) | (rs1 << 15) | (0x1 << 12) | (rd << 7) | 0x73
     return Decoder().decode_inst(encoding, 1)
 
 
-def _make_ecall_inst():
-    """ECALL. Raises EnvironmentCallFault. category='SYSTEM_PRIV'."""
-    from riscv.decoder import Decoder
-
     return Decoder().decode_inst(0x00000073, 1)
 
-
-def _make_jal_inst(rd=1, offset=4):
-    """JAL ra, +4. category='JAL'. Used for jump targets."""
-    from riscv.decoder import Decoder
 
     imm = offset  # J-type: imm[20|10:1|11|19:12]
     encoding = (
@@ -844,21 +795,41 @@ class TestE2EMispredictToCommit:
     """
 
     def test_beq_mispredict_fires_iew_to_commit(self):
-        """BEQ through pipeline → branch resolution → iew_to_commit."""
+        """BEQ through pipeline → branch resolution → iew_to_commit.
+
+        The BEQ instruction (op_class='BRANCH') routes to IntIQ (default
+        routing for non-gem5-standard op_class strings), executes on Int
+        cluster, and mispredict fires through WriteBack → IEW's
+        wb_mispredict handler → iew_to_commit CallerIfcCL.
+        """
         dut = make_iew()
         commit_calls = []
-        _orig = dut.iew_to_commit.method
 
-        def _cap_commit(*a, **kw):
-            commit_calls.append(a[0] if a else kw.get("req"))
-            _orig(*a, **kw)
-        dut.iew_to_commit.method = _cap_commit
+        # Stub wb_mispredict (not exported by IEWCL, has no consumer).
+        # WriteBack fires BOTH wb_mispredict (CallerIfcCL) AND the handler
+        # that drives iew_to_commit. The CallerIfcCL crashes with NoneType
+        # unless stubbed.
+        dut.write_back.wb_mispredict.method = lambda *a, **kw: None
+
+        # Spy on iew_to_commit CallerIfcCL
+        _orig = dut.iew_to_commit.method
+        def _cap(req):
+            commit_calls.append(req)
+            if _orig is not None:
+                _orig(req)
+        dut.iew_to_commit.method = _cap
 
         # Pre-load register values for BEQ comparison
         dut.phys_reg_file.state_int[10] = 42
         dut.phys_reg_file.state_int[11] = 42  # equal → branch taken
 
+        # Set prediction WRONG: predict not-taken, but branch IS taken
         inst = _make_beq_inst(rs1=10, rs2=11, offset=8)
+        inst.pred_taken = False
+        inst.pred_target = 0
+        inst.pc = 0x1000
+        inst.npc = 0x1004
+
         req = _make_rename_req([
             _make_inst_dict(seqnum=77, tid=0, op_class="BRANCH", inst=inst)
         ])
@@ -1068,7 +1039,9 @@ class TestE2ELoadMemoryPath:
         # Respond to D-Cache: return data=0xCAFE
         dut.lsq_dcache_resp(tag, 0xCAFE, 0)  # tag, data, fault
 
-        # Tick until rf_write fires (D-Cache resp → lsq_execute_resp → WB → rf_write)
+        # Tick until rf_write fires (D-Cache resp → lsq_execute_resp → WB → rf_write).
+        # AddressCalcFU skips fu_complete for LDA uops — only lsq_execute_resp
+        # writes the register, so the first rf_write has the correct data.
         for _ in range(10):
             if caps["rf_writes"]:
                 break
@@ -2859,84 +2832,6 @@ class TestInterSubBlockInterfaces:
 # ---------------------------------------------------------------------------
 
 
-def _make_beq_inst(rs1=10, rs2=10, imm=0x100):
-    """Create pyisa BEQ x10, x10, +0x100 (category='BRANCH').
-
-    BEQ: if rs1 == rs2, branch to pc + imm. Encoding:
-      imm[12:10] in bits 31:25, imm[4:1] in bits 11:8,
-      imm[11] in bit 7, imm[4:0] in bits 11:7 (overlaps).
-    Simplified: use small positive imm (fits in 12-bit signed).
-    """
-    from riscv.decoder import Decoder
-
-    # B-type encoding: imm[12|10:5] | rs2 | rs1 | funct3 | imm[4:1|11] | opcode
-    # funct3=000 (BEQ), opcode=0x63
-    imm_12 = (imm >> 12) & 0x1
-    imm_10_5 = (imm >> 5) & 0x3F
-    imm_4_1 = (imm >> 1) & 0xF
-    imm_11 = (imm >> 11) & 0x1
-    encoding = (
-        (imm_12 << 31)
-        | (imm_10_5 << 25)
-        | (rs2 << 20)
-        | (rs1 << 15)
-        | (0b000 << 12)
-        | (imm_4_1 << 8)
-        | (imm_11 << 7)
-        | 0x63
-    )
-    return Decoder().decode_inst(encoding, 1)
-
-
-def _make_beq_inst(rs1=10, rs2=11, offset=8):
-    """BEQ x10, x11, +8 (taken branch). category='BRANCH'. Used for mispredict tests."""
-    from riscv.decoder import Decoder
-
-    imm = offset  # B-type: imm[12|10:5|4:1|11]
-    encoding = (
-        ((imm >> 12) & 1) << 31
-        | ((imm >> 5) & 0x3F) << 25
-        | (rs2 << 20)
-        | (rs1 << 15)
-        | (0b000 << 12)  # funct3 = BEQ
-        | ((imm >> 1) & 0xF) << 8
-        | ((imm >> 11) & 1) << 7
-        | 0x63
-    )
-    return Decoder().decode_inst(encoding, 1)
-
-
-def _make_csrrw_inst(csr=0x001, rs1=10, rd=11):
-    """CSRRW x11, csr, x10. category='CSR_CSRR'. Writes rs1 to CSR, old CSR value to rd."""
-    from riscv.decoder import Decoder
-
-    encoding = (csr << 20) | (rs1 << 15) | (0x1 << 12) | (rd << 7) | 0x73
-    return Decoder().decode_inst(encoding, 1)
-
-
-def _make_ecall_inst():
-    """ECALL. Raises EnvironmentCallFault. category='SYSTEM_PRIV'."""
-    from riscv.decoder import Decoder
-
-    return Decoder().decode_inst(0x00000073, 1)
-
-
-def _make_jal_inst(rd=1, offset=4):
-    """JAL ra, +4. category='JAL'. Used for jump targets."""
-    from riscv.decoder import Decoder
-
-    imm = offset  # J-type: imm[20|10:1|11|19:12]
-    encoding = (
-        ((imm >> 20) & 1) << 31
-        | ((imm >> 1) & 0x3FF) << 21
-        | ((imm >> 11) & 1) << 20
-        | ((imm >> 12) & 0xFF) << 12
-        | (rd << 7)
-        | 0x6F
-    )
-    return Decoder().decode_inst(encoding, 1)
-
-
 def _make_bne_inst(rs1=10, rs2=11, imm=0x100):
     """Create pyisa BNE x10, x11, +0x100 (category='BRANCH').
 
@@ -2957,127 +2852,6 @@ def _make_bne_inst(rs1=10, rs2=11, imm=0x100):
         | (imm_4_1 << 8)
         | (imm_11 << 7)
         | 0x63
-    )
-    return Decoder().decode_inst(encoding, 1)
-
-
-def _make_beq_inst(rs1=10, rs2=11, offset=8):
-    """BEQ x10, x11, +8 (taken branch). category='BRANCH'. Used for mispredict tests."""
-    from riscv.decoder import Decoder
-
-    imm = offset  # B-type: imm[12|10:5|4:1|11]
-    encoding = (
-        ((imm >> 12) & 1) << 31
-        | ((imm >> 5) & 0x3F) << 25
-        | (rs2 << 20)
-        | (rs1 << 15)
-        | (0b000 << 12)  # funct3 = BEQ
-        | ((imm >> 1) & 0xF) << 8
-        | ((imm >> 11) & 1) << 7
-        | 0x63
-    )
-    return Decoder().decode_inst(encoding, 1)
-
-
-def _make_csrrw_inst(csr=0x001, rs1=10, rd=11):
-    """CSRRW x11, csr, x10. category='CSR_CSRR'. Writes rs1 to CSR, old CSR value to rd."""
-    from riscv.decoder import Decoder
-
-    encoding = (csr << 20) | (rs1 << 15) | (0x1 << 12) | (rd << 7) | 0x73
-    return Decoder().decode_inst(encoding, 1)
-
-
-def _make_ecall_inst():
-    """ECALL. Raises EnvironmentCallFault. category='SYSTEM_PRIV'."""
-    from riscv.decoder import Decoder
-
-    return Decoder().decode_inst(0x00000073, 1)
-
-
-def _make_jal_inst(rd=1, offset=4):
-    """JAL ra, +4. category='JAL'. Used for jump targets."""
-    from riscv.decoder import Decoder
-
-    imm = offset  # J-type: imm[20|10:1|11|19:12]
-    encoding = (
-        ((imm >> 20) & 1) << 31
-        | ((imm >> 1) & 0x3FF) << 21
-        | ((imm >> 11) & 1) << 20
-        | ((imm >> 12) & 0xFF) << 12
-        | (rd << 7)
-        | 0x6F
-    )
-    return Decoder().decode_inst(encoding, 1)
-
-
-def _make_jal_inst(rd=10, imm=0x100):
-    """Create pyisa JAL x10, +0x100 (category='JUMP_JAL').
-
-    JAL: unconditional jump to pc + imm, link in rd. opcode=0x6F.
-    J-type encoding: imm[20|10:1|11|19:12] | rd | opcode
-    """
-    from riscv.decoder import Decoder
-
-    imm_20 = (imm >> 20) & 0x1
-    imm_10_1 = (imm >> 1) & 0x3FF
-    imm_11 = (imm >> 11) & 0x1
-    imm_19_12 = (imm >> 12) & 0xFF
-    encoding = (
-        (imm_20 << 31)
-        | (imm_10_1 << 21)
-        | (imm_11 << 20)
-        | (imm_19_12 << 12)
-        | (rd << 7)
-        | 0x6F
-    )
-    return Decoder().decode_inst(encoding, 1)
-
-
-def _make_beq_inst(rs1=10, rs2=11, offset=8):
-    """BEQ x10, x11, +8 (taken branch). category='BRANCH'. Used for mispredict tests."""
-    from riscv.decoder import Decoder
-
-    imm = offset  # B-type: imm[12|10:5|4:1|11]
-    encoding = (
-        ((imm >> 12) & 1) << 31
-        | ((imm >> 5) & 0x3F) << 25
-        | (rs2 << 20)
-        | (rs1 << 15)
-        | (0b000 << 12)  # funct3 = BEQ
-        | ((imm >> 1) & 0xF) << 8
-        | ((imm >> 11) & 1) << 7
-        | 0x63
-    )
-    return Decoder().decode_inst(encoding, 1)
-
-
-def _make_csrrw_inst(csr=0x001, rs1=10, rd=11):
-    """CSRRW x11, csr, x10. category='CSR_CSRR'. Writes rs1 to CSR, old CSR value to rd."""
-    from riscv.decoder import Decoder
-
-    encoding = (csr << 20) | (rs1 << 15) | (0x1 << 12) | (rd << 7) | 0x73
-    return Decoder().decode_inst(encoding, 1)
-
-
-def _make_ecall_inst():
-    """ECALL. Raises EnvironmentCallFault. category='SYSTEM_PRIV'."""
-    from riscv.decoder import Decoder
-
-    return Decoder().decode_inst(0x00000073, 1)
-
-
-def _make_jal_inst(rd=1, offset=4):
-    """JAL ra, +4. category='JAL'. Used for jump targets."""
-    from riscv.decoder import Decoder
-
-    imm = offset  # J-type: imm[20|10:1|11|19:12]
-    encoding = (
-        ((imm >> 20) & 1) << 31
-        | ((imm >> 1) & 0x3FF) << 21
-        | ((imm >> 11) & 1) << 20
-        | ((imm >> 12) & 0xFF) << 12
-        | (rd << 7)
-        | 0x6F
     )
     return Decoder().decode_inst(encoding, 1)
 
