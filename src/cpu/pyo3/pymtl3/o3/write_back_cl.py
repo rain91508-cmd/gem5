@@ -124,7 +124,12 @@ class WriteBackCL(Component):
         s.sb_setReg = CallerIfcCL()
         s.wb_wake_destreg = CallerIfcCL()
         s.wb_csr_write = CallerIfcCL()
-        s.wb_mispredict = CallerIfcCL()
+        # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL REMOVED.
+        # IEWCL (merged IEWControl per ADR 0020/0024) consumes mispredict
+        # events via the G5 cfg_wb_mispredict_handler callable passed in
+        # from the parent. The legacy CallerIfcCL was dead (never wired by
+        # IEWCL — only the G5 callable is consumed) and required test stubs
+        # to prevent NoneType crashes. See _invoke_mispredict_handler below.
         s.wb_fault = CallerIfcCL()
         s.wb_rob_update = CallerIfcCL()
 
@@ -273,11 +278,9 @@ class WriteBackCL(Component):
                             bundle.result_data[0].data,
                         )
                     if bundle.branch_mispredict:
-                        s.wb_mispredict(
-                            bundle.seqnum, bundle.tid,
-                            bundle.actual_target, bundle.branch_taken,
-                        )
-                        # G5: also invoke handler for IEW interception (R28+R29)
+                        # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL
+                        # removed — IEWCL (merged IEWControl) consumes via the
+                        # G5 cfg_wb_mispredict_handler callable exclusively.
                         _invoke_mispredict_handler(
                             bundle.seqnum, bundle.tid,
                             bundle.actual_target, bundle.branch_taken,

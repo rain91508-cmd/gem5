@@ -61,8 +61,10 @@ def make_iew(**kwargs):
             port.method = lambda *a, **kw: None
     dut.wb_sb_setReg.method = lambda *a, **kw: None
     dut.wb_rob_update.method = lambda *a, **kw: None
-    # R28+R29: wb_mispredict is now intercepted internally by IEW (drives
-    # iew_to_commit) — no longer an exported CallerIfcCL. Do NOT stub it.
+    # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL was REMOVED from
+    # WriteBackCL — IEWCL intercepts mispredicts via the G5
+    # cfg_wb_mispredict_handler callable (set in IEWCL.construct). No stub
+    # needed (port no longer exists on WriteBack).
     dut.wb_fault.method = lambda *a, **kw: None
     dut.wb_csr_write.method = lambda *a, **kw: None
     dut.iew_to_commit.method = lambda *a, **kw: None

@@ -805,12 +805,6 @@ class TestE2EMispredictToCommit:
         dut = make_iew()
         commit_calls = []
 
-        # Stub wb_mispredict (not exported by IEWCL, has no consumer).
-        # WriteBack fires BOTH wb_mispredict (CallerIfcCL) AND the handler
-        # that drives iew_to_commit. The CallerIfcCL crashes with NoneType
-        # unless stubbed.
-        dut.write_back.wb_mispredict.method = lambda *a, **kw: None
-
         # Spy on iew_to_commit CallerIfcCL
         _orig = dut.iew_to_commit.method
         def _cap(req):
@@ -866,9 +860,6 @@ class TestE2EMispredictToCommit:
                 _orig(*a, **kw)
 
             dut.iew_to_commit.method = _cap_commit
-            # wb_mispredict CallerIfcCL on WriteBack is not exported by IEW
-            # (intercepted internally by _wb_mispredict_handler). Stub to no-op.
-            dut.write_back.wb_mispredict.method = lambda *a, **kw: None
 
             bundle = FUCompleteBundle(
                 valid=True,
@@ -2859,12 +2850,9 @@ def _make_bne_inst(rs1=10, rs2=11, imm=0x100):
 def _capture_iew_to_commit(dut):
     """Spy on the external iew_to_commit CallerIfcCL output.
 
-    Also stub dut.write_back.wb_mispredict.method to no-op. WriteBack fires
-    BOTH wb_mispredict (CallerIfcCL) AND the G5 handler (cfg_wb_mispredict_handler,
-    which IEW intercepts to drive iew_to_commit). The wb_mispredict CallerIfcCL
-    is not exported by IEWCL and has no external consumer in tests, so it needs
-    a no-op mock to avoid NoneType call. This is a mock on a sub-block output
-    (not an input injection) - compatible with the pure E2E bar.
+    Note (R28+R29 2026-07-13 fix): the dead wb_mispredict CallerIfcCL was
+    removed from WriteBackCL — IEWCL intercepts mispredicts via the G5
+    cfg_wb_mispredict_handler callable exclusively. No stub is needed.
     """
     calls = []
     _orig = dut.iew_to_commit.method
@@ -2874,8 +2862,6 @@ def _capture_iew_to_commit(dut):
         _orig(*a, **kw)
 
     dut.iew_to_commit.method = _cap
-    # Stub wb_mispredict (not exported by IEWCL, no external consumer)
-    dut.write_back.wb_mispredict.method = lambda *a, **kw: None
     return calls
 
 
@@ -3545,10 +3531,6 @@ class TestE2EPureSRETFault:
             _orig_fault(*a, **kw)
 
         dut.wb_fault.method = _cap_fault
-
-        # Stub wb_mispredict to no-op (WriteBack fires both wb_mispredict
-        # CallerIfcCL and the G5 handler; the CallerIfcCL is not exported)
-        dut.write_back.wb_mispredict.method = lambda *a, **kw: None
 
         # SRET encoding: funct7=0x08, rs2=0x02, rs1=0, funct3=0, rd=0, opcode=0x73
         encoding = (0x08 << 25) | (0x02 << 20) | 0x73

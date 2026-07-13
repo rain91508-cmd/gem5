@@ -168,6 +168,8 @@ Up to `WritebackWidth` completions per cycle. Writes completion status, results,
 
 Per ADR 0007, IEW Control owns the control plane (squash, drain, retry, SC control). WriteBack consumes IEW Control's squash/drain signals and reports drain/SC-status, branch-resolution, and fault-detect (operand-dependent faults, per ADR 0002 — replaces ADR 0012 trap-detect) back. Per the round-3 SC direction fix (IEWControl C3), `ic_sc_complete` / `ic_sc_fault` are **WriteBack → IEW Control** outputs (events originate in WriteBack's LL/SC reservation check); the previous listing as inputs was reversed. The `ic_` prefix is a naming inconsistency retained to avoid churn.
 
+> **ADR 0020/0024 + R28+R29 (2026-07-13 fix): IEW Control is merged into IEWCL.** There is no separate IEWControl block — IEWCL acts as the merged IEWControl. The mispredict routing path was originally specified as three CallerIfcCL outputs (`wb_mispredict_valid`, `wb_mispredict_inst`, `wb_branch_taken`) on WriteBack. Per R28+R29, IEWCL intercepts the mispredict event via a **G5 cfg_wb_mispredict_handler callable** passed into WriteBackCL at construct time; the legacy `wb_mispredict` CallerIfcCL was **REMOVED** from WriteBackCL on 2026-07-13 (it was dead — never wired by IEWCL, only the G5 callable is consumed, and required test stubs to prevent NoneType crashes). The functional content of the three signals (`{seqnum, tid, actual_target, branch_taken}`) is preserved — it flows as four positional arguments to the G5 callable. IEWCL's `up_mispredict` @update_once reads `pending_mispredict` and builds an `IEWToCommitReq` that drives the external `iew_to_commit` CallerIfcCL. Other IEW Control ↔ WriteBack signals (`ic_squash`, `wb_fault_detect`/`wb_fault_type`, `ic_sc_*`, drain query) remain CallerIfcCL/CalleeIfcCL interfaces as listed below.
+
 **IEW Control → WriteBack (CalleeIfcCL inputs):**
 
 | Signal | Width | Description |
@@ -181,9 +183,7 @@ Per ADR 0007, IEW Control owns the control plane (squash, drain, retry, SC contr
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `wb_drain_done[MaxThreads]` | MaxThreads | Drain complete: pending WB queue empty, in-flight table empty, no pending completions, no scheduled `WritebackEvent`s (§3.8) |
-| `wb_mispredict_valid[MaxThreads]` | MaxThreads | A branch resolution arrived this cycle with a mispredict. Asserted when Phase C processes a completing branch whose `branch_mispredict` bit is set (per ADR 0009 — WriteBack aggregates FUPool Phase B branch completions). One-cycle combinational pulse (H1 fix, IEWControl C2) |
-| `wb_mispredict_inst[MaxThreads]` | BranchInfoWidth | Mispredicted branch info bundle: `{seqNum, tid, pc, branchType, predictedTarget, actualTarget}`. Valid when `wb_mispredict_valid`. Drives IEW Control's `ic_mispredict_inst` on `iew_to_commit` (IEWControl §1.1) for squash origination (H1 fix) |
-| `wb_branch_taken[MaxThreads]` | MaxThreads | Actual branch direction (valid when `wb_mispredict_valid`). Drives IEW Control's `ic_branch_taken` (IEWControl §1.1) (H1 fix) |
+| ~~`wb_mispredict_valid[MaxThreads]`~~ ~~`wb_mispredict_inst[MaxThreads]`~~ ~~`wb_branch_taken[MaxThreads]`~~ | — | **REMOVED 2026-07-13 (R28+R29 fix).** IEWCL (merged IEWControl) consumes the mispredict event via the G5 `cfg_wb_mispredict_handler` callable passed into WriteBackCL. The four arguments (`seqnum, tid, actual_target, branch_taken`) carry the same functional content as the three legacy CallerIfcCL signals. See the callout above. |
 | `wb_fault_detect[MaxThreads]` | MaxThreads | Operand-dependent fault-detect bit forwarded from FUPool's `fu_complete_fault_detect` (ADR 0002, replaces ADR 0012 `wb_trap_detect`). Set when Phase C processes a completing op whose `compute()` returned `fault_detect=1` (misaligned EA, divide-by-zero, illegal SRET from U-mode). IEW Control forwards it to Commit for trap handling. Unconditional traps (ECALL/MRET/SRET/WFI) are NOT signaled here — Commit reads `inst.op_class` (decode-scope) for those |
 | `wb_fault_type[MaxThreads]` | FaultTypeWidth | Operand-dependent fault type enum forwarded from FUPool's `fu_complete_fault_type` (ADR 0002). Valid when `wb_fault_detect=1`. IEW Control forwards to Commit for trap-cause selection |
 | `ic_sc_complete` | 1 + SeqNumWidth + 1 | WriteBack → IEW Control. SC completion notification: `{valid, seqNum, succeeded}`. Asserted when Phase C processes a completing store-conditional whose LL/SC reservation check has been performed. `succeeded=1` if the store succeeded; `succeeded=0` if the reservation was lost (IEW Control initiates retry). Direction reversed per IEWControl C3 — events originate in WriteBack's LL/SC check |
@@ -191,7 +191,7 @@ Per ADR 0007, IEW Control owns the control plane (squash, drain, retry, SC contr
 
 > The SC flow is split per ADR 0007 item 8: WriteBack handles the **datapath** (route SC result data to PhysRegFile/ROB + perform LL/SC reservation check), IEW Control handles the **control** (completion/fault coordination, retry decision). Per the IEWControl C3 resolution, `ic_sc_complete` / `ic_sc_fault` are **WB→IC outputs** (the LL/SC reservation check runs in WriteBack's Phase C, so WriteBack knows the SC result first). The previous `wb_sc_result[MaxThreads]` output was removed — its information is subsumed by `ic_sc_complete.succeeded`. See §3.5.
 >
-> **Mispredict routing (H1 fix, IEWControl C2, ADRs 0006/0007/0009):** gem5 detects mispredict in `IEW::executeInsts()` (`iew.cc:1296`) and writes the squash bundle directly to `toCommit` via `squashDueToBranch()` (`iew.cc:473–494`). The CL model re-routes this as **FUPool→WriteBack→IEW Control→Commit**: FUPool detects the mispredict at Phase B completion, WriteBack forwards the metadata at Phase C, IEW Control originates the squash (control plane). The extra hops are invisible at cycle-level — WriteBack processes completion and signals IEW Control in the same `@update_once` phase. The three signals (`wb_mispredict_valid`, `wb_mispredict_inst`, `wb_branch_taken`) match IEWControl §1.5 expectations.
+> **Mispredict routing (H1 fix, IEWControl C2, ADRs 0006/0007/0009; R28+R29 2026-07-13):** gem5 detects mispredict in `IEW::executeInsts()` (`iew.cc:1296`) and writes the squash bundle directly to `toCommit` via `squashDueToBranch()` (`iew.cc:473–494`). The CL model re-routes this as **FUPool→WriteBack→IEWCL→Commit**: FUPool detects the mispredict at Phase B completion, WriteBack forwards the metadata at Phase C via the G5 `cfg_wb_mispredict_handler` callable (the legacy `wb_mispredict` CallerIfcCL was removed on 2026-07-13 — see the §1.9 callout above), IEWCL's `up_mispredict` @update_once builds an `IEWToCommitReq` from the buffered `pending_mispredict` and fires `s.iew_to_commit(req)` (the external CallerIfcCL). The extra hop is invisible at cycle-level — WriteBack calls the handler in the same `@update_once` phase, and IEWCL's `up_mispredict` runs in the same cycle (constraint `U(s.write_back.up_process) < U(up_mispredict)`).
 >
 > **Fault routing (ADR 0002, refines ADR 0012):** With all FU ops using pure `compute()`, operand-dependent faults are detected by `compute()` returning `fault_detect` + `fault_type`. WriteBack forwards `fault_detect`/`fault_type` to IEW Control (`wb_fault_detect`/`wb_fault_type`); IEW Control forwards to Commit, which executes the trap via `ExecContext` (the only place `ExecContext` is used in the pipeline) — traps are precise at Commit by definition. Unconditional traps (ECALL/MRET/SRET/WFI) are NOT routed via `wb_fault_detect` — Commit reads `inst.op_class` (decode-scope, on the Instruction object) directly for those. ADR 0012's `wb_trap_detect` is replaced by `wb_fault_detect`/`wb_fault_type` per ADR 0002.
 
@@ -438,16 +438,20 @@ writebackInsts():
         wb_rob_update_dest_reg[slot]          = inst.dest_phys_reg
         wb_rob_update_result[slot]            = inst.result_data
 
-        # 5. Mispredict signaling to IEW Control (control-plane squash trigger — H1 fix)
+        # 5. Mispredict signaling to IEWCL via G5 callable (R28+R29 2026-07-13 fix —
+        #    control-plane squash trigger, H1 fix). The legacy wb_mispredict
+        #    CallerIfcCL was REMOVED; IEWCL (merged IEWControl per ADR 0020/0024)
+        #    passes a cfg_wb_mispredict_handler callable at construct time. The
+        #    4 arguments carry the same functional content as the legacy 3 signals:
+        #      seqnum        ↔ wb_mispredict_inst.seqNum
+        #      tid           ↔ wb_mispredict_inst.tid  (also indexes wb_mispredict_valid)
+        #      actual_target ↔ wb_mispredict_inst.actualTarget
+        #      branch_taken  ↔ wb_branch_taken
         if inst.flags.is_branch and inst.branch_mispredict:
-            wb_mispredict_valid[inst.thread] = 1
-            wb_mispredict_inst[inst.thread]  = {seqNum:          inst.seqnum,
-                                                tid:             inst.thread,
-                                                pc:              inst.pc,
-                                                branchType:      inst.branch_info.branch_type,
-                                                predictedTarget: inst.branch_info.predicted_target,
-                                                actualTarget:    inst.branch_info.actual_target}
-            wb_branch_taken[inst.thread]     = inst.branch_taken
+            cfg_wb_mispredict_handler(
+                inst.seqnum, inst.thread,
+                inst.branch_info.actual_target, inst.branch_taken,
+            )
 
         # 6. Fault-detect forwarding to IEW Control (ADR 0002 — operand-dependent faults;
         #    replaces ADR 0012 trap_detect. Unconditional traps read by Commit via op_class.)
@@ -477,7 +481,7 @@ writebackInsts():
 >
 > **Per-class WritePorts (ADR 0010):** `rf_write` is per-class with a crossbar router (`xbar_router.allocate(cls, slot)`). Each instruction contributes at most 1 write per class (RISC-V structural constraint), so the per-class port budget is sufficient without overflow arbitration.
 >
-> **H1 fix (mispredict signaling):** Step 5 forwards branch-resolution metadata to IEW Control for squash origination. The three signals (`wb_mispredict_valid`, `wb_mispredict_inst`, `wb_branch_taken`) match IEWControl §1.5 expectations. This re-routes gem5's direct IEW→Commit mispredict path as FUPool→WriteBack→IEW Control→Commit (per ADRs 0006/0007/0009).
+> **H1 fix (mispredict signaling) + R28+R29 (2026-07-13):** Step 5 forwards branch-resolution metadata to IEWCL for squash origination via the G5 `cfg_wb_mispredict_handler` callable (the legacy three CallerIfcCL signals `wb_mispredict_valid`/`wb_mispredict_inst`/`wb_branch_taken` were removed on 2026-07-13 — see §1.9 callout). This re-routes gem5's direct IEW→Commit mispredict path as FUPool→WriteBack→IEWCL→Commit (per ADRs 0006/0007/0009, plus ADRs 0020/0024 for IEWControl→IEWCL merge).
 >
 > **ADR 0002 (fault_detect forwarding, replaces ADR 0012 trap_detect):** Step 6 forwards the operand-dependent fault-detect bit + fault-type enum to IEW Control. Commit executes the actual trap via `ExecContext` — traps are precise at Commit. Unconditional traps (ECALL/MRET/SRET/WFI) are NOT signaled here — Commit reads `inst.op_class` (decode-scope, on the Instruction object) directly for those. ADR 0012's `trap_detect` is replaced by `fault_detect`/`fault_type` per ADR 0002.
 >
@@ -738,7 +742,7 @@ Cycle N+2     (Phase C):   wakeDependents → setReg → rf_write (result=0) →
 | LSQ execute_resp | Async (loads) / Combinational (stores/AMO) | `lsq_execute_resp_*` |
 | ReadOperand issued | Combinational (issue cycle) | `ro_inst_issued_*` |
 | FUPool/LSQ executed | Combinational (completion cycle) | `ro_inst_executed_*` |
-| Phase C outputs (`rf_write`, `wb_sb_set`, `wb_rob_update`, `wb_wake_seqnum`, `wb_mispredict_*`, `wb_fault_detect`, `wb_fault_type`, `wb_csr_write`, `ic_sc_*`) | Combinational (writeback cycle, `@update_once`) | All WriteBack→consumer outputs |
+| Phase C outputs (`rf_write`, `wb_sb_set`, `wb_rob_update`, `wb_wake_seqnum`, `wb_fault_detect`, `wb_fault_type`, `wb_csr_write`, `ic_sc_*`) | Combinational (writeback cycle, `@update_once`) | All WriteBack→consumer CallerIfcCL outputs. (Mispredict is no longer a CallerIfcCL — R28+R29 2026-07-13: flows via G5 `cfg_wb_mispredict_handler` callable; see §1.9.) |
 | IEW Control inputs (`ic_squash`, `ic_drain_query`) | Registered (`commitToIEWDelay`) or combinational | `ic_squash`, `ic_drain_query` |
 | Drain/status outputs (`wb_drain_done`) | Combinational (query response) | `wb_drain_done` |
 | Pending WB queue pointers | Registered (`@update_ff`) | `wbCycle`, `wbNumInst`, read/write pointers |
@@ -773,7 +777,7 @@ WriteBack.writebackInsts() — canonical Phase C ordering (ADR 0001):
     ├─→ Scoreboard.setReg        (wb_sb_set_*)            [critical path — readiness-bypass]
     ├─→ PhysRegFile.write        (rf_write_* per-class, ADR 0010)  [off critical path — registered write]
     ├─→ ROB.update               (wb_rob_update_*)        [off critical path — completion status]
-    ├─→ IEW Control.mispredict   (wb_mispredict_*, H1)    [control-plane squash trigger — if branch mispredict]
+    ├─→ IEWCL.mispredict         (cfg_wb_mispredict_handler G5 callable, H1+R28+R29 2026-07-13) [control-plane squash trigger — if branch mispredict]
     ├─→ IEW Control.fault        (wb_fault_detect/_type, ADR 0002) [fault forwarding — if operand-dependent fault]
     └─→ CSR File.write           (wb_csr_write_*, ADR 0002) [CSR write — if CSR op + csr_write_valid]
     │
@@ -898,7 +902,7 @@ assert(forall entry at allocate: entry.pinned_writes_remaining == entry.dest_cou
 | Pending WB queue head read + Phase C processing | `@update_once` (Layer 4, combinational) |
 | `pinned_writes_remaining` (in-flight entry field, §2.1 — M7 fix) | `@update_ff` (state, decremented per dest at Phase C) |
 | Callee inputs (`fu_complete`, `lsq_execute_resp`, `ro_inst_issued`, `ro_inst_executed`, `ic_squash`, `ic_drain_query`) | `CalleeIfcCL` methods — buffer into `pending_*` (Layer 1) with `=`; consumed by `@update_once` and cleared by `@update_ff` |
-| Caller outputs (`rf_write_*`, `wb_sb_set_*`, `wb_rob_update_*`, `wb_wake_seqnum`, `wb_drain_done`, `wb_mispredict_*`, `wb_branch_taken`, `wb_fault_detect`, `wb_fault_type`, `wb_csr_write_*`, `ic_sc_complete`, `ic_sc_fault`) | `CallerIfcCL` calls in `@update_once` (Layer 4) — combinational dispatch to PhysRegFile/Scoreboard/ROB/IQ/IEW Control/CSR File |
+| Caller outputs (`rf_write_*`, `wb_sb_set_*`, `wb_rob_update_*`, `wb_wake_seqnum`, `wb_drain_done`, `wb_fault_detect`, `wb_fault_type`, `wb_csr_write_*`, `ic_sc_complete`, `ic_sc_fault`) | `CallerIfcCL` calls in `@update_once` (Layer 4) — combinational dispatch to PhysRegFile/Scoreboard/ROB/IQ/IEW Control/CSR File. (Mispredict is no longer a CallerIfcCL — R28+R29 2026-07-13: flows via G5 `cfg_wb_mispredict_handler` callable; see §1.9.) |
 | SC failure 1-cycle `WritebackEvent` | `pending_*` entry scheduled in `@update_ff` (Layer 5), processed in `@update_once` of the next cycle — models `curTick() + 1` deferred completion |
 | `@update_ff` runs BEFORE `@update_once` | No interface calls inside `@update_ff` (no `CallerIfcCL`/`CalleeIfcCL` calls) |
 | Squash handling | `@update_once` marks pending WB queue entries (combinational flag); `@update_ff` clears in-flight table entries (state commit) |

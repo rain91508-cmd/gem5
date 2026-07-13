@@ -185,9 +185,12 @@ class IEWCL(Component):
         s.wb_rf_write = s.write_back.rf_write
         s.wb_sb_setReg = s.write_back.sb_setReg
         s.wb_rob_update = s.write_back.wb_rob_update
-        # R28+R29: wb_mispredict is intercepted by IEW (acting as merged
-        # IEWControl) via cfg_wb_mispredict_handler to build IEWToCommitReq
-        # and drive s.iew_to_commit. Not pass-through exported.
+        # R28+R29 (2026-07-13 fix): the legacy wb_mispredict CallerIfcCL was
+        # REMOVED from WriteBackCL. IEWCL (merged IEWControl per ADR 0020/0024)
+        # consumes mispredicts via the G5 cfg_wb_mispredict_handler callable
+        # (passed to WriteBackCL at construct, line 79). The handler buffers
+        # into pending_mispredict; up_mispredict (@update_once) builds an
+        # IEWToCommitReq and fires s.iew_to_commit.
         s.wb_fault = s.write_back.wb_fault
         s.wb_csr_write = s.write_back.wb_csr_write
         # R28: Type=IEWToCommitReq (@dataclass, not builtin tuple)

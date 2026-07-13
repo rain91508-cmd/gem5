@@ -42,7 +42,12 @@ def make_write_back(**kwargs):
         for port in cls_ports:
             port.method = lambda phys_reg, data: None
     dut.sb_setReg.method = lambda phys_reg: None
-    dut.wb_mispredict.method = lambda seqnum, tid, target, taken: None
+    # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL was REMOVED from
+    # WriteBackCL. IEWCL (merged IEWControl per ADR 0020/0024) consumes
+    # mispredicts via the G5 cfg_wb_mispredict_handler callable. Unit tests
+    # that need to verify mispredict behavior pass their own handler via
+    # make_write_back(cfg_wb_mispredict_handler=...). Default (None) silently
+    # drops the event — fine for tests that don't exercise mispredict.
     dut.wb_fault.method = lambda seqnum, tid, fault_type: None
     dut.wb_rob_update.method = lambda *a: None  # 9 individual params
     dut.wb_csr_write.method = lambda csr_num, data: None  # WB-G4

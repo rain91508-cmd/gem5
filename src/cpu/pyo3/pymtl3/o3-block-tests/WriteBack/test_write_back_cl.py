@@ -413,17 +413,21 @@ class TestLSQExecuteResp:
 
 
 class TestBranchForwarding:
-    """Branch metadata forwarding to IEW Control (Spec §1.9, item 6).
+    """Branch metadata forwarding to IEWCL (Spec §1.9, item 5).
 
-    When a completion has branch_mispredict=True, WriteBack forwards
-    {seqnum, tid, actual_target, branch_taken} via wb_mispredict CallerIfcCL.
-    Squashed completions skip this forwarding.
+    R28+R29 (2026-07-13 fix): the legacy wb_mispredict CallerIfcCL was
+    REMOVED from WriteBackCL. IEWCL (merged IEWControl per ADR 0020/0024)
+    consumes mispredicts via the G5 cfg_wb_mispredict_handler callable.
+    When a completion has branch_mispredict=True, WriteBack invokes the
+    handler with {seqnum, tid, actual_target, branch_taken}. Squashed
+    completions skip this invocation.
     """
 
     def test_mispredict_calls_wb_mispredict(self):
-        dut = make_write_back()
         calls = []
-        dut.wb_mispredict.method = lambda *args: calls.append(args)
+        dut = make_write_back(
+            cfg_wb_mispredict_handler=lambda *args: calls.append(args)
+        )
 
         bundle = FUCompleteBundle(
             valid=True, seqnum=42, tid=0, dest_count=0,
@@ -436,9 +440,10 @@ class TestBranchForwarding:
         assert calls[0] == (42, 0, 0x2000, True)
 
     def test_no_mispredict_no_call(self):
-        dut = make_write_back()
         calls = []
-        dut.wb_mispredict.method = lambda *args: calls.append(args)
+        dut = make_write_back(
+            cfg_wb_mispredict_handler=lambda *args: calls.append(args)
+        )
 
         bundle = FUCompleteBundle(
             valid=True, seqnum=42, tid=0, dest_count=0,
@@ -450,10 +455,11 @@ class TestBranchForwarding:
         assert len(calls) == 0
 
     def test_squashed_mispredict_not_forwarded(self):
-        """Squashed completion → skip wb_mispredict (squash filter)."""
-        dut = make_write_back()
+        """Squashed completion → skip handler invocation (squash filter)."""
         calls = []
-        dut.wb_mispredict.method = lambda *args: calls.append(args)
+        dut = make_write_back(
+            cfg_wb_mispredict_handler=lambda *args: calls.append(args)
+        )
 
         bundle = FUCompleteBundle(
             valid=True, seqnum=42, tid=0, dest_count=0, squashed=True,
@@ -1202,8 +1208,11 @@ class TestIndividualParams:
     Hard constraint (project_memory): "Method arguments must be passed as
     individual parameters, not wrapped in tuples." Currently all WriteBack
     CallerIfcCL outputs (rf_write, wb_wake_destreg, wb_csr_write,
-    wb_mispredict, wb_fault, wb_rob_update) pass a single tuple/dict arg.
+    wb_fault, wb_rob_update) pass a single tuple/dict arg.
     This test verifies the spy receives N individual positional args.
+    (R28+R29 2026-07-13: wb_mispredict was REMOVED — replaced by the G5
+    cfg_wb_mispredict_handler callable; the mispredict-args test now
+    verifies the handler receives 4 individual positional args.)
     """
 
     def test_rf_write_called_with_two_individual_args(self):
@@ -1257,10 +1266,15 @@ class TestIndividualParams:
         )
 
     def test_wb_mispredict_called_with_four_individual_args(self):
-        """wb_mispredict(seqnum, tid, target, taken) — 4 individual args."""
-        dut = make_write_back()
+        """cfg_wb_mispredict_handler(seqnum, tid, target, taken) — 4 individual args.
+
+        R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL was REMOVED;
+        mispredict now flows via the G5 cfg_wb_mispredict_handler callable.
+        """
         arg_counts = []
-        dut.wb_mispredict.method = lambda *args: arg_counts.append(len(args))
+        dut = make_write_back(
+            cfg_wb_mispredict_handler=lambda *args: arg_counts.append(len(args))
+        )
 
         w = WBInfo(dest_phys_reg=[7, 0])
         b = FUCompleteBundle(
@@ -1272,7 +1286,7 @@ class TestIndividualParams:
         dut.sim_tick()
 
         assert arg_counts == [4], (
-            f"WB-NEW-2: wb_mispredict should pass 4 args, got {arg_counts}"
+            f"WB-NEW-2: cfg_wb_mispredict_handler should pass 4 args, got {arg_counts}"
         )
 
     def test_wb_fault_called_with_three_individual_args(self):
