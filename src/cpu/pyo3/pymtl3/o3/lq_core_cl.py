@@ -141,14 +141,8 @@ class LQCoreCL(Component):
                     # un-stall block re-triggers fsm='translated' so Stage B/C
                     # re-run (LSQ-owns-re-execution — no IQ re-issue, ADR 0020).
                     "pending_producers": 0,
-                    # C5: inst_list_idx carried from execute_load (Spec §1.10).
-                    # Stored on the entry so fu_or_lsq_done_idx can fire at
-                    # completion without re-reading the DynInst.
-                    "inst_list_idx": 0,
-                    # C5: one-shot gate — set True when up_once_fu_or_lsq_done
-                    # (on the parent) fires fu_or_lsq_done_idx for this entry.
-                    # Reset to False on insert (entry reuse).
-                    "done_notified": False,
+                    # ADR 0028: inst_list_idx removed (fu_or_lsq_done_idx eliminated;
+                    # IQ entry freed at issue time, no instList release needed).
                 }
             return result
 
@@ -521,16 +515,7 @@ class LQCoreCL(Component):
                 # prior load). The parent sets pending_producers AFTER insert
                 # commits (next cycle) when a StoreSet-predicted producer exists.
                 entry["pending_producers"] = 0
-                # C5: reset done_notified (one-shot gate) on entry reuse.
-                # inst_list_idx is NOT reset here — it is set by execute_load
-                # (parent.up_process), which may run in the SAME cycle as the
-                # insert forward.  Since LQCoreCL.up_process runs BEFORE
-                # parent.up_process (constraint U(lq_core.up_process) <
-                # U(up_process)), resetting inst_list_idx here would overwrite
-                # the value set by execute_load in the prior cycle.  This is
-                # safe because completed=False after insert (set above), so the
-                # scan won't fire until execute_load sets the new inst_list_idx.
-                entry["done_notified"] = False
+                # ADR 0028: done_notified removed (C5 fu_or_lsq_done scan eliminated).
                 # C3: reset stale-translation state on insert.  vaddr is an
                 # execute-time field (set by execute_load) and is persisted
                 # across TLBI re-translation — NOT set here.

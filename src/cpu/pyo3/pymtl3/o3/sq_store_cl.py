@@ -28,17 +28,12 @@ class SQStoreCL(Component):
     def construct(s, cfg_sq_size=P.SQSize, cfg_max_threads=P.MaxThreads,
                   cfg_writeback_width=P.WritebackWidth,
                   cfg_lq_size=P.LQSize,
-                  cfg_done_notify_gate=False,
                   cfg_FORWARDING_LATENCY=0):  # GAP-R3-7
+        # ADR 0028: cfg_done_notify_gate removed (C5 fu_or_lsq_done scan eliminated;
+        # SQ pop no longer needs to defer for done_notified).
         s.cfg_sq_size = cfg_sq_size
         s.cfg_max_threads = cfg_max_threads
         s.cfg_lq_size = cfg_lq_size
-        # C5: When True (set by LSQParentCL), up_ff_store_complete defers
-        # popping a completed SQ head entry until done_notified=True (set by
-        # the parent's up_once_fu_or_lsq_done scan).  This ensures the scan
-        # fires fu_or_lsq_done_idx before the entry is popped.  Default False
-        # so sub-block tests (no parent scan) pop immediately as before.
-        s.cfg_done_notify_gate = cfg_done_notify_gate
         # Per-thread partition size (Spec §2.1 — per-thread circular SRAM buffer)
         if cfg_max_threads > 0:
             s.cfg_sq_per_thread = cfg_sq_size // cfg_max_threads
@@ -133,14 +128,8 @@ class SQStoreCL(Component):
                     # the LSQ does NOT execute the store until Commit sends
                     # nonSpecInstReady(seqnum), which clears this flag.
                     "non_spec": False,
-                    # C5: inst_list_idx carried from execute_store (Spec §1.10).
-                    # Stored on the entry so fu_or_lsq_done_idx can fire at
-                    # completion without re-reading the DynInst.
-                    "inst_list_idx": 0,
-                    # C5: one-shot gate for fu_or_lsq_done_idx (parent scan).
-                    # Set True when up_once_fu_or_lsq_done fires for this
-                    # entry. Reset to False on insert (entry reuse).
-                    "done_notified": False,
+                    # ADR 0028: inst_list_idx removed (fu_or_lsq_done_idx eliminated;
+                    # IQ entry freed at issue time, no instList release needed).
                 }
             return result
 
@@ -677,16 +666,7 @@ class SQStoreCL(Component):
                 entry["non_spec"] = s.pending_insert_non_spec
                 # M4: set is_data_prefetch flag from insert arg (Spec §3.5, §3.10).
                 entry["is_data_prefetch"] = s.pending_insert_is_data_prefetch
-                # C5: reset done_notified (one-shot gate) on entry reuse.
-                # inst_list_idx is NOT reset here — it is set by execute_store
-                # (parent.up_process), which may run in the SAME cycle as the
-                # insert forward.  Since SQStoreCL.up_process runs BEFORE
-                # parent.up_process (constraint U(sq_store.up_process) <
-                # U(up_process)), resetting inst_list_idx here would overwrite
-                # the value set by execute_store in the prior cycle.  This is
-                # safe because completed=False after insert (set above), so the
-                # scan won't fire until execute_store sets the new inst_list_idx.
-                entry["done_notified"] = False
+                # ADR 0028: done_notified removed (C5 fu_or_lsq_done scan eliminated).
                 # ADR 0024 D5 (N1): set ssid from check_inst (passed by parent
                 # at insert_store).  Reset issue_store_called (one-shot gate
                 # for store_executed CallerIfcCL) on entry reuse.
@@ -1342,8 +1322,7 @@ class SQStoreCL(Component):
                             break
                         if not s.state_sq[s.state_store_head[tid]]["completed"]:
                             break
-                        if s.cfg_done_notify_gate and not s.state_sq[s.state_store_head[tid]]["done_notified"]:
-                            break
+                        # ADR 0028: done_notified gate removed (C5 fu_or_lsq_done scan eliminated).
                         head_idx = s.state_store_head[tid]
                         s.state_sq[head_idx]["valid"] = False
                         s.state_sq[head_idx]["data_valid"] = False  # ADR 0027: reset on free

@@ -75,13 +75,10 @@ def make_iew(**kwargs):
     dut.wb_csr_write.method = lambda *a, **kw: None
     dut.iew_to_commit.method = lambda *a, **kw: None
 
-    # FUPool CallerIfcCL output (fu_complete is wired to WriteBack internally;
-    # fu_or_lsq_done_idx is not wired by IEWCL - mock to avoid NoneType call)
-    dut.fu_pool.fu_or_lsq_done_idx.method = lambda *a, **kw: None
+    # ADR 0028: fu_or_lsq_done_idx removed from FUPool.
+    # ADR 0028/0025: fu_or_lsq_done_idx and ro_inst_executed removed from LSQ.
 
     # LSQ CallerIfcCL outputs (not exported by IEWCL but exist on LSQ)
-    dut.lsq.fu_or_lsq_done_idx.method = lambda *a, **kw: None
-    dut.lsq.ro_inst_executed.method = lambda *a, **kw: None
     dut.lsq.squash_complete.method = lambda *a, **kw: None
     dut.lsq.tlbi_sync_comp.method = lambda *a, **kw: None
     # ADR 0028: violation_signal is exposed on LSQ parent but not wired by

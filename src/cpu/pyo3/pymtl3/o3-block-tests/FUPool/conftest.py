@@ -93,9 +93,8 @@ def make_fupool(**kwargs):
     dut.sim_reset()
 
     # Mock CallerIfcCL outputs that are not wired to a parent.
-    # fu_complete and fu_or_lsq_done_idx fire when completions occur.
+    # ADR 0028: fu_or_lsq_done_idx removed (IQ entry freed at issue time).
     dut.fu_complete.method = lambda *a, **kw: None
-    dut.fu_or_lsq_done_idx.method = lambda *a, **kw: None
 
     return dut
 

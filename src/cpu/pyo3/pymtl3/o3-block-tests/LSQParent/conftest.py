@@ -55,16 +55,8 @@ def make_lsq_parent(**kwargs):
     # Parent-driven external CallerIfcCLs (fired by parent's up_process)
     dut.violation_signal.method = lambda *a, **k: None
     dut.squash_complete.method = lambda *a, **k: None
-    # C5: fu_or_lsq_done_idx fired by parent's up_once_fu_or_lsq_done scan.
-    # Default no-op so existing tests that drive loads/stores to completion
-    # don't error on the unwired CallerIfcCL.  Tests that verify the call
-    # override this mock with a capture list.
-    dut.fu_or_lsq_done_idx.method = lambda *a, **k: None
-    # H5: ro_inst_executed(seqnum, tid) fired alongside fu_or_lsq_done_idx
-    # at every load/store completion (C5 scan + C6 squashed bypass).  Default
-    # no-op so existing tests don't error on the unwired CallerIfcCL.  Tests
-    # that verify the call override this mock with a capture list.
-    dut.ro_inst_executed.method = lambda *a, **k: None
+    # ADR 0028: fu_or_lsq_done_idx removed (IQ entry freed at issue time).
+    # ADR 0025: ro_inst_executed removed (completion arrival IS executed signal).
     # G6: dcache_resp is now a parent-level CalleeIfcCL (ADR 0023).  Its
     # method dispatches to lq_core.dcache_resp or sq_store.store_complete,
     # both of which are real sub-block methods (no mock needed here).

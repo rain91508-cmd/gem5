@@ -206,8 +206,9 @@ def _mock_lsq_externals(lsq):
         lsq.sq_store.translate_req.method = lambda *a, **k: None
     lsq.violation_signal.method = lambda *a, **k: None
     lsq.squash_complete.method = lambda *a, **k: None
-    lsq.fu_or_lsq_done_idx.method = lambda *a, **k: None
-    lsq.ro_inst_executed.method = lambda *a, **k: None
+    # ADR 0028/0025: fu_or_lsq_done_idx and ro_inst_executed removed from LSQ.
+    # W4: bc_contribution fires every cycle — mock to avoid NoneType call.
+    lsq.bc_contribution.method = lambda *a, **k: None
     if hasattr(lsq.lq_core, "reschedule_to_iq"):
         lsq.lq_core.reschedule_to_iq.method = lambda *a, **k: None
     if hasattr(lsq.sq_store, "store_complete_notify"):
@@ -238,12 +239,12 @@ class TestIntegrationWithLSQ:
 
         harness = _Harness()
         harness.apply(DefaultPassGroup())
+        # Mock LSQ external interfaces BEFORE sim_reset — bc_contribution fires
+        # every cycle (level signal), and sim_reset ticks the model.
+        _mock_lsq_externals(harness.lsq)
         harness.sim_reset()
         lsq = harness.lsq
         ctrl = harness.controller
-
-        # Mock LSQ external interfaces not under test (forward_query NOT mocked).
-        _mock_lsq_externals(lsq)
 
         # Capture controller -> Commit completion signal.
         complete_calls = []

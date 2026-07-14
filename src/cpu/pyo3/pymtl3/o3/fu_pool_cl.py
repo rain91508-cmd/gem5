@@ -750,17 +750,17 @@ class FUPoolCL(Component):
         s.freeFU_mem = CalleeIfcCL(method=_make_freefu_method(), rdy=_freefu_rdy)
 
         # -------------------------------------------------------------------
-        # CallerIfcCL outputs: fu_complete, fu_or_lsq_done_idx, fu_drained
+        # CallerIfcCL outputs: fu_complete, fu_drained
         # ADR 0030: fu_complete_lsq_load/store - direct FUPool->LSQ eff_addr
+        # ADR 0028: fu_or_lsq_done_idx removed (IQ entry freed at issue time)
         # -------------------------------------------------------------------
         s.fu_complete = CallerIfcCL(Type=FUCompleteBundle)
         s.fu_complete_lsq_load = CallerIfcCL(Type=None)   # ADR 0030: LDA -> LSQ.execute_load
         s.fu_complete_lsq_store = CallerIfcCL(Type=None)  # ADR 0030: STA -> LSQ.execute_store_addr
-        s.fu_or_lsq_done_idx = CallerIfcCL(Type=int)
 
         # -------------------------------------------------------------------
-        # Layer 4: @update_once — fire fu_complete + fu_or_lsq_done_idx
-        # for all pending_complete entries.
+        # Layer 4: @update_once — fire fu_complete for all pending_complete
+        # entries.
         # -------------------------------------------------------------------
         @update_once
         def up_fire_completions():
@@ -774,34 +774,29 @@ class FUPoolCL(Component):
                     bundle = s.state_complete_int[fu]
                     s.pending_complete_fired_int[fu] = True
                     s.fu_complete(bundle)
-                    s.fu_or_lsq_done_idx(bundle.inst_list_idx)
             # Float cluster
             for fu in range(s.cfg_num_fus_float):
                 if s.state_complete_float[fu].valid:
                     bundle = s.state_complete_float[fu]
                     s.pending_complete_fired_float[fu] = True
                     s.fu_complete(bundle)
-                    s.fu_or_lsq_done_idx(bundle.inst_list_idx)
             # Branch cluster
             for fu in range(s.cfg_num_fus_branch):
                 if s.state_complete_branch[fu].valid:
                     bundle = s.state_complete_branch[fu]
                     s.pending_complete_fired_branch[fu] = True
                     s.fu_complete(bundle)
-                    s.fu_or_lsq_done_idx(bundle.inst_list_idx)
             # Vector cluster
             for fu in range(s.cfg_num_fus_vector):
                 if s.state_complete_vector[fu].valid:
                     bundle = s.state_complete_vector[fu]
                     s.pending_complete_fired_vector[fu] = True
                     s.fu_complete(bundle)
-                    s.fu_or_lsq_done_idx(bundle.inst_list_idx)
             # Mem cluster
             for fu in range(s.cfg_num_fus_mem):
                 if s.state_complete_mem[fu].valid:
                     bundle = s.state_complete_mem[fu]
                     s.pending_complete_fired_mem[fu] = True
-                    s.fu_or_lsq_done_idx(bundle.inst_list_idx)
                     # ADR 0030: fire eff_addr directly to LSQ for STA/LDA uops.
                     # For LDA/STA, skip fu_complete — the address calc FU
                     # produces eff_addr, not register data. The real register

@@ -74,8 +74,8 @@ class LSQParentCL(Component):
         # (e.g. dtlb_resp, dcache_resp are wired externally by a future IEW
         # orchestrator).  R30 is suppressed per-instantiation below.
         s.dtlb_probe = DTLBProbeCL(cfg_lq_size, cfg_sq_size, cfg_max_threads)  # cl_check: allow=R30
-        s.sq_store = SQStoreCL(cfg_sq_size, cfg_max_threads,  # cl_check: allow=R30
-                               cfg_done_notify_gate=True)
+        # ADR 0028: cfg_done_notify_gate removed (C5 fu_or_lsq_done scan eliminated).
+        s.sq_store = SQStoreCL(cfg_sq_size, cfg_max_threads)  # cl_check: allow=R30
         s.lq_core = LQCoreCL(cfg_lq_size, cfg_max_threads,  # cl_check: allow=R30
                              cfg_LSQDepCheckShift=cfg_LSQDepCheckShift)
         # ADR 0024 Decision 2 (C2): StoreSetCL — 4th LSQ sub-block.
@@ -203,11 +203,8 @@ class LSQParentCL(Component):
         # aliases it; LQCoreCL fires directly at lines 282-287 (store-on-load)
         # and 342-347 (load-on-load snoop). Parent no longer re-fires.
         s.violation_signal = s.lq_core.violation_signal
-        s.fu_or_lsq_done_idx = CallerIfcCL(Type=int)  # @export (Spec §1.10)
-        # H5 (Spec §1.4): ro_inst_executed(seqnum, tid) → WriteBack in-flight
-        # tracking.  Fired alongside fu_or_lsq_done_idx at every load/store
-        # completion (C5 scan + C6 squashed-bypass path).
-        s.ro_inst_executed = CallerIfcCL()  # @export (Spec §1.4)
+        # ADR 0028: fu_or_lsq_done_idx removed (IQ entry freed at issue time).
+        # ADR 0025: ro_inst_executed removed (completion arrival IS the executed signal).
         s.squash_complete = CallerIfcCL(Type=int)  # @export (Spec §1.4, §3.8)
         s.tlbi_sync_comp = CallerIfcCL(Type=int)  # @export (Spec §1.9, ADR 0013)
 
@@ -972,14 +969,11 @@ class LSQParentCL(Component):
                 load_seqnum = s.lq_core.state_lq[lq_idx]["seqnum"]
                 # C6: Squashed-bypass path (Spec §3.11) — skip ALL memory
                 # access (DTLB, CAM, D-Cache, AMO RMW, LR/SC), short-circuit
-                # to execute_resp + fu_or_lsq_done_idx.  The entry may
-                # already be invalidated by the squash walk (up_clear
-                # @update_ff runs before up_process @update_once), but
-                # seqnum remains readable.  Fire fu_or_lsq_done_idx DIRECTLY
-                # (not via the C5 scan) because the scan checks valid=True
-                # and would skip the invalidated entry.  done_notified=True
-                # prevents the C5 scan from re-firing if the entry is still
-                # valid (pyisa ADR 0002 — keeps the wakeup chain alive).
+                # to execute_resp.  The entry may already be invalidated by
+                # the squash walk (up_clear @update_ff runs before up_process
+                # @update_once), but seqnum remains readable.
+                # ADR 0028: fu_or_lsq_done_idx removed (IQ entry freed at issue).
+                # ADR 0025: ro_inst_executed removed (completion arrival IS executed).
                 if slot["squashed"]:
                     # Bug 5: fire LSQExecuteRespBundle with squashed=True.
                     # dest_phys_reg still needed so WriteBack can wake dependents.
@@ -989,12 +983,7 @@ class LSQParentCL(Component):
                         s.lq_core.state_lq[lq_idx]["dest_phys_reg"],
                         squashed=True, is_async=False,
                     ))
-                    s.fu_or_lsq_done_idx(slot["inst_list_idx"])
-                    # H5 (Spec §1.4): fire ro_inst_executed alongside the
-                    # direct fu_or_lsq_done_idx call (C6 squashed bypass).
-                    s.ro_inst_executed(load_seqnum, slot["tid"])
                     s.lq_core.state_lq[lq_idx]["completed"] = True
-                    s.lq_core.state_lq[lq_idx]["done_notified"] = True
                     slot["processed"] = True
                 elif slot.get("predicated"):  # GAP-R3-1: predicated-false fast path
                     # Skip DTLB/CAM/D-Cache; same short-circuit as squashed-bypass.
@@ -1006,10 +995,7 @@ class LSQParentCL(Component):
                         s.lq_core.state_lq[lq_idx]["dest_phys_reg"],
                         is_async=False,
                     ))
-                    s.fu_or_lsq_done_idx(slot["inst_list_idx"])
-                    s.ro_inst_executed(load_seqnum, slot["tid"])
                     s.lq_core.state_lq[lq_idx]["completed"] = True
-                    s.lq_core.state_lq[lq_idx]["done_notified"] = True
                     slot["processed"] = True
                 elif _is_load_barred(load_seqnum):
                     pass  # barred — leave slot for next cycle
@@ -1021,10 +1007,10 @@ class LSQParentCL(Component):
                     # Write execute-time fields directly to the pre-allocated entry
                     # (insert_load already set dispatch fields via LQCoreCL.insert)
                     # N2 (ADR 0024 D6): size and is_lr are set at insert time -
-                    # NOT here.  Only vaddr/inst_list_idx remain execute-time.
+                    # NOT here.  Only vaddr remains execute-time.
+                    # ADR 0028: inst_list_idx removed (fu_or_lsq_done_idx eliminated).
                     entry = s.lq_core.state_lq[lq_idx]
                     entry["vaddr"] = vaddr  # C3: persist vaddr for re-translation
-                    entry["inst_list_idx"] = slot["inst_list_idx"]  # C5
                     size = entry["size"]  # N2: read insert-time value for split detection
 
                     # ADR 0005: split detection — page boundary is 4KB (0x1000)
@@ -1083,8 +1069,9 @@ class LSQParentCL(Component):
                 sq_idx = slot["sq_idx"]
                 store_seqnum = s.sq_store.state_sq[sq_idx]["seqnum"]
                 # C6: Squashed-bypass path (Spec §3.11) — skip ALL memory
-                # access, short-circuit to execute_resp + fu_or_lsq_done_idx.
-                # See the execute_load block above for the full rationale.
+                # access, short-circuit to execute_resp.
+                # ADR 0028: fu_or_lsq_done_idx removed (IQ entry freed at issue).
+                # ADR 0025: ro_inst_executed removed (completion arrival IS executed).
                 if slot["squashed"]:
                     # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
                     # Stores have dest_count=0 (no PhysRegFile write).
@@ -1092,12 +1079,7 @@ class LSQParentCL(Component):
                     s.lsq_execute_resp(LSQExecuteRespBundle.create_store_bypass(
                         store_seqnum, slot["tid"], squashed=True,
                     ))
-                    s.fu_or_lsq_done_idx(slot["inst_list_idx"])
-                    # H5 (Spec §1.4): fire ro_inst_executed alongside the
-                    # direct fu_or_lsq_done_idx call (C6 squashed bypass).
-                    s.ro_inst_executed(store_seqnum, slot["tid"])
                     s.sq_store.state_sq[sq_idx]["completed"] = True
-                    s.sq_store.state_sq[sq_idx]["done_notified"] = True
                     slot["processed"] = True
                 elif _is_store_barred(store_seqnum):
                     pass  # barred — leave slot for next cycle
@@ -1108,8 +1090,7 @@ class LSQParentCL(Component):
                     store_uop = slot.get("store_uop")  # ADR 0027: "ADDR" or "DATA"
 
                     sq_entry = s.sq_store.state_sq[sq_idx]
-                    sq_entry["inst_list_idx"] = slot["inst_list_idx"]  # C5
-
+                    # ADR 0028: inst_list_idx removed (fu_or_lsq_done_idx eliminated).
                     # ADR 0027: STA sets vaddr + triggers DTLB; STD sets data.
                     # The legacy None (unified) branch is REMOVED.
                     if store_uop == "ADDR":
@@ -1355,50 +1336,6 @@ class LSQParentCL(Component):
 
         s.up_process = up_process
 
-        # C5: up_once_fu_or_lsq_done — scan all LQ and SQ entries for
-        # newly-completed instructions and fire fu_or_lsq_done_idx(inst_list_idx)
-        # to the IQ (Spec §1.10, ADR 0024).  ONE-SHOT per entry: the
-        # done_notified flag prevents re-firing.  Reset on insert (entry reuse).
-        # Must run AFTER all completion-setting blocks (LQCoreCL up_process,
-        # up_once_load_translated, parent up_process, SQStoreCL up_process).
-        # This avoids the CL fan-in problem (multiple sub-blocks needing to
-        # fire one parent CallerIfcCL) and provides a single uniform
-        # completion-detection path.
-        @update_once
-        def up_once_fu_or_lsq_done():
-            # Scan LQ entries (load completions: forwarded, D-Cache resp,
-            # split merge, fault).  Runs in @update_once to catch
-            # completed=True set by @update_once blocks in the same cycle.
-            for lq_idx in range(s.cfg_lq_size):
-                entry = s.lq_core.state_lq[lq_idx]
-                if (entry["valid"] and entry["completed"]
-                        and not entry["done_notified"]):
-                    s.fu_or_lsq_done_idx(entry["inst_list_idx"])
-                    # H5 (Spec §1.4): signal WriteBack's in-flight tracking
-                    # alongside fu_or_lsq_done_idx at every load completion.
-                    s.ro_inst_executed(entry["seqnum"], entry["tid"])
-                    entry["done_notified"] = True
-            # Scan SQ entries (store completions: store_complete, fault).
-            # C5 TIMING NOTE: up_ff_store_complete (@update_ff) pops SQ
-            # entries when completed=True.  Since @update_ff runs BEFORE
-            # @update_once in PyMTL3 CL, the pop happens before this scan.
-            # To ensure the scan fires before the pop, up_ff_store_complete
-            # gates on done_notified (cfg_done_notify_gate=True set by
-            # parent).  When done_notified=False, the pop is deferred one
-            # cycle; this scan fires in @update_once (same cycle), sets
-            # done_notified=True, and the pop succeeds next cycle.
-            for sq_idx in range(s.cfg_sq_size):
-                entry = s.sq_store.state_sq[sq_idx]
-                if (entry["valid"] and entry["completed"]
-                        and not entry["done_notified"]):
-                    s.fu_or_lsq_done_idx(entry["inst_list_idx"])
-                    # H5 (Spec §1.4): signal WriteBack's in-flight tracking
-                    # at store-complete time (Spec §3.5).
-                    s.ro_inst_executed(entry["seqnum"], entry["tid"])
-                    entry["done_notified"] = True
-
-        s.up_once_fu_or_lsq_done = up_once_fu_or_lsq_done
-
         # --- Constraints: CalleeIfcCL methods run before @update_once ---
         # Note: commit_stores is direct-forward (no pending state, no
         # interaction with up_process) — no constraint needed, matching
@@ -1422,18 +1359,7 @@ class LSQParentCL(Component):
             # ADR 0017: LQCoreCL's violation detection must run before
             # LSQParent reads pending_violation_detected.
             U(s.lq_core.up_process) < U(up_process),
-            # C5: fu_or_lsq_done scan runs AFTER all completion-setting
-            # blocks so it sees completed=True set in the same cycle.
-            U(s.lq_core.up_process) < U(up_once_fu_or_lsq_done),
-            U(s.lq_core.up_once_load_translated) < U(up_once_fu_or_lsq_done),
-            U(up_process) < U(up_once_fu_or_lsq_done),
-            # C5: SQ scan runs AFTER SQStoreCL.up_process (insert handler
-            # resets completed=False/done_notified=False) so the scan doesn't
-            # fire on stale state from a reused entry.  The SQ pop timing is
-            # handled by cfg_done_notify_gate on SQStoreCL: up_ff_store_complete
-            # defers popping a completed entry until done_notified=True (set
-            # by this scan), so the scan fires done_idx before the pop.
-            U(s.sq_store.up_process) < U(up_once_fu_or_lsq_done),
+            # ADR 0028: C5 fu_or_lsq_done scan removed (IQ entry freed at issue).
         )
 
         # --- Layer 5: @update_ff ---

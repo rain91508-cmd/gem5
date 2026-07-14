@@ -172,215 +172,8 @@ class TestSquashHandling:
         assert dut.pending_squash_complete is True
 
 
-class TestFuOrLsqDoneIdx:
-    """C5: fu_or_lsq_done_idx(inst_list_idx) must fire at EVERY memory access
-    completion site (Spec §1.10, ADR 0024).  The parent-level scan block
-    `up_once_fu_or_lsq_done` scans all LQ and SQ entries each cycle for
-    newly-completed instructions and fires fu_or_lsq_done_idx with the
-    inst_list_idx carried from execute_load/execute_store."""
-
-    def test_fu_or_lsq_done_idx_caller_ifc_exists(self):
-        """LSQParentCL has fu_or_lsq_done_idx CallerIfcCL (Spec §1.10)."""
-        dut = make_lsq_parent()
-        assert hasattr(dut, "fu_or_lsq_done_idx")
-
-    def test_forwarded_load_completion_fires_done_idx(self):
-        """Forwarded load (SQ CAM hit) must fire fu_or_lsq_done_idx with the
-        load's inst_list_idx (Spec §1.10)."""
-        dut = make_lsq_parent()
-        done_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
-        dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
-        # Override forward_query mock to return a hit (full-coverage forward)
-        dut.lq_core.forward_query.method = lambda *a, **k: (True, False, 0xDEAD, 0)
-        STORE_ILIDX = 11
-        LOAD_ILIDX = 22
-        sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
-        lq_idx = dut.insert_load(seqnum=2, tid=0, pc=0, mem_size=4)
-        dut.execute_store_addr(sq_idx, vaddr=0x1000, tid=0, inst_list_idx=STORE_ILIDX)
-        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0, inst_list_idx=STORE_ILIDX)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
-                         inst_list_idx=LOAD_ILIDX)
-        dut.sim_tick()  # process execute_load + execute_store
-        dut.translate_result(0, 0x1000, 0, False, 0)  # load DTLB
-        dut.sim_tick()  # set phys_addr on LQ entry
-        sq_tag = (1 << (dut.cfg_tag_n + 1))
-        dut.translate_result(sq_tag, 0x1000, 0, False, 0)  # store DTLB
-        dut.sim_tick()  # set phys_addr on SQ entry
-        dut.sim_tick()  # up_once_load_translated: forward hit -> completed
-        dut.sim_tick()  # up_once_fu_or_lsq_done scan fires
-        assert LOAD_ILIDX in done_calls, (
-            f"fu_or_lsq_done_idx not fired for forwarded load "
-            f"(done_calls={done_calls})"
-        )
-
-    def test_dcache_load_response_fires_done_idx(self):
-        """D-Cache load response must fire fu_or_lsq_done_idx with the load's
-        inst_list_idx (Spec §1.10)."""
-        dut = make_lsq_parent()
-        done_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
-        dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
-        dut.lq_core.dcache_load_pa_req.method = lambda *a, **k: None
-        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0, inst_list_idx=42)
-        dut.sim_tick()  # process execute_load
-        dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB hit
-        dut.sim_tick()  # set phys_addr
-        dut.sim_tick()  # up_once_load_translated -> dcache_load_pa_req
-        dut.lq_core.dcache_resp(0, 0xCAFE, 0)  # D-Cache response
-        dut.sim_tick()  # dcache_resp processed, completed=True
-        dut.sim_tick()  # scan fires
-        assert 42 in done_calls, (
-            f"fu_or_lsq_done_idx not fired for D-Cache load response "
-            f"(done_calls={done_calls})"
-        )
-
-    def test_store_completion_fires_done_idx(self):
-        """Store completion (store_complete via D-Cache ack) must fire
-        fu_or_lsq_done_idx with the store's inst_list_idx (Spec §1.10, §3.5)."""
-        dut = make_lsq_parent()
-        done_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
-        dut.dcache_store_pa_req.method = lambda *a, **k: None
-        sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0, inst_list_idx=99)
-        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0, inst_list_idx=99)
-        dut.sim_tick()  # process execute_store
-        sq_tag = (1 << (dut.cfg_tag_n + 1))
-        dut.translate_result(sq_tag, 0x2000, 0, False, 0)  # DTLB hit
-        dut.sim_tick()  # set phys_addr
-        dut.sim_tick()  # up_once_store_translated -> fsm='executed'
-        dut.commit_stores(tid=0, youngest_seqnum=1)
-        dut.sim_tick()  # process commit_stores -> canWB=True
-        dut.sim_tick()  # up_once_writeback_stores -> dcache_store_pa_req
-        # D-Cache ack (store_complete) via parent dcache_resp routing
-        dut.dcache_resp(sq_tag, 0, 0)
-        dut.sim_tick()  # store_complete sets completed=True
-        dut.sim_tick()  # scan fires
-        assert 99 in done_calls, (
-            f"fu_or_lsq_done_idx not fired for store completion "
-            f"(done_calls={done_calls})"
-        )
-
-    def test_split_load_merge_fires_done_idx(self):
-        """Split-load merge (both D-Cache fragment responses received) must
-        fire fu_or_lsq_done_idx with the load's inst_list_idx (Spec §1.10)."""
-        dut = make_lsq_parent()
-        done_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
-        dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
-        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        # vaddr=0xFFE, size=4: crosses 4KB page boundary
-        dut.execute_load(lq_idx, vaddr=0xFFE, tid=0, inst_list_idx=77)
-        dut.sim_tick()
-        dut.sim_tick()
-        # frag0 translate
-        dut.translate_result(0, 0xFFE, 0, False, 0)
-        dut.sim_tick()
-        dut.sim_tick()
-        # frag1 translate
-        frag1_tag = (1 << dut.cfg_tag_n)
-        dut.translate_result(frag1_tag, 0x1000, 0, False, 0)
-        dut.sim_tick()
-        dut.sim_tick()
-        # frag0 D-Cache response
-        dut.lq_core.dcache_resp(0, 0xAA, 0)
-        dut.sim_tick()
-        dut.sim_tick()
-        # frag1 D-Cache response -> merge -> completed
-        dut.lq_core.dcache_resp(frag1_tag, 0xBB00, 0)
-        dut.sim_tick()  # merge sets completed=True
-        dut.sim_tick()  # scan fires
-        assert 77 in done_calls, (
-            f"fu_or_lsq_done_idx not fired for split-load merge "
-            f"(done_calls={done_calls})"
-        )
-
-    def test_translation_fault_load_fires_done_idx(self):
-        """Translation fault on a load must fire fu_or_lsq_done_idx with the
-        load's inst_list_idx (Spec §1.10)."""
-        dut = make_lsq_parent()
-        done_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
-        dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
-        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0, inst_list_idx=55)
-        dut.sim_tick()  # process execute_load
-        dut.translate_result(0, 0, fault=1, l1_hit=False, l1_data=0)
-        dut.sim_tick()  # parent processes translate_result (fault path)
-        dut.sim_tick()  # scan fires
-        assert 55 in done_calls, (
-            f"fu_or_lsq_done_idx not fired for load translation fault "
-            f"(done_calls={done_calls})"
-        )
-
-    def test_store_translation_fault_fires_done_idx(self):
-        """Translation fault on a store must fire fu_or_lsq_done_idx with the
-        store's inst_list_idx (Spec §1.10)."""
-        dut = make_lsq_parent()
-        done_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
-        sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0, inst_list_idx=66)
-        dut.execute_store_data(sq_idx, data=0xDEAD, tid=0, inst_list_idx=66)
-        dut.sim_tick()  # process execute_store
-        sq_tag = (1 << (dut.cfg_tag_n + 1))
-        dut.translate_result(sq_tag, 0, fault=1, l1_hit=False, l1_data=0)
-        dut.sim_tick()  # parent processes translate_result (fault path)
-        dut.sim_tick()  # scan fires
-        assert 66 in done_calls, (
-            f"fu_or_lsq_done_idx not fired for store translation fault "
-            f"(done_calls={done_calls})"
-        )
-
-    def test_done_notified_prevents_double_fire(self):
-        """done_notified one-shot gate: fu_or_lsq_done_idx fires exactly ONCE
-        per entry even after multiple ticks (Spec §1.10)."""
-        dut = make_lsq_parent()
-        done_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
-        dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
-        dut.lq_core.dcache_load_pa_req.method = lambda *a, **k: None
-        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0, inst_list_idx=42)
-        dut.sim_tick()
-        dut.translate_result(0, 0x1000, 0, False, 0)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.lq_core.dcache_resp(0, 0xCAFE, 0)
-        dut.sim_tick()  # completed=True, scan fires
-        # 3 extra ticks — must NOT re-fire
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.sim_tick()
-        assert len(done_calls) == 1, (
-            f"fu_or_lsq_done_idx fired {len(done_calls)} times, expected 1 "
-            f"(done_calls={done_calls})"
-        )
-        assert done_calls[0] == 42
-
-    def test_inst_list_idx_default_zero(self):
-        """When execute_load is called without inst_list_idx, the default 0
-        is used for fu_or_lsq_done_idx (Spec §1.10, ADR 0024 D1)."""
-        dut = make_lsq_parent()
-        done_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
-        dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
-        dut.lq_core.dcache_load_pa_req.method = lambda *a, **k: None
-        lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=0)  # no inst_list_idx
-        dut.sim_tick()
-        dut.translate_result(0, 0x1000, 0, False, 0)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.lq_core.dcache_resp(0, 0xCAFE, 0)
-        dut.sim_tick()
-        dut.sim_tick()
-        assert 0 in done_calls, (
-            f"fu_or_lsq_done_idx not fired with default inst_list_idx=0 "
-            f"(done_calls={done_calls})"
-        )
+# ADR 0028: TestFuOrLsqDoneIdx removed — fu_or_lsq_done_idx eliminated
+# (IQ entry freed at issue time, no instList release callback needed).
 
 
 class TestDrainStatus:
@@ -438,7 +231,7 @@ class TestInterfaces:
         dut = make_lsq_parent()
         assert hasattr(dut, "lsq_execute_resp")
         assert hasattr(dut, "violation_signal")
-        assert hasattr(dut, "fu_or_lsq_done_idx")
+        # ADR 0028: fu_or_lsq_done_idx removed.
         assert hasattr(dut, "squash_complete")
 
     def test_stale_interfaces_removed(self):
@@ -2041,27 +1834,20 @@ class TestSquashedBypass:
     When the IQ issues a memory instruction with squashed=True (lazy squash
     detection at IQ issue time), the LSQ must SKIP all memory access (DTLB,
     CAM, D-Cache, AMO RMW, LR/SC) and short-circuit to completion: send
-    execute_resp(seqnum, 0, 0) to WriteBack and fu_or_lsq_done_idx(inst_list_idx)
-    to IQ.  This prevents squashed instructions from leaking in instList and
-    keeps the wakeup chain alive (pyisa ADR 0002).
+    execute_resp(seqnum, 0, 0) to WriteBack.  This keeps the wakeup chain
+    alive (pyisa ADR 0002).
 
-    The bypass fires fu_or_lsq_done_idx DIRECTLY (not via the C5 scan) because
-    the scan checks valid=True and would skip an entry invalidated by the
-    squash walk.  done_notified=True prevents the C5 scan from re-firing if
-    the entry is still valid.
+    ADR 0028: fu_or_lsq_done_idx removed (IQ entry freed at issue time).
+    ADR 0025: ro_inst_executed removed (completion arrival IS executed signal).
+    ADR 0028: C5 scan (up_once_fu_or_lsq_done) removed.
     """
 
     def test_squashed_load_bypass(self):
         """C6: execute_load(squashed=True) skips DTLB/CAM/D-Cache and fires
-        execute_resp(bundle) + fu_or_lsq_done_idx(inst_list_idx) directly
-        (Spec §3.11)."""
+        execute_resp(bundle) directly (Spec §3.11)."""
         dut = make_lsq_parent()
         resp_calls = []
         dut.lq_core.lsq_execute_resp.method = lambda *a, **k: resp_calls.append(a)
-        done_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda *a, **k: done_calls.append(
-            a[0] if a else None
-        )
         translate_calls = []
         dut.parent_translate_req.method = lambda *a, **k: translate_calls.append(a)
         # Insert + tick twice to fully populate the LQ entry with seqnum=10
@@ -2093,10 +1879,6 @@ class TestSquashedBypass:
         assert bundle.dest_count == 1, (
             f"execute_resp dest_count: got {bundle.dest_count}, want 1"
         )
-        # fu_or_lsq_done_idx must fire with inst_list_idx=42
-        assert done_calls == [42], (
-            f"fu_or_lsq_done_idx should fire with 42 (done_calls={done_calls})"
-        )
         # NO DTLB translation must be requested
         assert len(translate_calls) == 0, (
             f"DTLB translate_req must NOT fire on squashed bypass "
@@ -2105,15 +1887,10 @@ class TestSquashedBypass:
 
     def test_squashed_store_bypass(self):
         """C6: execute_store(squashed=True) skips DTLB/CAM/D-Cache and fires
-        execute_resp(bundle) + fu_or_lsq_done_idx(inst_list_idx) directly
-        (Spec §3.11)."""
+        execute_resp(bundle) directly (Spec §3.11)."""
         dut = make_lsq_parent()
         resp_calls = []
         dut.lq_core.lsq_execute_resp.method = lambda *a, **k: resp_calls.append(a)
-        done_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda *a, **k: done_calls.append(
-            a[0] if a else None
-        )
         translate_calls = []
         dut.parent_translate_req.method = lambda *a, **k: translate_calls.append(a)
         sq_idx = dut.insert_store(seqnum=20, tid=0, pc=0x200, mem_size=4)
@@ -2140,9 +1917,6 @@ class TestSquashedBypass:
         assert bundle.dest_count == 0, (
             f"execute_resp dest_count: got {bundle.dest_count}, want 0 (store)"
         )
-        assert done_calls == [99], (
-            f"fu_or_lsq_done_idx should fire with 99 (done_calls={done_calls})"
-        )
         assert len(translate_calls) == 0, (
             f"DTLB translate_req must NOT fire on squashed bypass "
             f"(translate_calls={translate_calls})"
@@ -2153,7 +1927,6 @@ class TestSquashedBypass:
         access happened — DTLB/CAM/D-Cache all skipped)."""
         dut = make_lsq_parent()
         dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
-        dut.fu_or_lsq_done_idx.method = lambda *a, **k: None
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x100, mem_size=4)
         dut.sim_tick(); dut.sim_tick()
         assert dut.lq_core.state_lq[lq_idx]["eff_addr_valid"] is False
@@ -2169,7 +1942,6 @@ class TestSquashedBypass:
         no commit/writeback path triggered)."""
         dut = make_lsq_parent()
         dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
-        dut.fu_or_lsq_done_idx.method = lambda *a, **k: None
         sq_idx = dut.insert_store(seqnum=20, tid=0, pc=0x200, mem_size=4)
         dut.sim_tick(); dut.sim_tick()
         assert dut.sq_store.state_sq[sq_idx]["canWB"] is False
@@ -2181,12 +1953,11 @@ class TestSquashedBypass:
 
     def test_squashed_load_entry_freed_by_squash_walk(self):
         """C6: squashed-bypass entry is freed by the normal squash walk
-        (Spec §3.8, §3.11).  The bypass fires execute_resp + done_idx directly;
+        (Spec §3.8, §3.11).  The bypass fires execute_resp directly;
         the squash walk (up_clear @update_ff) later invalidates the entry
         because seqnum > squashed_num."""
         dut = make_lsq_parent()
         dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
-        dut.fu_or_lsq_done_idx.method = lambda *a, **k: None
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x100, mem_size=4)
         dut.sim_tick(); dut.sim_tick()
         dut.execute_load(
@@ -2199,29 +1970,6 @@ class TestSquashedBypass:
         assert dut.lq_core.state_lq[lq_idx]["valid"] is False, (
             "squash walk must invalidate the squashed-bypass entry (seqnum > squashed_num)"
         )
-
-    def test_squashed_bypass_fires_done_idx_exactly_once(self):
-        """C6: squashed bypass fires fu_or_lsq_done_idx exactly ONCE.  The
-        bypass sets done_notified=True so the C5 scan (up_once_fu_or_lsq_done)
-        does not re-fire on subsequent cycles (Spec §3.11, §1.10)."""
-        dut = make_lsq_parent()
-        dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
-        done_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda *a, **k: done_calls.append(
-            a[0] if a else None
-        )
-        lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x100, mem_size=4)
-        dut.sim_tick(); dut.sim_tick()
-        dut.execute_load(
-            lq_idx, vaddr=0x2000, tid=0, inst_list_idx=42, squashed=True)
-        dut.sim_tick()  # bypass fires done_idx(42) directly + sets done_notified=True
-        # 3 extra ticks — C5 scan must NOT re-fire (done_notified=True gates it)
-        dut.sim_tick(); dut.sim_tick(); dut.sim_tick()
-        assert len(done_calls) == 1, (
-            f"fu_or_lsq_done_idx fired {len(done_calls)} times, expected 1 "
-            f"(done_calls={done_calls})"
-        )
-        assert done_calls[0] == 42
 
 
 class TestViolationAckParent:
@@ -2266,94 +2014,8 @@ class TestViolationAckParent:
         )
 
 
-class TestRoInstExecuted:
-    """H5 (Spec §1.4): ro_inst_executed(seqnum, tid) CallerIfcCL → WriteBack.
-    Signals WriteBack's in-flight tracking state machine.  Fired alongside
-    every fu_or_lsq_done_idx call (C5 scan + C6 squashed-bypass path)."""
-
-    def test_ro_inst_executed_exists(self):
-        """LSQParentCL has ro_inst_executed CallerIfcCL (Spec §1.4)."""
-        dut = make_lsq_parent()
-        assert hasattr(dut, "ro_inst_executed")
-
-    def test_ro_inst_executed_fires_on_load_completion(self):
-        """C5 scan fires ro_inst_executed(seqnum, tid) for every completed
-        load entry, alongside fu_or_lsq_done_idx(inst_list_idx) (Spec §1.4)."""
-        dut = make_lsq_parent()
-        ro_calls = []
-        dut.ro_inst_executed.method = lambda *a, **k: ro_calls.append(a)
-        dut.fu_or_lsq_done_idx.method = lambda *a, **k: None
-        dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
-        dut.lq_core.dcache_load_pa_req.method = lambda *a, **k: None
-        LOAD_SEQNUM = 7
-        LOAD_TID = 0
-        lq_idx = dut.insert_load(seqnum=LOAD_SEQNUM, tid=LOAD_TID, pc=0, mem_size=4)
-        dut.execute_load(lq_idx, vaddr=0x1000, tid=LOAD_TID,
-                         inst_list_idx=42)
-        dut.sim_tick()  # process execute_load
-        dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB hit
-        dut.sim_tick()  # set phys_addr
-        dut.sim_tick()  # up_once_load_translated -> dcache_load_pa_req
-        dut.lq_core.dcache_resp(0, 0xCAFE, 0)  # D-Cache response
-        dut.sim_tick()  # dcache_resp processed, completed=True
-        dut.sim_tick()  # C5 scan fires fu_or_lsq_done_idx + ro_inst_executed
-        assert (LOAD_SEQNUM, LOAD_TID) in ro_calls, (
-            f"ro_inst_executed should fire with (seqnum={LOAD_SEQNUM}, "
-            f"tid={LOAD_TID}) on load completion (ro_calls={ro_calls})"
-        )
-
-    def test_ro_inst_executed_fires_on_store_completion(self):
-        """C5 scan fires ro_inst_executed(seqnum, tid) for every completed
-        store entry, alongside fu_or_lsq_done_idx(inst_list_idx) (Spec §1.4,
-        §3.5 — store-complete time)."""
-        dut = make_lsq_parent()
-        ro_calls = []
-        dut.ro_inst_executed.method = lambda *a, **k: ro_calls.append(a)
-        dut.fu_or_lsq_done_idx.method = lambda *a, **k: None
-        dut.dcache_store_pa_req.method = lambda *a, **k: None
-        STORE_SEQNUM = 9
-        STORE_TID = 0
-        sq_idx = dut.insert_store(seqnum=STORE_SEQNUM, tid=STORE_TID, pc=0, mem_size=4)
-        dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=STORE_TID, inst_list_idx=99)
-        dut.execute_store_data(sq_idx, data=0xDEAD, tid=STORE_TID, inst_list_idx=99)
-        dut.sim_tick()  # process execute_store
-        sq_tag = (1 << (dut.cfg_tag_n + 1))
-        dut.translate_result(sq_tag, 0x2000, 0, False, 0)  # DTLB hit
-        dut.sim_tick()  # set phys_addr
-        dut.sim_tick()  # up_once_store_translated -> fsm='executed'
-        dut.commit_stores(tid=STORE_TID, youngest_seqnum=STORE_SEQNUM)
-        dut.sim_tick()  # process commit_stores -> canWB=True
-        dut.sim_tick()  # up_once_writeback_stores -> dcache_store_pa_req
-        # D-Cache ack (store_complete) via parent dcache_resp routing
-        dut.dcache_resp(sq_tag, 0, 0)
-        dut.sim_tick()  # store_complete sets completed=True
-        dut.sim_tick()  # C5 scan fires fu_or_lsq_done_idx + ro_inst_executed
-        assert (STORE_SEQNUM, STORE_TID) in ro_calls, (
-            f"ro_inst_executed should fire with (seqnum={STORE_SEQNUM}, "
-            f"tid={STORE_TID}) on store completion (ro_calls={ro_calls})"
-        )
-
-    def test_ro_inst_executed_fires_on_squashed_bypass(self):
-        """C6 squashed-bypass path fires ro_inst_executed(seqnum, tid)
-        alongside the direct fu_or_lsq_done_idx call (Spec §1.4, §3.11)."""
-        dut = make_lsq_parent()
-        ro_calls = []
-        dut.ro_inst_executed.method = lambda *a, **k: ro_calls.append(a)
-        dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
-        dut.fu_or_lsq_done_idx.method = lambda *a, **k: None
-        LOAD_SEQNUM = 10
-        LOAD_TID = 0
-        lq_idx = dut.insert_load(seqnum=LOAD_SEQNUM, tid=LOAD_TID, pc=0x100, mem_size=4)
-        dut.sim_tick(); dut.sim_tick()  # populate LQ entry with seqnum
-        assert dut.lq_core.state_lq[lq_idx]["seqnum"] == LOAD_SEQNUM
-        dut.execute_load(
-            lq_idx, vaddr=0x2000, tid=LOAD_TID,
-            inst_list_idx=42, squashed=True)
-        dut.sim_tick()  # bypass fires fu_or_lsq_done_idx + ro_inst_executed
-        assert (LOAD_SEQNUM, LOAD_TID) in ro_calls, (
-            f"ro_inst_executed should fire with (seqnum={LOAD_SEQNUM}, "
-            f"tid={LOAD_TID}) on squashed bypass (ro_calls={ro_calls})"
-        )
+# ADR 0025: TestRoInstExecuted removed — ro_inst_executed eliminated
+# (completion arrival IS the executed signal; no separate tracking needed).
 
 
 class TestAmoLqSqPair:
@@ -2672,13 +2334,10 @@ class TestPerPortExecuteArrays:
 
     def test_squashed_bypass_multiple_ports(self):
         """C6 squashed-bypass path still works through the per-port loop:
-        2 squashed loads in the same cycle both fire fu_or_lsq_done_idx."""
+        2 squashed loads in the same cycle both fire execute_resp (ADR 0028)."""
         dut = make_lsq_parent()
-        done_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda *a, **k: done_calls.append(
-            a[0] if a else None
-        )
-        dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
+        resp_calls = []
+        dut.lq_core.lsq_execute_resp.method = lambda *a, **k: resp_calls.append(a)
         translate_calls = []
         dut.parent_translate_req.method = lambda *a, **k: translate_calls.append(a)
         # Insert 2 loads (one per cycle) so each has a populated seqnum.
@@ -2692,17 +2351,8 @@ class TestPerPortExecuteArrays:
         dut.execute_load(lq_idx1, vaddr=0x3000, tid=0,
                          inst_list_idx=99, squashed=True)
         dut.sim_tick()  # both bypass paths fire in up_process
-        assert 42 in done_calls, (
-            f"fu_or_lsq_done_idx(42) should fire for first squashed load "
-            f"(done_calls={done_calls})"
-        )
-        assert 99 in done_calls, (
-            f"fu_or_lsq_done_idx(99) should fire for second squashed load "
-            f"(done_calls={done_calls})"
-        )
-        assert len(done_calls) == 2, (
-            f"expected 2 done_idx calls (one per port), got {len(done_calls)} "
-            f"(done_calls={done_calls})"
+        assert len(resp_calls) == 2, (
+            f"expected 2 execute_resp calls (one per port), got {len(resp_calls)}"
         )
         assert len(translate_calls) == 0, (
             "squashed bypass must NOT issue DTLB translations"
@@ -2896,8 +2546,6 @@ class TestStatusSignalsM2:
           tick 3: no further pop → update_next_cycle=False.
         """
         dut = make_lsq_parent()
-        dut.fu_or_lsq_done_idx.method = lambda *a, **k: None
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.dcache_store_pa_req.method = lambda *a, **k: None
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
         dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0, inst_list_idx=99)
@@ -2912,12 +2560,8 @@ class TestStatusSignalsM2:
         dut.sim_tick()  # up_once_writeback_stores -> dcache_store_pa_req
         # D-Cache ack (store_complete) via parent dcache_resp routing
         dut.dcache_resp(sq_tag, 0, 0)
-        dut.sim_tick()  # completed=True, scan sets done_notified=True (no pop)
-        assert dut.pending_update_next_cycle is False, (
-            f"update_next_cycle should be False BEFORE the pop tick, "
-            f"got {dut.pending_update_next_cycle}"
-        )
-        dut.sim_tick()  # SQ head POP — update_next_cycle pulses True
+        # ADR 0028: cfg_done_notify_gate removed — SQ pops immediately on completed=True.
+        dut.sim_tick()  # completed=True, SQ popped (update_next_cycle pulses True)
         assert dut.pending_update_next_cycle is True, (
             f"update_next_cycle should pulse True on the cycle SQ head is "
             f"popped, got {dut.pending_update_next_cycle} "
@@ -3380,14 +3024,11 @@ class TestEndToEndIntegration:
     # ------------------------------------------------------------------
     def test_e2e_simple_load_completion(self):
         """Full flow: insert_load -> execute_load -> DTLB translate ->
-        D-Cache resp -> fu_or_lsq_done_idx fires -> entry completed.
-        Verify done_calls and ro_calls capture lists."""
+        D-Cache resp -> entry completed.
+        ADR 0028: fu_or_lsq_done_idx removed; ADR 0025: ro_inst_executed removed."""
         dut = make_lsq_parent()
-        done_calls = []
-        ro_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
-        dut.ro_inst_executed.method = lambda *a, **k: ro_calls.append(a)
-        dut.lsq_execute_resp.method = lambda *a, **k: None
+        resp_calls = []
+        dut.lsq_execute_resp.method = lambda *a, **k: resp_calls.append(a)
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         LOAD_SEQNUM = 7
         LOAD_TID = 0
@@ -3402,14 +3043,8 @@ class TestEndToEndIntegration:
         dut.sim_tick()  # commit set_phys_addr -> up_once_load_translated -> dcache_load_pa_req
         dut.dcache_resp(0, 0xCAFE, 0)  # D-Cache response (LQ tag=0)
         dut.sim_tick()  # dcache_resp processed, completed=True
-        dut.sim_tick()  # C5 scan fires fu_or_lsq_done_idx + ro_inst_executed
-        assert LOAD_ILIDX in done_calls, (
-            f"fu_or_lsq_done_idx should fire with inst_list_idx={LOAD_ILIDX} "
-            f"on load completion (done_calls={done_calls})"
-        )
-        assert (LOAD_SEQNUM, LOAD_TID) in ro_calls, (
-            f"ro_inst_executed should fire with (seqnum={LOAD_SEQNUM}, "
-            f"tid={LOAD_TID}) on load completion (ro_calls={ro_calls})"
+        assert dut.lq_core.state_lq[lq_idx]["completed"] is True, (
+            f"load entry should be marked completed after D-Cache response"
         )
         assert dut.lq_core.state_lq[lq_idx]["completed"] is True, (
             "LQ entry should be completed after D-Cache response"
@@ -3421,14 +3056,10 @@ class TestEndToEndIntegration:
     def test_e2e_simple_store_completion(self):
         """Full flow: insert_store -> execute_store -> DTLB -> fsm=executed
         -> commit_stores -> writeback -> D-Cache store_pa_req ->
-        store_complete (dcache_resp) -> fu_or_lsq_done_idx fires ->
-        entry completed+committed."""
+        store_complete (dcache_resp) -> entry completed+committed.
+        ADR 0028: fu_or_lsq_done_idx removed; ADR 0025: ro_inst_executed removed."""
         dut = make_lsq_parent()
-        done_calls = []
-        ro_calls = []
         store_fired = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
-        dut.ro_inst_executed.method = lambda *a, **k: ro_calls.append(a)
         dut.dcache_store_pa_req.method = lambda *a, **k: store_fired.append(a)
         STORE_SEQNUM = 9
         STORE_TID = 0
@@ -3454,18 +3085,8 @@ class TestEndToEndIntegration:
         assert dut.sq_store.state_sq[sq_idx]["completed"] is True, (
             "SQ entry should be completed immediately after store_complete"
         )
-        dut.sim_tick()  # @update_ff: batch-pop gates on done_notified=False -> defers
-                         # @update_once: C5 scan sets done_notified=True
-        dut.sim_tick()  # @update_ff: batch-pop NOW pops (done_notified=True)
-                         # -> valid=False, completed=False (entry freed)
-        assert STORE_ILIDX in done_calls, (
-            f"fu_or_lsq_done_idx should fire with inst_list_idx={STORE_ILIDX} "
-            f"on store completion (done_calls={done_calls})"
-        )
-        assert (STORE_SEQNUM, STORE_TID) in ro_calls, (
-            f"ro_inst_executed should fire with (seqnum={STORE_SEQNUM}, "
-            f"tid={STORE_TID}) on store completion (ro_calls={ro_calls})"
-        )
+        # ADR 0028: cfg_done_notify_gate removed — SQ pops immediately on completed=True.
+        dut.sim_tick()  # @update_ff: batch-pop pops (completed=True) -> valid=False
         # After batch-pop: entry is freed (valid=False, completed=False)
         assert dut.sq_store.state_sq[sq_idx]["valid"] is False, (
             "SQ entry should be freed after batch-pop"
@@ -3484,9 +3105,7 @@ class TestEndToEndIntegration:
         translates → forward_query CAM hits store → forwarded data, no
         D-Cache. Uses parent interfaces only."""
         dut = make_lsq_parent()
-        done_calls = []
         dcache_load_fired = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = \
             lambda *a, **k: dcache_load_fired.append(a)
@@ -3513,10 +3132,6 @@ class TestEndToEndIntegration:
         dut.sim_tick()  # set_phys_addr → fsm='translated'
         dut.sim_tick()  # up_once_load_translated: forward CAM hits store→forwarded
         dut.sim_tick()  # C5 scan fires
-        assert LOAD_ILIDX in done_calls, (
-            f"fu_or_lsq_done_idx should fire for forwarded load "
-            f"(done_calls={done_calls})"
-        )
         assert len(dcache_load_fired) == 0, (
             f"D-Cache load request should NOT fire when store forwarding "
             f"hits (dcache_load_fired={dcache_load_fired})"
@@ -3539,7 +3154,6 @@ class TestEndToEndIntegration:
 
         # (a) Violation flow trains SSIT
         dut = make_lsq_parent()
-        dut.fu_or_lsq_done_idx.method = lambda *a: None
         dut.dcache_load_pa_req.method = lambda *a: None
         dut.dcache_store_pa_req.method = lambda *a: None
         dut.lsq_execute_resp.method = lambda *a: None
@@ -3594,8 +3208,6 @@ class TestEndToEndIntegration:
         executes. Verify the squashed entry is invalid and the new load
         completes."""
         dut = make_lsq_parent()
-        done_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         # Insert + execute the first load (will be squashed)
@@ -3624,10 +3236,6 @@ class TestEndToEndIntegration:
         assert dut.lq_core.state_lq[lq_idx_2]["completed"] is True, (
             "Replayed load should complete after squash"
         )
-        assert 2 in done_calls, (
-            f"fu_or_lsq_done_idx should fire for replayed load "
-            f"(done_calls={done_calls})"
-        )
 
     # ------------------------------------------------------------------
     # Test 6: Atomic AMO LQ+SQ pair
@@ -3638,11 +3246,7 @@ class TestEndToEndIntegration:
         The LQ reads old value via D-Cache; the SQ is non_spec until
         nonSpecInstReady. Verify both complete."""
         dut = make_lsq_parent()
-        done_calls = []
-        ro_calls = []
         dcache_load_fired = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
-        dut.ro_inst_executed.method = lambda *a, **k: ro_calls.append(a)
         dut.dcache_store_pa_req.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = \
@@ -3697,10 +3301,8 @@ class TestEndToEndIntegration:
         assert dut.sq_store.state_sq[sq_idx]["completed"] is True, (
             "AMO SQ should complete immediately after store_complete"
         )
-        dut.sim_tick()  # @update_ff: batch-pop gates on done_notified=False -> defers
-                         # @update_once: C5 scan sets done_notified=True
-        dut.sim_tick()  # @update_ff: batch-pop NOW pops (done_notified=True)
-                         # -> valid=False, completed=False (entry freed)
+        # ADR 0028: cfg_done_notify_gate removed — SQ pops immediately on completed=True.
+        dut.sim_tick()  # @update_ff: batch-pop pops (completed=True) -> valid=False
         assert dut.sq_store.state_sq[sq_idx]["valid"] is False, (
             "AMO SQ entry should be freed after batch-pop"
         )
@@ -3714,10 +3316,7 @@ class TestEndToEndIntegration:
         D-Cache write). Verify dcache_store_pa_req NOT called, entry
         completed."""
         dut = make_lsq_parent()
-        done_calls = []
         store_fired = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.dcache_store_pa_req.method = lambda *a, **k: store_fired.append(a)
         SC_SEQNUM = 1
         SC_ILIDX = 77
@@ -3745,10 +3344,6 @@ class TestEndToEndIntegration:
         assert dut.sq_store.state_sq[sq_idx]["committed"] is True, (
             "SC should be committed after fast-fail"
         )
-        assert SC_ILIDX in done_calls, (
-            f"fu_or_lsq_done_idx should fire for SC completion "
-            f"(done_calls={done_calls})"
-        )
 
     # ------------------------------------------------------------------
     # Test 8: Store backpressure retry
@@ -3760,9 +3355,6 @@ class TestEndToEndIntegration:
         eventually completes."""
         dut = make_lsq_parent()
         store_fired = []
-        done_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.dcache_store_pa_req.method = \
             lambda *a, **k: store_fired.append(a)
         sq_idx = dut.insert_store(seqnum=1, tid=0, pc=0, mem_size=4)
@@ -3800,15 +3392,10 @@ class TestEndToEndIntegration:
         assert dut.sq_store.state_sq[sq_idx]["completed"] is True, (
             "Store should complete immediately after D-Cache ack"
         )
-        dut.sim_tick()  # @update_ff: batch-pop gates on done_notified=False -> defers
-                         # @update_once: C5 scan sets done_notified=True
-        dut.sim_tick()  # @update_ff: batch-pop NOW pops entry (done_notified=True)
+        # ADR 0028: cfg_done_notify_gate removed — SQ pops immediately on completed=True.
+        dut.sim_tick()  # @update_ff: batch-pop pops (completed=True) -> valid=False
         assert dut.sq_store.state_sq[sq_idx]["valid"] is False, (
             "SQ entry should be freed after batch-pop"
-        )
-        assert 0 in done_calls, (
-            f"fu_or_lsq_done_idx should fire after store completes "
-            f"(done_calls={done_calls})"
         )
 
     # ------------------------------------------------------------------
@@ -3819,8 +3406,6 @@ class TestEndToEndIntegration:
         Younger load is barred (is_load_barred). fence_complete marks the
         fence entry completed. Younger load proceeds to completion."""
         dut = make_lsq_parent()
-        done_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         LOAD_ILIDX = 33
@@ -3850,10 +3435,6 @@ class TestEndToEndIntegration:
         assert dut.lq_core.state_lq[lq_idx]["completed"] is True, (
             "Load should complete after fence_complete removes barrier"
         )
-        assert LOAD_ILIDX in done_calls, (
-            f"fu_or_lsq_done_idx should fire for load after fence_complete "
-            f"(done_calls={done_calls})"
-        )
 
     # ------------------------------------------------------------------
     # Test 10: Multi-thread independent
@@ -3864,9 +3445,6 @@ class TestEndToEndIntegration:
         (entries in separate partitions)."""
         dut = make_lsq_parent(cfg_lq_size=8, cfg_sq_size=8,
                               cfg_max_threads=2)
-        done_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         dut.dcache_store_pa_req.method = lambda *a, **k: None
@@ -3884,10 +3462,6 @@ class TestEndToEndIntegration:
         assert dut.lq_core.state_lq[0]["tid"] == 0
         assert dut.lq_core.state_lq[0]["completed"] is True, (
             "Thread 0 load should complete"
-        )
-        assert 10 in done_calls, (
-            f"fu_or_lsq_done_idx should fire for thread 0 load "
-            f"(done_calls={done_calls})"
         )
         # Thread 1: store at SQ[4] (partition 1, base=4)
         sq_idx = dut.insert_store(seqnum=20, tid=1, pc=0, mem_size=4)
@@ -3909,10 +3483,6 @@ class TestEndToEndIntegration:
         assert dut.sq_store.state_sq[4]["completed"] is True, (
             "Thread 1 store should complete"
         )
-        assert 20 in done_calls, (
-            f"fu_or_lsq_done_idx should fire for thread 1 store "
-            f"(done_calls={done_calls})"
-        )
         # Verify per-thread partitioning
         assert dut.state_lq_alloc[0] == 1, "Thread 0 should have 1 LQ entry"
         assert dut.state_lq_alloc[1] == 0, "Thread 1 should have 0 LQ entries"
@@ -3929,7 +3499,6 @@ class TestEndToEndIntegration:
         dut = make_lsq_parent()
         viol_calls = []
         dut.violation_signal.method = lambda *a, **k: viol_calls.append(a)
-        dut.fu_or_lsq_done_idx.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         dut.dcache_store_pa_req.method = lambda *a, **k: None
@@ -3970,13 +3539,11 @@ class TestEndToEndIntegration:
     def test_e2e_squashed_bypass(self):
         """Execute load with squashed=True → parent short-circuits
         all memory access: no DTLB, no CAM, no D-Cache request.
-        Fires lsq_execute_resp + fu_or_lsq_done_idx directly."""
+        Fires lsq_execute_resp directly.
+        ADR 0028: fu_or_lsq_done_idx removed."""
         dut = make_lsq_parent()
-        done_calls = []
         resp_calls = []
         dcache_fired = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: resp_calls.append(a)
         dut.dcache_load_pa_req.method = lambda *a, **k: dcache_fired.append(a)
 
@@ -3986,9 +3553,8 @@ class TestEndToEndIntegration:
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
                          inst_list_idx=ILIDX, squashed=True)
         dut.sim_tick()  # up_process: squashed-bypass path
-        dut.sim_tick()  # C5 scan fires fu_or_lsq_done_idx
-        assert ILIDX in done_calls, (
-            f"Squashed load should fire fu_or_lsq_done_idx (done_calls={done_calls})"
+        assert len(resp_calls) == 1, (
+            f"Squashed load should fire lsq_execute_resp (resp_calls={resp_calls})"
         )
         assert len(dcache_fired) == 0, (
             "Squashed-bypass should NOT issue D-Cache request"
@@ -4004,10 +3570,7 @@ class TestEndToEndIntegration:
         """LR sets reservation. SC with is_sc=True, reservation valid
         → SC succeeds → D-Cache write. Parent interfaces only."""
         dut = make_lsq_parent()
-        done_calls = []
         store_fired = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         dut.dcache_store_pa_req.method = lambda *a, **k: store_fired.append(a)
@@ -4058,8 +3621,6 @@ class TestEndToEndIntegration:
         Store stalls at fsm='translated' until nonSpecInstReady
         clears non_spec → fsm advances to 'executed'."""
         dut = make_lsq_parent()
-        dut.fu_or_lsq_done_idx.method = lambda *a: None
-        dut.ro_inst_executed.method = lambda *a: None
         dut.dcache_store_pa_req.method = lambda *a: None
         dut.dcache_load_pa_req.method = lambda *a: None
 
@@ -4098,11 +3659,9 @@ class TestEndToEndIntegration:
         and complete immediately (same cycle as execute_load).
         Pattern identical to squashed-bypass."""
         dut = make_lsq_parent()
-        done_calls = []
+        resp_calls = []
         dcache_fired = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
-        dut.ro_inst_executed.method = lambda *a, **k: None
-        dut.lsq_execute_resp.method = lambda *a, **k: None
+        dut.lsq_execute_resp.method = lambda *a, **k: resp_calls.append(a)
         dut.dcache_load_pa_req.method = lambda *a, **k: dcache_fired.append(a)
 
         ILIDX = 99
@@ -4112,9 +3671,8 @@ class TestEndToEndIntegration:
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0,
                          inst_list_idx=ILIDX, predicated=True)
         dut.sim_tick()  # up_process: predicated-false bypass path
-        dut.sim_tick()  # C5 scan fires
-        assert ILIDX in done_calls, (
-            f"Predicated-false load should fire fu_or_lsq_done_idx (done_calls={done_calls})"
+        assert len(resp_calls) == 1, (
+            f"Predicated-false load should fire lsq_execute_resp (resp_calls={resp_calls})"
         )
         assert len(dcache_fired) == 0, (
             "Predicated-false should NOT issue D-Cache request"
@@ -4133,7 +3691,6 @@ class TestEndToEndIntegration:
         request (not forwarded from SQ)."""
         dut = make_lsq_parent()
         dcache_fired = []
-        dut.fu_or_lsq_done_idx.method = lambda *a: None
         dut.lsq_execute_resp.method = lambda *a: None
         dut.dcache_load_pa_req.method = lambda *a, **k: dcache_fired.append(a)
         dut.dcache_store_pa_req.method = lambda *a, **k: None
@@ -4173,7 +3730,6 @@ class TestEndToEndIntegration:
         """GAP-R3-3: dcache_resp to invalid/freed LQ entry increments
         state_ignored_responses[tid] counter."""
         dut = make_lsq_parent()
-        dut.fu_or_lsq_done_idx.method = lambda *a: None
         dut.lsq_execute_resp.method = lambda *a: None
         dut.dcache_load_pa_req.method = lambda *a: None
         dut.dcache_store_pa_req.method = lambda *a: None
@@ -4203,7 +3759,6 @@ class TestEndToEndIntegration:
         dut = make_lsq_parent(cfg_LSQDepCheckShift=1)
         viol_calls = []
         dut.violation_signal.method = lambda *a: viol_calls.append(a)
-        dut.fu_or_lsq_done_idx.method = lambda *a: None
         dut.lsq_execute_resp.method = lambda *a: None
         dut.dcache_load_pa_req.method = lambda *a: None
         dut.dcache_store_pa_req.method = lambda *a: None
@@ -4244,7 +3799,6 @@ class TestEndToEndIntegration:
         dut = make_lsq_parent()
         # Patch LQCoreCL for deeper FIFO (param forwarded in production)
         dut.lq_core._cfg_ResponseBufferDepth = 2
-        dut.fu_or_lsq_done_idx.method = lambda *a: None
         dut.lsq_execute_resp.method = lambda *a: None
         dut.dcache_load_pa_req.method = lambda *a: None
 
@@ -4307,8 +3861,6 @@ class TestEndToEndIntegration:
         (state_reservation_valid[tid]=True) via production wiring.
         No manual set_reservation call — driven by dcache_resp handler."""
         dut = make_lsq_parent()
-        dut.fu_or_lsq_done_idx.method = lambda *a: None
-        dut.ro_inst_executed.method = lambda *a: None
         dut.lsq_execute_resp.method = lambda *a: None
         dut.dcache_load_pa_req.method = lambda *a: None
 
@@ -4347,7 +3899,6 @@ class TestEndToEndIntegration:
         assert not hasattr(dut, 'reschedule_to_iq'), (
             "reschedule_to_iq should NOT be a parent external port (ADR 0020)"
         )
-        dut.fu_or_lsq_done_idx.method = lambda *a: None
         dut.lsq_execute_resp.method = lambda *a: None
         dut.dcache_load_pa_req.method = lambda *a: None
 
@@ -4372,9 +3923,6 @@ class TestEndToEndIntegration:
         independently in separate LQ partitions."""
         dut = make_lsq_parent(cfg_lq_size=8, cfg_sq_size=8,
                               cfg_max_threads=2)
-        done_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a: None
         dut.dcache_load_pa_req.method = lambda *a: None
 
@@ -4405,7 +3953,6 @@ class TestEndToEndIntegration:
         # Verify per-thread partitioning
         assert dut.state_lq_alloc[0] == 1, "T0: 1 LQ entry"
         assert dut.state_lq_alloc[1] == 1, "T1: 1 LQ entry"
-        assert 10 in done_calls and 20 in done_calls, "Both loads completed"
 
     # ------------------------------------------------------------------
     # E2E: TLBI full flow (tlbi_inv → stale → re-translation → sync)
@@ -4418,8 +3965,6 @@ class TestEndToEndIntegration:
         assertions only."""
         dut = make_lsq_parent()
         sync_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: None
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         dut.tlbi_sync_comp.method = lambda tid: sync_calls.append(tid)
@@ -4514,8 +4059,6 @@ class TestEndToEndIntegration:
         for assertions only."""
         dut = make_lsq_parent()
         pa_req_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: None
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: pa_req_calls.append(a)
         dut.tlbi_sync_comp.method = lambda tid: None
@@ -4573,8 +4116,6 @@ class TestEndToEndIntegration:
         Gray-box: inspects lq_core/sq_store state for assertions only."""
         dut = make_lsq_parent()
         pa_req_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: None
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: pa_req_calls.append(a)
         dut.tlbi_sync_comp.method = lambda tid: None
@@ -4630,8 +4171,6 @@ class TestEndToEndIntegration:
         Gray-box: inspects lq_core state for assertions only."""
         dut = make_lsq_parent()
         viol_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: None
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         dut.dcache_store_pa_req.method = lambda *a, **k: None
@@ -4687,8 +4226,6 @@ class TestEndToEndIntegration:
         translate_result, dcache_resp, commit_loads. Gray-box: inspects
         lq_core state_lq_count for assertions only."""
         dut = make_lsq_parent()
-        dut.fu_or_lsq_done_idx.method = lambda idx: None
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         dut.tlbi_sync_comp.method = lambda tid: None
@@ -4723,8 +4260,6 @@ class TestEndToEndIntegration:
         ic_drain. Gray-box: inspects parent state_draining/state_drain_done
         for assertions only."""
         dut = make_lsq_parent()
-        dut.fu_or_lsq_done_idx.method = lambda idx: None
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         dut.tlbi_sync_comp.method = lambda tid: None
@@ -4769,8 +4304,6 @@ class TestEndToEndIntegration:
         Gray-box: inspects sq_store state for assertions only."""
         dut = make_lsq_parent()
         store_reqs = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: None
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         dut.dcache_store_pa_req.method = lambda *a, **k: store_reqs.append(a)
@@ -4811,8 +4344,6 @@ class TestEndToEndIntegration:
         insert_store(is_fence_store=True), fence_complete, is_load_barred,
         is_store_barred (plain methods)."""
         dut = make_lsq_parent()
-        dut.fu_or_lsq_done_idx.method = lambda idx: None
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         dut.dcache_store_pa_req.method = lambda *a, **k: None
@@ -4864,8 +4395,6 @@ class TestEndToEndIntegration:
         assertions only."""
         dut = make_lsq_parent()
         store_reqs = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: None
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         dut.dcache_store_pa_req.method = lambda *a, **k: store_reqs.append(a)
@@ -4905,15 +4434,12 @@ class TestEndToEndIntegration:
         )
 
         # D-Cache ack completes the CBO store.
-        # Note: completed=True at tick 1 after ack; by tick 2 the SQ head
-        # advances and the entry is popped/reset (entry reuse).  Capture
-        # done_calls to verify completion was signaled to the parent.
-        done_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: done_calls.append(idx)
+        # ADR 0028: cfg_done_notify_gate removed — SQ pops immediately.
+        # The entry is popped (valid=False, completed=False) in the same tick.
         dut.dcache_resp(sq_tag, 0, 0)
-        dut.sim_tick()  # store_complete → completed=True
-        assert dut.sq_store.state_sq[sq_idx]["completed"] is True, (
-            "CBO store should complete after D-Cache ack"
+        dut.sim_tick()  # store_complete → completed=True, batch-pop → valid=False
+        assert dut.sq_store.state_sq[sq_idx]["valid"] is False, (
+            "CBO store entry should be freed after D-Cache ack"
         )
 
     # ------------------------------------------------------------------
@@ -4935,8 +4461,6 @@ class TestEndToEndIntegration:
         lq_core state for assertions only."""
         dut = make_lsq_parent()
         pa_req_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: None
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: pa_req_calls.append(a)
         dut.tlbi_sync_comp.method = lambda tid: None
@@ -5008,8 +4532,6 @@ class TestEndToEndIntegration:
         dut = make_lsq_parent()
         pa_req_calls = []
         resp_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: None
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: resp_calls.append(a)
         dut.dcache_load_pa_req.method = lambda *a, **k: pa_req_calls.append(a)
         dut.tlbi_sync_comp.method = lambda tid: None
@@ -5112,8 +4634,6 @@ class TestEndToEndIntegration:
         Gray-box: inspects sq_store state for assertions only."""
         dut = make_lsq_parent()
         store_reqs = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: None
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
         dut.dcache_store_pa_req.method = lambda *a, **k: store_reqs.append(a)
@@ -5169,11 +4689,11 @@ class TestEndToEndIntegration:
             "Split store should NOT complete after only frag0 ack"
         )
 
-        # Send frag1 ack — now completed=True (both acks received)
+        # Send frag1 ack — now completed=True, entry popped (ADR 0028: no gate)
         dut.dcache_resp(frag1_tag, 0, 0)
-        dut.sim_tick()
-        assert dut.sq_store.state_sq[sq_idx]["completed"] is True, (
-            "Split store should complete after BOTH fragment acks"
+        dut.sim_tick()  # store_complete → completed=True, batch-pop → valid=False
+        assert dut.sq_store.state_sq[sq_idx]["valid"] is False, (
+            "Split store entry should be freed after BOTH fragment acks"
         )
 
     # ------------------------------------------------------------------
@@ -5196,8 +4716,6 @@ class TestEndToEndIntegration:
         va_probe_reqs = []
         va_probe_pas = []
         pa_req_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: None
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dtlb_req.method = lambda *a, **k: dtlb_reqs.append(a)
         dut.dcache_va_probe_req.method = lambda *a, **k: va_probe_reqs.append(a)
@@ -5292,8 +4810,6 @@ class TestEndToEndIntegration:
         Gray-box: inspects sq_store/lq_core state for assertions only."""
         dut = make_lsq_parent()
         pa_req_calls = []
-        dut.fu_or_lsq_done_idx.method = lambda idx: None
-        dut.ro_inst_executed.method = lambda *a, **k: None
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: pa_req_calls.append(a)
         dut.dcache_store_pa_req.method = lambda *a, **k: None
@@ -5384,7 +4900,6 @@ class TestEndToEndIntegration:
             """STA: execute_store_addr sets vaddr → DTLB → PA in SQ.
             After STA + DTLB, fsm='waiting_data', data_valid=False."""
             dut = make_lsq_parent()
-            dut.fu_or_lsq_done_idx.method = lambda *a: None
             dut.dcache_store_pa_req.method = lambda *a: None
 
             PA = 0x2000
@@ -5412,7 +4927,6 @@ class TestEndToEndIntegration:
             """STD: execute_store_data after STA → fsm='executed'.
             data_valid=True after STD arrives."""
             dut = make_lsq_parent()
-            dut.fu_or_lsq_done_idx.method = lambda *a: None
             dut.dcache_store_pa_req.method = lambda *a: None
 
             PA = 0x2000; DATA = 0xDEAD
@@ -5442,7 +4956,6 @@ class TestEndToEndIntegration:
             """STD-before-STA: STD first (data_valid=True), then STA + DTLB
             → fsm goes directly to 'executed' (data already present)."""
             dut = make_lsq_parent()
-            dut.fu_or_lsq_done_idx.method = lambda *a: None
             dut.dcache_store_pa_req.method = lambda *a: None
 
             PA = 0x2000; DATA = 0xCAFE
@@ -5486,7 +4999,6 @@ class TestEndToEndIntegration:
             in the scan range, the LQ is inserted FIRST (sq_head=0), then the
             SQ."""
             dut = make_lsq_parent()
-            dut.fu_or_lsq_done_idx.method = lambda *a: None
             dut.dcache_store_pa_req.method = lambda *a: None
             dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
             dut.lq_core.dcache_load_pa_req.method = lambda *a, **k: None
@@ -5534,7 +5046,6 @@ class TestEndToEndIntegration:
             LQ is inserted FIRST (sq_head=0) so the SQ is in the forward
             scan range."""
             dut = make_lsq_parent()
-            dut.fu_or_lsq_done_idx.method = lambda *a: None
             dut.dcache_store_pa_req.method = lambda *a: None
             dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
             dut.lq_core.dcache_load_pa_req.method = lambda *a, **k: None
@@ -5590,7 +5101,6 @@ class TestEndToEndIntegration:
             to a younger load. The load must stall on the dynamic dependency,
             not receive a spurious zero forward."""
             dut = make_lsq_parent()
-            dut.fu_or_lsq_done_idx.method = lambda *a: None
             dut.dcache_store_pa_req.method = lambda *a: None
             dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
             dut.lq_core.dcache_load_pa_req.method = lambda *a, **k: None
