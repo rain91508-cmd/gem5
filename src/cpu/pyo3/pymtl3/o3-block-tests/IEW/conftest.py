@@ -92,8 +92,8 @@ def make_iew(**kwargs):
     dut.lsq_dcache_store_pa_req.method = lambda *a, **kw: None
     dut.lsq_dcache_store_pa_req.rdy = lambda: True
     dut.lsq_dtlb_req.method = lambda *a, **kw: None
-    dut.lsq_dcache_va_probe_req.method = lambda *a, **kw: None
-    dut.lsq_dcache_va_probe_pa.method = lambda *a, **kw: None
+    dut.lsq_dcache_va_probe_req.method = lambda req: None
+    dut.lsq_dcache_va_probe_pa.method = lambda req: None
     # lsq_execute_resp is internal (LSQ //= WriteBack) - do NOT mock.
 
     return dut

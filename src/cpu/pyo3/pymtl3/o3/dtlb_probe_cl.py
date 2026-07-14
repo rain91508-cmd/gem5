@@ -22,6 +22,7 @@ if _pymtl3_dir not in sys.path:
 from pymtl3 import (
     CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
 )
+from .interfaces.lsq_dcache_ifc import VAProbeReq, VAProbePA, VAProbeResp
 from .params import O3Params as P
 
 
@@ -125,11 +126,11 @@ class DTLBProbeCL(Component):
 
         # Layer 1: dcache_va_probe_resp CalleeIfcCL
         def _l1_resp_method():
-            def method(tag, hit, data):
+            def method(resp):
                 s.pending_l1_resp = True
-                s.pending_l1_tag = tag
-                s.pending_l1_hit = hit
-                s.pending_l1_data = data
+                s.pending_l1_tag = resp.tag
+                s.pending_l1_hit = resp.hit
+                s.pending_l1_data = resp.data
             return method
 
         s.dcache_va_probe_resp = CalleeIfcCL(method=_l1_resp_method(), rdy=lambda: True)
@@ -159,7 +160,7 @@ class DTLBProbeCL(Component):
                 # Send DTLB request
                 s.dtlb_req(tag, s.pending_translate_vaddr, s.pending_translate_tid, s.pending_translate_is_load)
                 # Send speculative L1 probe
-                s.dcache_va_probe_req(tag, s.pending_translate_vaddr)
+                s.dcache_va_probe_req(VAProbeReq(tag=tag, vaddr=s.pending_translate_vaddr))
                 entry["l1_probed"] = True
                 s.pending_translate_req = False
                 # GAP-R3-5: drain next from ring-buffer queue
@@ -203,7 +204,7 @@ class DTLBProbeCL(Component):
                             entry["result_sent"] = True
                         else:
                             # Normal DTLB hit: send PA for L1 tag comparison
-                            s.dcache_va_probe_pa(tag, s.pending_dtlb_paddr)
+                            s.dcache_va_probe_pa(VAProbePA(tag=tag, paddr=s.pending_dtlb_paddr))
                     else:
                         # DTLB miss: cancel L1 probe (ADR 0015)
                         entry["l1_cancelled"] = True

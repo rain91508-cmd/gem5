@@ -2,6 +2,7 @@
 import os, sys
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_lq_core
+from o3.interfaces.lsq_dcache_ifc import LoadDCacheResp, LoadToDCacheReq
 
 class TestReset:
     def test_after_reset_all_empty(self):
@@ -74,7 +75,7 @@ class TestDCacheResp:
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick()
         dut.sim_tick()
-        dut.dcache_resp(tag=0, data=0xDEAD, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0xDEAD, fault=0))
         dut.sim_tick()
         assert dut.state_lq[0]["completed"] is True
         assert dut.state_lq[0]["data"] == 0xDEAD
@@ -254,7 +255,7 @@ class TestLoadOnLoadViolation:
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # in-flight
-        dut.dcache_resp(tag=0, data=0xDEAD, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0xDEAD, fault=0))
         dut.sim_tick()  # completed
         assert dut.state_lq[0]["completed"] is True
         dut.snoop_inv(addr=0x1000)
@@ -324,7 +325,7 @@ class TestLoadOnLoadViolation:
         dut.set_phys_addr(idx=1, phys_addr=0x1000)
         dut.sim_tick()  # B in-flight
         # B completes via dcache_resp -> scan older entries
-        dut.dcache_resp(tag=1, data=0xBEEF, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=1, is_frag1=False, data=0xBEEF, fault=0))
         dut.sim_tick()  # @update_once processes dcache_resp + scans older
         dut.sim_tick()  # @update_ff commits sticky state
         # Violation raised, squash from older load A (seq=1)
@@ -349,7 +350,7 @@ class TestLoadOnLoadViolation:
         dut.sim_tick()
         dut.set_phys_addr(idx=1, phys_addr=0x1000)
         dut.sim_tick()  # B in-flight
-        dut.dcache_resp(tag=1, data=0xBEEF, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=1, is_frag1=False, data=0xBEEF, fault=0))
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_violation_valid[0] is False
@@ -371,7 +372,7 @@ class TestLoadOnLoadViolation:
         dut.sim_tick()
         dut.set_phys_addr(idx=1, phys_addr=0x9000)  # different addr
         dut.sim_tick()
-        dut.dcache_resp(tag=1, data=0xBEEF, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=1, is_frag1=False, data=0xBEEF, fault=0))
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_violation_valid[0] is False
@@ -392,7 +393,7 @@ class TestLoadOnLoadViolation:
         dut.sim_tick()
         dut.set_phys_addr(idx=1, phys_addr=0x1000)
         dut.sim_tick()
-        dut.dcache_resp(tag=1, data=0xBEEF, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=1, is_frag1=False, data=0xBEEF, fault=0))
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_violation_valid[0] is True
@@ -419,7 +420,7 @@ class TestLoadOnLoadViolation:
         dut.sim_tick()
         dut.set_phys_addr(idx=1, phys_addr=0x1000)
         dut.sim_tick()
-        dut.dcache_resp(tag=1, data=0xBEEF, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=1, is_frag1=False, data=0xBEEF, fault=0))
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_violation_valid[0] is True
@@ -437,7 +438,7 @@ class TestLoadOnLoadViolation:
         dut.sim_tick()
         dut.set_phys_addr(idx=3, phys_addr=0x2000)
         dut.sim_tick()
-        dut.dcache_resp(tag=3, data=0xCAFE, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=3, is_frag1=False, data=0xCAFE, fault=0))
         dut.sim_tick()
         dut.sim_tick()
         # Second violation dropped (already valid)
@@ -472,7 +473,7 @@ class TestFSMTranslated:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # fsm -> translated
         dut.sim_tick()  # fsm -> waiting_resp
-        dut.dcache_resp(tag=0, data=0xBEEF, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0xBEEF, fault=0))
         dut.sim_tick()  # fsm -> complete
         assert dut.state_lq[0]["fsm"] == "complete"
         assert dut.state_lq[0]["data"] == 0xBEEF
@@ -621,8 +622,8 @@ class TestADR0019Ports:
         dcache_load_pa_req with (phys_addr, size, seqnum, tag)."""
         dut = make_lq_core()
         fired = []
-        def capture(*a, **k):
-            fired.append(a)
+        def capture(req):
+            fired.append(req)
         dut.dcache_load_pa_req.method = capture
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
@@ -630,9 +631,9 @@ class TestADR0019Ports:
         dut.sim_tick()  # fsm -> translated
         dut.sim_tick()  # continuation fires dcache_load_pa_req
         assert len(fired) == 1
-        assert fired[0][0] == 0x1000  # phys_addr
-        assert fired[0][1] == 4       # size
-        assert fired[0][2] == 1       # seqnum
+        assert fired[0].phys_addr == 0x1000
+        assert fired[0].size == 4
+        # seqnum no longer carried in LoadToDCacheReq
 
 
 class TestCommitLoads:
@@ -746,8 +747,8 @@ class TestSnoopReExec:
         dcache_load_pa_req with the EXISTING (phys_addr, size, seqnum)."""
         dut = make_lq_core()
         fired = []
-        def capture(*a, **k):
-            fired.append(a)
+        def capture(req):
+            fired.append(req)
         dut.dcache_load_pa_req.method = capture
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
@@ -759,9 +760,9 @@ class TestSnoopReExec:
         dut.snoop_inv(addr=0x1000)
         dut.sim_tick()  # snoop ReExec fires
         assert len(fired) == 1
-        assert fired[0][0] == 0x1000  # existing phys_addr
-        assert fired[0][1] == 4       # size
-        assert fired[0][2] == 1       # seqnum
+        assert fired[0].phys_addr == 0x1000  # existing phys_addr
+        assert fired[0].size == 4
+        # seqnum no longer carried in LoadToDCacheReq
         assert dut.state_lq[0]["possible_load_violation"] is True
         assert dut.state_lq[0]["completed"] is False
         assert dut.state_lq[0]["fsm"] == "waiting_resp"
@@ -774,8 +775,8 @@ class TestSnoopReExec:
         already holds phys_addr from the prior DTLB translation."""
         dut = make_lq_core()
         fired = []
-        def capture(*a, **k):
-            fired.append(a)
+        def capture(req):
+            fired.append(req)
         dut.dcache_load_pa_req.method = capture
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
@@ -786,7 +787,7 @@ class TestSnoopReExec:
         dut.sim_tick()  # snoop ReExec
         # ReExec fired dcache_load_pa_req with the EXISTING PA
         assert len(fired) == 1
-        assert fired[0][0] == 0x1000  # unchanged phys_addr
+        assert fired[0].phys_addr == 0x1000  # unchanged phys_addr
         # NO DTLB re-trigger: phys_addr unchanged, eff_addr_valid still True
         assert dut.state_lq[0]["phys_addr"] == 0x1000
         assert dut.state_lq[0]["eff_addr_valid"] is True
@@ -796,14 +797,14 @@ class TestSnoopReExec:
         (Spec §3.7: committed/in-flight completed loads NOT scanned)."""
         dut = make_lq_core()
         fired = []
-        def capture(*a, **k):
-            fired.append(a)
+        def capture(req):
+            fired.append(req)
         dut.dcache_load_pa_req.method = capture
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # in-flight
-        dut.dcache_resp(tag=0, data=0xDEAD, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0xDEAD, fault=0))
         dut.sim_tick()  # completed
         assert dut.state_lq[0]["completed"] is True
         fired.clear()
@@ -816,8 +817,8 @@ class TestSnoopReExec:
         dcache_load_pa_req."""
         dut = make_lq_core()
         fired = []
-        def capture(*a, **k):
-            fired.append(a)
+        def capture(req):
+            fired.append(req)
         dut.dcache_load_pa_req.method = capture
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
@@ -837,8 +838,8 @@ class TestSnoopReExec:
         ReExec'd (force_squash_per_tid latch)."""
         dut = make_lq_core()
         fired = []
-        def capture(*a, **k):
-            fired.append(a)
+        def capture(req):
+            fired.append(req)
         dut.dcache_load_pa_req.method = capture
         # Insert older load A at idx=0
         dut.insert(0, seqnum=1, size=4, sq_head=0)
@@ -854,10 +855,10 @@ class TestSnoopReExec:
         # Snoop hits A (PA=0x1000); TSO force-squash should also ReExec B
         dut.snoop_inv(addr=0x1000)
         dut.sim_tick()  # snoop ReExec
-        # BOTH loads re-issued: A (0x1000, 4, 1) and B (0x9000, 4, 2)
+        # BOTH loads re-issued: A (idx=0) and B (idx=1)
         assert len(fired) == 2
-        reissued_seqnums = {f[2] for f in fired}
-        assert reissued_seqnums == {1, 2}
+        reissued_idxs = {f.idx for f in fired}
+        assert reissued_idxs == {0, 1}
         # Both entries marked
         assert dut.state_lq[0]["possible_load_violation"] is True
         assert dut.state_lq[1]["possible_load_violation"] is True
@@ -1094,7 +1095,7 @@ class TestTLBIStaleRetranslation:
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick()  # in-flight
-        dut.dcache_resp(tag=0, data=0xBEEF, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0xBEEF, fault=0))
         dut.sim_tick()  # completed
         assert dut.state_lq[0]["completed"] is True
         dut.tlbi_inv(tid=0)
@@ -1225,7 +1226,7 @@ class TestTLBIStaleRetranslation:
         # D-Cache response arriving.
         dut.set_phys_addr(idx=0, phys_addr=0x1500)
         dut.sim_tick()
-        dut.dcache_resp(tag=0, data=0xCAFE, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0xCAFE, fault=0))
         dut.sim_tick()
         assert dut.state_lq[0]["has_stale_translation"] is False
         assert dut.state_lq[0]["completed"] is True
@@ -1283,8 +1284,8 @@ class TestSplitUnalignedDCacheAccess:
         fwd_calls = []
         dut.forward_query.method = lambda *a, **k: fwd_calls.append(a)
         dcache_calls = []
-        def capture(*a, **k):
-            dcache_calls.append(a)
+        def capture(req):
+            dcache_calls.append(req)
         dut.dcache_load_pa_req.method = capture
         dut.insert(0, seqnum=1, size=8, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
@@ -1298,11 +1299,12 @@ class TestSplitUnalignedDCacheAccess:
         assert len(fwd_calls) == 0  # NO forward for split
         assert len(dcache_calls) == 2  # TWO D-Cache requests
         # frag0: tag=0, frag1: tag=(1<<N) (ADR 0022)
-        frag1_tag = (1 << dut.cfg_tag_n)
-        # Calls should be (paddr, size, seqnum, tag)
-        tags = {c[3] for c in dcache_calls}
-        assert 0 in tags
-        assert frag1_tag in tags
+        # frag0: is_frag1=False, frag1: is_frag1=True; both have same idx
+        idxs = {c.idx for c in dcache_calls}
+        assert 0 in idxs
+        frag1s = {c.is_frag1 for c in dcache_calls}
+        assert True in frag1s
+        assert False in frag1s
 
     def test_split_load_sets_waiting_split_resp_fsm(self):
         """A split load transitions to fsm='waiting_split_resp' after
@@ -1348,7 +1350,7 @@ class TestSplitUnalignedDCacheAccess:
         dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
         dut.sim_tick()  # -> waiting_split_resp
         # Frag0 response arrives (tag=0)
-        dut.dcache_resp(tag=0, data=0xAABB, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0xAABB, fault=0))
         dut.sim_tick()
         assert dut.state_lq[0]["frag0_received"] is True
         assert dut.state_lq[0]["frag0_data"] == 0xAABB
@@ -1367,8 +1369,7 @@ class TestSplitUnalignedDCacheAccess:
         }
         dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
         dut.sim_tick()  # -> waiting_split_resp
-        frag1_tag = (1 << dut.cfg_tag_n)  # ADR 0022: LQ frag1 for idx=0
-        dut.dcache_resp(tag=frag1_tag, data=0xCCDD, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=0, is_frag1=True, data=0xCCDD, fault=0))
         dut.sim_tick()
         assert dut.state_lq[0]["frag1_received"] is True
         assert dut.state_lq[0]["frag1_data"] == 0xCCDD
@@ -1390,13 +1391,12 @@ class TestSplitUnalignedDCacheAccess:
         }
         dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
         dut.sim_tick()  # -> waiting_split_resp
-        frag1_tag = (1 << dut.cfg_tag_n)
         # Frag0 arrives first
-        dut.dcache_resp(tag=0, data=0xAABB, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0xAABB, fault=0))
         dut.sim_tick()
         assert dut.state_lq[0]["completed"] is False
         # Frag1 arrives -> merge
-        dut.dcache_resp(tag=frag1_tag, data=0xCCDD, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=0, is_frag1=True, data=0xCCDD, fault=0))
         dut.sim_tick()
         assert dut.state_lq[0]["completed"] is True
         expected = 0xAABB | (0xCCDD << (4 * 8))  # 0xCCDDAABB
@@ -1417,13 +1417,12 @@ class TestSplitUnalignedDCacheAccess:
         }
         dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
         dut.sim_tick()
-        frag1_tag = (1 << dut.cfg_tag_n)
         # Frag1 arrives FIRST this time
-        dut.dcache_resp(tag=frag1_tag, data=0xCCDD, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=0, is_frag1=True, data=0xCCDD, fault=0))
         dut.sim_tick()
         assert dut.state_lq[0]["completed"] is False
         # Frag0 arrives -> merge
-        dut.dcache_resp(tag=0, data=0xAABB, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0xAABB, fault=0))
         dut.sim_tick()
         assert dut.state_lq[0]["completed"] is True
         expected = 0xAABB | (0xCCDD << (4 * 8))
@@ -1444,11 +1443,10 @@ class TestSplitUnalignedDCacheAccess:
         }
         dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
         dut.sim_tick()
-        frag1_tag = (1 << dut.cfg_tag_n)
         # Frag0 faults, frag1 succeeds
-        dut.dcache_resp(tag=0, data=0, fault=0x10)
+        dut.dcache_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0, fault=0x10))
         dut.sim_tick()
-        dut.dcache_resp(tag=frag1_tag, data=0xCCDD, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=0, is_frag1=True, data=0xCCDD, fault=0))
         dut.sim_tick()
         assert dut.state_lq[0]["completed"] is True
         # execute_resp(bundle) — frag0 fault has priority
@@ -1469,10 +1467,9 @@ class TestSplitUnalignedDCacheAccess:
         }
         dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
         dut.sim_tick()
-        frag1_tag = (1 << dut.cfg_tag_n)
-        dut.dcache_resp(tag=0, data=0xAABB, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0xAABB, fault=0))
         dut.sim_tick()
-        dut.dcache_resp(tag=frag1_tag, data=0, fault=0x20)
+        dut.dcache_resp(LoadDCacheResp(idx=0, is_frag1=True, data=0, fault=0x20))
         dut.sim_tick()
         assert dut.state_lq[0]["completed"] is True
         assert resp_calls[0][0].fault == 0x20
@@ -1491,10 +1488,9 @@ class TestSplitUnalignedDCacheAccess:
         }
         dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
         dut.sim_tick()
-        frag1_tag = (1 << dut.cfg_tag_n)
-        dut.dcache_resp(tag=0, data=0xAABB, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0xAABB, fault=0))
         dut.sim_tick()
-        dut.dcache_resp(tag=frag1_tag, data=0xCCDD, fault=0)
+        dut.dcache_resp(LoadDCacheResp(idx=0, is_frag1=True, data=0xCCDD, fault=0))
         dut.sim_tick()
         assert dut.state_lq[0]["frag0_received"] is False
         assert dut.state_lq[0]["frag1_received"] is False

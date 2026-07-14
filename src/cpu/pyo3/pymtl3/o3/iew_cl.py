@@ -161,7 +161,8 @@ class IEWCL(Component):
         s.lsq_dcache_va_probe_pa = s.lsq.dcache_va_probe_pa  # → external L1 D-Cache PA tag compare
         s.dtlb_resp = s.lsq.dtlb_resp  # ← from external DTLB
         s.dcache_va_probe_resp = s.lsq.dcache_va_probe_resp  # ← from external L1 D-Cache
-        s.lsq_dcache_resp = s.lsq.dcache_resp
+        s.lsq_dcache_load_resp = s.lsq.dcache_load_resp  # ← from external D-Cache (load data)
+        s.lsq_dcache_store_resp = s.lsq.dcache_store_resp  # ← from external D-Cache (store ack)
         s.lsq_dcache_load_pa_req = s.lsq.dcache_load_pa_req
         s.lsq_dcache_store_pa_req = s.lsq.dcache_store_pa_req
 

@@ -35,6 +35,7 @@ from pymtl3 import (
 )
 from .interfaces.fu_complete_ifc import LSQExecuteRespBundle
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
+from .interfaces.lsq_dcache_ifc import LoadDCacheResp, StoreDCacheResp, VAProbeResp
 from .params import O3Params as P
 from .dtlb_probe_cl import DTLBProbeCL
 from .sq_store_cl import SQStoreCL
@@ -686,51 +687,39 @@ class LSQParentCL(Component):
         # ADR 0015: L1 D-Cache returns VA probe result → forward to
         # DTLBProbeCL.dcache_va_probe_resp for hit/miss + tag comparison.
         def _dcache_va_probe_resp_method():
-            def method(tag, hit, data):
-                s.dtlb_probe.dcache_va_probe_resp(tag, hit, data)
+            def method(resp):
+                s.dtlb_probe.dcache_va_probe_resp(resp)
             return method
         s.dcache_va_probe_resp = CalleeIfcCL(
             method=_dcache_va_probe_resp_method(), rdy=lambda: True,
         )
 
-        # --- Layer 1: dcache_resp CalleeIfcCL (ADR 0022, ADR 0023 G6) ---
-        # D-Cache response routing: decodes the bit-field tag
-        # [is_sq:1][is_frag1:1][idx:N] (ADR 0022) and forwards to the
-        # appropriate sub-block.
-        #   - is_sq=0 (LQ): forward (tag, data, fault) to lq_core.dcache_resp
-        #     so LQCoreCL can complete the load (data fill + violation scan).
-        #   - is_sq=1 (SQ): call sq_store.store_complete(tid, sq_idx, is_frag1)
-        #     — tid is read from sq_store.state_sq[idx]["tid"] so multi-threaded
-        #     routing works.  data/fault are ignored for stores (ADR 0023).
-        #     The store_complete handler sets completed=True and the pending
-        #     flags for batch-pop + storeInFlight clear + store_complete_notify.
-        # Direct-forward pattern (no pending state): each sub-block's
-        # CalleeIfcCL method buffers to its own pending_*; this router just
-        # decodes the tag and dispatches.
-        def _dcache_resp_method():
-            def method(tag, data, fault):
-                N = s.cfg_tag_n
-                idx_mask = (1 << N) - 1
-                actual_idx = tag & idx_mask
-                is_frag1 = (tag >> N) & 1
-                is_sq = (tag >> (N + 1)) & 1
-                if is_sq:
-                    # SQ store response — route to store_complete (ADR 0023).
-                    # tid is read from the SQ entry itself (multi-thread safe).
-                    if actual_idx < s.cfg_sq_size:
-                        entry = s.sq_store.state_sq[actual_idx]
-                        if entry["valid"]:
-                            s.sq_store.store_complete(
-                                entry["tid"], actual_idx, is_frag1
-                            )
-                else:
-                    # LQ load response — forward to lq_core.dcache_resp
-                    # unchanged (tag, data, fault).  LQCoreCL decodes the
-                    # tag itself for split-load fragment merging.
-                    s.lq_core.dcache_resp(tag, data, fault)
+        # --- Layer 1: dcache_load_resp CalleeIfcCL (ADR 0022, ADR 0023 G6) ---
+        # D-Cache → LQ load-data response.  Direct-forward to lq_core.dcache_resp.
+        def _dcache_load_resp_method():
+            def method(resp):
+                s.lq_core.dcache_resp(resp)
             return method
-        s.dcache_resp = CalleeIfcCL(
-            method=_dcache_resp_method(), rdy=lambda: True,
+        s.dcache_load_resp = CalleeIfcCL(
+            method=_dcache_load_resp_method(), rdy=lambda: True,
+        )
+
+        # --- Layer 1: dcache_store_resp CalleeIfcCL (ADR 0022, ADR 0023 G6) ---
+        # D-Cache → SQ store-completion response.  Routes to sq_store.store_complete.
+        # tid is read from the SQ entry itself (multi-thread safe).
+        # data/fault are carried in the dataclass for forward-compatibility but
+        # currently ignored by the SQ (ADR 0023).
+        def _dcache_store_resp_method():
+            def method(resp):
+                if resp.idx < s.cfg_sq_size:
+                    entry = s.sq_store.state_sq[resp.idx]
+                    if entry["valid"]:
+                        s.sq_store.store_complete(
+                            entry["tid"], resp.idx, resp.is_frag1
+                        )
+            return method
+        s.dcache_store_resp = CalleeIfcCL(
+            method=_dcache_store_resp_method(), rdy=lambda: True,
         )
 
         # --- Layer 1: snoop_inv CalleeIfcCL (Spec §1.7, ADR 0016) ---

@@ -8,6 +8,7 @@ import os, sys
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_tlbi_controller
 from pymtl3 import Component, DefaultPassGroup
+from o3.interfaces.lsq_dcache_ifc import LoadDCacheResp, VAProbeResp
 
 
 # ---------------------------------------------------------------------------
@@ -197,8 +198,8 @@ def _mock_lsq_externals(lsq):
     lsq.dcache_store_pa_req.method = lambda *a, **k: None
     lsq.dcache_store_pa_req.rdy = lambda: True
     lsq.dtlb_probe.dtlb_req.method = lambda *a, **k: None
-    lsq.dtlb_probe.dcache_va_probe_req.method = lambda *a, **k: None
-    lsq.dtlb_probe.dcache_va_probe_pa.method = lambda *a, **k: None
+    lsq.dtlb_probe.dcache_va_probe_req.method = lambda req: None
+    lsq.dtlb_probe.dcache_va_probe_pa.method = lambda req: None
     lsq.lq_core.violation_signal.method = lambda *a, **k: None
     if hasattr(lsq.lq_core, "translate_req"):
         lsq.lq_core.translate_req.method = lambda *a, **k: None
@@ -275,7 +276,7 @@ class TestIntegrationWithLSQ:
         harness.sim_tick(); harness.sim_tick()  # set_phys_addr -> translated
 
         # D-Cache response clears the stale flag.
-        lsq.lq_core.dcache_resp(tag=0, data=0xBEEF, fault=0)
+        lsq.lq_core.dcache_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0xBEEF, fault=0))
         harness.sim_tick(); harness.sim_tick()
 
         # 4. Tick until the controller fires tlbi_complete(0).

@@ -19,6 +19,7 @@ if _pymtl3_dir not in sys.path:
 from pymtl3 import (
     CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
 )
+from .interfaces.lsq_dcache_ifc import StoreToDCacheReq
 from .params import O3Params as P
 
 
@@ -272,7 +273,7 @@ class SQStoreCL(Component):
         # CallerIfcCL outputs
         # ADR 0022 (G5): dcache_store_pa_req now carries a 5th `tag` arg
         # encoding the SQ entry index for D-Cache response routing.
-        s.dcache_store_pa_req = CallerIfcCL()  # @export  (phys_addr, size, data, cbo_type, tag) — ADR 0019, ADR 0022
+        s.dcache_store_pa_req = CallerIfcCL()  # @export  StoreToDCacheReq(phys_addr, size, data, cbo_type, idx, is_frag1)
         s.violation_check = CallerIfcCL()  # @export  (store_phys_addr, store_size, store_lq_head)
         # C1: store_complete_notify CallerIfcCL — fires (seqnum,) to LQCoreCL
         # when a store's D-Cache writeback is ack'd, so LQCoreCL can un-stall
@@ -976,19 +977,17 @@ class SQStoreCL(Component):
                 # completed=True only when BOTH acks arrive.
                 if entry["split"] is not None:
                     sp = entry["split"]
-                    frag0_tag = (1 << (s.cfg_tag_n + 1)) | idx
-                    frag1_tag = frag0_tag | (1 << s.cfg_tag_n)
                     if not entry["is_all_zeros"]:
-                        s.dcache_store_pa_req(
-                            sp["frag0_paddr"], sp["frag0_size"],
-                            entry["store_data"], entry["cbo_type"],
-                            frag0_tag,
-                        )
-                        s.dcache_store_pa_req(
-                            sp["frag1_paddr"], sp["frag1_size"],
-                            entry["store_data"], entry["cbo_type"],
-                            frag1_tag,
-                        )
+                        s.dcache_store_pa_req(StoreToDCacheReq(
+                            phys_addr=sp["frag0_paddr"], size=sp["frag0_size"],
+                            data=entry["store_data"], cbo_type=entry["cbo_type"],
+                            idx=idx, is_frag1=False,
+                        ))
+                        s.dcache_store_pa_req(StoreToDCacheReq(
+                            phys_addr=sp["frag1_paddr"], size=sp["frag1_size"],
+                            data=entry["store_data"], cbo_type=entry["cbo_type"],
+                            idx=idx, is_frag1=True,
+                        ))
                     entry["committed"] = True
                     entry["fsm"] = "committed"
                     s.next_storeInFlight[tid] = True
@@ -1009,12 +1008,11 @@ class SQStoreCL(Component):
                     pa_val = entry["phys_addr"]
                     sz_val = entry["size"]
                     sd_val = entry["store_data"]
-                    # ADR 0022 (G5): tag = (1<<(N+1))|idx for non-split
-                    # SQ frag0 (is_sq=1, is_frag1=0).
-                    tag_val = (1 << (s.cfg_tag_n + 1)) | idx
-                    s.dcache_store_pa_req(
-                        pa_val, sz_val, sd_val, cbo_type_val, tag_val
-                    )
+                    s.dcache_store_pa_req(StoreToDCacheReq(
+                        phys_addr=pa_val, size=sz_val,
+                        data=sd_val, cbo_type=cbo_type_val,
+                        idx=idx, is_frag1=False,
+                    ))
                 else:
                     s.pending_isStoreBlocked[tid] = False  # R15
                 entry["committed"] = True

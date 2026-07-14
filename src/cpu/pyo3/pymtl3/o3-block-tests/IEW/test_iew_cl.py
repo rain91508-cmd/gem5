@@ -12,6 +12,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
+from o3.interfaces.lsq_dcache_ifc import LoadDCacheResp, StoreDCacheResp, LoadToDCacheReq, StoreToDCacheReq, VAProbeResp
 
 from conftest import make_iew
 from o3.interfaces.fu_complete_ifc import (
@@ -1000,7 +1001,7 @@ class TestE2ELoadMemoryPath:
         # was fired alongside dtlb_req but stubbed to no-op in conftest, so
         # we must manually drive the response to complete the translation.
         # hit=False forces a D-Cache lookup (no L1 hit shortcut).
-        dut.dcache_va_probe_resp(tag, False, 0)  # tag, hit, data
+        dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))  # tag, hit, data
 
         # Tick until D-Cache load request fires
         for _ in range(10):
@@ -1012,25 +1013,26 @@ class TestE2ELoadMemoryPath:
             dcache_load_calls
         ), "lsq_dcache_load_pa_req never fired — DTLB resp did not complete"
         load_args = dcache_load_calls[0]
+        load_req = load_args[0]
         # Signal 1: phys_addr
         assert (
-            load_args[0] == 0x1000
-        ), f"dcache_load_pa_req phys_addr: expected 0x1000, got {load_args[0]}"
+            load_req.phys_addr == 0x1000
+        ), f"dcache_load_pa_req phys_addr: expected 0x1000, got {load_req.phys_addr}"
         # Signal 2: size
         assert (
-            load_args[1] == 4
-        ), f"dcache_load_pa_req size: expected 4, got {load_args[1]}"
-        # Signal 3: seqnum
+            load_req.size == 4
+        ), f"dcache_load_pa_req size: expected 4, got {load_req.size}"
+        # Signal 3: idx (LQ entry index; non-split load is the first, idx=0)
         assert (
-            load_args[2] == 1
-        ), f"dcache_load_pa_req seqnum: expected 1, got {load_args[2]}"
-        # Signal 4: tag (same as LQ idx for non-split)
+            load_req.idx == 0
+        ), f"dcache_load_pa_req idx: expected 0, got {load_req.idx}"
+        # Signal 4: is_frag1 (False for non-split load)
         assert (
-            load_args[3] == 0
-        ), f"dcache_load_pa_req tag: expected 0, got {load_args[3]}"
+            load_req.is_frag1 is False
+        ), f"dcache_load_pa_req is_frag1: expected False, got {load_req.is_frag1}"
 
         # Respond to D-Cache: return data=0xCAFE
-        dut.lsq_dcache_resp(tag, 0xCAFE, 0)  # tag, data, fault
+        dut.lsq_dcache_load_resp(LoadDCacheResp(idx=tag, is_frag1=False, data=0xCAFE, fault=0))  # tag, data, fault
 
         # Tick until rf_write fires (D-Cache resp → lsq_execute_resp → WB → rf_write).
         # AddressCalcFU skips fu_complete for LDA uops — only lsq_execute_resp
@@ -1158,7 +1160,7 @@ class TestE2EStoreMemoryPath:
         # Drive L1 VA-probe response (VIPT path).  DTLBProbeCL waits for
         # the L1 probe response before firing translate_result.
         # hit=False forces a D-Cache lookup.
-        dut.dcache_va_probe_resp(sq_tag, False, 0)
+        dut.dcache_va_probe_resp(VAProbeResp(tag=sq_tag, hit=False, data=0))
 
         # Tick for DTLB → translate_result → set_phys_addr → fsm='executed'.
         for _ in range(8):
@@ -1189,26 +1191,31 @@ class TestE2EStoreMemoryPath:
             store_req_calls
         ), "lsq_dcache_store_pa_req never fired — store did not reach writeback"
         args = store_req_calls[0]
+        store_req = args[0]
         # Signal 1: phys_addr
         assert (
-            args[0] == 0x2000
-        ), f"dcache_store_pa_req phys_addr: expected 0x2000, got {args[0]}"
+            store_req.phys_addr == 0x2000
+        ), f"dcache_store_pa_req phys_addr: expected 0x2000, got {store_req.phys_addr}"
         # Signal 2: size
         assert (
-            args[1] == 4
-        ), f"dcache_store_pa_req size: expected 4, got {args[1]}"
+            store_req.size == 4
+        ), f"dcache_store_pa_req size: expected 4, got {store_req.size}"
         # Signal 3: store_data
         assert (
-            args[2] == 0xDEAD
-        ), f"dcache_store_pa_req store_data: expected 0xDEAD, got {args[2]}"
+            store_req.data == 0xDEAD
+        ), f"dcache_store_pa_req store_data: expected 0xDEAD, got {store_req.data}"
         # Signal 4: cbo_type (0 for non-CBO store)
         assert (
-            args[3] == 0
-        ), f"dcache_store_pa_req cbo_type: expected 0, got {args[3]}"
-        # Signal 5: tag (SQ bit-field tag)
+            store_req.cbo_type == 0
+        ), f"dcache_store_pa_req cbo_type: expected 0, got {store_req.cbo_type}"
+        # Signal 5: idx (SQ entry index; non-split store is the first, idx=0)
         assert (
-            args[4] == sq_tag
-        ), f"dcache_store_pa_req tag: expected {sq_tag}, got {args[4]}"
+            store_req.idx == 0
+        ), f"dcache_store_pa_req idx: expected 0, got {store_req.idx}"
+        # Signal 6: is_frag1 (False for non-split store)
+        assert (
+            store_req.is_frag1 is False
+        ), f"dcache_store_pa_req is_frag1: expected False, got {store_req.is_frag1}"
 
 
 # ---------------------------------------------------------------------------
@@ -1252,9 +1259,9 @@ class TestE2EVAProbePath:
         va_probe_req_calls = []
         _orig_req = dut.lsq_dcache_va_probe_req.method
 
-        def _cap_req(*a, **kw):
-            va_probe_req_calls.append(a)
-            _orig_req(*a, **kw)
+        def _cap_req(req):
+            va_probe_req_calls.append(req)
+            _orig_req(req)
 
         dut.lsq_dcache_va_probe_req.method = _cap_req
 
@@ -1302,15 +1309,15 @@ class TestE2EVAProbePath:
         assert (
             dtlb_req_calls
         ), "lsq_dtlb_req never fired (va_probe_req fired without dtlb_req)"
-        args = va_probe_req_calls[0]
+        req = va_probe_req_calls[0]
         # Signal 1: tag (must match DTLB req tag)
-        assert args[0] == dtlb_req_calls[0][0], (
+        assert req.tag == dtlb_req_calls[0][0], (
             f"va_probe_req tag: expected {dtlb_req_calls[0][0]}, "
-            f"got {args[0]}"
+            f"got {req.tag}"
         )
         # Signal 2: vaddr (must match DTLB req vaddr)
         assert (
-            args[1] == 0x1000
+            req.vaddr == 0x1000
         ), f"va_probe_req vaddr: expected 0x1000, got {args[1]}"
 
     def test_va_probe_pa_fires_on_dtlb_hit(self):
@@ -1331,9 +1338,9 @@ class TestE2EVAProbePath:
         va_probe_pa_calls = []
         _orig_pa = dut.lsq_dcache_va_probe_pa.method
 
-        def _cap_pa(*a, **kw):
-            va_probe_pa_calls.append(a)
-            _orig_pa(*a, **kw)
+        def _cap_pa(req):
+            va_probe_pa_calls.append(req)
+            _orig_pa(req)
 
         dut.lsq_dcache_va_probe_pa.method = _cap_pa
 
@@ -1384,7 +1391,7 @@ class TestE2EVAProbePath:
         # Drive L1 VA-probe response (VIPT path) — DTLBProbeCL waits for
         # the L1 probe response before firing translate_result (same as
         # Task 5).  hit=False forces a D-Cache lookup (no L1 hit shortcut).
-        dut.dcache_va_probe_resp(tag, False, 0)
+        dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
 
         # va_probe_pa fires in up_process when DTLB hit is processed
         # (before translate_result, which requires the L1 response)
@@ -1396,15 +1403,15 @@ class TestE2EVAProbePath:
         assert (
             va_probe_pa_calls
         ), "lsq_dcache_va_probe_pa never fired on DTLB hit"
-        args = va_probe_pa_calls[0]
+        req = va_probe_pa_calls[0]
         # Signal 1: tag
         assert (
-            args[0] == tag
-        ), f"va_probe_pa tag: expected {tag}, got {args[0]}"
+            req.tag == tag
+        ), f"va_probe_pa tag: expected {tag}, got {req.tag}"
         # Signal 2: paddr (translated physical address)
         assert (
-            args[1] == 0x1000
-        ), f"va_probe_pa paddr: expected 0x1000, got {args[1]}"
+            req.paddr == 0x1000
+        ), f"va_probe_pa paddr: expected 0x1000, got {req.paddr}"
 
     def test_dcache_va_probe_resp_accepted(self):
         """Verify dcache_va_probe_resp(tag, hit, data) is accepted without
@@ -1464,7 +1471,7 @@ class TestE2EVAProbePath:
 
         # Drive VA probe response: hit=True, data=0xBEEF.
         # This must not crash and must be processed by DTLBProbeCL.
-        dut.dcache_va_probe_resp(tag, True, 0xBEEF)
+        dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=True, data=0xBEEF))
         dut.sim_tick()  # process VA probe response in up_process
 
         # Verify signal acceptance: the DTLBProbeCL entry should have
@@ -3660,7 +3667,7 @@ class TestE2EPureCommitLoadsPath:
 
         # Respond to DTLB + VA probe
         dut.dtlb_resp(tag, 0x1000, 0, False)
-        dut.dcache_va_probe_resp(tag, False, 0)
+        dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
 
         # Tick until D-Cache load req fires
         for _ in range(10):
@@ -3671,7 +3678,7 @@ class TestE2EPureCommitLoadsPath:
         assert dcache_load_calls, "D-Cache load req never fired"
 
         # Respond to D-Cache: load completes
-        dut.lsq_dcache_resp(tag, 0xCAFE, 0)
+        dut.lsq_dcache_load_resp(LoadDCacheResp(idx=tag, is_frag1=False, data=0xCAFE, fault=0))
 
         # Tick for completion
         for _ in range(5):
@@ -3882,7 +3889,7 @@ class TestE2EPureTLBIInv:
 
         # Respond to DTLB + VA probe to complete translation
         dut.dtlb_resp(tag, 0x1000, 0, False)
-        dut.dcache_va_probe_resp(tag, False, 0)
+        dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
 
         # Tick for translation to complete (eff_addr_valid=True)
         for _ in range(5):
@@ -3990,7 +3997,7 @@ class TestE2EPureSnoopInv:
 
         # Respond to DTLB + VA probe
         dut.dtlb_resp(tag, 0x1000, 0, False)
-        dut.dcache_va_probe_resp(tag, False, 0)
+        dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
 
         # Tick until first D-Cache load req fires (load is now in-flight)
         for _ in range(10):
@@ -4636,7 +4643,7 @@ class TestE2EPureLoadDataReturnPath:
 
         # Complete DTLB + VA probe
         dut.dtlb_resp(tag, 0x1000, 0, False)
-        dut.dcache_va_probe_resp(tag, False, 0)
+        dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
 
         # Tick until D-Cache load req fires
         dcache_load_calls = []
@@ -4655,7 +4662,7 @@ class TestE2EPureLoadDataReturnPath:
         assert dcache_load_calls, "D-Cache load req never fired"
 
         # Respond to D-Cache with data=0xCAFE
-        dut.lsq_dcache_resp(tag, 0xCAFE, 0)
+        dut.lsq_dcache_load_resp(LoadDCacheResp(idx=tag, is_frag1=False, data=0xCAFE, fault=0))
 
         # Tick until lsq_execute_resp fires
         for _ in range(10):
@@ -5042,7 +5049,7 @@ class TestE2EPureSplitLoadPath:
             paddr = paddrs[i]
             dut.dtlb_resp(tag, paddr, 0, False)
             dut.sim_tick()
-            dut.dcache_va_probe_resp(tag, False, 0)
+            dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
             dut.sim_tick()
 
         # Tick until both dcache_load_pa_req calls fire
@@ -5057,21 +5064,33 @@ class TestE2EPureSplitLoadPath:
         )
 
         # Verify the two calls have different PAs and tags
-        # dcache_load_pa_req signature: (phys_addr, size, seqnum, tag)
+        # dcache_load_pa_req signature: LoadToDCacheReq(phys_addr, size, idx, is_frag1)
         call0 = dcache_load_calls[0]
         call1 = dcache_load_calls[1]
+        req0 = call0[0]
+        req1 = call1[0]
 
-        # frag0: PA=0xFFD, tag=0 (lq_idx)
-        # frag1: PA=0x1000, tag=(1<<N)|0 = 32 (N=5 for LQSize=32)
-        assert call0[0] == 0xFFD, (
-            f"frag0 PA: expected 0xFFD, got {hex(call0[0])}"
+        # frag0: PA=0xFFD, idx=0 (lq_idx), is_frag1=False
+        # frag1: PA=0x1000, idx=0 (lq_idx), is_frag1=True
+        assert req0.phys_addr == 0xFFD, (
+            f"frag0 PA: expected 0xFFD, got {hex(req0.phys_addr)}"
         )
-        assert call1[0] == 0x1000, (
-            f"frag1 PA: expected 0x1000, got {hex(call1[0])}"
+        assert req1.phys_addr == 0x1000, (
+            f"frag1 PA: expected 0x1000, got {hex(req1.phys_addr)}"
         )
-        assert call0[3] != call1[3], (
-            f"frag0 and frag1 tags should differ: "
-            f"frag0={call0[3]}, frag1={call1[3]}"
+        assert req0.is_frag1 != req1.is_frag1, (
+            f"frag0 and frag1 is_frag1 flags should differ: "
+            f"frag0={req0.is_frag1}, frag1={req1.is_frag1}"
+        )
+        assert req0.is_frag1 is False, (
+            f"frag0 is_frag1 should be False, got {req0.is_frag1}"
+        )
+        assert req1.is_frag1 is True, (
+            f"frag1 is_frag1 should be True, got {req1.is_frag1}"
+        )
+        assert req0.idx == req1.idx, (
+            f"frag0 and frag1 should share idx (same LQ entry): "
+            f"frag0={req0.idx}, frag1={req1.idx}"
         )
 
 
@@ -5165,7 +5184,7 @@ class TestE2EPureTLBMissDefer:
         )
 
         # Respond to the (cancelled) L1 probe — must be ignored
-        dut.dcache_va_probe_resp(tag, False, 0)
+        dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
         dut.sim_tick()
 
         # Still no dcache_load_pa_req (L1 resp ignored due to l1_cancelled)
@@ -5189,10 +5208,11 @@ class TestE2EPureTLBMissDefer:
         )
 
         # Verify the PA is correct
-        # dcache_load_pa_req signature: (phys_addr, size, seqnum, tag)
+        # dcache_load_pa_req signature: LoadToDCacheReq(phys_addr, size, idx, is_frag1)
         call = dcache_load_calls[0]
-        assert call[0] == 0x1000, (
-            f"dcache_load_pa_req PA: expected 0x1000, got {hex(call[0])}"
+        req = call[0]
+        assert req.phys_addr == 0x1000, (
+            f"dcache_load_pa_req PA: expected 0x1000, got {hex(req.phys_addr)}"
         )
 
 
@@ -5270,7 +5290,7 @@ class TestE2EPureSCPath:
 
         # Complete DTLB + VA probe for LR
         dut.dtlb_resp(lr_tag, 0x2000, 0, False)
-        dut.dcache_va_probe_resp(lr_tag, False, 0)
+        dut.dcache_va_probe_resp(VAProbeResp(tag=lr_tag, hit=False, data=0))
 
         # Spy on dcache_load_pa_req
         dcache_load_calls = []
@@ -5290,7 +5310,7 @@ class TestE2EPureSCPath:
         assert dcache_load_calls, "dcache_load_pa_req never fired for LR"
 
         # Respond to D-Cache with data=0xCAFE
-        dut.lsq_dcache_resp(lr_tag, 0xCAFE, 0)
+        dut.lsq_dcache_load_resp(LoadDCacheResp(idx=lr_tag, is_frag1=False, data=0xCAFE, fault=0))
 
         # Tick until LR completes and sets reservation
         for _ in range(10):
@@ -5343,7 +5363,7 @@ class TestE2EPureSCPath:
 
         # Complete DTLB + VA probe for SC
         dut.dtlb_resp(sc_sq_tag, 0x2000, 0, False)
-        dut.dcache_va_probe_resp(sc_sq_tag, False, 0)
+        dut.dcache_va_probe_resp(VAProbeResp(tag=sc_sq_tag, hit=False, data=0))
 
         # Tick until SC store reaches fsm='executed'
         for _ in range(10):
@@ -5372,9 +5392,11 @@ class TestE2EPureSCPath:
         )
 
         # Verify the store PA
+        # dcache_store_pa_req signature: StoreToDCacheReq(phys_addr, size, data, cbo_type, idx, is_frag1)
         args = store_req_calls[0]
-        assert args[0] == 0x2000, (
-            f"dcache_store_pa_req PA: expected 0x2000, got {hex(args[0])}"
+        store_req = args[0]
+        assert store_req.phys_addr == 0x2000, (
+            f"dcache_store_pa_req PA: expected 0x2000, got {hex(store_req.phys_addr)}"
         )
 
 
@@ -5788,7 +5810,7 @@ class TestE2EPureSquashDuringLsqExecute:
 
         # Respond to DTLB + VA probe
         dut.dtlb_resp(tag, 0x1000, 0, False)
-        dut.dcache_va_probe_resp(tag, False, 0)
+        dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))
 
         # Tick until D-Cache load req fires (load now in-flight in LSQ)
         for _ in range(10):
@@ -5805,7 +5827,7 @@ class TestE2EPureSquashDuringLsqExecute:
         dut.sim_tick()
 
         # Now respond to D-Cache (response arrives after squash)
-        dut.lsq_dcache_resp(tag, 0xCAFE, 0)
+        dut.lsq_dcache_load_resp(LoadDCacheResp(idx=tag, is_frag1=False, data=0xCAFE, fault=0))
 
         # Tick for completion to have happened
         for _ in range(8):
@@ -6486,7 +6508,7 @@ class TestE2EPureSCFailurePath:
 
         # Complete DTLB + VA probe for LR
         dut.dtlb_resp(lr_tag, 0x2000, 0, False)
-        dut.dcache_va_probe_resp(lr_tag, False, 0)
+        dut.dcache_va_probe_resp(VAProbeResp(tag=lr_tag, hit=False, data=0))
 
         # Tick until D-Cache load req fires (LR now in-flight)
         dcache_load_calls = []
@@ -6544,7 +6566,7 @@ class TestE2EPureSCFailurePath:
 
         # Complete DTLB + VA probe for SC
         dut.dtlb_resp(sc_sq_tag, 0x2000, 0, False)
-        dut.dcache_va_probe_resp(sc_sq_tag, False, 0)
+        dut.dcache_va_probe_resp(VAProbeResp(tag=sc_sq_tag, hit=False, data=0))
 
         # Tick until SC reaches fsm='executed'
         for _ in range(10):
@@ -6960,7 +6982,7 @@ class TestE2EPureStrictlyOrderedLoadReplay:
 
         # Respond to DTLB + VA probe for load 1
         dut.dtlb_resp(tag1, 0x1000, 0, False)
-        dut.dcache_va_probe_resp(tag1, False, 0)
+        dut.dcache_va_probe_resp(VAProbeResp(tag=tag1, hit=False, data=0))
 
         # Tick until D-Cache req fires for load 1
         for _ in range(10):
@@ -6970,7 +6992,7 @@ class TestE2EPureStrictlyOrderedLoadReplay:
         assert dcache_load_calls, "D-Cache req for load 1 never fired"
 
         # Respond to D-Cache: load 1 completes
-        dut.lsq_dcache_resp(tag1, 0xCAFE, 0)
+        dut.lsq_dcache_load_resp(LoadDCacheResp(idx=tag1, is_frag1=False, data=0xCAFE, fault=0))
         for _ in range(5):
             dut.sim_tick()
 
@@ -7008,7 +7030,7 @@ class TestE2EPureStrictlyOrderedLoadReplay:
         # --- Step 4: Respond to DTLB for load 2 → fsm='translated' ---
         dcache_count_before = len(dcache_load_calls)
         dut.dtlb_resp(tag2, 0x2000, 0, False)
-        dut.dcache_va_probe_resp(tag2, False, 0)
+        dut.dcache_va_probe_resp(VAProbeResp(tag=tag2, hit=False, data=0))
 
         # Tick a few cycles — load 2 should poll (NOT issue D-Cache req)
         for _ in range(5):
@@ -7050,11 +7072,13 @@ class TestE2EPureStrictlyOrderedLoadReplay:
             "D-Cache req for load 2 should fire after reaching commit head"
         )
 
-        # Verify the D-Cache req is for load 2 (seqnum=2)
-        # dcache_load_pa_req(phys_addr, size, seqnum, idx)
+        # Verify the D-Cache req is for load 2 (LQ idx=1, since load 1 was committed and freed)
+        # dcache_load_pa_req signature: LoadToDCacheReq(phys_addr, size, idx, is_frag1)
+        # NOTE: seqnum is NOT carried by LoadToDCacheReq; we use idx (LQ entry index).
         last_call = dcache_load_calls[-1]
-        assert last_call[2] == 2, (
-            f"D-Cache req seqnum should be 2 (load 2), got {last_call[2]}"
+        last_req = last_call[0]
+        assert last_req.idx == 1, (
+            f"D-Cache req idx should be 1 (load 2's LQ idx), got {last_req.idx}"
         )
 
 

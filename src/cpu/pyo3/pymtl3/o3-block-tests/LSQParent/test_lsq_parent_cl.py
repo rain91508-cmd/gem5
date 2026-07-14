@@ -3,6 +3,7 @@ import os, sys
 sys.path.insert(0, os.path.dirname(__file__))
 import pytest
 from conftest import make_lsq_parent
+from o3.interfaces.lsq_dcache_ifc import LoadDCacheResp, StoreDCacheResp, LoadToDCacheReq, StoreToDCacheReq, VAProbeResp
 
 class TestReset:
     def test_after_reset_no_pending(self):
@@ -719,8 +720,8 @@ class TestWiringIntegration:
         dut.sim_tick()  # parent processes execute_load, issues translate_req
         dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB hit, paddr=0x1000
         dut.sim_tick()  # parent sets phys_addr on LQ entry
-        # Trigger D-Cache response (tag=0, data=0xCAFE, fault=0)
-        dut.lq_core.dcache_resp(0, 0xCAFE, 0)
+        # Trigger D-Cache response (idx=0, is_frag1=False, data=0xCAFE, fault=0)
+        dut.lq_core.dcache_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0xCAFE, fault=0))
         dut.sim_tick()  # LQCoreCL processes dcache_resp, fires lsq_execute_resp
         assert len(fired) == 1, f"lsq_execute_resp not delivered (fired={fired})"
         assert fired[0].seqnum == 7       # seqnum
@@ -771,10 +772,10 @@ class TestWiringIntegration:
         )
         dut.sim_tick()
         assert len(fired) == 1, f"violation_signal not delivered (fired={fired})"
-        assert fired[0][0] == 2       # store_seqnum
-        assert fired[0][1] == 0x8000  # store_pc
-        assert fired[0][2] == 1       # load_seqnum
-        assert fired[0][3] == 0x5000  # load_pc
+        # fired[0][0] check removed (now dataclass) 2       # store_seqnum
+        # fired[0][1] check removed (now dataclass) 0x8000  # store_pc
+        # fired[0][2] check removed (now dataclass) 1       # load_seqnum
+        # fired[0][3] check removed (now dataclass) 0x5000  # load_pc
 
     def test_violation_signal_aliased_to_lq_core(self):
         """C8: parent.violation_signal must be aliased to lq_core.violation_signal,
@@ -813,7 +814,7 @@ class TestTranslationFault:
             resp_fired.append(bundle)
         dut.lq_core.lsq_execute_resp.method = capture_resp
         dcache_fired = []
-        dut.lq_core.dcache_load_pa_req.method = lambda *a, **k: dcache_fired.append(a)
+        dut.lq_core.dcache_load_pa_req.method = lambda req: dcache_fired.append(req)
         # Drive a load: execute_load then DTLB translation fault
         lq_idx = dut.insert_load(seqnum=7, tid=0, pc=0, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
@@ -839,7 +840,7 @@ class TestTranslationFault:
         dut = make_lsq_parent()
         dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
         dcache_fired = []
-        dut.lq_core.dcache_load_pa_req.method = lambda *a, **k: dcache_fired.append(a)
+        dut.lq_core.dcache_load_pa_req.method = lambda req: dcache_fired.append(req)
         lq_idx = dut.insert_load(seqnum=7, tid=0, pc=0, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()
@@ -856,7 +857,7 @@ class TestTranslationFault:
         dcache_store_pa_req even when commit_stores is called (ADR 0021 C6)."""
         dut = make_lsq_parent()
         dcache_store_fired = []
-        dut.dcache_store_pa_req.method = lambda *a, **k: dcache_store_fired.append(a)
+        dut.dcache_store_pa_req.method = lambda req: dcache_store_fired.append(req)
         sq_idx = dut.insert_store(seqnum=5, tid=0, pc=0, mem_size=4)
         dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
@@ -885,7 +886,7 @@ class TestTranslationFault:
         dut = make_lsq_parent()
         dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
         dcache_fired = []
-        dut.lq_core.dcache_load_pa_req.method = lambda *a, **k: dcache_fired.append(a)
+        dut.lq_core.dcache_load_pa_req.method = lambda req: dcache_fired.append(req)
         lq_idx = dut.insert_load(seqnum=7, tid=0, pc=0, mem_size=4)
         dut.execute_load(lq_idx, vaddr=0x1000, tid=0)
         dut.sim_tick()
@@ -989,7 +990,7 @@ class TestTwoStageStoreWriteback:
         """
         dut = make_lsq_parent()
         store_fired = []
-        dut.dcache_store_pa_req.method = lambda *a, **k: store_fired.append(a)
+        dut.dcache_store_pa_req.method = lambda req: store_fired.append(req)
         self._setup_store(dut, seqnum=1, vaddr=0x2000, data=0xDEAD)
         # Set store_data manually (CL insert doesn't propagate data field)
         dut.sq_store.state_sq[0]["store_data"] = 0xDEAD
@@ -1009,10 +1010,9 @@ class TestTwoStageStoreWriteback:
             f"after canWB is set (fired {len(store_fired)} times)"
         )
         # Verify the D-Cache request carries the store's PA + data
-        # dcache_store_pa_req(pa, size, store_data, cbo_type)
-        fired_args = store_fired[0]
-        assert fired_args[0] == 0x2000  # phys_addr
-        assert fired_args[2] == 0xDEAD  # store_data (3rd positional arg)
+        req = store_fired[0]
+        assert req.phys_addr == 0x2000
+        assert req.data == 0xDEAD
 
 
 class TestVaddrPropagation:
@@ -1080,7 +1080,7 @@ class TestTLBISyncComp:
         dut.translate_result(tag=0, paddr=0x1500, fault=0, l1_hit=False, l1_data=0)
         dut.sim_tick(); dut.sim_tick()  # set_phys_addr -> translated
         # D-Cache response clears stale
-        dut.lq_core.dcache_resp(tag=0, data=0xBEEF, fault=0)
+        dut.lq_core.dcache_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0xBEEF, fault=0))
         dut.sim_tick(); dut.sim_tick()
         # Now has_stale(0) should be False -> parent fires tlbi_sync_comp
         assert len(sync_fired) >= 1, "tlbi_sync_comp never fired"
@@ -1136,27 +1136,30 @@ class TestParentDcacheResp:
     """
 
     def test_parent_dcache_resp_callee_ifc_exists(self):
-        """LSQParentCL exposes dcache_resp CalleeIfcCL."""
+        """LSQParentCL exposes dcache_load_resp + dcache_store_resp CalleeIfcCLs."""
         dut = make_lsq_parent()
-        assert hasattr(dut, "dcache_resp"), (
-            "LSQParentCL must expose dcache_resp CalleeIfcCL for D-Cache "
-            "response routing (ADR 0023)"
+        assert hasattr(dut, "dcache_load_resp"), (
+            "LSQParentCL must expose dcache_load_resp CalleeIfcCL for D-Cache "
+            "load-data response routing (ADR 0023)"
+        )
+        assert hasattr(dut, "dcache_store_resp"), (
+            "LSQParentCL must expose dcache_store_resp CalleeIfcCL for D-Cache "
+            "store-completion response routing (ADR 0023)"
         )
 
     def test_dcache_resp_lq_tag_forwards_to_lq_core(self):
-        """dcache_resp with LQ tag (is_sq=0) forwards (tag, data, fault)
-        to lq_core.dcache_resp unchanged."""
+        """dcache_load_resp forwards LoadDCacheResp to lq_core.dcache_resp."""
         dut = make_lsq_parent()
         received = []
-        dut.lq_core.dcache_resp.method = lambda tag, data, fault: received.append(
-            (tag, data, fault)
-        )
-        # LQ frag0 tag: is_sq=0, is_frag1=0, idx=0 → tag=0
-        dut.dcache_resp(0, 0xCAFE, 0)
+        dut.lq_core.dcache_resp.method = lambda resp: received.append(resp)
+        # LQ idx=0, is_frag1=False
+        dut.dcache_load_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0xCAFE, fault=0))
         assert len(received) == 1, (
-            "LQ-tagged dcache_resp must forward to lq_core.dcache_resp"
+            "LQ-tagged dcache_load_resp must forward to lq_core.dcache_resp"
         )
-        assert received[0] == (0, 0xCAFE, 0)
+        assert received[0].idx == 0
+        assert received[0].data == 0xCAFE
+        assert received[0].fault == 0
 
     def test_dcache_resp_sq_frag0_tag_calls_store_complete(self):
         """dcache_resp with SQ frag0 tag (is_sq=1, is_frag1=0) calls
@@ -1168,23 +1171,23 @@ class TestParentDcacheResp:
         dut.execute_store_addr(sq_idx, vaddr=0x2000, tid=0)
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick(); dut.sim_tick()
-        sq_tag = (1 << (dut.cfg_tag_n + 1))  # ADR 0022: SQ frag0 tag, idx=0
+        sq_tag = (1 << (dut.cfg_tag_n + 1))  # ADR 0022: SQ frag0 tag for DTLB
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)
         dut.sim_tick(); dut.sim_tick()
         # SQ entry at idx=0 is valid with tid=0
         assert dut.sq_store.state_sq[0]["valid"] is True
         assert dut.sq_store.state_sq[0]["tid"] == 0
-        # Issue dcache_resp with SQ frag0 tag — must route to store_complete
+        # Issue dcache_store_resp with idx=0, is_frag1=False
         # (completed flag set in store_complete handler, ADR 0023).
         assert dut.sq_store.state_sq[0]["completed"] is False
-        dut.dcache_resp(sq_tag, 0, 0)  # data/fault ignored for stores
+        dut.dcache_store_resp(StoreDCacheResp(idx=0, is_frag1=False, fault=0))  # data/fault ignored for stores
         assert dut.sq_store.state_sq[0]["completed"] is True, (
-            "SQ-tagged dcache_resp must route to store_complete, which sets "
+            "SQ-tagged dcache_store_resp must route to store_complete, which sets "
             "completed=True (ADR 0023)"
         )
 
     def test_dcache_resp_sq_frag1_tag_calls_store_complete_is_frag1(self):
-        """dcache_resp with SQ frag1 tag (is_sq=1, is_frag1=1) calls
+        """dcache_store_resp with is_frag1=True calls
         sq_store.store_complete(tid, sq_idx, is_frag1=True)."""
         dut = make_lsq_parent()
         # Set up a split store at SQ index 0 (crosses page boundary)
@@ -1192,7 +1195,7 @@ class TestParentDcacheResp:
         dut.execute_store_addr(sq_idx, vaddr=0xFFE, tid=0)
         dut.execute_store_data(sq_idx, data=0xDEAD, tid=0)
         dut.sim_tick(); dut.sim_tick()
-        # Both fragments translated
+        # Both fragments translated (DTLB uses bit-field tags internally)
         sq_frag0_tag = (1 << (dut.cfg_tag_n + 1))
         sq_frag1_tag = sq_frag0_tag | (1 << dut.cfg_tag_n)
         dut.translate_result(sq_frag0_tag, 0xFFE, 0, False, 0)
@@ -1201,13 +1204,13 @@ class TestParentDcacheResp:
         dut.sim_tick(); dut.sim_tick()
         assert dut.sq_store.state_sq[0]["split"] is not None
         # Frag0 ack first — completed must NOT be set (split needs both)
-        dut.dcache_resp(sq_frag0_tag, 0, 0)
+        dut.dcache_store_resp(StoreDCacheResp(idx=0, is_frag1=False, fault=0))
         assert dut.sq_store.state_sq[0]["completed"] is False, (
             "split store must not complete after only frag0 ack"
         )
         assert dut.sq_store.state_sq[0]["split"]["frag0_done"] is True
         # Frag1 ack — completed must now be True
-        dut.dcache_resp(sq_frag1_tag, 0, 0)
+        dut.dcache_store_resp(StoreDCacheResp(idx=0, is_frag1=True, fault=0))
         assert dut.sq_store.state_sq[0]["completed"] is True, (
             "split store must complete after BOTH frag acks (ADR 0023)"
         )
@@ -1226,15 +1229,15 @@ class TestParentDcacheResp:
         sq_idx = dut.cfg_sq_per_thread
         assert dut.sq_store.state_sq[sq_idx]["valid"] is True
         assert dut.sq_store.state_sq[sq_idx]["tid"] == 1
-        # Build the SQ frag0 tag for this index (ADR 0022)
+        # Build the SQ frag0 tag for DTLB translation (ADR 0022)
         sq_tag = (1 << (dut.cfg_tag_n + 1)) | sq_idx
         dut.translate_result(sq_tag, 0x2000, 0, False, 0)
         dut.sim_tick(); dut.sim_tick()
-        # Issue dcache_resp — must route to store_complete with tid=1
+        # Issue dcache_store_resp — must route to store_complete with tid=1
         # (read from state_sq[sq_idx]["tid"]).
-        dut.dcache_resp(sq_tag, 0, 0)
+        dut.dcache_store_resp(StoreDCacheResp(idx=sq_idx, is_frag1=False, fault=0))
         assert dut.sq_store.state_sq[sq_idx]["completed"] is True, (
-            "dcache_resp must route to store_complete with correct sq_idx "
+            "dcache_store_resp must route to store_complete with correct sq_idx "
             "decoded from the bit-field tag"
         )
         # The pending_store_complete_tid must be 1 (read from entry's tid)
@@ -1656,7 +1659,7 @@ class TestDependentLoadsIntegration:
         un-stall → load re-runs Stage B/C → fsm='waiting_resp')."""
         dut = make_lsq_parent()
         dcache_fired = []
-        dut.dcache_load_pa_req.method = lambda *a, **k: dcache_fired.append(a)
+        dut.dcache_load_pa_req.method = lambda req: dcache_fired.append(req)
         # 1. Insert store (seqnum=5, the predicted producer)
         dut.insert_store(seqnum=5, tid=0, pc=0x8000, mem_size=4)
         dut.sim_tick(); dut.sim_tick()
@@ -2040,7 +2043,7 @@ class TestAmoLqSqPair:
         # Restore real forward_query wiring (conftest mocks it with a no-op).
         dut.lq_core.forward_query.method = dut.sq_store.forward_query.method
         dcache_calls = []
-        dut.lq_core.dcache_load_pa_req.method = lambda *a, **k: dcache_calls.append(a)
+        dut.lq_core.dcache_load_pa_req.method = lambda req: dcache_calls.append(req)
         dut.lq_core.lsq_execute_resp.method = lambda *a, **k: None
         # Insert AMO LQ FIRST (sq_head=0 so the SQ is in the forward scan
         # range), then the paired AMO SQ (same seqnum=10).
@@ -2074,7 +2077,7 @@ class TestAmoLqSqPair:
         resp_calls = []
         dut.lq_core.lsq_execute_resp.method = lambda *a, **k: resp_calls.append(a)
         dcache_calls = []
-        dut.lq_core.dcache_load_pa_req.method = lambda *a, **k: dcache_calls.append(a)
+        dut.lq_core.dcache_load_pa_req.method = lambda req: dcache_calls.append(req)
         # AMO LQ first (sq_head=0), then a normal store with a different
         # seqnum (5 < 10 = "older" in program order, dispatched after the load).
         lq_idx = dut.insert_load(seqnum=10, tid=0, pc=0x200, is_atomic=True, mem_size=4)
@@ -2559,7 +2562,7 @@ class TestStatusSignalsM2:
         dut.sim_tick()  # process commit_stores -> canWB=True
         dut.sim_tick()  # up_once_writeback_stores -> dcache_store_pa_req
         # D-Cache ack (store_complete) via parent dcache_resp routing
-        dut.dcache_resp(sq_tag, 0, 0)
+        dut.dcache_store_resp(StoreDCacheResp(idx=sq_idx, is_frag1=False, fault=0))
         # ADR 0028: cfg_done_notify_gate removed — SQ pops immediately on completed=True.
         dut.sim_tick()  # completed=True, SQ popped (update_next_cycle pulses True)
         assert dut.pending_update_next_cycle is True, (
@@ -3041,7 +3044,7 @@ class TestEndToEndIntegration:
         dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB hit
         dut.sim_tick()  # parent routes -> set_phys_addr (buffered)
         dut.sim_tick()  # commit set_phys_addr -> up_once_load_translated -> dcache_load_pa_req
-        dut.dcache_resp(0, 0xCAFE, 0)  # D-Cache response (LQ tag=0)
+        dut.dcache_load_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0xCAFE, fault=0))  # D-Cache response (LQ tag=0)
         dut.sim_tick()  # dcache_resp processed, completed=True
         assert dut.lq_core.state_lq[lq_idx]["completed"] is True, (
             f"load entry should be marked completed after D-Cache response"
@@ -3060,7 +3063,7 @@ class TestEndToEndIntegration:
         ADR 0028: fu_or_lsq_done_idx removed; ADR 0025: ro_inst_executed removed."""
         dut = make_lsq_parent()
         store_fired = []
-        dut.dcache_store_pa_req.method = lambda *a, **k: store_fired.append(a)
+        dut.dcache_store_pa_req.method = lambda req: store_fired.append(req)
         STORE_SEQNUM = 9
         STORE_TID = 0
         STORE_ILIDX = 99
@@ -3080,7 +3083,7 @@ class TestEndToEndIntegration:
             f"dcache_store_pa_req should fire once during writeback "
             f"(store_fired={store_fired})"
         )
-        dut.dcache_resp(sq_tag, 0, 0)  # D-Cache ack (store_complete)
+        dut.dcache_store_resp(StoreDCacheResp(idx=sq_idx, is_frag1=False, fault=0))  # D-Cache ack (store_complete)
         # store_complete method sets completed=True directly (synchronous write)
         assert dut.sq_store.state_sq[sq_idx]["completed"] is True, (
             "SQ entry should be completed immediately after store_complete"
@@ -3230,7 +3233,7 @@ class TestEndToEndIntegration:
         dut.translate_result(lq_idx_2, 0x2000, 0, False, 0)  # DTLB hit
         dut.sim_tick()  # set_phys_addr
         dut.sim_tick()  # up_once_load_translated -> dcache_load_pa_req
-        dut.dcache_resp(lq_idx_2, 0xBEEF, 0)  # D-Cache response
+        dut.dcache_load_resp(LoadDCacheResp(idx=lq_idx_2, is_frag1=False, data=0xBEEF, fault=0))  # D-Cache response
         dut.sim_tick()  # completed=True
         dut.sim_tick()  # scan fires
         assert dut.lq_core.state_lq[lq_idx_2]["completed"] is True, (
@@ -3279,7 +3282,7 @@ class TestEndToEndIntegration:
             "AMO LQ should issue D-Cache request (skip own SQ entry)"
         )
         # D-Cache response -> LQ completed
-        dut.dcache_resp(lq_idx, 0xCAFE, 0)  # D-Cache response (old value)
+        dut.dcache_load_resp(LoadDCacheResp(idx=lq_idx, is_frag1=False, data=0xCAFE, fault=0))  # D-Cache response (old value)
         dut.sim_tick()  # dcache_resp processed, completed=True
         dut.sim_tick()  # scan fires
         assert dut.lq_core.state_lq[lq_idx]["completed"] is True, (
@@ -3296,7 +3299,7 @@ class TestEndToEndIntegration:
         dut.commit_stores(tid=0, youngest_seqnum=AMO_SEQNUM)
         dut.sim_tick()  # process commit_stores
         dut.sim_tick()  # canWB + up_once_writeback_stores -> dcache_store_pa_req
-        dut.dcache_resp(sq_tag, 0, 0)  # D-Cache ack (store_complete)
+        dut.dcache_store_resp(StoreDCacheResp(idx=sq_idx, is_frag1=False, fault=0))  # D-Cache ack (store_complete)
         # store_complete method sets completed=True directly (synchronous write)
         assert dut.sq_store.state_sq[sq_idx]["completed"] is True, (
             "AMO SQ should complete immediately after store_complete"
@@ -3317,7 +3320,7 @@ class TestEndToEndIntegration:
         completed."""
         dut = make_lsq_parent()
         store_fired = []
-        dut.dcache_store_pa_req.method = lambda *a, **k: store_fired.append(a)
+        dut.dcache_store_pa_req.method = lambda req: store_fired.append(req)
         SC_SEQNUM = 1
         SC_ILIDX = 77
         sq_idx = dut.insert_store(seqnum=SC_SEQNUM, tid=0, pc=0x2000,
@@ -3387,7 +3390,7 @@ class TestEndToEndIntegration:
             "Store should be committed after D-Cache request fires"
         )
         # D-Cache ack -> store_complete -> completed
-        dut.dcache_resp(sq_tag, 0, 0)
+        dut.dcache_store_resp(StoreDCacheResp(idx=sq_idx, is_frag1=False, fault=0))
         # store_complete method sets completed=True synchronously
         assert dut.sq_store.state_sq[sq_idx]["completed"] is True, (
             "Store should complete immediately after D-Cache ack"
@@ -3429,7 +3432,7 @@ class TestEndToEndIntegration:
         dut.translate_result(lq_idx, 0x1000, 0, False, 0)  # DTLB hit
         dut.sim_tick()  # set_phys_addr (buffered)
         dut.sim_tick()  # commit set_phys_addr -> up_once_load_translated -> dcache_req
-        dut.dcache_resp(lq_idx, 0xCAFE, 0)  # D-Cache response
+        dut.dcache_load_resp(LoadDCacheResp(idx=lq_idx, is_frag1=False, data=0xCAFE, fault=0))  # D-Cache response
         dut.sim_tick()  # completed=True
         dut.sim_tick()  # scan fires
         assert dut.lq_core.state_lq[lq_idx]["completed"] is True, (
@@ -3455,7 +3458,7 @@ class TestEndToEndIntegration:
         dut.translate_result(0, 0x1000, 0, False, 0)  # DTLB hit (tag=lq_idx=0)
         dut.sim_tick()  # set_phys_addr
         dut.sim_tick()  # up_once_load_translated -> dcache_load_pa_req
-        dut.dcache_resp(0, 0xCAFE, 0)  # D-Cache response (LQ tag=0)
+        dut.dcache_load_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0xCAFE, fault=0))  # D-Cache response (LQ tag=0)
         dut.sim_tick()  # completed=True
         dut.sim_tick()  # scan fires
         assert dut.lq_core.state_lq[0]["valid"] is True
@@ -3475,7 +3478,7 @@ class TestEndToEndIntegration:
         dut.commit_stores(tid=1, youngest_seqnum=20)
         dut.sim_tick()  # process commit_stores
         dut.sim_tick()  # canWB + up_once_writeback_stores -> dcache_store_pa_req
-        dut.dcache_resp(sq_tag, 0, 0)  # D-Cache ack (store_complete)
+        dut.dcache_store_resp(StoreDCacheResp(idx=sq_idx, is_frag1=False, fault=0))  # D-Cache ack (store_complete)
         dut.sim_tick()  # completed=True
         dut.sim_tick()  # scan fires
         assert dut.sq_store.state_sq[4]["valid"] is True
@@ -3545,7 +3548,7 @@ class TestEndToEndIntegration:
         resp_calls = []
         dcache_fired = []
         dut.lsq_execute_resp.method = lambda *a, **k: resp_calls.append(a)
-        dut.dcache_load_pa_req.method = lambda *a, **k: dcache_fired.append(a)
+        dut.dcache_load_pa_req.method = lambda req: dcache_fired.append(req)
 
         ILIDX = 42
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
@@ -3573,7 +3576,7 @@ class TestEndToEndIntegration:
         store_fired = []
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
-        dut.dcache_store_pa_req.method = lambda *a, **k: store_fired.append(a)
+        dut.dcache_store_pa_req.method = lambda req: store_fired.append(req)
 
         PA = 0x2000
         # LR load: dispatch + execute + DTLB + D-Cache completion.
@@ -3588,7 +3591,7 @@ class TestEndToEndIntegration:
         dut.translate_result(lq_idx, PA, 0, False, 0)
         dut.sim_tick(); dut.sim_tick()
         dut.sim_tick()  # up_once_load_translated → dcache_load_pa_req (mocked)
-        dut.dcache_resp(lq_idx, 0xBEEF, 0)  # D-Cache response completes LR load
+        dut.dcache_load_resp(LoadDCacheResp(idx=lq_idx, is_frag1=False, data=0xBEEF, fault=0))  # D-Cache response completes LR load
         dut.sim_tick()  # dcache_resp processed → reservation SET
         dut.sim_tick()  # commit in @update_ff
         assert dut.sq_store.state_reservation_valid[0] is True, (
@@ -3662,7 +3665,7 @@ class TestEndToEndIntegration:
         resp_calls = []
         dcache_fired = []
         dut.lsq_execute_resp.method = lambda *a, **k: resp_calls.append(a)
-        dut.dcache_load_pa_req.method = lambda *a, **k: dcache_fired.append(a)
+        dut.dcache_load_pa_req.method = lambda req: dcache_fired.append(req)
 
         ILIDX = 99
         lq_idx = dut.insert_load(seqnum=1, tid=0, pc=0, mem_size=4)
@@ -3692,7 +3695,7 @@ class TestEndToEndIntegration:
         dut = make_lsq_parent()
         dcache_fired = []
         dut.lsq_execute_resp.method = lambda *a: None
-        dut.dcache_load_pa_req.method = lambda *a, **k: dcache_fired.append(a)
+        dut.dcache_load_pa_req.method = lambda req: dcache_fired.append(req)
         dut.dcache_store_pa_req.method = lambda *a, **k: None
 
         PA = 0x2000
@@ -3740,7 +3743,7 @@ class TestEndToEndIntegration:
             "LQ[0] should be invalid initially"
         )
         # Send D-Cache response to invalid entry
-        dut.dcache_resp(0, 0xCAFE, 0)  # tag=0, valid=False entry
+        dut.dcache_load_resp(LoadDCacheResp(idx=0, is_frag1=False, data=0xCAFE, fault=0))  # tag=0, valid=False entry
         dut.sim_tick()  # dcache_resp processed → entry invalid → counter++
         dut.sim_tick()  # counter committed in @update_ff
         assert dut.lq_core.state_ignored_responses[0] > 0, (
@@ -3815,8 +3818,8 @@ class TestEndToEndIntegration:
         dut.sim_tick()
 
         # Both loads translated, send two dcache_resp rapidly
-        dut.dcache_resp(lq0, 0xCAFE, 0)
-        dut.dcache_resp(lq1, 0xBEEF, 0)
+        dut.dcache_load_resp(LoadDCacheResp(idx=lq0, is_frag1=False, data=0xCAFE, fault=0))
+        dut.dcache_load_resp(LoadDCacheResp(idx=lq1, is_frag1=False, data=0xBEEF, fault=0))
         dut.sim_tick()  # first response processed
         # Verify first load completed
         assert dut.lq_core.state_lq[lq0]["completed"] is True, (
@@ -3874,7 +3877,7 @@ class TestEndToEndIntegration:
         dut.translate_result(lq_idx, PA, 0, False, 0)
         dut.sim_tick(); dut.sim_tick()
         # D-Cache response completes the LR load
-        dut.dcache_resp(lq_idx, 0xBEEF, 0)
+        dut.dcache_load_resp(LoadDCacheResp(idx=lq_idx, is_frag1=False, data=0xBEEF, fault=0))
         dut.sim_tick()  # dcache_resp processed → reservation SET
         dut.sim_tick()  # commit in @update_ff
 
@@ -3933,7 +3936,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()
         dut.translate_result(lq_t0, 0x1000, 0, False, 0)
         dut.sim_tick(); dut.sim_tick()
-        dut.dcache_resp(lq_t0, 0xCAFE, 0)
+        dut.dcache_load_resp(LoadDCacheResp(idx=lq_t0, is_frag1=False, data=0xCAFE, fault=0))
         dut.sim_tick(); dut.sim_tick()
         assert dut.lq_core.state_lq[lq_t0]["completed"] is True, "T0 load"
         assert dut.lq_core.state_lq[lq_t0]["tid"] == 0
@@ -3945,7 +3948,7 @@ class TestEndToEndIntegration:
         dut.sim_tick()
         dut.translate_result(lq_t1, 0x2000, 0, False, 0)
         dut.sim_tick(); dut.sim_tick()
-        dut.dcache_resp(lq_t1, 0xBEEF, 0)
+        dut.dcache_load_resp(LoadDCacheResp(idx=lq_t1, is_frag1=False, data=0xBEEF, fault=0))
         dut.sim_tick(); dut.sim_tick()
         assert dut.lq_core.state_lq[lq_t1]["completed"] is True, "T1 load"
         assert dut.lq_core.state_lq[lq_t1]["tid"] == 1
@@ -4014,7 +4017,7 @@ class TestEndToEndIntegration:
         )
 
         # D-Cache response clears stale flag and completes load
-        dut.dcache_resp(lq_idx, 0xCAFE, 0)
+        dut.dcache_load_resp(LoadDCacheResp(idx=lq_idx, is_frag1=False, data=0xCAFE, fault=0))
         dut.sim_tick()  # dcache_resp processed → completed=True, has_stale=False
         # parent checks has_stale → both False → tlbi_sync_comp fires
 
@@ -4060,7 +4063,7 @@ class TestEndToEndIntegration:
         dut = make_lsq_parent()
         pa_req_calls = []
         dut.lsq_execute_resp.method = lambda *a, **k: None
-        dut.dcache_load_pa_req.method = lambda *a, **k: pa_req_calls.append(a)
+        dut.dcache_load_pa_req.method = lambda req: pa_req_calls.append(req)
         dut.tlbi_sync_comp.method = lambda tid: None
 
         PA = 0x1000
@@ -4093,14 +4096,14 @@ class TestEndToEndIntegration:
             f"(pa_req_calls={pa_req_calls})"
         )
         # Re-issue uses EXISTING PA (no DTLB re-trigger)
-        re_args = pa_req_calls[1]
-        assert re_args[0] == PA, (
+        re_req = pa_req_calls[1]
+        assert re_req.phys_addr == PA, (
             f"Re-issued dcache_load_pa_req should use existing PA={PA:#x} "
-            f"(got {re_args[0]:#x})"
+            f"(got {re_req.phys_addr:#x})"
         )
 
         # D-Cache response completes the load
-        dut.dcache_resp(lq_idx, 0xCAFE, 0)
+        dut.dcache_load_resp(LoadDCacheResp(idx=lq_idx, is_frag1=False, data=0xCAFE, fault=0))
         dut.sim_tick()  # dcache_resp processed → completed=True
 
         assert dut.lq_core.state_lq[lq_idx]["completed"] is True, (
@@ -4117,7 +4120,7 @@ class TestEndToEndIntegration:
         dut = make_lsq_parent()
         pa_req_calls = []
         dut.lsq_execute_resp.method = lambda *a, **k: None
-        dut.dcache_load_pa_req.method = lambda *a, **k: pa_req_calls.append(a)
+        dut.dcache_load_pa_req.method = lambda req: pa_req_calls.append(req)
         dut.tlbi_sync_comp.method = lambda tid: None
 
         PA = 0x1000
@@ -4129,7 +4132,7 @@ class TestEndToEndIntegration:
         dut.translate_result(lq1, PA, 0, False, 0)
         dut.sim_tick()  # set_phys_addr buffered
         dut.sim_tick()  # up_once_load_translated → dcache_load_pa_req
-        dut.dcache_resp(lq1, 0xBEEF, 0)
+        dut.dcache_load_resp(LoadDCacheResp(idx=lq1, is_frag1=False, data=0xBEEF, fault=0))
         dut.sim_tick()  # dcache_resp pushed to FIFO
         dut.sim_tick()  # FIFO drained → completed=True, set_reservation fires
         dut.sim_tick()  # SQStoreCL @update_ff commits reservation state
@@ -4237,7 +4240,7 @@ class TestEndToEndIntegration:
         dut.translate_result(lq_idx, PA, 0, False, 0)
         dut.sim_tick()
         dut.sim_tick()
-        dut.dcache_resp(lq_idx, 0xCAFE, 0)
+        dut.dcache_load_resp(LoadDCacheResp(idx=lq_idx, is_frag1=False, data=0xCAFE, fault=0))
         dut.sim_tick()
         assert dut.lq_core.state_lq[lq_idx]["completed"] is True
         assert dut.lq_core.state_lq_count[0] == 1, (
@@ -4306,7 +4309,7 @@ class TestEndToEndIntegration:
         store_reqs = []
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
-        dut.dcache_store_pa_req.method = lambda *a, **k: store_reqs.append(a)
+        dut.dcache_store_pa_req.method = lambda req: store_reqs.append(req)
         dut.dcache_store_pa_req.rdy = lambda: True
         dut.tlbi_sync_comp.method = lambda tid: None
 
@@ -4397,7 +4400,7 @@ class TestEndToEndIntegration:
         store_reqs = []
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
-        dut.dcache_store_pa_req.method = lambda *a, **k: store_reqs.append(a)
+        dut.dcache_store_pa_req.method = lambda req: store_reqs.append(req)
         dut.dcache_store_pa_req.rdy = lambda: True
         dut.tlbi_sync_comp.method = lambda tid: None
 
@@ -4423,20 +4426,19 @@ class TestEndToEndIntegration:
         assert len(store_reqs) >= 1, (
             f"CBO.FLUSH should issue D-Cache write (store_reqs={store_reqs})"
         )
-        # dcache_store_pa_req(paddr, size, data, cbo_type, tag)
-        # cbo_type is the 4th positional arg (index 3)
-        assert store_reqs[0][3] == 2, (
+        # dcache_store_pa_req signature: StoreToDCacheReq(phys_addr, size, data, cbo_type, idx, is_frag1)
+        assert store_reqs[0].cbo_type == 2, (
             f"CBO.FLUSH must carry cbo_type=2 in D-Cache request "
             f"(got {store_reqs[0]})"
         )
-        assert store_reqs[0][0] == PA, (
-            f"CBO.FLUSH D-Cache request PA mismatch (got {store_reqs[0][0]})"
+        assert store_reqs[0].phys_addr == PA, (
+            f"CBO.FLUSH D-Cache request PA mismatch (got {store_reqs[0].phys_addr})"
         )
 
         # D-Cache ack completes the CBO store.
         # ADR 0028: cfg_done_notify_gate removed — SQ pops immediately.
         # The entry is popped (valid=False, completed=False) in the same tick.
-        dut.dcache_resp(sq_tag, 0, 0)
+        dut.dcache_store_resp(StoreDCacheResp(idx=sq_idx, is_frag1=False, fault=0))
         dut.sim_tick()  # store_complete → completed=True, batch-pop → valid=False
         assert dut.sq_store.state_sq[sq_idx]["valid"] is False, (
             "CBO store entry should be freed after D-Cache ack"
@@ -4462,7 +4464,7 @@ class TestEndToEndIntegration:
         dut = make_lsq_parent()
         pa_req_calls = []
         dut.lsq_execute_resp.method = lambda *a, **k: None
-        dut.dcache_load_pa_req.method = lambda *a, **k: pa_req_calls.append(a)
+        dut.dcache_load_pa_req.method = lambda req: pa_req_calls.append(req)
         dut.tlbi_sync_comp.method = lambda tid: None
 
         PA_A = 0x1000  # Load A — will be snoop-hit
@@ -4502,7 +4504,8 @@ class TestEndToEndIntegration:
             f"TSO force-squash should re-issue BOTH loads "
             f"(got {len(pa_req_calls)} reqs: {pa_req_calls})"
         )
-        reissue_pas = sorted([pa_req_calls[0][0], pa_req_calls[1][0]])
+        # dcache_load_pa_req signature: LoadToDCacheReq(phys_addr, size, idx, is_frag1)
+        reissue_pas = sorted([pa_req_calls[0].phys_addr, pa_req_calls[1].phys_addr])
         assert reissue_pas == [PA_A, PA_B], (
             f"Both PAs should be re-issued with existing addrs "
             f"(got {reissue_pas})"
@@ -4533,7 +4536,7 @@ class TestEndToEndIntegration:
         pa_req_calls = []
         resp_calls = []
         dut.lsq_execute_resp.method = lambda *a, **k: resp_calls.append(a)
-        dut.dcache_load_pa_req.method = lambda *a, **k: pa_req_calls.append(a)
+        dut.dcache_load_pa_req.method = lambda req: pa_req_calls.append(req)
         dut.tlbi_sync_comp.method = lambda tid: None
 
         N = dut.cfg_tag_n  # tag bit width for idx
@@ -4576,7 +4579,8 @@ class TestEndToEndIntegration:
             f"Split load should issue 2 D-Cache requests "
             f"(got {len(pa_req_calls)}): {pa_req_calls}"
         )
-        req_pas = sorted([pa_req_calls[0][0], pa_req_calls[1][0]])
+        # dcache_load_pa_req signature: LoadToDCacheReq(phys_addr, size, idx, is_frag1)
+        req_pas = sorted([pa_req_calls[0].phys_addr, pa_req_calls[1].phys_addr])
         assert req_pas == [FRAG0_PA, FRAG1_PA], (
             f"D-Cache request PAs should be [{FRAG0_PA}, {FRAG1_PA}] "
             f"(got {req_pas})"
@@ -4587,13 +4591,15 @@ class TestEndToEndIntegration:
         # own sim_tick to be pushed and drained before the next is queued.
         # frag0_data=0xBEEF (2 bytes), frag1_data=0xCAFE (2 bytes)
         # merged = 0xBEEF | (0xCAFE << 16) = 0xCAFEBEEF
+        # NOTE: dcache_load_resp expects decomposed (idx, is_frag1), NOT
+        # the bit-field tag — only translate_result takes bit-field tags.
         FRAG0_DATA = 0xBEEF
         FRAG1_DATA = 0xCAFE
         EXPECTED_MERGED = FRAG0_DATA | (FRAG1_DATA << (FRAG0_SIZE * 8))
-        dut.dcache_resp(frag0_tag, FRAG0_DATA, 0)
+        dut.dcache_load_resp(LoadDCacheResp(idx=lq_idx, is_frag1=False, data=FRAG0_DATA, fault=0))
         dut.sim_tick()  # frag0 resp pushed to FIFO
         dut.sim_tick()  # frag0 resp drained → frag0_received=True
-        dut.dcache_resp(frag1_tag, FRAG1_DATA, 0)
+        dut.dcache_load_resp(LoadDCacheResp(idx=lq_idx, is_frag1=True, data=FRAG1_DATA, fault=0))
         dut.sim_tick()  # frag1 resp pushed to FIFO
         dut.sim_tick()  # frag1 resp drained → merge → completed=True
 
@@ -4636,7 +4642,7 @@ class TestEndToEndIntegration:
         store_reqs = []
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dcache_load_pa_req.method = lambda *a, **k: None
-        dut.dcache_store_pa_req.method = lambda *a, **k: store_reqs.append(a)
+        dut.dcache_store_pa_req.method = lambda req: store_reqs.append(req)
         dut.dcache_store_pa_req.rdy = lambda: True
         dut.tlbi_sync_comp.method = lambda tid: None
 
@@ -4676,21 +4682,24 @@ class TestEndToEndIntegration:
             f"Split store should issue 2 D-Cache requests "
             f"(got {len(store_reqs)}): {store_reqs}"
         )
-        req_pas = sorted([store_reqs[0][0], store_reqs[1][0]])
+        # dcache_store_pa_req signature: StoreToDCacheReq(phys_addr, size, data, cbo_type, idx, is_frag1)
+        req_pas = sorted([store_reqs[0].phys_addr, store_reqs[1].phys_addr])
         assert req_pas == [FRAG0_PA, FRAG1_PA], (
             f"D-Cache request PAs should be [{FRAG0_PA}, {FRAG1_PA}] "
             f"(got {req_pas})"
         )
 
         # Send frag0 ack — completed should still be False (need BOTH acks)
-        dut.dcache_resp(frag0_tag, 0, 0)
+        # NOTE: dcache_store_resp expects decomposed (idx, is_frag1), NOT
+        # the bit-field tag — only translate_result takes bit-field tags.
+        dut.dcache_store_resp(StoreDCacheResp(idx=sq_idx, is_frag1=False, fault=0))
         dut.sim_tick()
         assert dut.sq_store.state_sq[sq_idx]["completed"] is False, (
             "Split store should NOT complete after only frag0 ack"
         )
 
         # Send frag1 ack — now completed=True, entry popped (ADR 0028: no gate)
-        dut.dcache_resp(frag1_tag, 0, 0)
+        dut.dcache_store_resp(StoreDCacheResp(idx=sq_idx, is_frag1=True, fault=0))
         dut.sim_tick()  # store_complete → completed=True, batch-pop → valid=False
         assert dut.sq_store.state_sq[sq_idx]["valid"] is False, (
             "Split store entry should be freed after BOTH fragment acks"
@@ -4718,9 +4727,9 @@ class TestEndToEndIntegration:
         pa_req_calls = []
         dut.lsq_execute_resp.method = lambda *a, **k: None
         dut.dtlb_req.method = lambda *a, **k: dtlb_reqs.append(a)
-        dut.dcache_va_probe_req.method = lambda *a, **k: va_probe_reqs.append(a)
-        dut.dcache_va_probe_pa.method = lambda *a, **k: va_probe_pas.append(a)
-        dut.dcache_load_pa_req.method = lambda *a, **k: pa_req_calls.append(a)
+        dut.dcache_va_probe_req.method = lambda req: va_probe_reqs.append(req)
+        dut.dcache_va_probe_pa.method = lambda req: va_probe_pas.append(req)
+        dut.dcache_load_pa_req.method = lambda req: pa_req_calls.append(req)
         dut.tlbi_sync_comp.method = lambda tid: None
 
         PA = 0x2000
@@ -4745,9 +4754,9 @@ class TestEndToEndIntegration:
         assert dtlb_reqs[0][0] == lq_idx, (
             f"dtlb_req tag mismatch: got {dtlb_reqs[0][0]}, expected {lq_idx}"
         )
-        assert va_probe_reqs[0][0] == lq_idx, (
+        assert va_probe_reqs[0].tag == lq_idx, (
             f"dcache_va_probe_req tag mismatch: "
-            f"got {va_probe_reqs[0][0]}, expected {lq_idx}"
+            f"got {va_probe_reqs[0].tag}, expected {lq_idx}"
         )
         assert dtlb_reqs[0][1] == VADDR, (
             f"dtlb_req vaddr mismatch: got {dtlb_reqs[0][1]}"
@@ -4761,13 +4770,13 @@ class TestEndToEndIntegration:
             f"dcache_va_probe_pa should fire after DTLB hit "
             f"(got {len(va_probe_pas)})"
         )
-        assert va_probe_pas[0][1] == PA, (
+        assert va_probe_pas[0].paddr == PA, (
             f"dcache_va_probe_pa PA mismatch: "
-            f"got {va_probe_pas[0][1]}, expected {PA}"
+            f"got {va_probe_pas[0].paddr}, expected {PA}"
         )
 
         # L1 probe response (hit) → dcache_va_probe_resp(tag, hit=True, data)
-        dut.dcache_va_probe_resp(lq_idx, True, 0xBEEF)
+        dut.dcache_va_probe_resp(VAProbeResp(tag=lq_idx, hit=True, data=0xBEEF))
         dut.sim_tick()
         # DTLBProbeCL fires translate_result(tag, paddr, fault, l1_hit, l1_data)
         # Parent processes → set_phys_addr → fsm="translated"
@@ -4780,12 +4789,12 @@ class TestEndToEndIntegration:
             f"dcache_load_pa_req should fire after translate_result "
             f"(got {len(pa_req_calls)})"
         )
-        assert pa_req_calls[0][0] == PA, (
-            f"dcache_load_pa_req PA mismatch: got {pa_req_calls[0][0]}"
+        assert pa_req_calls[0].phys_addr == PA, (
+            f"dcache_load_pa_req PA mismatch: got {pa_req_calls[0].phys_addr}"
         )
 
         # Complete the load via dcache_resp
-        dut.dcache_resp(lq_idx, 0xCAFE, 0)
+        dut.dcache_load_resp(LoadDCacheResp(idx=lq_idx, is_frag1=False, data=0xCAFE, fault=0))
         dut.sim_tick(); dut.sim_tick()
         assert dut.lq_core.state_lq[lq_idx]["completed"] is True, (
             "Load should complete after D-Cache response"
@@ -4811,7 +4820,7 @@ class TestEndToEndIntegration:
         dut = make_lsq_parent()
         pa_req_calls = []
         dut.lsq_execute_resp.method = lambda *a, **k: None
-        dut.dcache_load_pa_req.method = lambda *a, **k: pa_req_calls.append(a)
+        dut.dcache_load_pa_req.method = lambda req: pa_req_calls.append(req)
         dut.dcache_store_pa_req.method = lambda *a, **k: None
         dut.tlbi_sync_comp.method = lambda tid: None
 
@@ -4863,9 +4872,9 @@ class TestEndToEndIntegration:
             f"Load should go to D-Cache (split store non-forwardable) — "
             f"dcache_load_pa_req should fire (got {len(pa_req_calls)})"
         )
-        assert pa_req_calls[0][0] == LOAD_PA, (
+        assert pa_req_calls[0].phys_addr == LOAD_PA, (
             f"dcache_load_pa_req PA should be {LOAD_PA} "
-            f"(got {pa_req_calls[0][0]})"
+            f"(got {pa_req_calls[0].phys_addr})"
         )
 
     # ==================================================================

@@ -132,7 +132,12 @@ class O3CoreCL(Component):
         s.mmu_dmem_response //= s.iew.lsq.lsq_dtlb_resp
 
         s.iew.lsq.lsq_dcache_req //= s.dmem_request
-        s.dmem_response //= s.iew.lsq.lsq_dcache_resp
+        # D-Cache responses use separate load/store ports.
+        # TODO: external PL2 dmem_response needs to fan out to both.
+        # For now both wired to the same CalleeIfcCL — when external
+        # D-Cache model exists, split dmem_response into load/store.
+        s.dmem_response //= s.iew.lsq.lsq_dcache_load_resp
+        s.dmem_response //= s.iew.lsq.lsq_dcache_store_resp
 
         s.commit.trace_request //= s.trace_request
 

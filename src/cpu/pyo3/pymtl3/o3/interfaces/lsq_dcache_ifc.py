@@ -1,64 +1,196 @@
-from dataclasses import dataclass, field
-from typing import Any, Dict, List
-from ..params import O3Params as P
-from .types import PhysRegId, RegId, FaultInfo, _u64, _u48
+"""LSQ ↔ D-Cache interface dataclasses.
 
+ADR 0022: Tag encoding [is_sq:1][is_frag1:1][idx:N] is an internal wire-level
+concern of the parent router.  Dataclasses carry decomposed fields (idx,
+is_frag1) — callers do not construct bit-field tags directly.
+
+Load and store requests use separate CallerIfcCL ports.
+Load and store responses use separate CalleeIfcCL ports on the parent,
+eliminating the is_sq discriminator from the dataclass fields.
+"""
+
+from dataclasses import dataclass, field
+from typing import Any, Dict
+
+from .types import _u64
+
+
+# ── Load request: LQCoreCL → D-Cache ──────────────────────────────────────
 
 @dataclass
-class LSQToDCacheReq:
-    """LSQ → D-Cache request (Section 3.3.9)"""
+class LoadToDCacheReq:
+    """LQ → D-Cache PA load request (dcache_load_pa_req).
 
-    dcache_req_valid: bool = False
-    dcache_req_addr: int = 0
-    dcache_req_is_load: bool = False
-    dcache_req_data: int = 0
-    dcache_req_size: int = 0
-    dcache_req_flags: int = 0
+    seqnum is NOT carried — the D-Cache does not echo it in the response;
+    response matching uses idx/is_frag1 only.
+    """
+    phys_addr: int = 0
+    size: int = 4
+    idx: int = 0       # LQ entry index
+    is_frag1: bool = False  # True for second fragment of a split load
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "dcache_req_valid": bool(self.dcache_req_valid),
-            "dcache_req_addr": _u64(self.dcache_req_addr),
-            "dcache_req_is_load": bool(self.dcache_req_is_load),
-            "dcache_req_data": _u64(self.dcache_req_data),
-            "dcache_req_size": self.dcache_req_size,
-            "dcache_req_flags": self.dcache_req_flags,
+            "phys_addr": _u64(self.phys_addr),
+            "size": self.size,
+            "idx": self.idx,
+            "is_frag1": bool(self.is_frag1),
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> 'LSQToDCacheReq':
+    def from_dict(cls, d: Dict[str, Any]) -> "LoadToDCacheReq":
         return cls(
-            dcache_req_valid=d.get("dcache_req_valid", False),
-            dcache_req_addr=d.get("dcache_req_addr", 0),
-            dcache_req_is_load=d.get("dcache_req_is_load", False),
-            dcache_req_data=d.get("dcache_req_data", 0),
-            dcache_req_size=d.get("dcache_req_size", 0),
-            dcache_req_flags=d.get("dcache_req_flags", 0),
+            phys_addr=d.get("phys_addr", 0),
+            size=d.get("size", 4),
+            idx=d.get("idx", 0),
+            is_frag1=d.get("is_frag1", False),
+        )
+
+
+# ── Store request: SQStoreCL → D-Cache ────────────────────────────────────
+
+@dataclass
+class StoreToDCacheReq:
+    """SQ → D-Cache PA store request (dcache_store_pa_req)."""
+    phys_addr: int = 0
+    size: int = 4
+    data: int = 0
+    cbo_type: int = 0
+    idx: int = 0       # SQ entry index
+    is_frag1: bool = False  # True for second fragment of a split store
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "phys_addr": _u64(self.phys_addr),
+            "size": self.size,
+            "data": _u64(self.data),
+            "cbo_type": self.cbo_type,
+            "idx": self.idx,
+            "is_frag1": bool(self.is_frag1),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "StoreToDCacheReq":
+        return cls(
+            phys_addr=d.get("phys_addr", 0),
+            size=d.get("size", 4),
+            data=d.get("data", 0),
+            cbo_type=d.get("cbo_type", 0),
+            idx=d.get("idx", 0),
+            is_frag1=d.get("is_frag1", False),
+        )
+
+
+# ── D-Cache → LSQ responses (separate load / store ports) ─────────────────
+
+@dataclass
+class LoadDCacheResp:
+    """D-Cache → LQ load-data response (dcache_load_resp on LSQParentCL)."""
+    idx: int = 0
+    is_frag1: bool = False
+    data: int = 0
+    fault: int = 0   # 0 = no fault; non-zero = fault code
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "idx": self.idx,
+            "is_frag1": bool(self.is_frag1),
+            "data": _u64(self.data),
+            "fault": self.fault,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "LoadDCacheResp":
+        return cls(
+            idx=d.get("idx", 0),
+            is_frag1=d.get("is_frag1", False),
+            data=d.get("data", 0),
+            fault=d.get("fault", 0),
         )
 
 
 @dataclass
-class DCacheToLSQResp:
-    """D-Cache → LSQ response (Section 3.3.9)"""
+class StoreDCacheResp:
+    """D-Cache → SQ store-completion response (dcache_store_resp on LSQParentCL).
 
-    dcache_resp_valid: bool = False
-    dcache_resp_data: int = 0
-    dcache_resp_fault: FaultInfo = field(default_factory=FaultInfo)
-    dcache_resp_retry: bool = False
+    fault is carried for forward-compatibility — stores can fault at the
+    cache level (e.g. access fault after DTLB passed).  The SQ currently
+    ignores it (ADR 0023) but the interface reserves the field.
+    """
+    idx: int = 0
+    is_frag1: bool = False
+    fault: int = 0   # 0 = no fault; non-zero = fault code
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "dcache_resp_valid": bool(self.dcache_resp_valid),
-            "dcache_resp_data": _u64(self.dcache_resp_data),
-            "dcache_resp_fault": self.dcache_resp_fault.to_dict(),
-            "dcache_resp_retry": bool(self.dcache_resp_retry),
+            "idx": self.idx,
+            "is_frag1": bool(self.is_frag1),
+            "fault": self.fault,
         }
 
     @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> 'DCacheToLSQResp':
+    def from_dict(cls, d: Dict[str, Any]) -> "StoreDCacheResp":
         return cls(
-            dcache_resp_valid=d.get("dcache_resp_valid", False),
-            dcache_resp_data=d.get("dcache_resp_data", 0),
-            dcache_resp_fault=FaultInfo.from_dict(d.get("dcache_resp_fault", FaultInfo().to_dict())),
-            dcache_resp_retry=d.get("dcache_resp_retry", False),
+            idx=d.get("idx", 0),
+            is_frag1=d.get("is_frag1", False),
+            fault=d.get("fault", 0),
+        )
+
+
+# ── VIPT speculative L1 D-Cache probe interfaces ──────────────────────────
+
+@dataclass
+class VAProbeReq:
+    """LSQ → L1 D-Cache VA-indexed probe request (dcache_va_probe_req)."""
+    tag: int = 0
+    vaddr: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"tag": self.tag, "vaddr": _u64(self.vaddr)}
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "VAProbeReq":
+        return cls(
+            tag=d.get("tag", 0),
+            vaddr=d.get("vaddr", 0),
+        )
+
+
+@dataclass
+class VAProbePA:
+    """LSQ → L1 D-Cache PA for tag comparison (dcache_va_probe_pa)."""
+    tag: int = 0
+    paddr: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"tag": self.tag, "paddr": _u64(self.paddr)}
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "VAProbePA":
+        return cls(
+            tag=d.get("tag", 0),
+            paddr=d.get("paddr", 0),
+        )
+
+
+@dataclass
+class VAProbeResp:
+    """L1 D-Cache → LSQ VA probe response (dcache_va_probe_resp)."""
+    tag: int = 0
+    hit: bool = False
+    data: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "tag": self.tag,
+            "hit": bool(self.hit),
+            "data": _u64(self.data),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "VAProbeResp":
+        return cls(
+            tag=d.get("tag", 0),
+            hit=d.get("hit", False),
+            data=d.get("data", 0),
         )

@@ -2,6 +2,7 @@
 import os, sys
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_dtlb_probe
+from o3.interfaces.lsq_dcache_ifc import VAProbeReq, VAProbePA, VAProbeResp
 
 
 class TestReset:
@@ -70,7 +71,7 @@ class TestL1Probe:
         dut.sim_tick()
         dut.dtlb_resp(tag=0, paddr=0x2000, fault=0, miss=False)
         dut.sim_tick()
-        dut.dcache_va_probe_resp(tag=0, hit=True, data=0xDEAD)
+        dut.dcache_va_probe_resp(VAProbeResp(tag=0, hit=True, data=0xDEAD))
         dut.sim_tick()
         assert dut.state_in_flight[0]["l1_hit"] is True
         assert dut.state_in_flight[0]["l1_data"] == 0xDEAD
@@ -82,7 +83,7 @@ class TestL1Probe:
         dut.sim_tick()
         dut.dtlb_resp(tag=0, paddr=0x2000, fault=0, miss=False)
         dut.sim_tick()
-        dut.dcache_va_probe_resp(tag=0, hit=False, data=0)
+        dut.dcache_va_probe_resp(VAProbeResp(tag=0, hit=False, data=0))
         dut.sim_tick()
         assert dut.state_in_flight[0]["l1_hit"] is False
         assert dut.state_in_flight[0]["result_sent"] is True
@@ -140,8 +141,8 @@ class TestVIPTCancellation:
         speculative L1 probe was cancelled and is no longer valid (§3.4)."""
         dut = make_dtlb_probe()
         pa_calls = []
-        def capture_pa(tag, paddr):
-            pa_calls.append((tag, paddr))
+        def capture_pa(req):
+            pa_calls.append((req.tag, req.paddr))
         dut.dcache_va_probe_pa.method = capture_pa
         dut.translate_req(tag=0, vaddr=0x1000, tid=0, is_load=True)
         dut.sim_tick()
@@ -166,7 +167,7 @@ class TestVIPTCancellation:
         dut.dtlb_resp(tag=0, paddr=0, fault=0, miss=True)
         dut.sim_tick()
         # Late L1 probe response with hit=True — must be ignored
-        dut.dcache_va_probe_resp(tag=0, hit=True, data=0xDEAD)
+        dut.dcache_va_probe_resp(VAProbeResp(tag=0, hit=True, data=0xDEAD))
         dut.sim_tick()
         assert dut.state_in_flight[0]["l1_hit"] is False  # not updated
         assert len(results) == 0  # no translate_result from L1 path

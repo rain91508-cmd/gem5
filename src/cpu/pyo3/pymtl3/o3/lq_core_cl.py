@@ -20,6 +20,7 @@ from pymtl3 import (
     CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
 )
 from .interfaces.fu_complete_ifc import LSQExecuteRespBundle
+from .interfaces.lsq_dcache_ifc import LoadToDCacheReq, LoadDCacheResp
 from .params import O3Params as P
 
 
@@ -202,7 +203,8 @@ class LQCoreCL(Component):
         # GAP-R3-4: dcache_resp FIFO — pre-allocated ring buffer (R24/R_FV03 fix)
         # CalleeIfcCL → pending_push; @update_ff commits to state_fifo_*
         s.pending_dcache_resp_push = False
-        s.pending_dcache_resp_push_tag = 0
+        s.pending_dcache_resp_push_idx = 0
+        s.pending_dcache_resp_push_is_frag1 = False
         s.pending_dcache_resp_push_data = 0
         s.pending_dcache_resp_push_fault = 0
         s.state_dcache_resp_fifo_data = [None] * s.cfg_ResponseBufferDepth
@@ -213,9 +215,10 @@ class LQCoreCL(Component):
         s.pending_fifo_drain = False
         s.pending_next_fifo_head = 0
         s.pending_next_fifo_count = 0
-        # Backward-compat: these fields track the CURRENTLY PROCESSED entry
+        # Currently processed entry (drained from FIFO head)
         s.pending_dcache_resp = False
-        s.pending_dcache_resp_tag = 0
+        s.pending_dcache_resp_idx = 0
+        s.pending_dcache_resp_is_frag1 = False
         s.pending_dcache_resp_data = 0
         s.pending_dcache_resp_fault = 0
         # GAP-R3-4: dcache_resp_stall CallerIfcCL — fires when FIFO is full
@@ -272,7 +275,7 @@ class LQCoreCL(Component):
         s.forward_query = CallerIfcCL()  # @export  (tag, phys_addr, size, sq_head)
         s.lsq_execute_resp = CallerIfcCL()  # @export  (seqnum, data, fault)
         s.violation_signal = CallerIfcCL()  # @export  (store_seqnum, load_seqnum)
-        s.dcache_load_pa_req = CallerIfcCL()  # @export  (phys_addr, size, seqnum) — ADR 0019
+        s.dcache_load_pa_req = CallerIfcCL()  # @export  LoadToDCacheReq(phys_addr, size, idx, is_frag1)
         s.reschedule_to_iq = CallerIfcCL()  # @export  (seqnum,) — Spec §3.10
         # GAP-4A: set_reservation CallerIfcCL — fires (addr, tid) when LR completes
         s.set_reservation = CallerIfcCL()  # @export (addr, tid)
@@ -346,11 +349,12 @@ class LQCoreCL(Component):
         s.violation_ack = CalleeIfcCL(method=_violation_ack_method(), rdy=lambda: True)
 
         # Layer 1: dcache_resp CalleeIfcCL — buffer to pending_push (R15/R19/R24 fix)
-        def _dcache_resp(tag, data, fault):
+        def _dcache_resp(resp):
             s.pending_dcache_resp_push = True
-            s.pending_dcache_resp_push_tag = tag
-            s.pending_dcache_resp_push_data = data
-            s.pending_dcache_resp_push_fault = fault
+            s.pending_dcache_resp_push_idx = resp.idx
+            s.pending_dcache_resp_push_is_frag1 = resp.is_frag1
+            s.pending_dcache_resp_push_data = resp.data
+            s.pending_dcache_resp_push_fault = resp.fault
 
         def _dcache_resp_rdy():
             # R20: guard checks push slot + pending slot + ring buffer availability
@@ -358,8 +362,8 @@ class LQCoreCL(Component):
             if s.pending_dcache_resp_push:
                 return False
             # Reference push data fields (always cleared together with push flag)
-            _ = (s.pending_dcache_resp_push_tag, s.pending_dcache_resp_push_data,
-                 s.pending_dcache_resp_push_fault)
+            _ = (s.pending_dcache_resp_push_idx, s.pending_dcache_resp_push_is_frag1,
+                 s.pending_dcache_resp_push_data, s.pending_dcache_resp_push_fault)
             occupied = 1  # for the push itself
             if s.pending_dcache_resp:
                 occupied += 1
@@ -467,7 +471,7 @@ class LQCoreCL(Component):
         # R33: Local helper to extract dcache_resp FIFO fields without
         # string literals appearing in s.X = ... assignments.
         def _extract_resp_fields(entry):
-            return entry["tag"], entry["data"], entry["fault"]
+            return entry["idx"], entry["is_frag1"], entry["data"], entry["fault"]
 
         # Layer 2-4: @update_once
         @update_once
@@ -598,29 +602,21 @@ class LQCoreCL(Component):
                 s.pending_next_fifo_count = s.state_dcache_resp_fifo_count - 1
                 s.pending_fifo_drain = True
                 s.pending_dcache_resp = True
-                _tag, _data, _fault = _extract_resp_fields(entry)
-                s.pending_dcache_resp_tag = _tag
+                _idx, _is_frag1, _data, _fault = _extract_resp_fields(entry)
+                s.pending_dcache_resp_idx = _idx
+                s.pending_dcache_resp_is_frag1 = _is_frag1
                 s.pending_dcache_resp_data = _data
                 s.pending_dcache_resp_fault = _fault
                 s.pending_dcache_resp_processed = False
 
             # Process dcache_resp — load data returned
             if s.pending_dcache_resp and not s.pending_dcache_resp_processed:
-                tag = s.pending_dcache_resp_tag
-                # ADR 0022: bit-field tag decode [is_sq:1][is_frag1:1][idx:N].
-                # LQCoreCL only handles LQ (is_sq=0) responses.
-                N = s.cfg_tag_n
-                idx_mask = (1 << N) - 1
-                is_frag1 = (tag >> N) & 1
-                is_sq = (tag >> (N + 1)) & 1
-                if is_sq:
-                    # SQ tag — not an LQ response, drop.
-                    s.pending_dcache_resp_processed = True
-                elif is_frag1:
-                    # Frag1 response for a split load (is_sq=0, is_frag1=1).
-                    frag1_idx = tag & idx_mask
-                    if frag1_idx < s.cfg_lq_size and s.state_lq[frag1_idx]["valid"]:
-                        entry = s.state_lq[frag1_idx]
+                lq_idx = s.pending_dcache_resp_idx
+                is_frag1 = s.pending_dcache_resp_is_frag1
+                if is_frag1:
+                    # Frag1 response for a split load.
+                    if lq_idx < s.cfg_lq_size and s.state_lq[lq_idx]["valid"]:
+                        entry = s.state_lq[lq_idx]
                         entry["frag1_data"] = s.pending_dcache_resp_data
                         entry["frag1_fault"] = s.pending_dcache_resp_fault
                         entry["frag1_received"] = True
@@ -648,8 +644,7 @@ class LQCoreCL(Component):
                             if entry.get("is_lr"):
                                 s.set_reservation(entry["phys_addr"], entry["tid"])
                     s.pending_dcache_resp_processed = True
-                elif (tag & idx_mask) < s.cfg_lq_size and s.state_lq[tag & idx_mask]["valid"]:
-                    lq_idx = tag & idx_mask
+                elif lq_idx < s.cfg_lq_size and s.state_lq[lq_idx]["valid"]:
                     entry = s.state_lq[lq_idx]
                     # C10: If this is a split load in waiting_split_resp,
                     # route frag0 response to the merge path.
@@ -753,9 +748,8 @@ class LQCoreCL(Component):
                         s.pending_dcache_resp_processed = True
                 else:
                     # GAP-R3-3: entry freed/reused → count discarded response
-                    tid = tag & idx_mask
-                    if tid < s.cfg_lq_size * s.cfg_max_threads:
-                        dtid = tid // s.cfg_lq_per_thread
+                    if lq_idx < s.cfg_lq_size * s.cfg_max_threads:
+                        dtid = lq_idx // s.cfg_lq_per_thread
                         s.pending_ignored_responses_inc[dtid] += 1  # R15: buffer via pending
                     s.pending_dcache_resp_processed = True
 
@@ -810,23 +804,22 @@ class LQCoreCL(Component):
                     # reset frag_received flags (Spec §3.7, ADR 0021 C10).
                     if sn_entry["split"] is not None:
                         sp = sn_entry["split"]
-                        frag1_tag = (1 << s.cfg_tag_n) | sn_idx
-                        s.dcache_load_pa_req(
-                            sp["frag0_paddr"], sp["frag0_size"],
-                            sn_entry["seqnum"], sn_idx
-                        )
-                        s.dcache_load_pa_req(
-                            sp["frag1_paddr"], sp["frag1_size"],
-                            sn_entry["seqnum"], frag1_tag
-                        )
+                        s.dcache_load_pa_req(LoadToDCacheReq(
+                            phys_addr=sp["frag0_paddr"], size=sp["frag0_size"],
+                            idx=sn_idx, is_frag1=False,
+                        ))
+                        s.dcache_load_pa_req(LoadToDCacheReq(
+                            phys_addr=sp["frag1_paddr"], size=sp["frag1_size"],
+                            idx=sn_idx, is_frag1=True,
+                        ))
                         sn_entry["frag0_received"] = False
                         sn_entry["frag1_received"] = False
                         sn_entry["fsm"] = "waiting_split_resp"
                     else:
-                        s.dcache_load_pa_req(
-                            sn_entry["phys_addr"], sn_entry["size"],
-                            sn_entry["seqnum"], sn_idx
-                        )
+                        s.dcache_load_pa_req(LoadToDCacheReq(
+                            phys_addr=sn_entry["phys_addr"], size=sn_entry["size"],
+                            idx=sn_idx, is_frag1=False,
+                        ))
                         sn_entry["fsm"] = "waiting_resp"
                     # TSO force-squash latch: set once first hit found in this
                     # thread so subsequent younger same-tid loads are ReExec'd.
@@ -1003,9 +996,14 @@ class LQCoreCL(Component):
                     frag0_sz = split_info["frag0_size"]
                     frag1_pa = split_info["frag1_paddr"]
                     frag1_sz = split_info["frag1_size"]
-                    frag1_tag = (1 << s.cfg_tag_n) | idx
-                    s.dcache_load_pa_req(frag0_pa, frag0_sz, seqnum, idx)
-                    s.dcache_load_pa_req(frag1_pa, frag1_sz, seqnum, frag1_tag)
+                    s.dcache_load_pa_req(LoadToDCacheReq(
+                        phys_addr=frag0_pa, size=frag0_sz,
+                        idx=idx, is_frag1=False,
+                    ))
+                    s.dcache_load_pa_req(LoadToDCacheReq(
+                        phys_addr=frag1_pa, size=frag1_sz,
+                        idx=idx, is_frag1=True,
+                    ))
                     entry["fsm"] = "waiting_split_resp"
                     continue
 
@@ -1069,7 +1067,10 @@ class LQCoreCL(Component):
                     entry["fsm"] = "stalled"
                 else:
                     # Stage C: no forward -> D-Cache load request
-                    s.dcache_load_pa_req(phys_addr, size, seqnum, idx)
+                    s.dcache_load_pa_req(LoadToDCacheReq(
+                        phys_addr=phys_addr, size=size,
+                        idx=idx, is_frag1=False,
+                    ))
                     entry["fsm"] = "waiting_resp"
 
         s.up_once_load_translated = up_once_load_translated
@@ -1144,11 +1145,13 @@ class LQCoreCL(Component):
                 s.pending_insert_is_lr = False  # G4: reset LL/SC flag
                 s.pending_insert_is_atomic = False  # H4: reset AMO flag
                 s.pending_dcache_resp = False
-                s.pending_dcache_resp_tag = 0
+                s.pending_dcache_resp_idx = 0
+                s.pending_dcache_resp_is_frag1 = False
                 s.pending_dcache_resp_data = 0
                 s.pending_dcache_resp_fault = 0
                 s.pending_dcache_resp_push = False
-                s.pending_dcache_resp_push_tag = 0
+                s.pending_dcache_resp_push_idx = 0
+                s.pending_dcache_resp_push_is_frag1 = False
                 s.pending_dcache_resp_push_data = 0
                 s.pending_dcache_resp_push_fault = 0
                 s.pending_snoop = False
@@ -1227,7 +1230,8 @@ class LQCoreCL(Component):
                 if s.pending_dcache_resp_push:
                     tail = s.state_dcache_resp_fifo_tail
                     s.state_dcache_resp_fifo_data[tail] = {
-                        "tag": s.pending_dcache_resp_push_tag,
+                        "idx": s.pending_dcache_resp_push_idx,
+                        "is_frag1": s.pending_dcache_resp_push_is_frag1,
                         "data": s.pending_dcache_resp_push_data,
                         "fault": s.pending_dcache_resp_push_fault,
                     }

@@ -2,6 +2,7 @@
 import os, sys
 sys.path.insert(0, os.path.dirname(__file__))
 from conftest import make_sq_store
+from o3.interfaces.lsq_dcache_ifc import StoreToDCacheReq
 
 
 class TestReset:
@@ -312,8 +313,8 @@ class TestWritebackEngine:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick(); dut.sim_tick()
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type, tag):
-            write_calls.append((phys_addr, size, store_data, cbo_type))
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         dut.commit_stores(youngest_seqnum=1)
         dut.sim_tick()  # @update_ff: sets canWB
@@ -329,8 +330,8 @@ class TestWritebackEngine:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick(); dut.sim_tick()
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type, tag):
-            write_calls.append((phys_addr, size, store_data, cbo_type))
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         # Don't call commit_stores — canWB stays False
         dut.sim_tick(); dut.sim_tick()
@@ -353,8 +354,8 @@ class TestWritebackEngine:
         dut.sim_tick()  # writeback_stores sends first store
         assert dut.state_storeInFlight[0] is True
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type, tag):
-            write_calls.append((phys_addr, size, store_data, cbo_type))
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         dut.sim_tick()  # writeback_stores should skip (storeInFlight)
         assert len(write_calls) == 0
@@ -392,8 +393,8 @@ class TestWritebackEngine:
         # write is caught.  writeback_stores fires autonomously the moment
         # store_complete clears storeInFlight.
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type, tag):
-            write_calls.append((phys_addr, size, store_data, cbo_type))
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         # Complete first store — clears storeInFlight, allowing the second
         # store to fire on the same cycle's @update_once.
@@ -476,15 +477,15 @@ class TestCBOType:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick(); dut.sim_tick()
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type, tag):
-            write_calls.append((phys_addr, size, store_data, cbo_type))
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         dut.commit_stores(youngest_seqnum=1)
         dut.sim_tick()  # @update_ff: sets canWB
         dut.sim_tick()  # @update_once: writeback_stores fires
         assert len(write_calls) == 1
         # 4-tuple: (phys_addr, size, data, cbo_type)
-        assert write_calls[0] == (0x1000, 4, 0, 0)
+        assert write_calls[0] == (0x1000, 4, 0, 0, 0, False)
 
     def test_cbo_clean_writeback(self):
         """CBO.CLEAN (cbo_type=1) → dcache_store_write with cbo_type=1.
@@ -498,13 +499,13 @@ class TestCBOType:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick(); dut.sim_tick()
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type, tag):
-            write_calls.append((phys_addr, size, store_data, cbo_type))
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         dut.commit_stores(youngest_seqnum=1)
         dut.sim_tick(); dut.sim_tick()
         assert len(write_calls) == 1
-        assert write_calls[0] == (0x1000, 4, 0, 1)  # CBO.CLEAN
+        assert write_calls[0] == (0x1000, 4, 0, 1, 0, False)  # CBO.CLEAN
 
     def test_cbo_flush_writeback(self):
         """CBO.FLUSH (cbo_type=2) → dcache_store_write with cbo_type=2."""
@@ -515,13 +516,13 @@ class TestCBOType:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick(); dut.sim_tick()
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type, tag):
-            write_calls.append((phys_addr, size, store_data, cbo_type))
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         dut.commit_stores(youngest_seqnum=1)
         dut.sim_tick(); dut.sim_tick()
         assert len(write_calls) == 1
-        assert write_calls[0] == (0x1000, 4, 0, 2)  # CBO.FLUSH
+        assert write_calls[0] == (0x1000, 4, 0, 2, 0, False)  # CBO.FLUSH
 
     def test_cbo_zero_writeback(self):
         """CBO.ZERO (cbo_type=3) → dcache_store_write with cbo_type=3."""
@@ -532,13 +533,13 @@ class TestCBOType:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick(); dut.sim_tick()
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type, tag):
-            write_calls.append((phys_addr, size, store_data, cbo_type))
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         dut.commit_stores(youngest_seqnum=1)
         dut.sim_tick(); dut.sim_tick()
         assert len(write_calls) == 1
-        assert write_calls[0] == (0x1000, 4, 0, 3)  # CBO.ZERO
+        assert write_calls[0] == (0x1000, 4, 0, 3, 0, False)  # CBO.ZERO
 
     def test_cbo_excluded_from_forwarding(self):
         """CBO entry in SQ → forward_query skips it (ADR 0018)."""
@@ -622,14 +623,14 @@ class TestCBOType:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick(); dut.sim_tick()  # fsm='executed'
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type, tag):
-            write_calls.append((phys_addr, size, store_data, cbo_type))
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         dut.commit_stores(tid=0, youngest_seqnum=1)
         dut.sim_tick()  # commit → canWB=True
         dut.sim_tick()  # up_once_writeback_stores → dcache_store_pa_req
         assert len(write_calls) == 1
-        assert write_calls[0] == (0x1000, 4, 0, 1)
+        assert write_calls[0] == (0x1000, 4, 0, 1, 0, False)
 
 
 class TestFenceOrdering:
@@ -702,8 +703,8 @@ class TestFenceOrdering:
         dut.sim_tick(); dut.sim_tick()  # A fires (storeInFlight=True)
         # B must be blocked: TSO (storeInFlight) AND SQ-head (head=0, B at 1).
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type, tag):
-            write_calls.append((phys_addr, size, store_data, cbo_type))
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         dut.sim_tick(); dut.sim_tick()  # no store_complete yet → B blocked
         assert len(write_calls) == 0
@@ -732,8 +733,8 @@ class TestFenceOrdering:
         dut.sim_tick(); dut.sim_tick()  # batch-pop A → head=1, B can fire
         # B should have fired on the cycle after store_complete
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type, tag):
-            write_calls.append((phys_addr, size, store_data, cbo_type))
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         dut.sim_tick(); dut.sim_tick()  # B fires (store_head=1==WBIt=1)
         # B fires at least once by now (may have already fired in prior tick)
@@ -762,8 +763,8 @@ class TestFenceOrdering:
         dut.sim_tick(); dut.sim_tick()  # A fires
         # Set up capture BEFORE store_complete triggers batch-pop
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type, tag):
-            write_calls.append((phys_addr, size, store_data, cbo_type))
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
         dut.sim_tick(); dut.sim_tick()  # batch-pop A → head=1, B fires
@@ -793,8 +794,8 @@ class TestFenceOrdering:
         dut.sim_tick(); dut.sim_tick()  # A fires
         # Set up capture BEFORE store_complete triggers batch-pop
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type, tag):
-            write_calls.append((phys_addr, size, store_data, cbo_type))
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
         dut.sim_tick(); dut.sim_tick()  # batch-pop A → head=1, B fires
@@ -824,11 +825,11 @@ class TestADR0019Ports:
 
     def test_dcache_store_pa_req_fires_on_writeback(self):
         """Autonomous writeback fires dcache_store_pa_req with
-        (phys_addr, size, data, cbo_type) (ADR 0019 + ADR 0018)."""
+        StoreToDCacheReq (ADR 0019 + ADR 0018)."""
         dut = make_sq_store()
         fired = []
-        def capture(phys_addr, size, store_data, cbo_type, tag):
-            fired.append((phys_addr, size, store_data, cbo_type))
+        def capture(req):
+            fired.append(req)
         dut.dcache_store_pa_req.method = capture
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
@@ -837,8 +838,8 @@ class TestADR0019Ports:
         dut.commit_stores(youngest_seqnum=1)
         dut.sim_tick(); dut.sim_tick()  # store fires
         assert len(fired) >= 1
-        assert fired[0][0] == 0x1000  # phys_addr
-        assert fired[0][1] == 4       # size
+        assert fired[0].phys_addr == 0x1000
+        assert fired[0].size == 4
 
 
 class TestStoreCompleteBatchPop:
@@ -1224,44 +1225,41 @@ class TestBitFieldTagScheme:
         assert dut.cfg_tag_n == 5
 
     def test_dcache_store_pa_req_includes_tag(self):
-        """dcache_store_pa_req is called with 5 args: (pa, size, data,
-        cbo_type, tag).  Tag must be (1 << (N+1)) | idx for a non-split
-        store at index idx."""
+        """dcache_store_pa_req carries StoreToDCacheReq with idx and is_frag1.
+        For a non-split store at idx=0: idx=0, is_frag1=False."""
         dut = make_sq_store()
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick(); dut.sim_tick()
         captured = []
-        def capture_write(pa, size, store_data, cbo_type, tag):
-            captured.append((pa, size, store_data, cbo_type, tag))
+        def capture_write(req):
+            captured.append(req)
         dut.dcache_store_pa_req.method = capture_write
         dut.commit_stores(youngest_seqnum=1)
         dut.sim_tick(); dut.sim_tick()  # autonomous writeback fires
         assert len(captured) == 1
-        # 5-tuple, last element is the tag
-        assert len(captured[0]) == 5
-        N = dut.cfg_tag_n
-        expected_tag = (1 << (N + 1)) | 0  # is_sq=1, is_frag1=0, idx=0
-        assert captured[0][4] == expected_tag
+        assert captured[0].idx == 0
+        assert captured[0].is_frag1 == False
 
     def test_dcache_store_pa_req_tag_value_idx0(self):
-        """For SQ index 0 (default cfg_sq_size=32, N=5), tag = 0b1000000 = 64."""
+        """For SQ index 0: idx=0, is_frag1=False."""
         dut = make_sq_store()
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick(); dut.sim_tick()
         captured = []
-        def capture_write(pa, size, store_data, cbo_type, tag):
-            captured.append(tag)
+        def capture_write(req):
+            captured.append(req)
         dut.dcache_store_pa_req.method = capture_write
         dut.commit_stores(youngest_seqnum=1)
         dut.sim_tick(); dut.sim_tick()
-        assert captured == [64]  # (1<<6) | 0
+        assert captured[0].idx == 0
+        assert captured[0].is_frag1 == False
 
     def test_dcache_store_pa_req_tag_value_idx1(self):
-        """For SQ index 1 (default cfg_sq_size=32, N=5), tag = 0b1000001 = 65."""
+        """For SQ index 1: idx=1, is_frag1=False."""
         dut = make_sq_store()
         # Insert two stores so the second lands at idx=1
         dut.insert(0, seqnum=1, size=4, sq_head=0)
@@ -1276,16 +1274,18 @@ class TestBitFieldTagScheme:
         # the first store fires immediately when canWB is set.  Capture
         # only the second store by installing the mock after one tick.
         dut.commit_stores(youngest_seqnum=2)
-        dut.sim_tick(); dut.sim_tick()  # first store fires (idx=0, tag=64)
+        dut.sim_tick(); dut.sim_tick()  # first store fires (idx=0)
         captured = []
-        def capture_write(pa, size, store_data, cbo_type, tag):
-            captured.append(tag)
+        def capture_write(req):
+            captured.append(req)
         dut.dcache_store_pa_req.method = capture_write
         # Mark first store complete so the second can fire (TSO gate)
         dut.state_sq[0]["completed"] = True
         dut.store_complete(tid=0, sq_idx=0, is_frag1=False)
-        dut.sim_tick(); dut.sim_tick()  # second store fires (idx=1, tag=65)
-        assert 65 in captured, f"expected tag 65 for idx=1, got {captured}"
+        dut.sim_tick(); dut.sim_tick()  # second store fires (idx=1)
+        assert len(captured) == 1
+        assert captured[0].idx == 1
+        assert captured[0].is_frag1 == False
 
 
 class TestStoreCompleteSignature:
@@ -1462,29 +1462,24 @@ class TestSplitStoreWriteback:
         dut = make_sq_store()
         self._setup_split_store(dut)
         captured = []
-        def capture_write(pa, size, store_data, cbo_type, tag):
-            captured.append((pa, size, store_data, cbo_type, tag))
+        def capture_write(req):
+            captured.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         dut.commit_stores(youngest_seqnum=1)
         dut.sim_tick(); dut.sim_tick()  # writeback fires
         assert len(captured) == 2, (
             f"split store must issue 2 dcache_store_pa_req calls, got {len(captured)}"
         )
-        N = dut.cfg_tag_n
-        frag0_tag = (1 << (N + 1)) | 0  # idx=0
-        frag1_tag = frag0_tag | (1 << N)
-        # First call: frag0 (pa=0x0FFC, size=4, frag0_tag)
+        # First call: frag0 (pa=0x0FFC, size=4, idx=0, is_frag1=False)
         assert captured[0][0] == 0x0FFC  # frag0_paddr
         assert captured[0][1] == 4       # frag0_size
-        assert captured[0][4] == frag0_tag, (
-            f"frag0 tag mismatch: expected {frag0_tag}, got {captured[0][4]}"
-        )
-        # Second call: frag1 (pa=0x2000, size=4, frag1_tag)
+        assert captured[0][4] == 0       # idx
+        assert captured[0][5] == False   # is_frag1
+        # Second call: frag1 (pa=0x2000, size=4, idx=0, is_frag1=True)
         assert captured[1][0] == 0x2000  # frag1_paddr
         assert captured[1][1] == 4       # frag1_size
-        assert captured[1][4] == frag1_tag, (
-            f"frag1 tag mismatch: expected {frag1_tag}, got {captured[1][4]}"
-        )
+        assert captured[1][4] == 0       # idx
+        assert captured[1][5] == True    # is_frag1
 
     def test_split_store_completion_requires_both_acks(self):
         """After both D-Cache reqs fire, completed is False until BOTH
@@ -1770,8 +1765,8 @@ class TestM4PrefetchZeroSizeSkip:
         # Mark as data-prefetch store
         dut.state_sq[0]["is_data_prefetch"] = True
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type, tag):
-            write_calls.append((phys_addr, size, store_data, cbo_type, tag))
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         dut.commit_stores(youngest_seqnum=1)
         dut.sim_tick()  # @update_ff: sets canWB
@@ -1793,8 +1788,8 @@ class TestM4PrefetchZeroSizeSkip:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick(); dut.sim_tick()
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type, tag):
-            write_calls.append((phys_addr, size, store_data, cbo_type, tag))
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         dut.commit_stores(youngest_seqnum=1)
         dut.sim_tick()  # @update_ff: sets canWB
@@ -1819,8 +1814,8 @@ class TestM4PrefetchZeroSizeSkip:
         assert dut.state_sq[0]["is_all_zeros"] is False
         assert dut.state_sq[0]["size"] == 4
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type, tag):
-            write_calls.append((phys_addr, size, store_data, cbo_type, tag))
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         dut.commit_stores(youngest_seqnum=1)
         dut.sim_tick()  # @update_ff: sets canWB
@@ -1870,8 +1865,8 @@ class TestM5StoreBackpressure:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick(); dut.sim_tick()
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type, tag):
-            write_calls.append((phys_addr, size, store_data, cbo_type, tag))
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         # Simulate D-Cache backpressure
         dut.dcache_store_pa_req.rdy = lambda: False
@@ -1897,8 +1892,8 @@ class TestM5StoreBackpressure:
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.sim_tick(); dut.sim_tick()
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type, tag):
-            write_calls.append((phys_addr, size, store_data, cbo_type, tag))
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         # Block first
         dut.dcache_store_pa_req.rdy = lambda: False
@@ -1930,8 +1925,8 @@ class TestM5StoreBackpressure:
         # Set a distinctive store_data value to verify same-packet retry
         dut.state_sq[0]["store_data"] = 0xDEAD
         write_calls = []
-        def capture_write(phys_addr, size, store_data, cbo_type, tag):
-            write_calls.append((phys_addr, size, store_data, cbo_type, tag))
+        def capture_write(req):
+            write_calls.append((req.phys_addr, req.size, req.data, req.cbo_type, req.idx, req.is_frag1))
         dut.dcache_store_pa_req.method = capture_write
         # Block for 2 ticks
         dut.dcache_store_pa_req.rdy = lambda: False
