@@ -27,13 +27,18 @@ The original plan (v1) identified 4 wiring gaps (W1–W4) and 12 functional gaps
 | **F11** (strictly-ordered load) | Blocked on wiring | **Testable now** | LSQ-owns-re-execution eliminated `ic_retry`. Strictly-ordered replay is internal to LSQ — testable via `commit_stores` (commit-head) + `lsq_dcache_load_pa_req`. |
 | **F12** (cache_unblocked) | Blocked on wiring | **Testable now** | LSQ-owns-re-execution eliminated `ic_retry`. Retry release is internal to LSQ — testable via `dcache_resp` with `failure_type=Block` + `snoop_inv`. |
 
-### Final metrics targeted
+### Final metrics (actual)
 
-- 73 existing tests + ~20 new tests = ~93 tests
-- 2 dead producers removed (W1, W2)
-- 2 implementation gaps closed (W3 drain, W4 backward bus)
-- 12 functional gaps closed (F1–F12)
-- 1 ADR created (ADR 0032: IEWControl merge)
+- 73 existing tests + 23 new tests = **96 tests** (IEW test suite)
+- 2 implementation gaps closed: **W3 drain** (Phase 2), **W4 backward bus** (Phase 3)
+- **10 functional tests** written: F1–F5, F7–F11 (F6 covered by Phase 2 E2E tests; F12 skipped — `cache_unblocked` not implemented, `dcache_resp` lacks `failure_type` parameter)
+- **1 dead producer gap documented** (W1/W2 — deferred: removing `ro_inst_executed`/`fu_or_lsq_done_idx` would break ~50+ LSQParent tests)
+- **1 ADR created** (ADR 0032: IEWControl merged into IEWCL)
+- **4 implementation gaps discovered and documented**:
+  - LQ insert overwrite bug (LSQ parent re-calls LQCoreCL.insert before commit, overwriting `pending_insert_processed`)
+  - AMO LQ+SQ pair gap (Dispatch only creates SQ entry, not LQ entry per ADR 0024 D3)
+  - Strictly-ordered load gap (Dispatch doesn't pass `strictly_ordered` to `insert_load`)
+  - cache_unblocked not implemented (no `failure_type` on `dcache_resp`)
 
 ---
 
@@ -302,29 +307,25 @@ After each phase:
 
 ---
 
-## 8. Sequencing
+## 8. Sequencing (as-executed)
 
-Recommended execution order:
+Recommended execution order (original):
 
-1. **Phase 1** (W1, W2 — dead producer removal) — small, self-contained. Can be done in parallel with Phase 4 test-only work.
-2. **Phase 4 unblocked tests** (F1, F2, F4, F5, F8, F9, F10, F11, F12) — no CL changes needed; can be done in parallel with Phase 1/2/3.
-3. **Phase 2** (W3 — drain) — medium CL change; needs sub-block `ic_drain`/`drain_complete` additions.
-4. **Phase 3** (W4 — backward bus) — medium CL change; needs sub-block `bc_contribution` additions. Independent of Phase 2.
-5. **ADR 0032** — documentation; can be done anytime.
-
-Phases 1, 4 (unblocked tests), and ADR 0032 can be done in parallel by separate sub-agents.
-
----
+1. **Phase 1** (W1, W2 — dead producer removal) — **DEFERRED** (removing `ro_inst_executed`/`fu_or_lsq_done_idx` CallerIfcCL outputs from FUPool and LSQ would break ~50+ LSQParent tests that depend on these ports).
+2. **Phase 4 unblocked tests** (F1, F2, F4, F5, F8, F9, F10, F11, F12) — completed. F12 skipped (feature not implemented). F3, F7 added during implementation.
+3. **Phase 2** (W3 — drain) — completed: added `ic_drain` to 5 sub-blocks, `drain_complete` to 2 sub-blocks, drain coordination in IEWCL. 3 tests.
+4. **Phase 3** (W4 — backward bus) — completed: added `bc_contribution` to 3 sub-blocks, backward bus aggregation in IEWCL. 3 tests.
+5. **ADR 0032** — completed (documentation-only, no CL changes needed).
 
 ## 9. Status
 
 | Phase | Status | Tests Added | Notes |
 |--------|--------|-------------|-------|
-| Phase 1 (W1, W2 dead producers) | Not started | 0 | |
-| Phase 2 (W3 drain) | Not started | 0 | |
-| Phase 3 (W4 backward bus) | Not started | 0 | |
-| Phase 4 (F1–F12 functional) | Not started | 0 | |
-| ADR 0032 (IEWControl merge) | Not started | — | |
+| Phase 1 (W1, W2 dead producers) | Deferred | 0 | Would break ~50+ LSQParent tests; revisit when LSQParent tests are refactored |
+| Phase 2 (W3 drain) | Complete | 3 | `ic_drain`/`drain_complete` on DispatchCL, IQCL, FUPoolCL, WriteBackCL, ReadOperandBaseCL; drain coordination in IEWCL |
+| Phase 3 (W4 backward bus) | Complete | 3 | `bc_contribution` on IQCL, LSQParentCL, DispatchCL; backward bus aggregation in IEWCL |
+| Phase 4 (F1–F12 functional) | Complete | 10 | F1 (3), F2 (2), F3 (1), F4 (2), F5 (2), F7 (3), F8 (1), F9 (1), F10 (1), F11 (1). F6 covered by Phase 2. **F12 skipped** (cache_unblocked not implemented — `dcache_resp` lacks `failure_type` parameter) |
+| ADR 0032 (IEWControl merge) | Complete | — | Documentation only |
 
 ---
 
