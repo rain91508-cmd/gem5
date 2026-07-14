@@ -38,9 +38,11 @@ class ReadOperandBaseCL(Component):
         s,
         cfg_max_src_regs=P.MaxSrcRegs,
         cfg_max_dest_regs=P.MaxDestRegs,
+        cfg_max_threads=P.MaxThreads,
     ):
         s.cfg_max_src_regs = cfg_max_src_regs
         s.cfg_max_dest_regs = cfg_max_dest_regs
+        s.cfg_max_threads = cfg_max_threads
 
         # --- State ---
         # 1-tick buffered path: fromIQ() stores into _next_fromiq,
@@ -67,6 +69,25 @@ class ReadOperandBaseCL(Component):
             return s._next_fromiq is None and s.state_fromiq is None
 
         s.fromIQ = CalleeIfcCL(method=_fromiq_method, rdy=_fromiq_rdy)
+
+        # --- Layer 1: ic_drain CalleeIfcCL (Spec §1.6, §3.1) ---
+        # IEW Control broadcasts per-thread drain request. Drain is
+        # persistent (set until released) - modeled via state_ic_drain
+        # committed in @update_ff (1-cycle latency from call to effect).
+        s.pending_ic_drain_valid = [False] * s.cfg_max_threads
+        s.pending_ic_drain_flag = [False] * s.cfg_max_threads
+        s.state_ic_drain = [False] * s.cfg_max_threads
+
+        def _ic_drain_method():
+            def method(tid, drain_flag):
+                if 0 <= tid < s.cfg_max_threads:
+                    s.pending_ic_drain_valid[tid] = True
+                    s.pending_ic_drain_flag[tid] = bool(drain_flag)
+            return method
+
+        s.ic_drain = CalleeIfcCL(
+            method=_ic_drain_method(), rdy=lambda: True,
+        )
 
         # --- Routing hook (overridden by ReadOperandMemCL for STA/STD/LDA) ---
         def _route_handoff(req, wbinfo, operands):
@@ -180,12 +201,22 @@ class ReadOperandBaseCL(Component):
         # No constraint needed: fromIQ and up_process operate on different
         # variables in different phases.
 
-        # --- Layer 5: @update_ff — commit pending fromIQ → state ---
+        # --- Layer 5: @update_ff - commit pending fromIQ -> state ---
         @update_ff
         def up_commit():
             if s.reset:
                 s.state_fromiq = None
                 s._next_fromiq = None
+                s.pending_ic_drain_valid = [False] * s.cfg_max_threads
+                s.pending_ic_drain_flag = [False] * s.cfg_max_threads
+                s.state_ic_drain = [False] * s.cfg_max_threads
             else:
                 s.state_fromiq = s._next_fromiq
                 s._next_fromiq = None
+                # Commit ic_drain -> state_ic_drain
+                for tid in range(s.cfg_max_threads):
+                    if s.pending_ic_drain_valid[tid]:
+                        s.state_ic_drain[tid] = s.pending_ic_drain_flag[tid]
+                        s.pending_ic_drain_valid[tid] = False
+
+        s.up_commit = up_commit

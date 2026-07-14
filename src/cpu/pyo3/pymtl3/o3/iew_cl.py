@@ -38,6 +38,7 @@ from .fu_pool_cl import FUPoolCL
 from .write_back_cl import WriteBackCL
 from .lsq_parent_cl import LSQParentCL
 from .interfaces.iew_commit_ifc import IEWToCommitReq, IEWCommitMispredictInst
+from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 
 
 class IEWCL(Component):
@@ -83,7 +84,7 @@ class IEWCL(Component):
             cfg_lsq_execute_store_data=s.lsq.execute_store_data.method,
         )
         s.fu_pool = FUPoolCL()  # cl_check: allow=R30
-        s.write_back = WriteBackCL(
+        s.write_back = WriteBackCL(  # cl_check: allow=R30
             cfg_max_threads=cfg_max_threads,
             cfg_wb_mispredict_handler=_wb_mispredict_handler,
         )
@@ -368,5 +369,263 @@ class IEWCL(Component):
                 s.pending_ic_squash_seqnum = [0] * s.cfg_max_threads
                 s.pending_mispredict = None
                 s.pending_mem_violation = None  # ADR 0028
+                s.pending_iq_bc = None  # W4 backward bus
+                s.pending_lsq_bc = None
+                s.pending_dispatch_bc = None
             else:
-                pass
+                # W4: Clear pending backward bus buffers after up_aggregate_bc
+                # has consumed them (@update_once runs before @update_ff).
+                s.pending_iq_bc = None
+                s.pending_lsq_bc = None
+                s.pending_dispatch_bc = None
+
+        # ================================================================
+        # Phase 2 (W3): Drain Implementation
+        # Spec §3.4: Full aggregation - IEWCL holds ic_drain asserted
+        # until ALL sub-blocks report drained, even if stalls_drain
+        # deasserts early.
+        # ================================================================
+
+        # --- Drain state ---
+        s.pending_stalls_drain = [False] * s.cfg_max_threads
+        s.state_ic_drain = [False] * s.cfg_max_threads
+        s.next_drained = [False] * s.cfg_max_threads
+
+        # --- stalls_drain CalleeIfcCL input ---
+        def _stalls_drain_method():
+            def method(tid):
+                if 0 <= tid < s.cfg_max_threads:
+                    s.pending_stalls_drain[tid] = True
+            return method
+
+        s.stalls_drain = CalleeIfcCL(
+            method=_stalls_drain_method(), rdy=lambda: True,
+        )
+
+        # --- 6 exported CallerIfcCL outputs for ic_drain broadcast ---
+        s.ic_drain_dispatch = CallerIfcCL(Type=None)
+        s.ic_drain_iq = CallerIfcCL(Type=None)
+        s.ic_drain_fu_pool = CallerIfcCL(Type=None)
+        s.ic_drain_lsq = CallerIfcCL(Type=None)
+        s.ic_drain_read_operand = CallerIfcCL(Type=None)
+        s.ic_drain_write_back = CallerIfcCL(Type=None)
+
+        # --- 4 internal CallerIfcCLs for remaining RO variants ---
+        s.ic_drain_ro_float = CallerIfcCL(Type=None)
+        s.ic_drain_ro_branch = CallerIfcCL(Type=None)
+        s.ic_drain_ro_vector = CallerIfcCL(Type=None)
+        s.ic_drain_ro_mem = CallerIfcCL(Type=None)
+
+        # --- Wire via //= to sub-block CalleeIfcCL ---
+        s.ic_drain_dispatch //= s.dispatch.ic_drain
+        s.ic_drain_iq //= s.iq.ic_drain
+        s.ic_drain_fu_pool //= s.fu_pool.ic_drain
+        s.ic_drain_lsq //= s.lsq.ic_drain
+        s.ic_drain_read_operand //= s.ro_int.ic_drain
+        s.ic_drain_ro_float //= s.ro_float.ic_drain
+        s.ic_drain_ro_branch //= s.ro_branch.ic_drain
+        s.ic_drain_ro_vector //= s.ro_vector.ic_drain
+        s.ic_drain_ro_mem //= s.ro_mem.ic_drain
+        s.ic_drain_write_back //= s.write_back.ic_drain
+
+        # --- @update_once: compute drained condition (combinational query) ---
+        # Reads sub-block drain_complete/fu_drained methods (CalleeIfcCL
+        # queries) and stores result in next_drained for up_commit_drain
+        # to read next cycle (1-cycle latency, acceptable for drain logic).
+        # R26 allow: CalleeIfcCL query calls are combinational reads, not
+        # cross-component output calls.
+        @update_once
+        def up_check_drained():
+            for tid in range(s.cfg_max_threads):
+                s.next_drained[tid] = (
+                    s.dispatch.drain_complete(tid)  # cl_check: allow=R26
+                    and s.fu_pool.fu_drained()  # cl_check: allow=R26
+                    and s.write_back.drain_complete(tid)  # cl_check: allow=R26
+                    and s.lsq.state_drain_done
+                )
+
+        s.up_check_drained = up_check_drained
+
+        # --- @update_ff: commit drain state ---
+        # Commits pending_stalls_drain -> state_ic_drain.
+        # Clears state_ic_drain[tid] when next_drained[tid] is True
+        # (full aggregation - hold until all sub-blocks drained).
+        @update_ff
+        def up_commit_drain():
+            if s.reset:
+                s.pending_stalls_drain = [False] * s.cfg_max_threads
+                s.state_ic_drain = [False] * s.cfg_max_threads
+                s.next_drained = [False] * s.cfg_max_threads
+            else:
+                for tid in range(s.cfg_max_threads):
+                    if s.pending_stalls_drain[tid]:
+                        s.state_ic_drain[tid] = True
+                        s.pending_stalls_drain[tid] = False
+                    elif s.state_ic_drain[tid] and s.next_drained[tid]:
+                        s.state_ic_drain[tid] = False
+
+        s.up_commit_drain = up_commit_drain
+
+        # --- @update_once: broadcast drain to all sub-blocks ---
+        # Fires all ic_drain_* CallerIfcCL outputs with (tid, True)
+        # for each thread where state_ic_drain[tid] is True.
+        # LSQ ic_drain takes only (tid) - different signature.
+        @update_once
+        def up_broadcast_drain():
+            for tid in range(s.cfg_max_threads):
+                if s.state_ic_drain[tid]:
+                    s.ic_drain_dispatch(tid, True)
+                    s.ic_drain_iq(tid, True)
+                    s.ic_drain_fu_pool(tid, True)
+                    s.ic_drain_lsq(tid)
+                    s.ic_drain_read_operand(tid, True)
+                    s.ic_drain_ro_float(tid, True)
+                    s.ic_drain_ro_branch(tid, True)
+                    s.ic_drain_ro_vector(tid, True)
+                    s.ic_drain_ro_mem(tid, True)
+                    s.ic_drain_write_back(tid, True)
+
+        s.up_broadcast_drain = up_broadcast_drain
+
+        # --- drain_complete CalleeIfcCL (combinational query) ---
+        # Returns True for tid when ALL sub-blocks report drained.
+        # R26 allow: CalleeIfcCL query calls are combinational reads.
+        def _drain_complete_method(tid):
+            if not (0 <= tid < s.cfg_max_threads):
+                return False
+            return (
+                s.dispatch.drain_complete(tid)  # cl_check: allow=R26
+                and s.fu_pool.fu_drained()  # cl_check: allow=R26
+                and s.write_back.drain_complete(tid)  # cl_check: allow=R26
+                and s.lsq.state_drain_done
+            )
+
+        s.drain_complete = CalleeIfcCL(
+            method=_drain_complete_method, rdy=lambda: True,
+        )
+
+        s.add_constraints(
+            M(s.stalls_drain) < U(up_commit_drain),
+            M(s.stalls_drain.rdy) < U(up_commit_drain),
+            M(s.dispatch.ic_drain) < U(up_broadcast_drain),
+            M(s.dispatch.ic_drain.rdy) < U(up_broadcast_drain),
+            M(s.iq.ic_drain) < U(up_broadcast_drain),
+            M(s.iq.ic_drain.rdy) < U(up_broadcast_drain),
+            M(s.fu_pool.ic_drain) < U(up_broadcast_drain),
+            M(s.fu_pool.ic_drain.rdy) < U(up_broadcast_drain),
+            M(s.lsq.ic_drain) < U(up_broadcast_drain),
+            M(s.lsq.ic_drain.rdy) < U(up_broadcast_drain),
+            M(s.write_back.ic_drain) < U(up_broadcast_drain),
+            M(s.write_back.ic_drain.rdy) < U(up_broadcast_drain),
+            M(s.dispatch.drain_complete) < U(up_check_drained),
+            M(s.dispatch.drain_complete.rdy) < U(up_check_drained),
+            M(s.fu_pool.fu_drained) < U(up_check_drained),
+            M(s.fu_pool.fu_drained.rdy) < U(up_check_drained),
+            M(s.write_back.drain_complete) < U(up_check_drained),
+            M(s.write_back.drain_complete.rdy) < U(up_check_drained),
+        )
+
+        # ================================================================
+        # Phase 3 (W4): Backward Bus Aggregation
+        # Fan-in pattern: each sub-block fires its bc_contribution
+        # CallerIfcCL output every cycle. IEWCL has matching CalleeIfcCL
+        # inputs wired via //=, stores to pending_* buffers, then merges
+        # into a single BackwardCtrlBus and fires backward_ctrl_out.
+        # ================================================================
+
+        # --- Pending buffers for sub-block backward bus contributions ---
+        s.pending_iq_bc = None
+        s.pending_lsq_bc = None
+        s.pending_dispatch_bc = None
+
+        # --- CalleeIfcCL inputs that store sub-block contributions ---
+        def _iq_bc_method(bus):
+            s.pending_iq_bc = bus
+
+        def _lsq_bc_method(bus):
+            s.pending_lsq_bc = bus
+
+        def _dispatch_bc_method(bus):
+            s.pending_dispatch_bc = bus
+
+        s.iq_bc_in = CalleeIfcCL(method=_iq_bc_method, rdy=lambda: s.pending_iq_bc is None)
+        s.lsq_bc_in = CalleeIfcCL(method=_lsq_bc_method, rdy=lambda: s.pending_lsq_bc is None)
+        s.dispatch_bc_in = CalleeIfcCL(
+            method=_dispatch_bc_method, rdy=lambda: s.pending_dispatch_bc is None,
+        )
+
+        # --- Wire sub-block bc_contribution outputs to IEWCL inputs ---
+        s.iq.bc_contribution //= s.iq_bc_in
+        s.lsq.bc_contribution //= s.lsq_bc_in
+        s.dispatch.bc_contribution //= s.dispatch_bc_in
+
+        # --- Exported backward bus output ---
+        s.backward_ctrl_out = CallerIfcCL(Type=BackwardCtrlBus)
+
+        # R32: local helper wrapping external @dataclass constructor.
+        # cl_check: const_func
+        def _make_backward_bus():
+            return BackwardCtrlBus()
+
+        # --- @update_once: merge 3 pending buses into one, fire output ---
+        @update_once
+        def up_aggregate_bc():
+            bus = _make_backward_bus()
+            # Build lists of cfg_max_threads size (BackwardCtrlBus defaults
+            # to P.MaxThreads which may be smaller than cfg_max_threads).
+            free_iq = [0] * s.cfg_max_threads
+            used_iq = [False] * s.cfg_max_threads
+            free_lq = [0] * s.cfg_max_threads
+            free_sq = [0] * s.cfg_max_threads
+            has_stores = [False] * s.cfg_max_threads
+            iew_block = [False] * s.cfg_max_threads
+            iew_unblock = [False] * s.cfg_max_threads
+            # IQ contribution: bc_free_iq_entries, bc_used_iq
+            if s.pending_iq_bc is not None:
+                for tid in range(s.cfg_max_threads):
+                    if tid < len(s.pending_iq_bc.bc_free_iq_entries):
+                        free_iq[tid] = s.pending_iq_bc.bc_free_iq_entries[tid]
+                    if tid < len(s.pending_iq_bc.bc_used_iq):
+                        used_iq[tid] = s.pending_iq_bc.bc_used_iq[tid]
+            # LSQ contribution: bc_free_lq_entries, bc_free_sq_entries,
+            # bc_iew_has_stores_to_wb
+            if s.pending_lsq_bc is not None:
+                for tid in range(s.cfg_max_threads):
+                    if tid < len(s.pending_lsq_bc.bc_free_lq_entries):
+                        free_lq[tid] = s.pending_lsq_bc.bc_free_lq_entries[tid]
+                    if tid < len(s.pending_lsq_bc.bc_free_sq_entries):
+                        free_sq[tid] = s.pending_lsq_bc.bc_free_sq_entries[tid]
+                    if tid < len(s.pending_lsq_bc.bc_iew_has_stores_to_wb):
+                        has_stores[tid] = s.pending_lsq_bc.bc_iew_has_stores_to_wb[tid]
+            # Dispatch contribution: bc_iew_block, bc_iew_unblock
+            if s.pending_dispatch_bc is not None:
+                for tid in range(s.cfg_max_threads):
+                    if tid < len(s.pending_dispatch_bc.bc_iew_block):
+                        iew_block[tid] = s.pending_dispatch_bc.bc_iew_block[tid]
+                    if tid < len(s.pending_dispatch_bc.bc_iew_unblock):
+                        iew_unblock[tid] = s.pending_dispatch_bc.bc_iew_unblock[tid]
+            bus.bc_free_iq_entries = free_iq
+            bus.bc_used_iq = used_iq
+            bus.bc_free_lq_entries = free_lq
+            bus.bc_free_sq_entries = free_sq
+            bus.bc_iew_has_stores_to_wb = has_stores
+            bus.bc_iew_block = iew_block
+            bus.bc_iew_unblock = iew_unblock
+            s.backward_ctrl_out(bus)
+
+        s.up_aggregate_bc = up_aggregate_bc
+
+        s.add_constraints(
+            # Sub-block bc_contribution @update_once must fire before
+            # up_aggregate_bc reads the pending_ buffers.
+            U(s.iq.up_bc_contribute) < U(up_aggregate_bc),
+            U(s.lsq.up_bc_contribute) < U(up_aggregate_bc),
+            U(s.dispatch.up_bc_contribute) < U(up_aggregate_bc),
+            # CalleeIfcCL method calls must be scheduled before read.
+            M(s.iq_bc_in) < U(up_aggregate_bc),
+            M(s.iq_bc_in.rdy) < U(up_aggregate_bc),
+            M(s.lsq_bc_in) < U(up_aggregate_bc),
+            M(s.lsq_bc_in.rdy) < U(up_aggregate_bc),
+            M(s.dispatch_bc_in) < U(up_aggregate_bc),
+            M(s.dispatch_bc_in.rdy) < U(up_aggregate_bc),
+        )

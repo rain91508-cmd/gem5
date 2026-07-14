@@ -34,6 +34,7 @@ from pymtl3 import (
     CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
 )
 from .interfaces.fu_complete_ifc import LSQExecuteRespBundle
+from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from .params import O3Params as P
 from .dtlb_probe_cl import DTLBProbeCL
 from .sq_store_cl import SQStoreCL
@@ -1611,6 +1612,37 @@ class LSQParentCL(Component):
             if any_popped:
                 s.pending_update_next_cycle = True  # 1-cycle pulse: set in @update_once, cleared in @update_ff next cycle
         s.up_once_update_next_cycle = up_once_update_next_cycle
+
+        # -------------------------------------------------------------------
+        # Phase 3 (W4): Backward bus contribution.
+        # Fires every cycle with LSQ's contribution to the backward bus:
+        #   bc_free_lq_entries[tid]       - from state_free_lq_entries
+        #   bc_free_sq_entries[tid]       - from state_free_sq_entries
+        #   bc_iew_has_stores_to_wb[tid]  - from state_has_stores_to_wb
+        # state_* fields are updated in up_clear @update_ff. Reading them
+        # in @update_once (runs BEFORE @update_ff in same cycle) gives
+        # last cycle's committed values - correct for a backward bus.
+        # -------------------------------------------------------------------
+        s.bc_contribution = CallerIfcCL(Type=BackwardCtrlBus)
+
+        # R32: local helper wrapping external @dataclass constructor.
+        # cl_check: const_func
+        def _make_backward_bus():
+            return BackwardCtrlBus()
+
+        @update_once
+        def up_bc_contribute():
+            bus = _make_backward_bus()
+            # Build lists of cfg_max_threads size (BackwardCtrlBus defaults
+            # to P.MaxThreads which may be smaller than cfg_max_threads).
+            bus.bc_free_lq_entries = list(s.state_free_lq_entries)
+            bus.bc_free_sq_entries = list(s.state_free_sq_entries)
+            bus.bc_iew_has_stores_to_wb = (
+                [s.state_has_stores_to_wb] * s.cfg_max_threads
+            )
+            s.bc_contribution(bus)
+
+        s.up_bc_contribute = up_bc_contribute
 
     def line_trace(s):
         return "LSQParentCL"

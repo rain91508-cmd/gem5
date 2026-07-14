@@ -176,6 +176,55 @@ class WriteBackCL(Component):
         s.ic_squash = CalleeIfcCL(method=_ic_squash_method(), rdy=lambda: True)
 
         # -------------------------------------------------------------------
+        # Layer 1: ic_drain CalleeIfcCL (Spec §1.6, §3.1)
+        # IEW Control broadcasts per-thread drain request. Drain is
+        # persistent (set until released) - modeled via state_ic_drain
+        # committed in @update_ff (1-cycle latency from call to effect).
+        # -------------------------------------------------------------------
+        s.pending_ic_drain_valid = [False] * s.cfg_max_threads
+        s.pending_ic_drain_flag = [False] * s.cfg_max_threads
+        s.state_ic_drain = [False] * s.cfg_max_threads
+
+        def _ic_drain_method():
+            def method(tid, drain_flag):
+                if 0 <= tid < s.cfg_max_threads:
+                    s.pending_ic_drain_valid[tid] = True
+                    s.pending_ic_drain_flag[tid] = bool(drain_flag)
+            return method
+
+        s.ic_drain = CalleeIfcCL(
+            method=_ic_drain_method(), rdy=lambda: True,
+        )
+
+        # -------------------------------------------------------------------
+        # drain_complete output (combinational query, Spec §1.8)
+        # True for tid when: in-flight count == 0 AND completion buffer
+        # has no entries for tid AND no pending inserts for tid.
+        # -------------------------------------------------------------------
+        def _drain_complete_method(tid):
+            if not (0 <= tid < s.cfg_max_threads):
+                return False
+            if s.state_in_flight_count[tid] != 0:
+                return False
+            # Check completion buffer (pending WB queue)
+            for slot in range(s.cfg_max_width):
+                buf = s.state_completion_buf[slot]
+                if buf.valid and buf.tid == tid:
+                    return False
+            # Check pending inserts (not yet applied to buffer)
+            n_inserts = len(s.pending_completion_inserts)
+            for pi in range(s.cfg_max_width):
+                if pi >= n_inserts:
+                    break
+                if s.pending_completion_inserts[pi].tid == tid:
+                    return False
+            return True
+
+        s.drain_complete = CalleeIfcCL(
+            method=_drain_complete_method, rdy=lambda: True,
+        )
+
+        # -------------------------------------------------------------------
         # Layer 1: lsq_execute_resp CalleeIfcCL
         # WB-NEW-1: buffers insert op.
         # -------------------------------------------------------------------
@@ -325,6 +374,9 @@ class WriteBackCL(Component):
                 s.pending_issued = [0] * s.cfg_max_threads
                 s.pending_complete = [0] * s.cfg_max_threads
                 s.pending_squash_boundary = [0] * s.cfg_max_threads
+                s.pending_ic_drain_valid = [False] * s.cfg_max_threads
+                s.pending_ic_drain_flag = [False] * s.cfg_max_threads
+                s.state_ic_drain = [False] * s.cfg_max_threads
             else:
                 # ---- 1. Apply pending inserts → state_completion_buf ----
                 # R_FV02: use cfg_max_width bound (compile-time constant), not len()
@@ -390,6 +442,12 @@ class WriteBackCL(Component):
                                 break
                         if not has_pending:
                             s.state_squash_boundary[tid] = 0
+
+                # ---- 6. Commit ic_drain -> state_ic_drain ----
+                for tid in range(s.cfg_max_threads):
+                    if s.pending_ic_drain_valid[tid]:
+                        s.state_ic_drain[tid] = s.pending_ic_drain_flag[tid]
+                        s.pending_ic_drain_valid[tid] = False
 
         s.up_clear = up_clear
 

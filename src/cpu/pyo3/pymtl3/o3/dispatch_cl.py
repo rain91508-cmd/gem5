@@ -25,6 +25,7 @@ from pymtl3 import (
     CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
 )
 from .interfaces.dispatch_iq_ifc import IQDispatchReq
+from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from .interfaces.types import PhysRegId
 from .params import O3Params as P
 
@@ -94,6 +95,11 @@ class DispatchCL(Component):
         # Round-robin start tid (DISPATCH-1: renamed to state_rr_tid).
         s.state_rr_tid = 0
 
+        # Phase 3 (W4): track per-thread FIFO fullness for bc_iew_unblock.
+        # state_was_blocked[tid] = True if FIFO was full last cycle.
+        # Set in @update_ff, read in up_bc_contribute @update_once.
+        s.state_was_blocked = [False] * s.cfg_max_threads
+
         # -------------------------------------------------------------------
         # R15/R24/R_FV04 fix: pre-allocated dispatch view + pending rename entries.
         # @update_once fills these; @update_ff commits pending → state_fifos.
@@ -142,6 +148,46 @@ class DispatchCL(Component):
 
         s.ic_squash = CalleeIfcCL(
             method=_squash_method, rdy=_squash_rdy,
+        )
+
+        # -------------------------------------------------------------------
+        # Layer 1: ic_drain CalleeIfcCL (Spec §1.6, §3.1)
+        # IEW Control broadcasts per-thread drain request. When asserted,
+        # Dispatch stops accepting new renames for that thread. Drain is
+        # persistent (set until released) - modeled via state_ic_drain
+        # committed in @update_ff (1-cycle latency from call to effect).
+        # -------------------------------------------------------------------
+        s.pending_ic_drain_valid = [False] * s.cfg_max_threads
+        s.pending_ic_drain_flag = [False] * s.cfg_max_threads
+        s.state_ic_drain = [False] * s.cfg_max_threads
+
+        def _ic_drain_method():
+            def method(tid, drain_flag):
+                if 0 <= tid < s.cfg_max_threads:
+                    s.pending_ic_drain_valid[tid] = True
+                    s.pending_ic_drain_flag[tid] = bool(drain_flag)
+            return method
+
+        s.ic_drain = CalleeIfcCL(
+            method=_ic_drain_method(), rdy=lambda: True,
+        )
+
+        # -------------------------------------------------------------------
+        # drain_complete output (combinational query, Spec §1.8)
+        # True for tid when: all FIFOs empty AND no pending rename req
+        # AND FSM in {RUNNING, BLOCKED} (not actively squashing/idle).
+        # -------------------------------------------------------------------
+        def _drain_complete_method(tid):
+            if not (0 <= tid < s.cfg_max_threads):
+                return False
+            return (
+                len(s.state_fifos[tid]) == 0
+                and s.pending_rename_req is None
+                and s.state_fsm[tid] in (FSM_RUNNING, FSM_BLOCKED)
+            )
+
+        s.drain_complete = CalleeIfcCL(
+            method=_drain_complete_method, rdy=lambda: True,
         )
 
         # R32: local helper (defined in construct, not module-level)
@@ -404,8 +450,20 @@ class DispatchCL(Component):
                 s.next_rr_tid = 0
                 s.next_dispatch_view = [None] * (s.cfg_max_threads * s.cfg_rename_width)
                 s.next_dispatch_view_counts = [0] * s.cfg_max_threads
+                s.pending_ic_drain_valid = [False] * s.cfg_max_threads
+                s.pending_ic_drain_flag = [False] * s.cfg_max_threads
+                s.state_ic_drain = [False] * s.cfg_max_threads
+                s.state_was_blocked = [False] * s.cfg_max_threads
             else:
-                # ---- 1. Commit pending rename entries → state_fifos (R24: += instead of .append) ----
+                # ---- 0. Snapshot state_was_blocked BEFORE push/pop (W4) ----
+                # Captures last cycle's FIFO fullness so next cycle's
+                # @update_once can detect full->non-full transition.
+                for tid in range(s.cfg_max_threads):
+                    s.state_was_blocked[tid] = (
+                        len(s.state_fifos[tid]) >= s.cfg_rename_width
+                    )
+
+                # ---- 1. Commit pending rename entries -> state_fifos (R24: += instead of .append) ----
                 for pi in range(s.cfg_rename_width):
                     if pi >= s.pending_rename_entries_count:
                         break
@@ -443,6 +501,12 @@ class DispatchCL(Component):
                 # ---- 5. Commit next_rr_tid (R15 fix) ----
                 s.state_rr_tid = s.next_rr_tid
 
+                # ---- 6. Commit ic_drain -> state_ic_drain ----
+                for tid in range(s.cfg_max_threads):
+                    if s.pending_ic_drain_valid[tid]:
+                        s.state_ic_drain[tid] = s.pending_ic_drain_flag[tid]
+                        s.pending_ic_drain_valid[tid] = False
+
         s.up_commit = up_commit
 
         s.add_constraints(
@@ -457,3 +521,35 @@ class DispatchCL(Component):
             M(s.lsq_insert_store) < U(up_process),
             M(s.lsq_insert_store.rdy) < U(up_process),
         )
+
+        # -------------------------------------------------------------------
+        # Phase 3 (W4): Backward bus contribution.
+        # Fires every cycle with Dispatch's contribution to the backward bus:
+        #   bc_iew_block[tid]   - True if FIFO is full (can't accept from Rename)
+        #   bc_iew_unblock[tid] - True if FIFO was full last cycle but now has space
+        # -------------------------------------------------------------------
+        s.bc_contribution = CallerIfcCL(Type=BackwardCtrlBus)
+
+        # R32: local helper wrapping external @dataclass constructor.
+        # cl_check: const_func
+        def _make_backward_bus():
+            return BackwardCtrlBus()
+
+        @update_once
+        def up_bc_contribute():
+            bus = _make_backward_bus()
+            # Build lists of cfg_max_threads size (BackwardCtrlBus defaults
+            # to P.MaxThreads which may be smaller than cfg_max_threads).
+            block_list = [False] * s.cfg_max_threads
+            unblock_list = [False] * s.cfg_max_threads
+            for tid in range(s.cfg_max_threads):
+                fifo_full = len(s.state_fifos[tid]) >= s.cfg_rename_width
+                block_list[tid] = fifo_full
+                unblock_list[tid] = (
+                    s.state_was_blocked[tid] and not fifo_full
+                )
+            bus.bc_iew_block = block_list
+            bus.bc_iew_unblock = unblock_list
+            s.bc_contribution(bus)
+
+        s.up_bc_contribute = up_bc_contribute

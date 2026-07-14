@@ -117,6 +117,7 @@ class FUPoolCL(Component):
         cfg_max_src_regs=P.MaxSrcRegs,
         cfg_max_dest_regs=P.MaxDestRegs,
         cfg_max_op_latency=P.MaxOpLatency,
+        cfg_max_threads=P.MaxThreads,
     ):
         # -------------------------------------------------------------------
         # Configuration (Spec §7). cfg_* prefix — only assigned in construct.
@@ -144,6 +145,7 @@ class FUPoolCL(Component):
         s.cfg_max_src_regs = cfg_max_src_regs
         s.cfg_max_dest_regs = cfg_max_dest_regs
         s.cfg_max_op_latency = cfg_max_op_latency
+        s.cfg_max_threads = cfg_max_threads
 
         # Per-FU opLatency lookup (flat arrays per cluster, indexed by fu_idx)
         # Built by expanding the FU config (each FU with count=N → N entries)
@@ -877,6 +879,9 @@ class FUPoolCL(Component):
                 s.state_drain_branch = 0
                 s.state_drain_vector = 0
                 s.state_drain_mem = 0
+                s.pending_ic_drain_valid = [False] * s.cfg_max_threads
+                s.pending_ic_drain_flag = [False] * s.cfg_max_threads
+                s.state_ic_drain = [False] * s.cfg_max_threads
             else:
                 # R15: Recycle state_complete_* slots fired by @update_once.
                 # Clear BEFORE shifting so new completions can fill the slots.
@@ -1052,7 +1057,33 @@ class FUPoolCL(Component):
                 if s.cfg_num_fus_mem > 0:
                     s.state_rr_ptr_mem = (s.state_rr_ptr_mem + 1) % s.cfg_num_fus_mem
 
+                # Commit ic_drain -> state_ic_drain
+                for tid in range(s.cfg_max_threads):
+                    if s.pending_ic_drain_valid[tid]:
+                        s.state_ic_drain[tid] = s.pending_ic_drain_flag[tid]
+                        s.pending_ic_drain_valid[tid] = False
+
         s.up_shift = up_shift
+
+        # -------------------------------------------------------------------
+        # Layer 1: ic_drain CalleeIfcCL (Spec §1.6, §3.1)
+        # IEW Control broadcasts per-thread drain request. Stored at FUPool
+        # level. Actual FU gating is not required for this phase.
+        # -------------------------------------------------------------------
+        s.pending_ic_drain_valid = [False] * s.cfg_max_threads
+        s.pending_ic_drain_flag = [False] * s.cfg_max_threads
+        s.state_ic_drain = [False] * s.cfg_max_threads
+
+        def _ic_drain_method():
+            def method(tid, drain_flag):
+                if 0 <= tid < s.cfg_max_threads:
+                    s.pending_ic_drain_valid[tid] = True
+                    s.pending_ic_drain_flag[tid] = bool(drain_flag)
+            return method
+
+        s.ic_drain = CalleeIfcCL(
+            method=_ic_drain_method(), rdy=lambda: True,
+        )
 
         # -------------------------------------------------------------------
         # fu_drained output (combinational, Spec §1.8)

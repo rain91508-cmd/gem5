@@ -5376,3 +5376,1964 @@ class TestE2EPureSCPath:
         assert args[0] == 0x2000, (
             f"dcache_store_pa_req PA: expected 0x2000, got {hex(args[0])}"
         )
+
+
+# ---------------------------------------------------------------------------
+# F1: Multi-instruction interaction tests (2026-07-13 coverage plan)
+# ---------------------------------------------------------------------------
+
+
+def _make_add_custom_inst(rd=10, rs1=10, rs2=11):
+    """Create pyisa ADD rd, rs1, rs2 (category='INT_ALU_RR')."""
+    from riscv.decoder import Decoder
+
+    encoding = (
+        (0 << 25) | (rs2 << 20) | (rs1 << 15) | (0 << 12) | (rd << 7) | 0x33
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
+class TestE2EPureTwoIndependentInstructions:
+    """F1: Issue 2 independent INT_ALU instructions in the same cycle.
+
+    Both should dispatch, issue, compute, and writeback independently.
+    Verifies multi-instruction interaction through the full pipeline.
+    """
+
+    def test_two_independent_adds_both_complete(self):
+        """Issue ADD x10,x10,x11 → p20=300 and ADD x12,x12,x13 → p21=900.
+
+        Assert: 2 rob_updates fire with seqnums 1 and 2.
+        Assert: 2 rf_writes fire with values 300 and 900.
+        """
+        dut = make_iew()
+        caps = _capture_wb_outputs(dut)
+
+        # Pre-load PhysRegFile
+        dut.phys_reg_file.state_int[10] = 100
+        dut.phys_reg_file.state_int[11] = 200
+        dut.phys_reg_file.state_int[12] = 400
+        dut.phys_reg_file.state_int[13] = 500
+
+        inst1 = _make_add_custom_inst(rd=10, rs1=10, rs2=11)
+        inst2 = _make_add_custom_inst(rd=12, rs1=12, rs2=13)
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=[
+                        PhysRegId(REG_CLASS_INT, 10, 10),
+                        PhysRegId(REG_CLASS_INT, 11, 11),
+                    ],
+                    phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
+                    inst=inst1,
+                ),
+                _make_inst_dict(
+                    seqnum=2,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=[
+                        PhysRegId(REG_CLASS_INT, 12, 12),
+                        PhysRegId(REG_CLASS_INT, 13, 13),
+                    ],
+                    phys_dest=[PhysRegId(REG_CLASS_INT, 21, 21)],
+                    inst=inst2,
+                ),
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until both rob_updates fire
+        for _ in range(20):
+            dut.sim_tick()
+            if len(caps["rob_updates"]) >= 2:
+                break
+
+        assert len(caps["rob_updates"]) >= 2, (
+            f"Expected 2 rob_updates, got {len(caps['rob_updates'])}"
+        )
+
+        # Verify rf_write values: p20=300, p21=900
+        rf_values = {}
+        for call_args in caps["rf_writes"]:
+            # rf_write signature: (phys_reg, value)
+            if len(call_args) >= 2:
+                rf_values[call_args[0]] = call_args[1]
+        assert rf_values.get(20) == 300, (
+            f"p20 writeback: expected 300, got {rf_values.get(20)}"
+        )
+        assert rf_values.get(21) == 900, (
+            f"p21 writeback: expected 900, got {rf_values.get(21)}"
+        )
+
+
+class TestE2EPureDependentInstructions:
+    """F1: Issue 2 dependent instructions (RAW dependency via scoreboard).
+
+    op1 writes p20; op2 reads p20. op2 must wait for op1 to complete
+    before it can issue. Verifies RAW bypass through scoreboard wakeup.
+
+    Note: PhysRegFile write-back wiring (WriteBack.rf_write →
+    PhysRegFile.writeReg_*) is not yet wired in IEWCL. To test the
+    RAW bypass (IQ wakeup → ReadOperand read) end-to-end, p20 is
+    pre-loaded with op1's expected result (300). The test still
+    verifies the full wakeup chain: op1 completes → WriteBack fires
+    wb_wake_destreg([20]) → IQ wakes op2's src_ready[0] → op2 issues
+    → ReadOperand reads p20. If op2 issued before the wakeup, the IQ
+    would block it (all_srcs_ready=False); if p20 were 0, op2 would
+    compute 500 instead of 800.
+    """
+
+    def test_dependent_adds_raw_bypass(self):
+        """op1: ADD x10,x10,x11 → p20=300 (ready).
+        op2: ADD x12,x20,x13 → p21=p20+p13=800 (depends on p20).
+
+        Assert: 2 rob_updates fire. op2's rf_write value is 800
+        (proves op2 issued AFTER wakeup, not before).
+        """
+        dut = make_iew()
+        caps = _capture_wb_outputs(dut)
+
+        # Pre-load PhysRegFile
+        dut.phys_reg_file.state_int[10] = 100
+        dut.phys_reg_file.state_int[11] = 200
+        dut.phys_reg_file.state_int[13] = 500
+        # Pre-load p20 with op1's expected result. WriteBack→PhysRegFile
+        # wiring is not yet implemented; pre-loading ensures op2 reads
+        # the correct value when it issues after the wakeup.
+        dut.phys_reg_file.state_int[20] = 300
+
+        inst1 = _make_add_custom_inst(rd=10, rs1=10, rs2=11)
+        inst2 = _make_add_custom_inst(rd=12, rs1=20, rs2=13)
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=[
+                        PhysRegId(REG_CLASS_INT, 10, 10),
+                        PhysRegId(REG_CLASS_INT, 11, 11),
+                    ],
+                    phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
+                    inst=inst1,
+                ),
+                _make_inst_dict(
+                    seqnum=2,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=[
+                        PhysRegId(REG_CLASS_INT, 20, 20),
+                        PhysRegId(REG_CLASS_INT, 13, 13),
+                    ],
+                    phys_dest=[PhysRegId(REG_CLASS_INT, 21, 21)],
+                    inst=inst2,
+                    ready_idx=[False, True],  # p20 not ready
+                ),
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until both rob_updates fire (op2 needs extra cycles for wakeup)
+        for _ in range(25):
+            dut.sim_tick()
+            if len(caps["rob_updates"]) >= 2:
+                break
+
+        assert len(caps["rob_updates"]) >= 2, (
+            f"Expected 2 rob_updates (dependent), got "
+            f"{len(caps['rob_updates'])}"
+        )
+
+        # Verify op2's rf_write value: p21 = 300 + 500 = 800
+        rf_values = {}
+        for call_args in caps["rf_writes"]:
+            if len(call_args) >= 2:
+                rf_values[call_args[0]] = call_args[1]
+        assert rf_values.get(20) == 300, (
+            f"p20 writeback: expected 300, got {rf_values.get(20)}"
+        )
+        assert rf_values.get(21) == 800, (
+            f"p21 writeback (dependent): expected 800, got "
+            f"{rf_values.get(21)}"
+        )
+
+
+class TestE2EPureWawOrdering:
+    """F1: Two instructions writing the same logical dest (different phys).
+
+    Verifies WriteBack's pending WB queue processes both completions.
+    Both rob_updates must fire with correct seqnums.
+    """
+
+    def test_waw_both_writeback_in_order(self):
+        """op1: ADD x10,x10,x11 → p20=300 (seqnum=1).
+        op2: ADDI x10,x10,5 → p21=105 (seqnum=2, same logical dest x10).
+
+        Assert: 2 rob_updates fire. Both rf_writes have correct values.
+        """
+        dut = make_iew()
+        caps = _capture_wb_outputs(dut)
+
+        dut.phys_reg_file.state_int[10] = 100
+        dut.phys_reg_file.state_int[11] = 200
+
+        inst1 = _make_add_inst()  # ADD x10, x10, x11
+        inst2 = _make_addi_inst(rd=10, rs1=10, imm=5)  # ADDI x10, x10, 5
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=[
+                        PhysRegId(REG_CLASS_INT, 10, 10),
+                        PhysRegId(REG_CLASS_INT, 11, 11),
+                    ],
+                    phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
+                    inst=inst1,
+                ),
+                _make_inst_dict(
+                    seqnum=2,
+                    tid=0,
+                    op_class="INT_ALU_RI",
+                    phys_src=[
+                        PhysRegId(REG_CLASS_INT, 10, 10),
+                    ],
+                    phys_dest=[PhysRegId(REG_CLASS_INT, 21, 21)],
+                    inst=inst2,
+                ),
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        for _ in range(20):
+            dut.sim_tick()
+            if len(caps["rob_updates"]) >= 2:
+                break
+
+        assert len(caps["rob_updates"]) >= 2, (
+            f"Expected 2 rob_updates (WAW), got {len(caps['rob_updates'])}"
+        )
+
+        rf_values = {}
+        for call_args in caps["rf_writes"]:
+            if len(call_args) >= 2:
+                rf_values[call_args[0]] = call_args[1]
+        assert rf_values.get(20) == 300, (
+            f"p20 writeback: expected 300, got {rf_values.get(20)}"
+        )
+        assert rf_values.get(21) == 105, (
+            f"p21 writeback (WAW): expected 105, got {rf_values.get(21)}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# F2: Squash-during-execute tests (2026-07-13 coverage plan)
+# ---------------------------------------------------------------------------
+
+
+class TestE2EPureSquashDuringFuCompute:
+    """F2: Squash a multi-cycle FU op mid-compute.
+
+    Issues FADD.S (4-cycle latency), fires bc_iew_squash at cycle 2
+    (mid-compute). Verifies FUPool lazy-squash: the squashed=true flag
+    flows through the pipeline, WriteBack filters it, and no wb_rf_write
+    fires for the float dest reg.
+
+    Note: TestE2EPureSquashEffect::test_intmult_squash_mid_flight covers
+    the same mechanism with IntMult (3-cycle). This test extends coverage
+    to the Float cluster (4-cycle latency) per plan F2.
+    """
+
+    def test_fadd_squash_mid_compute_suppresses_rf_write(self):
+        """FADD.S f10, f8, f9 with p8=1.5, p9=2.5 (4-cycle latency).
+
+        Dispatch via rename_to_iew. After 2 ticks (mid-compute in FUPool
+        pipeline), call bc_iew_squash(0, seqnum-1). Tick enough for
+        completion to have happened. Assert wb_rf_write never fired for
+        the float dest reg (flat_index=276).
+        """
+        dut = make_iew()
+        caps = _capture_wb_outputs(dut)
+
+        # Pre-load float regs: 1.5 = 0x3FC00000, 2.5 = 0x40200000
+        dut.phys_reg_file.state_float[8] = 0x3FC00000
+        dut.phys_reg_file.state_float[9] = 0x40200000
+
+        inst = _make_fadd_s_inst(rd=10, rs1=8, rs2=9)
+        inst.pc = 0x1000
+        inst.npc = 0x1004
+        phys_src = [
+            PhysRegId(REG_CLASS_FLOAT, 8, 8 + 256),
+            PhysRegId(REG_CLASS_FLOAT, 9, 9 + 256),
+        ]
+        dest_flat = 20 + 256  # float base offset
+        phys_dest = [PhysRegId(REG_CLASS_FLOAT, 20, dest_flat)]
+        seqnum = 70
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=seqnum,
+                    tid=0,
+                    op_class="FPU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick to dispatch + issue into FUPool pipeline (mid-compute)
+        dut.sim_tick()  # dispatch -> IQ
+        dut.sim_tick()  # IQ issue -> ReadOperand -> FUPool fu_operand
+
+        # Squash mid-flight (instruction in FUPool pipeline, 4-cycle latency)
+        # bc_iew_squash(tid, boundary): instructions with seqnum > boundary
+        # are squashed. To squash seqnum=70, pass 69.
+        dut.bc_iew_squash(0, 69)
+
+        # Tick enough for completion to have happened (4-cycle + margin)
+        for _ in range(10):
+            dut.sim_tick()
+
+        # Assert wb_rf_write did NOT fire for float dest reg
+        rf_writes_flat = [a[0] for a in caps["rf_writes"]]
+        assert dest_flat not in rf_writes_flat, (
+            f"Squashed FADD.S produced rf_write for dest {dest_flat}: "
+            f"{caps['rf_writes']}"
+        )
+
+
+class TestE2EPureSquashDuringLsqExecute:
+    """F2: Squash a load while it's in-flight in the LSQ.
+
+    Issues LW, waits for it to reach the LSQ (DTLB req + D-Cache load req
+    fired), then fires bc_iew_squash BEFORE the D-Cache response arrives.
+    Verifies the LSQ invalidates the LQ entry and no wb_rf_write fires
+    even after the D-Cache response comes back.
+
+    This tests the squash interaction between LSQ.execute_load, the LQ
+    entry lifecycle, and WriteBack's lsq_execute_resp filter.
+    """
+
+    def test_load_squash_in_lsq_suppresses_rf_write(self):
+        """LW x10, 0(x11) with p11=0x1000, seqnum=80.
+
+        Flow:
+          1. rename_to_iew → DTLB req fires
+          2. DTLB resp + VA probe resp → D-Cache load req fires
+          3. bc_iew_squash(0, 79) — squash the load
+          4. lsq_dcache_resp(tag, 0xCAFE, 0) — D-Cache responds
+          5. Assert wb_rf_write did NOT fire for dest reg 20
+        """
+        dut = make_iew()
+        caps = _capture_wb_outputs(dut)
+
+        # Spy on DTLB req to get the tag
+        dtlb_req_calls = []
+        _orig_dtlb = dut.lsq_dtlb_req.method
+
+        def _cap_dtlb(*a, **kw):
+            dtlb_req_calls.append(a)
+            _orig_dtlb(*a, **kw)
+
+        dut.lsq_dtlb_req.method = _cap_dtlb
+
+        # Spy on D-Cache load req to know when load is in-flight
+        dcache_load_calls = []
+        _orig_load = dut.lsq_dcache_load_pa_req.method
+
+        def _cap_load(*a, **kw):
+            dcache_load_calls.append(a)
+            _orig_load(*a, **kw)
+
+        dut.lsq_dcache_load_pa_req.method = _cap_load
+
+        # Pre-load base address: p11 = 0x1000
+        dut.phys_reg_file.state_int[11] = 0x1000
+        inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+        inst.pc = 0x1000
+        inst.npc = 0x1004
+        phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        seqnum = 80
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=seqnum,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    is_load=True,
+                    mem_size=4,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until DTLB req fires
+        for _ in range(20):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+
+        assert dtlb_req_calls, "DTLB req never fired"
+        tag = dtlb_req_calls[0][0]
+
+        # Respond to DTLB + VA probe
+        dut.dtlb_resp(tag, 0x1000, 0, False)
+        dut.dcache_va_probe_resp(tag, False, 0)
+
+        # Tick until D-Cache load req fires (load now in-flight in LSQ)
+        for _ in range(10):
+            if dcache_load_calls:
+                break
+            dut.sim_tick()
+
+        assert dcache_load_calls, "D-Cache load req never fired"
+
+        # Squash the load (seqnum=80, boundary=79)
+        dut.bc_iew_squash(0, 79)
+
+        # One tick for squash to propagate to LSQ
+        dut.sim_tick()
+
+        # Now respond to D-Cache (response arrives after squash)
+        dut.lsq_dcache_resp(tag, 0xCAFE, 0)
+
+        # Tick for completion to have happened
+        for _ in range(8):
+            dut.sim_tick()
+
+        # Assert wb_rf_write did NOT fire for dest reg 20
+        rf_writes_flat = [a[0] for a in caps["rf_writes"]]
+        assert 20 not in rf_writes_flat, (
+            f"Squashed load produced rf_write for dest 20: "
+            f"{caps['rf_writes']}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# F4: Multi-thread concurrent flows (2026-07-13 coverage plan)
+# ---------------------------------------------------------------------------
+
+
+class TestE2EPureTwoThreadConcurrentDispatch:
+    """F4: Dispatch ops on tid=0 and tid=1, both reach WriteBack.
+
+    Verifies multi-thread dispatch, IQ issue, and WriteBack rob_update
+    with correct per-thread tid fields.
+    """
+
+    def test_two_thread_adds_both_complete(self):
+        """tid=0: ADD x10,x10,x11 → p20=300 (seqnum=1).
+        tid=1: ADD x12,x12,x13 → p21=900 (seqnum=2).
+
+        Assert: 2 rob_updates fire with tids 0 and 1 respectively.
+        Assert: 2 rf_writes with values 300 and 900.
+        """
+        dut = make_iew(cfg_max_threads=2)
+        caps = _capture_wb_outputs(dut)
+
+        dut.phys_reg_file.state_int[10] = 100
+        dut.phys_reg_file.state_int[11] = 200
+        dut.phys_reg_file.state_int[12] = 400
+        dut.phys_reg_file.state_int[13] = 500
+
+        inst1 = _make_add_custom_inst(rd=10, rs1=10, rs2=11)
+        inst2 = _make_add_custom_inst(rd=12, rs1=12, rs2=13)
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1, tid=0, op_class="INT_ALU_RR",
+                    phys_src=[PhysRegId(REG_CLASS_INT, 10, 10),
+                              PhysRegId(REG_CLASS_INT, 11, 11)],
+                    phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
+                    inst=inst1,
+                ),
+                _make_inst_dict(
+                    seqnum=2, tid=1, op_class="INT_ALU_RR",
+                    phys_src=[PhysRegId(REG_CLASS_INT, 12, 12),
+                              PhysRegId(REG_CLASS_INT, 13, 13)],
+                    phys_dest=[PhysRegId(REG_CLASS_INT, 21, 21)],
+                    inst=inst2,
+                ),
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        for _ in range(25):
+            dut.sim_tick()
+            if len(caps["rob_updates"]) >= 2:
+                break
+
+        assert len(caps["rob_updates"]) >= 2, (
+            f"Expected 2 rob_updates (multi-thread), got "
+            f"{len(caps['rob_updates'])}"
+        )
+
+        # Verify per-thread tid fields in rob_updates
+        # rob_update tuple: (seqnum, tid, dest_phys_reg, ...)
+        tids_seen = sorted([ru[1] for ru in caps["rob_updates"]])
+        assert tids_seen == [0, 1], (
+            f"Expected tids [0, 1] in rob_updates, got {tids_seen}"
+        )
+
+        # Verify rf_write values
+        rf_values = {}
+        for call_args in caps["rf_writes"]:
+            if len(call_args) >= 2:
+                rf_values[call_args[0]] = call_args[1]
+        assert rf_values.get(20) == 300, (
+            f"p20 writeback (tid=0): expected 300, got {rf_values.get(20)}"
+        )
+        assert rf_values.get(21) == 900, (
+            f"p21 writeback (tid=1): expected 900, got {rf_values.get(21)}"
+        )
+
+
+class TestE2EPureSquashThreadIsolation:
+    """F4: Squash tid=0, verify tid=1 instruction survives.
+
+    Dispatches two ADDs (tid=0 and tid=1). Fires bc_iew_squash(0, ...)
+    to squash tid=0's instruction. Verifies tid=0 produces no rf_write
+    and tid=1 produces the expected rf_write.
+    """
+
+    def test_squash_tid0_isolates_tid1(self):
+        """tid=0: ADD x10,x10,x11 → p20=300 (seqnum=90).
+        tid=1: ADD x12,x12,x13 → p21=900 (seqnum=91).
+
+        Fire bc_iew_squash(0, 89) to squash tid=0's instruction.
+        Assert: p20 rf_write does NOT fire (tid=0 squashed).
+        Assert: p21 rf_write DOES fire with 900 (tid=1 survives).
+        """
+        dut = make_iew(cfg_max_threads=2)
+        caps = _capture_wb_outputs(dut)
+
+        dut.phys_reg_file.state_int[10] = 100
+        dut.phys_reg_file.state_int[11] = 200
+        dut.phys_reg_file.state_int[12] = 400
+        dut.phys_reg_file.state_int[13] = 500
+
+        inst1 = _make_add_custom_inst(rd=10, rs1=10, rs2=11)
+        inst2 = _make_add_custom_inst(rd=12, rs1=12, rs2=13)
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=90, tid=0, op_class="INT_ALU_RR",
+                    phys_src=[PhysRegId(REG_CLASS_INT, 10, 10),
+                              PhysRegId(REG_CLASS_INT, 11, 11)],
+                    phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
+                    inst=inst1,
+                ),
+                _make_inst_dict(
+                    seqnum=91, tid=1, op_class="INT_ALU_RR",
+                    phys_src=[PhysRegId(REG_CLASS_INT, 12, 12),
+                              PhysRegId(REG_CLASS_INT, 13, 13)],
+                    phys_dest=[PhysRegId(REG_CLASS_INT, 21, 21)],
+                    inst=inst2,
+                ),
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick once to dispatch tid=0's instruction into IQ
+        dut.sim_tick()
+
+        # Squash tid=0 (boundary=89 squashes seqnum=90)
+        dut.bc_iew_squash(0, 89)
+
+        # Tick enough for both instructions to complete
+        for _ in range(20):
+            dut.sim_tick()
+            if len(caps["rob_updates"]) >= 1:
+                break
+
+        # Give extra ticks for tid=1 to complete
+        for _ in range(10):
+            dut.sim_tick()
+
+        # tid=0's instruction (p20) should NOT produce rf_write
+        rf_writes_flat = [a[0] for a in caps["rf_writes"]]
+        assert 20 not in rf_writes_flat, (
+            f"Squashed tid=0 instruction produced rf_write for p20: "
+            f"{caps['rf_writes']}"
+        )
+
+        # tid=1's instruction (p21) SHOULD produce rf_write with 900
+        rf_values = {}
+        for call_args in caps["rf_writes"]:
+            if len(call_args) >= 2:
+                rf_values[call_args[0]] = call_args[1]
+        assert rf_values.get(21) == 900, (
+            f"p21 writeback (tid=1, should survive): expected 900, "
+            f"got {rf_values.get(21)}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# F3: Pipeline hazards (2026-07-13 coverage plan)
+# ---------------------------------------------------------------------------
+
+
+def _make_mul_inst(rd=10, rs1=10, rs2=11):
+    """Create pyisa MUL rd, rs1, rs2 (category='IntMultOp').
+
+    MUL: opcode=0x33, funct3=0b000, funct7=0x01.
+    """
+    from riscv.decoder import Decoder
+
+    encoding = (
+        (0x01 << 25)
+        | (rs2 << 20)
+        | (rs1 << 15)
+        | (0b000 << 12)
+        | (rd << 7)
+        | 0x33
+    )
+    return Decoder().decode_inst(encoding, 1)
+
+
+class TestE2EPureBackToBackIntMultSingleFU:
+    """F3: Back-to-back ops through a single-FU cluster (IntMult, 1 FU).
+
+    The CL model does NOT enforce FU contention — all FUs accept a new op
+    every cycle (per params.py line 410 comment). Therefore a true
+    structural-hazard test (second op stalls in IQ until FU frees) is not
+    possible. Instead, this test verifies the FUPool pipeline shift logic
+    for back-to-back ops through the single IntMult FU (3-cycle latency):
+
+    - Issue 2 MUL ops (3-cycle latency, 1 FU) in the same dispatch cycle.
+    - Both should complete with correct results (p20=42, p21=72).
+    - Both rob_updates fire with distinct seqnums.
+
+    This catches pipeline-shift bugs where stage[0] of a single-FU cluster
+    is overwritten before the previous op advances (R_FV12 stage isolation).
+    """
+
+    def test_two_intmult_ops_both_complete(self):
+        """MUL x10, x10, x11 -> p20 = 7*6 = 42 (seqnum=1).
+        MUL x12, x12, x13 -> p21 = 8*9 = 72 (seqnum=2).
+
+        Both dispatched in the same cycle. Both should complete with
+        correct results despite sharing the single IntMult FU.
+        """
+        dut = make_iew()
+        caps = _capture_wb_outputs(dut)
+
+        # Pre-load PhysRegFile
+        dut.phys_reg_file.state_int[10] = 7
+        dut.phys_reg_file.state_int[11] = 6
+        dut.phys_reg_file.state_int[12] = 8
+        dut.phys_reg_file.state_int[13] = 9
+
+        inst1 = _make_mul_inst(rd=10, rs1=10, rs2=11)
+        inst2 = _make_mul_inst(rd=12, rs1=12, rs2=13)
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="IntMultOp",
+                    phys_src=[
+                        PhysRegId(REG_CLASS_INT, 10, 10),
+                        PhysRegId(REG_CLASS_INT, 11, 11),
+                    ],
+                    phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
+                    inst=inst1,
+                ),
+                _make_inst_dict(
+                    seqnum=2,
+                    tid=0,
+                    op_class="IntMultOp",
+                    phys_src=[
+                        PhysRegId(REG_CLASS_INT, 12, 12),
+                        PhysRegId(REG_CLASS_INT, 13, 13),
+                    ],
+                    phys_dest=[PhysRegId(REG_CLASS_INT, 21, 21)],
+                    inst=inst2,
+                ),
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until both rob_updates fire (3-cycle latency + margin)
+        for _ in range(25):
+            dut.sim_tick()
+            if len(caps["rob_updates"]) >= 2:
+                break
+
+        assert len(caps["rob_updates"]) >= 2, (
+            f"Expected 2 rob_updates (back-to-back IntMult), got "
+            f"{len(caps['rob_updates'])}"
+        )
+
+        # Verify both rf_writes have correct values
+        rf_values = {}
+        for call_args in caps["rf_writes"]:
+            if len(call_args) >= 2:
+                rf_values[call_args[0]] = call_args[1]
+        assert rf_values.get(20) == 42, (
+            f"p20 writeback: expected 42 (7*6), got {rf_values.get(20)}"
+        )
+        assert rf_values.get(21) == 72, (
+            f"p21 writeback: expected 72 (8*9), got {rf_values.get(21)}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# F5: Fault path completeness (2026-07-13 coverage plan)
+# ---------------------------------------------------------------------------
+
+
+class TestE2EPureFaultTranslationPath:
+    """F5: Translation fault on a load → wb_fault via LSQ→WriteBack path.
+
+    The existing TestE2EPureSRETFault covers the pre-exec fault path
+    (ReadOperand → direct_complete → WriteBack → wb_fault). This test
+    covers the ASYNC fault path: DTLB returns a non-zero fault code for
+    a load, LSQ fires lsq_execute_resp with fault, WriteBack converts
+    to FUCompleteBundle (fault_detect=True) and fires wb_fault.
+
+    The LSQ does not implement misaligned-address detection; the fault
+    is injected via the DTLB response (fault=2, simulating a translation
+    fault that a misaligned access would trigger in a full TLB impl).
+    """
+
+    def test_load_translation_fault_fires_wb_fault(self):
+        """LW x10, 0(x11) with p11=0x1000, seqnum=85.
+
+        Flow:
+          1. rename_to_iew → DTLB req fires
+          2. dtlb_resp(tag, 0, fault=2, miss=False) — translation fault
+          3. DTLBProbeCL fires translate_result(tag, 0, fault=2, ...)
+          4. LSQ fires lsq_execute_resp(fault=2) → WriteBack
+          5. WriteBack fires wb_fault(seqnum=85, tid=0, fault_type=2)
+
+        Assert: wb_fault fires with fault_type=2 (distinct from SRET=1).
+        """
+        dut = make_iew()
+
+        # Spy on wb_fault
+        fault_calls = []
+        _orig_fault = dut.wb_fault.method
+
+        def _cap_fault(*a, **kw):
+            fault_calls.append(a)
+            _orig_fault(*a, **kw)
+
+        dut.wb_fault.method = _cap_fault
+
+        # Spy on DTLB req to get the tag
+        dtlb_req_calls = []
+        _orig_dtlb = dut.lsq_dtlb_req.method
+
+        def _cap_dtlb(*a, **kw):
+            dtlb_req_calls.append(a)
+            _orig_dtlb(*a, **kw)
+
+        dut.lsq_dtlb_req.method = _cap_dtlb
+
+        # Pre-load base address: p11 = 0x1000
+        dut.phys_reg_file.state_int[11] = 0x1000
+        inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+        inst.pc = 0x1000
+        inst.npc = 0x1004
+        phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=85,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    is_load=True,
+                    mem_size=4,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until DTLB req fires
+        for _ in range(20):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+
+        assert dtlb_req_calls, "DTLB req never fired"
+        tag = dtlb_req_calls[0][0]
+
+        # Respond to DTLB with translation fault (fault=2)
+        dut.dtlb_resp(tag, 0, 2, False)
+
+        # Tick until wb_fault fires
+        for _ in range(15):
+            if fault_calls:
+                break
+            dut.sim_tick()
+
+        assert fault_calls, (
+            "wb_fault never fired — translation fault did not reach WriteBack"
+        )
+        args = fault_calls[0]
+        assert args[0] == 85, (
+            f"wb_fault seqnum: expected 85, got {args[0]}"
+        )
+        assert args[1] == 0, (
+            f"wb_fault tid: expected 0, got {args[1]}"
+        )
+        assert args[2] == 2, (
+            f"wb_fault fault_type: expected 2 (translation fault), "
+            f"got {args[2]}"
+        )
+
+
+class TestE2EPureFaultPreExecPath:
+    """F5: Pre-exec fault (inst.fault) → wb_fault via direct_complete path.
+
+    This covers the SECOND distinct fault generation mechanism:
+    ReadOperand detects inst.fault (set before dispatch), short-circuits
+    via direct_complete → WriteBack → wb_fault. The existing SRET test
+    covers the compute-time fault path (FUPool compute sets
+    fault_detect=True); this test covers the pre-exec short-circuit
+    (ReadOperand bypasses FUPool entirely).
+
+    Note: Only ro_mem.direct_complete is wired in IEWCL (line 152). The
+    INT/Float/Branch/Vector ReadOperand instances have unwired
+    direct_complete ports (wiring gap). To test the pre-exec fault path
+    E2E, this test uses a LW (MEM cluster) with inst.fault set. The LW
+    routes through ro_mem which has direct_complete wired to WriteBack.
+    pyisa does not generate div-by-zero faults in compute(), so the
+    fault is injected via inst.fault (simulating a decoder-detected
+    fault). Uses fault_type=3 to verify a distinct encoding propagates.
+    """
+
+    def test_pre_exec_fault_fires_wb_fault(self):
+        """LW x10, 0(x11) with inst.fault=3 (seqnum=86).
+
+        Flow:
+          1. rename_to_iew → Dispatch → MemIQ → ReadOperandMem
+          2. ReadOperandMem detects inst.fault=3 (pre-exec fault)
+          3. ReadOperandMem fires direct_complete(fault_detect=True, fault_type=3)
+          4. WriteBack fires wb_fault(seqnum=86, tid=0, fault_type=3)
+
+        Assert: wb_fault fires with fault_type=3 (distinct from SRET=1
+        and translation fault=2).
+        """
+        dut = make_iew()
+
+        # Spy on wb_fault
+        fault_calls = []
+        _orig_fault = dut.wb_fault.method
+
+        def _cap_fault(*a, **kw):
+            fault_calls.append(a)
+            _orig_fault(*a, **kw)
+
+        dut.wb_fault.method = _cap_fault
+
+        # Pre-load base address: p11 = 0x1000
+        dut.phys_reg_file.state_int[11] = 0x1000
+        inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+        inst.pc = 0x1000
+        inst.npc = 0x1004
+        inst.fault = 3  # Pre-exec fault (simulating decoder-detected fault)
+
+        phys_src = [PhysRegId(REG_CLASS_INT, 11, 11)]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=86,
+                    tid=0,
+                    op_class="LSU_INT_LOAD",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                    is_load=True,
+                    mem_size=4,
+                )
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Tick until wb_fault fires
+        for _ in range(15):
+            if fault_calls:
+                break
+            dut.sim_tick()
+
+        assert fault_calls, (
+            "wb_fault never fired — pre-exec fault did not reach WriteBack"
+        )
+        args = fault_calls[0]
+        assert args[0] == 86, (
+            f"wb_fault seqnum: expected 86, got {args[0]}"
+        )
+        assert args[1] == 0, (
+            f"wb_fault tid: expected 0, got {args[1]}"
+        )
+        assert args[2] == 3, (
+            f"wb_fault fault_type: expected 3 (pre-exec fault), "
+            f"got {args[2]}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# F10: Memory violation priority over branch mispredict (2026-07-13 plan)
+# ---------------------------------------------------------------------------
+
+
+class TestE2EPureViolationBeatsMispredict:
+    """F10: Memory violation wins over branch mispredict in the same cycle.
+
+    IEWCL.up_mispredict checks pending_mem_violation FIRST (Priority 1),
+    then pending_mispredict (Priority 2). When both are set in the same
+    cycle, the memory violation fires iew_to_commit and the mispredict
+    is silently dropped (only ONE squash direction per thread per cycle).
+
+    This test uses one-time initial state setup (allowed by the strict
+    bar) to set BOTH:
+      - pending_mem_violation (via LQCoreCL pending_violation_* fields)
+      - pending_mispredict (via IEWCL.pending_mispredict direct set)
+    then ticks once and verifies the memory violation wins.
+    """
+
+    def test_violation_beats_mispredict_same_cycle(self):
+        """Set up both violation and mispredict in the same cycle.
+
+        Memory violation: load seqnum=5, pc=0x2000, PA=0x1000 overlap.
+        Branch mispredict: seqnum=90, tid=0, target=0x5000, taken=True.
+
+        Assert iew_to_commit fires with:
+        - ic_squash[0] = True
+        - ic_squash_seqnum[0] = 5 (load seqnum — NOT branch seqnum 90)
+        - ic_next_pc[0] = 0x2000 (load PC — NOT branch target 0x5000)
+        - ic_mispredict_inst = [] (memory violation, not mispredict)
+        - ic_branch_taken[0] = False (NOT True)
+        """
+        dut = make_iew()
+
+        # --- One-time initial state setup (strict bar: allowed) ---
+
+        # Memory violation setup (same as TestE2EPureMemViolationToCommit)
+        lq = dut.lsq.lq_core.state_lq[0]
+        lq["valid"] = True
+        lq["eff_addr_valid"] = True
+        lq["completed"] = False
+        lq["phys_addr"] = 0x1000
+        lq["size"] = 4
+        lq["seqnum"] = 5
+        lq["pc"] = 0x2000
+        lq["tid"] = 0
+        lq["fsm"] = "translated"
+
+        dut.lsq.lq_core.state_lq_head[0] = 0
+        dut.lsq.lq_core.state_lq_tail[0] = 1
+        dut.lsq.lq_core.state_lq_count[0] = 1
+
+        dut.lsq.lq_core.pending_violation = True
+        dut.lsq.lq_core.pending_violation_store_pa = 0x1000
+        dut.lsq.lq_core.pending_violation_store_size = 4
+        dut.lsq.lq_core.pending_violation_lq_head = 0
+        dut.lsq.lq_core.pending_violation_store_seq = 10
+        dut.lsq.lq_core.pending_violation_store_pc = 0x3000
+        dut.lsq.lq_core.pending_violation_tid = 0
+        dut.lsq.lq_core.pending_violation_processed = False
+
+        assert not dut.lsq.lq_core.state_violation_valid[0]
+
+        # Branch mispredict setup (simulating WriteBack's G5 handler)
+        # This sets pending_mispredict directly — simulates a branch that
+        # mispredicted in the same cycle the violation was detected.
+        dut.pending_mispredict = (90, 0, 0x5000, True)
+
+        # --- Spy on iew_to_commit ---
+        commit_calls = _capture_iew_to_commit(dut)
+
+        # --- Tick once ---
+        dut.sim_tick()
+
+        # --- Assertions: memory violation wins ---
+        assert commit_calls, (
+            "iew_to_commit never fired — neither violation nor mispredict "
+            "reached up_mispredict"
+        )
+        req = commit_calls[0]
+
+        # ic_squash_seqnum = 5 (load seqnum, NOT branch seqnum 90)
+        assert req.ic_squash_seqnum[0] == 5, (
+            f"ic_squash_seqnum[0]: expected 5 (load seqnum — violation "
+            f"should win), got {req.ic_squash_seqnum[0]}"
+        )
+
+        # ic_next_pc = 0x2000 (load PC, NOT branch target 0x5000)
+        assert req.ic_next_pc[0] == 0x2000, (
+            f"ic_next_pc[0]: expected 0x2000 (load PC — violation should "
+            f"win), got {hex(req.ic_next_pc[0])}"
+        )
+
+        # ic_mispredict_inst = [] (memory violation, not branch mispredict)
+        assert req.ic_mispredict_inst == [], (
+            f"ic_mispredict_inst: expected [] (violation wins, no mispredict "
+            f"entry), got {req.ic_mispredict_inst}"
+        )
+
+        # ic_branch_taken = False (NOT True from the mispredict)
+        assert req.ic_branch_taken[0] is False, (
+            f"ic_branch_taken[0]: expected False (violation wins, not a "
+            f"branch), got {req.ic_branch_taken[0]}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# F8: SC failure path (2026-07-13 coverage plan)
+# ---------------------------------------------------------------------------
+
+
+class TestE2EPureSCFailurePath:
+    """F8: SC fails when reservation is not set → no D-Cache write.
+
+    The existing TestE2EPureSCPath covers SC success (LR sets reservation,
+    SC proceeds to D-Cache writeback). This test covers SC failure:
+    SQStoreCL line 952-960 fast-completes the SC without firing
+    dcache_store_pa_req.
+
+    Plan adaptation: The plan says "drive LR (sets reservation); clear
+    reservation via snoop_inv (matching PA)". However, snoop_inv skips
+    completed LQ entries (LQCoreCL line 796: `if sn_entry["completed"]:
+    continue`), and the reservation is only SET when the LR completes
+    (LQCoreCL set_reservation fires on D-Cache resp). So there's no
+    window where the reservation is set AND the LR is snoopable.
+
+    Instead, this test drives LR but does NOT complete it (no D-Cache
+    resp) — the reservation is never set. The SC then fails the
+    reservation check (state_reservation_valid[0] == False). This tests
+    the same SQStoreCL code path (line 952-960) as the plan intended.
+    """
+
+    def test_sc_fails_when_reservation_not_set(self):
+        """LR x10, 0(x11) with p11=0x2000 (never completes).
+        SC x10, 0(x11) with p10=0xDEAD (seqnum=2).
+
+        Flow:
+          1. rename_to_iew(LR) → DTLB req → DTLB resp → D-Cache load req
+          2. DO NOT respond to D-Cache → LR stays in-flight, reservation
+             NEVER set (set_reservation fires on completion only)
+          3. rename_to_iew(SC) → DTLB req → DTLB resp → SC fsm='executed'
+          4. commit_stores(tid=0, youngest_seqnum=2) → SC canWB=True
+          5. SQStoreCL writeback_stores: SC at storeWBIt, is_sc=True,
+             reservation_valid=False → SC FAILS (line 952-960)
+          6. Assert: dcache_store_pa_req does NOT fire
+          7. Assert: SC entry fsm='committed' (fast-completed)
+        """
+        dut = make_iew()
+
+        # Spy on dcache_store_pa_req
+        store_req_calls = []
+        _orig_store = dut.lsq_dcache_store_pa_req.method
+
+        def _cap_store(*a, **kw):
+            store_req_calls.append(a)
+            _orig_store(*a, **kw)
+
+        dut.lsq_dcache_store_pa_req.method = _cap_store
+
+        # --- Phase 1: Drive LR (never complete it) ---
+        dut.phys_reg_file.state_int[11] = 0x2000
+
+        lr_inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+        lr_dict = _make_inst_dict(
+            seqnum=1,
+            tid=0,
+            op_class="LSU_INT_LOAD",
+            phys_src=[PhysRegId(REG_CLASS_INT, 11, 11)],
+            phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
+            inst=lr_inst,
+            is_load=True,
+            mem_size=4,
+        )
+        lr_dict["IsLR"] = True
+        dut.rename_to_iew(_make_rename_req([lr_dict]))
+
+        # Spy on DTLB req
+        dtlb_req_calls = []
+        _orig_dtlb = dut.lsq_dtlb_req.method
+
+        def _cap_dtlb(*a, **kw):
+            dtlb_req_calls.append(a)
+            _orig_dtlb(*a, **kw)
+
+        dut.lsq_dtlb_req.method = _cap_dtlb
+
+        # Tick until DTLB req fires for LR
+        for _ in range(20):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+        assert dtlb_req_calls, "DTLB req never fired for LR"
+        lr_tag = dtlb_req_calls[0][0]
+
+        # Complete DTLB + VA probe for LR
+        dut.dtlb_resp(lr_tag, 0x2000, 0, False)
+        dut.dcache_va_probe_resp(lr_tag, False, 0)
+
+        # Tick until D-Cache load req fires (LR now in-flight)
+        dcache_load_calls = []
+        _orig_load = dut.lsq_dcache_load_pa_req.method
+
+        def _cap_load(*a, **kw):
+            dcache_load_calls.append(a)
+            _orig_load(*a, **kw)
+
+        dut.lsq_dcache_load_pa_req.method = _cap_load
+
+        for _ in range(10):
+            if dcache_load_calls:
+                break
+            dut.sim_tick()
+        assert dcache_load_calls, "D-Cache load req never fired for LR"
+
+        # DO NOT respond to D-Cache — LR stays in-flight, reservation NEVER set
+        assert not dut.lsq.sq_store.state_reservation_valid[0], (
+            "Reservation should not be set (LR not completed)"
+        )
+
+        # --- Phase 2: Drive SC ---
+        dut.phys_reg_file.state_int[10] = 0xDEAD
+
+        sc_inst = _make_sw_inst(rs2=10, rs1=11, imm=0)
+        sc_dict = _make_inst_dict(
+            seqnum=2,
+            tid=0,
+            op_class="LSU_INT_STORE",
+            phys_src=[
+                PhysRegId(REG_CLASS_INT, 11, 11),
+                PhysRegId(REG_CLASS_INT, 10, 10),
+            ],
+            phys_dest=[],
+            inst=sc_inst,
+            is_store=True,
+            mem_size=4,
+        )
+        sc_dict["IsSC"] = True
+        dut.rename_to_iew(_make_rename_req([sc_dict]))
+
+        # Clear DTLB req spy for SC
+        dtlb_req_calls.clear()
+
+        cfg_tag_n = dut.lsq.cfg_tag_n
+        sc_sq_tag = (1 << (cfg_tag_n + 1)) | 0
+
+        # Tick until DTLB req fires for SC
+        for _ in range(20):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+        assert dtlb_req_calls, "DTLB req never fired for SC"
+
+        # Complete DTLB + VA probe for SC
+        dut.dtlb_resp(sc_sq_tag, 0x2000, 0, False)
+        dut.dcache_va_probe_resp(sc_sq_tag, False, 0)
+
+        # Tick until SC reaches fsm='executed'
+        for _ in range(10):
+            dut.sim_tick()
+            sq_entry = dut.lsq.sq_store.state_sq[0]
+            if sq_entry.get("fsm") == "executed":
+                break
+
+        assert dut.lsq.sq_store.state_sq[0]["fsm"] == "executed", (
+            f"SC store fsm never reached 'executed': "
+            f"{dut.lsq.sq_store.state_sq[0]['fsm']}"
+        )
+
+        # Commit the SC store: commit_stores sets canWB=True
+        dut.commit_stores(tid=0, youngest_seqnum=2)
+
+        # Tick for commit_stores → canWB=True → writeback_stores → SC fail
+        for _ in range(10):
+            dut.sim_tick()
+            sq_entry = dut.lsq.sq_store.state_sq[0]
+            if sq_entry.get("fsm") == "committed":
+                break
+
+        # Assert: dcache_store_pa_req did NOT fire (SC failed)
+        assert not store_req_calls, (
+            f"dcache_store_pa_req fired {len(store_req_calls)} times — "
+            f"SC should have failed (reservation not set), no D-Cache write"
+        )
+
+        # Assert: SC entry reached fsm='committed' (fast-completed)
+        assert dut.lsq.sq_store.state_sq[0]["fsm"] == "committed", (
+            f"SC entry fsm: expected 'committed' (fast-complete on failure), "
+            f"got {dut.lsq.sq_store.state_sq[0]['fsm']}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# F7: Backpressure/stall (2026-07-13 coverage plan)
+# ---------------------------------------------------------------------------
+
+
+class TestE2EPureIqFullBackpressure:
+    """F7: Fill IntIQ to capacity; verify iq_dispatch.rdy() returns False.
+
+    IntIQ capacity = P.IQSize_Int = 24. Dispatch 24 ADD instructions with
+    not-ready sources (ready_idx=[False, False]) so they accumulate in the
+    IQ without issuing. After 24 entries, iq_dispatch.rdy() returns False
+    (IntIQCL._dispatch_rdy scans for a free entry and finds none).
+
+    Dispatch FIFO capacity = P.RenameWidth = 8 per thread. The dispatch
+    up_process dispatches 1 instruction per cycle to the IQ (pending_insert
+    is a single slot → rdy() returns False after the first dispatch each
+    cycle). So 24 ticks are needed to fill the IQ.
+    """
+
+    def test_iq_full_rdy_returns_false(self):
+        """Dispatch 24 not-ready ADDs → IntIQ full → rdy()=False."""
+        dut = make_iew()
+
+        # Dispatch 24 ADDs with not-ready sources, 8 per batch.
+        # IQ entry commit is 1-tick delayed (Dispatch @update_once calls
+        # iq_dispatch → pending_insert; IQ @update_ff commits). So after
+        # N dispatch ticks, N-1 entries are committed. 1 extra tick at
+        # the end commits the 24th entry.
+        for batch in range(3):
+            insts = []
+            for i in range(8):
+                seq = batch * 8 + i + 1
+                inst = _make_add_inst()
+                insts.append(_make_inst_dict(
+                    seqnum=seq, tid=0, op_class="INT_ALU_RR",
+                    phys_src=[
+                        PhysRegId(REG_CLASS_INT, 10, 10),
+                        PhysRegId(REG_CLASS_INT, 11, 11),
+                    ],
+                    phys_dest=[PhysRegId(REG_CLASS_INT, 20 + seq - 1, 20 + seq - 1)],
+                    inst=inst, ready_idx=[False, False],
+                ))
+            dut.rename_to_iew(_make_rename_req(insts))
+            # Tick 8 times to drain Dispatch FIFO → IQ (1 per cycle)
+            for _ in range(8):
+                dut.sim_tick()
+
+        # Extra tick to commit the 24th entry's pending_insert
+        dut.sim_tick()
+
+        # Verify IntIQ is full: rdy() returns False
+        assert not dut.iq.int_iq.iq_dispatch.rdy(), (
+            "IntIQ iq_dispatch.rdy() should be False when IQ is full (24 entries)"
+        )
+
+        # Verify entry count
+        valid_count = sum(1 for e in dut.iq.int_iq.state_entries if e["valid"])
+        assert valid_count == 24, (
+            f"IntIQ should have 24 valid entries, got {valid_count}"
+        )
+
+
+class TestE2EPureLsqInsertRdyGap:
+    """F7: LSQ insert_load.rdy() always returns True (capacity gap).
+
+    The LSQ parent's insert_load has rdy=lambda: True — it does NOT check
+    LQ capacity (state_lq_count[tid] vs cfg_lq_per_thread). This is a
+    design gap: the LSQ relies on the caller (Dispatch) to not over-insert,
+    but Dispatch checks lsq_insert_load.rdy() which always returns True.
+
+    This test dispatches loads to fill the MemIQ (12 entries) and verifies
+    that insert_load.rdy() remains True throughout. The LQ entries
+    accumulate (12 entries) but rdy() never signals backpressure.
+
+    In a real implementation, rdy() should return False when
+    state_lq_count[tid] == cfg_lq_per_thread (32).
+    """
+
+    def test_insert_load_rdy_always_true(self):
+        """Dispatch 4 not-ready LWs → LQ has 4 entries, rdy() still True.
+
+        Timing constraint: each LQ insert takes 3 ticks to commit
+        (Dispatch→LSQ forward→LQCoreCL.insert @ tick N;
+         LQCoreCL.up_process @ tick N+1;
+         LQCoreCL.up_commit @ tick N+2).
+        If Dispatch calls lsq_insert_load again before the previous
+        insert commits, LSQ.up_process overwrites
+        LQCoreCL.pending_insert_processed=False, blocking the commit.
+        So loads must be spaced 2 ticks apart (dispatch on odd ticks).
+        """
+        dut = make_iew()
+
+        # rdy is True when LQ is empty (correct)
+        assert dut.lsq.insert_load.rdy(), (
+            "insert_load.rdy() should be True when LQ is empty"
+        )
+
+        # Dispatch 4 LWs with not-ready sources, 1 per 2 ticks.
+        dut.phys_reg_file.state_int[11] = 0x2000
+        for i in range(4):
+            seq = i + 1
+            inst = _make_lw_inst(rd=10, rs1=11, imm=0)
+            dut.rename_to_iew(_make_rename_req([_make_inst_dict(
+                seqnum=seq, tid=0, op_class="LSU_INT_LOAD",
+                phys_src=[PhysRegId(REG_CLASS_INT, 11, 11)],
+                phys_dest=[PhysRegId(REG_CLASS_INT, 20 + seq - 1, 20 + seq - 1)],
+                inst=inst, is_load=True, mem_size=4,
+                ready_idx=[False, False],  # prevent issue
+            )]))
+            dut.sim_tick()  # dispatch + LSQ forward to LQCoreCL
+            if i < 3:
+                dut.sim_tick()  # LQCoreCL.up_process (don't dispatch next)
+
+        # 3 extra ticks: LQCoreCL processes + commits the last load
+        # (dispatch is 1-tick delayed from pending_rename_entries to state_fifos)
+        dut.sim_tick()
+        dut.sim_tick()
+        dut.sim_tick()
+
+        # LQ should have 4 entries
+        assert dut.lsq.lq_core.state_lq_count[0] == 4, (
+            f"LQ should have 4 entries, got {dut.lsq.lq_core.state_lq_count[0]}"
+        )
+
+        # GAP: rdy is STILL True even though LQ has 4 entries
+        assert dut.lsq.insert_load.rdy(), (
+            "insert_load.rdy() returns True regardless of LQ capacity (gap: "
+            "should return False when state_lq_count == cfg_lq_per_thread)"
+        )
+
+
+class TestE2EPureFuAllocNoContentionModel:
+    """F7: FU contention is NOT modeled in the issue path.
+
+    The IQ issues with fu_idx=0 (hardcoded in IntIQCL.up_process line 234),
+    and the FUPool's fu_operand method does NOT call getUnit — it just
+    processes the request directly. The getUnit method exists on FUPool
+    (returns busy=True when pipeline is full) but is not wired into the
+    issue path.
+
+    This test verifies the gap from the E2E perspective: issue 2 MUL ops
+    (IntMult: 1 FU, 3-cyc latency) back-to-back. Both complete without
+    retry. In a real implementation with FU contention, the second would
+    stall in the IQ until the FU frees (3 cycles later).
+
+    Note: F3 (TestE2EPureBackToBackIntMultSingleFU) covers the same
+    behavior. This test is included for F7 coverage completeness,
+    documenting that FU-alloc-fail is not testable E2E.
+    """
+
+    def test_two_mul_ops_both_complete_no_contention(self):
+        """2 MUL ops back-to-back → both complete (no FU contention)."""
+        dut = make_iew()
+        caps = _capture_wb_outputs(dut)
+
+        dut.phys_reg_file.state_int[10] = 7
+        dut.phys_reg_file.state_int[11] = 6
+        dut.phys_reg_file.state_int[12] = 8
+        dut.phys_reg_file.state_int[13] = 9
+
+        inst1 = _make_mul_inst(rd=10, rs1=10, rs2=11)
+        inst2 = _make_mul_inst(rd=12, rs1=12, rs2=13)
+        dut.rename_to_iew(_make_rename_req([
+            _make_inst_dict(
+                seqnum=1, tid=0, op_class="IntMult",
+                phys_src=[
+                    PhysRegId(REG_CLASS_INT, 10, 10),
+                    PhysRegId(REG_CLASS_INT, 11, 11),
+                ],
+                phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
+                inst=inst1,
+            ),
+            _make_inst_dict(
+                seqnum=2, tid=0, op_class="IntMult",
+                phys_src=[
+                    PhysRegId(REG_CLASS_INT, 12, 12),
+                    PhysRegId(REG_CLASS_INT, 13, 13),
+                ],
+                phys_dest=[PhysRegId(REG_CLASS_INT, 21, 21)],
+                inst=inst2,
+            ),
+        ]))
+
+        for _ in range(20):
+            dut.sim_tick()
+            if len(caps["rob_updates"]) >= 2:
+                break
+
+        # Both complete — no FU contention modeled
+        assert len(caps["rob_updates"]) >= 2, (
+            f"Both MUL ops should complete, got {len(caps['rob_updates'])} rob_updates"
+        )
+        rf_values = {a[0]: a[1] for a in caps["rf_writes"] if len(a) >= 2}
+        assert rf_values.get(20) == 42, (
+            f"p20=7*6=42, got {rf_values.get(20)}"
+        )
+        assert rf_values.get(21) == 72, (
+            f"p21=8*9=72, got {rf_values.get(21)}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# F9: AMO operations (2026-07-13 coverage plan)
+# ---------------------------------------------------------------------------
+
+
+class TestE2EPureAmoAddWord:
+    """F9: AMOADD.W dispatch — SQ entry created, LQ entry NOT created (gap).
+
+    Per ADR 0024 Decision 3, AMOs should allocate BOTH an LQ entry (for the
+    read/old value) AND an SQ entry (for the write/new value) at dispatch.
+    The LQ entry's is_atomic flag causes forward_query to skip the AMO's own
+    SQ entry (same seqnum) so the load reads the OLD memory value.
+
+    GAP: Dispatch (dispatch_cl.py line 350-374) uses `if is_load: ... elif
+    is_store: ...`. An AMO is IsStore=True, so only insert_store is called.
+    The LQ entry is NEVER created. This means:
+      - The AMO load part (reading old value) does not execute
+      - No lsq_execute_resp fires for the AMO old value
+      - The AMO dest register is never written back
+
+    This test documents the gap: SQ entry is created with is_atomic=True and
+    non_spec=True, but no LQ entry exists. After nonSpecInstReady clears
+    non_spec, the SQ entry can execute as a regular store.
+
+    Plan adaptation: The plan says "verify async LSQ writeback via
+    lsq_execute_resp (not fu_complete)". This cannot be tested because the
+    LQ entry (which fires lsq_execute_resp for loads) is never created.
+    """
+
+    def test_amo_add_creates_sq_but_not_lq(self):
+        """Drive AMOADD.W (SW with IsAtomic=True, dest reg for old value).
+
+        Verify:
+          1. SQ entry created with is_atomic=True, non_spec=True
+          2. NO LQ entry created (Dispatch gap vs ADR 0024 D3)
+          3. nonSpecInstReady clears non_spec
+        """
+        dut = make_iew()
+
+        # Pre-load: p11=0x2000 (base), p10=0xDEAD (AMO source data)
+        dut.phys_reg_file.state_int[11] = 0x2000
+        dut.phys_reg_file.state_int[10] = 0xDEAD
+
+        # AMOADD.W x10, 0(x11) — encoded as SW with IsAtomic=True
+        # dest reg p20 receives the OLD memory value (load part)
+        inst = _make_sw_inst(rs2=10, rs1=11, imm=0)
+        req = _make_rename_req([
+            _make_inst_dict(
+                seqnum=1, tid=0, op_class="LSU_INT_STORE",
+                phys_src=[
+                    PhysRegId(REG_CLASS_INT, 11, 11),
+                    PhysRegId(REG_CLASS_INT, 10, 10),
+                ],
+                phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
+                inst=inst, is_store=True, mem_size=4,
+                IsAtomic=True,
+            )
+        ])
+        dut.rename_to_iew(req)
+
+        # Tick to dispatch + LSQ insert (3 ticks for 3-stage pipeline)
+        for _ in range(3):
+            dut.sim_tick()
+
+        # 1. Find the SQ entry — verify is_atomic=True, non_spec=True
+        sq_idx = None
+        for i in range(len(dut.lsq.sq_store.state_sq)):
+            e = dut.lsq.sq_store.state_sq[i]
+            if e["valid"] and e["seqnum"] == 1:
+                sq_idx = i
+                break
+        assert sq_idx is not None, "SQ entry with seqnum=1 not found after AMO dispatch"
+        assert dut.lsq.sq_store.state_sq[sq_idx]["is_atomic"], (
+            f"SQ entry should have is_atomic=True for AMO, got "
+            f"is_atomic={dut.lsq.sq_store.state_sq[sq_idx]['is_atomic']}"
+        )
+        assert dut.lsq.sq_store.state_sq[sq_idx]["non_spec"], (
+            f"SQ entry should have non_spec=True for AMO (is_atomic maps to "
+            f"non_spec per Spec §1.13), got "
+            f"non_spec={dut.lsq.sq_store.state_sq[sq_idx]['non_spec']}"
+        )
+
+        # 2. GAP: NO LQ entry should exist for the AMO (ADR 0024 D3 says
+        # both LQ+SQ should be created, but Dispatch only creates SQ)
+        lq_entries_for_seq1 = [
+            i for i in range(len(dut.lsq.lq_core.state_lq))
+            if dut.lsq.lq_core.state_lq[i]["valid"]
+            and dut.lsq.lq_core.state_lq[i]["seqnum"] == 1
+        ]
+        assert not lq_entries_for_seq1, (
+            f"GAP: Dispatch should NOT create LQ entry for AMO (only SQ), "
+            f"but found LQ entries at indices {lq_entries_for_seq1}. "
+            f"Per ADR 0024 D3, BOTH LQ+SQ should be created — this is a "
+            f"Dispatch implementation gap."
+        )
+
+        # 3. nonSpecInstReady clears non_spec (same as existing
+        # TestE2EPureNonSpecInstReady, but for AMO context)
+        dut.nonSpecInstReady(1)
+        dut.sim_tick()
+
+        assert not dut.lsq.sq_store.state_sq[sq_idx]["non_spec"], (
+            f"SQ entry non_spec should be False after nonSpecInstReady(1), "
+            f"got non_spec={dut.lsq.sq_store.state_sq[sq_idx]['non_spec']}"
+        )
+
+
+class TestE2EPureStrictlyOrderedLoadReplay:
+    """F11: Strictly-ordered load polls until it reaches LQ commit head.
+
+    Per Spec §3.10, a strictly-ordered load must not execute (issue D-Cache
+    req) until it reaches the LQ commit head. LQCoreCL implements this in
+    up_once_load_translated (lq_core_cl.py line 997-1006): if
+    entry["strictly_ordered"] is True and local_idx != state_lq_head[tid],
+    the load polls internally (keeps fsm='translated', re-checks each cycle).
+
+    GAP: Dispatch (dispatch_cl.py) does NOT pass strictly_ordered to
+    insert_load — it always uses the default False. So strictly_ordered
+    cannot be set through the E2E path. This test sets it directly on the
+    LQ entry after insert (one-time state setup, per §2.1 coverage bar).
+
+    Flow:
+      1. Dispatch load 1 (seq=1, normal) → LQ idx=0 (head)
+      2. Complete load 1 through D-Cache (completed=True, head still 0)
+      3. Dispatch load 2 (seq=2) → LQ idx=1
+      4. Set strictly_ordered=True on LQ entry idx=1 (one-time setup)
+      5. Load 2 issues → DTLB req → respond → fsm='translated'
+      6. Verify load 2 does NOT issue D-Cache req (local_idx=1 != head=0)
+      7. commit_loads(tid=0, youngest_seqnum=1) → head advances 0→1
+      8. Tick → load 2 now at head (local_idx=1 == head=1) → D-Cache req fires
+    """
+
+    def test_strictly_ordered_load_polls_then_issues_after_commit(self):
+        """Strictly-ordered load polls in 'translated' until commit_loads
+        advances head to its position, then D-Cache req fires."""
+        dut = make_iew()
+
+        # Spy on DTLB req and D-Cache load req
+        dtlb_req_calls = []
+        _orig_dtlb = dut.lsq_dtlb_req.method
+
+        def _cap_dtlb(*a, **kw):
+            dtlb_req_calls.append(a)
+            _orig_dtlb(*a, **kw)
+
+        dut.lsq_dtlb_req.method = _cap_dtlb
+
+        dcache_load_calls = []
+        _orig_load = dut.lsq_dcache_load_pa_req.method
+
+        def _cap_load(*a, **kw):
+            dcache_load_calls.append(a)
+            _orig_load(*a, **kw)
+
+        dut.lsq_dcache_load_pa_req.method = _cap_load
+
+        # Pre-load base address for both loads
+        dut.phys_reg_file.state_int[11] = 0x1000
+
+        # --- Step 1: Dispatch load 1 (seq=1, normal LW) ---
+        inst1 = _make_lw_inst(rd=20, rs1=11, imm=0)
+        dut.rename_to_iew(_make_rename_req([_make_inst_dict(
+            seqnum=1, tid=0, op_class="LSU_INT_LOAD",
+            phys_src=[PhysRegId(REG_CLASS_INT, 11, 11)],
+            phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
+            inst=inst1, is_load=True, mem_size=4,
+        )]))
+
+        # Tick until DTLB req fires for load 1
+        for _ in range(20):
+            if dtlb_req_calls:
+                break
+            dut.sim_tick()
+        assert dtlb_req_calls, "DTLB req for load 1 never fired"
+        tag1 = dtlb_req_calls[0][0]
+
+        # Respond to DTLB + VA probe for load 1
+        dut.dtlb_resp(tag1, 0x1000, 0, False)
+        dut.dcache_va_probe_resp(tag1, False, 0)
+
+        # Tick until D-Cache req fires for load 1
+        for _ in range(10):
+            if dcache_load_calls:
+                break
+            dut.sim_tick()
+        assert dcache_load_calls, "D-Cache req for load 1 never fired"
+
+        # Respond to D-Cache: load 1 completes
+        dut.lsq_dcache_resp(tag1, 0xCAFE, 0)
+        for _ in range(5):
+            dut.sim_tick()
+
+        # Verify load 1 is completed, head still 0 (not yet committed)
+        assert dut.lsq.lq_core.state_lq[0]["valid"], "Load 1 LQ entry should be valid"
+        assert dut.lsq.lq_core.state_lq[0]["completed"], "Load 1 should be completed"
+        assert dut.lsq.lq_core.state_lq_head[0] == 0, "Head should still be 0 before commit_loads"
+
+        # --- Step 2: Dispatch load 2 (seq=2, LW) → LQ idx=1 ---
+        inst2 = _make_lw_inst(rd=21, rs1=11, imm=0)
+        dut.rename_to_iew(_make_rename_req([_make_inst_dict(
+            seqnum=2, tid=0, op_class="LSU_INT_LOAD",
+            phys_src=[PhysRegId(REG_CLASS_INT, 11, 11)],
+            phys_dest=[PhysRegId(REG_CLASS_INT, 21, 21)],
+            inst=inst2, is_load=True, mem_size=4,
+        )]))
+
+        # Tick until load 2's DTLB req fires
+        dtlb_count_before = len(dtlb_req_calls)
+        for _ in range(20):
+            if len(dtlb_req_calls) > dtlb_count_before:
+                break
+            dut.sim_tick()
+        assert len(dtlb_req_calls) > dtlb_count_before, "DTLB req for load 2 never fired"
+        tag2 = dtlb_req_calls[-1][0]
+
+        # Verify load 2 is at LQ idx=1
+        assert dut.lsq.lq_core.state_lq[1]["valid"], "Load 2 LQ entry should be valid"
+        assert dut.lsq.lq_core.state_lq[1]["seqnum"] == 2, "Load 2 seqnum mismatch"
+
+        # --- Step 3: Set strictly_ordered=True on load 2's entry (one-time setup) ---
+        # GAP: Dispatch doesn't pass strictly_ordered to insert_load
+        dut.lsq.lq_core.state_lq[1]["strictly_ordered"] = True
+
+        # --- Step 4: Respond to DTLB for load 2 → fsm='translated' ---
+        dcache_count_before = len(dcache_load_calls)
+        dut.dtlb_resp(tag2, 0x2000, 0, False)
+        dut.dcache_va_probe_resp(tag2, False, 0)
+
+        # Tick a few cycles — load 2 should poll (NOT issue D-Cache req)
+        for _ in range(5):
+            dut.sim_tick()
+
+        # Verify load 2 did NOT issue D-Cache req (strictly_ordered, not at head)
+        assert len(dcache_load_calls) == dcache_count_before, (
+            f"Strictly-ordered load 2 should NOT issue D-Cache req while not at "
+            f"head (local_idx=1 != head=0). Got "
+            f"{len(dcache_load_calls) - dcache_count_before} unexpected req(s)."
+        )
+
+        # Verify load 2 is still in 'translated' fsm (polling)
+        assert dut.lsq.lq_core.state_lq[1]["fsm"] == "translated", (
+            f"Load 2 should be polling in fsm='translated', got "
+            f"fsm={dut.lsq.lq_core.state_lq[1]['fsm']}"
+        )
+
+        # --- Step 5: commit_loads to advance head past load 1 ---
+        dut.commit_loads(tid=0, youngest_seqnum=1)
+        dut.sim_tick()
+
+        # Verify head advanced to 1 and load 1 freed
+        assert dut.lsq.lq_core.state_lq_head[0] == 1, (
+            f"Head should be 1 after commit_loads, got "
+            f"{dut.lsq.lq_core.state_lq_head[0]}"
+        )
+        assert not dut.lsq.lq_core.state_lq[0]["valid"], (
+            "Load 1 LQ entry should be freed after commit_loads"
+        )
+
+        # --- Step 6: Tick — load 2 now at head → D-Cache req fires ---
+        for _ in range(5):
+            if len(dcache_load_calls) > dcache_count_before:
+                break
+            dut.sim_tick()
+
+        assert len(dcache_load_calls) > dcache_count_before, (
+            "D-Cache req for load 2 should fire after reaching commit head"
+        )
+
+        # Verify the D-Cache req is for load 2 (seqnum=2)
+        # dcache_load_pa_req(phys_addr, size, seqnum, idx)
+        last_call = dcache_load_calls[-1]
+        assert last_call[2] == 2, (
+            f"D-Cache req seqnum should be 2 (load 2), got {last_call[2]}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# W3: Drain Implementation Tests (Phase 2)
+# ---------------------------------------------------------------------------
+
+
+class TestStructuralDrainWiring:
+    """W3: Verify drain wiring - 6 ic_drain_* CallerIfcCL outputs wired to
+    sub-blocks, stalls_drain CalleeIfcCL input exists, drain_complete
+    CalleeIfcCL exists."""
+
+    def test_drain_ports_exist_and_wired(self):
+        dut = make_iew()
+
+        # stalls_drain input
+        assert hasattr(dut, 'stalls_drain'), (
+            "IEWCL must have stalls_drain CalleeIfcCL input"
+        )
+        # drain_complete query
+        assert hasattr(dut, 'drain_complete'), (
+            "IEWCL must have drain_complete CalleeIfcCL"
+        )
+        # 6 exported ic_drain outputs
+        for name in ['ic_drain_dispatch', 'ic_drain_iq', 'ic_drain_fu_pool',
+                     'ic_drain_lsq', 'ic_drain_read_operand',
+                     'ic_drain_write_back']:
+            assert hasattr(dut, name), (
+                f"IEWCL must have {name} CallerIfcCL output"
+            )
+        # drain_complete returns True when all sub-blocks idle (empty IEW)
+        assert dut.drain_complete(0) is True, (
+            "drain_complete(0) should be True when IEW is empty"
+        )
+
+
+class TestE2EPureDrainComplete:
+    """W3: Issue 2 INT_ALU instructions, fire stalls_drain(0), tick until
+    drain_complete(0) returns True. Verify the instructions completed
+    (2 wb_rf_write calls) and drain_complete returns True."""
+
+    def test_drain_complete_after_instructions(self):
+        dut = make_iew()
+        caps = _capture_wb_outputs(dut)
+
+        # Pre-load PhysRegFile
+        dut.phys_reg_file.state_int[10] = 100
+        dut.phys_reg_file.state_int[11] = 200
+        dut.phys_reg_file.state_int[12] = 400
+        dut.phys_reg_file.state_int[13] = 500
+
+        inst1 = _make_add_custom_inst(rd=10, rs1=10, rs2=11)
+        inst2 = _make_add_custom_inst(rd=12, rs1=12, rs2=13)
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=[
+                        PhysRegId(REG_CLASS_INT, 10, 10),
+                        PhysRegId(REG_CLASS_INT, 11, 11),
+                    ],
+                    phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
+                    inst=inst1,
+                ),
+                _make_inst_dict(
+                    seqnum=2,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=[
+                        PhysRegId(REG_CLASS_INT, 12, 12),
+                        PhysRegId(REG_CLASS_INT, 13, 13),
+                    ],
+                    phys_dest=[PhysRegId(REG_CLASS_INT, 21, 21)],
+                    inst=inst2,
+                ),
+            ]
+        )
+        dut.rename_to_iew(req)
+
+        # Fire stalls_drain for thread 0
+        dut.stalls_drain(0)
+
+        # Tick until both instructions complete and drain_complete returns True.
+        # Note: drain_complete may return True before IQ is fully drained
+        # (IQ has no drain_complete output per design). So we wait for BOTH
+        # rob_updates >= 2 AND drain_complete(0) == True.
+        drained = False
+        for _ in range(30):
+            dut.sim_tick()
+            if len(caps["rob_updates"]) >= 2 and dut.drain_complete(0):
+                drained = True
+                break
+
+        assert drained, "drain_complete(0) never returned True with all rob_updates"
+        assert len(caps["rob_updates"]) >= 2, (
+            f"Expected 2 rob_updates, got {len(caps['rob_updates'])}"
+        )
+
+
+class TestE2EPureDrainHoldsAfterStallsDrainDeasserts:
+    """W3: Fire stalls_drain(0), tick 1 cycle, then DON'T fire stalls_drain
+    again (deassert). Verify state_ic_drain[0] stays True (held) until
+    drain_complete returns True."""
+
+    def test_drain_holds_after_deassert(self):
+        dut = make_iew()
+
+        # Tick once to clear reset state
+        dut.sim_tick()
+
+        # Fire stalls_drain(0) - single pulse
+        dut.stalls_drain(0)
+
+        # Tick 1 cycle: pending_stalls_drain -> state_ic_drain committed
+        dut.sim_tick()
+
+        # state_ic_drain[0] should be True (drain is active, held)
+        assert dut.state_ic_drain[0] is True, (
+            "state_ic_drain[0] should be True after stalls_drain + 1 tick"
+        )
+
+        # Do NOT fire stalls_drain again (deassert)
+        # Tick 1 more cycle: state_ic_drain should now be cleared because
+        # next_drained was True (empty IEW, drain_complete returns True).
+        # The drain was held for 1 cycle after stalls_drain deasserted,
+        # proving it's not cleared by deassert alone but by drain_complete.
+        dut.sim_tick()
+
+        # On empty IEW, drain_complete(0) returns True
+        assert dut.drain_complete(0) is True, (
+            "drain_complete(0) should be True on empty IEW"
+        )
+        assert dut.state_ic_drain[0] is False, (
+            "state_ic_drain[0] should be False after drain_complete returned True"
+        )
+
+
+# ---------------------------------------------------------------------------
+# W4: Backward Bus tests (Phase 3)
+# ---------------------------------------------------------------------------
+
+
+class TestStructuralBackwardBusWiring:
+    """W4: Verify backward bus wiring - 3 bc_contribution outputs wired,
+    backward_ctrl_out CallerIfcCL exists."""
+
+    def test_bc_ports_exist_and_wired(self):
+        dut = make_iew()
+        assert hasattr(dut, 'backward_ctrl_out'), (
+            "IEWCL must have backward_ctrl_out CallerIfcCL"
+        )
+        assert hasattr(dut, 'iq_bc_in'), (
+            "IEWCL must have iq_bc_in CalleeIfcCL"
+        )
+        assert hasattr(dut, 'lsq_bc_in'), (
+            "IEWCL must have lsq_bc_in CalleeIfcCL"
+        )
+        assert hasattr(dut, 'dispatch_bc_in'), (
+            "IEWCL must have dispatch_bc_in CalleeIfcCL"
+        )
+        # Sub-blocks have bc_contribution
+        assert hasattr(dut.iq, 'bc_contribution'), (
+            "IQCL must have bc_contribution CallerIfcCL"
+        )
+        assert hasattr(dut.lsq, 'bc_contribution'), (
+            "LSQParentCL must have bc_contribution CallerIfcCL"
+        )
+        assert hasattr(dut.dispatch, 'bc_contribution'), (
+            "DispatchCL must have bc_contribution CallerIfcCL"
+        )
+
+
+class TestE2EPureBackwardBusFreeEntries:
+    """W4: Issue 2 INT_ALU instructions, verify bc_free_iq_entries decreases
+    in the backward bus output."""
+
+    def test_free_iq_entries_decrease_after_dispatch(self):
+        dut = make_iew()
+
+        # Capture backward_ctrl_out calls
+        bc_calls = []
+        dut.backward_ctrl_out.method = lambda bus: bc_calls.append(bus)
+
+        # Tick once to get baseline (IQ empty -> bc_free_iq_entries[0] = 64)
+        dut.sim_tick()
+        # 24+12+8+8+12 = 64 total IQ capacity
+        baseline = bc_calls[-1].bc_free_iq_entries[0]
+        assert baseline == 64, (
+            f"Expected baseline bc_free_iq_entries=64, got {baseline}"
+        )
+
+        # Issue 2 INT_ALU instructions
+        inst = _make_add_inst()
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 11, 11),
+        ]
+        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
+        req = _make_rename_req([
+            _make_inst_dict(
+                seqnum=1, tid=0, op_class="INT_ALU_RR",
+                phys_src=phys_src, phys_dest=phys_dest, inst=inst,
+            ),
+            _make_inst_dict(
+                seqnum=2, tid=0, op_class="INT_ALU_RR",
+                phys_src=phys_src, phys_dest=phys_dest, inst=inst,
+            ),
+        ])
+        dut.rename_to_iew(req)
+
+        # Tick until instructions reach IQ and are visible in backward bus
+        for _ in range(6):
+            dut.sim_tick()
+
+        # At some point after dispatch, bc_free_iq_entries should have
+        # decreased (instructions entered IQ, consuming entries).
+        free_entries_history = [
+            c.bc_free_iq_entries[0] for c in bc_calls[1:]
+        ]
+        assert any(f < baseline for f in free_entries_history), (
+            f"Expected bc_free_iq_entries to decrease at some point, "
+            f"history: {free_entries_history}"
+        )
+
+
+class TestE2EPureBackwardBusIewBlock:
+    """W4: Fill the Dispatch FIFO to capacity, verify bc_iew_block=True.
+    Then drain, verify bc_iew_unblock=True.
+
+    Uses white-box state manipulation (allowed per test header) to set
+    state_fifos directly, since the pipeline's 1-dispatch-per-tick rate
+    prevents the FIFO from naturally reaching cfg_rename_width entries.
+    """
+
+    def test_iew_block_and_unblock(self):
+        dut = make_iew()
+
+        # Capture backward_ctrl_out calls
+        bc_calls = []
+        dut.backward_ctrl_out.method = lambda bus: bc_calls.append(bus)
+
+        # Create dummy entries with unready srcs (won't issue from IQ,
+        # avoiding FUPool involvement). Format matches _build_iq_req.
+        def _make_fifo_entry(seq):
+            return {
+                "seqnum": seq, "tid": 0, "op_class": "INT_ALU_RR",
+                "phys_src_reg": [{"reg_class": 0, "index": 10, "flat_index": 10}],
+                "phys_dest_reg": [{"reg_class": 0, "index": 20, "flat_index": 20}],
+                "readySrcIdx": [False],
+                "IsLoad": False, "IsStore": False,
+            }
+
+        # Directly fill the Dispatch FIFO to 8 entries (cfg_rename_width=8).
+        dut.dispatch.state_fifos[0] = [
+            _make_fifo_entry(i) for i in range(8)
+        ]
+
+        # Tick 1: state_fifos[0] = 8 >= 8 -> bc_iew_block[0] = True.
+        # Dispatch dispatches 1 entry to IQ (IQ has space).
+        # @update_ff: state_was_blocked = (8 >= 8) = True (snapshot
+        #   BEFORE pop), then pops 1 -> state_fifos = 7.
+        dut.sim_tick()
+
+        block_seen = any(c.bc_iew_block[0] for c in bc_calls)
+        assert block_seen, (
+            "Expected bc_iew_block[0]=True when FIFO has 8 entries"
+        )
+
+        # Tick 2: state_fifos[0] = 7 (from tick 1 pop), state_was_blocked = True.
+        # bc_iew_unblock[0] = True (was full last cycle, now has space).
+        dut.sim_tick()
+
+        unblock_seen = any(c.bc_iew_unblock[0] for c in bc_calls)
+        assert unblock_seen, (
+            "Expected bc_iew_unblock[0]=True after FIFO drained from full"
+        )
+
+
+

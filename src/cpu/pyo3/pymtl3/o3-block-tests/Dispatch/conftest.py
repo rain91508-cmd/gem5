@@ -34,6 +34,8 @@ def make_dispatch(**kwargs):
     defaults.update(kwargs)
     dut = DispatchCL(**defaults)
     dut.apply(DefaultPassGroup())
+    # W4: bc_contribution fires every cycle - mock before sim_reset.
+    dut.bc_contribution.method = lambda *a, **kw: None
     dut.sim_reset()
     # Mock CallerIfcCL outputs.
     # DISPATCH-5-6-7: iq_dispatch and lsq_insert_load/store are now

@@ -52,6 +52,8 @@ def make_iq(**kwargs):
     defaults.update(kwargs)
     dut = IQCL(**defaults)
     dut.apply(DefaultPassGroup())
+    # W4: bc_contribution fires every cycle - mock before sim_reset.
+    dut.bc_contribution.method = lambda *a, **kw: None
     dut.sim_reset()
     # Mock all 5 cluster iq_issue CallerIfcCL outputs.
     for name in ("iq_issue_int", "iq_issue_float", "iq_issue_branch",

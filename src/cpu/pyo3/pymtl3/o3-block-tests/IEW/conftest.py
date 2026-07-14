@@ -51,6 +51,12 @@ def make_iew(**kwargs):
 
     dut = IEWCL(**kwargs)
     dut.apply(DefaultPassGroup())
+
+    # W4: backward_ctrl_out is an exported CallerIfcCL that fires every
+    # cycle (no guard) with the merged backward bus. Must mock BEFORE
+    # sim_reset() because up_aggregate_bc fires during reset.
+    dut.backward_ctrl_out.method = lambda *a, **kw: None
+
     dut.sim_reset()
 
     # Mock exported CallerIfcCL outputs (no-op) so sub-component
@@ -62,7 +68,7 @@ def make_iew(**kwargs):
     dut.wb_sb_setReg.method = lambda *a, **kw: None
     dut.wb_rob_update.method = lambda *a, **kw: None
     # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL was REMOVED from
-    # WriteBackCL — IEWCL intercepts mispredicts via the G5
+    # WriteBackCL - IEWCL intercepts mispredicts via the G5
     # cfg_wb_mispredict_handler callable (set in IEWCL.construct). No stub
     # needed (port no longer exists on WriteBack).
     dut.wb_fault.method = lambda *a, **kw: None
@@ -70,7 +76,7 @@ def make_iew(**kwargs):
     dut.iew_to_commit.method = lambda *a, **kw: None
 
     # FUPool CallerIfcCL output (fu_complete is wired to WriteBack internally;
-    # fu_or_lsq_done_idx is not wired by IEWCL — mock to avoid NoneType call)
+    # fu_or_lsq_done_idx is not wired by IEWCL - mock to avoid NoneType call)
     dut.fu_pool.fu_or_lsq_done_idx.method = lambda *a, **kw: None
 
     # LSQ CallerIfcCL outputs (not exported by IEWCL but exist on LSQ)
@@ -91,6 +97,6 @@ def make_iew(**kwargs):
     dut.lsq_dtlb_req.method = lambda *a, **kw: None
     dut.lsq_dcache_va_probe_req.method = lambda *a, **kw: None
     dut.lsq_dcache_va_probe_pa.method = lambda *a, **kw: None
-    # lsq_execute_resp is internal (LSQ //= WriteBack) — do NOT mock.
+    # lsq_execute_resp is internal (LSQ //= WriteBack) - do NOT mock.
 
     return dut

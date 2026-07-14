@@ -23,6 +23,8 @@ def make_lsq_parent(**kwargs):
     defaults.update(kwargs)
     dut = LSQParentCL(**defaults)
     dut.apply(DefaultPassGroup())
+    # W4: bc_contribution fires every cycle - mock before sim_reset.
+    dut.bc_contribution.method = lambda *a, **kw: None
     dut.sim_reset()
     # C8: Default no-op mocks for external CallerIfcCLs that are not yet
     # wired to the parent's external ports. These are sub-block outputs

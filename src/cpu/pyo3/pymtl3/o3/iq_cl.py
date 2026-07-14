@@ -25,6 +25,7 @@ from .branch_iq_cl import BranchIQCL
 from .vector_iq_cl import VectorIQCL
 from .mem_iq_cl import MemIQCL
 from .params import O3Params as P
+from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 
 
 class IQCL(Component):
@@ -39,6 +40,12 @@ class IQCL(Component):
         cfg_iq_size_mem=P.IQSize_Mem,
         cfg_max_threads=P.MaxThreads,
     ):
+        s.cfg_max_threads = cfg_max_threads
+        s.cfg_iq_size_int = cfg_iq_size_int
+        s.cfg_iq_size_float = cfg_iq_size_float
+        s.cfg_iq_size_branch = cfg_iq_size_branch
+        s.cfg_iq_size_vector = cfg_iq_size_vector
+        s.cfg_iq_size_mem = cfg_iq_size_mem
         # -------------------------------------------------------------------
         # 5 cluster IQ sub-components
         # -------------------------------------------------------------------
@@ -157,3 +164,114 @@ class IQCL(Component):
             ("iq_issue_mem", s.mem_iq),
         ]:
             setattr(s, name, cluster_iq.iq_issue)
+
+        # -------------------------------------------------------------------
+        # Layer 1: ic_drain CalleeIfcCL (Spec §1.6, §3.1)
+        # IEW Control broadcasts per-thread drain request. Stored at IQCL
+        # parent level. Actual issue gating in sub-clusters is NOT required
+        # for this phase - just store the drain state.
+        # -------------------------------------------------------------------
+        s.pending_ic_drain_valid = [False] * s.cfg_max_threads
+        s.pending_ic_drain_flag = [False] * s.cfg_max_threads
+        s.state_ic_drain = [False] * s.cfg_max_threads
+
+        def _ic_drain_method():
+            def method(tid, drain_flag):
+                if 0 <= tid < s.cfg_max_threads:
+                    s.pending_ic_drain_valid[tid] = True
+                    s.pending_ic_drain_flag[tid] = bool(drain_flag)
+            return method
+
+        s.ic_drain = CalleeIfcCL(
+            method=_ic_drain_method(), rdy=lambda: True,
+        )
+
+        # -------------------------------------------------------------------
+        # @update_ff: commit pending_ic_drain -> state_ic_drain
+        # R17: if s.reset: at TOP LEVEL for checker visibility.
+        # -------------------------------------------------------------------
+        @update_ff
+        def up_commit_drain():
+            if s.reset:
+                s.pending_ic_drain_valid = [False] * s.cfg_max_threads
+                s.pending_ic_drain_flag = [False] * s.cfg_max_threads
+                s.state_ic_drain = [False] * s.cfg_max_threads
+            else:
+                for tid in range(s.cfg_max_threads):
+                    if s.pending_ic_drain_valid[tid]:
+                        s.state_ic_drain[tid] = s.pending_ic_drain_flag[tid]
+                        s.pending_ic_drain_valid[tid] = False
+
+        s.up_commit_drain = up_commit_drain
+
+        # -------------------------------------------------------------------
+        # Phase 3 (W4): Backward bus contribution.
+        # Fires every cycle with IQ's contribution to the backward bus:
+        #   bc_free_iq_entries[tid] - total free entries across all 5 clusters
+        #   bc_used_iq[tid]         - True if any cluster has any valid entry
+        # IQ clusters are NOT per-thread partitioned (flat state_entries),
+        # so the aggregate free count is assigned to tid=0.
+        # -------------------------------------------------------------------
+        s.bc_contribution = CallerIfcCL(Type=BackwardCtrlBus)
+
+        # R32: local helper wrapping external @dataclass constructor.
+        # cl_check: const_func
+        def _make_backward_bus():
+            return BackwardCtrlBus()
+
+        @update_once
+        def up_bc_contribute():
+            total_free = 0
+            any_used = False
+            # IntIQ
+            used = 0
+            for ei in range(s.cfg_iq_size_int):
+                if s.int_iq.state_entries[ei]["valid"]:
+                    used += 1
+            total_free += s.cfg_iq_size_int - used
+            if used > 0:
+                any_used = True
+            # FloatIQ
+            used = 0
+            for ei in range(s.cfg_iq_size_float):
+                if s.float_iq.state_entries[ei]["valid"]:
+                    used += 1
+            total_free += s.cfg_iq_size_float - used
+            if used > 0:
+                any_used = True
+            # BranchIQ
+            used = 0
+            for ei in range(s.cfg_iq_size_branch):
+                if s.branch_iq.state_entries[ei]["valid"]:
+                    used += 1
+            total_free += s.cfg_iq_size_branch - used
+            if used > 0:
+                any_used = True
+            # VectorIQ
+            used = 0
+            for ei in range(s.cfg_iq_size_vector):
+                if s.vector_iq.state_entries[ei]["valid"]:
+                    used += 1
+            total_free += s.cfg_iq_size_vector - used
+            if used > 0:
+                any_used = True
+            # MemIQ
+            used = 0
+            for ei in range(s.cfg_iq_size_mem):
+                if s.mem_iq.state_entries[ei]["valid"]:
+                    used += 1
+            total_free += s.cfg_iq_size_mem - used
+            if used > 0:
+                any_used = True
+            bus = _make_backward_bus()
+            # Build lists of cfg_max_threads size (BackwardCtrlBus defaults
+            # to P.MaxThreads which may be smaller than cfg_max_threads).
+            free_list = [0] * s.cfg_max_threads
+            free_list[0] = total_free
+            used_list = [False] * s.cfg_max_threads
+            used_list[0] = any_used
+            bus.bc_free_iq_entries = free_list
+            bus.bc_used_iq = used_list
+            s.bc_contribution(bus)
+
+        s.up_bc_contribute = up_bc_contribute
