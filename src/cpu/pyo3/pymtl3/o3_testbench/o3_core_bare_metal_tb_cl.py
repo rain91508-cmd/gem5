@@ -44,8 +44,8 @@ class O3CoreBareMetalTbCL(Component):
         s,
         exit_addr,
         max_threads=1,
-        mem_latency=1,
-        tlb_latency=1,
+        mem_latency=0,
+        tlb_latency=0,
         cacheline_size=64,
         max_cycles=1_000_000,
     ):
@@ -66,6 +66,9 @@ class O3CoreBareMetalTbCL(Component):
         # ------------------------------------------------------------------
         s.pages = {}
 
+        # Loaded address ranges from ELF PT_LOAD segments (for fetch fault)
+        s.loaded_ranges = []  # list of (start_addr, end_addr) tuples
+
         # ------------------------------------------------------------------
         # Halt/exit state
         # ------------------------------------------------------------------
@@ -81,22 +84,31 @@ class O3CoreBareMetalTbCL(Component):
         # @update_once block fires s.core.dtlb_resp (CalleeIfcCL) with
         # paddr=vaddr, fault=0, miss=False.
         s._tlb_pending = []  # list of (tag, vaddr, tid, is_load)
+        s._tlb_resp_fifo = []  # list of [(tag, paddr, fault, miss), countdown]
 
         def _dtlb_req_method(tag, vaddr, tid, is_load):
             s._tlb_pending.append((tag, vaddr, tid, is_load))
 
-        # Wire: replace CallerIfcCL method (set after apply in conftest).
-        # Store the method here for conftest to pick up, OR set directly
-        # (O3Core's lsq_dtlb_req is aliased from IEW -> LSQ, which is a
-        # CallerIfcCL with method=None until we set it).
         s._dtlb_req_method = _dtlb_req_method
 
         @update_once
         def up_tlb_resp():
-            # Fire dtlb_resp for each pending request (identity: paddr=vaddr)
+            # Build responses from pending requests
             for tag, vaddr, tid, is_load in s._tlb_pending:
-                s.core.dtlb_resp(tag, vaddr, 0, False)  # paddr=vaddr, fault=0, miss=False
+                resp_args = (tag, vaddr, 0, False)  # paddr=vaddr, fault=0, miss=False
+                if s._cfg_tlb_latency == 0:
+                    s.core.dtlb_resp(*resp_args)
+                else:
+                    s._tlb_resp_fifo.append([resp_args, s._cfg_tlb_latency])
             s._tlb_pending.clear()
+            # Fire responses whose countdown reached 0
+            remaining = []
+            for entry in s._tlb_resp_fifo:
+                if entry[1] == 0:
+                    s.core.dtlb_resp(*entry[0])
+                else:
+                    remaining.append(entry)
+            s._tlb_resp_fifo = remaining
 
         s.up_tlb_resp = up_tlb_resp
 
@@ -108,6 +120,7 @@ class O3CoreBareMetalTbCL(Component):
         # @update_once block fires s.core.icache_resp (CalleeIfcCL) with
         # an ICacheToFetchResp containing 8 bytes from memory.
         s._icache_pending = []  # list of FetchToICacheReq
+        s._icache_resp_fifo = []  # list of [ICacheToFetchResp, countdown]
 
         def _icache_req_method(req):
             s._icache_pending.append(req)
@@ -118,16 +131,31 @@ class O3CoreBareMetalTbCL(Component):
         def up_icache_resp():
             from o3.interfaces.fetch_icache_ifc import ICacheToFetchResp
             for req in s._icache_pending:
-                data = s.mem_read(req.icache_req_vaddr, size=8)
+                if s._is_addr_loaded(req.icache_req_vaddr):
+                    data = s.mem_read(req.icache_req_vaddr, size=8)
+                    fault = 0
+                else:
+                    data = 0
+                    fault = 1
                 resp = ICacheToFetchResp(
                     icache_resp_valid=True,
                     icache_resp_data=data,
                     icache_resp_txn_id=req.icache_req_txn_id,
-                    icache_resp_fault=0,
+                    icache_resp_fault=fault,
                     icache_resp_ready=True,
                 )
-                s.core.icache_resp(resp)
+                if s._cfg_mem_latency == 0:
+                    s.core.icache_resp(resp)
+                else:
+                    s._icache_resp_fifo.append([resp, s._cfg_mem_latency])
             s._icache_pending.clear()
+            remaining = []
+            for entry in s._icache_resp_fifo:
+                if entry[1] == 0:
+                    s.core.icache_resp(entry[0])
+                else:
+                    remaining.append(entry)
+            s._icache_resp_fifo = remaining
 
         s.up_icache_resp = up_icache_resp
 
@@ -143,6 +171,8 @@ class O3CoreBareMetalTbCL(Component):
         # halted is set to True. The store still gets an ack response.
         s._dcache_load_pending = []
         s._dcache_store_pending = []
+        s._dcache_load_resp_fifo = []
+        s._dcache_store_resp_fifo = []
 
         def _dcache_load_pa_req_method(req):
             s._dcache_load_pending.append(req)
@@ -164,8 +194,18 @@ class O3CoreBareMetalTbCL(Component):
                     data=data,
                     fault=0,
                 )
-                s.core.lsq_dcache_load_resp(resp)
+                if s._cfg_mem_latency == 0:
+                    s.core.lsq_dcache_load_resp(resp)
+                else:
+                    s._dcache_load_resp_fifo.append([resp, s._cfg_mem_latency])
             s._dcache_load_pending.clear()
+            remaining = []
+            for entry in s._dcache_load_resp_fifo:
+                if entry[1] == 0:
+                    s.core.lsq_dcache_load_resp(entry[0])
+                else:
+                    remaining.append(entry)
+            s._dcache_load_resp_fifo = remaining
 
         s.up_dcache_load_resp = up_dcache_load_resp
 
@@ -173,27 +213,75 @@ class O3CoreBareMetalTbCL(Component):
         def up_dcache_store_resp():
             from o3.interfaces.lsq_dcache_ifc import StoreDCacheResp
             for req in s._dcache_store_pending:
-                # Magic store exit detection
                 if req.phys_addr == s._cfg_exit_addr:
                     s.exit_code = req.data
                     s.halted = True
-                    # Suppress the store (don't write to memory)
                 else:
-                    # Normal store: write to memory
                     s.mem_write(req.phys_addr, size=req.size, data=req.data)
-                # Ack the store (even for exit - the SQ needs the ack)
                 resp = StoreDCacheResp(
                     idx=req.idx,
                     is_frag1=req.is_frag1,
                     fault=0,
                 )
-                s.core.lsq_dcache_store_resp(resp)
+                if s._cfg_mem_latency == 0:
+                    s.core.lsq_dcache_store_resp(resp)
+                else:
+                    s._dcache_store_resp_fifo.append([resp, s._cfg_mem_latency])
             s._dcache_store_pending.clear()
+            remaining = []
+            for entry in s._dcache_store_resp_fifo:
+                if entry[1] == 0:
+                    s.core.lsq_dcache_store_resp(entry[0])
+                else:
+                    remaining.append(entry)
+            s._dcache_store_resp_fifo = remaining
 
         s.up_dcache_store_resp = up_dcache_store_resp
 
         # ------------------------------------------------------------------
-        # @update_ff: reset state
+        # VA probe coordinator (fixed 2-cycle pipeline)
+        # ------------------------------------------------------------------
+        # Cycle N:   va_probe_req(tag, vaddr) arrives -> _next_va_probe_req
+        # Cycle N+1: va_probe_pa(tag, paddr) arrives -> _next_va_probe_pa
+        #            @update_ff: phase 1->2, commit pa
+        # Cycle N+2: @update_once: phase==2, fire va_probe_resp, @update_ff: phase 2->0
+        #
+        # If va_probe_pa doesn't arrive on N+1, phase still advances to 2
+        # with has_pa=False -> miss response on N+2.
+        s.state_va_probe_phase = 0  # 0=idle, 1=waiting_pa, 2=ready_resp
+        s.state_va_probe_tag = 0
+        s.state_va_probe_paddr = 0
+        s.state_va_probe_has_pa = False
+        s._next_va_probe_req = None  # (tag, vaddr) or None
+        s._next_va_probe_pa = None   # (tag, paddr) or None
+
+        def _va_probe_req_method(req):
+            s._next_va_probe_req = (req.tag, req.vaddr)
+
+        def _va_probe_pa_method(pa):
+            s._next_va_probe_pa = (pa.tag, pa.paddr)
+
+        s._va_probe_req_method = _va_probe_req_method
+        s._va_probe_pa_method = _va_probe_pa_method
+
+        @update_once
+        def up_va_probe_resp():
+            if s.state_va_probe_phase == 2:
+                from o3.interfaces.lsq_dcache_ifc import VAProbeResp
+                tag = s.state_va_probe_tag
+                if s.state_va_probe_has_pa:
+                    paddr = s.state_va_probe_paddr
+                    hit = (paddr >> 6) & 1 == 0
+                    data = s.mem_read(paddr, size=8) if hit else 0
+                else:
+                    hit = False
+                    data = 0
+                s.core.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=hit, data=data))
+
+        s.up_va_probe_resp = up_va_probe_resp
+
+        # ------------------------------------------------------------------
+        # @update_ff: reset + VA probe phase machine
         # ------------------------------------------------------------------
         @update_ff
         def up_tb():
@@ -204,6 +292,42 @@ class O3CoreBareMetalTbCL(Component):
                 s._icache_pending.clear()
                 s._dcache_load_pending.clear()
                 s._dcache_store_pending.clear()
+                s._tlb_resp_fifo.clear()
+                s._icache_resp_fifo.clear()
+                s._dcache_load_resp_fifo.clear()
+                s._dcache_store_resp_fifo.clear()
+                s.state_va_probe_phase = 0
+                s.state_va_probe_tag = 0
+                s.state_va_probe_paddr = 0
+                s.state_va_probe_has_pa = False
+                s._next_va_probe_req = None
+                s._next_va_probe_pa = None
+            else:
+                # Decrement countdowns in all response FIFOs
+                for entry in s._tlb_resp_fifo:
+                    entry[1] -= 1
+                for entry in s._icache_resp_fifo:
+                    entry[1] -= 1
+                for entry in s._dcache_load_resp_fifo:
+                    entry[1] -= 1
+                for entry in s._dcache_store_resp_fifo:
+                    entry[1] -= 1
+                # VA probe phase machine
+                if s.state_va_probe_phase == 0:
+                    if s._next_va_probe_req is not None:
+                        s.state_va_probe_tag = s._next_va_probe_req[0]
+                        s.state_va_probe_phase = 1
+                        s.state_va_probe_has_pa = False
+                        s._next_va_probe_req = None
+                elif s.state_va_probe_phase == 1:
+                    if s._next_va_probe_pa is not None:
+                        s.state_va_probe_paddr = s._next_va_probe_pa[1]
+                        s.state_va_probe_has_pa = True
+                        s._next_va_probe_pa = None
+                    s.state_va_probe_phase = 2
+                elif s.state_va_probe_phase == 2:
+                    s.state_va_probe_phase = 0
+                    s.state_va_probe_has_pa = False
 
         s.up_tb = up_tb
 
@@ -253,8 +377,12 @@ class O3CoreBareMetalTbCL(Component):
         """Load an ELF PT_LOAD segment into memory.
 
         Writes `data` bytes at `vaddr`. If `memsz` > len(data), zero-fills
-        the remaining bytes (BSS). Pages are allocated lazily.
+        the remaining bytes (BSS). Pages are allocated lazily. Also tracks
+        the loaded address range for I-Cache fetch fault detection.
         """
+        # Track the loaded range for fetch fault detection
+        range_end = vaddr + (memsz if memsz is not None else len(data))
+        s.loaded_ranges.append((vaddr, range_end))
         # Write the file-backed data
         for i, byte in enumerate(data):
             page_num = (vaddr + i) >> s._PAGE_SHIFT
@@ -265,10 +393,14 @@ class O3CoreBareMetalTbCL(Component):
             for i in range(len(data), memsz):
                 page_num = (vaddr + i) >> s._PAGE_SHIFT
                 offset = (vaddr + i) & s._PAGE_MASK
-                # Page is already allocated by _get_page above (or zeroed
-                # by default), so BSS bytes are already 0. But explicitly
-                # set to be safe across page boundaries.
                 s._get_page(page_num)[offset] = 0
+
+    def _is_addr_loaded(s, addr):
+        """Check if `addr` falls inside any loaded PT_LOAD range."""
+        for start, end in s.loaded_ranges:
+            if start <= addr < end:
+                return True
+        return False
 
     def load_elf(s, elf_path):
         """Load a RISC-V ELF executable into memory using pyelftools.

@@ -113,4 +113,9 @@ def make_testbench(**kwargs):
     dut.core.lsq_dcache_load_pa_req.method = dut._dcache_load_pa_req_method
     dut.core.lsq_dcache_store_pa_req.method = dut._dcache_store_pa_req_method
 
+    # Wire VA probe coordinator: replace the 2 CallerIfcCL methods with
+    # the testbench's handler methods (buffer for the fixed 2-cycle pipeline).
+    dut.core.lsq_dcache_va_probe_req.method = dut._va_probe_req_method
+    dut.core.lsq_dcache_va_probe_pa.method = dut._va_probe_pa_method
+
     return dut

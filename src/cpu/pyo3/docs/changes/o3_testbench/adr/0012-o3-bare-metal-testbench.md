@@ -63,27 +63,30 @@ Each handler buffers requests to a `s._*_pending` list. An `@update_once`
 block processes the pending list and fires the corresponding CalleeIfcCL
 response (e.g., `s.core.dtlb_resp`, `s.core.icache_resp`).
 
-### Memory model
+### Memory model (refined 2026-07-15)
 
 - **Paged sparse dict**: `s.pages: Dict[int, bytearray]` keyed by page number (`paddr >> 12`), 4 KiB pages.
-- **ELF loading**: iterate PT_LOAD segments, copy `p_filesz` bytes from ELF file into pages. If `p_memsz > p_filesz`, zero-fill the difference (BSS).
+- **ELF loading**: iterate PT_LOAD segments, copy `p_filesz` bytes from ELF file into pages. If `p_memsz > p_filesz`, zero-fill the difference (BSS). Track `(vaddr, memsz)` ranges for fetch fault detection.
+- **Loaded range tracking**: `s.loaded_ranges: List[(vaddr, size)]` populated by `load_elf()`. I-Cache fetch responder checks if `req.vaddr` falls inside any range. Fetches outside return `icache_resp_fault=1`.
 - **Page fault**: on first access to an uninitialized page, allocate a zeroed 4 KiB bytearray. Loads return 0, stores allocate the page.
-- **Fetch outside loaded segments**: return `icache_resp_fault=1` (non-zero fault code).
 - **Load/store to uninitialized address**: return 0 (load) or allocate fresh page (store). Programs legitimately write to stack/BSS outside PT_LOAD.
 
-### Identity TLB
+### Identity TLB (refined 2026-07-15)
 
-- `LSQToDTLBReq(vaddr, tid, is_load)` → `DTLBToLSQResp(paddr=vaddr, fault=FaultInfo(), miss=False)`.
-- 1-cycle latency via `@update_ff` response queue.
-- No TLB state — every access hits with PA=VA.
+- `LSQToDTLBReq(vaddr, tid, is_load)` -> `DTLBToLSQResp(paddr=vaddr, fault=FaultInfo(), miss=False)`.
+- Configurable latency via FIFO response queue (`tlb_latency` param, default 1 cycle).
+- No TLB state - every access hits with PA=VA.
 
-### VIPT VA probe coordination
+### VIPT VA probe coordination (refined 2026-07-15)
 
-Three ports coordinated by `tag`:
-1. Queue `lsq_dcache_va_probe_req` (tag, vaddr) — don't respond yet.
-2. When matching `lsq_dcache_va_probe_pa` (tag, paddr) arrives (matched by tag), fire `dcache_va_probe_resp` (tag, hit, data).
-3. Hit decision: `hit = (paddr >> 6) & 1 == 0` (even 64B cachelines hit, odd miss).
-4. Data: `memory[paddr:paddr+8]` packed as little-endian int.
+Fixed 2-cycle pipeline - NO queueing needed:
+1. Cycle N: `va_probe_req(tag, vaddr)` arrives -> store (tag, vaddr) in pending register.
+2. Cycle N+1: `va_probe_pa(tag, paddr)` may arrive.
+   - If it arrives: compute `hit = (paddr >> 6) & 1 == 0` (even 64B cachelines hit), `data = mem_read(paddr, 8)`.
+   - If it does NOT arrive: treat as miss (`hit=False, data=0`).
+3. Cycle N+2: fire `va_probe_resp(tag, hit, data)`.
+
+VA probe latency is fixed (2-cycle) and NOT configurable, unlike TLB/I-Cache/D-Cache which use configurable FIFO latency. This matches the DTLBProbeCL's expectation that va_probe_req and va_probe_pa are exactly 1 cycle apart (DTLB identity translation = 1 cycle).
 
 ### Magic store exit detection
 
@@ -151,20 +154,20 @@ def run_elf(elf_path, exit_addr=0x80001000, ...) -> int:
 6. **Add `set_pc` to O3CoreCL** (rejected) — user chose white-box hack to keep O3 API minimal.
 7. **Silent drop CSR writes** (rejected) — blocks CSR-using programs. CSRFileCL (ADR 0011) is prerequisite.
 
-## Implementation plan
+## Implementation plan (refined 2026-07-15)
 
 1. **Prerequisite**: Implement ADR 0011 (CSRFileCL inside IEW). ✅
 2. Create `o3_testbench/` directory under `pymtl3/`. ✅
-3. Implement `O3CoreBareMetalTbCL` component (~350 LOC):
-   - Memory model (paged sparse dict, ELF loading) ✅
-   - TLB responder (1-cycle identity) ✅
-   - I-Cache responder (8-byte fetch, fault on bad address) ✅ (fault=0 for now)
-   - D-Cache load/store responder (configurable latency) ✅ (1-cycle only, latency params stored but unused)
-   - VA probe coordinator (3-port, even-cacheline hit) ❌ **NOT YET IMPLEMENTED**
+3. Implement `O3CoreBareMetalTbCL` component:
+   - Memory model (paged sparse dict, ELF loading, loaded-range tracking) ✅
+   - TLB responder (configurable FIFO latency, identity PA=VA) 🔄 (1-cycle now, FIFO pending)
+   - I-Cache responder (8-byte fetch, loaded-range fault detection) 🔄 (fault=0 now, range tracking pending)
+   - D-Cache load/store responder (configurable FIFO latency) 🔄 (1-cycle now, FIFO pending)
+   - VA probe coordinator (fixed 2-cycle, even-cacheline hit) ❌ **NOT YET IMPLEMENTED**
    - Magic store exit detector ✅
-4. Implement `run_elf()` factory function (~50 LOC). ❌ **NOT YET IMPLEMENTED**
+4. Implement `run_elf()` factory function (standalone, TimeoutError on max_cycles). ❌ **NOT YET IMPLEMENTED**
 5. Add `pyelftools` to dependencies. ✅
-6. Tests: `o3-block-tests/Testbench/` — 32 tests across 6 test classes. ✅
+6. Tests: `o3-block-tests/Testbench/` - 32 tests across 8 test classes. ✅
 7. Integration: run `riscv-tests/isa/rv64ui-p-add` as the first real ELF test. ❌ **NOT YET TESTED**
 
 ## Implementation Summary (2026-07-15)
