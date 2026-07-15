@@ -50,7 +50,7 @@ def make_write_back(**kwargs):
     # drops the event — fine for tests that don't exercise mispredict.
     dut.wb_fault.method = lambda seqnum, tid, fault_type: None
     dut.wb_rob_update.method = lambda *a: None  # 9 individual params
-    dut.wb_csr_write.method = lambda csr_num, data: None  # WB-G4
+    dut.wb_csr_write.method = lambda *a, **kw: None  # WB-G4 (ADR 0011: 3 args)
     # G3: alias ro_inst_issued → ro_inst_issued_int for backward compat
     dut.ro_inst_issued = dut.ro_inst_issued_int
     return dut

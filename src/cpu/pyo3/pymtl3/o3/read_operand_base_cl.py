@@ -58,6 +58,10 @@ class ReadOperandBaseCL(Component):
         s.fu_operand = CallerIfcCL(Type=object)    # FUOperandReq
         s.ro_inst_issued = CallerIfcCL(Type=tuple) # (seqnum, tid) → WriteBack
         s.direct_complete = CallerIfcCL(Type=object)  # FUCompleteBundle → WriteBack
+        # ADR 0011 (2026-07-15): csr_read — CSR value combinational read at
+        # Execute time for CSRRW/CSRRS/CSRRC and other CSR instructions.
+        # //= wired to CSRFileCL.read inside IEWCL.
+        s.csr_read = CallerIfcCL(Type=int)
 
         # --- Layer 1: fromIQ CalleeIfcCL ---
         # Buffers the IQ issue request. Committed to state_fromiq by

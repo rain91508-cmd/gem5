@@ -40,6 +40,7 @@ from .fu_pool_cl import FUPoolCL
 from .write_back_cl import WriteBackCL
 from .lsq_parent_cl import LSQParentCL
 from .scoreboard_cl import ScoreboardCL
+from .csr_file_cl import CSRFileCL
 from .interfaces.iew_commit_ifc import IEWToCommitReq, IEWCommitMispredictInst
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 
@@ -151,6 +152,21 @@ class IEWCL(Component):
         s.sb_set = s.scoreboard.set_req
         s.sb_query = s.scoreboard.query_req
 
+        # --- CSRFileCL (ADR 0011): peer of PhysRegFile + Scoreboard ---
+        # IEW owns CSR state. Combinational read (csr_read) wired to all
+        # 5 ReadOperand clusters at Execute time. Registered write
+        # (wb_csr_write) wired from WriteBack at commit time (internal —
+        # was external CallerIfcCL before ADR 0011).
+        s.csr_file = CSRFileCL(cfg_max_threads=cfg_max_threads)  # cl_check: allow=R30
+        s.write_back.wb_csr_write //= s.csr_file.write
+        # ADR 0011: wire all 5 ReadOperand clusters' csr_read to csr_file.read.
+        # Combinational read — CSR value returned same cycle as Execute.
+        s.ro_int.csr_read //= s.csr_file.read
+        s.ro_float.csr_read //= s.csr_file.read
+        s.ro_branch.csr_read //= s.csr_file.read
+        s.ro_vector.csr_read //= s.csr_file.read
+        s.ro_mem.csr_read //= s.csr_file.read
+
         # --- ReadOperandMem → LSQ (lsq_execute_req) ---
         # IEW-1 (FIXED): STD ops now route to LSQ via G5 pattern —
         # cfg_lsq_execute_store_data=s.lsq.execute_store_data.method
@@ -240,7 +256,9 @@ class IEWCL(Component):
         # into pending_mispredict; up_mispredict (@update_once) builds an
         # IEWToCommitReq and fires s.iew_to_commit.
         s.wb_fault = s.write_back.wb_fault
-        s.wb_csr_write = s.write_back.wb_csr_write
+        # ADR 0011 (2026-07-15): wb_csr_write no longer aliased externally.
+        # WriteBack.wb_csr_write is //= wired internally to csr_file.write
+        # (CSRFileCL now lives inside IEW as a peer of PhysRegFile).
         # R28: Type=IEWToCommitReq (@dataclass, not builtin tuple)
         s.iew_to_commit = CallerIfcCL(Type=IEWToCommitReq)
 

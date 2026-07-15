@@ -16,8 +16,9 @@ aliases. External interfaces exposed:
   - D-Cache PA: lsq_dcache_load_pa_req, lsq_dcache_store_pa_req,
     lsq_dcache_load_resp, lsq_dcache_store_resp
   - Invalidation: tlbi_inv, snoop_inv (CalleeIfcCL inputs, aliased from IEW)
-  - Trap/fault: cpu_trap (alias from O3Control→Commit), wb_fault/wb_csr_write
-    (alias from IEW→WriteBack)
+  - Trap/fault: cpu_trap (alias from O3Control→Commit), wb_fault
+    (alias from IEW→WriteBack); wb_csr_write is now internal to IEW
+    (ADR 0011 — //= wired to csr_file.write inside IEW)
   - get_pc(tid) method (aliased from O3Control→Commit)
 
 Integration into pyo3_cpu_cl.py (wrapping with PyO3MMUCL and PyO3PL2CacheCL)
@@ -215,9 +216,11 @@ class O3CoreCL(Component):
         # cpu_trap aliased from O3Control → Commit
         s.cpu_trap = s.control.cpu_trap
 
-        # wb_fault, wb_csr_write aliased from IEW → WriteBack
+        # wb_fault aliased from IEW → WriteBack
+        # ADR 0011 (2026-07-15): wb_csr_write no longer aliased at O3Core level.
+        # WriteBack.wb_csr_write is //= wired internally to csr_file.write
+        # inside IEW (CSRFileCL now lives there as a peer of PhysRegFile).
         s.wb_fault = s.iew.wb_fault
-        s.wb_csr_write = s.iew.wb_csr_write
 
         # ------------------------------------------------------------------
         # Architectural state queries (ADR 0009: method, not port)

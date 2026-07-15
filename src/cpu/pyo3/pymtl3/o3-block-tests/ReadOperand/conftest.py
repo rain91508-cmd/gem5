@@ -1,4 +1,10 @@
-"""Shared test infrastructure for ReadOperandCL component tests."""
+"""Shared test infrastructure for ReadOperandBaseCL component tests.
+
+Migrated from the old monolithic ReadOperandCL to the per-cluster
+ReadOperandBaseCL architecture (Round 8b, 2026-07-09). Uses
+ReadOperandIntCL as the concrete subclass for testing the base class
+logic.
+"""
 
 import os
 import sys
@@ -32,26 +38,31 @@ def reset_pymtl3_test_state():
 
 
 def make_read_operand(**kwargs):
-    """Construct a ReadOperandCL instance."""
-    from o3.read_operand_cl import ReadOperandCL
+    """Construct a ReadOperandIntCL instance (extends ReadOperandBaseCL).
+
+    ReadOperandIntCL is the simplest concrete subclass - it uses the base
+    class logic directly without any overrides. This makes it ideal for
+    testing ReadOperandBaseCL behavior.
+
+    The old ReadOperandCL was a monolithic component handling all 5 clusters
+    with per-slot fromIQ_{N} ports and per-cluster fu_operand_{cluster} ports.
+    The new architecture splits this into 5 per-cluster components, each
+    extending ReadOperandBaseCL with a single fromIQ and single fu_operand.
+    """
+    from o3.read_operand_int_cl import ReadOperandIntCL
+
     defaults = {}
     defaults.update(kwargs)
-    dut = ReadOperandCL(**defaults)
+    dut = ReadOperandIntCL(**defaults)
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     # Mock CallerIfcCL outputs (no downstream connected in unit tests).
-    # Per Pitfall 4: CallerIfcCL uses .method = mock (replaces CallerPort).
-    dut.fu_operand_int.method = lambda req: None
-    dut.fu_operand_float.method = lambda req: None
-    dut.fu_operand_branch.method = lambda req: None
-    dut.fu_operand_vector.method = lambda req: None
-    dut.fu_operand_mem.method = lambda req: None
+    dut.fu_operand.method = lambda req: None
     dut.ro_inst_issued.method = lambda *args: None
     dut.direct_complete.method = lambda bundle: None
-    dut.lsq_execute_req.method = lambda req: None
     dut.csr_read.method = lambda *args: 0
     dut.rf_read.method = lambda *args: 0
-    # D1: capture rf_read calls for testing
+    # Capture rf_read calls for testing
     dut._rf_read_calls = []
     def _capturing_rf_read(phys_reg):
         dut._rf_read_calls.append(phys_reg)
@@ -69,18 +80,23 @@ class MockPhysRegId:
 
 
 class MockInstruction:
-    """Mock pyisa Instruction object for testing."""
+    """Mock pyisa Instruction object for testing.
+
+    Compatible with both the old ReadOperandCL interface (seqNum, opClass,
+    numSrcRegs) and the new ReadOperandBaseCL interface (seqnum, op_class,
+    numSrcRegs via attribute, phys_src_reg/phys_dest_reg arrays).
+    """
     def __init__(self, seqnum=1, op_class="IntAluOp", num_src_regs=2,
-                 num_dest_regs=1, category="INT_ALU_RR", tid=0,
+                 num_dest_regs=1, tid=0,
                  dest_phys_reg=None, flags=0, csr_num=0, csr_write_valid=False,
                  predicate=True, fault=None, is_memref=False,
                  phys_src_regs=None, phys_dest_regs=None):
-        self.seqNum = seqnum
-        self.opClass = op_class
+        self.seqnum = seqnum
+        self.seqNum = seqnum  # backward compat
+        self.op_class = op_class
+        self.opClass = op_class  # backward compat
         self.numSrcRegs = num_src_regs
         self.numDestRegs = num_dest_regs
-        self.category = category
-        self.pc = 0x1000
         self.tid = tid
         self._dest_phys_reg = dest_phys_reg if dest_phys_reg is not None else [0] * num_dest_regs
         self.flags = flags
@@ -89,7 +105,7 @@ class MockInstruction:
         self._predicate = predicate
         self.fault = fault
         self._is_memref = is_memref
-        # D1: physical register arrays (set by Rename at dispatch)
+        # Physical register arrays (set by Rename at dispatch)
         self.phys_src_reg = phys_src_regs if phys_src_regs is not None else [
             MockPhysRegId(i) for i in range(num_src_regs)
         ]
@@ -98,16 +114,18 @@ class MockInstruction:
         else:
             self.phys_dest_reg = [MockPhysRegId(flat_index=v) for v in self._dest_phys_reg]
 
-    def get_src_reg_idx(self, i):
-        return i
-
-    def get_dest_phys_reg(self, i):
-        if i < len(self._dest_phys_reg):
-            return self._dest_phys_reg[i]
-        return 0
-
     def readPredicate(self):
         return self._predicate
 
     def isMemRef(self):
         return self._is_memref
+
+
+def make_iq_issue_req(inst, fu_idx=0, squashed=False):
+    """Build an IQIssueReq for the new ReadOperandBaseCL fromIQ interface.
+
+    The old ReadOperandCL used per-slot fromIQ_{N}(inst, fu_idx, squashed, inst_list_idx).
+    The new ReadOperandBaseCL uses a single fromIQ(IQIssueReq) port.
+    """
+    from o3.interfaces.iq_issue_ifc import IQIssueReq
+    return IQIssueReq(inst=inst, fu_idx=fu_idx, squashed=squashed)

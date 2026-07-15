@@ -738,23 +738,27 @@ class TestE2EWbFaultPath:
 
 
 class TestE2EWbCsrWritePath:
-    """Verify wb_csr_write(csr_num, data) fires when a completing
+    """Verify wb_csr_write(tid, csr_num, data) fires when a completing
     instruction has wbinfo.csr_write_valid=True.
 
-    Gap: no test triggers a CSR write — wb_csr_write's 2 signals are
+    Gap: no test triggers a CSR write — wb_csr_write's 3 signals are
     completely uncovered. Inject FUCompleteBundle with csr_write_valid=True.
+
+    ADR 0011 (2026-07-15): wb_csr_write is now //= wired internally to
+    csr_file.write. Spy on dut.write_back.wb_csr_write.method (CallerIfcCL
+    side) instead of the now-removed dut.wb_csr_write external alias.
     """
 
     def test_csrrw_fires_through_pipeline(self):
         """CSRRW → BranchIQ (non-spec) → scheduleNonSpec → FUPool → wb_csr_write."""
         dut = make_iew()
         csr_calls = []
-        _orig = dut.wb_csr_write.method
+        _orig = dut.write_back.wb_csr_write.method
 
         def _cap_csr(*a, **kw):
             csr_calls.append(a)
             _orig(*a, **kw)
-        dut.wb_csr_write.method = _cap_csr
+        dut.write_back.wb_csr_write.method = _cap_csr
 
         # Pre-load CSR value for source register
         dut.phys_reg_file.state_int[10] = 0xDEAD
@@ -3409,13 +3413,16 @@ class TestE2EPureCSRWrite:
     """Pure E2E: CSRRW through Int cluster -> FUPool -> WriteBack -> wb_csr_write.
 
     ReadOperand populates WBInfo.csr_num/csr_write_valid from the instruction
-    object. FUPool computes. WriteBack fires wb_csr_write(csr_num, data) when
-    wbinfo.csr_write_valid is True.
+    object. FUPool computes. WriteBack fires wb_csr_write(tid, csr_num, data)
+    when wbinfo.csr_write_valid is True.
 
     Flow:
       rename_to_iew(CSRRW) -> Dispatch -> IntIQ -> ReadOperandInt ->
       FUPool(IntALU) computes -> fu_complete -> WriteBack ->
-      wb_csr_write(csr_num=0x300, data)
+      wb_csr_write(tid=0, csr_num=0x300, data)
+
+    ADR 0011 (2026-07-15): spy on dut.write_back.wb_csr_write.method
+    (CallerIfcCL side) — external dut.wb_csr_write alias removed.
     """
 
     def test_csrrw_fires_wb_csr_write(self):
@@ -3428,15 +3435,15 @@ class TestE2EPureCSRWrite:
 
         dut = make_iew()
 
-        # Spy on wb_csr_write (already mocked to no-op by conftest)
+        # Spy on wb_csr_write (//= wired to csr_file.write per ADR 0011)
         csr_write_calls = []
-        _orig_csr = dut.wb_csr_write.method
+        _orig_csr = dut.write_back.wb_csr_write.method
 
         def _cap_csr(*a, **kw):
             csr_write_calls.append(a)
             _orig_csr(*a, **kw)
 
-        dut.wb_csr_write.method = _cap_csr
+        dut.write_back.wb_csr_write.method = _cap_csr
 
         # Pre-load CSR new value: p11 = 0x1234
         dut.phys_reg_file.state_int[11] = 0x1234
@@ -3477,8 +3484,9 @@ class TestE2EPureCSRWrite:
             "wb_csr_write never fired - CSRRW did not complete to WriteBack"
         )
         args = csr_write_calls[0]
-        assert args[0] == 0x300, (
-            f"wb_csr_write csr_num: expected 0x300, got {hex(args[0])}"
+        # ADR 0011: new signature (tid, csr_num, value) — args[1] is csr_num
+        assert args[1] == 0x300, (
+            f"wb_csr_write csr_num: expected 0x300, got {hex(args[1])}"
         )
 
 
@@ -4191,31 +4199,34 @@ class TestE2EPureWbFaultFullSignals:
 
 
 class TestE2EPureCsrWriteFullSignals:
-    """Pure E2E: CSRRW → wb_csr_write with both signals verified.
+    """Pure E2E: CSRRW → wb_csr_write with all signals verified.
 
-    Gap: wb_csr_write only checks csr_num (1/2 sigs). This test verifies
-    both: csr_num and data.
+    Gap: prior wb_csr_write test only checked csr_num (1/2 sigs). This test
+    verifies all 3 signals: tid, csr_num, and data.
+
+    ADR 0011 (2026-07-15): signature extended to (tid, csr_num, value).
     """
 
     def test_csrrw_wb_csr_write_all_signals(self):
         """Drive CSRRW x10, 0x300, x11 with p11=0x1234 (seqnum=3, tid=0).
 
         Assert wb_csr_write fires with:
-        - Signal 1: csr_num (0x300)
-        - Signal 2: data (0x1234 from p11)
+        - Signal 1: tid (0)
+        - Signal 2: csr_num (0x300)
+        - Signal 3: data (0x1234 from p11)
         """
         from riscv.decoder import Decoder
 
         dut = make_iew()
 
         csr_write_calls = []
-        _orig_csr = dut.wb_csr_write.method
+        _orig_csr = dut.write_back.wb_csr_write.method
 
         def _cap_csr(*a, **kw):
             csr_write_calls.append(a)
             _orig_csr(*a, **kw)
 
-        dut.wb_csr_write.method = _cap_csr
+        dut.write_back.wb_csr_write.method = _cap_csr
 
         # Pre-load CSR new value: p11 = 0x1234
         dut.phys_reg_file.state_int[11] = 0x1234
@@ -4252,13 +4263,18 @@ class TestE2EPureCsrWriteFullSignals:
 
         assert csr_write_calls, "wb_csr_write never fired"
         args = csr_write_calls[0]
-        # Signal 1: csr_num
-        assert args[0] == 0x300, (
-            f"wb_csr_write csr_num: expected 0x300, got {hex(args[0])}"
+        # ADR 0011: new signature (tid, csr_num, value)
+        # Signal 1: tid
+        assert args[0] == 0, (
+            f"wb_csr_write tid: expected 0, got {args[0]}"
         )
-        # Signal 2: data (the value from rs1 = p11 = 0x1234)
-        assert args[1] == 0x1234, (
-            f"wb_csr_write data: expected 0x1234, got {hex(args[1])}"
+        # Signal 2: csr_num
+        assert args[1] == 0x300, (
+            f"wb_csr_write csr_num: expected 0x300, got {hex(args[1])}"
+        )
+        # Signal 3: data (the value from rs1 = p11 = 0x1234)
+        assert args[2] == 0x1234, (
+            f"wb_csr_write data: expected 0x1234, got {hex(args[2])}"
         )
 
 
@@ -7365,6 +7381,150 @@ class TestE2EPureBackwardBusIewBlock:
         assert unblock_seen, (
             "Expected bc_iew_unblock[0]=True after FIFO drained from full"
         )
+
+
+# ===========================================================================
+# ADR 0011: CSRFileCL integration tests
+#
+# CSRFileCL lives inside IEWCL as a peer of PhysRegFileCL. Combinational
+# read is wired to ReadOperandCL.csr_read (5 clusters); registered write
+# is wired to WriteBackCL.wb_csr_write (internal — was external before).
+# ===========================================================================
+
+
+class TestCSRFileIntegration:
+    """ADR 0011: CSRFileCL is a sub-component of IEWCL.
+
+    Verifies that IEWCL instantiates CSRFileCL as a peer of PhysRegFileCL
+    and ScoreboardCL, and exposes it as `dut.csr_file`.
+    """
+
+    def test_iew_exposes_csr_file_sub_component(self):
+        """IEWCL exposes a `csr_file` attribute after construction."""
+        dut = make_iew()
+        assert hasattr(dut, "csr_file"), (
+            "IEWCL must expose a `csr_file` sub-component per ADR 0011"
+        )
+
+    def test_csr_file_is_csr_file_cl_instance(self):
+        """dut.csr_file is a CSRFileCL instance."""
+        from o3.csr_file_cl import CSRFileCL
+        dut = make_iew()
+        assert isinstance(dut.csr_file, CSRFileCL), (
+            f"Expected dut.csr_file to be CSRFileCL, got {type(dut.csr_file).__name__}"
+        )
+
+    def test_csr_file_uses_iew_max_threads(self):
+        """dut.csr_file inherits cfg_max_threads from IEWCL."""
+        dut = make_iew(cfg_max_threads=2)
+        assert dut.csr_file._cfg_max_threads == 2, (
+            f"Expected _cfg_max_threads=2, got {dut.csr_file._cfg_max_threads}"
+        )
+
+
+class TestCSRWiringWriteBack:
+    """ADR 0011: WriteBack.wb_csr_write is wired to csr_file.write internally.
+
+    WriteBack's wb_csr_write CallerIfcCL is //= connected to CSRFileCL.write
+    CalleeIfcCL inside IEWCL. A CSR write committed by WriteBack appears in
+    csr_file on the next cycle.
+
+    Call signature (ADR 0011): wb_csr_write(tid, csr_num, value) — 3 args
+    (extended from prior 2-arg (csr_num, value) signature to support
+    per-thread CSR state).
+    """
+
+    def test_wb_csr_write_committed_to_csr_file_after_tick(self):
+        """Calling write_back.wb_csr_write(tid, csr_num, value) commits
+        the value to csr_file after one sim_tick().
+        """
+        dut = make_iew()
+        # Drive a CSR write through WriteBack's CallerIfcCL (now //= wired
+        # to csr_file.write per ADR 0011).
+        dut.write_back.wb_csr_write(tid=0, csr_num=0x340, value=0xABCD)
+        # Before tick: not yet committed (registered write)
+        assert dut.csr_file.read(tid=0, csr_num=0x340) == 0, (
+            "CSR write should not be visible before sim_tick()"
+        )
+        # Tick to commit the pending write
+        dut.sim_tick()
+        # After tick: value readable via csr_file.read
+        assert dut.csr_file.read(tid=0, csr_num=0x340) == 0xABCD, (
+            "CSR write should be visible after sim_tick()"
+        )
+
+    def test_wb_csr_write_rdy_follows_csr_file_write_rdy(self):
+        """write_back.wb_csr_write.rdy() reflects csr_file.write.rdy().
+
+        After //= wiring, CallerIfcCL.rdy() delegates to the connected
+        CalleeIfcCL.rdy(). csr_file.write.rdy() is False when a write
+        is pending, True otherwise.
+        """
+        dut = make_iew()
+        # Initially ready (no pending write)
+        assert dut.write_back.wb_csr_write.rdy() is True, (
+            "wb_csr_write.rdy() should be True initially"
+        )
+        # Issue a write — pending buffer now occupied
+        dut.write_back.wb_csr_write(tid=0, csr_num=0x340, value=0x1234)
+        assert dut.write_back.wb_csr_write.rdy() is False, (
+            "wb_csr_write.rdy() should be False while write is pending"
+        )
+        # Tick to commit — pending cleared
+        dut.sim_tick()
+        assert dut.write_back.wb_csr_write.rdy() is True, (
+            "wb_csr_write.rdy() should be True after pending write committed"
+        )
+
+
+class TestCSRWiringReadOperand:
+    """ADR 0011: All 5 ReadOperand clusters' csr_read CallerIfcCLs are
+    wired to csr_file.read CalleeIfcCL.
+
+    After //= wiring, calling any cluster's csr_read(tid, csr_num) returns
+    the CSR value from csr_file. This is the Execute-time combinational
+    read path used by CSRRW/CSRRS/CSRRC and other CSR instructions.
+    """
+
+    def test_all_five_read_operand_clusters_have_csr_read_wired(self):
+        """All 5 clusters' csr_read return the pre-loaded CSR value."""
+        dut = make_iew()
+        # Pre-load a CSR value via csr_file.write + tick
+        dut.csr_file.write(tid=0, csr_num=0x340, value=0xCAFE)
+        dut.sim_tick()
+        # Verify all 5 clusters' csr_read return the value
+        for name, ro in [
+            ("ro_int", dut.ro_int),
+            ("ro_float", dut.ro_float),
+            ("ro_branch", dut.ro_branch),
+            ("ro_vector", dut.ro_vector),
+            ("ro_mem", dut.ro_mem),
+        ]:
+            val = ro.csr_read(tid=0, csr_num=0x340)
+            assert val == 0xCAFE, (
+                f"{name}.csr_read(tid=0, csr_num=0x340) returned "
+                f"{hex(val)} — expected 0xCAFE (CSRFileCL.read not wired)"
+            )
+
+    def test_csr_read_returns_zero_for_uninitialized_csr(self):
+        """Reading an uninitialized CSR via csr_read returns 0."""
+        dut = make_iew()
+        # CSR 0xC00 (cycle) was never written
+        val = dut.ro_int.csr_read(tid=0, csr_num=0xC00)
+        assert val == 0, (
+            f"ro_int.csr_read(uninitialized) returned {val}, expected 0"
+        )
+
+    def test_csr_read_returns_misa_default(self):
+        """Reading misa (0x301) returns the RV64G default after reset."""
+        dut = make_iew()
+        val = dut.ro_int.csr_read(tid=0, csr_num=0x301)
+        assert val == 0x8000000000141129, (
+            f"ro_int.csr_read(misa) returned {hex(val)}, expected 0x8000000000141129"
+        )
+
+
+
 
 
 

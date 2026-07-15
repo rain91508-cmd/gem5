@@ -79,7 +79,11 @@ def make_iew(**kwargs):
     # cfg_wb_mispredict_handler callable (set in IEWCL.construct). No stub
     # needed (port no longer exists on WriteBack).
     dut.wb_fault.method = lambda *a, **kw: None
-    dut.wb_csr_write.method = lambda *a, **kw: None
+    # ADR 0011 (2026-07-15): wb_csr_write no longer an external CallerIfcCL.
+    # WriteBack.wb_csr_write is //= wired internally to csr_file.write
+    # (CSRFileCL now lives inside IEW). Tests that need to assert CSR write
+    # behavior should inspect dut.csr_file state directly or spy on
+    # dut.csr_file.write method.
     dut.iew_to_commit.method = lambda *a, **kw: None
 
     # ADR 0028: fu_or_lsq_done_idx removed from FUPool.

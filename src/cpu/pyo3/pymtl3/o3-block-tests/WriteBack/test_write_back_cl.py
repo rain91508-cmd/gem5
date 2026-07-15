@@ -988,7 +988,11 @@ class TestCSRWrite:
 
     WriteBack spec §1.10/§3.2 step 7: CSR writes happen at Phase C (not
     at commit). WriteBack reads csr_num + csr_write_valid from WBInfo
-    and asserts wb_csr_write(num, data) when csr_write_valid is True.
+    and asserts wb_csr_write(tid, num, data) when csr_write_valid is True.
+
+    ADR 0011 (2026-07-15): call signature extended from 2 args
+    (csr_num, value) to 3 args (tid, csr_num, value) to support
+    per-thread CSR state in CSRFileCL.
     """
 
     def test_wb_csr_write_port_exists(self):
@@ -997,12 +1001,14 @@ class TestCSRWrite:
         assert hasattr(dut, "wb_csr_write")
 
     def test_csr_write_called_when_csr_write_valid_true(self):
-        """csr_write_valid=True → wb_csr_write(num, new_csr_val) called.
+        """csr_write_valid=True → wb_csr_write(tid, num, new_csr_val) called.
 
         ADR 0028 fix (2026-07-13): wb_csr_write data is wbinfo.new_csr_val
         (NEW CSR value = rs1), NOT result_data[0].data (which is the OLD
         CSR value for rd). result_data[0] still carries the OLD CSR value
         for the rd PhysReg write.
+
+        ADR 0011 (2026-07-15): now passes tid as first arg.
         """
         dut = make_write_back()
         csr_calls = []
@@ -1018,7 +1024,7 @@ class TestCSRWrite:
         dut.sim_tick()
 
         assert len(csr_calls) == 1
-        assert csr_calls[0] == (0x305, 0xCAFE)
+        assert csr_calls[0] == (0, 0x305, 0xCAFE)
 
     def test_csr_write_skipped_when_csr_write_valid_false(self):
         """csr_write_valid=False → wb_csr_write NOT called."""
@@ -1258,8 +1264,12 @@ class TestIndividualParams:
             f"WB-NEW-2: wb_wake_destreg should pass 2 args, got {arg_counts}"
         )
 
-    def test_wb_csr_write_called_with_two_individual_args(self):
-        """wb_csr_write(csr_num, data) — 2 individual args, not 1 tuple."""
+    def test_wb_csr_write_called_with_three_individual_args(self):
+        """wb_csr_write(tid, csr_num, data) — 3 individual args, not 1 tuple.
+
+        ADR 0011 (2026-07-15): extended from 2 args to 3 args to support
+        per-thread CSR state.
+        """
         dut = make_write_back()
         arg_counts = []
         dut.wb_csr_write.method = lambda *args: arg_counts.append(len(args))
@@ -1270,8 +1280,8 @@ class TestIndividualParams:
         dut.fu_complete(b)
         dut.sim_tick()
 
-        assert arg_counts == [2], (
-            f"WB-NEW-2: wb_csr_write should pass 2 args, got {arg_counts}"
+        assert arg_counts == [3], (
+            f"WB-NEW-2: wb_csr_write should pass 3 args, got {arg_counts}"
         )
 
     def test_wb_mispredict_called_with_four_individual_args(self):

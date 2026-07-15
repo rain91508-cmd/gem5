@@ -326,7 +326,12 @@ class WriteBackCL(Component):
                         # NOT result_data[0].data (OLD CSR value for rd).
                         # FUPool populates wbinfo.new_csr_val from
                         # ExtractedResult.new_csr_val after CSR compute.
+                        #
+                        # ADR 0011 (2026-07-15): call signature extended
+                        # from 2 args (csr_num, value) to 3 args (tid, csr_num,
+                        # value) to support per-thread CSR state in CSRFileCL.
                         s.wb_csr_write(
+                            bundle.tid,
                             bundle.wbinfo.csr_num,
                             bundle.wbinfo.new_csr_val,
                         )
