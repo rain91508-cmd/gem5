@@ -68,6 +68,7 @@ class O3CoreCL(Component):
         cfg_decode_rename_buf_size=16,
         cfg_num_phys_regs_per_class=None,
         cfg_num_arch_regs_per_class=None,
+        cfg_initial_pc=0,
     ):
         # ------------------------------------------------------------------
         # Sub-components (ADR 0001)
@@ -84,6 +85,7 @@ class O3CoreCL(Component):
             cfg_cache_blk_size=cfg_cache_blk_size,
             cfg_preload_buf_size=cfg_preload_buf_size,
             cfg_decode_rename_buf_size=cfg_decode_rename_buf_size,
+            cfg_initial_pc=cfg_initial_pc,
         )
 
         _control_kwargs = {
@@ -91,6 +93,7 @@ class O3CoreCL(Component):
             "cfg_rob_size": cfg_rob_size,
             "cfg_rename_width": cfg_rename_width,
             "cfg_commit_width": cfg_commit_width,
+            "cfg_initial_pc": cfg_initial_pc,
         }
         if cfg_num_phys_regs_per_class is not None:
             _control_kwargs["cfg_num_phys_regs_per_class"] = (

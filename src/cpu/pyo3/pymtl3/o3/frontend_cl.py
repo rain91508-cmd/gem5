@@ -71,6 +71,7 @@ class FrontendCL(Component):
         cfg_cache_blk_size=64,
         cfg_preload_buf_size=16,
         cfg_decode_rename_buf_size=16,
+        cfg_initial_pc=0,
     ):
         s._cfg_max_threads = cfg_max_threads
         s._cfg_ftq_entries = cfg_ftq_entries
@@ -84,6 +85,7 @@ class FrontendCL(Component):
         s.bac = BACCL(
             cfg_num_threads=cfg_max_threads,
             cfg_ftq_entries=cfg_ftq_entries,
+            cfg_initial_pc=cfg_initial_pc,
         )
         s.fetch = FetchCL(
             cfg_fetch_width=cfg_fetch_width,
@@ -92,6 +94,7 @@ class FrontendCL(Component):
             cfg_fetch_buffer_size=cfg_fetch_buffer_size,
             cfg_cache_blk_size=cfg_cache_blk_size,
             cfg_decode_width=cfg_decode_width,
+            cfg_initial_pc=cfg_initial_pc,
         )
         s.decode = DecodeCL(
             cfg_decode_width=cfg_decode_width,

@@ -106,6 +106,7 @@ class FetchCL(Component):
         cfg_cache_blk_size=64,
         cfg_inst_size=P.InstSizeBytes,
         cfg_decode_width=P.MaxWidth,
+        cfg_initial_pc=0,
     ):
         s._cfg_fetch_width = cfg_fetch_width
         s._cfg_max_threads = cfg_max_threads
@@ -128,6 +129,7 @@ class FetchCL(Component):
                 cfg_fetch_buffer_size=cfg_fetch_buffer_size,
                 cfg_cache_blk_size=cfg_cache_blk_size,
                 cfg_inst_size=cfg_inst_size,
+                cfg_initial_pc=cfg_initial_pc,
             )
             setattr(s, f"per_thread_{i}", pt)
             s._cfg_per_thread.append(pt)
@@ -1313,6 +1315,7 @@ class FetchCL(Component):
                     for tid in range(s._cfg_max_threads):
                         s._state_bc_snapshot[tid] = s._pending_bc
                     s._pending_bc_valid = False
+                    s._pending_bc = None
 
                 # BAC resteer ack (Fetch Block Spec Section 3.6)
                 for tid in range(s._cfg_max_threads):

@@ -96,7 +96,8 @@ class CommitCL(Component):
                   cfg_max_dest_regs=P.MaxDestRegs,
                   cfg_squash_width=P.SquashWidth,
                   cfg_rmap_squash_width=P.SquashWidth,
-                  cfg_rob_size=P.ROBSize):
+                  cfg_rob_size=P.ROBSize,
+                  cfg_initial_pc=0):
 
         # ------------------------------------------------------------------
         # Config parameters (s._cfg_*)
@@ -119,6 +120,7 @@ class CommitCL(Component):
         s._cfg_rob_size = cfg_rob_size
         s._cfg_n_free = cfg_max_width * cfg_max_dest_regs
         s._cfg_n_fip = cfg_rmap_squash_width * cfg_max_dest_regs
+        s._cfg_initial_pc = cfg_initial_pc
         # FIP FIFO depth stays at 2 * SquashWidth * MaxDestRegs per ADR 0002.
         s._cfg_fip_fifo_depth = 2 * cfg_squash_width * cfg_max_dest_regs
         s._cfg_max_misc_regs = P.MaxMiscRegs
@@ -1248,7 +1250,7 @@ class CommitCL(Component):
             """Reset or commit next_* → state_* (Spec Section 8)."""
             if s.reset:
                 s._state_commit_status = [0] * s._cfg_max_threads
-                s._state_pc = [0] * s._cfg_max_threads
+                s._state_pc = [s._cfg_initial_pc] * s._cfg_max_threads
                 s._state_last_committed_seqnum = [0] * s._cfg_max_threads
                 s._state_trap_in_flight = [False] * s._cfg_max_threads
                 s._state_trap_pending = [False] * s._cfg_max_threads
@@ -1278,7 +1280,7 @@ class CommitCL(Component):
                 s._pending_bc_in = None
                 # Reset next_* variables
                 s._next_commit_status = [0] * s._cfg_max_threads
-                s._next_pc = [0] * s._cfg_max_threads
+                s._next_pc = [s._cfg_initial_pc] * s._cfg_max_threads
                 s._next_last_committed_seqnum = [0] * s._cfg_max_threads
                 s._next_trap_in_flight = [False] * s._cfg_max_threads
                 s._next_trap_pending = [False] * s._cfg_max_threads

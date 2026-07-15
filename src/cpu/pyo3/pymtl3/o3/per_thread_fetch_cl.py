@@ -227,6 +227,7 @@ class PerThreadFetchCL(Component):
         cfg_cache_blk_size=64,
         cfg_inst_size=P.InstSizeBytes,
         cfg_max_outstanding=4,
+        cfg_initial_pc=0,
     ):
         s._cfg_tid = cfg_tid
         s._cfg_fetch_width = cfg_fetch_width
@@ -235,6 +236,7 @@ class PerThreadFetchCL(Component):
         s._cfg_inst_size = cfg_inst_size
         s._cfg_num_insts = cfg_fetch_buffer_size // cfg_inst_size
         s._cfg_max_outstanding = cfg_max_outstanding
+        s._cfg_initial_pc = cfg_initial_pc
 
         if cfg_fetch_queue_size & (cfg_fetch_queue_size - 1) != 0:
             raise ValueError(
@@ -337,7 +339,7 @@ class PerThreadFetchCL(Component):
             if s.reset:
                 # Reset all registered state
                 s._state_status = FetchStatus.Idle
-                s._state_pc = 0
+                s._state_pc = s._cfg_initial_pc
                 s._state_fetch_offset = 0
                 s._state_fetch_buf = [0, 0]
                 s._state_fetch_buf_pc = [0, 0]
@@ -365,7 +367,7 @@ class PerThreadFetchCL(Component):
 
                 # Reset next-state wires
                 s._next_status = FetchStatus.Idle
-                s._next_pc = 0
+                s._next_pc = s._cfg_initial_pc
                 s._next_fetch_offset = 0
                 s._next_fetch_buf = [0, 0]
                 s._next_fetch_buf_pc = [0, 0]

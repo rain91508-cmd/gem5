@@ -68,6 +68,7 @@ class O3ControlCL(Component):
         cfg_commit_width=P.commitWidth,
         cfg_num_phys_regs_per_class=None,
         cfg_num_arch_regs_per_class=None,
+        cfg_initial_pc=0,
     ):
         s._cfg_max_threads = cfg_max_threads
         s._cfg_squash_width = P.SquashWidth
@@ -95,6 +96,7 @@ class O3ControlCL(Component):
             cfg_commit_width=cfg_commit_width,
             cfg_max_threads=cfg_max_threads,
             cfg_rob_size=cfg_rob_size,
+            cfg_initial_pc=cfg_initial_pc,
         )
         s.rob = ROBCL(  # cl_check: allow=R30
             cfg_rob_size=cfg_rob_size,

@@ -48,6 +48,7 @@ class O3CoreBareMetalTbCL(Component):
         tlb_latency=0,
         cacheline_size=64,
         max_cycles=1_000_000,
+        cfg_initial_pc=0,
     ):
         s._cfg_exit_addr = exit_addr
         s._cfg_max_threads = max_threads
@@ -59,7 +60,10 @@ class O3CoreBareMetalTbCL(Component):
         # ------------------------------------------------------------------
         # O3CoreCL instantiation
         # ------------------------------------------------------------------
-        s.core = O3CoreCL(cfg_max_threads=max_threads)  # cl_check: allow=R30
+        s.core = O3CoreCL(
+            cfg_max_threads=max_threads,
+            cfg_initial_pc=cfg_initial_pc,
+        )  # cl_check: allow=R30
 
         # ------------------------------------------------------------------
         # Memory model: paged sparse dict (4 KiB pages)
@@ -424,25 +428,6 @@ class O3CoreBareMetalTbCL(Component):
                     data = segment.data()
                     s.load_segment(vaddr, data, memsz=memsz)
 
-    def init_pc(s):
-        """Initialize PC to elf_entry via white-box hack.
-
-        Spec reference: ADR 0012 §Initial PC (white-box hack).
-
-        After sim_reset(), set commit._state_pc[0], commit._next_pc[0],
-        BAC._next_bacPC[0], and PerThreadFetch._next_pc[0] to elf_entry.
-        Without the Fetch PC init, Fetch starts at PC=0x0 and fetches
-        from unloaded memory → I-Cache fault → TrapPending → deadlock.
-        This couples the testbench to O3Core's internal structure — future
-        O3 refactors may break this.
-        """
-        s.core.control.commit._state_pc[0] = s.elf_entry
-        s.core.control.commit._next_pc[0] = s.elf_entry
-        s.core.frontend.bac._next_bacPC[0] = s.elf_entry
-        # PerThreadFetch starts at PC=0x0 after reset.  Sync it to
-        # elf_entry so the first fetch hits loaded memory.
-        s.core.frontend.fetch._cfg_per_thread[0]._next_pc = s.elf_entry
-
     def wire_handlers(s):
         """Wire testbench handlers to O3CoreCL's external CallerIfcCL ports.
 
@@ -495,21 +480,37 @@ def run_elf(elf_path, exit_addr=0x80001000, max_cycles=1_000_000,
     """
     from pymtl3 import DefaultPassGroup
 
+    # Read ELF entry point BEFORE constructing the pipeline so we can pass
+    # cfg_initial_pc to O3CoreCL.  All sub-components (BAC, Fetch, Commit)
+    # reset their PC to this value during sim_reset().
+    elf_entry = read_elf_entry(elf_path)
+
     dut = O3CoreBareMetalTbCL(
         exit_addr=exit_addr,
         max_threads=max_threads,
         mem_latency=mem_latency,
         tlb_latency=tlb_latency,
         max_cycles=max_cycles,
+        cfg_initial_pc=elf_entry,
         **kwargs,
     )
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     dut.wire_handlers()
     dut.load_elf(elf_path)
-    dut.init_pc()
     for cycle in range(max_cycles):
         if dut.halted:
             return dut.exit_code
         dut.sim_tick()
     raise TimeoutError(f"ELF {elf_path} did not halt within {max_cycles} cycles")
+
+
+def read_elf_entry(elf_path):
+    """Read the ELF entry point without loading segments.
+
+    Returns the e_entry field from the ELF header.
+    """
+    from elftools.elf.elffile import ELFFile
+    with open(elf_path, "rb") as f:
+        elf = ELFFile(f)
+        return elf.header["e_entry"]

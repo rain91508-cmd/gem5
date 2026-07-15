@@ -164,6 +164,7 @@ class BACCL(Component):
         cfg_min_inst_size=4,
         cfg_max_ft_per_cycle=1,
         cfg_max_taken_pred_per_cycle=1,
+        cfg_initial_pc=0,
     ):
         assert cfg_fetch_target_width % cfg_min_inst_size == 0, (
             f"fetchTargetWidth ({cfg_fetch_target_width}) must be a multiple of "
@@ -179,6 +180,7 @@ class BACCL(Component):
         s._cfg_min_inst_size = cfg_min_inst_size
         s._cfg_max_ft_per_cycle = cfg_max_ft_per_cycle
         s._cfg_max_taken_pred_per_cycle = cfg_max_taken_pred_per_cycle
+        s._cfg_initial_pc = cfg_initial_pc
 
         # --- Local helper constructors (for R32 compliance) ---
         def _make_bac_tick_resp(status_change=False, activity=False):
@@ -1146,8 +1148,8 @@ class BACCL(Component):
         def up_bac():
             if s.reset:
                 # Reset all per-thread state (whole-array matching construct initial)
-                s._state_reg_bacPC = [0] * cfg_num_threads
-                s._next_bacPC = [0] * cfg_num_threads
+                s._state_reg_bacPC = [s._cfg_initial_pc] * cfg_num_threads
+                s._next_bacPC = [s._cfg_initial_pc] * cfg_num_threads
                 s._state_reg_bacStatus = [0] * cfg_num_threads
                 s._next_bacStatus = [0] * cfg_num_threads
                 s._state_reg_pending_resteer_ack = [False] * cfg_num_threads
