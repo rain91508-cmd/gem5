@@ -136,7 +136,11 @@ class O3CoreBareMetalTbCL(Component):
             from o3.interfaces.fetch_icache_ifc import ICacheToFetchResp
             for req in s._icache_pending:
                 if s._is_addr_loaded(req.icache_req_vaddr):
-                    data = s.mem_read(req.icache_req_vaddr, size=8)
+                    # Read a full cache line (64 bytes) so the fetch unit
+                    # can extract all 16 instructions from one response.
+                    # mem_read returns a little-endian Python int (arbitrary
+                    # precision), which _extract_inst shifts/masks correctly.
+                    data = s.mem_read(req.icache_req_vaddr, size=64)
                     fault = 0
                 else:
                     data = 0
@@ -178,11 +182,11 @@ class O3CoreBareMetalTbCL(Component):
         s._dcache_load_resp_fifo = []
         s._dcache_store_resp_fifo = []
 
-        def _dcache_load_pa_req_method(req):
-            s._dcache_load_pending.append(req)
-
         def _dcache_store_pa_req_method(req):
             s._dcache_store_pending.append(req)
+
+        def _dcache_load_pa_req_method(req):
+            s._dcache_load_pending.append(req)
 
         s._dcache_load_pa_req_method = _dcache_load_pa_req_method
         s._dcache_store_pa_req_method = _dcache_store_pa_req_method
@@ -191,7 +195,8 @@ class O3CoreBareMetalTbCL(Component):
         def up_dcache_load_resp():
             from o3.interfaces.lsq_dcache_ifc import LoadDCacheResp
             for req in s._dcache_load_pending:
-                data = s.mem_read(req.phys_addr, size=req.size)
+                pa = s._norm_addr(req.phys_addr)
+                data = s.mem_read(pa, size=req.size)
                 resp = LoadDCacheResp(
                     idx=req.idx,
                     is_frag1=req.is_frag1,
@@ -217,11 +222,12 @@ class O3CoreBareMetalTbCL(Component):
         def up_dcache_store_resp():
             from o3.interfaces.lsq_dcache_ifc import StoreDCacheResp
             for req in s._dcache_store_pending:
-                if req.phys_addr == s._cfg_exit_addr:
+                pa = s._norm_addr(req.phys_addr)
+                if pa == (s._cfg_exit_addr & 0xFFFFFFFF):
                     s.exit_code = req.data
                     s.halted = True
                 else:
-                    s.mem_write(req.phys_addr, size=req.size, data=req.data)
+                    s.mem_write(pa, size=req.size, data=req.data)
                 resp = StoreDCacheResp(
                     idx=req.idx,
                     is_frag1=req.is_frag1,
@@ -352,6 +358,16 @@ class O3CoreBareMetalTbCL(Component):
         if page_num not in s.pages:
             s.pages[page_num] = bytearray(s._PAGE_SIZE)
         return s.pages[page_num]
+
+    def _norm_addr(s, addr):
+        """Normalize a physical address to unsigned 32-bit.
+
+        rvSext returns signed Python ints for sign-extended 64-bit
+        addresses (e.g., 0x80001000 becomes -0x7ffff000). The test ELF
+        uses 32-bit unsigned addresses, so mask to 32-bit to match the
+        address space used by load_elf/mem_read/mem_write.
+        """
+        return addr & 0xFFFFFFFF
 
     def mem_read(s, addr, size=8):
         """Read `size` bytes from `addr` as a little-endian int.

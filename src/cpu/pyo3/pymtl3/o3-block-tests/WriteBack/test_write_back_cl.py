@@ -528,15 +528,12 @@ class TestROBUpdate:
         dut.sim_tick()
 
         assert len(calls) == 1
-        info = calls[0]
-        # WB-NEW-13: individual params, not dict
-        # (seqnum, tid, dest_phys_reg, fault, set_completed, branch_taken,
-        #  branch_mispredict, actual_target, eff_addr)
-        assert info[0] == 42  # seqnum
-        assert info[1] == 0   # tid
-        assert info[4] is True  # set_completed
-        assert info[2] == [7, 0]  # dest_phys_reg
-        assert len(info) == 9  # no result_data field
+        # wb_rob_update is called with a single WBToROBUpdate object
+        update = calls[0][0]
+        assert update.wb_rob_update_valid[0] is True
+        assert update.wb_rob_update_seqnum[0] == 42
+        assert update.wb_rob_update_set_completed[0] is True
+        assert update.wb_rob_update_set_can_commit[0] is True
 
     def test_squashed_completion_skips_rob_update(self):
         dut = make_write_back()
@@ -564,7 +561,8 @@ class TestROBUpdate:
         dut.sim_tick()
 
         assert len(calls) == 1
-        assert calls[0][3] == 3  # fault (4th param, 0-indexed)
+        update = calls[0][0]
+        assert update.wb_rob_update_fault[0].fault_code == 3
 
 
 class TestPendingWBQueue:
@@ -1327,8 +1325,8 @@ class TestIndividualParams:
             f"WB-NEW-2: wb_fault should pass 3 args, got {arg_counts}"
         )
 
-    def test_wb_rob_update_called_with_individual_args_not_dict(self):
-        """wb_rob_update(seqnum, tid, ...) — 9 individual args, not 1 dict."""
+    def test_wb_rob_update_called_with_single_wbtorobupdate_object(self):
+        """wb_rob_update(update) — single WBToROBUpdate object (batched)."""
         dut = make_write_back()
         arg_counts = []
         dut.wb_rob_update.method = lambda *args: arg_counts.append(len(args))
@@ -1339,8 +1337,8 @@ class TestIndividualParams:
         dut.fu_complete(b)
         dut.sim_tick()
 
-        assert arg_counts == [9], (
-            f"WB-NEW-13: wb_rob_update should pass 9 individual args, got {arg_counts}"
+        assert arg_counts == [1], (
+            f"wb_rob_update should pass 1 WBToROBUpdate object, got {arg_counts}"
         )
 
 

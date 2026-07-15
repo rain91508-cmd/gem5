@@ -508,6 +508,16 @@ class FUPoolCL(Component):
                         # No extractor available — just store raw result
                         for d in range(req.dest_count):
                             bundle.result_data[d].valid = True
+                else:
+                    # No compute method (e.g. SimpleNamespace fallback from
+                    # Dispatch when machInst=0). Mark bundle valid so the
+                    # instruction completes and doesn't deadlock the pipeline.
+                    bundle.valid = True
+                    bundle.seqnum = req.seqnum
+                    bundle.tid = getattr(req.inst, 'tid', 0) if req.inst else 0
+                    bundle.squashed = False
+                    bundle.dest_count = req.dest_count
+                    bundle.wbinfo = req.wbinfo
             return method
 
         def _build_operands(inst, operands_data):

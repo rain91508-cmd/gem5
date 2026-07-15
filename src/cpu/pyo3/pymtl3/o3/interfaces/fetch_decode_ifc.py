@@ -35,6 +35,9 @@ class DynInstFetchDecode:
     fd_inst_flat_dest_reg: List[RegId] = field(
         default_factory=lambda: [RegId()] * P.MaxDestRegs
     )
+    fd_inst_flat_src_reg: List[RegId] = field(
+        default_factory=lambda: [RegId()] * P.MaxSrcRegs
+    )  # Flattened architectural source register IDs (Spec Section 1.1)
     fd_inst_is_nop: bool = False
     fd_inst_can_issue: bool = False
     fd_inst_pred_taken: bool = False
@@ -63,6 +66,9 @@ class DynInstFetchDecode:
             "fd_inst_num_dests": self.fd_inst_num_dests,
             "fd_inst_flat_dest_reg": [
                 r.to_dict() for r in self.fd_inst_flat_dest_reg
+            ],
+            "fd_inst_flat_src_reg": [
+                r.to_dict() for r in self.fd_inst_flat_src_reg
             ],
             "fd_inst_is_nop": bool(self.fd_inst_is_nop),
             "fd_inst_can_issue": bool(self.fd_inst_can_issue),
@@ -97,6 +103,13 @@ class DynInstFetchDecode:
                 for r in d.get(
                     "fd_inst_flat_dest_reg",
                     [RegId().to_dict()] * P.MaxDestRegs,
+                )
+            ],
+            fd_inst_flat_src_reg=[
+                RegId.from_dict(r)
+                for r in d.get(
+                    "fd_inst_flat_src_reg",
+                    [RegId().to_dict()] * P.MaxSrcRegs,
                 )
             ],
             fd_inst_is_nop=d.get("fd_inst_is_nop", False),

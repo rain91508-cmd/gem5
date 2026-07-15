@@ -267,12 +267,44 @@ class PhysRegFileCL(Component):
         # (Spec §2.2, §4.2). Fixed port mapping (writeback slot w ↔
         # pending slot w); no runtime slot parameter.
         # -------------------------------------------------------------------
-        # Closure factory: bind (cls_name, port_idx) into the method.
+        # ADR 0025: WriteBack passes dest_phys_reg[d] as a flat_index (int),
+        # not a PhysRegId. Normalize here to a PhysRegId so downstream
+        # up_commit can uniformly access .index (per-class index).
+        _cls_to_base = {
+            "int":     P.FlatIndexBase_Int,
+            "float":   P.FlatIndexBase_Float,
+            "vec":     P.FlatIndexBase_Vec,
+            "vecelem": P.FlatIndexBase_VecElem,
+            "vecpred": P.FlatIndexBase_VecPred,
+            "mat":     P.FlatIndexBase_Mat,
+            "cc":      P.FlatIndexBase_CC,
+        }
+        _cls_to_reg_class = {
+            "int":     REG_CLASS_INT,
+            "float":   REG_CLASS_FLOAT,
+            "vec":     REG_CLASS_VEC,
+            "vecelem": REG_CLASS_VEC_ELEM,
+            "vecpred": REG_CLASS_VEC_PRED,
+            "mat":     REG_CLASS_MAT,
+            "cc":      REG_CLASS_CC,
+        }
+
         def _make_write_method(cls_name, port_idx):
+            _base = _cls_to_base[cls_name]
+            _reg_class = _cls_to_reg_class[cls_name]
+
             def method(phys_reg, value, byte_enable=None):
                 if byte_enable is None:
                     # Default ALL_ONES (Spec §2.2)
                     byte_enable = (1 << (P.MaxDataWidth // 8)) - 1
+                # ADR 0025: accept int (flat_index) or PhysRegId
+                if isinstance(phys_reg, int):
+                    flat = phys_reg
+                    phys_reg = PhysRegId(
+                        reg_class=_reg_class,
+                        index=flat - _base,
+                        flat_index=flat,
+                    )
                 buf = getattr(s, f"pending_{cls_name}")[port_idx]
                 # Buffer into pending_* (Layer 1 writes pending only — R19)
                 buf.valid = True

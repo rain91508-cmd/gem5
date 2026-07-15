@@ -993,7 +993,7 @@ class ROBCL(Component):
                                     and commit_req.rob_squash_req
                                     and commit_req.rob_squash_thread == itid):
                                 s._state_youngest_seqnum[itid] = inst.get(
-                                    "seqnum", 0
+                                    "ri_inst_seqnum", inst.get("seqnum", 0)
                                 )
                             inserted_any = True
                     s._state_count[itid] = vcounts[itid]
@@ -1207,23 +1207,40 @@ class ROBCL(Component):
 
     def _fill_entry_from_inst(s, entry, inst, set_can_commit, set_executed,
                               allocated_new):
-        """Fill ROBEntry from instruction dict (spec Section 2.2, ADR 0005)."""
-        entry.seqnum = inst.get("seqnum", 0)
-        entry.tid = inst.get("tid", 0)
-        entry.pc = inst.get("pc", 0)
-        entry.num_dests = inst.get("num_dests", 0)
-        regs = inst.get("flat_dest_reg")
+        """Fill ROBEntry from instruction dict (spec Section 2.2, ADR 0005).
+
+        Rename sends ri_inst_* prefixed keys (from RenameInst.to_dict()).
+        Test harnesses may use bare keys (seqnum, tid, pc, ...). Try
+        ri_inst_* first, fall back to bare keys.
+        """
+        entry.seqnum = inst.get("ri_inst_seqnum", inst.get("seqnum", 0))
+        entry.tid = inst.get("ri_inst_tid", inst.get("tid", 0))
+        entry.pc = inst.get("ri_inst_pc", inst.get("pc", 0))
+        entry.num_dests = inst.get("ri_inst_num_dests", inst.get("num_dests", 0))
+        regs = inst.get("ri_inst_flat_dest_reg", inst.get("flat_dest_reg"))
         if regs is not None:
             for d in range(s._cfg_max_dest_regs):
-                entry.flat_dest_reg[d] = regs[d]
-        regs = inst.get("phys_dest_reg")
+                r = regs[d] if d < len(regs) else None
+                if r is None:
+                    entry.flat_dest_reg[d] = RegId()
+                elif isinstance(r, dict):
+                    entry.flat_dest_reg[d] = RegId.from_dict(r)
+                else:
+                    entry.flat_dest_reg[d] = r
+        regs = inst.get("ri_inst_phys_dest_reg", inst.get("phys_dest_reg"))
         if regs is not None:
             for d in range(s._cfg_max_dest_regs):
-                entry.phys_dest_reg[d] = regs[d]
+                r = regs[d] if d < len(regs) else None
+                if r is None:
+                    entry.phys_dest_reg[d] = PhysRegId()
+                elif isinstance(r, dict):
+                    entry.phys_dest_reg[d] = PhysRegId.from_dict(r)
+                else:
+                    entry.phys_dest_reg[d] = r
         # ADR 0005: allocated_new passed from Rename (not from inst dict)
         for d in range(s._cfg_max_dest_regs):
             entry.allocated_new[d] = allocated_new[d]
-        entry.is_store = inst.get("is_store", False)
+        entry.is_store = inst.get("ri_inst_is_store", inst.get("is_store", False))
         entry.strictly_ordered = inst.get("strictly_ordered", False)
         entry.serialize_after = inst.get("serialize_after", False)
         entry.num_misc_dests = inst.get("num_misc_dests", 0)

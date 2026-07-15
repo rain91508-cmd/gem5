@@ -190,8 +190,23 @@ class O3ControlCL(Component):
         # cpu_trap: aliased from Commit
         s.cpu_trap = s.commit.cpu_trap
 
-        # rename_to_iew: aliased from Rename (Type=RenameToIEWReq propagates)
-        s.rename_to_iew = s.rename.rename_to_iew
+        # rename_to_iew: pass-through from Rename's CallerIfcCL to an
+        # externally-wired CallerIfcCL. Rename fires its CallerIfcCL →
+        # O3Control's intercept CalleeIfcCL → fires O3Control's forward
+        # CallerIfcCL → (= wired at O3CoreCL level to) IEW's CalleeIfcCL.
+        # This avoids multi-level //= wiring (s.control.rename.rename_to_iew
+        # //= s.iew.rename_to_iew) which PyMTL3 does not support.
+        s.call_rename_to_iew = CallerIfcCL(Type=None)
+
+        def _rename_to_iew_method(req):
+            s.call_rename_to_iew(req)
+
+        s.rename_to_iew = CalleeIfcCL(
+            method=_rename_to_iew_method,
+            rdy=lambda: s.call_rename_to_iew.rdy(),
+        )
+        # Wire Rename's CallerIfcCL → O3Control's intercept CalleeIfcCL
+        s.rename.rename_to_iew //= s.rename_to_iew
 
         # ADR 0008: 5 LSQ pass-through CallerIfcCLs aliased from Commit.
         # O3CoreCL wires each to IEW's matching CalleeIfcCL input via //=.

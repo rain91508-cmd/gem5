@@ -1325,6 +1325,30 @@ class LSQParentCL(Component):
 
         s.up_process = up_process
 
+        # --- Store execution completion notification (Spec §3.4, §3.5) ---
+        # When a normal (non-squashed) store reaches fsm='executed' (STA +
+        # STD + DTLB all complete), fire lsq_execute_resp to WriteBack so
+        # the ROB marks the store completed + can_commit.  Without this,
+        # Commit never retires the store, commit_stores never fires, and
+        # the store never reaches the D-Cache.
+        # One-shot gate: execute_resp_notified on the SQ entry prevents
+        # duplicate notifications.  Must run AFTER SQStoreCL's
+        # up_once_store_translated and up_once_waiting_data_to_executed
+        # (which set fsm='executed').
+        @update_once
+        def up_once_store_execute_resp():
+            for idx in range(s.cfg_sq_size):
+                entry = s.sq_store.state_sq[idx]
+                if (entry["valid"]
+                        and entry["fsm"] == "executed"
+                        and not entry["execute_resp_notified"]):
+                    s.lsq_execute_resp(LSQExecuteRespBundle.create_store_bypass(
+                        entry["seqnum"], entry["tid"], squashed=False,
+                    ))
+                    entry["execute_resp_notified"] = True
+
+        s.up_once_store_execute_resp = up_once_store_execute_resp
+
         # --- Constraints: CalleeIfcCL methods run before @update_once ---
         # Note: commit_stores is direct-forward (no pending state, no
         # interaction with up_process) — no constraint needed, matching
@@ -1348,6 +1372,11 @@ class LSQParentCL(Component):
             # ADR 0017: LQCoreCL's violation detection must run before
             # LSQParent reads pending_violation_detected.
             U(s.lq_core.up_process) < U(up_process),
+            # Store execute_resp: must run AFTER SQStoreCL's FSM transition
+            # blocks (which set fsm='executed') so the scan sees the updated
+            # state in the same cycle.
+            U(s.sq_store.up_once_store_translated)      < U(up_once_store_execute_resp),
+            U(s.sq_store.up_once_waiting_data_to_executed) < U(up_once_store_execute_resp),
             # ADR 0028: C5 fu_or_lsq_done scan removed (IQ entry freed at issue).
         )
 

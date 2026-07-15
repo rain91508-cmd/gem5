@@ -504,7 +504,17 @@ class CommitCL(Component):
                 s._pending_rob_resp = None
             else:
                 poll_req = s._pre_rob_req
-                poll_req.rob_read_head_req = False
+                # Spec Section 3.9: Commit reads the ROB head entry
+                # combinationally every cycle. We request the head for
+                # _state_selected_thread (the last cycle's selection) so
+                # rob_head_inst is populated. For single-threaded this is
+                # always correct; for multi-threaded, selected_tid usually
+                # matches _state_selected_thread (round-robin advances by 1
+                # each cycle, so re-fetch is needed only on policy miss).
+                # rob_read_head_req has NO effect on up_rob state (it only
+                # drives the combinational response in _rob_commit_method).
+                poll_req.rob_read_head_req = True
+                poll_req.rob_read_head_thread = s._state_selected_thread
                 poll_req.rob_retire_req = False
                 poll_req.rob_squash_req = False
                 poll_req.rob_find_req = False
@@ -823,8 +833,16 @@ class CommitCL(Component):
                 if (s._next_commit_status[selected_tid] ==
                         CommitStatus.Running):
                     # commitInsts loop (Spec Section 3.2)
-                    if (rob_resp.rob_head_valid and
-                            rob_resp.rob_head_ready):
+                    # Use per-thread valid/ready (always populated by ROB
+                    # regardless of rob_read_head_req). The poll sets
+                    # rob_read_head_req=True with rob_read_head_thread=
+                    # _state_selected_thread, so rob_head_inst is populated
+                    # for that thread. For single-threaded (MaxThreads=1)
+                    # selected_tid always equals _state_selected_thread.
+                    # TODO: multi-threaded needs a re-fetch when they differ.
+                    head_valid = rob_resp.rob_head_valid_per_thread[selected_tid]
+                    head_ready = rob_resp.rob_head_ready_per_thread[selected_tid]
+                    if head_valid and head_ready:
                         head = rob_resp.rob_head_inst
 
                         # Update PC to head instruction's PC

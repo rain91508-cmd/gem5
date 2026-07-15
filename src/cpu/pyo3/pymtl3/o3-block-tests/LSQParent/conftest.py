@@ -55,6 +55,10 @@ def make_lsq_parent(**kwargs):
     # Parent-driven external CallerIfcCLs (fired by parent's up_process)
     dut.violation_signal.method = lambda *a, **k: None
     dut.squash_complete.method = lambda *a, **k: None
+    # Store execute resp: fired by up_once_store_execute_resp when a store
+    # reaches fsm='executed'. Default no-op mock; tests that verify store
+    # completion override this.
+    dut.lsq_execute_resp.method = lambda *a, **k: None
     # ADR 0028: fu_or_lsq_done_idx removed (IQ entry freed at issue time).
     # ADR 0025: ro_inst_executed removed (completion arrival IS executed signal).
     # G6: dcache_resp is now a parent-level CalleeIfcCL (ADR 0023).  Its

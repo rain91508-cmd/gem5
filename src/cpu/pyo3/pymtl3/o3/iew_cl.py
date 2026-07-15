@@ -140,6 +140,25 @@ class IEWCL(Component):
         s.ro_vector.rf_read //= s.phys_reg_file.read_reg_vector
         s.ro_mem.rf_read //= s.phys_reg_file.read_reg_mem
 
+        # --- WriteBack → PhysRegFile: rf_write (per-class per-port) ---
+        # ADR 0010: PhysRegFile is a peer of WriteBack inside IEW. Wire each
+        # WriteBack.rf_write[cls][w] CallerIfcCL to the matching PhysRegFile
+        # writeReg_<cls>_<w> CalleeIfcCL. Class name ordering matches
+        # WriteBackCL._WRITE_PORTS_PER_CLASS and PhysRegFile construct.
+        _wb_cls_names = [
+            "int", "float", "vec", "vecelem", "vecpred", "mat", "cc",
+        ]
+        for _cls_idx, _cls_name in enumerate(_wb_cls_names):
+            _has_attr = f"cfg_has_{_cls_name}"
+            if getattr(s.phys_reg_file, _has_attr, False):
+                _n_ports = s.write_back.cfg_write_ports_per_class[_cls_idx]
+                for _w in range(_n_ports):
+                    _wb_port = s.write_back.rf_write[_cls_idx][_w]
+                    _rf_port = getattr(
+                        s.phys_reg_file, f"writeReg_{_cls_name}_{_w}",
+                    )
+                    _wb_port //= _rf_port
+
         # --- ScoreboardCL (ADR 0010): peer of PhysRegFile ---
         # IEW owns register-busy state. WriteBack is the only writer (via
         # sb_setReg → wb_set_req, internal IEW wiring). Rename queries via
@@ -207,7 +226,18 @@ class IEWCL(Component):
         s.pending_ic_squash_seqnum = [0] * s.cfg_max_threads
 
         # --- Exported CalleeIfcCL ports (inputs from external blocks) ---
-        s.rename_to_iew = s.dispatch.rename_to_iew
+        # rename_to_iew: pass-through to dispatch.rename_to_iew.
+        # Use direct method call (G5 pattern) instead of //= because
+        # the //= connection + CLLineTracePass wrapping has issues with
+        # CallerIfcCL→CalleeIfcCL pass-through. Direct call is simpler
+        # and works reliably for internal parent→sub wiring.
+        def _rename_to_iew_method(req):
+            s.dispatch.rename_to_iew(req)
+
+        s.rename_to_iew = CalleeIfcCL(
+            method=_rename_to_iew_method,
+            rdy=lambda: s.dispatch.rename_to_iew.rdy(),
+        )
 
         # ADR 0005: Single backward_ctrl_in bus input decodes bc_iew_squash
         # + bc_rename_squash_seqnum → pending_ic_squash_seqnum, and
@@ -244,7 +274,10 @@ class IEWCL(Component):
         )
 
         # --- Exported CallerIfcCL ports (outputs to external blocks) ---
-        s.wb_rf_write = s.write_back.rf_write
+        # ADR 0010: wb_rf_write dropped — PhysRegFile is now a peer inside
+        # IEW (same as Scoreboard), so WriteBack→PhysRegFile rf_write is
+        # internal //= wiring (see above). wb_sb_setReg also dropped for
+        # the same reason (WriteBack→Scoreboard is internal).
         # ADR 0010: wb_sb_setReg dropped — Scoreboard now lives inside IEW
         # (peer of PhysRegFile), so WriteBack→Scoreboard is internal wiring
         # (s.write_back.sb_setReg //= s.scoreboard.wb_set_req above).

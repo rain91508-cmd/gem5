@@ -700,6 +700,7 @@ class RenameCL(Component):
                 ri_inst_pc=dr_inst.dr_inst_pc,
                 ri_inst_num_srcs=dr_inst.dr_inst_num_srcs,
                 ri_inst_num_dests=dr_inst.dr_inst_num_dests,
+                ri_inst_static_opcode=dr_inst.dr_inst_static_opcode,
                 ri_inst_flat_dest_reg=list(dr_inst.dr_inst_flat_dest_reg),
                 ri_inst_flat_src_reg=list(dr_inst.dr_inst_flat_src_reg),
                 ri_inst_op_class=op_class,
@@ -1417,6 +1418,39 @@ class RenameCL(Component):
                     continue
 
                 # --------------------------------------------------
+                # Build sb_unset request and call (Spec Section 3.4)
+                # MUST be called BEFORE sb_query so the query sees the
+                # pending_unset bypass for dests allocated in this same
+                # Rename beat (intra-beat WAW → RAW dependency: LUI writes
+                # x5, SD reads x5 in the same beat). Without this ordering,
+                # the query returns ready=True for the freshly-allocated
+                # phys reg (initial state=1) and SD issues prematurely,
+                # reading stale PRF data.
+                # --------------------------------------------------
+                sb_unset_req = s._pre_sb_unset_req
+                for slot in range(s._cfg_max_width * s._cfg_max_dest_regs):
+                    sb_unset_req.sb_unset_valid[slot] = False
+                    sb_unset_req.sb_unset_phys_reg[slot] = s._make_phys_reg_id()
+                for inst_idx in range(s._cfg_max_width * s._cfg_max_dest_regs):
+                    if inst_idx >= num_renamed:
+                        break
+                    _, ri_inst = collected[inst_idx]
+                    dst_base = inst_idx * s._cfg_max_dest_regs
+                    for d_idx in range(s._cfg_max_dest_regs):
+                        if d_idx >= ri_inst.ri_inst_num_dests:
+                            break
+                        slot = dst_base + d_idx
+                        if slot < P.MaxWidth * s._cfg_max_dest_regs:
+                            sb_unset_req.sb_unset_valid[slot] = True
+                            sb_unset_req.sb_unset_phys_reg[slot] = (
+                                rename_resp.rename_new_phys_reg[slot]
+                            )
+
+                # Call sb_unset (external CallerIfcCL)
+                if s.sb_unset.rdy.method is not None and s.sb_unset.rdy():
+                    s.sb_unset(sb_unset_req)
+
+                # --------------------------------------------------
                 # Build sb_query request and call (Spec Section 3.3)
                 # --------------------------------------------------
                 sb_query_req = s._pre_sb_query_req
@@ -1447,32 +1481,6 @@ class RenameCL(Component):
                     sb_query_resp = s._pre_sb_query_resp
                     for slot in range(s._cfg_max_width * s._cfg_max_src_regs):
                         sb_query_resp.sb_query_ready[slot] = True
-
-                # --------------------------------------------------
-                # Build sb_unset request and call (Spec Section 3.4)
-                # --------------------------------------------------
-                sb_unset_req = s._pre_sb_unset_req
-                for slot in range(s._cfg_max_width * s._cfg_max_dest_regs):
-                    sb_unset_req.sb_unset_valid[slot] = False
-                    sb_unset_req.sb_unset_phys_reg[slot] = s._make_phys_reg_id()
-                for inst_idx in range(s._cfg_max_width * s._cfg_max_dest_regs):
-                    if inst_idx >= num_renamed:
-                        break
-                    _, ri_inst = collected[inst_idx]
-                    dst_base = inst_idx * s._cfg_max_dest_regs
-                    for d_idx in range(s._cfg_max_dest_regs):
-                        if d_idx >= ri_inst.ri_inst_num_dests:
-                            break
-                        slot = dst_base + d_idx
-                        if slot < P.MaxWidth * s._cfg_max_dest_regs:
-                            sb_unset_req.sb_unset_valid[slot] = True
-                            sb_unset_req.sb_unset_phys_reg[slot] = (
-                                rename_resp.rename_new_phys_reg[slot]
-                            )
-
-                # Call sb_unset (external CallerIfcCL)
-                if s.sb_unset.rdy.method is not None and s.sb_unset.rdy():
-                    s.sb_unset(sb_unset_req)
 
                 # --------------------------------------------------
                 # Fill in physical registers and src_ready

@@ -121,7 +121,9 @@ class O3CoreCL(Component):
         s.frontend.decode_to_rename //= s.control.decode_from
 
         # Rename.rename_to_iew → IEW.rename_to_iew
-        s.control.rename_to_iew //= s.iew.rename_to_iew
+        # O3ControlCL exposes call_rename_to_iew (CallerIfcCL) that fires
+        # when its rename_to_iew CalleeIfcCL is invoked by Rename.
+        s.control.call_rename_to_iew //= s.iew.rename_to_iew
 
         # IEW.iew_to_commit → Commit.iew_from
         s.iew.iew_to_commit //= s.control.iew_from

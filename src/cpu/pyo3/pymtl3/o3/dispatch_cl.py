@@ -21,6 +21,15 @@ _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
+# pyisa decoder path — same setup as decode_cl.py. Needed so Dispatch can
+# re-decode the real pyisa Instruction object (with category + compute())
+# from the carried machInst word (ri_inst_static_opcode). Rename serializes
+# DynInstRename to a dict via to_dict(), losing any real object reference;
+# re-decoding here is the cleanest way to recover the executable inst.
+_pyisa_dir = os.path.join(os.path.dirname(__file__), "..", "..", "util", "pyisa", "out")
+if _pyisa_dir not in sys.path:
+    sys.path.insert(0, _pyisa_dir)
+
 from pymtl3 import (
     CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
 )
@@ -28,6 +37,14 @@ from .interfaces.dispatch_iq_ifc import IQDispatchReq
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from .interfaces.types import PhysRegId
 from .params import O3Params as P
+
+# Module-level decoder singleton. decode_inst(machInst) returns a real
+# pyisa Instruction subclass instance with class-level `category` attribute
+# and a `compute(operands)` method — both required by FUPool._build_operands.
+# Lazy import: riscv.decoder triggers `from pyisa.riscv.runtime import ...`,
+# which relies on _pymtl3_dir being on sys.path (added above).
+from riscv.decoder import Decoder as _RiscvDecoder
+_decoder_singleton = _RiscvDecoder()
 
 
 # FSM states
@@ -222,6 +239,25 @@ class DispatchCL(Component):
             # expects ints (0/1) for bitwise operations.
             ready_src = [1 if v else 0 for v in ready_src]
 
+            # --- Number of source/dest registers ---
+            # Real Rename emits ri_inst_num_srcs/ri_inst_num_dests and pads
+            # phys_src_reg/phys_dest_reg with default PhysRegId() up to
+            # MaxSrcRegs/MaxDestRegs (so to_dict() always serializes 4 entries).
+            # The authoritative count is ri_inst_num_srcs/ri_inst_num_dests.
+            # Test-harness format omits ri_inst_num_srcs — in that case the
+            # phys_src_reg list length IS the actual count (no padding).
+            # When phys_src_reg is also absent, fall back to ready_src length.
+            num_srcs = inst_dict.get(
+                "ri_inst_num_srcs",
+                len(phys_src) if phys_src else len(ready_src),
+            )
+            num_dests = inst_dict.get("ri_inst_num_dests", len(phys_dest))
+            # Truncate padded lists to actual counts so downstream
+            # consumers (ReadOperand, WriteBack, IQ) see consistent state.
+            phys_src = phys_src[:num_srcs]
+            phys_dest = phys_dest[:num_dests]
+            ready_src = ready_src[:num_srcs]
+
             # --- Sequence number & thread ID ---
             seqnum = inst_dict.get("ri_inst_seqnum", inst_dict.get("seqnum", 0))
             tid = inst_dict.get("ri_inst_tid", inst_dict.get("tid", 0))
@@ -247,21 +283,53 @@ class DispatchCL(Component):
                 inst_dict.get("IsNonSpeculative", False)
             )
 
+            # --- Machine instruction word (for re-decoding) ---
+            # Priority: ri_inst_static_opcode (real Rename) →
+            # dr_inst_static_opcode (test harness using Decode format) →
+            # static_opcode (bare test harness).
+            mach_inst = inst_dict.get(
+                "ri_inst_static_opcode",
+                inst_dict.get(
+                    "dr_inst_static_opcode",
+                    inst_dict.get("static_opcode", 0),
+                ),
+            )
+
             # --- Memory size ---
+            # Decode from mach_inst if not explicitly provided.
+            # RISC-V funct3 field determines access size for load/store ops.
+            from .decode_cl import _extract_mem_size
             mem_size = inst_dict.get("mem_size", 0)
+            if mem_size == 0 and mach_inst != 0:
+                mem_size = _extract_mem_size(mach_inst)
 
             # --- PC ---
             pc = inst_dict.get("ri_inst_pc", inst_dict.get("pc", 0))
 
             real_inst = inst_dict.get("inst")
+            if real_inst is None and mach_inst != 0:
+                # Re-decode the machInst word to recover a real pyisa
+                # Instruction object with `category` (class attribute, needed
+                # by FUPool._build_operands to pick the right Operands
+                # dataclass) and `compute(operands)` (needed by FUPool to
+                # execute). Rename serializes DynInstRename via to_dict(),
+                # which drops any real object reference, so the only way to
+                # recover a runnable Instruction downstream is to re-decode
+                # from the carried machInst word.
+                #
+                # D3: no try/except — if the decoder raises, it indicates
+                # a real bug (corrupted machInst or decoder gap) and must
+                # propagate rather than be silently swallowed.
+                real_inst = _decoder_singleton.decode_inst(mach_inst)
+
             if real_inst is not None:
                 real_inst.seqnum = seqnum
                 real_inst.tid = tid
                 real_inst.op_class = op_class_str
                 real_inst.phys_src_reg = phys_src
                 real_inst.phys_dest_reg = phys_dest
-                real_inst.numSrcRegs = len(phys_src)
-                real_inst.numDestRegs = len(phys_dest)
+                real_inst.numSrcRegs = num_srcs
+                real_inst.numDestRegs = num_dests
                 inst = real_inst
             else:
                 inst = types.SimpleNamespace(
@@ -270,14 +338,14 @@ class DispatchCL(Component):
                     op_class=op_class_str,
                     phys_src_reg=phys_src,
                     phys_dest_reg=phys_dest,
-                    numSrcRegs=len(phys_src),
-                    numDestRegs=len(phys_dest),
+                    numSrcRegs=num_srcs,
+                    numDestRegs=num_dests,
                 )
 
             return IQDispatchReq(
                 inst=inst,
-                num_src_regs=len(phys_src),
-                num_dest_regs=len(phys_dest),
+                num_src_regs=num_srcs,
+                num_dest_regs=num_dests,
                 phys_src_reg=phys_src,
                 phys_dest_reg=phys_dest,
                 ready_src_idx=ready_src,
@@ -392,7 +460,16 @@ class DispatchCL(Component):
                 iq_req = _build_iq_req(head_inst)
                 head_seqnum = head_inst.get("ri_inst_seqnum", head_inst.get("seqnum", 0))
                 head_pc = head_inst.get("ri_inst_pc", head_inst.get("pc", 0))
+                # Decode mem_size from mach_inst if not explicitly provided
                 head_mem_size = head_inst.get("mem_size", 0)
+                if head_mem_size == 0:
+                    _mi = head_inst.get(
+                        "ri_inst_static_opcode",
+                        head_inst.get("dr_inst_static_opcode", 0),
+                    )
+                    if _mi != 0:
+                        from .decode_cl import _extract_mem_size
+                        head_mem_size = _extract_mem_size(_mi)
                 if is_load:
                     # Bug 5: pass dest_phys_reg so LSQ can construct
                     # LSQExecuteRespBundle with correct wbinfo.dest_phys_reg

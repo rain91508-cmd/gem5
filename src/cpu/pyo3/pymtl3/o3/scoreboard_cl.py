@@ -494,12 +494,23 @@ class ScoreboardCL(Component):
             method=_query_req_method, rdy=_query_req_rdy,
         )
 
-        # --- wb_set_req: single PhysRegId from WriteBack.sb_setReg
+        # --- wb_set_req: single dest reg from WriteBack.sb_setReg
         # Routes to the first free slot in pending_wb_set[]. Short-circuits
         # serializing regs. With WritebackWidth * MaxDestRegs slots and
         # WritebackWidth writes per cycle, capacity is sufficient.
+        #
+        # ADR 0025: WriteBack passes dest_phys_reg as a flat_index (int)
+        # from WBInfo.dest_phys_reg[d]. Older code passed a PhysRegId.
+        # Accept both: int (flat_index) or PhysRegId (.flat_index attr).
+        # Internally store a PhysRegId so downstream consumers (Tier 3
+        # wb_hit check) can uniformly access .flat_index.
         def _wb_set_req_method(phys_reg):
-            idx = phys_reg.flat_index
+            if isinstance(phys_reg, int):
+                flat = phys_reg
+                phys_reg = PhysRegId(flat_index=flat)
+            else:
+                flat = phys_reg.flat_index
+            idx = flat
             if s.cfg_is_always_ready[idx]:
                 return  # short-circuit serializing register
             for j in range(s.cfg_pending_wb_set_size):

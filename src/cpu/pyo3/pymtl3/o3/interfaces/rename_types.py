@@ -12,6 +12,7 @@ from ..params import O3Params as P
 from .types import (
     PhysRegId,
     RegId,
+    _u32,
     _u48,
     _u64,
 )
@@ -32,6 +33,13 @@ class DynInstRename:
     ri_inst_pc: int = 0  # PC
     ri_inst_num_srcs: int = 0  # Number of source registers
     ri_inst_num_dests: int = 0  # Number of destination registers
+    # Machine instruction word (32-bit RISC-V encoding, or 16-bit compressed
+    # in the low bits). Carried from Decode's dr_inst_static_opcode so that
+    # IEW (Dispatch) can re-decode the real pyisa Instruction object with
+    # category/compute() — required by FUPool._build_operands. Without this,
+    # the only inst reference available to Dispatch is a SimpleNamespace
+    # lacking `category`, which breaks FU execution.
+    ri_inst_static_opcode: int = 0
 
     # --- Architectural register IDs ---
     ri_inst_flat_src_reg: List[RegId] = field(
@@ -88,6 +96,7 @@ class DynInstRename:
             "ri_inst_pc": _u64(self.ri_inst_pc),
             "ri_inst_num_srcs": self.ri_inst_num_srcs,
             "ri_inst_num_dests": self.ri_inst_num_dests,
+            "ri_inst_static_opcode": _u32(self.ri_inst_static_opcode),
             "ri_inst_flat_src_reg": [
                 r.to_dict() for r in self.ri_inst_flat_src_reg
             ],
@@ -138,6 +147,7 @@ class DynInstRename:
             ri_inst_pc=d.get("ri_inst_pc", 0),
             ri_inst_num_srcs=d.get("ri_inst_num_srcs", 0),
             ri_inst_num_dests=d.get("ri_inst_num_dests", 0),
+            ri_inst_static_opcode=d.get("ri_inst_static_opcode", 0),
             ri_inst_flat_src_reg=[
                 RegId.from_dict(r)
                 for r in d.get(

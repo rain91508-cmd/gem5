@@ -53,6 +53,7 @@ from riscv.decoder import (
     decode_numSrcRegs,
     decode_opClass,
     decode_branch_flag,
+    decode_srcRegIdx,
 )
 from riscv.decoder import Decoder as RiscvDecoder
 from pyisa.riscv.runtime import BranchFlags
@@ -225,6 +226,23 @@ def _sign_extend(val, width):
     if val & (1 << (width - 1)):
         val -= 1 << width
     return val
+
+
+def _extract_mem_size(machInst):
+    """Extract memory access size (bytes) from RISC-V instruction encoding.
+
+    For integer load/store ops (opcode 0x03/0x23), funct3 determines size:
+      0=byte(1), 1=halfword(2), 2=word(4), 3=doubleword(8).
+    For non-memory instructions, returns 0.
+    """
+    opcode = machInst & 0x7F
+    if opcode in (0x03, 0x23):  # LOAD, STORE
+        funct3 = (machInst >> 12) & 0x7
+        return 1 << funct3
+    if opcode in (0x07, 0x27):  # FP LOAD, FP STORE
+        funct3 = (machInst >> 12) & 0x7
+        return 1 << funct3
+    return 0
 
 
 def _extract_jal_imm(machInst):
@@ -850,6 +868,7 @@ class DecodeCL(Component):
                 dr_inst_num_srcs=inst.fd_inst_num_srcs,
                 dr_inst_num_dests=inst.fd_inst_num_dests,
                 dr_inst_flat_dest_reg=list(inst.fd_inst_flat_dest_reg),
+                dr_inst_flat_src_reg=list(inst.fd_inst_flat_src_reg),
                 dr_inst_is_nop=inst.fd_inst_is_nop,
                 dr_inst_can_issue=inst.fd_inst_can_issue,
                 dr_inst_pred_taken=inst.fd_inst_pred_taken,
@@ -930,6 +949,23 @@ class DecodeCL(Component):
                     reg_class = 0  # REG_CLASS_INT
                 dest_regs[i] = RegId(reg_class=reg_class, index=reg_idx)
             inst.fd_inst_flat_dest_reg = dest_regs[: P.MaxDestRegs]
+
+            # Per-field: source register indices (Spec Section 1.3)
+            src_idx_list = decode_srcRegIdx(machInst)
+            src_regs = [RegId()] * P.MaxSrcRegs
+            for i in range(P.MaxSrcRegs):
+                if i >= len(src_idx_list):
+                    break
+                reg_idx = src_idx_list[i]
+                # Same reg_class derivation as dest regs above
+                if is_float:
+                    reg_class = 1  # REG_CLASS_FLOAT
+                elif is_vector:
+                    reg_class = 2  # REG_CLASS_VEC
+                else:
+                    reg_class = 0  # REG_CLASS_INT
+                src_regs[i] = RegId(reg_class=reg_class, index=reg_idx)
+            inst.fd_inst_flat_src_reg = src_regs[: P.MaxSrcRegs]
 
             # Per-field: isNop (Spec Section 1.3)
             inst.fd_inst_is_nop = op_class_str == "No_OpClass"

@@ -27,6 +27,8 @@ from pymtl3 import (
 )
 
 from .interfaces.fu_complete_ifc import FUCompleteBundle, LSQExecuteRespBundle
+from .interfaces.types import FaultInfo, PhysRegId
+from .interfaces.wb_rob_ifc import WBToROBUpdate
 from .params import O3Params as P
 
 
@@ -276,6 +278,12 @@ class WriteBackCL(Component):
             processed_count = 0
             port_alloc = [0] * s.cfg_num_reg_classes
 
+            # Batched WB→ROB update (one WBToROBUpdate per cycle). Slot i
+            # in the bundle corresponds to completion slot i in the scan.
+            # Built across all processed completions; fired once at the end.
+            _rob_update = WBToROBUpdate()
+            _non_squashed_count = 0
+
             for slot in range(s.cfg_max_width):
                 if processed_count >= s.cfg_writeback_width:
                     break
@@ -347,18 +355,52 @@ class WriteBackCL(Component):
                         s.wb_fault(
                             bundle.seqnum, bundle.tid, bundle.fault_type,
                         )
-                    s.wb_rob_update(
-                        bundle.seqnum, bundle.tid,
-                        list(bundle.wbinfo.dest_phys_reg),
-                        bundle.fault_type if bundle.fault_detect else 0,
-                        True,
-                        bundle.branch_taken, bundle.branch_mispredict,
-                        bundle.actual_target, bundle.eff_addr,
+                    # Populate batched ROB update slot. The ROB reads:
+                    #   valid, seqnum, set_completed, set_can_commit, fault,
+                    #   misc_reg_val. Other fields (dest_reg, result,
+                    #   branch_*, effective_addr) are populated for
+                    #   completeness but not currently consumed by ROB.
+                    _rob_update.wb_rob_update_valid[slot] = True
+                    _rob_update.wb_rob_update_seqnum[slot] = bundle.seqnum
+                    _rob_update.wb_rob_update_set_completed[slot] = True
+                    _rob_update.wb_rob_update_set_can_commit[slot] = True
+                    _non_squashed_count += 1
+                    if bundle.fault_detect:
+                        _rob_update.wb_rob_update_fault[slot] = FaultInfo(
+                            fault_valid=True,
+                            fault_code=bundle.fault_type,
+                            fault_addr=0,
+                        )
+                    _rob_update.wb_rob_update_branch_taken[slot] = (
+                        bundle.branch_taken
                     )
+                    _rob_update.wb_rob_update_branch_mispredict[slot] = (
+                        bundle.branch_mispredict
+                    )
+                    _rob_update.wb_rob_update_effective_addr[slot] = (
+                        bundle.eff_addr
+                    )
+                    # Populate dest_reg + result arrays for the slot
+                    for d in range(s.cfg_max_dest_regs):
+                        if d < bundle.dest_count:
+                            flat = bundle.wbinfo.dest_phys_reg[d]
+                            _rob_update.wb_rob_update_dest_reg[slot][d] = (
+                                PhysRegId(flat_index=flat)
+                            )
+                            _rob_update.wb_rob_update_result[slot][d] = (
+                                bundle.result_data[d].data
+                            )
 
                 # R15: buffer to pending → committed by @update_ff
                 s.pending_completion_processed[slot] = True
                 processed_count += 1
+
+            # Fire the batched WB→ROB update once (ROB accepts one per cycle).
+            # Only fire when at least one non-squashed completion populated
+            # a valid slot in the update (squashed-only cycles skip the call).
+            if _non_squashed_count > 0:
+                _rob_update.wb_rob_update_size = processed_count
+                s.wb_rob_update(_rob_update)
 
         s.up_process = up_process
 

@@ -106,6 +106,12 @@ class SQStoreCL(Component):
                     # insert (entry reuse safety).  Prevents issue_store from
                     # being called multiple times for the same entry.
                     "issue_store_called": False,
+                    # One-shot gate for lsq_execute_resp (normal store
+                    # completion).  Set True when the parent fires
+                    # lsq_execute_resp for this store (fsm='executed').
+                    # Reset to False on insert.  Prevents WriteBack from
+                    # receiving duplicate store completion notifications.
+                    "execute_resp_notified": False,
                     # ADR 0024 D3 (C3): dependents bit vector (width LQSize).
                     # Bit i is set when LQ entry i is predicted dependent on
                     # this store (by parent.insert_load via StoreSet). When
@@ -673,6 +679,7 @@ class SQStoreCL(Component):
                 # for store_executed CallerIfcCL) on entry reuse.
                 entry["ssid"] = s.pending_insert_ssid
                 entry["issue_store_called"] = False
+                entry["execute_resp_notified"] = False  # reset on reuse
                 s.pending_insert_tail = (s.state_store_tail[tid] + 1) % s.cfg_sq_per_thread
                 s.pending_insert_count = s.state_store_count[tid] + 1
                 s.pending_insert_processed = True

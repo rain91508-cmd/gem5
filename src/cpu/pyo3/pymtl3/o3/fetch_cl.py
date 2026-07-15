@@ -292,8 +292,18 @@ class FetchCL(Component):
         # ===================================================================
 
         # Pending push operations
+        # _pending_fq_push_insts[tid] is a list of DynInstFetchDecode
+        # buffered during @update_once (up_dispatch). The @update_ff
+        # (up_fetch) commits ALL of them in order. The previous design
+        # used a single slot (_pending_fq_push_inst[tid]) which silently
+        # dropped all but the last push when _process_per_thread_resp
+        # drained multiple instructions from PerThreadFetchCL in a single
+        # tick (e.g. fetch_width=8 → 8 pushes, only last one survived).
+        # Fix: use a list. Bounded by fetch_queue_size per thread.
         s._pending_fq_push_tid = [0] * cfg_max_threads
-        s._pending_fq_push_inst = [None] * cfg_max_threads
+        s._pending_fq_push_insts = [None] * cfg_max_threads  # list per tid
+        for _tid in range(cfg_max_threads):
+            s._pending_fq_push_insts[_tid] = []
         s._pending_fq_push_valid = [False] * cfg_max_threads
         # Pending pop operations
         s._pending_fq_pop_tid = [0] * cfg_max_threads
@@ -1128,12 +1138,16 @@ class FetchCL(Component):
             """Buffer a push operation (Layer 4 --- writes to pending_*).
 
             State mutation deferred to @update_ff (up_fetch).
-            Returns True if capacity available (based on committed state).
+            Multiple pushes per tick are queued in _pending_fq_push_insts[tid]
+            (a list) and all committed in order by up_fetch.
+            Returns True if capacity is available (based on committed state
+            plus already-pending pushes for this tid).
             """
-            if s._state_fq_count[tid] >= s._cfg_fetch_queue_size:
+            pending_count = len(s._pending_fq_push_insts[tid])
+            if s._state_fq_count[tid] + pending_count >= s._cfg_fetch_queue_size:
                 return False
             s._pending_fq_push_tid[tid] = tid
-            s._pending_fq_push_inst[tid] = inst
+            s._pending_fq_push_insts[tid].append(inst)
             s._pending_fq_push_valid[tid] = True
             return True
 
@@ -1277,7 +1291,9 @@ class FetchCL(Component):
 
                 # Reset pending FQ operation buffers
                 s._pending_fq_push_tid = [0] * cfg_max_threads
-                s._pending_fq_push_inst = [None] * cfg_max_threads
+                s._pending_fq_push_insts = [None] * cfg_max_threads
+                for _tid in range(cfg_max_threads):
+                    s._pending_fq_push_insts[_tid] = []
                 s._pending_fq_push_valid = [False] * cfg_max_threads
                 s._pending_fq_pop_tid = [0] * cfg_max_threads
                 s._pending_fq_pop_valid = [False] * cfg_max_threads
@@ -1370,6 +1386,7 @@ class FetchCL(Component):
                         s._pending_fq_flush_valid[tid] = False
                         # Flush clears this thread's push/pop
                         s._pending_fq_push_valid[tid] = False
+                        s._pending_fq_push_insts[tid] = []
                         s._pending_fq_pop_valid[tid] = False
                         s._pending_fq_pop_count[tid] = 0
 
@@ -1393,11 +1410,22 @@ class FetchCL(Component):
                         s._pending_fq_pop_valid[tid] = False
                         s._pending_fq_pop_count[tid] = 0
 
-                    # Push last (after pop so tail pointer is correct)
+                    # Push last (after pop so tail pointer is correct).
+                    # Iterate over all buffered pushes (fetch_width may be
+                    # > 1, so multiple pushes per tick are committed here).
+                    # R_FV08/R_FV12: bounded by cfg_fetch_queue_size (compile-
+                    # time constant); pending list length is also bounded by
+                    # the same constant (push guard in _fq_push_tail).
                     if s._pending_fq_push_valid[tid]:
-                        idx = s._fq_alloc_index()
-                        if idx != 0:
-                            inst = s._pending_fq_push_inst[tid]
+                        push_list = s._pending_fq_push_insts[tid]
+                        for _pi in range(s._cfg_fetch_queue_size):
+                            if _pi >= len(push_list):
+                                break
+                            inst = push_list[_pi]
+                            idx = s._fq_alloc_index()
+                            if idx == 0:
+                                # Free list exhausted — drop remaining pushes
+                                break
                             s._state_fq_data[idx] = inst
                             s._state_fq_valid[idx] = True
                             s._state_fq_next[idx] = 0
@@ -1408,6 +1436,7 @@ class FetchCL(Component):
                             s._state_fq_tail[tid] = idx
                             s._state_fq_count[tid] += 1
                         s._pending_fq_push_valid[tid] = False
+                        s._pending_fq_push_insts[tid] = []
 
                 # Per-thread state is committed by PerThreadFetchCL's own
                 # @update_ff up_per_thread_fetch, which is automatically
