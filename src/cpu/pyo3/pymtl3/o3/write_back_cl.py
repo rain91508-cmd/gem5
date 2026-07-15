@@ -278,11 +278,14 @@ class WriteBackCL(Component):
             processed_count = 0
             port_alloc = [0] * s.cfg_num_reg_classes
 
-            # Batched WB→ROB update (one WBToROBUpdate per cycle). Slot i
-            # in the bundle corresponds to completion slot i in the scan.
-            # Built across all processed completions; fired once at the end.
+            # Batched WB→ROB update (one WBToROBUpdate per cycle).
+            # wb_slot is a COMPACTED index: it increments only for non-squashed
+            # completions, so the bundle has no gaps (slot 0,1,2,… up to
+            # wb_rob_update_size-1). `slot` is the state_completion_buf index
+            # and is used to track processed slots for clearing.
             _rob_update = WBToROBUpdate()
             _non_squashed_count = 0
+            _wb_slot = 0
 
             for slot in range(s.cfg_max_width):
                 if processed_count >= s.cfg_writeback_width:
@@ -360,36 +363,37 @@ class WriteBackCL(Component):
                     #   misc_reg_val. Other fields (dest_reg, result,
                     #   branch_*, effective_addr) are populated for
                     #   completeness but not currently consumed by ROB.
-                    _rob_update.wb_rob_update_valid[slot] = True
-                    _rob_update.wb_rob_update_seqnum[slot] = bundle.seqnum
-                    _rob_update.wb_rob_update_set_completed[slot] = True
-                    _rob_update.wb_rob_update_set_can_commit[slot] = True
+                    _rob_update.wb_rob_update_valid[_wb_slot] = True
+                    _rob_update.wb_rob_update_seqnum[_wb_slot] = bundle.seqnum
+                    _rob_update.wb_rob_update_set_completed[_wb_slot] = True
+                    _rob_update.wb_rob_update_set_can_commit[_wb_slot] = True
                     _non_squashed_count += 1
                     if bundle.fault_detect:
-                        _rob_update.wb_rob_update_fault[slot] = FaultInfo(
+                        _rob_update.wb_rob_update_fault[_wb_slot] = FaultInfo(
                             fault_valid=True,
                             fault_code=bundle.fault_type,
                             fault_addr=0,
                         )
-                    _rob_update.wb_rob_update_branch_taken[slot] = (
+                    _rob_update.wb_rob_update_branch_taken[_wb_slot] = (
                         bundle.branch_taken
                     )
-                    _rob_update.wb_rob_update_branch_mispredict[slot] = (
+                    _rob_update.wb_rob_update_branch_mispredict[_wb_slot] = (
                         bundle.branch_mispredict
                     )
-                    _rob_update.wb_rob_update_effective_addr[slot] = (
+                    _rob_update.wb_rob_update_effective_addr[_wb_slot] = (
                         bundle.eff_addr
                     )
                     # Populate dest_reg + result arrays for the slot
                     for d in range(s.cfg_max_dest_regs):
                         if d < bundle.dest_count:
                             flat = bundle.wbinfo.dest_phys_reg[d]
-                            _rob_update.wb_rob_update_dest_reg[slot][d] = (
+                            _rob_update.wb_rob_update_dest_reg[_wb_slot][d] = (
                                 PhysRegId(flat_index=flat)
                             )
-                            _rob_update.wb_rob_update_result[slot][d] = (
+                            _rob_update.wb_rob_update_result[_wb_slot][d] = (
                                 bundle.result_data[d].data
                             )
+                    _wb_slot += 1
 
                 # R15: buffer to pending → committed by @update_ff
                 s.pending_completion_processed[slot] = True

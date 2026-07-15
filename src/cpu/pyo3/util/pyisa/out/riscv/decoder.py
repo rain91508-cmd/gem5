@@ -4978,7 +4978,7 @@ def decode_opClass(machInst, rv_type=1):
                 if RC2(machInst) == 0:
                     if RC1(machInst) == 0:
                         
-                        return 'No_OpClass'
+                        return 'IprAccessOp'
                         
                     else:
                         
@@ -9165,27 +9165,27 @@ def decode_opClass(machInst, rv_type=1):
         elif OPCODE5(machInst) == 24:
             if FUNCT3(machInst) == 0:
                 
-                return 'IntAluOp'
+                return 'CondBranchOp'
                 
             elif FUNCT3(machInst) == 1:
                 
-                return 'IntAluOp'
+                return 'CondBranchOp'
                 
             elif FUNCT3(machInst) == 4:
                 
-                return 'IntAluOp'
+                return 'CondBranchOp'
                 
             elif FUNCT3(machInst) == 5:
                 
-                return 'IntAluOp'
+                return 'CondBranchOp'
                 
             elif FUNCT3(machInst) == 6:
                 
-                return 'IntAluOp'
+                return 'CondBranchOp'
                 
             elif FUNCT3(machInst) == 7:
                 
-                return 'IntAluOp'
+                return 'CondBranchOp'
                 
             else:
                 return 'No_OpClass'
@@ -9193,25 +9193,25 @@ def decode_opClass(machInst, rv_type=1):
         elif OPCODE5(machInst) == 25:
             if FUNCT3(machInst) == 0:
                 
-                return 'IntAluOp'
+                return 'DirectBranchOp'
                 
             else:
                 return 'No_OpClass'
             
         elif OPCODE5(machInst) == 27:
             
-            return 'IntAluOp'
+            return 'DirectBranchOp'
             
         elif OPCODE5(machInst) == 28:
             if FUNCT3(machInst) == 0:
                 if FUNCT7(machInst) == 0:
                     if RS2(machInst) == 0:
                         
-                        return 'No_OpClass'
+                        return 'IprAccessOp'
                         
                     elif RS2(machInst) == 1:
                         
-                        return 'No_OpClass'
+                        return 'IprAccessOp'
                         
                     else:
                         return 'No_OpClass'
@@ -9223,7 +9223,7 @@ def decode_opClass(machInst, rv_type=1):
                         
                     elif RS2(machInst) == 5:
                         
-                        return 'No_OpClass'
+                        return 'IprAccessOp'
                         
                     else:
                         return 'No_OpClass'
@@ -9275,7 +9275,7 @@ def decode_opClass(machInst, rv_type=1):
                 elif FUNCT7(machInst) == 51:
                     if FUNCT3(machInst) == 0:
                         
-                        return 'No_OpClass'
+                        return 'IprAccessOp'
                         
                     else:
                         return 'No_OpClass'
@@ -9285,27 +9285,27 @@ def decode_opClass(machInst, rv_type=1):
                 
             elif FUNCT3(machInst) == 1:
                 
-                return 'No_OpClass'
+                return 'IprAccessOp'
                 
             elif FUNCT3(machInst) == 2:
                 
-                return 'No_OpClass'
+                return 'IprAccessOp'
                 
             elif FUNCT3(machInst) == 3:
                 
-                return 'No_OpClass'
+                return 'IprAccessOp'
                 
             elif FUNCT3(machInst) == 5:
                 
-                return 'No_OpClass'
+                return 'IprAccessOp'
                 
             elif FUNCT3(machInst) == 6:
                 
-                return 'No_OpClass'
+                return 'IprAccessOp'
                 
             elif FUNCT3(machInst) == 7:
                 
-                return 'No_OpClass'
+                return 'IprAccessOp'
                 
             elif FUNCT3(machInst) == 4:
                 if FUNCT7(machInst) == 48:

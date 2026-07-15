@@ -193,6 +193,10 @@ class MemIQCL(Component):
                 best = _select_oldest_ready(claimed)
                 if best < 0:
                     break
+                # Backpressure: ReadOperand's fromIQ has 1 slot. If occupied,
+                # defer issue to next cycle to prevent overwrite.
+                if not s.iq_issue.rdy():
+                    break
                 claimed[best] = True
                 entry = s.state_entries[best]
                 squashed = _check_squash(entry)

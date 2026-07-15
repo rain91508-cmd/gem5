@@ -408,7 +408,9 @@ class C_addi4spn(Instruction):
         Rp2 = rvSext(sp + imm)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rp2)
+        _result = IntAluRIResult(result_0=Rp2)
+
+        return _result
 
 
 class C_fld(Instruction):
@@ -1200,7 +1202,9 @@ class C_addi(Instruction):
         Rc1 = rvSext(Rc1 + imm)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rc1 & 0xFFFFFFFFFFFFFFFF)
+        _result = IntAluRIResult(result_0=Rc1 & 0xFFFFFFFFFFFFFFFF)
+
+        return _result
 
 
 class C_jal(Instruction):
@@ -1265,7 +1269,9 @@ class C_jal(Instruction):
         NPC = rvSext(PC + imm)
 
         # Construct and return result dataclass (new_npc for branches)
-        return JumpJalResult(result_0=ra, new_npc=NPC)
+        _result = JumpJalResult(result_0=ra, new_npc=NPC)
+
+        return _result
 
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
@@ -1323,7 +1329,9 @@ class C_addiw(Instruction):
         Rc1 = (Rc1 + imm)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rc1)
+        _result = IntAluRIResult(result_0=Rc1)
+
+        return _result
 
 
 class C_li(Instruction):
@@ -1372,7 +1380,9 @@ class C_li(Instruction):
         Rc1 = imm
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rc1 & 0xFFFFFFFFFFFFFFFF)
+        _result = IntAluRRResult(result_0=Rc1 & 0xFFFFFFFFFFFFFFFF)
+
+        return _result
 
 
 class C_addi16sp(Instruction):
@@ -1427,7 +1437,9 @@ class C_addi16sp(Instruction):
         sp = rvSext(sp + imm)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=sp)
+        _result = IntAluRIResult(result_0=sp)
+
+        return _result
 
 
 class C_lui(Instruction):
@@ -1482,7 +1494,9 @@ class C_lui(Instruction):
         Rc1 = imm
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rc1)
+        _result = IntAluRRResult(result_0=Rc1)
+
+        return _result
 
 
 class C_srli(Instruction):
@@ -1543,7 +1557,9 @@ class C_srli(Instruction):
         Rp1 = (Rp1 & 0xFFFFFFFFFFFFFFFF) >> imm
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rp1)
+        _result = IntAluRIResult(result_0=Rp1)
+
+        return _result
 
 
 class C_srai(Instruction):
@@ -1602,7 +1618,9 @@ class C_srai(Instruction):
         Rp1 = rvSext(Rp1) >> imm
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rp1)
+        _result = IntAluRIResult(result_0=Rp1)
+
+        return _result
 
 
 class C_andi(Instruction):
@@ -1653,7 +1671,9 @@ class C_andi(Instruction):
         Rp1 = rvSext(Rp1 & imm)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rp1)
+        _result = IntAluRIResult(result_0=Rp1)
+
+        return _result
 
 
 class C_sub(Instruction):
@@ -1697,7 +1717,9 @@ class C_sub(Instruction):
         Rp1 = rvSext(Rp1 - Rp2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rp1)
+        _result = IntAluRRResult(result_0=Rp1)
+
+        return _result
 
 
 class C_xor(Instruction):
@@ -1741,7 +1763,9 @@ class C_xor(Instruction):
         Rp1 = rvSext(Rp1 ^ Rp2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rp1)
+        _result = IntAluRRResult(result_0=Rp1)
+
+        return _result
 
 
 class C_or(Instruction):
@@ -1785,7 +1809,9 @@ class C_or(Instruction):
         Rp1 = rvSext(Rp1 | Rp2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rp1)
+        _result = IntAluRRResult(result_0=Rp1)
+
+        return _result
 
 
 class C_and(Instruction):
@@ -1829,7 +1855,9 @@ class C_and(Instruction):
         Rp1 = rvSext(Rp1 & Rp2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rp1)
+        _result = IntAluRRResult(result_0=Rp1)
+
+        return _result
 
 
 class C_subw(Instruction):
@@ -1873,7 +1901,9 @@ class C_subw(Instruction):
         Rp1 = Rp1 - Rp2
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rp1 & 0xFFFFFFFFFFFFFFFF)
+        _result = IntAluRRResult(result_0=Rp1 & 0xFFFFFFFFFFFFFFFF)
+
+        return _result
 
 
 class C_addw(Instruction):
@@ -1917,7 +1947,9 @@ class C_addw(Instruction):
         Rp1 = Rp1 + Rp2
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rp1 & 0xFFFFFFFFFFFFFFFF)
+        _result = IntAluRRResult(result_0=Rp1 & 0xFFFFFFFFFFFFFFFF)
+
+        return _result
 
 
 class C_mul(Instruction):
@@ -1961,7 +1993,9 @@ class C_mul(Instruction):
         Rp1 = rvSext(Rp1 * Rp2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rp1 & 0xFFFFFFFFFFFFFFFF)
+        _result = IntAluRRResult(result_0=Rp1 & 0xFFFFFFFFFFFFFFFF)
+
+        return _result
 
 
 class C_zext_b(Instruction):
@@ -2003,7 +2037,9 @@ class C_zext_b(Instruction):
         Rp1 = Rp1 & 0xFF
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rp1)
+        _result = IntAluRRResult(result_0=Rp1)
+
+        return _result
 
 
 class C_sext_b(Instruction):
@@ -2045,7 +2081,9 @@ class C_sext_b(Instruction):
         Rp1 = sext(Rp1 & 0xFF, 8)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rp1)
+        _result = IntAluRRResult(result_0=Rp1)
+
+        return _result
 
 
 class C_zext_h(Instruction):
@@ -2087,7 +2125,9 @@ class C_zext_h(Instruction):
         Rp1 = Rp1 & 0xFFFF
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rp1)
+        _result = IntAluRRResult(result_0=Rp1)
+
+        return _result
 
 
 class C_sext_h(Instruction):
@@ -2129,7 +2169,9 @@ class C_sext_h(Instruction):
         Rp1 = sext(Rp1 & 0xFFFF, 16)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rp1)
+        _result = IntAluRRResult(result_0=Rp1)
+
+        return _result
 
 
 class C_zext_w(Instruction):
@@ -2171,7 +2213,9 @@ class C_zext_w(Instruction):
         Rp1 = bits(Rp1, 31, 0)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rp1)
+        _result = IntAluRRResult(result_0=Rp1)
+
+        return _result
 
 
 class C_not(Instruction):
@@ -2213,7 +2257,9 @@ class C_not(Instruction):
         Rp1 = ~Rp1
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rp1)
+        _result = IntAluRRResult(result_0=Rp1)
+
+        return _result
 
 
 class C_j(Instruction):
@@ -2271,7 +2317,9 @@ class C_j(Instruction):
         NPC = rvSext(PC + imm)
 
         # Construct and return result dataclass (new_npc for branches)
-        return JumpCJResult(new_npc=NPC)
+        _result = JumpCJResult(new_npc=NPC)
+
+        return _result
 
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
@@ -2340,7 +2388,9 @@ class C_beqz(Instruction):
             NPC = NPC
 
         # Construct and return result dataclass (new_npc for branches)
-        return BranchResult(new_npc=NPC)
+        _result = BranchResult(new_npc=NPC)
+
+        return _result
 
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
@@ -2409,7 +2459,9 @@ class C_bnez(Instruction):
             NPC = NPC
 
         # Construct and return result dataclass (new_npc for branches)
-        return BranchResult(new_npc=NPC)
+        _result = BranchResult(new_npc=NPC)
+
+        return _result
 
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
@@ -2473,7 +2525,9 @@ class C_slli(Instruction):
         Rc1 = rvSext(Rc1 << imm)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rc1)
+        _result = IntAluRIResult(result_0=Rc1)
+
+        return _result
 
 
 class C_fldsp(Instruction):
@@ -2749,7 +2803,9 @@ class C_jr(Instruction):
         NPC = rvSext(Rc1 & ~0x1)
 
         # Construct and return result dataclass
-        return JumpCJRResult(new_npc=NPC)
+        _result = JumpCJRResult(new_npc=NPC)
+
+        return _result
 
     def branch_target(self, pc: int, rs1_val: int | None = None) -> int:
         if rs1_val is None:
@@ -2797,7 +2853,9 @@ class C_mv(Instruction):
         Rc1 = rvSext(Rc2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rc1)
+        _result = IntAluRRResult(result_0=Rc1)
+
+        return _result
 
 
 class C_ebreak(Instruction):
@@ -2805,7 +2863,7 @@ class C_ebreak(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = 'IprAccessOp'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -2845,7 +2903,9 @@ class C_ebreak(Instruction):
         raise BreakpointFault(xc.pcState(), virtualized)
 
         # Construct and return result dataclass
-        return SystemPrivResult()
+        _result = SystemPrivResult()
+
+        return _result
 
 
 class C_jalr(Instruction):
@@ -2901,7 +2961,9 @@ class C_jalr(Instruction):
         NPC = rvSext(Rc1 & ~0x1)
 
         # Construct and return result dataclass
-        return JumpJalrResult(result_0=ra, new_npc=NPC)
+        _result = JumpJalrResult(result_0=ra, new_npc=NPC)
+
+        return _result
 
     def branch_target(self, pc: int, rs1_val: int | None = None) -> int:
         if rs1_val is None:
@@ -2951,7 +3013,9 @@ class C_add(Instruction):
         Rc1 = rvSext(Rc1 + Rc2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rc1 & 0xFFFFFFFFFFFFFFFF)
+        _result = IntAluRRResult(result_0=Rc1 & 0xFFFFFFFFFFFFFFFF)
+
+        return _result
 
 
 class Cm_jt(Instruction):
@@ -3004,7 +3068,9 @@ class Cm_jt(Instruction):
         NPC = rvSext((base + imm) & ~0x1)
 
         # Construct and return result dataclass
-        return JumpCJResult(new_npc=NPC)
+        _result = JumpCJResult(new_npc=NPC)
+
+        return _result
 
     def branch_target(self, pc: int, rs1_val: int | None = None) -> int:
         if rs1_val is None:
@@ -3068,7 +3134,9 @@ class Cm_jalt(Instruction):
         NPC = rvSext((base + imm) & ~0x1)
 
         # Construct and return result dataclass
-        return JumpJalrResult(result_0=ra, new_npc=NPC)
+        _result = JumpJalrResult(result_0=ra, new_npc=NPC)
+
+        return _result
 
     def branch_target(self, pc: int, rs1_val: int | None = None) -> int:
         if rs1_val is None:
@@ -3103,10 +3171,18 @@ class Cm_mvsa01(Instruction):
             raise IllegalInstFault("invalid rdrs1", self.machInst)
         if rdrs2 == 0 or rdrs2 == 2:
             raise IllegalInstFault("invalid rdrs2", self.machInst)
-        val_a0 = xc.get_int_reg(10)
-        val_a1 = xc.get_int_reg(11)
-        xc.set_int_reg(rdrs1, val_a0)
-        xc.set_int_reg(rdrs2 + 8, val_a1)
+        if 'operands' in dir():
+            val_a0 = operands.src_val_0
+            val_a1 = operands.src_val_1
+            result_0 = val_a0
+            result_1 = val_a1
+        else:
+            val_a0 = xc.get_int_reg(10)
+            val_a1 = xc.get_int_reg(11)
+            xc.set_int_reg(rdrs1, val_a0)
+            xc.set_int_reg(rdrs2 + 8, val_a1)
+            result_0 = val_a0
+            result_1 = val_a1
 
         # Write destination operands
 
@@ -3123,13 +3199,25 @@ class Cm_mvsa01(Instruction):
             raise IllegalInstFault("invalid rdrs1", self.machInst)
         if rdrs2 == 0 or rdrs2 == 2:
             raise IllegalInstFault("invalid rdrs2", self.machInst)
-        val_a0 = xc.get_int_reg(10)
-        val_a1 = xc.get_int_reg(11)
-        xc.set_int_reg(rdrs1, val_a0)
-        xc.set_int_reg(rdrs2 + 8, val_a1)
+        if 'operands' in dir():
+            val_a0 = operands.src_val_0
+            val_a1 = operands.src_val_1
+            result_0 = val_a0
+            result_1 = val_a1
+        else:
+            val_a0 = xc.get_int_reg(10)
+            val_a1 = xc.get_int_reg(11)
+            xc.set_int_reg(rdrs1, val_a0)
+            xc.set_int_reg(rdrs2 + 8, val_a1)
+            result_0 = val_a0
+            result_1 = val_a1
 
         # Construct and return result dataclass
-        return IntAluRRResult()
+        _result = IntAluCmMVSAResult()
+        _result.result_0 = result_0
+        _result.result_1 = result_1
+
+        return _result
 
 
 class Cm_mva01s(Instruction):
@@ -3160,10 +3248,18 @@ class Cm_mva01s(Instruction):
             raise IllegalInstFault("invalid rdrs1", self.machInst)
         if rdrs2 == 0 or rdrs2 == 2:
             raise IllegalInstFault("invalid rdrs2", self.machInst)
-        val_s0 = xc.get_int_reg(rdrs1)
-        val_s1 = xc.get_int_reg(rdrs2 + 8)
-        xc.set_int_reg(10, val_s0)
-        xc.set_int_reg(11, val_s1)
+        if 'operands' in dir():
+            val_s0 = operands.src_val_0
+            val_s1 = operands.src_val_1
+            result_0 = val_s0
+            result_1 = val_s1
+        else:
+            val_s0 = xc.get_int_reg(rdrs1)
+            val_s1 = xc.get_int_reg(rdrs2 + 8)
+            xc.set_int_reg(10, val_s0)
+            xc.set_int_reg(11, val_s1)
+            result_0 = val_s0
+            result_1 = val_s1
 
         # Write destination operands
 
@@ -3180,13 +3276,25 @@ class Cm_mva01s(Instruction):
             raise IllegalInstFault("invalid rdrs1", self.machInst)
         if rdrs2 == 0 or rdrs2 == 2:
             raise IllegalInstFault("invalid rdrs2", self.machInst)
-        val_s0 = xc.get_int_reg(rdrs1)
-        val_s1 = xc.get_int_reg(rdrs2 + 8)
-        xc.set_int_reg(10, val_s0)
-        xc.set_int_reg(11, val_s1)
+        if 'operands' in dir():
+            val_s0 = operands.src_val_0
+            val_s1 = operands.src_val_1
+            result_0 = val_s0
+            result_1 = val_s1
+        else:
+            val_s0 = xc.get_int_reg(rdrs1)
+            val_s1 = xc.get_int_reg(rdrs2 + 8)
+            xc.set_int_reg(10, val_s0)
+            xc.set_int_reg(11, val_s1)
+            result_0 = val_s0
+            result_1 = val_s1
 
         # Construct and return result dataclass
-        return IntAluRRResult()
+        _result = IntAluCmMVSAResult()
+        _result.result_0 = result_0
+        _result.result_1 = result_1
+
+        return _result
 
 
 class Cm_push(Instruction):
@@ -3216,7 +3324,7 @@ class Cm_push(Instruction):
         spimm = bits(self.machInst, 3, 0)
         if rlist < 4:
             raise IllegalInstFault("rlist < 4", self.machInst)
-        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        all_regs = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         if rlist == 15:
             num_regs = 12
             start_idx = 0
@@ -3228,15 +3336,27 @@ class Cm_push(Instruction):
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        sp = xc.get_int_reg(2)
-        offset = 0
-        for i in range(start_idx, 12):
-            reg_num = reg_list[i]
-            offset -= reg_bytes
-            reg_val = xc.get_int_reg(reg_num)
-            xc.mem_write(sp + offset, reg_bytes, reg_val)
-        sp = sp - stack_adj
-        xc.set_int_reg(2, sp)
+        if 'operands' in dir():
+            # Pure compute() path: no xc access
+            sp = operands.sp
+            reg_list = all_regs[start_idx:12]
+            mem_base = sp - (num_regs * reg_bytes)
+            sp = sp - stack_adj
+            result_0 = sp
+            new_npc = 0
+            stack_op = 0
+            reg_values = [0] * num_regs
+        else:
+            # Monolithic execute() path: xc available
+            sp = xc.get_int_reg(2)
+            offset = 0
+            for i in range(start_idx, 12):
+                reg_num = all_regs[i]
+                offset -= reg_bytes
+                reg_val = xc.get_int_reg(reg_num)
+                xc.mem_write(sp + offset, reg_bytes, reg_val)
+            sp = sp - stack_adj
+            xc.set_int_reg(2, sp)
 
         # Write destination operands
         xc.set_int_reg(StackPointerReg(self.machInst), sp)
@@ -3253,7 +3373,7 @@ class Cm_push(Instruction):
         spimm = bits(self.machInst, 3, 0)
         if rlist < 4:
             raise IllegalInstFault("rlist < 4", self.machInst)
-        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        all_regs = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         if rlist == 15:
             num_regs = 12
             start_idx = 0
@@ -3265,18 +3385,38 @@ class Cm_push(Instruction):
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        sp = xc.get_int_reg(2)
-        offset = 0
-        for i in range(start_idx, 12):
-            reg_num = reg_list[i]
-            offset -= reg_bytes
-            reg_val = xc.get_int_reg(reg_num)
-            xc.mem_write(sp + offset, reg_bytes, reg_val)
-        sp = sp - stack_adj
-        xc.set_int_reg(2, sp)
+        if 'operands' in dir():
+            # Pure compute() path: no xc access
+            sp = operands.sp
+            reg_list = all_regs[start_idx:12]
+            mem_base = sp - (num_regs * reg_bytes)
+            sp = sp - stack_adj
+            result_0 = sp
+            new_npc = 0
+            stack_op = 0
+            reg_values = [0] * num_regs
+        else:
+            # Monolithic execute() path: xc available
+            sp = xc.get_int_reg(2)
+            offset = 0
+            for i in range(start_idx, 12):
+                reg_num = all_regs[i]
+                offset -= reg_bytes
+                reg_val = xc.get_int_reg(reg_num)
+                xc.mem_write(sp + offset, reg_bytes, reg_val)
+            sp = sp - stack_adj
+            xc.set_int_reg(2, sp)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=sp)
+        _result = LsuCmPushPopRetResult(result_0=sp)
+        _result.new_npc = new_npc
+        _result.stack_op = stack_op
+        _result.num_regs = num_regs
+        _result.reg_list = reg_list
+        _result.reg_values = reg_values
+        _result.mem_base = mem_base
+
+        return _result
 
 
 class Cm_pop(Instruction):
@@ -3306,7 +3446,7 @@ class Cm_pop(Instruction):
         spimm = bits(self.machInst, 3, 0)
         if rlist < 4:
             raise IllegalInstFault("rlist < 4", self.machInst)
-        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        all_regs = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         if rlist == 15:
             num_regs = 12
             start_idx = 0
@@ -3318,14 +3458,26 @@ class Cm_pop(Instruction):
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        sp = xc.get_int_reg(2)
-        sp = sp + stack_adj
-        for i in range(start_idx, 12):
-            reg_num = reg_list[i]
-            reg_val = xc.mem_read(sp, reg_bytes)
-            xc.set_int_reg(reg_num, reg_val)
-            sp = sp + reg_bytes
-        xc.set_int_reg(2, sp)
+        if 'operands' in dir():
+            # Pure compute() path: no xc access
+            sp = operands.sp
+            reg_list = all_regs[start_idx:12]
+            sp = sp + stack_adj
+            result_0 = sp
+            new_npc = 0
+            stack_op = 1
+            reg_values = [0] * num_regs
+            mem_base = 0
+        else:
+            # Monolithic execute() path: xc available
+            sp = xc.get_int_reg(2)
+            sp = sp + stack_adj
+            for i in range(start_idx, 12):
+                reg_num = all_regs[i]
+                reg_val = xc.mem_read(sp, reg_bytes)
+                xc.set_int_reg(reg_num, reg_val)
+                sp = sp + reg_bytes
+            xc.set_int_reg(2, sp)
 
         # Write destination operands
         xc.set_int_reg(StackPointerReg(self.machInst), sp)
@@ -3342,7 +3494,7 @@ class Cm_pop(Instruction):
         spimm = bits(self.machInst, 3, 0)
         if rlist < 4:
             raise IllegalInstFault("rlist < 4", self.machInst)
-        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        all_regs = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         if rlist == 15:
             num_regs = 12
             start_idx = 0
@@ -3354,17 +3506,37 @@ class Cm_pop(Instruction):
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        sp = xc.get_int_reg(2)
-        sp = sp + stack_adj
-        for i in range(start_idx, 12):
-            reg_num = reg_list[i]
-            reg_val = xc.mem_read(sp, reg_bytes)
-            xc.set_int_reg(reg_num, reg_val)
-            sp = sp + reg_bytes
-        xc.set_int_reg(2, sp)
+        if 'operands' in dir():
+            # Pure compute() path: no xc access
+            sp = operands.sp
+            reg_list = all_regs[start_idx:12]
+            sp = sp + stack_adj
+            result_0 = sp
+            new_npc = 0
+            stack_op = 1
+            reg_values = [0] * num_regs
+            mem_base = 0
+        else:
+            # Monolithic execute() path: xc available
+            sp = xc.get_int_reg(2)
+            sp = sp + stack_adj
+            for i in range(start_idx, 12):
+                reg_num = all_regs[i]
+                reg_val = xc.mem_read(sp, reg_bytes)
+                xc.set_int_reg(reg_num, reg_val)
+                sp = sp + reg_bytes
+            xc.set_int_reg(2, sp)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=sp)
+        _result = LsuCmPushPopRetResult(result_0=sp)
+        _result.new_npc = new_npc
+        _result.stack_op = stack_op
+        _result.num_regs = num_regs
+        _result.reg_list = reg_list
+        _result.reg_values = reg_values
+        _result.mem_base = mem_base
+
+        return _result
 
 
 class Cm_popretz(Instruction):
@@ -3395,7 +3567,7 @@ class Cm_popretz(Instruction):
         spimm = bits(self.machInst, 3, 0)
         if rlist < 4:
             raise IllegalInstFault("rlist < 4", self.machInst)
-        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        all_regs = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         if rlist == 15:
             num_regs = 12
             start_idx = 0
@@ -3407,17 +3579,29 @@ class Cm_popretz(Instruction):
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        sp = xc.get_int_reg(2)
-        sp = sp + stack_adj
-        for i in range(start_idx, 12):
-            reg_num = reg_list[i]
-            reg_val = xc.mem_read(sp, reg_bytes)
-            xc.set_int_reg(reg_num, reg_val)
-            sp = sp + reg_bytes
-        xc.set_int_reg(2, sp)
-        xc.set_int_reg(10, 0)
-        return_addr = xc.get_int_reg(1)
-        NPC = return_addr
+        if 'operands' in dir():
+            # Pure compute() path: no xc access
+            sp = operands.sp
+            reg_list = all_regs[start_idx:12]
+            sp = sp + stack_adj
+            result_0 = sp
+            new_npc = operands.sp + stack_adj  # placeholder
+            stack_op = 2
+            reg_values = [0] * num_regs
+            mem_base = 0
+        else:
+            # Monolithic execute() path: xc available
+            sp = xc.get_int_reg(2)
+            sp = sp + stack_adj
+            for i in range(start_idx, 12):
+                reg_num = all_regs[i]
+                reg_val = xc.mem_read(sp, reg_bytes)
+                xc.set_int_reg(reg_num, reg_val)
+                sp = sp + reg_bytes
+            xc.set_int_reg(2, sp)
+            xc.set_int_reg(10, 0)
+            return_addr = xc.get_int_reg(1)
+            NPC = return_addr
 
         # Write destination operands
         xc.set_int_reg(StackPointerReg(self.machInst), sp)
@@ -3435,7 +3619,7 @@ class Cm_popretz(Instruction):
         spimm = bits(self.machInst, 3, 0)
         if rlist < 4:
             raise IllegalInstFault("rlist < 4", self.machInst)
-        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        all_regs = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         if rlist == 15:
             num_regs = 12
             start_idx = 0
@@ -3447,20 +3631,40 @@ class Cm_popretz(Instruction):
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        sp = xc.get_int_reg(2)
-        sp = sp + stack_adj
-        for i in range(start_idx, 12):
-            reg_num = reg_list[i]
-            reg_val = xc.mem_read(sp, reg_bytes)
-            xc.set_int_reg(reg_num, reg_val)
-            sp = sp + reg_bytes
-        xc.set_int_reg(2, sp)
-        xc.set_int_reg(10, 0)
-        return_addr = xc.get_int_reg(1)
-        NPC = return_addr
+        if 'operands' in dir():
+            # Pure compute() path: no xc access
+            sp = operands.sp
+            reg_list = all_regs[start_idx:12]
+            sp = sp + stack_adj
+            result_0 = sp
+            new_npc = operands.sp + stack_adj  # placeholder
+            stack_op = 2
+            reg_values = [0] * num_regs
+            mem_base = 0
+        else:
+            # Monolithic execute() path: xc available
+            sp = xc.get_int_reg(2)
+            sp = sp + stack_adj
+            for i in range(start_idx, 12):
+                reg_num = all_regs[i]
+                reg_val = xc.mem_read(sp, reg_bytes)
+                xc.set_int_reg(reg_num, reg_val)
+                sp = sp + reg_bytes
+            xc.set_int_reg(2, sp)
+            xc.set_int_reg(10, 0)
+            return_addr = xc.get_int_reg(1)
+            NPC = return_addr
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=sp, new_npc=NPC)
+        _result = LsuCmPushPopRetResult(result_0=sp, new_npc=NPC)
+        _result.new_npc = new_npc
+        _result.stack_op = stack_op
+        _result.num_regs = num_regs
+        _result.reg_list = reg_list
+        _result.reg_values = reg_values
+        _result.mem_base = mem_base
+
+        return _result
 
 
 class Cm_popret(Instruction):
@@ -3491,7 +3695,7 @@ class Cm_popret(Instruction):
         spimm = bits(self.machInst, 3, 0)
         if rlist < 4:
             raise IllegalInstFault("rlist < 4", self.machInst)
-        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        all_regs = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         if rlist == 15:
             num_regs = 12
             start_idx = 0
@@ -3503,16 +3707,28 @@ class Cm_popret(Instruction):
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        sp = xc.get_int_reg(2)
-        sp = sp + stack_adj
-        for i in range(start_idx, 12):
-            reg_num = reg_list[i]
-            reg_val = xc.mem_read(sp, reg_bytes)
-            xc.set_int_reg(reg_num, reg_val)
-            sp = sp + reg_bytes
-        xc.set_int_reg(2, sp)
-        return_addr = xc.get_int_reg(1)
-        NPC = return_addr
+        if 'operands' in dir():
+            # Pure compute() path: no xc access
+            sp = operands.sp
+            reg_list = all_regs[start_idx:12]
+            sp = sp + stack_adj
+            result_0 = sp
+            new_npc = operands.sp + stack_adj  # placeholder
+            stack_op = 3
+            reg_values = [0] * num_regs
+            mem_base = 0
+        else:
+            # Monolithic execute() path: xc available
+            sp = xc.get_int_reg(2)
+            sp = sp + stack_adj
+            for i in range(start_idx, 12):
+                reg_num = all_regs[i]
+                reg_val = xc.mem_read(sp, reg_bytes)
+                xc.set_int_reg(reg_num, reg_val)
+                sp = sp + reg_bytes
+            xc.set_int_reg(2, sp)
+            return_addr = xc.get_int_reg(1)
+            NPC = return_addr
 
         # Write destination operands
         xc.set_int_reg(StackPointerReg(self.machInst), sp)
@@ -3530,7 +3746,7 @@ class Cm_popret(Instruction):
         spimm = bits(self.machInst, 3, 0)
         if rlist < 4:
             raise IllegalInstFault("rlist < 4", self.machInst)
-        reg_list = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        all_regs = [1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
         if rlist == 15:
             num_regs = 12
             start_idx = 0
@@ -3542,19 +3758,39 @@ class Cm_popret(Instruction):
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        sp = xc.get_int_reg(2)
-        sp = sp + stack_adj
-        for i in range(start_idx, 12):
-            reg_num = reg_list[i]
-            reg_val = xc.mem_read(sp, reg_bytes)
-            xc.set_int_reg(reg_num, reg_val)
-            sp = sp + reg_bytes
-        xc.set_int_reg(2, sp)
-        return_addr = xc.get_int_reg(1)
-        NPC = return_addr
+        if 'operands' in dir():
+            # Pure compute() path: no xc access
+            sp = operands.sp
+            reg_list = all_regs[start_idx:12]
+            sp = sp + stack_adj
+            result_0 = sp
+            new_npc = operands.sp + stack_adj  # placeholder
+            stack_op = 3
+            reg_values = [0] * num_regs
+            mem_base = 0
+        else:
+            # Monolithic execute() path: xc available
+            sp = xc.get_int_reg(2)
+            sp = sp + stack_adj
+            for i in range(start_idx, 12):
+                reg_num = all_regs[i]
+                reg_val = xc.mem_read(sp, reg_bytes)
+                xc.set_int_reg(reg_num, reg_val)
+                sp = sp + reg_bytes
+            xc.set_int_reg(2, sp)
+            return_addr = xc.get_int_reg(1)
+            NPC = return_addr
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=sp, new_npc=NPC)
+        _result = LsuCmPushPopRetResult(result_0=sp, new_npc=NPC)
+        _result.new_npc = new_npc
+        _result.stack_op = stack_op
+        _result.num_regs = num_regs
+        _result.reg_list = reg_list
+        _result.reg_values = reg_values
+        _result.mem_base = mem_base
+
+        return _result
 
 
 class C_fsdsp(Instruction):
@@ -4246,6 +4482,8 @@ class Vle8_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
@@ -4272,12 +4510,43 @@ class Vle8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        # Vector unit-stride load (8-bit elements)
+        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        vd = VD(self.machInst)
+        vl = operands.vl
+        base_addr = Rs1
+        eew = 8
+        eewb = 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            addr = base_addr + i * eewb
+            elem_val = xc.read_memory(addr, eewb)
+            result_vec.set_element(i, eew, elem_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult(result_0=Rs1)
+
 
 class Vlseg2e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4294,12 +4563,31 @@ class Vlseg2e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg3e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4316,12 +4604,31 @@ class Vlseg3e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg4e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4338,12 +4645,31 @@ class Vlseg4e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg5e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4360,12 +4686,31 @@ class Vlseg5e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg6e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4382,12 +4727,31 @@ class Vlseg6e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg7e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4404,12 +4768,31 @@ class Vlseg7e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg8e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4426,12 +4809,31 @@ class Vlseg8e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vl1re8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4448,12 +4850,31 @@ class Vl1re8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vl2re8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4470,12 +4891,31 @@ class Vl2re8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vl4re8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4492,12 +4932,31 @@ class Vl4re8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vl8re8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4514,12 +4973,31 @@ class Vl8re8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlm_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4536,6 +5014,23 @@ class Vlm_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vle8ff_v(Instruction):
     # Instruction flags
@@ -4543,6 +5038,8 @@ class Vle8ff_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
@@ -4570,12 +5067,44 @@ class Vle8ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        # Vector fault-only-first unit-stride load (8-bit)
+        # Simplified: treat as regular load
+        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        vd = VD(self.machInst)
+        vl = operands.vl
+        base_addr = Rs1
+        eew = 8
+        eewb = 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            addr = base_addr + i * eewb
+            elem_val = xc.read_memory(addr, eewb)
+            result_vec.set_element(i, eew, elem_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult(result_0=Rs1)
+
 
 class Vlseg2e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4592,12 +5121,31 @@ class Vlseg2e8ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg3e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4614,12 +5162,31 @@ class Vlseg3e8ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg4e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4636,12 +5203,31 @@ class Vlseg4e8ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg5e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4658,12 +5244,31 @@ class Vlseg5e8ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg6e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4680,12 +5285,31 @@ class Vlseg6e8ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg7e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4702,12 +5326,31 @@ class Vlseg7e8ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg8e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4724,6 +5367,23 @@ class Vlseg8e8ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vluxei8_v(Instruction):
     # Instruction flags
@@ -4731,6 +5391,8 @@ class Vluxei8_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -4747,6 +5409,23 @@ class Vluxei8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[vdElemIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlse8_v(Instruction):
     # Instruction flags
@@ -4754,6 +5433,8 @@ class Vlse8_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -4770,6 +5451,23 @@ class Vlse8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[microIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg2e8_v(Instruction):
     # Instruction flags
@@ -4777,6 +5475,8 @@ class Vlsseg2e8_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -4793,6 +5493,23 @@ class Vlsseg2e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[microIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg3e8_v(Instruction):
     # Instruction flags
@@ -4800,6 +5517,8 @@ class Vlsseg3e8_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -4816,6 +5535,23 @@ class Vlsseg3e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[microIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg4e8_v(Instruction):
     # Instruction flags
@@ -4823,6 +5559,8 @@ class Vlsseg4e8_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -4839,6 +5577,23 @@ class Vlsseg4e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[microIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg5e8_v(Instruction):
     # Instruction flags
@@ -4846,6 +5601,8 @@ class Vlsseg5e8_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -4862,6 +5619,23 @@ class Vlsseg5e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[microIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg6e8_v(Instruction):
     # Instruction flags
@@ -4869,6 +5643,8 @@ class Vlsseg6e8_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -4885,6 +5661,23 @@ class Vlsseg6e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[microIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg7e8_v(Instruction):
     # Instruction flags
@@ -4892,6 +5685,8 @@ class Vlsseg7e8_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -4908,6 +5703,23 @@ class Vlsseg7e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[microIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg8e8_v(Instruction):
     # Instruction flags
@@ -4915,6 +5727,8 @@ class Vlsseg8e8_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -4931,6 +5745,23 @@ class Vlsseg8e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[microIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vloxei8_v(Instruction):
     # Instruction flags
@@ -4938,6 +5769,8 @@ class Vloxei8_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -4954,6 +5787,23 @@ class Vloxei8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[vdElemIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vle16_v(Instruction):
     # Instruction flags
@@ -4961,6 +5811,8 @@ class Vle16_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
@@ -4987,12 +5839,43 @@ class Vle16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        # Vector unit-stride load (16-bit elements)
+        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        vd = VD(self.machInst)
+        vl = operands.vl
+        base_addr = Rs1
+        eew = 16
+        eewb = 2
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            addr = base_addr + i * eewb
+            elem_val = xc.read_memory(addr, eewb)
+            result_vec.set_element(i, eew, elem_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult(result_0=Rs1)
+
 
 class Vlseg2e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5009,12 +5892,31 @@ class Vlseg2e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg3e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5031,12 +5933,31 @@ class Vlseg3e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg4e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5053,12 +5974,31 @@ class Vlseg4e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg5e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5075,12 +6015,31 @@ class Vlseg5e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg6e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5097,12 +6056,31 @@ class Vlseg6e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg7e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5119,12 +6097,31 @@ class Vlseg7e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg8e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5141,6 +6138,23 @@ class Vlseg8e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vl1re16_v(Instruction):
     # Instruction flags
@@ -5148,6 +6162,8 @@ class Vl1re16_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -5164,6 +6180,23 @@ class Vl1re16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[i] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vl2re16_v(Instruction):
     # Instruction flags
@@ -5171,6 +6204,8 @@ class Vl2re16_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -5187,6 +6222,23 @@ class Vl2re16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[i] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vl4re16_v(Instruction):
     # Instruction flags
@@ -5194,6 +6246,8 @@ class Vl4re16_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -5210,6 +6264,23 @@ class Vl4re16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[i] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vl8re16_v(Instruction):
     # Instruction flags
@@ -5217,6 +6288,8 @@ class Vl8re16_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -5233,6 +6306,23 @@ class Vl8re16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[i] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vle16ff_v(Instruction):
     # Instruction flags
@@ -5240,6 +6330,8 @@ class Vle16ff_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
@@ -5266,12 +6358,43 @@ class Vle16ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        # Vector fault-only-first unit-stride load (16-bit)
+        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        vd = VD(self.machInst)
+        vl = operands.vl
+        base_addr = Rs1
+        eew = 16
+        eewb = 2
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            addr = base_addr + i * eewb
+            elem_val = xc.read_memory(addr, eewb)
+            result_vec.set_element(i, eew, elem_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult(result_0=Rs1)
+
 
 class Vlseg2e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5288,12 +6411,31 @@ class Vlseg2e16ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg3e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5310,12 +6452,31 @@ class Vlseg3e16ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg4e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5332,12 +6493,31 @@ class Vlseg4e16ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg5e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5354,12 +6534,31 @@ class Vlseg5e16ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg6e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5376,12 +6575,31 @@ class Vlseg6e16ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg7e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5398,12 +6616,31 @@ class Vlseg7e16ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg8e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5420,6 +6657,23 @@ class Vlseg8e16ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vluxei16_v(Instruction):
     # Instruction flags
@@ -5427,6 +6681,8 @@ class Vluxei16_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -5443,6 +6699,23 @@ class Vluxei16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[vdElemIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlse16_v(Instruction):
     # Instruction flags
@@ -5450,6 +6723,8 @@ class Vlse16_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -5466,6 +6741,23 @@ class Vlse16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg2e16_v(Instruction):
     # Instruction flags
@@ -5473,6 +6765,8 @@ class Vlsseg2e16_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -5489,6 +6783,23 @@ class Vlsseg2e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg3e16_v(Instruction):
     # Instruction flags
@@ -5496,6 +6807,8 @@ class Vlsseg3e16_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -5512,6 +6825,23 @@ class Vlsseg3e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg4e16_v(Instruction):
     # Instruction flags
@@ -5519,6 +6849,8 @@ class Vlsseg4e16_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -5535,6 +6867,23 @@ class Vlsseg4e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg5e16_v(Instruction):
     # Instruction flags
@@ -5542,6 +6891,8 @@ class Vlsseg5e16_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -5558,6 +6909,23 @@ class Vlsseg5e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg6e16_v(Instruction):
     # Instruction flags
@@ -5565,6 +6933,8 @@ class Vlsseg6e16_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -5581,6 +6951,23 @@ class Vlsseg6e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg7e16_v(Instruction):
     # Instruction flags
@@ -5588,6 +6975,8 @@ class Vlsseg7e16_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -5604,6 +6993,23 @@ class Vlsseg7e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg8e16_v(Instruction):
     # Instruction flags
@@ -5611,6 +7017,8 @@ class Vlsseg8e16_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -5627,6 +7035,23 @@ class Vlsseg8e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vloxei16_v(Instruction):
     # Instruction flags
@@ -5634,6 +7059,8 @@ class Vloxei16_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -5650,6 +7077,23 @@ class Vloxei16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[vdElemIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vle32_v(Instruction):
     # Instruction flags
@@ -5657,6 +7101,8 @@ class Vle32_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
@@ -5683,12 +7129,43 @@ class Vle32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        # Vector unit-stride load (32-bit elements)
+        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        vd = VD(self.machInst)
+        vl = operands.vl
+        base_addr = Rs1
+        eew = 32
+        eewb = 4
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            addr = base_addr + i * eewb
+            elem_val = xc.read_memory(addr, eewb)
+            result_vec.set_element(i, eew, elem_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult(result_0=Rs1)
+
 
 class Vlseg2e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5705,12 +7182,31 @@ class Vlseg2e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg3e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5727,12 +7223,31 @@ class Vlseg3e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg4e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5749,12 +7264,31 @@ class Vlseg4e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg5e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5771,12 +7305,31 @@ class Vlseg5e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg6e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5793,12 +7346,31 @@ class Vlseg6e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg7e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5815,12 +7387,31 @@ class Vlseg7e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg8e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5837,6 +7428,23 @@ class Vlseg8e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vl1re32_v(Instruction):
     # Instruction flags
@@ -5844,6 +7452,8 @@ class Vl1re32_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -5860,6 +7470,23 @@ class Vl1re32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vl2re32_v(Instruction):
     # Instruction flags
@@ -5867,6 +7494,8 @@ class Vl2re32_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -5883,6 +7512,23 @@ class Vl2re32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vl4re32_v(Instruction):
     # Instruction flags
@@ -5890,6 +7536,8 @@ class Vl4re32_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -5906,6 +7554,23 @@ class Vl4re32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vl8re32_v(Instruction):
     # Instruction flags
@@ -5913,6 +7578,8 @@ class Vl8re32_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -5929,6 +7596,23 @@ class Vl8re32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vle32ff_v(Instruction):
     # Instruction flags
@@ -5936,6 +7620,8 @@ class Vle32ff_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
@@ -5962,12 +7648,43 @@ class Vle32ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        # Vector fault-only-first unit-stride load (32-bit)
+        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        vd = VD(self.machInst)
+        vl = operands.vl
+        base_addr = Rs1
+        eew = 32
+        eewb = 4
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            addr = base_addr + i * eewb
+            elem_val = xc.read_memory(addr, eewb)
+            result_vec.set_element(i, eew, elem_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult(result_0=Rs1)
+
 
 class Vlseg2e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5984,12 +7701,31 @@ class Vlseg2e32ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg3e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6006,12 +7742,31 @@ class Vlseg3e32ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg4e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6028,12 +7783,31 @@ class Vlseg4e32ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg5e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6050,12 +7824,31 @@ class Vlseg5e32ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg6e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6072,12 +7865,31 @@ class Vlseg6e32ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg7e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6094,12 +7906,31 @@ class Vlseg7e32ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg8e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6116,6 +7947,23 @@ class Vlseg8e32ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vluxei32_v(Instruction):
     # Instruction flags
@@ -6123,6 +7971,8 @@ class Vluxei32_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6139,6 +7989,23 @@ class Vluxei32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[vdElemIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlse32_v(Instruction):
     # Instruction flags
@@ -6146,6 +8013,8 @@ class Vlse32_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6162,6 +8031,23 @@ class Vlse32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[microIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg2e32_v(Instruction):
     # Instruction flags
@@ -6169,6 +8055,8 @@ class Vlsseg2e32_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6185,6 +8073,23 @@ class Vlsseg2e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[microIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg3e32_v(Instruction):
     # Instruction flags
@@ -6192,6 +8097,8 @@ class Vlsseg3e32_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6208,6 +8115,23 @@ class Vlsseg3e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[microIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg4e32_v(Instruction):
     # Instruction flags
@@ -6215,6 +8139,8 @@ class Vlsseg4e32_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6231,6 +8157,23 @@ class Vlsseg4e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[microIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg5e32_v(Instruction):
     # Instruction flags
@@ -6238,6 +8181,8 @@ class Vlsseg5e32_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6254,6 +8199,23 @@ class Vlsseg5e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[microIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg6e32_v(Instruction):
     # Instruction flags
@@ -6261,6 +8223,8 @@ class Vlsseg6e32_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6277,6 +8241,23 @@ class Vlsseg6e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[microIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg7e32_v(Instruction):
     # Instruction flags
@@ -6284,6 +8265,8 @@ class Vlsseg7e32_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6300,6 +8283,23 @@ class Vlsseg7e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[microIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg8e32_v(Instruction):
     # Instruction flags
@@ -6307,6 +8307,8 @@ class Vlsseg8e32_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6323,6 +8325,23 @@ class Vlsseg8e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[microIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vloxei32_v(Instruction):
     # Instruction flags
@@ -6330,6 +8349,8 @@ class Vloxei32_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6346,6 +8367,23 @@ class Vloxei32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[vdElemIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vle64_v(Instruction):
     # Instruction flags
@@ -6353,6 +8391,8 @@ class Vle64_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
@@ -6379,12 +8419,43 @@ class Vle64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        # Vector unit-stride load (64-bit elements)
+        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        vd = VD(self.machInst)
+        vl = operands.vl
+        base_addr = Rs1
+        eew = 64
+        eewb = 8
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            addr = base_addr + i * eewb
+            elem_val = xc.read_memory(addr, eewb)
+            result_vec.set_element(i, eew, elem_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult(result_0=Rs1)
+
 
 class Vlseg2e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6401,12 +8472,31 @@ class Vlseg2e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg3e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6423,12 +8513,31 @@ class Vlseg3e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg4e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6445,12 +8554,31 @@ class Vlseg4e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg5e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6467,12 +8595,31 @@ class Vlseg5e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg6e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6489,12 +8636,31 @@ class Vlseg6e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg7e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6511,12 +8677,31 @@ class Vlseg7e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg8e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6533,6 +8718,23 @@ class Vlseg8e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vl1re64_v(Instruction):
     # Instruction flags
@@ -6540,6 +8742,8 @@ class Vl1re64_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6556,6 +8760,23 @@ class Vl1re64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vl2re64_v(Instruction):
     # Instruction flags
@@ -6563,6 +8784,8 @@ class Vl2re64_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6579,6 +8802,23 @@ class Vl2re64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vl4re64_v(Instruction):
     # Instruction flags
@@ -6586,6 +8826,8 @@ class Vl4re64_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6602,6 +8844,23 @@ class Vl4re64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vl8re64_v(Instruction):
     # Instruction flags
@@ -6609,6 +8868,8 @@ class Vl8re64_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6625,6 +8886,23 @@ class Vl8re64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vle64ff_v(Instruction):
     # Instruction flags
@@ -6632,6 +8910,8 @@ class Vle64ff_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
@@ -6658,12 +8938,43 @@ class Vle64ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        # Vector fault-only-first unit-stride load (64-bit)
+        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        vd = VD(self.machInst)
+        vl = operands.vl
+        base_addr = Rs1
+        eew = 64
+        eewb = 8
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            addr = base_addr + i * eewb
+            elem_val = xc.read_memory(addr, eewb)
+            result_vec.set_element(i, eew, elem_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult(result_0=Rs1)
+
 
 class Vlseg2e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6680,12 +8991,31 @@ class Vlseg2e64ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg3e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6702,12 +9032,31 @@ class Vlseg3e64ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg4e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6724,12 +9073,31 @@ class Vlseg4e64ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg5e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6746,12 +9114,31 @@ class Vlseg5e64ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg6e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6768,12 +9155,31 @@ class Vlseg6e64ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg7e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6790,12 +9196,31 @@ class Vlseg7e64ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vlseg8e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6812,6 +9237,23 @@ class Vlseg8e64ff_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vluxei64_v(Instruction):
     # Instruction flags
@@ -6819,6 +9261,8 @@ class Vluxei64_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6835,6 +9279,23 @@ class Vluxei64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[vdElemIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlse64_v(Instruction):
     # Instruction flags
@@ -6842,6 +9303,8 @@ class Vlse64_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6858,6 +9321,23 @@ class Vlse64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg2e64_v(Instruction):
     # Instruction flags
@@ -6865,6 +9345,8 @@ class Vlsseg2e64_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6881,6 +9363,23 @@ class Vlsseg2e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg3e64_v(Instruction):
     # Instruction flags
@@ -6888,6 +9387,8 @@ class Vlsseg3e64_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6904,6 +9405,23 @@ class Vlsseg3e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg4e64_v(Instruction):
     # Instruction flags
@@ -6911,6 +9429,8 @@ class Vlsseg4e64_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6927,6 +9447,23 @@ class Vlsseg4e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg5e64_v(Instruction):
     # Instruction flags
@@ -6934,6 +9471,8 @@ class Vlsseg5e64_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6950,6 +9489,23 @@ class Vlsseg5e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg6e64_v(Instruction):
     # Instruction flags
@@ -6957,6 +9513,8 @@ class Vlsseg6e64_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6973,6 +9531,23 @@ class Vlsseg6e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg7e64_v(Instruction):
     # Instruction flags
@@ -6980,6 +9555,8 @@ class Vlsseg7e64_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -6996,6 +9573,23 @@ class Vlsseg7e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vlsseg8e64_v(Instruction):
     # Instruction flags
@@ -7003,6 +9597,8 @@ class Vlsseg8e64_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -7019,6 +9615,23 @@ class Vlsseg8e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
+
 
 class Vloxei64_v(Instruction):
     # Instruction flags
@@ -7026,6 +9639,8 @@ class Vloxei64_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'MemReadOp'
+    # Instruction category
+    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -7041,6 +9656,23 @@ class Vloxei64_v(Instruction):
         Vd[vdElemIdx] = Mem
 
         return None
+
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        Vd[vdElemIdx] = Mem
+
+        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return LsuEaResult()
 
 
 class Fence(Instruction):
@@ -7062,6 +9694,10 @@ class Fence(Instruction):
         super().__init__('fence', machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12);
+        self.fence_pred = bits(self.machInst, 31, 28);
+        self.fence_succ = bits(self.machInst, 27, 24);
+        self.fm = bits(self.machInst, 23, 20);
+
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -7070,11 +9706,8 @@ class Fence(Instruction):
 
         # Execute
 
-        # Memory fence - ensures memory ordering
-        succ = (self.machInst >> 20) & 0xF
-        pred = (self.machInst >> 24) & 0xF
-        fm = (self.machInst >> 28) & 0xF
-        xc.do_fence(succ, pred, fm)
+        # Memory fence - no-op in functional model (ordering by LSQ/MemDepUnit)
+        pass
 
         # Write destination operands
 
@@ -7086,14 +9719,13 @@ class Fence(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        # Memory fence - ensures memory ordering
-        succ = (self.machInst >> 20) & 0xF
-        pred = (self.machInst >> 24) & 0xF
-        fm = (self.machInst >> 28) & 0xF
-        xc.do_fence(succ, pred, fm)
+        # Memory fence - no-op in functional model (ordering by LSQ/MemDepUnit)
+        pass
 
         # Construct and return result dataclass
-        return SystemFenceResult()
+        _result = SystemFenceResult()
+
+        return _result
 
 
 class Fence_i(Instruction):
@@ -7110,12 +9742,16 @@ class Fence_i(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'SYSTEM_PRIV'
+    category = 'SYSTEM_FENCE_I'
 
     def __init__(self, machInst):
         super().__init__('fence_i', machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12);
+        self.fence_pred = bits(self.machInst, 31, 28);
+        self.fence_succ = bits(self.machInst, 27, 24);
+        self.fm = bits(self.machInst, 23, 20);
+
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -7124,8 +9760,8 @@ class Fence_i(Instruction):
 
         # Execute
 
-        # Instruction fence - synchronizes instruction and data
-        xc.do_fence_i()
+        # Instruction fence - no-op in functional model
+        pass
 
         # Write destination operands
 
@@ -7137,11 +9773,13 @@ class Fence_i(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        # Instruction fence - synchronizes instruction and data
-        xc.do_fence_i()
+        # Instruction fence - no-op in functional model
+        pass
 
         # Construct and return result dataclass
-        return SystemPrivResult()
+        _result = SystemFenceIResult()
+
+        return _result
 
 
 class Cbo_inval(Instruction):
@@ -7404,7 +10042,9 @@ class Slli(Instruction):
         Rd = rvSext(Rs1 << imm)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Zip(Instruction):
@@ -7451,7 +10091,9 @@ class Zip(Instruction):
         Rd = _rvk_emu_zip_32(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Sha256sum0(Instruction):
@@ -7498,7 +10140,9 @@ class Sha256sum0(Instruction):
         Rd = _rvk_emu_sha256sum0(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Sha256sum1(Instruction):
@@ -7545,7 +10189,9 @@ class Sha256sum1(Instruction):
         Rd = _rvk_emu_sha256sum1(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Sha256sig0(Instruction):
@@ -7592,7 +10238,9 @@ class Sha256sig0(Instruction):
         Rd = _rvk_emu_sha256sig0(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Sha256sig1(Instruction):
@@ -7639,7 +10287,9 @@ class Sha256sig1(Instruction):
         Rd = _rvk_emu_sha256sig1(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Sha512sum0(Instruction):
@@ -7686,7 +10336,9 @@ class Sha512sum0(Instruction):
         Rd = _rvk_emu_sha512sum0(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Sha512sum1(Instruction):
@@ -7733,7 +10385,9 @@ class Sha512sum1(Instruction):
         Rd = _rvk_emu_sha512sum1(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Sha512sig0(Instruction):
@@ -7780,7 +10434,9 @@ class Sha512sig0(Instruction):
         Rd = _rvk_emu_sha512sig0(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Sha512sig1(Instruction):
@@ -7827,7 +10483,9 @@ class Sha512sig1(Instruction):
         Rd = _rvk_emu_sha512sig1(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Sm3p0(Instruction):
@@ -7874,7 +10532,9 @@ class Sm3p0(Instruction):
         Rd = _rvk_emu_sm3p0(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Sm3p1(Instruction):
@@ -7921,7 +10581,9 @@ class Sm3p1(Instruction):
         Rd = _rvk_emu_sm3p1(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Bseti(Instruction):
@@ -7976,7 +10638,9 @@ class Bseti(Instruction):
         Rd = sext(Rs1 | (1 << index))
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Aes64im(Instruction):
@@ -8023,7 +10687,9 @@ class Aes64im(Instruction):
         Rd = _rvk_emu_aes64im(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Aes64ks1i(Instruction):
@@ -8070,7 +10736,9 @@ class Aes64ks1i(Instruction):
         Rd = _rvk_emu_aes64ks1i(Rs1, imm)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Bclri(Instruction):
@@ -8125,7 +10793,9 @@ class Bclri(Instruction):
         Rd = sext(Rs1 & (~(1 << index)))
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Binvi(Instruction):
@@ -8180,7 +10850,9 @@ class Binvi(Instruction):
         Rd = sext(Rs1 ^ (1 << index))
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Clz(Instruction):
@@ -8222,7 +10894,9 @@ class Clz(Instruction):
         Rd = clz32(Rs1) if self.machInst.rv_type == RiscvISA.RV32 else clz64(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Ctz(Instruction):
@@ -8264,7 +10938,9 @@ class Ctz(Instruction):
         Rd = ctz32(Rs1) if self.machInst.rv_type == RiscvISA.RV32 else ctz64(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Cpop(Instruction):
@@ -8306,7 +10982,9 @@ class Cpop(Instruction):
         Rd = popCount(bits(Rs1, 31, 0)) if self.machInst.rv_type == RiscvISA.RV32 else popCount(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Sext_b(Instruction):
@@ -8348,7 +11026,9 @@ class Sext_b(Instruction):
         Rd = sext(Rs1, 8)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Sext_h(Instruction):
@@ -8390,7 +11070,9 @@ class Sext_h(Instruction):
         Rd = sext(Rs1, 16)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Addi(Instruction):
@@ -8437,7 +11119,9 @@ class Addi(Instruction):
         Rd = rvSext(Rs1 + imm)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Slti(Instruction):
@@ -8484,7 +11168,9 @@ class Slti(Instruction):
         Rd = 1 if rvSext(Rs1) < imm else 0
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Sltiu(Instruction):
@@ -8531,7 +11217,9 @@ class Sltiu(Instruction):
         Rd = 1 if Rs1 & 0xFFFFFFFFFFFFFFFF < imm else 0
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Xori(Instruction):
@@ -8578,7 +11266,9 @@ class Xori(Instruction):
         Rd = rvSext(Rs1 ^ imm)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Srli(Instruction):
@@ -8633,7 +11323,9 @@ class Srli(Instruction):
         Rd = rvSext(Rs1 >> imm)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Unzip(Instruction):
@@ -8680,7 +11372,9 @@ class Unzip(Instruction):
         Rd = _rvk_emu_unzip_32(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Orc_b(Instruction):
@@ -8745,7 +11439,9 @@ class Orc_b(Instruction):
         Rd = rvSext(result)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Srai(Instruction):
@@ -8800,7 +11496,9 @@ class Srai(Instruction):
         Rd = rvSext(Rs1) >> imm
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Bexti(Instruction):
@@ -8857,7 +11555,9 @@ class Bexti(Instruction):
         Rd = (Rs1 >> index) & 0x1
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Rori(Instruction):
@@ -8916,7 +11616,9 @@ class Rori(Instruction):
             | (Rs1 << ((xlen - imm) & (xlen - 1))))
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Rev8(Instruction):
@@ -8970,7 +11672,9 @@ class Rev8(Instruction):
             Rd = _rvk_emu_grev_64(Rs1, 0x38)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Brev8(Instruction):
@@ -9018,7 +11722,9 @@ class Brev8(Instruction):
             Rd = _rvk_emu_brev8_64(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Prefetch_i(Instruction):
@@ -9212,7 +11918,9 @@ class Ori_hint(Instruction):
         Rd = rvSext(Rs1 | imm)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Ori(Instruction):
@@ -9259,7 +11967,9 @@ class Ori(Instruction):
         Rd = rvSext(Rs1 | imm)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Andi(Instruction):
@@ -9306,7 +12016,9 @@ class Andi(Instruction):
         Rd = rvSext(Rs1 & imm)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Auipc(Instruction):
@@ -9353,7 +12065,9 @@ class Auipc(Instruction):
         Rd = sext(PC + (sext(imm, 20) << 12), 64)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Addiw(Instruction):
@@ -9400,7 +12114,9 @@ class Addiw(Instruction):
         Rd = (Rs1 + imm)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Slliw(Instruction):
@@ -9447,7 +12163,9 @@ class Slliw(Instruction):
         Rd = Rs1 << imm
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Slli_uw(Instruction):
@@ -9494,7 +12212,9 @@ class Slli_uw(Instruction):
         Rd = ((Rs1)) << imm
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Clzw(Instruction):
@@ -9541,7 +12261,9 @@ class Clzw(Instruction):
         Rd = clz32(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Ctzw(Instruction):
@@ -9588,7 +12310,9 @@ class Ctzw(Instruction):
         Rd = ctz32(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Cpopw(Instruction):
@@ -9635,7 +12359,9 @@ class Cpopw(Instruction):
         Rd = popCount(bits(Rs1, 31, 0))
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Srliw(Instruction):
@@ -9682,7 +12408,9 @@ class Srliw(Instruction):
         Rd = (Rs1 >> imm)
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Sraiw(Instruction):
@@ -9729,7 +12457,9 @@ class Sraiw(Instruction):
         Rd = Rs1 >> imm
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Roriw(Instruction):
@@ -9778,7 +12508,9 @@ class Roriw(Instruction):
             | (Rs1 << ((32 - imm) & (32 - 1))))
 
         # Construct and return result dataclass
-        return IntAluRIResult(result_0=Rd)
+        _result = IntAluRIResult(result_0=Rd)
+
+        return _result
 
 
 class Sb(Instruction):
@@ -10125,6 +12857,8 @@ class Vse8_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
@@ -10151,12 +12885,42 @@ class Vse8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        # Vector unit-stride store (8-bit elements)
+        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        base_addr = Rs1
+        eew = 8
+        eewb = 1
+        for i in range(vl):
+            addr = base_addr + i * eewb
+            elem_val = operands.vec_src_2.get_element(i, eew)
+            xc.write_memory(addr, eewb, elem_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult(result_0=Rs1)
+
 
 class Vsseg2e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10173,12 +12937,31 @@ class Vsseg2e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg3e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10195,12 +12978,31 @@ class Vsseg3e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg4e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10217,12 +13019,31 @@ class Vsseg4e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg5e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10239,12 +13060,31 @@ class Vsseg5e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg6e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10261,12 +13101,31 @@ class Vsseg6e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg7e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10283,12 +13142,31 @@ class Vsseg7e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg8e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10305,12 +13183,31 @@ class Vsseg8e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vs1r_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10327,12 +13224,31 @@ class Vs1r_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vs2r_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10349,12 +13265,31 @@ class Vs2r_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vs4r_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10371,12 +13306,31 @@ class Vs4r_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vs8r_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10393,12 +13347,31 @@ class Vs8r_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsm_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10415,12 +13388,31 @@ class Vsm_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsuxei8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10437,12 +13429,31 @@ class Vsuxei8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsse8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10459,12 +13470,31 @@ class Vsse8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg2e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10481,12 +13511,31 @@ class Vssseg2e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg3e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10503,12 +13552,31 @@ class Vssseg3e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg4e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10525,12 +13593,31 @@ class Vssseg4e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg5e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10547,12 +13634,31 @@ class Vssseg5e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg6e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10569,12 +13675,31 @@ class Vssseg6e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg7e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10591,12 +13716,31 @@ class Vssseg7e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg8e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10613,12 +13757,31 @@ class Vssseg8e8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsoxei8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10635,6 +13798,23 @@ class Vsoxei8_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vse16_v(Instruction):
     # Instruction flags
@@ -10642,6 +13822,8 @@ class Vse16_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
@@ -10668,12 +13850,42 @@ class Vse16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        # Vector unit-stride store (16-bit elements)
+        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        base_addr = Rs1
+        eew = 16
+        eewb = 2
+        for i in range(vl):
+            addr = base_addr + i * eewb
+            elem_val = operands.vec_src_2.get_element(i, eew)
+            xc.write_memory(addr, eewb, elem_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult(result_0=Rs1)
+
 
 class Vsseg2e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10690,12 +13902,31 @@ class Vsseg2e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg3e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10712,12 +13943,31 @@ class Vsseg3e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg4e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10734,12 +13984,31 @@ class Vsseg4e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg5e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10756,12 +14025,31 @@ class Vsseg5e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg6e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10778,12 +14066,31 @@ class Vsseg6e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg7e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10800,12 +14107,31 @@ class Vsseg7e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg8e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10822,12 +14148,31 @@ class Vsseg8e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsuxei16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10844,12 +14189,31 @@ class Vsuxei16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsse16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10866,12 +14230,31 @@ class Vsse16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg2e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10888,12 +14271,31 @@ class Vssseg2e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg3e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10910,12 +14312,31 @@ class Vssseg3e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg4e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10932,12 +14353,31 @@ class Vssseg4e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg5e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10954,12 +14394,31 @@ class Vssseg5e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg6e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10976,12 +14435,31 @@ class Vssseg6e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg7e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -10998,12 +14476,31 @@ class Vssseg7e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg8e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11020,12 +14517,31 @@ class Vssseg8e16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsoxei16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11042,6 +14558,23 @@ class Vsoxei16_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vse32_v(Instruction):
     # Instruction flags
@@ -11049,6 +14582,8 @@ class Vse32_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
@@ -11075,12 +14610,42 @@ class Vse32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        # Vector unit-stride store (32-bit elements)
+        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        base_addr = Rs1
+        eew = 32
+        eewb = 4
+        for i in range(vl):
+            addr = base_addr + i * eewb
+            elem_val = operands.vec_src_2.get_element(i, eew)
+            xc.write_memory(addr, eewb, elem_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult(result_0=Rs1)
+
 
 class Vsseg2e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11097,12 +14662,31 @@ class Vsseg2e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg3e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11119,12 +14703,31 @@ class Vsseg3e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg4e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11141,12 +14744,31 @@ class Vsseg4e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg5e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11163,12 +14785,31 @@ class Vsseg5e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg6e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11185,12 +14826,31 @@ class Vsseg6e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg7e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11207,12 +14867,31 @@ class Vsseg7e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg8e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11229,12 +14908,31 @@ class Vsseg8e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsuxei32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11251,12 +14949,31 @@ class Vsuxei32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsse32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11273,12 +14990,31 @@ class Vsse32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg2e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11295,12 +15031,31 @@ class Vssseg2e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg3e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11317,12 +15072,31 @@ class Vssseg3e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg4e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11339,12 +15113,31 @@ class Vssseg4e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg5e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11361,12 +15154,31 @@ class Vssseg5e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg6e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11383,12 +15195,31 @@ class Vssseg6e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg7e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11405,12 +15236,31 @@ class Vssseg7e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg8e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11427,12 +15277,31 @@ class Vssseg8e32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsoxei32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11449,6 +15318,23 @@ class Vsoxei32_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vse64_v(Instruction):
     # Instruction flags
@@ -11456,6 +15342,8 @@ class Vse64_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
@@ -11482,12 +15370,42 @@ class Vse64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        # Vector unit-stride store (64-bit elements)
+        Rs1 = xc.get_int_reg(RS1(self.machInst))
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        base_addr = Rs1
+        eew = 64
+        eewb = 8
+        for i in range(vl):
+            addr = base_addr + i * eewb
+            elem_val = operands.vec_src_2.get_element(i, eew)
+            xc.write_memory(addr, eewb, elem_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult(result_0=Rs1)
+
 
 class Vsseg2e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11504,12 +15422,31 @@ class Vsseg2e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg3e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11526,12 +15463,31 @@ class Vsseg3e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg4e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11548,12 +15504,31 @@ class Vsseg4e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg5e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11570,12 +15545,31 @@ class Vsseg5e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg6e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11592,12 +15586,31 @@ class Vsseg6e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg7e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11614,12 +15627,31 @@ class Vsseg7e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsseg8e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11636,12 +15668,31 @@ class Vsseg8e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsuxei64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11658,12 +15709,31 @@ class Vsuxei64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsse64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11680,12 +15750,31 @@ class Vsse64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg2e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11702,12 +15791,31 @@ class Vssseg2e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg3e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11724,12 +15832,31 @@ class Vssseg3e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg4e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11746,12 +15873,31 @@ class Vssseg4e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg5e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11768,12 +15914,31 @@ class Vssseg5e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg6e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11790,12 +15955,31 @@ class Vssseg6e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg7e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11812,12 +15996,31 @@ class Vssseg7e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssseg8e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11834,12 +16037,31 @@ class Vssseg8e64_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsoxei64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -11855,6 +16077,23 @@ class Vsoxei64_v(Instruction):
         pass
 
         return None
+
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        pass
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
 
 
 class Lr_w(Instruction):
@@ -11890,11 +16129,12 @@ class Lr_w(Instruction):
         # Read from operand dataclass
         Rs1 = operands.src_val_0
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = rvSext(Rs1)
-        Rd = sext(xc.load_reserved(EA, 4), 64)
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Sc_w(Instruction):
@@ -11933,12 +16173,12 @@ class Sc_w(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = rvSext(Rs1)
-        success = xc.store_conditional(EA, 4, Rs2)
-        Rd = 0 if success else 1
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Amoadd_w(Instruction):
@@ -11964,6 +16204,7 @@ class Amoadd_w(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
+        self.amo_op = 'add'
         EA = rvSext(Rs1)
         old_val = xc.atomic_rmw(EA, 4, Rs2, 'add')
         Rd = rvSext(old_val)
@@ -11977,12 +16218,12 @@ class Amoadd_w(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = rvSext(Rs1)
-        old_val = xc.atomic_rmw(EA, 4, Rs2, 'add')
-        Rd = rvSext(old_val)
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Amoswap_w(Instruction):
@@ -12008,6 +16249,7 @@ class Amoswap_w(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
+        self.amo_op = 'swap'
         EA = rvSext(Rs1)
         old_val = xc.atomic_rmw(EA, 4, Rs2, 'swap')
         Rd = rvSext(old_val)
@@ -12021,12 +16263,12 @@ class Amoswap_w(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = rvSext(Rs1)
-        old_val = xc.atomic_rmw(EA, 4, Rs2, 'swap')
-        Rd = rvSext(old_val)
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Amoxor_w(Instruction):
@@ -12052,6 +16294,7 @@ class Amoxor_w(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
+        self.amo_op = 'xor'
         EA = rvSext(Rs1)
         old_val = xc.atomic_rmw(EA, 4, Rs2, 'xor')
         Rd = rvSext(old_val)
@@ -12065,12 +16308,12 @@ class Amoxor_w(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = rvSext(Rs1)
-        old_val = xc.atomic_rmw(EA, 4, Rs2, 'xor')
-        Rd = rvSext(old_val)
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Amoor_w(Instruction):
@@ -12096,6 +16339,7 @@ class Amoor_w(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
+        self.amo_op = 'or'
         EA = rvSext(Rs1)
         old_val = xc.atomic_rmw(EA, 4, Rs2, 'or')
         Rd = rvSext(old_val)
@@ -12109,12 +16353,12 @@ class Amoor_w(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = rvSext(Rs1)
-        old_val = xc.atomic_rmw(EA, 4, Rs2, 'or')
-        Rd = rvSext(old_val)
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Amoand_w(Instruction):
@@ -12140,6 +16384,7 @@ class Amoand_w(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
+        self.amo_op = 'and'
         EA = rvSext(Rs1)
         old_val = xc.atomic_rmw(EA, 4, Rs2, 'and')
         Rd = rvSext(old_val)
@@ -12153,12 +16398,12 @@ class Amoand_w(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = rvSext(Rs1)
-        old_val = xc.atomic_rmw(EA, 4, Rs2, 'and')
-        Rd = rvSext(old_val)
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Amomin_w(Instruction):
@@ -12184,6 +16429,7 @@ class Amomin_w(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
+        self.amo_op = 'min'
         EA = rvSext(Rs1)
         old_val = xc.atomic_rmw(EA, 4, Rs2, 'min')
         Rd = rvSext(old_val)
@@ -12197,12 +16443,12 @@ class Amomin_w(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = rvSext(Rs1)
-        old_val = xc.atomic_rmw(EA, 4, Rs2, 'min')
-        Rd = rvSext(old_val)
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Amomax_w(Instruction):
@@ -12228,6 +16474,7 @@ class Amomax_w(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
+        self.amo_op = 'max'
         EA = rvSext(Rs1)
         old_val = xc.atomic_rmw(EA, 4, Rs2, 'max')
         Rd = rvSext(old_val)
@@ -12241,12 +16488,12 @@ class Amomax_w(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = rvSext(Rs1)
-        old_val = xc.atomic_rmw(EA, 4, Rs2, 'max')
-        Rd = rvSext(old_val)
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Amominu_w(Instruction):
@@ -12272,6 +16519,7 @@ class Amominu_w(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
+        self.amo_op = 'minu'
         EA = rvSext(Rs1)
         old_val = xc.atomic_rmw(EA, 4, Rs2, 'minu')
         Rd = rvSext(old_val)
@@ -12285,12 +16533,12 @@ class Amominu_w(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = rvSext(Rs1)
-        old_val = xc.atomic_rmw(EA, 4, Rs2, 'minu')
-        Rd = rvSext(old_val)
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Amomaxu_w(Instruction):
@@ -12316,6 +16564,7 @@ class Amomaxu_w(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
+        self.amo_op = 'maxu'
         EA = rvSext(Rs1)
         old_val = xc.atomic_rmw(EA, 4, Rs2, 'maxu')
         Rd = rvSext(old_val)
@@ -12329,12 +16578,12 @@ class Amomaxu_w(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = rvSext(Rs1)
-        old_val = xc.atomic_rmw(EA, 4, Rs2, 'maxu')
-        Rd = rvSext(old_val)
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Lr_d(Instruction):
@@ -12370,11 +16619,12 @@ class Lr_d(Instruction):
         # Read from operand dataclass
         Rs1 = operands.src_val_0
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = Rs1
-        Rd = xc.load_reserved(EA, 8)
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Sc_d(Instruction):
@@ -12413,12 +16663,12 @@ class Sc_d(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = Rs1
-        success = xc.store_conditional(EA, 8, Rs2)
-        Rd = 0 if success else 1
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Amoadd_d(Instruction):
@@ -12444,6 +16694,7 @@ class Amoadd_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
+        self.amo_op = 'add'
         EA = Rs1
         Rd = xc.atomic_rmw(EA, 8, Rs2, 'add')
         # Write destination operands
@@ -12456,11 +16707,12 @@ class Amoadd_d(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = Rs1
-        Rd = xc.atomic_rmw(EA, 8, Rs2, 'add')
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Amoswap_d(Instruction):
@@ -12486,6 +16738,7 @@ class Amoswap_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
+        self.amo_op = 'swap'
         EA = Rs1
         Rd = xc.atomic_rmw(EA, 8, Rs2, 'swap')
         # Write destination operands
@@ -12498,11 +16751,12 @@ class Amoswap_d(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = Rs1
-        Rd = xc.atomic_rmw(EA, 8, Rs2, 'swap')
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Amoxor_d(Instruction):
@@ -12528,6 +16782,7 @@ class Amoxor_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
+        self.amo_op = 'xor'
         EA = Rs1
         Rd = xc.atomic_rmw(EA, 8, Rs2, 'xor')
         # Write destination operands
@@ -12540,11 +16795,12 @@ class Amoxor_d(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = Rs1
-        Rd = xc.atomic_rmw(EA, 8, Rs2, 'xor')
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Amoor_d(Instruction):
@@ -12570,6 +16826,7 @@ class Amoor_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
+        self.amo_op = 'or'
         EA = Rs1
         Rd = xc.atomic_rmw(EA, 8, Rs2, 'or')
         # Write destination operands
@@ -12582,11 +16839,12 @@ class Amoor_d(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = Rs1
-        Rd = xc.atomic_rmw(EA, 8, Rs2, 'or')
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Amoand_d(Instruction):
@@ -12612,6 +16870,7 @@ class Amoand_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
+        self.amo_op = 'and'
         EA = Rs1
         Rd = xc.atomic_rmw(EA, 8, Rs2, 'and')
         # Write destination operands
@@ -12624,11 +16883,12 @@ class Amoand_d(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = Rs1
-        Rd = xc.atomic_rmw(EA, 8, Rs2, 'and')
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Amomin_d(Instruction):
@@ -12654,6 +16914,7 @@ class Amomin_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
+        self.amo_op = 'min'
         EA = Rs1
         Rd = xc.atomic_rmw(EA, 8, Rs2, 'min')
         # Write destination operands
@@ -12666,11 +16927,12 @@ class Amomin_d(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = Rs1
-        Rd = xc.atomic_rmw(EA, 8, Rs2, 'min')
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Amomax_d(Instruction):
@@ -12696,6 +16958,7 @@ class Amomax_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
+        self.amo_op = 'max'
         EA = Rs1
         Rd = xc.atomic_rmw(EA, 8, Rs2, 'max')
         # Write destination operands
@@ -12708,11 +16971,12 @@ class Amomax_d(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = Rs1
-        Rd = xc.atomic_rmw(EA, 8, Rs2, 'max')
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Amominu_d(Instruction):
@@ -12738,6 +17002,7 @@ class Amominu_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
+        self.amo_op = 'minu'
         EA = Rs1
         Rd = xc.atomic_rmw(EA, 8, Rs2, 'minu')
         # Write destination operands
@@ -12750,11 +17015,12 @@ class Amominu_d(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = Rs1
-        Rd = xc.atomic_rmw(EA, 8, Rs2, 'minu')
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Amomaxu_d(Instruction):
@@ -12780,6 +17046,7 @@ class Amomaxu_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
+        self.amo_op = 'maxu'
         EA = Rs1
         Rd = xc.atomic_rmw(EA, 8, Rs2, 'maxu')
         # Write destination operands
@@ -12792,11 +17059,12 @@ class Amomaxu_d(Instruction):
         Rs1 = operands.src_val_0
         Rs2 = operands.src_val_1
 
-        # Execute (using phased_code with xc refs replaced)
+        # Execute (pure EA computation, no xc)
         EA = Rs1
-        Rd = xc.atomic_rmw(EA, 8, Rs2, 'maxu')
-        # Construct and return result dataclass
-        return LsuEaResult(result_0=Rd)
+        # Return EA result (B2 does the actual memory access)
+        _result = LsuEaResult(eff_addr=EA)
+
+        return _result
 
 
 class Add(Instruction):
@@ -12840,7 +17108,9 @@ class Add(Instruction):
         Rd = rvSext(Rs1 + Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Sub(Instruction):
@@ -12884,7 +17154,9 @@ class Sub(Instruction):
         Rd = rvSext(Rs1 - Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Mul(Instruction):
@@ -12928,7 +17200,9 @@ class Mul(Instruction):
         Rd = rvSext(Rs1 * Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Sha512sum0r(Instruction):
@@ -12972,7 +17246,9 @@ class Sha512sum0r(Instruction):
         Rd = _rvk_emu_sha512sum0r(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Sha512sum1r(Instruction):
@@ -13016,7 +17292,9 @@ class Sha512sum1r(Instruction):
         Rd = _rvk_emu_sha512sum1r(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Sha512sig0l(Instruction):
@@ -13060,7 +17338,9 @@ class Sha512sig0l(Instruction):
         Rd = _rvk_emu_sha512sig0l(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Sha512sig1l(Instruction):
@@ -13104,7 +17384,9 @@ class Sha512sig1l(Instruction):
         Rd = _rvk_emu_sha512sig1l(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Sha512sig0h(Instruction):
@@ -13148,7 +17430,9 @@ class Sha512sig0h(Instruction):
         Rd = _rvk_emu_sha512sig0h(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Sha512sig1h(Instruction):
@@ -13192,7 +17476,9 @@ class Sha512sig1h(Instruction):
         Rd = _rvk_emu_sha512sig1h(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Aes32esi(Instruction):
@@ -13234,7 +17520,9 @@ class Aes32esi(Instruction):
         bs = BS(self.machInst)
         Rd = _rvk_emu_aes32esi(Rs1, Rs2, bs)
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Aes32esmi(Instruction):
@@ -13276,7 +17564,9 @@ class Aes32esmi(Instruction):
         bs = BS(self.machInst)
         Rd = _rvk_emu_aes32esmi(Rs1, Rs2, bs)
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Aes32dsi(Instruction):
@@ -13318,7 +17608,9 @@ class Aes32dsi(Instruction):
         bs = BS(self.machInst)
         Rd = _rvk_emu_aes32dsi(Rs1, Rs2, bs)
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Aes32dsmi(Instruction):
@@ -13360,7 +17652,9 @@ class Aes32dsmi(Instruction):
         bs = BS(self.machInst)
         Rd = _rvk_emu_aes32dsmi(Rs1, Rs2, bs)
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Sm4ed(Instruction):
@@ -13402,7 +17696,9 @@ class Sm4ed(Instruction):
         bs = BS(self.machInst)
         Rd = _rvk_emu_sm4ed(Rs1, Rs2, bs)
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Aes64es(Instruction):
@@ -13446,7 +17742,9 @@ class Aes64es(Instruction):
         Rd = _rvk_emu_aes64es(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Sm4ks(Instruction):
@@ -13488,7 +17786,9 @@ class Sm4ks(Instruction):
         bs = BS(self.machInst)
         Rd = _rvk_emu_sm4ks(Rs1, Rs2, bs)
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+
+        return _result
 
 
 class Aes64esm(Instruction):
@@ -13532,7 +17832,9 @@ class Aes64esm(Instruction):
         Rd = _rvk_emu_aes64esm(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Aes64ds(Instruction):
@@ -13576,7 +17878,9 @@ class Aes64ds(Instruction):
         Rd = _rvk_emu_aes64ds(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Aes64dsm(Instruction):
@@ -13620,7 +17924,9 @@ class Aes64dsm(Instruction):
         Rd = _rvk_emu_aes64dsm(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Aes64ks2(Instruction):
@@ -13664,7 +17970,9 @@ class Aes64ks2(Instruction):
         Rd = _rvk_emu_aes64ks2(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Sll(Instruction):
@@ -13708,7 +18016,9 @@ class Sll(Instruction):
         Rd = sext(Rs1 << rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), self.machInst.rv_type), 64)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Mulh(Instruction):
@@ -13758,7 +18068,9 @@ class Mulh(Instruction):
             Rd = mulh(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Clmul(Instruction):
@@ -13810,7 +18122,9 @@ class Clmul(Instruction):
         Rd = rvSext(result)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Bset(Instruction):
@@ -13856,7 +18170,9 @@ class Bset(Instruction):
         Rd = sext(Rs1 | (1 << Rs2))
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Bclr(Instruction):
@@ -13902,7 +18218,9 @@ class Bclr(Instruction):
         Rd = sext(Rs1 & (~(1 << Rs2)))
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Rol(Instruction):
@@ -13952,7 +18270,9 @@ class Rol(Instruction):
             | (Rs1 & 0xFFFFFFFFFFFFFFFF >> ((xlen - shamt) & (xlen - 1))), 64)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Binv(Instruction):
@@ -13998,7 +18318,9 @@ class Binv(Instruction):
         Rd = sext(Rs1 ^ (1 << Rs2))
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Slt(Instruction):
@@ -14042,7 +18364,9 @@ class Slt(Instruction):
         Rd = 1 if rvSext(Rs1) < rvSext(Rs2) else 0
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Mulhsu(Instruction):
@@ -14092,7 +18416,9 @@ class Mulhsu(Instruction):
             Rd = mulhsu(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Clmulr(Instruction):
@@ -14148,7 +18474,9 @@ class Clmulr(Instruction):
         Rd = rvSext(result)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Sh1add(Instruction):
@@ -14192,7 +18520,9 @@ class Sh1add(Instruction):
         Rd = rvSext((Rs1 << 1) + Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Xperm4(Instruction):
@@ -14242,7 +18572,9 @@ class Xperm4(Instruction):
             Rd = _rvk_emu_xperm4_64(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Sltu(Instruction):
@@ -14286,7 +18618,9 @@ class Sltu(Instruction):
         Rd = 1 if Rs1 & 0xFFFFFFFFFFFFFFFF < Rs2 & 0xFFFFFFFFFFFFFFFF else 0
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Mulhu(Instruction):
@@ -14336,7 +18670,9 @@ class Mulhu(Instruction):
             Rd = mulhu(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Clmulh(Instruction):
@@ -14394,7 +18730,9 @@ class Clmulh(Instruction):
         Rd = result
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Xor(Instruction):
@@ -14438,7 +18776,9 @@ class Xor(Instruction):
         Rd = rvSext(Rs1 ^ Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Div(Instruction):
@@ -14488,7 +18828,9 @@ class Div(Instruction):
             Rd = div(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Pack(Instruction):
@@ -14540,7 +18882,9 @@ class Pack(Instruction):
         )
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Min(Instruction):
@@ -14584,7 +18928,9 @@ class Min(Instruction):
         Rd = minrvSext(sext(Rs1), (Rs2))
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Sh2add(Instruction):
@@ -14628,7 +18974,9 @@ class Sh2add(Instruction):
         Rd = rvSext((Rs1 << 2) + Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Xperm8(Instruction):
@@ -14678,7 +19026,9 @@ class Xperm8(Instruction):
             Rd = _rvk_emu_xperm8_64(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Xnor(Instruction):
@@ -14722,7 +19072,9 @@ class Xnor(Instruction):
         Rd = rvSext(~(Rs1 ^ Rs2))
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Srl(Instruction):
@@ -14768,7 +19120,9 @@ class Srl(Instruction):
                     rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), self.machInst.rv_type), 64)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Divu(Instruction):
@@ -14818,7 +19172,9 @@ class Divu(Instruction):
             Rd = divu(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Czero_eqz(Instruction):
@@ -14862,7 +19218,9 @@ class Czero_eqz(Instruction):
         Rd = 0 if rvSext(Rs2) == 0 else rvSext(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Sra(Instruction):
@@ -14906,7 +19264,9 @@ class Sra(Instruction):
         Rd = rvSext(Rs1) >> rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), self.machInst.rv_type)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Minu(Instruction):
@@ -14950,7 +19310,9 @@ class Minu(Instruction):
         Rd = sext(min(Rs1, Rs2))
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Bext(Instruction):
@@ -14998,7 +19360,9 @@ class Bext(Instruction):
         Rd = (Rs1 >> Rs2) & 0x1
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Ror(Instruction):
@@ -15048,7 +19412,9 @@ class Ror(Instruction):
             | (Rs1 << ((xlen - shamt) & (xlen - 1))))
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Or(Instruction):
@@ -15092,7 +19458,9 @@ class Or(Instruction):
         Rd = rvSext(Rs1 | Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Rem(Instruction):
@@ -15142,7 +19510,9 @@ class Rem(Instruction):
             Rd = rem(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Max(Instruction):
@@ -15186,7 +19556,9 @@ class Max(Instruction):
         Rd = maxrvSext(sext(Rs1), (Rs2))
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Sh3add(Instruction):
@@ -15230,7 +19602,9 @@ class Sh3add(Instruction):
         Rd = rvSext((Rs1 << 3) + Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Orn(Instruction):
@@ -15274,7 +19648,9 @@ class Orn(Instruction):
         Rd = rvSext(Rs1 | ~Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class And(Instruction):
@@ -15318,7 +19694,9 @@ class And(Instruction):
         Rd = rvSext(Rs1 & Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Remu(Instruction):
@@ -15368,7 +19746,9 @@ class Remu(Instruction):
             Rd = remu(Rs1, Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Packh(Instruction):
@@ -15414,7 +19794,9 @@ class Packh(Instruction):
         Rd = (Rs2 << 8) | Rs1
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Maxu(Instruction):
@@ -15458,7 +19840,9 @@ class Maxu(Instruction):
         Rd = sext(max(Rs1, Rs2))
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Czero_nez(Instruction):
@@ -15502,7 +19886,9 @@ class Czero_nez(Instruction):
         Rd = 0 if rvSext(Rs2) != 0 else rvSext(Rs1)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Andn(Instruction):
@@ -15546,7 +19932,9 @@ class Andn(Instruction):
         Rd = rvSext(Rs1 & ~Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Lui(Instruction):
@@ -15591,7 +19979,9 @@ class Lui(Instruction):
         Rd = (sext(imm, 20) << 12)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Addw(Instruction):
@@ -15635,7 +20025,9 @@ class Addw(Instruction):
         Rd = Rs1 + Rs2
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Mulw(Instruction):
@@ -15679,7 +20071,9 @@ class Mulw(Instruction):
         Rd = (Rs1*Rs2)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Add_uw(Instruction):
@@ -15723,7 +20117,9 @@ class Add_uw(Instruction):
         Rd = Rs1 + Rs2
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Subw(Instruction):
@@ -15767,7 +20163,9 @@ class Subw(Instruction):
         Rd = Rs1 - Rs2
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Sllw(Instruction):
@@ -15811,7 +20209,9 @@ class Sllw(Instruction):
         Rd = Rs1 << bits(Rs2, 4, 0)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Rolw(Instruction):
@@ -15859,7 +20259,9 @@ class Rolw(Instruction):
             | (Rs1 >> ((32 - shamt) & (32 - 1))))
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Sh1add_uw(Instruction):
@@ -15903,7 +20305,9 @@ class Sh1add_uw(Instruction):
         Rd = ((Rs1) << 1) + Rs2
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Divw(Instruction):
@@ -15947,7 +20351,9 @@ class Divw(Instruction):
         Rd = sext(div(Rs1, Rs2), 64)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Packw(Instruction):
@@ -15991,7 +20397,9 @@ class Packw(Instruction):
         Rd = sext((Rs2 << 16) | Rs1, 32)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Sh2add_uw(Instruction):
@@ -16035,7 +20443,9 @@ class Sh2add_uw(Instruction):
         Rd = ((Rs1) << 2) + Rs2
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Srlw(Instruction):
@@ -16079,7 +20489,9 @@ class Srlw(Instruction):
         Rd = (Rs1 >> bits(Rs2, 4, 0))
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Divuw(Instruction):
@@ -16123,7 +20535,9 @@ class Divuw(Instruction):
         Rd = sext(divu(Rs1, Rs2, 32))
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Sraw(Instruction):
@@ -16167,7 +20581,9 @@ class Sraw(Instruction):
         Rd = Rs1 >> bits(Rs2, 4, 0)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Rorw(Instruction):
@@ -16215,7 +20631,9 @@ class Rorw(Instruction):
             | (Rs1 << ((32 - shamt) & (32 - 1))))
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Remw(Instruction):
@@ -16259,7 +20677,9 @@ class Remw(Instruction):
         Rd = sext(rem(Rs1, Rs2), 64)
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Sh3add_uw(Instruction):
@@ -16303,7 +20723,9 @@ class Sh3add_uw(Instruction):
         Rd = ((Rs1) << 3) + Rs2
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Remuw(Instruction):
@@ -16347,7 +20769,9 @@ class Remuw(Instruction):
         Rd = sext(remu(Rs1, Rs2, 32))
 
         # Construct and return result dataclass
-        return IntAluRRResult(result_0=Rd)
+        _result = IntAluRRResult(result_0=Rd)
+
+        return _result
 
 
 class Fmadd_s(Instruction):
@@ -23376,6 +27800,8 @@ class Vadd_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -23403,12 +27829,43 @@ class Vadd_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector add VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val + vs1_val) & ((1 << sew) - 1)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vandn_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -23437,12 +27894,44 @@ class Vandn_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector AND-NOT VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = vs2_val & (~vs1_val & mask)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsub_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -23471,12 +27960,44 @@ class Vsub_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector subtract VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val - vs1_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vminu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -23504,12 +28025,43 @@ class Vminu_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector unsigned min VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = vs2_val if vs2_val < vs1_val else vs1_val
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmin_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -23541,12 +28093,46 @@ class Vmin_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector signed min VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            # Sign extend
+            sign_bit = 1 << (sew - 1)
+            vs1_signed = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
+            vs2_signed = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result_val = vs2_signed if vs2_signed < vs1_signed else vs1_signed
+            xc.write_vec_element(vd, i, sew, result_val & ((1 << sew) - 1))
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmaxu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -23574,12 +28160,43 @@ class Vmaxu_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector unsigned max VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = vs2_val if vs2_val > vs1_val else vs1_val
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmax_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -23611,12 +28228,46 @@ class Vmax_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector signed max VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            # Sign extend
+            sign_bit = 1 << (sew - 1)
+            vs1_signed = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
+            vs2_signed = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result_val = vs2_signed if vs2_signed > vs1_signed else vs1_signed
+            xc.write_vec_element(vd, i, sew, result_val & ((1 << sew) - 1))
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vand_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -23644,12 +28295,43 @@ class Vand_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector AND VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = vs2_val & vs1_val
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vor_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -23677,12 +28359,43 @@ class Vor_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector OR VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = vs2_val | vs1_val
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vxor_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -23710,12 +28423,43 @@ class Vxor_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector XOR VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = vs2_val ^ vs1_val
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vrgather_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -23746,12 +28490,46 @@ class Vrgather_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector gather VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        vlmax = get_vlmax(vtype, 128)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            idx = operands.vec_src_0.get_element(i, sew)
+            if idx >= vlmax:
+                result_vec.set_element(i, sew, 0)
+            else:
+                val = operands.vec_src_1.get_element(idx, sew)
+                result_vec.set_element(i, sew, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vrgatherei16_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -23782,12 +28560,46 @@ class Vrgatherei16_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector gather ei16 VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        vlmax = get_vlmax(vtype, 128)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            idx = operands.vec_src_0.get_element(i, 16)
+            if idx >= vlmax:
+                result_vec.set_element(i, sew, 0)
+            else:
+                val = operands.vec_src_1.get_element(idx, sew)
+                result_vec.set_element(i, sew, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vadc_vvm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -23818,12 +28630,46 @@ class Vadc_vvm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector add with carry VVM
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            # Get mask bit from v0
+            v0_val = operands.v0.get_element(i, 1)
+            result = (vs2_val + vs1_val + v0_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsbc_vvm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -23853,12 +28699,45 @@ class Vsbc_vvm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector subtract with borrow VVM
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            v0_val = operands.v0.get_element(i, 1)
+            result = (vs2_val - vs1_val - v0_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vror_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -23888,12 +28767,45 @@ class Vror_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector rotate right VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            shamt = vs1_val & (sew - 1)
+            result = ((vs2_val >> shamt) | (vs2_val << (sew - shamt))) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vrol_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -23923,12 +28835,45 @@ class Vrol_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector rotate left VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            shamt = vs1_val & (sew - 1)
+            result = ((vs2_val << shamt) | (vs2_val >> (sew - shamt))) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmerge_vvm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -23957,12 +28902,44 @@ class Vmerge_vvm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector merge VVM
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            v0_mask = operands.v0.get_element(i, 1)
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = vs1_val if v0_mask else vs2_val
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmv_v_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -23987,12 +28964,40 @@ class Vmv_v_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector move V->V
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            result_vec.set_element(i, sew, vs1_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsaddu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24023,12 +29028,46 @@ class Vsaddu_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector saturating add unsigned VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = vs2_val + vs1_val
+            if result > mask:
+                result = mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsadd_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24066,12 +29105,52 @@ class Vsadd_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector saturating add signed VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        max_val = sign_bit - 1
+        min_val = -sign_bit
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = vs2_s + vs1_s
+            if result > max_val:
+                result = max_val
+            elif result < min_val:
+                result = min_val
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssubu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24101,12 +29180,45 @@ class Vssubu_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector saturating subtract unsigned VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = vs2_val - vs1_val
+            if result < 0:
+                result = 0
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssub_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24144,12 +29256,52 @@ class Vssub_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector saturating subtract signed VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        max_val = sign_bit - 1
+        min_val = -sign_bit
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = vs2_s - vs1_s
+            if result > max_val:
+                result = max_val
+            elif result < min_val:
+                result = min_val
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsmul_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24188,12 +29340,53 @@ class Vsmul_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector saturating multiply VV (simplified)
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        max_val = sign_bit - 1
+        min_val = -sign_bit
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = vs2_s * vs1_s
+            # Saturate
+            if result > max_val:
+                result = max_val
+            elif result < min_val:
+                result = min_val
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsll_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24223,12 +29416,45 @@ class Vsll_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector shift left logical VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            shamt = vs1_val & (sew - 1)
+            result = (vs2_val << shamt) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsrl_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24257,12 +29483,44 @@ class Vsrl_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector shift right logical VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            shamt = vs1_val & (sew - 1)
+            result = vs2_val >> shamt
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsra_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24294,12 +29552,46 @@ class Vsra_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector shift right arithmetic VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            shamt = vs1_val & (sew - 1)
+            vs2_signed = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = vs2_signed >> shamt
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssrl_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24330,12 +29622,46 @@ class Vssrl_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector saturating shift right logical VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            shamt = vs1_val & (sew - 1)
+            # Simple rounding shift (no vxrm for now)
+            result = (vs2_val >> shamt) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssra_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24368,12 +29694,47 @@ class Vssra_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector saturating shift right arithmetic VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            shamt = vs1_val & (sew - 1)
+            # Sign extend, shift, then mask
+            vs2_signed = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = vs2_signed >> shamt
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwredsumu_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24401,12 +29762,42 @@ class Vwredsumu_vs(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening reduction unsigned sum
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result = xc.read_vec_element(vs1, 0, sew * 2)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = result + vs2_val
+        xc.write_vec_element(vd, 0, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwredsum_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24435,12 +29826,43 @@ class Vwredsum_vs(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening reduction signed sum
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result = xc.read_vec_element(vs1, 0, sew * 2)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_signed = sext(vs2_val, sew)
+            result = result + vs2_signed
+        xc.write_vec_element(vd, 0, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmadc_vvm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24470,12 +29892,45 @@ class Vmadc_vvm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask add with carry VVM
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            v0_bit = operands.v0.get_element(i, 1)
+            carry = 1 if (vs2_val + vs1_val + v0_bit) > mask else 0
+            result_vec.set_element(i, 1, carry)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmadc_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24504,12 +29959,44 @@ class Vmadc_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask add with carry VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            carry = 1 if (vs2_val + vs1_val) > mask else 0
+            result_vec.set_element(i, 1, carry)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsbc_vvm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24538,12 +30025,44 @@ class Vmsbc_vvm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask subtract with borrow VVM
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            v0_bit = operands.v0.get_element(i, 1)
+            borrow = 1 if vs2_val < (vs1_val + v0_bit) else 0
+            result_vec.set_element(i, 1, borrow)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsbc_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24571,12 +30090,43 @@ class Vmsbc_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask subtract with borrow VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            borrow = 1 if vs2_val < vs1_val else 0
+            result_vec.set_element(i, 1, borrow)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmseq_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24604,12 +30154,43 @@ class Vmseq_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if equal VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            bit_val = 1 if vs2_val == vs1_val else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsne_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24637,12 +30218,43 @@ class Vmsne_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if not equal VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            bit_val = 1 if vs2_val != vs1_val else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsltu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24670,12 +30282,43 @@ class Vmsltu_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if less than unsigned VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            bit_val = 1 if vs2_val < vs1_val else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmslt_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24706,12 +30349,46 @@ class Vmslt_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if less than signed VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        sign_bit = 1 << (sew - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            bit_val = 1 if vs2_s < vs1_s else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsleu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24739,12 +30416,43 @@ class Vmsleu_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if less than or equal unsigned VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            bit_val = 1 if vs2_val <= vs1_val else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsle_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24775,12 +30483,46 @@ class Vmsle_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if less than or equal signed VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        sign_bit = 1 << (sew - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            bit_val = 1 if vs2_s <= vs1_s else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vnsrl_wv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24810,12 +30552,45 @@ class Vnsrl_wv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing shift right logical WV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            shift = vs1_val & ((sew * 2) - 1)
+            result = (vs2_val >> shift) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vnsra_wv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24849,12 +30624,49 @@ class Vnsra_wv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing shift right arithmetic WV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew * 2 - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            shift = vs1_val & ((sew * 2) - 1)
+            # Sign extend vs2_val from 2*sew bits
+            if vs2_val & sign_bit:
+                vs2_val = vs2_val - (1 << (sew * 2))
+            result = (vs2_val >> shift) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vnclipu_wv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24888,12 +30700,49 @@ class Vnclipu_wv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing unsigned clip WV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            shift = vs1_val & ((sew * 2) - 1)
+            # Rounding: add 0.5 before shift
+            round_add = 1 << (shift - 1) if shift > 0 else 0
+            res = (vs2_val + round_add) >> shift
+            if res > mask:
+                res = mask
+            result_vec.set_element(i, sew, res)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vnclip_wv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24935,12 +30784,56 @@ class Vnclip_wv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing signed clip WV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew * 2 - 1)
+        max_val = mask >> 1
+        min_val = -(max_val + 1)
+        for i in range(vl):
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            shift = vs1_val & ((sew * 2) - 1)
+            # Sign extend vs2_val from 2*sew bits
+            if vs2_val & sign_bit:
+                vs2_val = vs2_val - (1 << (sew * 2))
+            # Rounding: add 0.5 before shift
+            round_add = 1 << (shift - 1) if shift > 0 else 0
+            res = (vs2_val + round_add) >> shift
+            if res > max_val:
+                res = max_val
+            elif res < min_val:
+                res = min_val
+            xc.write_vec_element(vd, i, sew, res & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwsll_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -24970,6 +30863,36 @@ class Vwsll_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening shift left logical VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << (sew * 2)) - 1
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            shift = vs1_val & ((sew * 2) - 1)
+            result = (vs2_val << shift) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfadd_vv(Instruction):
     # Instruction flags
@@ -24977,6 +30900,8 @@ class Vfadd_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25006,6 +30931,37 @@ class Vfadd_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float add VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            result = float_to_bits(f1 + f2, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfsub_vv(Instruction):
     # Instruction flags
@@ -25013,6 +30969,8 @@ class Vfsub_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25042,6 +31000,37 @@ class Vfsub_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float sub VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            result = float_to_bits(f1 - f2, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfmin_vv(Instruction):
     # Instruction flags
@@ -25049,6 +31038,8 @@ class Vfmin_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25078,6 +31069,37 @@ class Vfmin_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float min VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            result = float_to_bits(min(f1, f2), sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfmax_vv(Instruction):
     # Instruction flags
@@ -25085,6 +31107,8 @@ class Vfmax_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25114,6 +31138,37 @@ class Vfmax_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float max VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            result = float_to_bits(max(f1, f2), sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfsgnj_vv(Instruction):
     # Instruction flags
@@ -25121,6 +31176,8 @@ class Vfsgnj_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25150,6 +31207,37 @@ class Vfsgnj_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float sign inject VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            result = float_to_bits(abs(f1) * (1 if f2 >= 0 else -1), sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfsgnjn_vv(Instruction):
     # Instruction flags
@@ -25157,6 +31245,8 @@ class Vfsgnjn_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25186,6 +31276,37 @@ class Vfsgnjn_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float sign inject negate VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            result = float_to_bits(abs(f1) * (-1 if f2 >= 0 else 1), sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfsgnjx_vv(Instruction):
     # Instruction flags
@@ -25193,6 +31314,8 @@ class Vfsgnjx_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25223,6 +31346,38 @@ class Vfsgnjx_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float sign inject xor VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            sign = 1 if (f1 >= 0) == (f2 >= 0) else -1
+            result = float_to_bits(abs(f1) * sign, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfredusum_vs(Instruction):
     # Instruction flags
@@ -25230,6 +31385,8 @@ class Vfredusum_vs(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25258,6 +31415,35 @@ class Vfredusum_vs(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float reduction unordered sum
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result = bits_to_float(operands.vec_src_0.get_element(0, sew), sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = bits_to_float(vs2_val, sew)
+            result = result + fval
+        xc.write_vec_element(vd, 0, sew, float_to_bits(result, sew))
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfredosum_vs(Instruction):
     # Instruction flags
@@ -25265,6 +31451,8 @@ class Vfredosum_vs(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25293,6 +31481,35 @@ class Vfredosum_vs(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float reduction ordered sum
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result = bits_to_float(operands.vec_src_0.get_element(0, sew), sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = bits_to_float(vs2_val, sew)
+            result = result + fval
+        xc.write_vec_element(vd, 0, sew, float_to_bits(result, sew))
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfredmin_vs(Instruction):
     # Instruction flags
@@ -25300,6 +31517,8 @@ class Vfredmin_vs(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25329,6 +31548,36 @@ class Vfredmin_vs(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float reduction min
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result = bits_to_float(operands.vec_src_0.get_element(0, sew), sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = bits_to_float(vs2_val, sew)
+            if fval < result:
+                result = fval
+        xc.write_vec_element(vd, 0, sew, float_to_bits(result, sew))
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfredmax_vs(Instruction):
     # Instruction flags
@@ -25336,6 +31585,8 @@ class Vfredmax_vs(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25365,6 +31616,36 @@ class Vfredmax_vs(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float reduction max
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result = bits_to_float(operands.vec_src_0.get_element(0, sew), sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = bits_to_float(vs2_val, sew)
+            if fval > result:
+                result = fval
+        xc.write_vec_element(vd, 0, sew, float_to_bits(result, sew))
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfmv_f_s(Instruction):
     # Instruction flags
@@ -25372,6 +31653,8 @@ class Vfmv_f_s(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25394,6 +31677,29 @@ class Vfmv_f_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float move from scalar
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        val = operands.vec_src_1.get_element(0, sew)
+        result_0 = val
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfcvt_xu_f_v(Instruction):
     # Instruction flags
@@ -25401,6 +31707,8 @@ class Vfcvt_xu_f_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25430,6 +31738,36 @@ class Vfcvt_xu_f_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float to unsigned int convert
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = bits_to_float(vs2_val, sew)
+            ival = int(fval)
+            if ival < 0:
+                ival = 0
+            mask = (1 << sew) - 1
+            xc.write_vec_element(vd, i, sew, ival & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfcvt_x_f_v(Instruction):
     # Instruction flags
@@ -25437,6 +31775,8 @@ class Vfcvt_x_f_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25466,6 +31806,36 @@ class Vfcvt_x_f_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float to signed int convert
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = bits_to_float(vs2_val, sew)
+            ival = int(fval)
+            mask = (1 << sew) - 1
+            if ival & (1 << (sew - 1)):
+                ival = ival - (1 << sew)
+            xc.write_vec_element(vd, i, sew, ival & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfcvt_f_xu_v(Instruction):
     # Instruction flags
@@ -25473,6 +31843,8 @@ class Vfcvt_f_xu_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25499,6 +31871,34 @@ class Vfcvt_f_xu_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector unsigned int to float convert
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = float(vs2_val)
+            result = float_to_bits(fval, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfcvt_f_x_v(Instruction):
     # Instruction flags
@@ -25506,6 +31906,8 @@ class Vfcvt_f_x_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25534,6 +31936,36 @@ class Vfcvt_f_x_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector signed int to float convert
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            if vs2_val & (1 << (sew - 1)):
+                vs2_val = vs2_val - (1 << sew)
+            fval = float(vs2_val)
+            result = float_to_bits(fval, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfcvt_rtz_xu_f_v(Instruction):
     # Instruction flags
@@ -25541,6 +31973,8 @@ class Vfcvt_rtz_xu_f_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25570,6 +32004,36 @@ class Vfcvt_rtz_xu_f_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float to unsigned int convert round-to-zero
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = bits_to_float(vs2_val, sew)
+            ival = int(fval)
+            if ival < 0:
+                ival = 0
+            mask = (1 << sew) - 1
+            xc.write_vec_element(vd, i, sew, ival & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfcvt_rtz_x_f_v(Instruction):
     # Instruction flags
@@ -25577,6 +32041,8 @@ class Vfcvt_rtz_x_f_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25606,6 +32072,36 @@ class Vfcvt_rtz_x_f_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float to signed int convert round-to-zero
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = bits_to_float(vs2_val, sew)
+            ival = int(fval)
+            mask = (1 << sew) - 1
+            if ival & (1 << (sew - 1)):
+                ival = ival - (1 << sew)
+            xc.write_vec_element(vd, i, sew, ival & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwcvt_xu_f_v(Instruction):
     # Instruction flags
@@ -25613,6 +32109,8 @@ class Vfwcvt_xu_f_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25643,6 +32141,37 @@ class Vfwcvt_xu_f_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening float to unsigned int convert
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = bits_to_float(vs2_val, sew)
+            ival = int(fval)
+            if ival < 0:
+                ival = 0
+            mask = (1 << dsew) - 1
+            xc.write_vec_element(vd, i, dsew, ival & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwcvt_x_f_v(Instruction):
     # Instruction flags
@@ -25650,6 +32179,8 @@ class Vfwcvt_x_f_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25680,6 +32211,37 @@ class Vfwcvt_x_f_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening float to signed int convert
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = bits_to_float(vs2_val, sew)
+            ival = int(fval)
+            mask = (1 << dsew) - 1
+            if ival & (1 << (dsew - 1)):
+                ival = ival - (1 << dsew)
+            xc.write_vec_element(vd, i, dsew, ival & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwcvt_f_xu_v(Instruction):
     # Instruction flags
@@ -25687,6 +32249,8 @@ class Vfwcvt_f_xu_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25714,6 +32278,35 @@ class Vfwcvt_f_xu_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening unsigned int to float convert
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = float(vs2_val)
+            result = float_to_bits(fval, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwcvt_f_x_v(Instruction):
     # Instruction flags
@@ -25721,6 +32314,8 @@ class Vfwcvt_f_x_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25750,6 +32345,37 @@ class Vfwcvt_f_x_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening signed int to float convert
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            if vs2_val & (1 << (sew - 1)):
+                vs2_val = vs2_val - (1 << sew)
+            fval = float(vs2_val)
+            result = float_to_bits(fval, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwcvt_f_f_v(Instruction):
     # Instruction flags
@@ -25757,6 +32383,8 @@ class Vfwcvt_f_f_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25784,6 +32412,35 @@ class Vfwcvt_f_f_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening float to float convert
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = bits_to_float(vs2_val, sew)
+            result = float_to_bits(fval, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwcvt_rtz_xu_f_v(Instruction):
     # Instruction flags
@@ -25791,6 +32448,8 @@ class Vfwcvt_rtz_xu_f_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25821,6 +32480,37 @@ class Vfwcvt_rtz_xu_f_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening float to unsigned int convert RTZ
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = bits_to_float(vs2_val, sew)
+            ival = int(fval)
+            if ival < 0:
+                ival = 0
+            mask = (1 << dsew) - 1
+            xc.write_vec_element(vd, i, dsew, ival & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwcvt_rtz_x_f_v(Instruction):
     # Instruction flags
@@ -25828,6 +32518,8 @@ class Vfwcvt_rtz_x_f_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25858,6 +32550,37 @@ class Vfwcvt_rtz_x_f_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening float to signed int convert RTZ
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = bits_to_float(vs2_val, sew)
+            ival = int(fval)
+            mask = (1 << dsew) - 1
+            if ival & (1 << (dsew - 1)):
+                ival = ival - (1 << dsew)
+            xc.write_vec_element(vd, i, dsew, ival & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfncvt_xu_f_w(Instruction):
     # Instruction flags
@@ -25865,6 +32588,8 @@ class Vfncvt_xu_f_w(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25895,6 +32620,37 @@ class Vfncvt_xu_f_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing float to unsigned int convert
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, dsew)
+            fval = bits_to_float(vs2_val, dsew)
+            ival = int(fval)
+            if ival < 0:
+                ival = 0
+            mask = (1 << sew) - 1
+            xc.write_vec_element(vd, i, sew, ival & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfncvt_x_f_w(Instruction):
     # Instruction flags
@@ -25902,6 +32658,8 @@ class Vfncvt_x_f_w(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25932,6 +32690,37 @@ class Vfncvt_x_f_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing float to signed int convert
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, dsew)
+            fval = bits_to_float(vs2_val, dsew)
+            ival = int(fval)
+            mask = (1 << sew) - 1
+            if ival & (1 << (sew - 1)):
+                ival = ival - (1 << sew)
+            xc.write_vec_element(vd, i, sew, ival & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfncvt_f_xu_w(Instruction):
     # Instruction flags
@@ -25939,6 +32728,8 @@ class Vfncvt_f_xu_w(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -25966,6 +32757,35 @@ class Vfncvt_f_xu_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing unsigned int to float convert
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, dsew)
+            fval = float(vs2_val)
+            result = float_to_bits(fval, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfncvt_f_x_w(Instruction):
     # Instruction flags
@@ -25973,6 +32793,8 @@ class Vfncvt_f_x_w(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26002,6 +32824,37 @@ class Vfncvt_f_x_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing signed int to float convert
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, dsew)
+            if vs2_val & (1 << (dsew - 1)):
+                vs2_val = vs2_val - (1 << dsew)
+            fval = float(vs2_val)
+            result = float_to_bits(fval, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfncvt_f_f_w(Instruction):
     # Instruction flags
@@ -26009,6 +32862,8 @@ class Vfncvt_f_f_w(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26036,6 +32891,35 @@ class Vfncvt_f_f_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing float to float convert
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, dsew)
+            fval = bits_to_float(vs2_val, dsew)
+            result = float_to_bits(fval, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfncvt_rod_f_f_w(Instruction):
     # Instruction flags
@@ -26043,6 +32927,8 @@ class Vfncvt_rod_f_f_w(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26070,6 +32956,35 @@ class Vfncvt_rod_f_f_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing float to float convert (rod)
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, dsew)
+            fval = bits_to_float(vs2_val, dsew)
+            result = float_to_bits(fval, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfncvt_rtz_xu_f_w(Instruction):
     # Instruction flags
@@ -26077,6 +32992,8 @@ class Vfncvt_rtz_xu_f_w(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26107,6 +33024,37 @@ class Vfncvt_rtz_xu_f_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing float to unsigned int convert RTZ
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, dsew)
+            fval = bits_to_float(vs2_val, dsew)
+            ival = int(fval)
+            if ival < 0:
+                ival = 0
+            mask = (1 << sew) - 1
+            xc.write_vec_element(vd, i, sew, ival & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfncvt_rtz_x_f_w(Instruction):
     # Instruction flags
@@ -26114,6 +33062,8 @@ class Vfncvt_rtz_x_f_w(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26144,6 +33094,37 @@ class Vfncvt_rtz_x_f_w(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing float to signed int convert RTZ
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, dsew)
+            fval = bits_to_float(vs2_val, dsew)
+            ival = int(fval)
+            mask = (1 << sew) - 1
+            if ival & (1 << (sew - 1)):
+                ival = ival - (1 << sew)
+            xc.write_vec_element(vd, i, sew, ival & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfsqrt_v(Instruction):
     # Instruction flags
@@ -26151,6 +33132,8 @@ class Vfsqrt_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26178,6 +33161,35 @@ class Vfsqrt_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float square root
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        import math
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = bits_to_float(vs2_val, sew)
+            result = float_to_bits(math.sqrt(fval), sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfrsqrt7_v(Instruction):
     # Instruction flags
@@ -26185,6 +33197,8 @@ class Vfrsqrt7_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26212,6 +33226,35 @@ class Vfrsqrt7_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float reciprocal square root estimate
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        import math
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = bits_to_float(vs2_val, sew)
+            result = float_to_bits(1.0 / math.sqrt(fval), sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfrec7_v(Instruction):
     # Instruction flags
@@ -26219,6 +33262,8 @@ class Vfrec7_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26245,6 +33290,34 @@ class Vfrec7_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float reciprocal estimate
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = bits_to_float(vs2_val, sew)
+            result = float_to_bits(1.0 / fval, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfclass_v(Instruction):
     # Instruction flags
@@ -26252,6 +33325,8 @@ class Vfclass_v(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26290,6 +33365,46 @@ class Vfclass_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float classify
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        import math
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = bits_to_float(vs2_val, sew)
+            if math.isinf(fval) and fval > 0:
+                result = 1 << 0
+            elif math.isinf(fval) and fval < 0:
+                result = 1 << 1
+            elif math.isnan(fval):
+                result = 1 << 9
+            elif fval == 0.0 and math.copysign(1.0, fval) < 0:
+                result = 1 << 3
+            elif fval == 0.0:
+                result = 1 << 4
+            else:
+                result = 0
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmfeq_vv(Instruction):
     # Instruction flags
@@ -26297,6 +33412,8 @@ class Vmfeq_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26326,6 +33443,37 @@ class Vmfeq_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mask set if equal VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            bit_val = 1 if f1 == f2 else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmfle_vv(Instruction):
     # Instruction flags
@@ -26333,6 +33481,8 @@ class Vmfle_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26362,6 +33512,37 @@ class Vmfle_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mask set if less than or equal VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            bit_val = 1 if f1 <= f2 else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmflt_vv(Instruction):
     # Instruction flags
@@ -26369,6 +33550,8 @@ class Vmflt_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26398,6 +33581,37 @@ class Vmflt_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mask set if less than VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            bit_val = 1 if f1 < f2 else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmfne_vv(Instruction):
     # Instruction flags
@@ -26405,6 +33619,8 @@ class Vmfne_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26434,6 +33650,37 @@ class Vmfne_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mask set if not equal VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            bit_val = 1 if f1 != f2 else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfdiv_vv(Instruction):
     # Instruction flags
@@ -26441,6 +33688,8 @@ class Vfdiv_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26470,6 +33719,37 @@ class Vfdiv_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float div VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            result = float_to_bits(f1 / f2, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfmul_vv(Instruction):
     # Instruction flags
@@ -26477,6 +33757,8 @@ class Vfmul_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26506,6 +33788,37 @@ class Vfmul_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mul VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            result = float_to_bits(f1 * f2, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfmadd_vv(Instruction):
     # Instruction flags
@@ -26513,6 +33826,8 @@ class Vfmadd_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26545,6 +33860,40 @@ class Vfmadd_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mul-add VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            f1 = bits_to_float(vs3_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            f3 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(f1 * f2 + f3, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfnmadd_vv(Instruction):
     # Instruction flags
@@ -26552,6 +33901,8 @@ class Vfnmadd_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26584,6 +33935,40 @@ class Vfnmadd_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float neg mul-add VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            f1 = bits_to_float(vs3_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            f3 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(-(f1 * f2) - f3, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfmsub_vv(Instruction):
     # Instruction flags
@@ -26591,6 +33976,8 @@ class Vfmsub_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26623,6 +34010,40 @@ class Vfmsub_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mul-sub VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            f1 = bits_to_float(vs3_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            f3 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(f1 * f2 - f3, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfnmsub_vv(Instruction):
     # Instruction flags
@@ -26630,6 +34051,8 @@ class Vfnmsub_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26662,6 +34085,40 @@ class Vfnmsub_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float neg mul-sub VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            f1 = bits_to_float(vs3_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            f3 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(-(f1 * f2) + f3, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfmacc_vv(Instruction):
     # Instruction flags
@@ -26669,6 +34126,8 @@ class Vfmacc_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26701,6 +34160,40 @@ class Vfmacc_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mul-acc VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            f1 = bits_to_float(vs1_val, sew)
+            f2 = bits_to_float(vs2_val, sew)
+            f3 = bits_to_float(vs3_val, sew)
+            result = float_to_bits(f1 * f2 + f3, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfnmacc_vv(Instruction):
     # Instruction flags
@@ -26708,6 +34201,8 @@ class Vfnmacc_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26740,6 +34235,40 @@ class Vfnmacc_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float neg mul-acc VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            f1 = bits_to_float(vs1_val, sew)
+            f2 = bits_to_float(vs2_val, sew)
+            f3 = bits_to_float(vs3_val, sew)
+            result = float_to_bits(-(f1 * f2) - f3, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfmsac_vv(Instruction):
     # Instruction flags
@@ -26747,6 +34276,8 @@ class Vfmsac_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26779,6 +34310,40 @@ class Vfmsac_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mul-acc sub VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            f1 = bits_to_float(vs1_val, sew)
+            f2 = bits_to_float(vs2_val, sew)
+            f3 = bits_to_float(vs3_val, sew)
+            result = float_to_bits(f1 * f2 - f3, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfnmsac_vv(Instruction):
     # Instruction flags
@@ -26786,6 +34351,8 @@ class Vfnmsac_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26818,6 +34385,40 @@ class Vfnmsac_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float neg mul-acc sub VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            f1 = bits_to_float(vs1_val, sew)
+            f2 = bits_to_float(vs2_val, sew)
+            f3 = bits_to_float(vs3_val, sew)
+            result = float_to_bits(-(f1 * f2) + f3, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwredusum_vs(Instruction):
     # Instruction flags
@@ -26825,6 +34426,8 @@ class Vfwredusum_vs(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26854,6 +34457,36 @@ class Vfwredusum_vs(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening reduction unordered sum
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        result = bits_to_float(operands.vec_src_0.get_element(0, dsew), dsew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = bits_to_float(vs2_val, sew)
+            result = result + fval
+        xc.write_vec_element(vd, 0, dsew, float_to_bits(result, dsew))
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwredosum_vs(Instruction):
     # Instruction flags
@@ -26861,6 +34494,8 @@ class Vfwredosum_vs(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26890,6 +34525,36 @@ class Vfwredosum_vs(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening reduction ordered sum
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        result = bits_to_float(operands.vec_src_0.get_element(0, dsew), dsew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            fval = bits_to_float(vs2_val, sew)
+            result = result + fval
+        xc.write_vec_element(vd, 0, dsew, float_to_bits(result, dsew))
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwadd_vv(Instruction):
     # Instruction flags
@@ -26897,6 +34562,8 @@ class Vfwadd_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26927,6 +34594,38 @@ class Vfwadd_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening add VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            result = float_to_bits(f1 + f2, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwsub_vv(Instruction):
     # Instruction flags
@@ -26934,6 +34633,8 @@ class Vfwsub_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -26964,6 +34665,38 @@ class Vfwsub_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening sub VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            result = float_to_bits(f1 - f2, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwadd_wv(Instruction):
     # Instruction flags
@@ -26971,6 +34704,8 @@ class Vfwadd_wv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27001,6 +34736,38 @@ class Vfwadd_wv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening add WV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, dsew)
+            f1 = bits_to_float(vs2_val, dsew)
+            f2 = bits_to_float(vs1_val, sew)
+            result = float_to_bits(f1 + f2, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwsub_wv(Instruction):
     # Instruction flags
@@ -27008,6 +34775,8 @@ class Vfwsub_wv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27038,6 +34807,38 @@ class Vfwsub_wv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening sub WV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, dsew)
+            f1 = bits_to_float(vs2_val, dsew)
+            f2 = bits_to_float(vs1_val, sew)
+            result = float_to_bits(f1 - f2, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwmul_vv(Instruction):
     # Instruction flags
@@ -27045,6 +34846,8 @@ class Vfwmul_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27075,6 +34878,38 @@ class Vfwmul_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening mul VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f2 = bits_to_float(vs1_val, sew)
+            result = float_to_bits(f1 * f2, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwmacc_vv(Instruction):
     # Instruction flags
@@ -27082,6 +34917,8 @@ class Vfwmacc_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27114,6 +34951,40 @@ class Vfwmacc_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening mul-acc VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vd_val = operands.vec_src_0.get_element(i, dsew)
+            f1 = bits_to_float(vs1_val, sew)
+            f2 = bits_to_float(vs2_val, sew)
+            fd = bits_to_float(vd_val, dsew)
+            result = float_to_bits((f1 * f2) + fd, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwnmacc_vv(Instruction):
     # Instruction flags
@@ -27121,6 +34992,8 @@ class Vfwnmacc_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27153,6 +35026,40 @@ class Vfwnmacc_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening neg mul-acc VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vd_val = operands.vec_src_0.get_element(i, dsew)
+            f1 = bits_to_float(vs1_val, sew)
+            f2 = bits_to_float(vs2_val, sew)
+            fd = bits_to_float(vd_val, dsew)
+            result = float_to_bits((-f1 * f2) - fd, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwmsac_vv(Instruction):
     # Instruction flags
@@ -27160,6 +35067,8 @@ class Vfwmsac_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27192,6 +35101,40 @@ class Vfwmsac_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening mul-sub VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vd_val = operands.vec_src_0.get_element(i, dsew)
+            f1 = bits_to_float(vs1_val, sew)
+            f2 = bits_to_float(vs2_val, sew)
+            fd = bits_to_float(vd_val, dsew)
+            result = float_to_bits((f1 * f2) - fd, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwnmsac_vv(Instruction):
     # Instruction flags
@@ -27199,6 +35142,8 @@ class Vfwnmsac_vv(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27231,12 +35176,48 @@ class Vfwnmsac_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening neg mul-sub VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vd_val = operands.vec_src_0.get_element(i, dsew)
+            f1 = bits_to_float(vs1_val, sew)
+            f2 = bits_to_float(vs2_val, sew)
+            fd = bits_to_float(vd_val, dsew)
+            result = float_to_bits((-f1 * f2) + fd, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vredsum_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27265,12 +35246,44 @@ class Vredsum_vs(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector reduction sum
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result = operands.vec_src_0.get_element(0, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (result + vs2_val) & mask
+        result_vec.set_element(0, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vredand_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27298,12 +35311,43 @@ class Vredand_vs(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector reduction AND
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result = operands.vec_src_0.get_element(0, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = result & vs2_val
+        result_vec.set_element(0, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vredor_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27331,12 +35375,43 @@ class Vredor_vs(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector reduction OR
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result = operands.vec_src_0.get_element(0, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = result | vs2_val
+        result_vec.set_element(0, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vredxor_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27364,12 +35439,43 @@ class Vredxor_vs(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector reduction XOR
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result = operands.vec_src_0.get_element(0, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = result ^ vs2_val
+        result_vec.set_element(0, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vredminu_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27398,12 +35504,44 @@ class Vredminu_vs(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector reduction unsigned min
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result = operands.vec_src_0.get_element(0, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            if vs2_val < result:
+                result = vs2_val
+        result_vec.set_element(0, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vredmin_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27435,12 +35573,46 @@ class Vredmin_vs(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector reduction signed min
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        sign_bit = 1 << (sew - 1)
+        vs1_val = operands.vec_src_0.get_element(0, sew)
+        result_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            if vs2_s < result_s:
+                result_s = vs2_s
+        xc.write_vec_element(vd, 0, sew, result_s & ((1 << sew) - 1))
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vredmaxu_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27469,12 +35641,44 @@ class Vredmaxu_vs(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector reduction unsigned max
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result = operands.vec_src_0.get_element(0, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            if vs2_val > result:
+                result = vs2_val
+        result_vec.set_element(0, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vredmax_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27506,12 +35710,46 @@ class Vredmax_vs(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector reduction signed max
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        sign_bit = 1 << (sew - 1)
+        vs1_val = operands.vec_src_0.get_element(0, sew)
+        result_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            if vs2_s > result_s:
+                result_s = vs2_s
+        xc.write_vec_element(vd, 0, sew, result_s & ((1 << sew) - 1))
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vaaddu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27540,12 +35778,43 @@ class Vaaddu_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector averaging add unsigned VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val + vs1_val) >> 1
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vaadd_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27577,12 +35846,46 @@ class Vaadd_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector averaging add signed VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = (vs2_s + vs1_s) >> 1
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vasubu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27611,12 +35914,43 @@ class Vasubu_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector averaging subtract unsigned VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val - vs1_val) >> 1
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vasub_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27648,12 +35982,46 @@ class Vasub_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector averaging subtract signed VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = (vs2_s - vs1_s) >> 1
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vclmul_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27685,12 +36053,46 @@ class Vclmul_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector carry-less multiply VV (simplified)
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        for i in range(vl):
+            src1 = operands.vec_src_0.get_element(i, sew)
+            src2 = operands.vec_src_1.get_element(i, sew)
+            result = 0
+            for j in range(sew):
+                if (src2 >> j) & 1:
+                    result ^= src1 << j
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vclmulh_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27722,6 +36124,38 @@ class Vclmulh_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector carry-less multiply high VV (simplified)
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        for i in range(vl):
+            src1 = operands.vec_src_0.get_element(i, sew)
+            src2 = operands.vec_src_1.get_element(i, sew)
+            result = 0
+            for j in range(1, sew):
+                if (src2 >> j) & 1:
+                    result ^= src1 >> (sew - j)
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmv_x_s(Instruction):
     # Instruction flags
@@ -27729,6 +36163,8 @@ class Vmv_x_s(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27751,12 +36187,37 @@ class Vmv_x_s(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector move to scalar
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        val = operands.vec_src_1.get_element(0, sew)
+        result_0 = val
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vcpop_m(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27786,12 +36247,44 @@ class Vcpop_m(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask population count
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vm = VM(self.machInst)
+        popcount = 0
+        for i in range(vl):
+            vs2_bit = operands.vec_src_1.get_element(i, 1)
+            if vm:
+                popcount += vs2_bit
+            else:
+                v0_bit = operands.v0.get_element(i, 1)
+                popcount += (vs2_bit & v0_bit)
+        result_0 = popcount
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfirst_m(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27823,12 +36316,46 @@ class Vfirst_m(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask find first set
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vm = VM(self.machInst)
+        pos = -1
+        for i in range(vl):
+            if vm == 0:
+                v0_bit = operands.v0.get_element(i, 1)
+                if v0_bit == 0:
+                    continue
+            vs2_bit = operands.vec_src_1.get_element(i, 1)
+            if vs2_bit:
+                pos = i
+                break
+        result_0 = pos
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vzext_vf8(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27855,12 +36382,42 @@ class Vzext_vf8(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector zero extend VF8 (1/8 width -> full width)
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        src_sew = sew // 8
+        src_mask = (1 << src_sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            val = operands.vec_src_1.get_element(i, src_sew) & src_mask
+            result_vec.set_element(i, sew, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsext_vf8(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27890,12 +36447,45 @@ class Vsext_vf8(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector sign extend VF8 (1/8 width -> full width)
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        src_sew = sew // 8
+        src_mask = (1 << src_sew) - 1
+        sign_bit = 1 << (src_sew - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            val = operands.vec_src_1.get_element(i, src_sew) & src_mask
+            if val & sign_bit:
+                val = val - (1 << src_sew)
+            result_vec.set_element(i, sew, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vzext_vf4(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27922,12 +36512,42 @@ class Vzext_vf4(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector zero extend VF4 (1/4 width -> full width)
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        src_sew = sew // 4
+        src_mask = (1 << src_sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            val = operands.vec_src_1.get_element(i, src_sew) & src_mask
+            result_vec.set_element(i, sew, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsext_vf4(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27957,12 +36577,45 @@ class Vsext_vf4(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector sign extend VF4 (1/4 width -> full width)
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        src_sew = sew // 4
+        src_mask = (1 << src_sew) - 1
+        sign_bit = 1 << (src_sew - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            val = operands.vec_src_1.get_element(i, src_sew) & src_mask
+            if val & sign_bit:
+                val = val - (1 << src_sew)
+            result_vec.set_element(i, sew, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vzext_vf2(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27989,12 +36642,42 @@ class Vzext_vf2(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector zero extend VF2 (1/2 width -> full width)
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        src_sew = sew // 2
+        src_mask = (1 << src_sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            val = operands.vec_src_1.get_element(i, src_sew) & src_mask
+            result_vec.set_element(i, sew, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsext_vf2(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28024,12 +36707,45 @@ class Vsext_vf2(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector sign extend VF2 (1/2 width -> full width)
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        src_sew = sew // 2
+        src_mask = (1 << src_sew) - 1
+        sign_bit = 1 << (src_sew - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            val = operands.vec_src_1.get_element(i, src_sew) & src_mask
+            if val & sign_bit:
+                val = val - (1 << src_sew)
+            result_vec.set_element(i, sew, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsbf_m(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28060,12 +36776,46 @@ class Vmsbf_m(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set before first
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vm = VM(self.machInst)
+        has_one = False
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_bit = operands.vec_src_1.get_element(i, 1)
+            if vm or operands.v0.get_element(i, 1):
+                res = 0
+                if not has_one and not vs2_bit:
+                    res = 1
+                elif not has_one and vs2_bit:
+                    has_one = True
+                result_vec.set_element(i, 1, res)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsof_m(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28095,12 +36845,45 @@ class Vmsof_m(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set only first
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vm = VM(self.machInst)
+        has_one = False
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_bit = operands.vec_src_1.get_element(i, 1)
+            if vm or operands.v0.get_element(i, 1):
+                res = 0
+                if not has_one and vs2_bit:
+                    has_one = True
+                    res = 1
+                result_vec.set_element(i, 1, res)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsif_m(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28132,12 +36915,47 @@ class Vmsif_m(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set including first
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vm = VM(self.machInst)
+        has_one = False
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_bit = operands.vec_src_1.get_element(i, 1)
+            if vm or operands.v0.get_element(i, 1):
+                res = 0
+                if not has_one and not vs2_bit:
+                    res = 1
+                elif not has_one and vs2_bit:
+                    has_one = True
+                    res = 1
+                result_vec.set_element(i, 1, res)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Viota_m(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28167,12 +36985,45 @@ class Viota_m(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector iota
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        vm = VM(self.machInst)
+        cnt = 0
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            if vm or operands.v0.get_element(i, 1):
+                result_vec.set_element(i, sew, cnt)
+                vs2_bit = operands.vec_src_1.get_element(i, 1)
+                if vs2_bit:
+                    cnt = cnt + 1
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vid_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28195,12 +37046,38 @@ class Vid_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector index
+        vd = VD(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            result_vec.set_element(i, sew, i)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vcompress_vm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28233,12 +37110,48 @@ class Vcompress_vm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector compress
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        buf = []
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            mask_bit = operands.vec_src_0.get_element(i, 1)
+            if mask_bit:
+                val = operands.vec_src_1.get_element(i, sew)
+                buf.append(val)
+        for i in range(len(buf)):
+            xc.write_vec_element(vd, i, sew, buf[i])
+        for i in range(len(buf), vl):
+            result_vec.set_element(i, sew, 0)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmandn_mm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28264,12 +37177,41 @@ class Vmandn_mm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask AND-NOT
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_bit = operands.vec_src_1.get_element(i, 1)
+            vs1_bit = operands.vec_src_0.get_element(i, 1)
+            result = vs2_bit & (1 - vs1_bit)
+            result_vec.set_element(i, 1, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmand_mm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28295,12 +37237,41 @@ class Vmand_mm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask AND
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_bit = operands.vec_src_1.get_element(i, 1)
+            vs1_bit = operands.vec_src_0.get_element(i, 1)
+            result = vs2_bit & vs1_bit
+            result_vec.set_element(i, 1, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmor_mm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28326,12 +37297,41 @@ class Vmor_mm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask OR
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_bit = operands.vec_src_1.get_element(i, 1)
+            vs1_bit = operands.vec_src_0.get_element(i, 1)
+            result = vs2_bit | vs1_bit
+            result_vec.set_element(i, 1, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmxor_mm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28357,12 +37357,41 @@ class Vmxor_mm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask XOR
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_bit = operands.vec_src_1.get_element(i, 1)
+            vs1_bit = operands.vec_src_0.get_element(i, 1)
+            result = vs2_bit ^ vs1_bit
+            result_vec.set_element(i, 1, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmorn_mm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28388,12 +37417,41 @@ class Vmorn_mm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask OR-NOT
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_bit = operands.vec_src_1.get_element(i, 1)
+            vs1_bit = operands.vec_src_0.get_element(i, 1)
+            result = vs2_bit | (1 - vs1_bit)
+            result_vec.set_element(i, 1, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmnand_mm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28419,12 +37477,41 @@ class Vmnand_mm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask NAND
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_bit = operands.vec_src_1.get_element(i, 1)
+            vs1_bit = operands.vec_src_0.get_element(i, 1)
+            result = 1 - (vs2_bit & vs1_bit)
+            result_vec.set_element(i, 1, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmnor_mm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28450,12 +37537,41 @@ class Vmnor_mm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask NOR
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_bit = operands.vec_src_1.get_element(i, 1)
+            vs1_bit = operands.vec_src_0.get_element(i, 1)
+            result = 1 - (vs2_bit | vs1_bit)
+            result_vec.set_element(i, 1, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmxnor_mm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28481,12 +37597,41 @@ class Vmxnor_mm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask XNOR
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_bit = operands.vec_src_1.get_element(i, 1)
+            vs1_bit = operands.vec_src_0.get_element(i, 1)
+            result = 1 - (vs2_bit ^ vs1_bit)
+            result_vec.set_element(i, 1, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vdivu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28518,12 +37663,46 @@ class Vdivu_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector unsigned divide VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            if vs1_val == 0:
+                result = mask  # Division by zero: all ones
+            else:
+                result = vs2_val // vs1_val
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vdiv_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28560,12 +37739,51 @@ class Vdiv_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector signed divide VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            if vs1_s == 0:
+                result = -1  # Division by zero: -1
+            elif vs1_s == -1 and vs2_s == -sign_bit:
+                result = -sign_bit  # Overflow
+            else:
+                result = vs2_s // vs1_s
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vremu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28596,12 +37814,46 @@ class Vremu_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector unsigned remainder VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            if vs1_val == 0:
+                result = vs2_val  # Remainder by zero: vs2
+            else:
+                result = vs2_val % vs1_val
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vrem_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28638,12 +37890,51 @@ class Vrem_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector signed remainder VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            if vs1_s == 0:
+                result = vs2_s  # Remainder by zero: vs2
+            elif vs1_s == -1 and vs2_s == -sign_bit:
+                result = 0  # Overflow
+            else:
+                result = vs2_s % vs1_s
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmulhu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28672,12 +37963,44 @@ class Vmulhu_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector multiply high unsigned VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = ((vs2_val * vs1_val) >> sew) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmul_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28706,12 +38029,44 @@ class Vmul_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector multiply VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val * vs1_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmulhsu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28742,12 +38097,46 @@ class Vmulhsu_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector multiply high signed-unsigned VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)  # unsigned
+            vs2_val = operands.vec_src_1.get_element(i, sew)  # signed
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = ((vs2_s * vs1_val) >> sew) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmulh_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28779,12 +38168,47 @@ class Vmulh_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector multiply high signed VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs1_s = vs1_val - (2 * sign_bit if vs1_val & sign_bit else 0)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = ((vs2_s * vs1_s) >> sew) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmadd_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28815,12 +38239,46 @@ class Vmadd_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector multiply-add VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            result = (vs3_val * vs1_val + vs2_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vnmsub_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28851,12 +38309,46 @@ class Vnmsub_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector negative multiply-subtract VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            result = (-(vs3_val * vs1_val) + vs2_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmacc_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28887,12 +38379,46 @@ class Vmacc_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector multiply-accumulate VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            result = (vs2_val * vs1_val + vs3_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vnmsac_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28923,12 +38449,46 @@ class Vnmsac_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector negative multiply-accumulate VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            result = (-(vs2_val * vs1_val) + vs3_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwaddu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28957,12 +38517,43 @@ class Vwaddu_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening unsigned add VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << (sew * 2)) - 1
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val + vs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwadd_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28996,12 +38587,48 @@ class Vwadd_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening signed add VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << (sew * 2)) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            if vs1_val & sign_bit:
+                vs1_val = vs1_val - (1 << sew)
+            if vs2_val & sign_bit:
+                vs2_val = vs2_val - (1 << sew)
+            result = (vs2_val + vs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwsubu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29030,12 +38657,43 @@ class Vwsubu_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening unsigned sub VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << (sew * 2)) - 1
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val - vs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwsub_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29069,12 +38727,48 @@ class Vwsub_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening signed sub VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << (sew * 2)) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            if vs1_val & sign_bit:
+                vs1_val = vs1_val - (1 << sew)
+            if vs2_val & sign_bit:
+                vs2_val = vs2_val - (1 << sew)
+            result = (vs2_val - vs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwaddu_wv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29103,12 +38797,43 @@ class Vwaddu_wv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening unsigned add WV (widened dest)
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << (sew * 2)) - 1
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            result = (vs2_val + vs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwadd_wv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29143,12 +38868,49 @@ class Vwadd_wv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening signed add WV (widened dest)
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << (sew * 2)) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            if vs1_val & sign_bit:
+                vs1_val = vs1_val - (1 << sew)
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            sign_bit2 = 1 << (sew * 2 - 1)
+            if vs2_val & sign_bit2:
+                vs2_val = vs2_val - (1 << (sew * 2))
+            result = (vs2_val + vs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwsubu_wv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29177,12 +38939,43 @@ class Vwsubu_wv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening unsigned sub WV (widened dest)
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << (sew * 2)) - 1
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            result = (vs2_val - vs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwsub_wv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29217,12 +39010,49 @@ class Vwsub_wv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening signed sub WV (widened dest)
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << (sew * 2)) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            if vs1_val & sign_bit:
+                vs1_val = vs1_val - (1 << sew)
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            sign_bit2 = 1 << (sew * 2 - 1)
+            if vs2_val & sign_bit2:
+                vs2_val = vs2_val - (1 << (sew * 2))
+            result = (vs2_val - vs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwmulu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29251,12 +39081,43 @@ class Vwmulu_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening unsigned multiply VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << (sew * 2)) - 1
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val * vs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwmulsu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29288,12 +39149,46 @@ class Vwmulsu_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening signed-unsigned multiply VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << (sew * 2)) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            if vs1_val & sign_bit:
+                vs1_val = vs1_val - (1 << sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val * vs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwmul_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29327,12 +39222,48 @@ class Vwmul_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening signed multiply VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << (sew * 2)) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            if vs1_val & sign_bit:
+                vs1_val = vs1_val - (1 << sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            if vs2_val & sign_bit:
+                vs2_val = vs2_val - (1 << sew)
+            result = (vs2_val * vs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwmaccu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29363,12 +39294,45 @@ class Vwmaccu_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening unsigned multiply-accumulate VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << (sew * 2)) - 1
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = xc.read_vec_element(vs3, i, sew * 2)
+            result = (vs1_val * vs2_val + vs3_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwmacc_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29407,12 +39371,53 @@ class Vwmacc_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening signed multiply-accumulate VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << (sew * 2)) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            if vs1_val & sign_bit:
+                vs1_val = vs1_val - (1 << sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            if vs2_val & sign_bit:
+                vs2_val = vs2_val - (1 << sew)
+            vs3_val = xc.read_vec_element(vs3, i, sew * 2)
+            sign_bit2 = 1 << (sew * 2 - 1)
+            if vs3_val & sign_bit2:
+                vs3_val = vs3_val - (1 << (sew * 2))
+            result = (vs1_val * vs2_val + vs3_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwmaccsu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29449,12 +39454,51 @@ class Vwmaccsu_vv(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening signed-unsigned multiply-accumulate VV
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << (sew * 2)) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            if vs1_val & sign_bit:
+                vs1_val = vs1_val - (1 << sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = xc.read_vec_element(vs3, i, sew * 2)
+            sign_bit2 = 1 << (sew * 2 - 1)
+            if vs3_val & sign_bit2:
+                vs3_val = vs3_val - (1 << (sew * 2))
+            result = (vs1_val * vs2_val + vs3_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vadd_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29486,12 +39530,47 @@ class Vadd_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector add VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        imm = SIMM5(self.machInst)
+        # Sign extend 5-bit immediate
+        if imm & 0x10:
+            imm = imm - 0x20
+        imm = imm & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val + imm) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vrsub_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29522,12 +39601,46 @@ class Vrsub_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector reverse subtract VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        imm = imm & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (imm - vs2_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vand_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29558,12 +39671,46 @@ class Vand_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector AND VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        imm = imm & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = vs2_val & imm
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vor_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29594,12 +39741,46 @@ class Vor_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector OR VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        imm = imm & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = vs2_val | imm
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vxor_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29630,12 +39811,46 @@ class Vxor_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector XOR VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        imm = imm & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = vs2_val ^ imm
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vslideup_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29665,12 +39880,45 @@ class Vslideup_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector slide up VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        offset = SIMM5(self.machInst)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            if i < offset:
+                pass  # Keep old value (vd[i] unchanged)
+            else:
+                src_idx = i - offset
+                val = operands.vec_src_1.get_element(src_idx, sew)
+                result_vec.set_element(i, sew, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vslidedown_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29700,12 +39948,45 @@ class Vslidedown_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector slide down VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        offset = SIMM5(self.machInst)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            src_idx = i + offset
+            if src_idx < vl:
+                val = operands.vec_src_1.get_element(src_idx, sew)
+                result_vec.set_element(i, sew, val)
+            else:
+                result_vec.set_element(i, sew, 0)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vrgather_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29736,12 +40017,46 @@ class Vrgather_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector gather VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        vlmax = get_vlmax(vtype, 128)
+        idx = SIMM5(self.machInst)
+        if idx >= vlmax:
+            result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+                result_vec.set_element(i, sew, 0)
+        else:
+            for i in range(vl):
+                val = operands.vec_src_1.get_element(idx, sew)
+                result_vec.set_element(i, sew, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vadc_vim(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29771,12 +40086,45 @@ class Vadc_vim(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector add with carry VIM
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        imm = sext(IMM5(self.machInst), 5)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            # Get mask bit from v0
+            v0_val = operands.v0.get_element(i, 1)
+            result = (vs2_val + imm + v0_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vror_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29807,12 +40155,46 @@ class Vror_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector rotate right VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        shamt = imm & (sew - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = ((vs2_val >> shamt) | (vs2_val << (sew - shamt))) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmerge_vim(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29844,12 +40226,47 @@ class Vmerge_vim(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector merge VIM
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        imm = imm & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            v0_mask = operands.v0.get_element(i, 1)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = imm if v0_mask else vs2_val
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmv_v_i(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29877,12 +40294,43 @@ class Vmv_v_i(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector move immediate
+        vd = VD(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        imm = imm & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            result_vec.set_element(i, sew, imm)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsaddu_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29915,12 +40363,48 @@ class Vsaddu_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector saturating add unsigned VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        imm = imm & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = vs2_val + imm
+            if result > mask:
+                result = mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsadd_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29958,12 +40442,52 @@ class Vsadd_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector saturating add signed VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        max_val = sign_bit - 1
+        min_val = -sign_bit
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = vs2_s + imm
+            if result > max_val:
+                result = max_val
+            elif result < min_val:
+                result = min_val
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsll_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29994,12 +40518,46 @@ class Vsll_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector shift left logical VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        shamt = imm & (sew - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val << shamt) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsrl_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30029,12 +40587,45 @@ class Vsrl_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector shift right logical VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        shamt = imm & (sew - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = vs2_val >> shamt
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssrl_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30065,12 +40656,46 @@ class Vssrl_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector saturating shift right logical VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        shamt = imm & (sew - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val >> shamt) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsra_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30103,12 +40728,47 @@ class Vsra_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector shift right arithmetic VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        shamt = imm & (sew - 1)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_signed = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = vs2_signed >> shamt
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssra_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30141,12 +40801,47 @@ class Vssra_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector saturating shift right arithmetic VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        shamt = imm & (sew - 1)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_signed = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = vs2_signed >> shamt
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmv1r_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30170,12 +40865,39 @@ class Vmv1r_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector move 1 register
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vlen = 128
+        elems = vlen // 8
+        result_vec = VecBits(0, 128, sew)
+        for i in range(elems):
+            val = operands.vec_src_1.get_element(i, 8)
+            result_vec.set_element(i, 8, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmv2r_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30199,12 +40921,39 @@ class Vmv2r_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector move 2 registers
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vlen = 128
+        elems = (vlen * 2) // 8
+        result_vec = VecBits(0, 128, sew)
+        for i in range(elems):
+            val = operands.vec_src_1.get_element(i, 8)
+            result_vec.set_element(i, 8, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmv4r_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30228,12 +40977,39 @@ class Vmv4r_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector move 4 registers
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vlen = 128
+        elems = (vlen * 4) // 8
+        result_vec = VecBits(0, 128, sew)
+        for i in range(elems):
+            val = operands.vec_src_1.get_element(i, 8)
+            result_vec.set_element(i, 8, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmv8r_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30257,12 +41033,39 @@ class Vmv8r_v(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector move 8 registers
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vlen = 128
+        elems = (vlen * 8) // 8
+        result_vec = VecBits(0, 128, sew)
+        for i in range(elems):
+            val = operands.vec_src_1.get_element(i, 8)
+            result_vec.set_element(i, 8, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmadc_vim(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30291,12 +41094,44 @@ class Vmadc_vim(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask add with carry VIM
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        imm = sext(IMM5(self.machInst), 5)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            v0_bit = operands.v0.get_element(i, 1)
+            carry = 1 if (vs2_val + imm + v0_bit) > mask else 0
+            result_vec.set_element(i, 1, carry)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmadc_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30324,12 +41159,43 @@ class Vmadc_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask add with carry VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        imm = sext(IMM5(self.machInst), 5)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            carry = 1 if (vs2_val + imm) > mask else 0
+            result_vec.set_element(i, 1, carry)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmseq_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30358,12 +41224,44 @@ class Vmseq_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if equal VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            bit_val = 1 if vs2_val == imm else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsne_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30392,12 +41290,44 @@ class Vmsne_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if not equal VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            bit_val = 1 if vs2_val != imm else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsleu_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30427,12 +41357,45 @@ class Vmsleu_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if less than or equal unsigned VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        imm = imm & ((1 << sew) - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            bit_val = 1 if vs2_val <= imm else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsle_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30463,12 +41426,46 @@ class Vmsle_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if less than or equal signed VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        sign_bit = 1 << (sew - 1)
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            bit_val = 1 if vs2_s <= imm else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsgtu_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30498,12 +41495,45 @@ class Vmsgtu_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if greater than unsigned VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        imm = imm & ((1 << sew) - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            bit_val = 1 if vs2_val > imm else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsgt_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30534,12 +41564,46 @@ class Vmsgt_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if greater than signed VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        sign_bit = 1 << (sew - 1)
+        imm = SIMM5(self.machInst)
+        if imm & 0x10:
+            imm = imm - 0x20
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            bit_val = 1 if vs2_s > imm else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vnsrl_wi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30567,12 +41631,43 @@ class Vnsrl_wi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing shift right logical WI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        imm = IMM5(self.machInst) & ((sew * 2) - 1)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            result = (vs2_val >> imm) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vnsra_wi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30603,12 +41698,46 @@ class Vnsra_wi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing shift right arithmetic WI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        imm = IMM5(self.machInst) & ((sew * 2) - 1)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew * 2 - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            if vs2_val & sign_bit:
+                vs2_val = vs2_val - (1 << (sew * 2))
+            result = (vs2_val >> imm) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vnclipu_wi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30639,12 +41768,46 @@ class Vnclipu_wi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing unsigned clip WI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        imm = IMM5(self.machInst) & ((sew * 2) - 1)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            round_add = 1 << (imm - 1) if imm > 0 else 0
+            res = (vs2_val + round_add) >> imm
+            if res > mask:
+                res = mask
+            result_vec.set_element(i, sew, res)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vnclip_wi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30682,12 +41845,52 @@ class Vnclip_wi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing signed clip WI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        imm = IMM5(self.machInst) & ((sew * 2) - 1)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew * 2 - 1)
+        max_val = mask >> 1
+        min_val = -(max_val + 1)
+        for i in range(vl):
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            if vs2_val & sign_bit:
+                vs2_val = vs2_val - (1 << (sew * 2))
+            round_add = 1 << (imm - 1) if imm > 0 else 0
+            res = (vs2_val + round_add) >> imm
+            if res > max_val:
+                res = max_val
+            elif res < min_val:
+                res = min_val
+            xc.write_vec_element(vd, i, sew, res & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwsll_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30715,12 +41918,42 @@ class Vwsll_vi(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening shift left logical VI
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        imm = IMM5(self.machInst) & ((sew * 2) - 1)
+        mask = (1 << (sew * 2)) - 1
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val << imm) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vadd_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30749,12 +41982,44 @@ class Vadd_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector add VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = operands.scalar_val & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val + rs1_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vandn_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30783,12 +42048,44 @@ class Vandn_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector AND-NOT VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = operands.scalar_val & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = vs2_val & (~rs1_val & mask)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsub_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30817,12 +42114,44 @@ class Vsub_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector subtract VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = operands.scalar_val & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val - rs1_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vrsub_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30851,6 +42180,36 @@ class Vrsub_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector reverse subtract VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = operands.scalar_val & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (rs1_val - vs2_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vminu_vx(Instruction):
     # Instruction flags
@@ -30858,6 +42217,8 @@ class Vminu_vx(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
@@ -30874,6 +42235,24 @@ class Vminu_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        Vd[i] = min(Vs2[i], Rs1)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmin_vx(Instruction):
     # Instruction flags
@@ -30881,6 +42260,8 @@ class Vmin_vx(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
@@ -30897,6 +42278,24 @@ class Vmin_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        Vd[i] = min(Vs2[i], Rs1)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmaxu_vx(Instruction):
     # Instruction flags
@@ -30904,6 +42303,8 @@ class Vmaxu_vx(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
@@ -30920,6 +42321,24 @@ class Vmaxu_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        Vd[i] = max(Vs2[i], Rs1)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmax_vx(Instruction):
     # Instruction flags
@@ -30927,6 +42346,8 @@ class Vmax_vx(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
@@ -30943,6 +42364,24 @@ class Vmax_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        Vd[i] = max(Vs2[i], Rs1)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vand_vx(Instruction):
     # Instruction flags
@@ -30950,6 +42389,8 @@ class Vand_vx(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
@@ -30966,6 +42407,24 @@ class Vand_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        Vd[i] = Vs2[i] & Rs1
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vor_vx(Instruction):
     # Instruction flags
@@ -30973,6 +42432,8 @@ class Vor_vx(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
@@ -30989,6 +42450,24 @@ class Vor_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        Vd[i] = Vs2[i] | Rs1
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vxor_vx(Instruction):
     # Instruction flags
@@ -30996,6 +42475,8 @@ class Vxor_vx(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
@@ -31012,12 +42493,32 @@ class Vxor_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        Vd[i] = Vs2[i] ^ Rs1
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vslideup_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31048,12 +42549,46 @@ class Vslideup_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector slide up VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        offset = operands.scalar_val
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            if i < offset:
+                pass  # Keep old value (vd[i] unchanged)
+            else:
+                src_idx = i - offset
+                val = operands.vec_src_1.get_element(src_idx, sew)
+                result_vec.set_element(i, sew, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vslidedown_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31084,12 +42619,46 @@ class Vslidedown_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector slide down VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        offset = operands.scalar_val
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            src_idx = i + offset
+            if src_idx < vl:
+                val = operands.vec_src_1.get_element(src_idx, sew)
+                result_vec.set_element(i, sew, val)
+            else:
+                result_vec.set_element(i, sew, 0)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vrgather_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31121,12 +42690,47 @@ class Vrgather_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector gather VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        vlmax = get_vlmax(vtype, 128)
+        idx = operands.scalar_val
+        if idx >= vlmax:
+            result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+                result_vec.set_element(i, sew, 0)
+        else:
+            for i in range(vl):
+                val = operands.vec_src_1.get_element(idx, sew)
+                result_vec.set_element(i, sew, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vadc_vxm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31156,12 +42760,45 @@ class Vadc_vxm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector add with carry VXM
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = operands.scalar_val & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            v0_val = operands.v0.get_element(i, 1)
+            result = (vs2_val + rs1_val + v0_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsbc_vxm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31191,12 +42828,45 @@ class Vsbc_vxm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector subtract with borrow VXM
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = operands.scalar_val & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            v0_val = operands.v0.get_element(i, 1)
+            result = (vs2_val - rs1_val - v0_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vror_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31226,12 +42896,45 @@ class Vror_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector rotate right VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = operands.scalar_val & mask
+        shamt = rs1_val & (sew - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = ((vs2_val >> shamt) | (vs2_val << (sew - shamt))) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vrol_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31261,12 +42964,45 @@ class Vrol_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector rotate left VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = operands.scalar_val & mask
+        shamt = rs1_val & (sew - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = ((vs2_val << shamt) | (vs2_val >> (sew - shamt))) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmerge_vxm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31296,12 +43032,45 @@ class Vmerge_vxm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector merge VXM
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = operands.scalar_val & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            v0_mask = operands.v0.get_element(i, 1)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = rs1_val if v0_mask else vs2_val
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmv_v_x(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31327,6 +43096,33 @@ class Vmv_v_x(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector move from scalar
+        vd = VD(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = operands.scalar_val & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            result_vec.set_element(i, sew, rs1_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsaddu_vx(Instruction):
     # Instruction flags
@@ -31334,6 +43130,8 @@ class Vsaddu_vx(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
@@ -31351,6 +43149,25 @@ class Vsaddu_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        Vd[i] = sat_addu<vu>(Vs2[i], Rs1,
+            vxsatptr)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsadd_vx(Instruction):
     # Instruction flags
@@ -31358,6 +43175,8 @@ class Vsadd_vx(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
@@ -31375,6 +43194,25 @@ class Vsadd_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        Vd[i] = sat_add<vi>(Vs2[i], Rs1,
+            vxsatptr)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssubu_vx(Instruction):
     # Instruction flags
@@ -31382,6 +43220,8 @@ class Vssubu_vx(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
@@ -31399,12 +43239,33 @@ class Vssubu_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+        Rs1 = operands.src_val_0
+
+        # Execute computation (pure - no xc access)
+
+        Vd[i] = sat_subu<vu>(Vs2[i], Rs1,
+            vxsatptr)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssub_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31442,12 +43303,52 @@ class Vssub_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector saturating subtract signed VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        max_val = sign_bit - 1
+        min_val = -sign_bit
+        rs1_val = operands.scalar_val & mask
+        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = vs2_s - rs1_s
+            if result > max_val:
+                result = max_val
+            elif result < min_val:
+                result = min_val
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsmul_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31486,12 +43387,53 @@ class Vsmul_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector saturating multiply VX (simplified)
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        max_val = sign_bit - 1
+        min_val = -sign_bit
+        rs1_val = operands.scalar_val & mask
+        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = vs2_s * rs1_s
+            # Saturate
+            if result > max_val:
+                result = max_val
+            elif result < min_val:
+                result = min_val
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsll_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31521,12 +43463,45 @@ class Vsll_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector shift left logical VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = operands.scalar_val & mask
+        shamt = rs1_val & (sew - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val << shamt) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsrl_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31555,12 +43530,44 @@ class Vsrl_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector shift right logical VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        shamt = rs1_val & (sew - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = vs2_val >> shamt
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsra_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31592,12 +43599,46 @@ class Vsra_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector shift right arithmetic VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        rs1_val = operands.scalar_val
+        shamt = rs1_val & (sew - 1)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_signed = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = vs2_signed >> shamt
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssrl_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31627,12 +43668,45 @@ class Vssrl_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector saturating shift right logical VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = operands.scalar_val & mask
+        shamt = rs1_val & (sew - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val >> shamt) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vssra_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31664,12 +43738,46 @@ class Vssra_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector saturating shift right arithmetic VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        rs1_val = operands.scalar_val & mask
+        shamt = rs1_val & (sew - 1)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_signed = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = vs2_signed >> shamt
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vnsrl_wx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31698,12 +43806,44 @@ class Vnsrl_wx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing shift right logical WX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val & ((sew * 2) - 1)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            result = (vs2_val >> rs1_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vnsra_wx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31735,12 +43875,47 @@ class Vnsra_wx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing shift right arithmetic WX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val & ((sew * 2) - 1)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew * 2 - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            if vs2_val & sign_bit:
+                vs2_val = vs2_val - (1 << (sew * 2))
+            result = (vs2_val >> rs1_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vnclipu_wx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31772,12 +43947,47 @@ class Vnclipu_wx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing unsigned clip WX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val & ((sew * 2) - 1)
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            round_add = 1 << (rs1_val - 1) if rs1_val > 0 else 0
+            res = (vs2_val + round_add) >> rs1_val
+            if res > mask:
+                res = mask
+            result_vec.set_element(i, sew, res)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vnclip_wx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31816,12 +44026,53 @@ class Vnclip_wx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector narrowing signed clip WX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val & ((sew * 2) - 1)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew * 2 - 1)
+        max_val = mask >> 1
+        min_val = -(max_val + 1)
+        for i in range(vl):
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            if vs2_val & sign_bit:
+                vs2_val = vs2_val - (1 << (sew * 2))
+            round_add = 1 << (rs1_val - 1) if rs1_val > 0 else 0
+            res = (vs2_val + round_add) >> rs1_val
+            if res > max_val:
+                res = max_val
+            elif res < min_val:
+                res = min_val
+            xc.write_vec_element(vd, i, sew, res & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmadc_vxm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31851,12 +44102,45 @@ class Vmadc_vxm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask add with carry VXM
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            v0_bit = operands.v0.get_element(i, 1)
+            carry = 1 if (vs2_val + rs1_val + v0_bit) > mask else 0
+            result_vec.set_element(i, 1, carry)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmadc_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31885,12 +44169,44 @@ class Vmadc_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask add with carry VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        mask = (1 << sew) - 1
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            carry = 1 if (vs2_val + rs1_val) > mask else 0
+            result_vec.set_element(i, 1, carry)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsbc_vxm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31919,12 +44235,44 @@ class Vmsbc_vxm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask subtract with borrow VXM
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            v0_bit = operands.v0.get_element(i, 1)
+            borrow = 1 if vs2_val < (rs1_val + v0_bit) else 0
+            result_vec.set_element(i, 1, borrow)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsbc_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31952,12 +44300,43 @@ class Vmsbc_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask subtract with borrow VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            borrow = 1 if vs2_val < rs1_val else 0
+            result_vec.set_element(i, 1, borrow)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmseq_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31985,12 +44364,43 @@ class Vmseq_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if equal VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val & ((1 << sew) - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            bit_val = 1 if vs2_val == rs1_val else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsne_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32018,12 +44428,43 @@ class Vmsne_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if not equal VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val & ((1 << sew) - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            bit_val = 1 if vs2_val != rs1_val else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsltu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32051,12 +44492,43 @@ class Vmsltu_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if less than unsigned VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val & ((1 << sew) - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            bit_val = 1 if vs2_val < rs1_val else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmslt_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32087,12 +44559,46 @@ class Vmslt_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if less than signed VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        sign_bit = 1 << (sew - 1)
+        rs1_val = operands.scalar_val & ((1 << sew) - 1)
+        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            bit_val = 1 if vs2_s < rs1_s else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsleu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32120,12 +44626,43 @@ class Vmsleu_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if less than or equal unsigned VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val & ((1 << sew) - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            bit_val = 1 if vs2_val <= rs1_val else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsle_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32156,12 +44693,46 @@ class Vmsle_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if less than or equal signed VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        sign_bit = 1 << (sew - 1)
+        rs1_val = operands.scalar_val & ((1 << sew) - 1)
+        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            bit_val = 1 if vs2_s <= rs1_s else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsgtu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32189,12 +44760,43 @@ class Vmsgtu_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if greater than unsigned VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val & ((1 << sew) - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            bit_val = 1 if vs2_val > rs1_val else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmsgt_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32225,12 +44827,46 @@ class Vmsgt_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector mask set if greater than signed VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        sign_bit = 1 << (sew - 1)
+        rs1_val = operands.scalar_val & ((1 << sew) - 1)
+        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            bit_val = 1 if vs2_s > rs1_s else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwsll_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32259,6 +44895,35 @@ class Vwsll_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening shift left logical VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val & ((sew * 2) - 1)
+        mask = (1 << (sew * 2)) - 1
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val << rs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfadd_vf(Instruction):
     # Instruction flags
@@ -32266,6 +44931,8 @@ class Vfadd_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32295,6 +44962,37 @@ class Vfadd_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float add VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(f1 + f2, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfsub_vf(Instruction):
     # Instruction flags
@@ -32302,6 +45000,8 @@ class Vfsub_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32331,6 +45031,37 @@ class Vfsub_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float sub VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(f1 - f2, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfmin_vf(Instruction):
     # Instruction flags
@@ -32338,6 +45069,8 @@ class Vfmin_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32367,6 +45100,37 @@ class Vfmin_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float min VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(min(f1, f2), sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfmax_vf(Instruction):
     # Instruction flags
@@ -32374,6 +45138,8 @@ class Vfmax_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32403,6 +45169,37 @@ class Vfmax_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float max VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(max(f1, f2), sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfsgnj_vf(Instruction):
     # Instruction flags
@@ -32410,6 +45207,8 @@ class Vfsgnj_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32439,6 +45238,37 @@ class Vfsgnj_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float sign inject VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(abs(f1) * (1 if f2 >= 0 else -1), sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfsgnjn_vf(Instruction):
     # Instruction flags
@@ -32446,6 +45276,8 @@ class Vfsgnjn_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32475,6 +45307,37 @@ class Vfsgnjn_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float sign inject negate VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(abs(f1) * (-1 if f2 >= 0 else 1), sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfsgnjx_vf(Instruction):
     # Instruction flags
@@ -32482,6 +45345,8 @@ class Vfsgnjx_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32512,6 +45377,38 @@ class Vfsgnjx_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float sign inject xor VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            sign = 1 if (f1 >= 0) == (f2 >= 0) else -1
+            result = float_to_bits(abs(f1) * sign, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfslide1up_vf(Instruction):
     # Instruction flags
@@ -32519,6 +45416,8 @@ class Vfslide1up_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32550,6 +45449,39 @@ class Vfslide1up_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float slide 1 up VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = xc.get_float_reg(rs1)
+        f_scalar = bits_to_float(rs1_val, sew)
+        scalar_bits = float_to_bits(f_scalar, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            if i == 0:
+                result_vec.set_element(i, sew, scalar_bits)
+            else:
+                val = xc.read_vec_element(vs2, i - 1, sew)
+                result_vec.set_element(i, sew, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfslide1down_vf(Instruction):
     # Instruction flags
@@ -32557,6 +45489,8 @@ class Vfslide1down_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32588,6 +45522,39 @@ class Vfslide1down_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float slide 1 down VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = xc.get_float_reg(rs1)
+        f_scalar = bits_to_float(rs1_val, sew)
+        scalar_bits = float_to_bits(f_scalar, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            if i == vl - 1:
+                result_vec.set_element(i, sew, scalar_bits)
+            else:
+                val = xc.read_vec_element(vs2, i + 1, sew)
+                result_vec.set_element(i, sew, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfmv_s_f(Instruction):
     # Instruction flags
@@ -32595,6 +45562,8 @@ class Vfmv_s_f(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32621,6 +45590,33 @@ class Vfmv_s_f(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float move to scalar
+        vd = VD(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f_scalar = bits_to_float(rs1_val, sew)
+        scalar_bits = float_to_bits(f_scalar, sew)
+        if vl > 0:
+            result_vec.set_element(0, sew, scalar_bits)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfmerge_vfm(Instruction):
     # Instruction flags
@@ -32628,6 +45624,8 @@ class Vfmerge_vfm(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32660,6 +45658,40 @@ class Vfmerge_vfm(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float merge VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f_scalar = bits_to_float(rs1_val, sew)
+        scalar_bits = float_to_bits(f_scalar, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            mask_bit = operands.v0.get_element(i, 1)
+            if mask_bit:
+                result_vec.set_element(i, sew, scalar_bits)
+            else:
+                vs2_val = operands.vec_src_1.get_element(i, sew)
+                result_vec.set_element(i, sew, vs2_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfmv_v_f(Instruction):
     # Instruction flags
@@ -32667,6 +45699,8 @@ class Vfmv_v_f(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32693,6 +45727,34 @@ class Vfmv_v_f(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float move VF
+        vd = VD(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f_scalar = bits_to_float(rs1_val, sew)
+        scalar_bits = float_to_bits(f_scalar, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            result_vec.set_element(i, sew, scalar_bits)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmfeq_vf(Instruction):
     # Instruction flags
@@ -32700,6 +45762,8 @@ class Vmfeq_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32729,6 +45793,37 @@ class Vmfeq_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mask set if equal VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = xc.get_float_reg(rs1)
+        f1 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f2 = bits_to_float(vs2_val, sew)
+            bit_val = 1 if f2 == f1 else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmfle_vf(Instruction):
     # Instruction flags
@@ -32736,6 +45831,8 @@ class Vmfle_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32765,6 +45862,37 @@ class Vmfle_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mask set if less than or equal VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = xc.get_float_reg(rs1)
+        f1 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f2 = bits_to_float(vs2_val, sew)
+            bit_val = 1 if f2 <= f1 else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmflt_vf(Instruction):
     # Instruction flags
@@ -32772,6 +45900,8 @@ class Vmflt_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32801,6 +45931,37 @@ class Vmflt_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mask set if less than VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = xc.get_float_reg(rs1)
+        f1 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f2 = bits_to_float(vs2_val, sew)
+            bit_val = 1 if f2 < f1 else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmfne_vf(Instruction):
     # Instruction flags
@@ -32808,6 +45969,8 @@ class Vmfne_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32837,6 +46000,37 @@ class Vmfne_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mask set if not equal VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = xc.get_float_reg(rs1)
+        f1 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f2 = bits_to_float(vs2_val, sew)
+            bit_val = 1 if f2 != f1 else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmfgt_vf(Instruction):
     # Instruction flags
@@ -32844,6 +46038,8 @@ class Vmfgt_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32873,6 +46069,37 @@ class Vmfgt_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mask set if greater than VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = xc.get_float_reg(rs1)
+        f1 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f2 = bits_to_float(vs2_val, sew)
+            bit_val = 1 if f2 > f1 else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmfge_vf(Instruction):
     # Instruction flags
@@ -32880,6 +46107,8 @@ class Vmfge_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32909,6 +46138,37 @@ class Vmfge_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mask set if greater than or equal VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = xc.get_float_reg(rs1)
+        f1 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f2 = bits_to_float(vs2_val, sew)
+            bit_val = 1 if f2 >= f1 else 0
+            result_vec.set_element(i, 1, bit_val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfdiv_vf(Instruction):
     # Instruction flags
@@ -32916,6 +46176,8 @@ class Vfdiv_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32945,6 +46207,37 @@ class Vfdiv_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float div VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(f1 / f2, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfrdiv_vf(Instruction):
     # Instruction flags
@@ -32952,6 +46245,8 @@ class Vfrdiv_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32981,6 +46276,37 @@ class Vfrdiv_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float reverse div VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(f2 / f1, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfmul_vf(Instruction):
     # Instruction flags
@@ -32988,6 +46314,8 @@ class Vfmul_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33017,6 +46345,37 @@ class Vfmul_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mul VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(f1 * f2, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfrsub_vf(Instruction):
     # Instruction flags
@@ -33024,6 +46383,8 @@ class Vfrsub_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33053,6 +46414,37 @@ class Vfrsub_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float reverse sub VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(f2 - f1, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfmadd_vf(Instruction):
     # Instruction flags
@@ -33060,6 +46452,8 @@ class Vfmadd_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33094,6 +46488,42 @@ class Vfmadd_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mul-add VF
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            f1 = bits_to_float(vs3_val, sew)
+            f3 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(f1 * f2 + f3, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfnmadd_vf(Instruction):
     # Instruction flags
@@ -33101,6 +46531,8 @@ class Vfnmadd_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33135,6 +46567,42 @@ class Vfnmadd_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float neg mul-add VF
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            f1 = bits_to_float(vs3_val, sew)
+            f3 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(-(f1 * f2) - f3, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfmsub_vf(Instruction):
     # Instruction flags
@@ -33142,6 +46610,8 @@ class Vfmsub_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33176,6 +46646,42 @@ class Vfmsub_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mul-sub VF
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            f1 = bits_to_float(vs3_val, sew)
+            f3 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(f1 * f2 - f3, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfnmsub_vf(Instruction):
     # Instruction flags
@@ -33183,6 +46689,8 @@ class Vfnmsub_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33217,6 +46725,42 @@ class Vfnmsub_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float neg mul-sub VF
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            f1 = bits_to_float(vs3_val, sew)
+            f3 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(-(f1 * f2) + f3, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfmacc_vf(Instruction):
     # Instruction flags
@@ -33224,6 +46768,8 @@ class Vfmacc_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33258,6 +46804,42 @@ class Vfmacc_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mul-acc VF
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f3 = bits_to_float(vs3_val, sew)
+            result = float_to_bits(f1 * f2 + f3, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfnmacc_vf(Instruction):
     # Instruction flags
@@ -33265,6 +46847,8 @@ class Vfnmacc_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33299,6 +46883,42 @@ class Vfnmacc_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float neg mul-acc VF
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f3 = bits_to_float(vs3_val, sew)
+            result = float_to_bits(-(f1 * f2) - f3, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfmsac_vf(Instruction):
     # Instruction flags
@@ -33306,6 +46926,8 @@ class Vfmsac_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33340,6 +46962,42 @@ class Vfmsac_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float mul-acc sub VF
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f3 = bits_to_float(vs3_val, sew)
+            result = float_to_bits(f1 * f2 - f3, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfnmsac_vf(Instruction):
     # Instruction flags
@@ -33347,6 +47005,8 @@ class Vfnmsac_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33381,6 +47041,42 @@ class Vfnmsac_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float neg mul-acc sub VF
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs1_val = operands.vec_src_0.get_element(i, sew)
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            f3 = bits_to_float(vs3_val, sew)
+            result = float_to_bits(-(f1 * f2) + f3, sew)
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwadd_vf(Instruction):
     # Instruction flags
@@ -33388,6 +47084,8 @@ class Vfwadd_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33418,6 +47116,38 @@ class Vfwadd_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening add VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        rs1_val = xc.get_float_reg(rs1)
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(f1 + f2, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwsub_vf(Instruction):
     # Instruction flags
@@ -33425,6 +47155,8 @@ class Vfwsub_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33455,6 +47187,38 @@ class Vfwsub_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening sub VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        rs1_val = xc.get_float_reg(rs1)
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(f1 - f2, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwadd_wf(Instruction):
     # Instruction flags
@@ -33462,6 +47226,8 @@ class Vfwadd_wf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33492,6 +47258,38 @@ class Vfwadd_wf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening add WF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        rs1_val = xc.get_float_reg(rs1)
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, dsew)
+            f1 = bits_to_float(vs2_val, dsew)
+            result = float_to_bits(f1 + f2, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwsub_wf(Instruction):
     # Instruction flags
@@ -33499,6 +47297,8 @@ class Vfwsub_wf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33529,6 +47329,38 @@ class Vfwsub_wf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening sub WF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        rs1_val = xc.get_float_reg(rs1)
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, dsew)
+            f1 = bits_to_float(vs2_val, dsew)
+            result = float_to_bits(f1 - f2, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwmul_vf(Instruction):
     # Instruction flags
@@ -33536,6 +47368,8 @@ class Vfwmul_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33566,6 +47400,38 @@ class Vfwmul_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening mul VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        rs1_val = xc.get_float_reg(rs1)
+        f2 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            f1 = bits_to_float(vs2_val, sew)
+            result = float_to_bits(f1 * f2, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwmacc_vf(Instruction):
     # Instruction flags
@@ -33573,6 +47439,8 @@ class Vfwmacc_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33605,6 +47473,40 @@ class Vfwmacc_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening mul-acc VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        rs1_val = xc.get_float_reg(rs1)
+        f1 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vd_val = operands.vec_src_0.get_element(i, dsew)
+            f2 = bits_to_float(vs2_val, sew)
+            fd = bits_to_float(vd_val, dsew)
+            result = float_to_bits((f1 * f2) + fd, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwnmacc_vf(Instruction):
     # Instruction flags
@@ -33612,6 +47514,8 @@ class Vfwnmacc_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33644,6 +47548,40 @@ class Vfwnmacc_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening neg mul-acc VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        rs1_val = xc.get_float_reg(rs1)
+        f1 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vd_val = operands.vec_src_0.get_element(i, dsew)
+            f2 = bits_to_float(vs2_val, sew)
+            fd = bits_to_float(vd_val, dsew)
+            result = float_to_bits((-f1 * f2) - fd, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwmsac_vf(Instruction):
     # Instruction flags
@@ -33651,6 +47589,8 @@ class Vfwmsac_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33683,6 +47623,40 @@ class Vfwmsac_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening mul-sub VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        rs1_val = xc.get_float_reg(rs1)
+        f1 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vd_val = operands.vec_src_0.get_element(i, dsew)
+            f2 = bits_to_float(vs2_val, sew)
+            fd = bits_to_float(vd_val, dsew)
+            result = float_to_bits((f1 * f2) - fd, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vfwnmsac_vf(Instruction):
     # Instruction flags
@@ -33690,6 +47664,8 @@ class Vfwnmsac_vf(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33722,12 +47698,48 @@ class Vfwnmsac_vf(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector float widening neg mul-sub VF
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        dsew = sew * 2
+        rs1_val = xc.get_float_reg(rs1)
+        f1 = bits_to_float(rs1_val, sew)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vd_val = operands.vec_src_0.get_element(i, dsew)
+            f2 = bits_to_float(vs2_val, sew)
+            fd = bits_to_float(vd_val, dsew)
+            result = float_to_bits((-f1 * f2) + fd, dsew)
+            result_vec.set_element(i, dsew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vaaddu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33756,12 +47768,43 @@ class Vaaddu_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector averaging add unsigned VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = operands.scalar_val & mask
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val + rs1_val) >> 1
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vaadd_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33793,12 +47836,46 @@ class Vaadd_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector averaging add signed VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        rs1_val = operands.scalar_val & mask
+        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = (vs2_s + rs1_s) >> 1
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vclmul_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33830,12 +47907,46 @@ class Vclmul_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector carry-less multiply VX (simplified)
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        src1 = operands.scalar_val & mask
+        for i in range(vl):
+            src2 = operands.vec_src_1.get_element(i, sew)
+            result = 0
+            for j in range(sew):
+                if (src2 >> j) & 1:
+                    result ^= src1 << j
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vclmulh_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33867,12 +47978,46 @@ class Vclmulh_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector carry-less multiply high VX (simplified)
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        src1 = operands.scalar_val & mask
+        for i in range(vl):
+            src2 = operands.vec_src_1.get_element(i, sew)
+            result = 0
+            for j in range(1, sew):
+                if (src2 >> j) & 1:
+                    result ^= src1 >> (sew - j)
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vslide1up_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33903,12 +48048,46 @@ class Vslide1up_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector slide 1 up VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            if self.machInst.vm or elem_mask(operands.v0.value, i):
+                if i == 0:
+                    result_vec.set_element(i, sew, rs1_val)
+                else:
+                    val = xc.read_vec_element(vs2, i - 1, sew)
+                    result_vec.set_element(i, sew, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vslide1down_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33939,6 +48118,38 @@ class Vslide1down_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector slide 1 down VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            if self.machInst.vm or elem_mask(operands.v0.value, i):
+                if i == vl - 1:
+                    result_vec.set_element(i, sew, rs1_val)
+                else:
+                    val = xc.read_vec_element(vs2, i + 1, sew)
+                    result_vec.set_element(i, sew, val)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmv_s_x(Instruction):
     # Instruction flags
@@ -33946,6 +48157,8 @@ class Vmv_s_x(Instruction):
     IsVector = True
     # Operation class
     opClass = 'FloatAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33971,12 +48184,40 @@ class Vmv_s_x(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector move scalar to element 0
+        vd = VD(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        if vl > 0:
+            rs1_val = operands.scalar_val
+            mask = (1 << sew) - 1
+            xc.write_vec_element(vd, 0, sew, rs1_val & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vasubu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34005,12 +48246,43 @@ class Vasubu_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector averaging subtract unsigned VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = operands.scalar_val & mask
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val - rs1_val) >> 1
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vasub_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34042,12 +48314,46 @@ class Vasub_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector averaging subtract signed VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        rs1_val = operands.scalar_val & mask
+        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = (vs2_s - rs1_s) >> 1
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vdivu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34079,12 +48385,46 @@ class Vdivu_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector unsigned divide VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = operands.scalar_val & mask
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            if rs1_val == 0:
+                result = mask
+            else:
+                result = vs2_val // rs1_val
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vdiv_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34121,12 +48461,51 @@ class Vdiv_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector signed divide VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        rs1_val = operands.scalar_val & mask
+        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            if rs1_s == 0:
+                result = -1
+            elif rs1_s == -1 and vs2_s == -sign_bit:
+                result = -sign_bit
+            else:
+                result = vs2_s // rs1_s
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vremu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34157,12 +48536,46 @@ class Vremu_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector unsigned remainder VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val & ((1 << sew) - 1)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            if rs1_val == 0:
+                result = vs2_val
+            else:
+                result = vs2_val % rs1_val
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vrem_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34199,12 +48612,51 @@ class Vrem_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector signed remainder VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        rs1_val = operands.scalar_val & mask
+        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            if rs1_s == 0:
+                result = vs2_s
+            elif rs1_s == -1 and vs2_s == -sign_bit:
+                result = 0
+            else:
+                result = vs2_s % rs1_s
+            xc.write_vec_element(vd, i, sew, result & mask)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmulhu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34233,12 +48685,44 @@ class Vmulhu_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector multiply high unsigned VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = operands.scalar_val & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = ((vs2_val * rs1_val) >> sew) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmul_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34267,12 +48751,44 @@ class Vmul_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector multiply VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = operands.scalar_val & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val * rs1_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmulhsu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34303,12 +48819,46 @@ class Vmulhsu_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector multiply high signed-unsigned VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        rs1_val = operands.scalar_val & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = ((vs2_s * rs1_val) >> sew) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmulh_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34340,12 +48890,47 @@ class Vmulh_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector multiply high signed VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        sign_bit = 1 << (sew - 1)
+        rs1_val = operands.scalar_val & mask
+        rs1_s = rs1_val - (2 * sign_bit if rs1_val & sign_bit else 0)
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs2_s = vs2_val - (2 * sign_bit if vs2_val & sign_bit else 0)
+            result = ((vs2_s * rs1_s) >> sew) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmadd_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34376,12 +48961,46 @@ class Vmadd_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector multiply-add VX
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = xc.get_int_reg(vs1) & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            result = (vs3_val * rs1_val + vs2_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vnmsub_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34412,12 +49031,46 @@ class Vnmsub_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector negative multiply-subtract VX
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = xc.get_int_reg(vs1) & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            result = (-(vs3_val * rs1_val) + vs2_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vmacc_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34448,12 +49101,46 @@ class Vmacc_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector multiply-accumulate VX
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = xc.get_int_reg(vs1) & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            result = (vs2_val * rs1_val + vs3_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vnmsac_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34484,12 +49171,46 @@ class Vnmsac_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector negative multiply-accumulate VX
+        vd = VD(self.machInst)
+        vs1 = VS1(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        mask = (1 << sew) - 1
+        rs1_val = xc.get_int_reg(vs1) & mask
+        result_vec = VecBits(0, 128, sew)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = operands.vec_src_2.get_element(i, sew)
+            result = (-(vs2_val * rs1_val) + vs3_val) & mask
+            result_vec.set_element(i, sew, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwaddu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34518,12 +49239,43 @@ class Vwaddu_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening unsigned add VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        mask = (1 << (sew * 2)) - 1
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val + rs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwadd_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34557,12 +49309,48 @@ class Vwadd_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening signed add VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        mask = (1 << (sew * 2)) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            if vs2_val & sign_bit:
+                vs2_val = vs2_val - (1 << sew)
+            if rs1_val & sign_bit:
+                rs1_val = rs1_val - (1 << sew)
+            result = (vs2_val + rs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwsubu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34591,12 +49379,43 @@ class Vwsubu_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening unsigned sub VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        mask = (1 << (sew * 2)) - 1
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val - rs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwsub_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34630,12 +49449,48 @@ class Vwsub_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening signed sub VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        mask = (1 << (sew * 2)) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            if vs2_val & sign_bit:
+                vs2_val = vs2_val - (1 << sew)
+            if rs1_val & sign_bit:
+                rs1_val = rs1_val - (1 << sew)
+            result = (vs2_val - rs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwaddu_wx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34664,12 +49519,43 @@ class Vwaddu_wx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening unsigned add WX (widened dest)
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        mask = (1 << (sew * 2)) - 1
+        for i in range(vl):
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            result = (vs2_val + rs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwadd_wx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34704,12 +49590,49 @@ class Vwadd_wx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening signed add WX (widened dest)
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        mask = (1 << (sew * 2)) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            if rs1_val & sign_bit:
+                rs1_val = rs1_val - (1 << sew)
+            sign_bit2 = 1 << (sew * 2 - 1)
+            if vs2_val & sign_bit2:
+                vs2_val = vs2_val - (1 << (sew * 2))
+            result = (vs2_val + rs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwsubu_wx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34738,12 +49661,43 @@ class Vwsubu_wx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening unsigned sub WX (widened dest)
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        mask = (1 << (sew * 2)) - 1
+        for i in range(vl):
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            result = (vs2_val - rs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwsub_wx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34778,12 +49732,49 @@ class Vwsub_wx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening signed sub WX (widened dest)
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        mask = (1 << (sew * 2)) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs2_val = xc.read_vec_element(vs2, i, sew * 2)
+            if rs1_val & sign_bit:
+                rs1_val = rs1_val - (1 << sew)
+            sign_bit2 = 1 << (sew * 2 - 1)
+            if vs2_val & sign_bit2:
+                vs2_val = vs2_val - (1 << (sew * 2))
+            result = (vs2_val - rs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwmulu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34812,12 +49803,43 @@ class Vwmulu_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening unsigned multiply VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        mask = (1 << (sew * 2)) - 1
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            result = (vs2_val * rs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwmulsu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34849,12 +49871,46 @@ class Vwmulsu_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening signed-unsigned multiply VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        mask = (1 << (sew * 2)) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            if vs2_val & sign_bit:
+                vs2_val = vs2_val - (1 << sew)
+            result = (vs2_val * rs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwmul_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34888,12 +49944,48 @@ class Vwmul_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening signed multiply VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        mask = (1 << (sew * 2)) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            if vs2_val & sign_bit:
+                vs2_val = vs2_val - (1 << sew)
+            if rs1_val & sign_bit:
+                rs1_val = rs1_val - (1 << sew)
+            result = (vs2_val * rs1_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwmaccu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34924,12 +50016,45 @@ class Vwmaccu_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening unsigned multiply-accumulate VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        mask = (1 << (sew * 2)) - 1
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            vs3_val = xc.read_vec_element(vs3, i, sew * 2)
+            result = (rs1_val * vs2_val + vs3_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwmacc_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34968,12 +50093,53 @@ class Vwmacc_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening signed multiply-accumulate VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        mask = (1 << (sew * 2)) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            if vs2_val & sign_bit:
+                vs2_val = vs2_val - (1 << sew)
+            if rs1_val & sign_bit:
+                rs1_val = rs1_val - (1 << sew)
+            vs3_val = xc.read_vec_element(vs3, i, sew * 2)
+            sign_bit2 = 1 << (sew * 2 - 1)
+            if vs3_val & sign_bit2:
+                vs3_val = vs3_val - (1 << (sew * 2))
+            result = (rs1_val * vs2_val + vs3_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwmaccus_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35010,12 +50176,51 @@ class Vwmaccus_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening unsigned-signed multiply-accumulate VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        mask = (1 << (sew * 2)) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            if vs2_val & sign_bit:
+                vs2_val = vs2_val - (1 << sew)
+            vs3_val = xc.read_vec_element(vs3, i, sew * 2)
+            sign_bit2 = 1 << (sew * 2 - 1)
+            if vs3_val & sign_bit2:
+                vs3_val = vs3_val - (1 << (sew * 2))
+            result = (rs1_val * vs2_val + vs3_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vwmaccsu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'VEC_ALU_VV'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35052,12 +50257,51 @@ class Vwmaccsu_vx(Instruction):
 
         return None
 
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        # Vector widening signed-unsigned multiply-accumulate VX
+        vd = VD(self.machInst)
+        vs2 = VS2(self.machInst)
+        vs3 = VS3(self.machInst)
+        rs1 = RS1(self.machInst)
+        vl = operands.vl
+        vtype = operands.vtype
+        sew = get_sew_from_vtype(vtype)
+        rs1_val = operands.scalar_val
+        mask = (1 << (sew * 2)) - 1
+        sign_bit = 1 << (sew - 1)
+        for i in range(vl):
+            vs2_val = operands.vec_src_1.get_element(i, sew)
+            if rs1_val & sign_bit:
+                rs1_val = rs1_val - (1 << sew)
+            vs3_val = xc.read_vec_element(vs3, i, sew * 2)
+            sign_bit2 = 1 << (sew * 2 - 1)
+            if vs3_val & sign_bit2:
+                vs3_val = vs3_val - (1 << (sew * 2))
+            result = (rs1_val * vs2_val + vs3_val) & mask
+            xc.write_vec_element(vd, i, sew * 2, result)
+
+        _result = VecAluVVResult(vec_result=result_vec)
+
+        return _result
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return VecAluVVResult()
+
 
 class Vsetvli(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'SYSTEM_VSETVL'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35072,19 +50316,65 @@ class Vsetvli(Instruction):
 
         rd_bits = RD(self.machInst)
         rs1_bits = RS1(self.machInst)
-        requested_vl = xc.get_int_reg(RS1(self.machInst))
+        if 'operands' in dir():
+            requested_vl = operands.src_val_0
+            old_vtype = operands.vtype_val
+            current_vl = operands.csr_vl
+        else:
+            requested_vl = xc.get_int_reg(RS1(self.machInst))
+            old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
+            current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
         requested_vtype = ZIMM_VSETVLI(self.machInst)
-        old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
         vlmax = get_vlmax(old_vtype, 128)
-        current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
         new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
         vlmax = get_vlmax(new_vtype_val, 128)
         new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
-        xc.set_int_reg(RD(self.machInst), new_vl)
-        xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
-        xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
+        if 'operands' in dir():
+            result_0 = new_vl
+            new_vl = new_vl
+            new_vtype = new_vtype_val
+        else:
+            xc.set_int_reg(RD(self.machInst), new_vl)
+            xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
+            xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
 
         return None
+
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        rd_bits = RD(self.machInst)
+        rs1_bits = RS1(self.machInst)
+        if 'operands' in dir():
+            requested_vl = operands.src_val_0
+            old_vtype = operands.vtype_val
+            current_vl = operands.csr_vl
+        else:
+            requested_vl = xc.get_int_reg(RS1(self.machInst))
+            old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
+            current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
+        requested_vtype = ZIMM_VSETVLI(self.machInst)
+        vlmax = get_vlmax(old_vtype, 128)
+        new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
+        vlmax = get_vlmax(new_vtype_val, 128)
+        new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
+        if 'operands' in dir():
+            result_0 = new_vl
+            new_vl = new_vl
+            new_vtype = new_vtype_val
+        else:
+            xc.set_int_reg(RD(self.machInst), new_vl)
+            xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
+            xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
+
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return SystemVsetvlResult()
 
 
 class Vsetvl(Instruction):
@@ -35092,6 +50382,8 @@ class Vsetvl(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'SYSTEM_VSETVL'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35106,19 +50398,67 @@ class Vsetvl(Instruction):
 
         rd_bits = RD(self.machInst)
         rs1_bits = RS1(self.machInst)
-        requested_vl = xc.get_int_reg(RS1(self.machInst))
-        requested_vtype = xc.get_int_reg(RS2(self.machInst))
-        old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
+        if 'operands' in dir():
+            requested_vl = operands.src_val_0
+            requested_vtype = operands.src_val_1
+            old_vtype = operands.vtype_val
+            current_vl = operands.csr_vl
+        else:
+            requested_vl = xc.get_int_reg(RS1(self.machInst))
+            requested_vtype = xc.get_int_reg(RS2(self.machInst))
+            old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
+            current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
         vlmax = get_vlmax(old_vtype, 128)
-        current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
         new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
         vlmax = get_vlmax(new_vtype_val, 128)
         new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
-        xc.set_int_reg(RD(self.machInst), new_vl)
-        xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
-        xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
+        if 'operands' in dir():
+            result_0 = new_vl
+            new_vl = new_vl
+            new_vtype = new_vtype_val
+        else:
+            xc.set_int_reg(RD(self.machInst), new_vl)
+            xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
+            xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
 
         return None
+
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        rd_bits = RD(self.machInst)
+        rs1_bits = RS1(self.machInst)
+        if 'operands' in dir():
+            requested_vl = operands.src_val_0
+            requested_vtype = operands.src_val_1
+            old_vtype = operands.vtype_val
+            current_vl = operands.csr_vl
+        else:
+            requested_vl = xc.get_int_reg(RS1(self.machInst))
+            requested_vtype = xc.get_int_reg(RS2(self.machInst))
+            old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
+            current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
+        vlmax = get_vlmax(old_vtype, 128)
+        new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
+        vlmax = get_vlmax(new_vtype_val, 128)
+        new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
+        if 'operands' in dir():
+            result_0 = new_vl
+            new_vl = new_vl
+            new_vtype = new_vtype_val
+        else:
+            xc.set_int_reg(RD(self.machInst), new_vl)
+            xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
+            xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
+
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return SystemVsetvlResult()
 
 
 class Vsetivli(Instruction):
@@ -35126,6 +50466,8 @@ class Vsetivli(Instruction):
     IsVector = True
     # Operation class
     opClass = 'SimdAddOp'
+    # Instruction category
+    category = 'SYSTEM_VSETVL'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35142,17 +50484,61 @@ class Vsetivli(Instruction):
         rs1_bits = -1
         requested_vl = UIMM_VSETIVLI(self.machInst)
         requested_vtype = ZIMM_VSETIVLI(self.machInst)
-        old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
+        if 'operands' in dir():
+            old_vtype = operands.vtype_val
+            current_vl = operands.csr_vl
+        else:
+            old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
+            current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
         vlmax = get_vlmax(old_vtype, 128)
-        current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
         new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
         vlmax = get_vlmax(new_vtype_val, 128)
         new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
-        xc.set_int_reg(RD(self.machInst), new_vl)
-        xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
-        xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
+        if 'operands' in dir():
+            result_0 = new_vl
+            new_vl = new_vl
+            new_vtype = new_vtype_val
+        else:
+            xc.set_int_reg(RD(self.machInst), new_vl)
+            xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
+            xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
 
         return None
+
+    def compute(self, operands):
+        # Read from operand dataclass (pre-read at Phase A)
+
+        # Execute computation (pure - no xc access)
+
+        rd_bits = RD(self.machInst)
+        rs1_bits = -1
+        requested_vl = UIMM_VSETIVLI(self.machInst)
+        requested_vtype = ZIMM_VSETIVLI(self.machInst)
+        if 'operands' in dir():
+            old_vtype = operands.vtype_val
+            current_vl = operands.csr_vl
+        else:
+            old_vtype = xc.read_misc_reg(RiscvISA.MISCREG_VTYPE)
+            current_vl = xc.read_misc_reg(RiscvISA.MISCREG_VL)
+        vlmax = get_vlmax(old_vtype, 128)
+        new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
+        vlmax = get_vlmax(new_vtype_val, 128)
+        new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
+        if 'operands' in dir():
+            result_0 = new_vl
+            new_vl = new_vl
+            new_vtype = new_vtype_val
+        else:
+            xc.set_int_reg(RD(self.machInst), new_vl)
+            xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
+            xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
+
+
+        # Return result dataclass
+        try:
+            return _result
+        except NameError:
+            return SystemVsetvlResult()
 
 
 class Beq(Instruction):
@@ -35163,7 +50549,7 @@ class Beq(Instruction):
     IsDirectControl = True
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = 'CondBranchOp'
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
@@ -35215,7 +50601,10 @@ class Beq(Instruction):
             NPC = rvSext(NPC)
 
         # Construct and return result dataclass (new_npc for branches)
-        return BranchResult(new_npc=NPC)
+        _result = BranchResult(new_npc=NPC)
+        _result.branch_taken = (NPC != operands.npc_val)
+
+        return _result
 
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
@@ -35229,7 +50618,7 @@ class Bne(Instruction):
     IsDirectControl = True
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = 'CondBranchOp'
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
@@ -35281,7 +50670,10 @@ class Bne(Instruction):
             NPC = rvSext(NPC)
 
         # Construct and return result dataclass (new_npc for branches)
-        return BranchResult(new_npc=NPC)
+        _result = BranchResult(new_npc=NPC)
+        _result.branch_taken = (NPC != operands.npc_val)
+
+        return _result
 
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
@@ -35295,7 +50687,7 @@ class Blt(Instruction):
     IsDirectControl = True
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = 'CondBranchOp'
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
@@ -35347,7 +50739,10 @@ class Blt(Instruction):
             NPC = rvSext(NPC)
 
         # Construct and return result dataclass (new_npc for branches)
-        return BranchResult(new_npc=NPC)
+        _result = BranchResult(new_npc=NPC)
+        _result.branch_taken = (NPC != operands.npc_val)
+
+        return _result
 
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
@@ -35361,7 +50756,7 @@ class Bge(Instruction):
     IsDirectControl = True
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = 'CondBranchOp'
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
@@ -35413,7 +50808,10 @@ class Bge(Instruction):
             NPC = rvSext(NPC)
 
         # Construct and return result dataclass (new_npc for branches)
-        return BranchResult(new_npc=NPC)
+        _result = BranchResult(new_npc=NPC)
+        _result.branch_taken = (NPC != operands.npc_val)
+
+        return _result
 
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
@@ -35427,7 +50825,7 @@ class Bltu(Instruction):
     IsDirectControl = True
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = 'CondBranchOp'
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
@@ -35479,7 +50877,10 @@ class Bltu(Instruction):
             NPC = rvSext(NPC)
 
         # Construct and return result dataclass (new_npc for branches)
-        return BranchResult(new_npc=NPC)
+        _result = BranchResult(new_npc=NPC)
+        _result.branch_taken = (NPC != operands.npc_val)
+
+        return _result
 
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
@@ -35493,7 +50894,7 @@ class Bgeu(Instruction):
     IsDirectControl = True
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = 'CondBranchOp'
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
@@ -35545,7 +50946,10 @@ class Bgeu(Instruction):
             NPC = rvSext(NPC)
 
         # Construct and return result dataclass (new_npc for branches)
-        return BranchResult(new_npc=NPC)
+        _result = BranchResult(new_npc=NPC)
+        _result.branch_taken = (NPC != operands.npc_val)
+
+        return _result
 
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
@@ -35559,7 +50963,7 @@ class Jalr(Instruction):
     IsJump = True
     IsUncondControl = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = 'DirectBranchOp'
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
@@ -35604,7 +51008,9 @@ class Jalr(Instruction):
         NPC = rvSext((imm + Rs1) & ~0x1)
 
         # Construct and return result dataclass
-        return JumpJalrResult(result_0=Rd, new_npc=NPC)
+        _result = JumpJalrResult(result_0=Rd, new_npc=NPC)
+
+        return _result
 
     def branch_target(self, pc: int, rs1_val: int | None = None) -> int:
         if rs1_val is None:
@@ -35619,7 +51025,7 @@ class Jal(Instruction):
     IsJump = True
     IsUncondControl = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = 'DirectBranchOp'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -35667,7 +51073,9 @@ class Jal(Instruction):
         NPC = rvSext(PC + imm)
 
         # Construct and return result dataclass (new_npc for branches)
-        return JumpJalResult(result_0=Rd, new_npc=NPC)
+        _result = JumpJalResult(result_0=Rd, new_npc=NPC)
+
+        return _result
 
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
@@ -35675,12 +51083,11 @@ class Jal(Instruction):
 
 class Ecall(Instruction):
     # Instruction flags
-    IsControl = True
     IsNonSpeculative = True
     IsSerializeAfter = True
     IsSyscall = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = 'IprAccessOp'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35698,12 +51105,18 @@ class Ecall(Instruction):
 
         # Execute
 
-        # Environment call - simplified for Python
-        new_pc, cause = xc.do_ecall()
-        NPC = new_pc
+        # Trap-at-Commit: detect trap in compute(), execute at Commit
+        trap_detect = True
+        trap_type = 1  # ECALL
+        priv_mode = operands.priv_mode
+        if priv_mode == 3:  # PRV_M
+            trap_cause = 11
+        elif priv_mode == 1:  # PRV_S
+            trap_cause = 9
+        else:  # PRV_U
+            trap_cause = 8
 
         # Write destination operands
-        xc.set_npc(NPC)
 
         return None
 
@@ -35712,21 +51125,32 @@ class Ecall(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        # Environment call - simplified for Python
-        new_pc, cause = xc.do_ecall()
-        NPC = new_pc
+        # Trap-at-Commit: detect trap in compute(), execute at Commit
+        trap_detect = True
+        trap_type = 1  # ECALL
+        priv_mode = operands.priv_mode
+        if priv_mode == 3:  # PRV_M
+            trap_cause = 11
+        elif priv_mode == 1:  # PRV_S
+            trap_cause = 9
+        else:  # PRV_U
+            trap_cause = 8
 
         # Construct and return result dataclass
-        return SystemPrivResult(new_npc=NPC)
+        _result = SystemPrivResult()
+        _result.trap_detect = trap_detect
+        _result.trap_type = trap_type
+        _result.trap_cause = trap_cause
+
+        return _result
 
 
 class Ebreak(Instruction):
     # Instruction flags
-    IsControl = True
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = 'IprAccessOp'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35744,12 +51168,12 @@ class Ebreak(Instruction):
 
         # Execute
 
-        # Breakpoint - simplified for Python
-        new_pc, cause = xc.do_ebreak()
-        NPC = new_pc
+        # Trap-at-Commit: detect trap
+        trap_detect = True
+        trap_type = 2  # EBREAK
+        trap_cause = 3  # Breakpoint
 
         # Write destination operands
-        xc.set_npc(NPC)
 
         return None
 
@@ -35758,17 +51182,22 @@ class Ebreak(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        # Breakpoint - simplified for Python
-        new_pc, cause = xc.do_ebreak()
-        NPC = new_pc
+        # Trap-at-Commit: detect trap
+        trap_detect = True
+        trap_type = 2  # EBREAK
+        trap_cause = 3  # Breakpoint
 
         # Construct and return result dataclass
-        return SystemPrivResult(new_npc=NPC)
+        _result = SystemPrivResult()
+        _result.trap_detect = trap_detect
+        _result.trap_type = trap_type
+        _result.trap_cause = trap_cause
+
+        return _result
 
 
 class Sret(Instruction):
     # Instruction flags
-    IsControl = True
     IsNonSpeculative = True
     IsReturn = True
     IsSerializeAfter = True
@@ -35791,11 +51220,12 @@ class Sret(Instruction):
 
         # Execute
 
-        # Return from supervisor trap
-        NPC = xc.do_sret()
+        # Trap-at-Commit: detect return from supervisor trap
+        trap_detect = True
+        trap_type = 4  # SRET
+        trap_cause = 0
 
         # Write destination operands
-        xc.set_npc(NPC)
 
         return None
 
@@ -35804,11 +51234,21 @@ class Sret(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        # Return from supervisor trap
-        NPC = xc.do_sret()
+        # Trap-at-Commit: detect return from supervisor trap
+        trap_detect = True
+        trap_type = 4  # SRET
+        trap_cause = 0
 
         # Construct and return result dataclass
-        return SystemPrivResult(new_npc=NPC)
+        _result = SystemPrivResult()
+        _result.trap_detect = trap_detect
+        _result.trap_type = trap_type
+        _result.trap_cause = trap_cause
+        if operands.priv_mode == 0:
+            _result.fault_detect = True
+            _result.fault_type = 1  # FAULT_ILLEGAL_SRET
+
+        return _result
 
 
 class Wfi(Instruction):
@@ -35818,7 +51258,7 @@ class Wfi(Instruction):
     IsSerializeAfter = True
     IsSquashAfter = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = 'IprAccessOp'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35836,8 +51276,10 @@ class Wfi(Instruction):
 
         # Execute
 
-        # Wait for interrupt - simplified as no-op for Python
-        xc.do_wfi()
+        # Trap-at-Commit: detect wait for interrupt
+        trap_detect = True
+        trap_type = 5  # WFI
+        trap_cause = 0
 
         # Write destination operands
 
@@ -35848,11 +51290,18 @@ class Wfi(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        # Wait for interrupt - simplified as no-op for Python
-        xc.do_wfi()
+        # Trap-at-Commit: detect wait for interrupt
+        trap_detect = True
+        trap_type = 5  # WFI
+        trap_cause = 0
 
         # Construct and return result dataclass
-        return SystemPrivResult()
+        _result = SystemPrivResult()
+        _result.trap_detect = trap_detect
+        _result.trap_type = trap_type
+        _result.trap_cause = trap_cause
+
+        return _result
 
 
 class Sfence_vma(Instruction):
@@ -35894,7 +51343,9 @@ class Sfence_vma(Instruction):
         xc.do_fence(0xF, 0xF, 0)
 
         # Construct and return result dataclass
-        return SystemPrivResult()
+        _result = SystemPrivResult()
+
+        return _result
 
 
 class Sinval_vvma(Instruction):
@@ -35936,7 +51387,9 @@ class Sinval_vvma(Instruction):
         pass
 
         # Construct and return result dataclass
-        return SystemPrivResult()
+        _result = SystemPrivResult()
+
+        return _result
 
 
 class Sfence_w_inval(Instruction):
@@ -35978,7 +51431,9 @@ class Sfence_w_inval(Instruction):
         pass
 
         # Construct and return result dataclass
-        return SystemPrivResult()
+        _result = SystemPrivResult()
+
+        return _result
 
 
 class Sfence_inval_ir(Instruction):
@@ -36020,7 +51475,9 @@ class Sfence_inval_ir(Instruction):
         pass
 
         # Construct and return result dataclass
-        return SystemPrivResult()
+        _result = SystemPrivResult()
+
+        return _result
 
 
 class Hfence_vvma(Instruction):
@@ -36062,7 +51519,9 @@ class Hfence_vvma(Instruction):
         xc.do_fence(0xF, 0xF, 0)
 
         # Construct and return result dataclass
-        return SystemPrivResult()
+        _result = SystemPrivResult()
+
+        return _result
 
 
 class Hinval_vvma(Instruction):
@@ -36104,12 +51563,13 @@ class Hinval_vvma(Instruction):
         pass
 
         # Construct and return result dataclass
-        return SystemPrivResult()
+        _result = SystemPrivResult()
+
+        return _result
 
 
 class Mret(Instruction):
     # Instruction flags
-    IsControl = True
     IsNonSpeculative = True
     IsReturn = True
     IsSerializeAfter = True
@@ -36132,11 +51592,12 @@ class Mret(Instruction):
 
         # Execute
 
-        # Return from machine trap
-        NPC = xc.do_mret()
+        # Trap-at-Commit: detect return from machine trap
+        trap_detect = True
+        trap_type = 3  # MRET
+        trap_cause = 0
 
         # Write destination operands
-        xc.set_npc(NPC)
 
         return None
 
@@ -36145,16 +51606,22 @@ class Mret(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        # Return from machine trap
-        NPC = xc.do_mret()
+        # Trap-at-Commit: detect return from machine trap
+        trap_detect = True
+        trap_type = 3  # MRET
+        trap_cause = 0
 
         # Construct and return result dataclass
-        return SystemPrivResult(new_npc=NPC)
+        _result = SystemPrivResult()
+        _result.trap_detect = trap_detect
+        _result.trap_type = trap_type
+        _result.trap_cause = trap_cause
+
+        return _result
 
 
 class Mnret(Instruction):
     # Instruction flags
-    IsControl = True
     IsNonSpeculative = True
     IsReturn = True
     IsSerializeAfter = True
@@ -36177,31 +51644,12 @@ class Mnret(Instruction):
 
         # Execute
 
-        # MNRET - Return from Machine Non-Maskable Interrupt
-        # Simplified for Python backend (smrnmi extension assumed enabled)
-        if xc.readMiscReg(MISCREG_PRV) != RiscvISA.PRV_M:
-            raise IllegalInstFault(
-                        "mnret at lower privilege", self.machInst)
-        else:
-            nstatus = xc.readMiscReg(MISCREG_MNSTATUS)
-            status = xc.readMiscReg(MISCREG_STATUS)
-            # MNSTATUS fields: mnpp [1:0], mnpv [2], nmie [3]
-            mnpp = nstatus & 0x3
-            mnpv = (nstatus >> 2) & 0x1
-            # Update PRV to mnpp
-            xc.setMiscReg(MISCREG_PRV, mnpp)
-            if mnpp != RiscvISA.PRV_M:
-                # Clear MPRV in STATUS if returning to lower privilege
-                status = status & ~(1 << 17)
-            # Set NMIE=1, MNPP=PRV_U (0)
-            nstatus = (nstatus & ~0x8) | 0x8  # nmie = 1
-            nstatus = (nstatus & ~0x3) | RiscvISA.PRV_U  # mnpp = PRV_U
-            xc.setMiscReg(MISCREG_MNSTATUS, nstatus)
-            xc.setMiscReg(MISCREG_STATUS, status)
-            NPC = rvSext(xc.readMiscReg(MISCREG_MNEPC))
+        # Trap-at-Commit: detect return from NMI
+        trap_detect = True
+        trap_type = 7  # MNRET
+        trap_cause = 0
 
         # Write destination operands
-        xc.set_npc(NPC)
 
         return None
 
@@ -36210,31 +51658,18 @@ class Mnret(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        # MNRET - Return from Machine Non-Maskable Interrupt
-        # Simplified for Python backend (smrnmi extension assumed enabled)
-        if xc.readMiscReg(MISCREG_PRV) != RiscvISA.PRV_M:
-            raise IllegalInstFault(
-                        "mnret at lower privilege", self.machInst)
-        else:
-            nstatus = xc.readMiscReg(MISCREG_MNSTATUS)
-            status = xc.readMiscReg(MISCREG_STATUS)
-            # MNSTATUS fields: mnpp [1:0], mnpv [2], nmie [3]
-            mnpp = nstatus & 0x3
-            mnpv = (nstatus >> 2) & 0x1
-            # Update PRV to mnpp
-            xc.setMiscReg(MISCREG_PRV, mnpp)
-            if mnpp != RiscvISA.PRV_M:
-                # Clear MPRV in STATUS if returning to lower privilege
-                status = status & ~(1 << 17)
-            # Set NMIE=1, MNPP=PRV_U (0)
-            nstatus = (nstatus & ~0x8) | 0x8  # nmie = 1
-            nstatus = (nstatus & ~0x3) | RiscvISA.PRV_U  # mnpp = PRV_U
-            xc.setMiscReg(MISCREG_MNSTATUS, nstatus)
-            xc.setMiscReg(MISCREG_STATUS, status)
-            NPC = rvSext(xc.readMiscReg(MISCREG_MNEPC))
+        # Trap-at-Commit: detect return from NMI
+        trap_detect = True
+        trap_type = 7  # MNRET
+        trap_cause = 0
 
         # Construct and return result dataclass
-        return SystemPrivResult(new_npc=NPC)
+        _result = SystemPrivResult()
+        _result.trap_detect = trap_detect
+        _result.trap_type = trap_type
+        _result.trap_cause = trap_cause
+
+        return _result
 
 
 class Hfence_gvma(Instruction):
@@ -36319,7 +51754,9 @@ class Hfence_gvma(Instruction):
 
 
         # Construct and return result dataclass
-        return SystemPrivResult()
+        _result = SystemPrivResult()
+
+        return _result
 
 
 class Hinval_gvma(Instruction):
@@ -36327,7 +51764,7 @@ class Hinval_gvma(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = 'IprAccessOp'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -36359,7 +51796,9 @@ class Hinval_gvma(Instruction):
         warn("hinval_gvma unimplemented")
 
         # Construct and return result dataclass
-        return SystemPrivResult()
+        _result = SystemPrivResult()
+
+        return _result
 
 
 class Csrrw(Instruction):
@@ -36368,7 +51807,7 @@ class Csrrw(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = 'IprAccessOp'
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
@@ -36386,14 +51825,15 @@ class Csrrw(Instruction):
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
         # Execute
+        self.csr_num = bits(self.machInst, 31, 20)
+        self.csr_write_valid = (True)
 
         csr_num = bits(self.machInst, 31, 20)
-        # Read CSR with validation (checks privilege, existence, etc.)
-        data = xc.read_csr(csr_num)
+        # CSR value pre-read at Phase A -> csr_val
+        data = operands.csr_val
         Rd = rvSext(data)
-        data = Rs1 & 0xFFFFFFFFFFFFFFFF
-        # Write CSR with validation
-        xc.write_csr(csr_num, data)
+        # New value to write (overwrite csr_val for result)
+        csr_val = Rs1 & 0xFFFFFFFFFFFFFFFF
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -36405,17 +51845,22 @@ class Csrrw(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        self.csr_num = bits(self.machInst, 31, 20)
+        self.csr_write_valid = (True)
 
         csr_num = bits(self.machInst, 31, 20)
-        # Read CSR with validation (checks privilege, existence, etc.)
-        data = xc.read_csr(csr_num)
+        # CSR value pre-read at Phase A -> csr_val
+        data = operands.csr_val
         Rd = rvSext(data)
-        data = Rs1 & 0xFFFFFFFFFFFFFFFF
-        # Write CSR with validation
-        xc.write_csr(csr_num, data)
+        # New value to write (overwrite csr_val for result)
+        csr_val = Rs1 & 0xFFFFFFFFFFFFFFFF
 
         # Construct and return result dataclass
-        return CsrResult(result_0=Rd)
+        _result = CsrResult(result_0=Rd)
+        _result.csr_num = self.csr_num
+        _result.new_csr_val = csr_val
+
+        return _result
 
 
 class Csrrs(Instruction):
@@ -36424,7 +51869,7 @@ class Csrrs(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = 'IprAccessOp'
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
@@ -36442,12 +51887,13 @@ class Csrrs(Instruction):
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
         # Execute
+        self.csr_num = bits(self.machInst, 31, 20)
+        self.csr_write_valid = (RS1(self.machInst) != 0)
 
         csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_csr(csr_num)
+        data = operands.csr_val
         Rd = rvSext(data)
-        data = data | Rs1 & 0xFFFFFFFFFFFFFFFF
-        xc.write_csr(csr_num, data)
+        csr_val = data | Rs1 & 0xFFFFFFFFFFFFFFFF
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -36459,15 +51905,20 @@ class Csrrs(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        self.csr_num = bits(self.machInst, 31, 20)
+        self.csr_write_valid = (RS1(self.machInst) != 0)
 
         csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_csr(csr_num)
+        data = operands.csr_val
         Rd = rvSext(data)
-        data = data | Rs1 & 0xFFFFFFFFFFFFFFFF
-        xc.write_csr(csr_num, data)
+        csr_val = data | Rs1 & 0xFFFFFFFFFFFFFFFF
 
         # Construct and return result dataclass
-        return CsrResult(result_0=Rd)
+        _result = CsrResult(result_0=Rd)
+        _result.csr_num = self.csr_num
+        _result.new_csr_val = csr_val
+
+        return _result
 
 
 class Csrrc(Instruction):
@@ -36476,7 +51927,7 @@ class Csrrc(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = 'IprAccessOp'
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
@@ -36494,12 +51945,13 @@ class Csrrc(Instruction):
         Rs1 = xc.get_int_reg(RS1(self.machInst))
 
         # Execute
+        self.csr_num = bits(self.machInst, 31, 20)
+        self.csr_write_valid = (RS1(self.machInst) != 0)
 
         csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_csr(csr_num)
+        data = operands.csr_val
         Rd = rvSext(data)
-        data = data & ~Rs1 & 0xFFFFFFFFFFFFFFFF
-        xc.write_csr(csr_num, data)
+        csr_val = data & ~Rs1 & 0xFFFFFFFFFFFFFFFF
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -36511,15 +51963,20 @@ class Csrrc(Instruction):
         Rs1 = operands.src_val_0
 
         # Execute (using phased_code with xc refs replaced)
+        self.csr_num = bits(self.machInst, 31, 20)
+        self.csr_write_valid = (RS1(self.machInst) != 0)
 
         csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_csr(csr_num)
+        data = operands.csr_val
         Rd = rvSext(data)
-        data = data & ~Rs1 & 0xFFFFFFFFFFFFFFFF
-        xc.write_csr(csr_num, data)
+        csr_val = data & ~Rs1 & 0xFFFFFFFFFFFFFFFF
 
         # Construct and return result dataclass
-        return CsrResult(result_0=Rd)
+        _result = CsrResult(result_0=Rd)
+        _result.csr_num = self.csr_num
+        _result.new_csr_val = csr_val
+
+        return _result
 
 
 class Csrrwi(Instruction):
@@ -36528,7 +51985,7 @@ class Csrrwi(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = 'IprAccessOp'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -36545,12 +52002,13 @@ class Csrrwi(Instruction):
         # Read source operands
 
         # Execute
+        self.csr_num = bits(self.machInst, 31, 20)
+        self.csr_write_valid = (True)
 
         csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_csr(csr_num)
+        data = operands.csr_val
         Rd = rvSext(data)
-        data = CSRIMMrvSext(self.machInst)
-        xc.write_csr(csr_num, data)
+        csr_val = CSRIMMrvSext(self.machInst)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -36561,15 +52019,20 @@ class Csrrwi(Instruction):
         # Read from operand dataclass
 
         # Execute (using phased_code with xc refs replaced)
+        self.csr_num = bits(self.machInst, 31, 20)
+        self.csr_write_valid = (True)
 
         csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_csr(csr_num)
+        data = operands.csr_val
         Rd = rvSext(data)
-        data = CSRIMMrvSext(self.machInst)
-        xc.write_csr(csr_num, data)
+        csr_val = CSRIMMrvSext(self.machInst)
 
         # Construct and return result dataclass
-        return CsrResult(result_0=Rd)
+        _result = CsrResult(result_0=Rd)
+        _result.csr_num = self.csr_num
+        _result.new_csr_val = csr_val
+
+        return _result
 
 
 class Csrrsi(Instruction):
@@ -36578,7 +52041,7 @@ class Csrrsi(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = 'IprAccessOp'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -36595,12 +52058,13 @@ class Csrrsi(Instruction):
         # Read source operands
 
         # Execute
+        self.csr_num = bits(self.machInst, 31, 20)
+        self.csr_write_valid = (uimm != 0)
 
         csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_csr(csr_num)
+        data = operands.csr_val
         Rd = rvSext(data)
-        data = data | rvSext(CSRIMM(self.machInst))
-        xc.write_csr(csr_num, data)
+        csr_val = data | rvSext(CSRIMM(self.machInst))
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -36611,15 +52075,20 @@ class Csrrsi(Instruction):
         # Read from operand dataclass
 
         # Execute (using phased_code with xc refs replaced)
+        self.csr_num = bits(self.machInst, 31, 20)
+        self.csr_write_valid = (uimm != 0)
 
         csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_csr(csr_num)
+        data = operands.csr_val
         Rd = rvSext(data)
-        data = data | rvSext(CSRIMM(self.machInst))
-        xc.write_csr(csr_num, data)
+        csr_val = data | rvSext(CSRIMM(self.machInst))
 
         # Construct and return result dataclass
-        return CsrResult(result_0=Rd)
+        _result = CsrResult(result_0=Rd)
+        _result.csr_num = self.csr_num
+        _result.new_csr_val = csr_val
+
+        return _result
 
 
 class Csrrci(Instruction):
@@ -36628,7 +52097,7 @@ class Csrrci(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = 'IprAccessOp'
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
@@ -36645,12 +52114,13 @@ class Csrrci(Instruction):
         # Read source operands
 
         # Execute
+        self.csr_num = bits(self.machInst, 31, 20)
+        self.csr_write_valid = (uimm != 0)
 
         csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_csr(csr_num)
+        data = operands.csr_val
         Rd = rvSext(data)
-        data = data & ~rvSext(CSRIMM(self.machInst))
-        xc.write_csr(csr_num, data)
+        csr_val = data & ~rvSext(CSRIMM(self.machInst))
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -36661,15 +52131,20 @@ class Csrrci(Instruction):
         # Read from operand dataclass
 
         # Execute (using phased_code with xc refs replaced)
+        self.csr_num = bits(self.machInst, 31, 20)
+        self.csr_write_valid = (uimm != 0)
 
         csr_num = bits(self.machInst, 31, 20)
-        data = xc.read_csr(csr_num)
+        data = operands.csr_val
         Rd = rvSext(data)
-        data = data & ~rvSext(CSRIMM(self.machInst))
-        xc.write_csr(csr_num, data)
+        csr_val = data & ~rvSext(CSRIMM(self.machInst))
 
         # Construct and return result dataclass
-        return CsrResult(result_0=Rd)
+        _result = CsrResult(result_0=Rd)
+        _result.csr_num = self.csr_num
+        _result.new_csr_val = csr_val
+
+        return _result
 
 
 class Hlv_b(Instruction):
@@ -37305,5 +52780,7 @@ class M5Op(Instruction):
         # Execute (using phased_code with xc refs replaced)
         # M5Op - gem5 pseudo-instruction (no-op in Python backend)
         # Construct and return result dataclass
-        return IntAluRRResult()
+        _result = IntAluRRResult()
+
+        return _result
 

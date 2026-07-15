@@ -216,6 +216,9 @@ class DispatchCL(Component):
             compatibility with gray-box tests that inject inst_dicts
             directly.
             """
+            # --- Retrieve inst object early (needed for num_srcs fallback) ---
+            _early_inst = inst_dict.get("inst")
+
             # --- Physical register sources ---
             phys_src = []
             src_key = "ri_inst_phys_src_reg" if "ri_inst_phys_src_reg" in inst_dict else "phys_src_reg"
@@ -244,14 +247,27 @@ class DispatchCL(Component):
             # phys_src_reg/phys_dest_reg with default PhysRegId() up to
             # MaxSrcRegs/MaxDestRegs (so to_dict() always serializes 4 entries).
             # The authoritative count is ri_inst_num_srcs/ri_inst_num_dests.
-            # Test-harness format omits ri_inst_num_srcs — in that case the
-            # phys_src_reg list length IS the actual count (no padding).
-            # When phys_src_reg is also absent, fall back to ready_src length.
-            num_srcs = inst_dict.get(
-                "ri_inst_num_srcs",
-                len(phys_src) if phys_src else len(ready_src),
-            )
-            num_dests = inst_dict.get("ri_inst_num_dests", len(phys_dest))
+            # Test-harness format omits ri_inst_num_srcs — in that case:
+            #   1. If phys_src_reg is present → use its length (no padding)
+            #   2. Else if pyisa inst object is available → use its numSrcRegs
+            #      (authoritative for ops like JAL with 0 srcs)
+            #   3. Else fall back to ready_src length
+            if "ri_inst_num_srcs" in inst_dict:
+                num_srcs = inst_dict["ri_inst_num_srcs"]
+            elif phys_src:
+                num_srcs = len(phys_src)
+            elif _early_inst is not None:
+                num_srcs = getattr(_early_inst, "numSrcRegs", 0)
+            else:
+                num_srcs = len(ready_src)
+            if "ri_inst_num_dests" in inst_dict:
+                num_dests = inst_dict["ri_inst_num_dests"]
+            elif phys_dest:
+                num_dests = len(phys_dest)
+            elif _early_inst is not None:
+                num_dests = getattr(_early_inst, "numDestRegs", 0)
+            else:
+                num_dests = len(phys_dest)
             # Truncate padded lists to actual counts so downstream
             # consumers (ReadOperand, WriteBack, IQ) see consistent state.
             phys_src = phys_src[:num_srcs]

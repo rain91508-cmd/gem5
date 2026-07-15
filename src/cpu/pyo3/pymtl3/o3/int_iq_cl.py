@@ -217,6 +217,10 @@ class IntIQCL(Component):
                         break
                 if best_idx < 0:
                     break
+                # Backpressure: ReadOperand's fromIQ has 1 slot. If occupied,
+                # defer issue to next cycle to prevent overwrite.
+                if not s.iq_issue.rdy():
+                    break
                 claimed[best_idx] = True
                 entry = s.state_entries[best_idx]
                 # Squash check at issue time (reads state_squash_boundary)

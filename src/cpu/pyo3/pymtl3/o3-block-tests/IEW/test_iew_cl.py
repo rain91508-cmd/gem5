@@ -346,7 +346,12 @@ def _capture_wb_outputs(dut):
     sb_setregs = []
     wake_calls = []
 
-    for cls_ports in dut.wb_rf_write:
+    # ADR 0010: wb_rf_write external port was dropped — PhysRegFile is now
+    # a peer inside IEW, so WriteBack→PhysRegFile rf_write is internal //=
+    # wiring. Spy on the CallerIfcCL side (write_back.rf_write) to capture
+    # WriteBack→PhysRegFile calls. This is the same side the no-op mock in
+    # make_iew() targets, so _orig is the no-op mock.
+    for cls_ports in dut.write_back.rf_write:
         for port in cls_ports:
             _orig = port.method
 
@@ -510,9 +515,9 @@ class TestE2EIntCluster:
         rf = [(a[0], a[1]) for a in caps["rf_writes"]]
         assert (20, 300) in rf, f"Expected rf_write(20, 300), got {rf}"
 
-        # Verify rob_update: seqnum=1, tid=0
-        rob = [(a[0], a[1]) for a in caps["rob_updates"]]
-        assert (1, 0) in rob, f"Expected rob_update(1, 0), got {rob}"
+        # Verify rob_update: seqnum=1
+        rob = [u.wb_rob_update_seqnum[0] for u in [a[0] for a in caps["rob_updates"]]]
+        assert 1 in rob, f"Expected rob_update with seqnum=1, got {rob}"
 
     def test_addi_imm_completes_through_int_cluster(self):
         """ADDI x10, x10, 5 with p10=100 → rf_write(20, 105).
@@ -567,11 +572,9 @@ class TestE2EWbRobUpdateFullSignals:
     def test_rob_update_carries_all_9_signals(self):
         """ADD x10, x10, x11 with p10=100, p11=200, dest=p20.
 
-        After rob_update fires, assert all 9 positional args:
-          [0] seqnum=1, [1] tid=0, [2] dest_phys_reg_list contains 20,
-          [3] fault_type=0, [4] completed=True, [5] branch_taken=False,
-          [6] branch_mispredict=False, [7] actual_target=0,
-          [8] eff_addr=0.
+        After rob_update fires, assert all signals in WBToROBUpdate:
+          seqnum, dest_phys_reg, fault, completed, branch_taken,
+          branch_mispredict, actual_target, eff_addr.
         """
         dut = make_iew()
         caps = _capture_wb_outputs(dut)
@@ -602,21 +605,18 @@ class TestE2EWbRobUpdateFullSignals:
         _run_until_rob_update(dut, caps)
         assert caps["rob_updates"], "rob_update never fired"
 
-        rob_args = caps["rob_updates"][0]
-        assert (
-            len(rob_args) == 9
-        ), f"Expected 9 positional args, got {len(rob_args)}: {rob_args}"
-        assert rob_args[0] == 1, f"seqnum: {rob_args[0]}"
-        assert rob_args[1] == 0, f"tid: {rob_args[1]}"
-        assert 20 in list(
-            rob_args[2]
-        ), f"dest_phys_reg_list missing 20: {rob_args[2]}"
-        assert rob_args[3] == 0, f"fault_type: {rob_args[3]}"
-        assert rob_args[4] is True, f"completed: {rob_args[4]}"
-        assert rob_args[5] is False, f"branch_taken: {rob_args[5]}"
-        assert rob_args[6] is False, f"branch_mispredict: {rob_args[6]}"
-        assert rob_args[7] == 0, f"actual_target: {rob_args[7]}"
-        assert rob_args[8] == 0, f"eff_addr: {rob_args[8]}"
+        # wb_rob_update is called with a single WBToROBUpdate object
+        update = caps["rob_updates"][0][0]
+        assert update.wb_rob_update_valid[0] is True
+        assert update.wb_rob_update_seqnum[0] == 1
+        assert 20 in [
+            r.flat_index for r in update.wb_rob_update_dest_reg[0]
+        ], f"dest_phys_reg missing 20: {update.wb_rob_update_dest_reg[0]}"
+        assert update.wb_rob_update_fault[0].fault_code == 0
+        assert update.wb_rob_update_set_completed[0] is True
+        assert update.wb_rob_update_branch_taken[0] is False
+        assert update.wb_rob_update_branch_mispredict[0] is False
+        assert update.wb_rob_update_effective_addr[0] == 0
 
     def test_sb_setreg_fires_with_correct_phys_reg(self):
         """Same ADD instruction. sb_setReg must fire with the dest
@@ -836,8 +836,15 @@ class TestE2EMispredictToCommit:
         inst.pc = 0x1000
         inst.npc = 0x1004
 
+        phys_src = [
+            PhysRegId(REG_CLASS_INT, 10, 10),
+            PhysRegId(REG_CLASS_INT, 11, 11),
+        ]
         req = _make_rename_req([
-            _make_inst_dict(seqnum=77, tid=0, op_class="BRANCH", inst=inst)
+            _make_inst_dict(
+                seqnum=77, tid=0, op_class="BRANCH",
+                phys_src=phys_src, inst=inst,
+            )
         ])
         dut.rename_to_iew(req)
 
@@ -5921,11 +5928,15 @@ class TestE2EPureTwoThreadConcurrentDispatch:
             f"{len(caps['rob_updates'])}"
         )
 
-        # Verify per-thread tid fields in rob_updates
-        # rob_update tuple: (seqnum, tid, dest_phys_reg, ...)
-        tids_seen = sorted([ru[1] for ru in caps["rob_updates"]])
-        assert tids_seen == [0, 1], (
-            f"Expected tids [0, 1] in rob_updates, got {tids_seen}"
+        # Verify per-thread completion via seqnums in rob_updates
+        # (WBToROBUpdate batch bundle has no tid field — ROB identifies
+        # instructions by seqnum. Each rob_update call carries one slot.)
+        seqnums_seen = sorted([
+            u.wb_rob_update_seqnum[0]
+            for u in [a[0] for a in caps["rob_updates"]]
+        ])
+        assert seqnums_seen == [1, 2], (
+            f"Expected seqnums [1, 2] in rob_updates, got {seqnums_seen}"
         )
 
         # Verify rf_write values

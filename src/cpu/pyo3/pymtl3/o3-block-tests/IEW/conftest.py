@@ -62,7 +62,13 @@ def make_iew(**kwargs):
     # Mock exported CallerIfcCL outputs (no-op) so sub-component
     # @update_once blocks that fire these ports don't error.
     # rf_write is a list-of-lists: rf_write[cls][w] is a CallerIfcCL.
-    for cls_ports in dut.wb_rf_write:
+    # ADR 0010: wb_rf_write external port was dropped — PhysRegFile is now
+    # a peer inside IEW, so WriteBack→PhysRegFile rf_write is internal //=
+    # wiring. Mock the CallerIfcCL side (write_back.rf_write) to no-op so
+    # tests don't need real PhysRegId objects — the IEW tests are testing
+    # the IEW pipeline, not the PhysRegFile (which has its own standalone
+    # tests). The spy in _capture_wb_outputs wraps this mock.
+    for cls_ports in dut.write_back.rf_write:
         for port in cls_ports:
             port.method = lambda *a, **kw: None
     # ADR 0010: Scoreboard now lives inside IEW (s.write_back.sb_setReg //=
