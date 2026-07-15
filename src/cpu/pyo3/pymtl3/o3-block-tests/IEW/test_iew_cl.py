@@ -4,8 +4,9 @@ Spec reference: IEW Block Spec, ADR 0025 (WriteBack pop-time squash).
 
 E2E tests drive the IEW parent exclusively through external CalleeIfcCL
 inputs (rename_to_iew, bc_iew_squash) and capture outputs via external
-CallerIfcCL outputs (wb_rf_write, wb_rob_update, wb_sb_setReg,
-wb_wake_destreg). White-box assertions on sub-block state are allowed.
+CallerIfcCL outputs (wb_rf_write, wb_rob_update, wb_wake_destreg) and
+internal CalleeIfcCL spies (scoreboard.wb_set_req per ADR 0010). White-box
+assertions on sub-block state are allowed.
 """
 
 import os
@@ -366,13 +367,17 @@ def _capture_wb_outputs(dut):
 
     dut.wb_rob_update.method = _cap_rob
 
-    _orig_sb = dut.wb_sb_setReg.method
+    # ADR 0010: wb_sb_setReg external port was dropped (Scoreboard now lives
+    # inside IEW). Spy on the CallerIfcCL side (write_back.sb_setReg.method)
+    # to capture WriteBack→Scoreboard calls. This is the same side the no-op
+    # mock in make_iew() targets, so _orig_sb is the no-op mock.
+    _orig_sb = dut.write_back.sb_setReg.method
 
     def _cap_sb(*a, **kw):
         sb_setregs.append(a)
         _orig_sb(*a, **kw)
 
-    dut.wb_sb_setReg.method = _cap_sb
+    dut.write_back.sb_setReg.method = _cap_sb
 
     # wb_wake_destreg is internal (WriteBack→IQ), not exported at IEWCL level.
     # Spy on the WriteBack sub-block's CallerIfcCL port.

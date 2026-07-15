@@ -1,6 +1,6 @@
-# ADR 0001: O3CoreCL Composition (Frontend + O3Control + IEW + Scoreboard)
+# ADR 0001: O3CoreCL Composition (Frontend + O3Control + IEW)
 
-> **Status:** Accepted
+> **Status:** Superseded in part by [ADR 0010](0010-move-scoreboard-into-iew.md) (2026-07-15)
 > **Date:** 2026-07-14
 > **Relationship:** Replaces the flat 12-component composition in the original `o3_core_cl.py`. Aligns with `pyo3_cpu_cl.py` wrapper that integrates O3CoreCL with PyO3MMUCL and PyO3PL2CacheCL.
 
@@ -10,12 +10,12 @@ The original `o3_core_cl.py` instantiated 12 flat sub-components (BAC, FTQ, Fetc
 
 ## Decision
 
-**Compose O3CoreCL from 4 sub-components: FrontendCL, O3ControlCL, IEWCL, ScoreboardCL.** Each sub-component owns its internal hierarchy and exposes a small set of CallerIfcCL outputs (aliased) and CalleeIfcCL inputs (aliased). O3CoreCL wires them together at the top level. PhysRegFile lives inside IEW (consumed by ReadOperand/WriteBack). FreeList and RenameMap live inside RenameCL. ROB lives inside O3ControlCL. Scoreboard is a top-level shared resource between Rename (unset) and WriteBack (set). Stateless beyond sub-components.
+**Compose O3CoreCL from 3 sub-components: FrontendCL, O3ControlCL, IEWCL.** Each sub-component owns its internal hierarchy and exposes a small set of CallerIfcCL outputs (aliased) and CalleeIfcCL inputs (aliased). O3CoreCL wires them together at the top level. PhysRegFile and Scoreboard both live inside IEW (consumed by ReadOperand/WriteBack). FreeList and RenameMap live inside RenameCL. ROB lives inside O3ControlCL. Scoreboard was originally a top-level shared resource (between Rename's unset/query and WriteBack's set) but per ADR 0010 (2026-07-15) was moved inside IEWCL as a peer of PhysRegFile — Rename now queries IEW's scoreboard service via `sb_unset`/`sb_set`/`sb_query` CalleeIfcCL bundle ports on IEW's boundary. Stateless beyond sub-components.
 
 ## Rationale
 
 - **Single source of truth for each block's internals**: FrontendCL already composes BAC+Fetch+Decode and exposes aliased outputs. O3ControlCL already composes Rename+Commit+ROB and wires them per spec §3. IEWCL already composes Dispatch+IQ+FUPool+LSQ+WriteBack+PhysRegFile per ADR 0007 (IEW control/datapath split). Promoting these existing compositions to top-level children eliminates the duplication.
-- **Scoreboard as top-level shared resource**: Both Rename (unsetReg) and WriteBack (setReg) write to Scoreboard. Placing Scoreboard at O3CoreCL level avoids nesting it inside either O3ControlCL or IEWCL (which would create a parent→child cross-hierarchy dependency).
+- **Scoreboard placement (revised by ADR 0010)**: Originally placed at O3CoreCL level as a shared resource between Rename (unsetReg) and WriteBack (setReg). ADR 0010 (2026-07-15) moved it inside IEWCL as a peer of PhysRegFile, treating Scoreboard as IEW's outward-facing "register-busy state" service that Rename queries via `sb_unset`/`sb_set`/`sb_query` bundle CalleeIfcCL inputs on IEW's boundary. The `wb_set_req` path (WriteBack → Scoreboard) became internal IEW wiring, and the `iew.wb_sb_setReg` external port was dropped.
 - **Stateless O3CoreCL**: All CPU state lives inside sub-components (PC in Commit, phys regs in PhysRegFile inside IEW, scoreboard bits in Scoreboard, etc.). O3CoreCL itself owns no state — it's pure wiring + aliases. This makes the top-level trivial to reason about.
 
 ## Consequences

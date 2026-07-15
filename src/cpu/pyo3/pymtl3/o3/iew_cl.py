@@ -1,17 +1,19 @@
 """IEWCL — Issue/Execute/Writeback parent (Round 8c, 2026-07-09).
 
-Composes: DispatchCL + IQCL + ReadOperand[5] + FUPoolCL + WriteBackCL + LSQParentCL.
+Composes: DispatchCL + IQCL + ReadOperand[5] + FUPoolCL + WriteBackCL +
+LSQParentCL + PhysRegFileCL + ScoreboardCL (ADR 0010).
 
 Wires the full O3 execution pipeline:
   Dispatch → IQ + LSQ
   IQ → ReadOperand[cluster] → FUPool/LSQ
   FUPool/LSQ → WriteBack → IQ (wb_wake_destreg)
+  WriteBack → Scoreboard (sb_setReg → wb_set_req, internal per ADR 0010)
 
 External ports (exported to O3_Execution):
   - rename_to_iew (from Rename → Dispatch)
   - ic_squash (from IEWControl → all blocks)
   - rf_write (WriteBack → PhysRegFile)
-  - sb_setReg (WriteBack → Scoreboard)
+  - sb_unset/sb_set/sb_query (Rename ↔ Scoreboard, ADR 0010)
   - wb_rob_update (WriteBack → ROB)
   - wb_mispredict, wb_fault (WriteBack → IEWControl)
   - wb_csr_write (WriteBack → CSR File)
@@ -37,6 +39,7 @@ from .read_operand_mem_cl import ReadOperandMemCL
 from .fu_pool_cl import FUPoolCL
 from .write_back_cl import WriteBackCL
 from .lsq_parent_cl import LSQParentCL
+from .scoreboard_cl import ScoreboardCL
 from .interfaces.iew_commit_ifc import IEWToCommitReq, IEWCommitMispredictInst
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 
@@ -136,6 +139,18 @@ class IEWCL(Component):
         s.ro_vector.rf_read //= s.phys_reg_file.read_reg_vector
         s.ro_mem.rf_read //= s.phys_reg_file.read_reg_mem
 
+        # --- ScoreboardCL (ADR 0010): peer of PhysRegFile ---
+        # IEW owns register-busy state. WriteBack is the only writer (via
+        # sb_setReg → wb_set_req, internal IEW wiring). Rename queries via
+        # 3 CalleeIfcCL bundle ports aliased to IEW's boundary (sb_unset,
+        # sb_set, sb_query). The prior wb_sb_setReg external CallerIfcCL
+        # is dropped — internal wiring replaces it.
+        s.scoreboard = ScoreboardCL()  # cl_check: allow=R30
+        s.write_back.sb_setReg //= s.scoreboard.wb_set_req
+        s.sb_unset = s.scoreboard.unset_req
+        s.sb_set = s.scoreboard.set_req
+        s.sb_query = s.scoreboard.query_req
+
         # --- ReadOperandMem → LSQ (lsq_execute_req) ---
         # IEW-1 (FIXED): STD ops now route to LSQ via G5 pattern —
         # cfg_lsq_execute_store_data=s.lsq.execute_store_data.method
@@ -214,7 +229,9 @@ class IEWCL(Component):
 
         # --- Exported CallerIfcCL ports (outputs to external blocks) ---
         s.wb_rf_write = s.write_back.rf_write
-        s.wb_sb_setReg = s.write_back.sb_setReg
+        # ADR 0010: wb_sb_setReg dropped — Scoreboard now lives inside IEW
+        # (peer of PhysRegFile), so WriteBack→Scoreboard is internal wiring
+        # (s.write_back.sb_setReg //= s.scoreboard.wb_set_req above).
         s.wb_rob_update = s.write_back.wb_rob_update
         # R28+R29 (2026-07-13 fix): the legacy wb_mispredict CallerIfcCL was
         # REMOVED from WriteBackCL. IEWCL (merged IEWControl per ADR 0020/0024)
@@ -648,4 +665,19 @@ class IEWCL(Component):
             M(s.lsq_bc_in.rdy) < U(up_aggregate_bc),
             M(s.dispatch_bc_in) < U(up_aggregate_bc),
             M(s.dispatch_bc_in.rdy) < U(up_aggregate_bc),
+        )
+
+    def line_trace(s):
+        # ADR 0010: SB segment included here because ScoreboardCL is now
+        # an IEW sub-component (peer of PhysRegFile). Use getattr fallback
+        # because not all sub-components define line_trace.
+        def _lt(comp):
+            return getattr(comp, "line_trace", lambda: "")()
+        return (
+            f"IEW[D:{_lt(s.dispatch)} "
+            f"IQ:{_lt(s.iq)} "
+            f"FU:{_lt(s.fu_pool)} "
+            f"WB:{_lt(s.write_back)} "
+            f"LSQ:{_lt(s.lsq)} "
+            f"SB:{_lt(s.scoreboard)}]"
         )

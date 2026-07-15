@@ -1,10 +1,11 @@
 """O3CoreCL — Top-level O3 CPU core (CL implementation).
 
-ADR 0001 (o3_core): Composes 4 sub-components:
+ADR 0001 (o3_core): Composes 3 sub-components (ADR 0010 moved Scoreboard
+inside IEW):
   - FrontendCL  (BAC + Fetch + Decode)
   - O3ControlCL (Rename + Commit + ROB)
-  - IEWCL       (Dispatch + IQ + FUPool + LSQ + WriteBack + PhysRegFile)
-  - ScoreboardCL (shared resource: Rename unsets, WriteBack sets)
+  - IEWCL       (Dispatch + IQ + FUPool + LSQ + WriteBack + PhysRegFile
+                 + ScoreboardCL per ADR 0010)
 
 O3CoreCL is stateless beyond what sub-components own. It is pure wiring +
 aliases. External interfaces exposed:
@@ -38,14 +39,15 @@ from .frontend_cl import FrontendCL
 from .iew_cl import IEWCL
 from .o3_control_cl import O3ControlCL
 from .params import O3Params as P
-from .scoreboard_cl import ScoreboardCL
 
 
 class O3CoreCL(Component):
-    """Top-level O3 CPU core — composes Frontend + O3Control + IEW + Scoreboard.
+    """Top-level O3 CPU core — composes Frontend + O3Control + IEW.
 
     Stateless beyond sub-components. Exposes cache, TLB/MMU, and interrupt
-    interfaces for external wiring in pyo3_cpu_cl.py.
+    interfaces for external wiring in pyo3_cpu_cl.py. ScoreboardCL lives
+    inside IEW (ADR 0010) — Rename queries IEW's scoreboard service via
+    sb_unset/sb_set/sb_query bundle ports.
     """
 
     def construct(
@@ -104,7 +106,8 @@ class O3CoreCL(Component):
             cfg_dispatch_width=cfg_dispatch_width,
         )
 
-        s.scoreboard = ScoreboardCL()
+        # ADR 0010: ScoreboardCL lives inside IEWCL (peer of PhysRegFile).
+        # No top-level ScoreboardCL instantiation.
 
         # ------------------------------------------------------------------
         # Pipeline wiring: Frontend → O3Control → IEW → O3Control
@@ -132,20 +135,20 @@ class O3CoreCL(Component):
         s.control.iew_backward_ctrl //= s.iew.backward_ctrl_in
 
         # ------------------------------------------------------------------
-        # Scoreboard wiring (ADR 0007: bundle ports)
+        # Scoreboard wiring (ADR 0007 bundle ports + ADR 0010 IEW ownership)
         # ------------------------------------------------------------------
 
-        # Rename.sb_unset → Scoreboard.unset_req
-        s.control.rename.sb_unset //= s.scoreboard.unset_req
+        # Rename.sb_unset → IEW.sb_unset (aliased to Scoreboard.unset_req)
+        s.control.rename.sb_unset //= s.iew.sb_unset
 
-        # Rename.sb_set → Scoreboard.set_req
-        s.control.rename.sb_set //= s.scoreboard.set_req
+        # Rename.sb_set → IEW.sb_set (aliased to Scoreboard.set_req)
+        s.control.rename.sb_set //= s.iew.sb_set
 
-        # Rename.sb_query → Scoreboard.query_req
-        s.control.rename.sb_query //= s.scoreboard.query_req
+        # Rename.sb_query → IEW.sb_query (aliased to Scoreboard.query_req)
+        s.control.rename.sb_query //= s.iew.sb_query
 
-        # WriteBack.sb_setReg → Scoreboard.wb_set_req
-        s.iew.wb_sb_setReg //= s.scoreboard.wb_set_req
+        # WriteBack.sb_setReg → Scoreboard.wb_set_req is now internal IEW
+        # wiring (per ADR 0010); no top-level //= needed.
 
         # ------------------------------------------------------------------
         # ROB wiring (IEW → ROB)
@@ -224,9 +227,12 @@ class O3CoreCL(Component):
         s.get_pc = s.control.commit.get_pc
 
     def line_trace(s):
+        # ADR 0010: SB segment moved into IEW's line_trace (Scoreboard is
+        # now an IEW sub-component, not an O3Core sub-component).
+        def _lt(comp):
+            return getattr(comp, "line_trace", lambda: "")()
         return (
-            f"O3Core[FE:{s.frontend.line_trace()} "
-            f"CTL:{s.control.line_trace()} "
-            f"IEW:{s.iew.line_trace()} "
-            f"SB:{s.scoreboard.line_trace()}]"
+            f"O3Core[FE:{_lt(s.frontend)} "
+            f"CTL:{_lt(s.control)} "
+            f"IEW:{_lt(s.iew)}]"
         )

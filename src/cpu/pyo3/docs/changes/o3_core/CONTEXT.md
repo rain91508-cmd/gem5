@@ -7,8 +7,8 @@ Glossary of terms sharpened during the o3_core_cl.py refactoring grilling sessio
 ### Top-level Composition
 
 **O3CoreCL**:
-The top-level O3 CPU component. Composes 4 sub-components: FrontendCL (BAC + Fetch + Decode), O3ControlCL (Rename + Commit + ROB), IEWCL (Dispatch + IQ + FUPool + LSQ + WriteBack + PhysRegFile), ScoreboardCL (shared resource). Stateless beyond what sub-components own. Exposes primarily cache, TLB/MMU, and interrupt interfaces. See ADR 0001.
-_Avoid_: "O3CoreCL owns pipeline state", "top-level PC", "top-level arch reg file"
+The top-level O3 CPU component. Composes 3 sub-components: FrontendCL (BAC + Fetch + Decode), O3ControlCL (Rename + Commit + ROB), IEWCL (Dispatch + IQ + FUPool + LSQ + WriteBack + PhysRegFile + Scoreboard). Per ADR 0010 (2026-07-15), ScoreboardCL moved inside IEWCL as a peer of PhysRegFileCL — IEW now maintains register-busy state (via WriteBack) and exposes a scoreboard service to Rename via `sb_unset`/`sb_set`/`sb_query` CalleeIfcCL bundle ports at its boundary. Stateless beyond what sub-components own. Exposes primarily cache, TLB/MMU, and interrupt interfaces. See ADR 0001, ADR 0010.
+_Avoid_: "O3CoreCL owns pipeline state", "top-level PC", "top-level arch reg file", "O3CoreCL has Scoreboard sub-component"
 
 **FrontendCL**:
 Composes BACCL (FTQ + BPredUnit), FetchCL, DecodeCL. I-Cache is NOT instantiated (Fetch goes directly to external I-Cache/memory via `icache_req`/`icache_resp`). Exposes `icache_req`/`icache_resp` (alias from Fetch), `decode_to_rename` (alias from Decode), `backward_ctrl` (CalleeIfcCL input — single BackwardCtrlBus). Derives `BACBackwardCtrlBus` internally from `BackwardCtrlBus` + Decode BPU correction; no external `bac_backward_ctrl` input. See ADR 0002, ADR 0003.
@@ -19,8 +19,8 @@ Composes RenameCL, CommitCL, ROBCL. Owns the merged backward bus construction (`
 _Avoid_: "Type=None CallerIfcCL stubs", "trace_request at top level"
 
 **IEWCL**:
-Composes DispatchCL, IQCL (5 clusters), ReadOperandCL (5 variants), FUPoolCL, WriteBackCL, PhysRegFileCL, LSQParentCL. Exposes single `backward_ctrl_in` CalleeIfcCL (takes BackwardCtrlBus) — internally decodes `bc_iew_squash`/`stalls_drain` from the bus. Single `nonSpecInstReady` CalleeIfcCL that internally fans out to IQ clusters + LSQ. See ADR 0005, ADR 0006.
-_Avoid_: "IEW per-signal CalleeIfcCL for bc_iew_squash/stalls_drain", "scheduleNonSpec separate from nonSpecInstReady"
+Composes DispatchCL, IQCL (5 clusters), ReadOperandCL (5 variants), FUPoolCL, WriteBackCL, LSQParentCL, PhysRegFileCL, and (per ADR 0010) ScoreboardCL as a peer of PhysRegFileCL. Exposes single `backward_ctrl_in` CalleeIfcCL (takes BackwardCtrlBus) — internally decodes `bc_iew_squash`/`stalls_drain` from the bus. Single `nonSpecInstReady` CalleeIfcCL that internally fans out to IQ clusters + LSQ. Per ADR 0010, exposes 3 scoreboard-service CalleeIfcCL bundle ports at its boundary (`sb_unset`/`sb_set`/`sb_query`, aliased from `scoreboard.unset_req`/`set_req`/`query_req`) for Rename to query IEW's register-busy state. The WriteBack→Scoreboard `wb_set_req` path is internal IEW wiring (`s.write_back.sb_setReg //= s.scoreboard.wb_set_req`); the prior `wb_sb_setReg` external port is dropped. See ADR 0005, ADR 0006, ADR 0010.
+_Avoid_: "IEW per-signal CalleeIfcCL for bc_iew_squash/stalls_drain", "scheduleNonSpec separate from nonSpecInstReady", "iew.wb_sb_setReg external port"
 
 ### Interface Patterns
 
@@ -33,8 +33,8 @@ The merged `BackwardCtrlBus` is built once in `O3ControlCL.up_backward_bus` and 
 _Avoid_: "per-consumer bus construction", "decode-then-fire pattern at top level"
 
 **Bundle port (Scoreboard)**:
-A CalleeIfcCL on ScoreboardCL that accepts a structured bundle (`RenameScoreboardUnsetReq` or `PhysRegId`) and internally dispatches to the per-slot `pending_unset[]`/`pending_wb_set[]` arrays. Coexists with per-slot CalleeIfcCL ports for backwards compat. See ADR 0007.
-_Avoid_: "Scoreboard per-slot-only interface", "external adapter to dispatch bundles to per-slot"
+A CalleeIfcCL on ScoreboardCL that accepts a structured bundle (`RenameScoreboardUnsetReq` or `PhysRegId`) and internally dispatches to the per-slot `pending_unset[]`/`pending_wb_set[]` arrays. Coexists with per-slot CalleeIfcCL ports for backwards compat. Per ADR 0010, 3 of the 4 bundle ports (`unset_req`, `set_req`, `query_req`) are aliased to IEW's boundary as `sb_unset`/`sb_set`/`sb_query` for Rename to call; the fourth (`wb_set_req`) is internal IEW wiring from WriteBack. See ADR 0007, ADR 0010.
+_Avoid_: "Scoreboard per-slot-only interface", "external adapter to dispatch bundles to per-slot", "iew.wb_sb_setReg external port"
 
 ### Backward Bus
 
