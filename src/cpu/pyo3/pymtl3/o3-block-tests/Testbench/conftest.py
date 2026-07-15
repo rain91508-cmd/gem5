@@ -101,21 +101,27 @@ def make_testbench(**kwargs):
     # process). This must be set after apply() because CallerIfcCL.method
     # is only available after elaboration.
     dut.core.lsq_dtlb_req.method = dut._dtlb_req_method
+    dut.core.lsq_dtlb_req.rdy.method = lambda: True
 
     # Wire I-Cache fetch responder: replace icache_req CallerIfcCL method
     # with the testbench's _icache_req_method (buffers requests for
     # up_icache_resp to process).
     dut.core.icache_req.method = dut._icache_req_method
+    dut.core.icache_req.rdy.method = lambda: True
 
     # Wire D-Cache load/store responders: replace the CallerIfcCL methods
     # with the testbench's handler methods (buffer requests for the
     # @update_once response blocks to process).
     dut.core.lsq_dcache_load_pa_req.method = dut._dcache_load_pa_req_method
+    dut.core.lsq_dcache_load_pa_req.rdy.method = lambda: True
     dut.core.lsq_dcache_store_pa_req.method = dut._dcache_store_pa_req_method
+    dut.core.lsq_dcache_store_pa_req.rdy.method = lambda: True
 
     # Wire VA probe coordinator: replace the 2 CallerIfcCL methods with
     # the testbench's handler methods (buffer for the fixed 2-cycle pipeline).
     dut.core.lsq_dcache_va_probe_req.method = dut._va_probe_req_method
+    dut.core.lsq_dcache_va_probe_req.rdy.method = lambda: True
     dut.core.lsq_dcache_va_probe_pa.method = dut._va_probe_pa_method
+    dut.core.lsq_dcache_va_probe_pa.rdy.method = lambda: True
 
     return dut

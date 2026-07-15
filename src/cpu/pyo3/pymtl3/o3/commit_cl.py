@@ -446,7 +446,11 @@ class CommitCL(Component):
             s._next_drain_pending = s._state_drain_pending
             s._next_drain_imminent = s._state_drain_imminent
 
-            # Clear backward bus outputs
+            # Clear backward bus outputs to safe defaults.
+            # After reset, the ROB is empty: all entries are free, and
+            # the pipeline is ready to accept instructions.  Defaulting
+            # free_rob_entries=0 (full) and rob_empty=False (not empty)
+            # would cause Rename to block immediately — a deadlock.
             for tid in range(s._cfg_max_threads):
                 s._next_bc_squash[tid] = False
                 s._next_bc_commit_pc[tid] = 0
@@ -461,8 +465,9 @@ class CommitCL(Component):
                 s._next_bc_rename_commit_seqnum[tid] = 0
                 s._next_bc_rename_squash_seqnum[tid] = 0
                 s._next_bc_rename_rob_squashing[tid] = False
-                s._next_bc_free_rob_entries[tid] = 0
-                s._next_bc_rob_empty[tid] = False
+                # Safe defaults: ROB is empty after reset, all entries free.
+                s._next_bc_free_rob_entries[tid] = s._cfg_rob_size
+                s._next_bc_rob_empty[tid] = True
                 s._next_bc_used_rob[tid] = False
                 s._next_bc_iew_squash[tid] = False
                 s._next_bc_iew_rob_squashing[tid] = False

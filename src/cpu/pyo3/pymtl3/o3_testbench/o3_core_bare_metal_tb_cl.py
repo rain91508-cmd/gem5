@@ -430,12 +430,86 @@ class O3CoreBareMetalTbCL(Component):
         Spec reference: ADR 0012 §Initial PC (white-box hack).
 
         After sim_reset(), set commit._state_pc[0], commit._next_pc[0],
-        and BAC._next_bacPC[0] to elf_entry. This couples the testbench
-        to O3Core's internal structure - future O3 refactors may break this.
+        BAC._next_bacPC[0], and PerThreadFetch._next_pc[0] to elf_entry.
+        Without the Fetch PC init, Fetch starts at PC=0x0 and fetches
+        from unloaded memory → I-Cache fault → TrapPending → deadlock.
+        This couples the testbench to O3Core's internal structure — future
+        O3 refactors may break this.
         """
         s.core.control.commit._state_pc[0] = s.elf_entry
         s.core.control.commit._next_pc[0] = s.elf_entry
         s.core.frontend.bac._next_bacPC[0] = s.elf_entry
+        # PerThreadFetch starts at PC=0x0 after reset.  Sync it to
+        # elf_entry so the first fetch hits loaded memory.
+        s.core.frontend.fetch._cfg_per_thread[0]._next_pc = s.elf_entry
+
+    def wire_handlers(s):
+        """Wire testbench handlers to O3CoreCL's external CallerIfcCL ports.
+
+        Must be called after apply() + sim_reset() because CallerIfcCL.method
+        is only available after elaboration. Also mocks trap/fault/invalidation
+        CalleeIfcCL inputs (no-op for bare-metal, single-hart, no coherence).
+
+        NOTE: For CallerIfcCL ports, we must set BOTH .method AND .rdy.method.
+        The .method handles the request, and .rdy.method must return True
+        (always ready) for the O3 pipeline's rdy() checks to pass.
+        """
+        s.core.cpu_trap.method = lambda *a, **kw: None
+        s.core.wb_fault.method = lambda *a, **kw: None
+        s.core.tlbi_inv.method = lambda *a, **kw: None
+        s.core.snoop_inv.method = lambda *a, **kw: None
+        # CallerIfcCL ports: set both method and rdy.method
+        s.core.lsq_dtlb_req.method = s._dtlb_req_method
+        s.core.lsq_dtlb_req.rdy.method = lambda: True
+        s.core.icache_req.method = s._icache_req_method
+        s.core.icache_req.rdy.method = lambda: True
+        s.core.lsq_dcache_load_pa_req.method = s._dcache_load_pa_req_method
+        s.core.lsq_dcache_load_pa_req.rdy.method = lambda: True
+        s.core.lsq_dcache_store_pa_req.method = s._dcache_store_pa_req_method
+        s.core.lsq_dcache_store_pa_req.rdy.method = lambda: True
+        s.core.lsq_dcache_va_probe_req.method = s._va_probe_req_method
+        s.core.lsq_dcache_va_probe_req.rdy.method = lambda: True
+        s.core.lsq_dcache_va_probe_pa.method = s._va_probe_pa_method
+        s.core.lsq_dcache_va_probe_pa.rdy.method = lambda: True
+
+        # Clear stale pending backward bus from sim_reset().
+        # sim_reset() fires @update_once blocks which deliver a backward bus
+        # to Fetch, but Fetch's @update_ff reset clears the pending buffer
+        # BEFORE @update_once fires — so the bus gets stuck.  Clearing it
+        # here ensures the first sim_tick() can deliver a fresh backward bus.
+        s.core.frontend.fetch._pending_bc = None
+        s.core.frontend.fetch._pending_bc_valid = False
 
     def line_trace(s):
         return f"TB[halted={s.halted} exit={s.exit_code}]"
+
+
+def run_elf(elf_path, exit_addr=0x80001000, max_cycles=1_000_000,
+            mem_latency=0, tlb_latency=0, max_threads=1, **kwargs):
+    """Run a RISC-V ELF on O3CoreCL bare-metal testbench.
+
+    Spec reference: ADR 0012 (refined) §Test API.
+
+    Returns: exit code from magic store (0 = pass, non-zero = fail).
+    Raises: TimeoutError if max_cycles exceeded.
+    """
+    from pymtl3 import DefaultPassGroup
+
+    dut = O3CoreBareMetalTbCL(
+        exit_addr=exit_addr,
+        max_threads=max_threads,
+        mem_latency=mem_latency,
+        tlb_latency=tlb_latency,
+        max_cycles=max_cycles,
+        **kwargs,
+    )
+    dut.apply(DefaultPassGroup())
+    dut.sim_reset()
+    dut.wire_handlers()
+    dut.load_elf(elf_path)
+    dut.init_pc()
+    for cycle in range(max_cycles):
+        if dut.halted:
+            return dut.exit_code
+        dut.sim_tick()
+    raise TimeoutError(f"ELF {elf_path} did not halt within {max_cycles} cycles")

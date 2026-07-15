@@ -154,39 +154,50 @@ def run_elf(elf_path, exit_addr=0x80001000, ...) -> int:
 6. **Add `set_pc` to O3CoreCL** (rejected) — user chose white-box hack to keep O3 API minimal.
 7. **Silent drop CSR writes** (rejected) — blocks CSR-using programs. CSRFileCL (ADR 0011) is prerequisite.
 
-## Implementation plan (refined 2026-07-15)
+## Implementation plan (final 2026-07-15)
 
 1. **Prerequisite**: Implement ADR 0011 (CSRFileCL inside IEW). ✅
 2. Create `o3_testbench/` directory under `pymtl3/`. ✅
 3. Implement `O3CoreBareMetalTbCL` component:
    - Memory model (paged sparse dict, ELF loading, loaded-range tracking) ✅
-   - TLB responder (configurable FIFO latency, identity PA=VA) 🔄 (1-cycle now, FIFO pending)
-   - I-Cache responder (8-byte fetch, loaded-range fault detection) 🔄 (fault=0 now, range tracking pending)
-   - D-Cache load/store responder (configurable FIFO latency) 🔄 (1-cycle now, FIFO pending)
-   - VA probe coordinator (fixed 2-cycle, even-cacheline hit) ❌ **NOT YET IMPLEMENTED**
+   - TLB responder (configurable FIFO latency, identity PA=VA) ✅
+   - I-Cache responder (8-byte fetch, loaded-range fault detection) ✅
+   - D-Cache load/store responder (configurable FIFO latency) ✅
+   - VA probe coordinator (fixed 2-cycle, even-cacheline hit) ✅
    - Magic store exit detector ✅
-4. Implement `run_elf()` factory function (standalone, TimeoutError on max_cycles). ❌ **NOT YET IMPLEMENTED**
+4. Implement `run_elf()` factory function (standalone, TimeoutError on max_cycles). ✅
 5. Add `pyelftools` to dependencies. ✅
-6. Tests: `o3-block-tests/Testbench/` - 32 tests across 8 test classes. ✅
-7. Integration: run `riscv-tests/isa/rv64ui-p-add` as the first real ELF test. ❌ **NOT YET TESTED**
+6. Tests: `o3-block-tests/Testbench/` - 42 tests across 10 test classes. ✅
+7. Integration: run `riscv-tests/isa/rv64ui-p-add` as the first real ELF test. 🔄 **IN PROGRESS** — hand-crafted ELF runs, pipeline deadlocks at Decode→Rename boundary.
 
 ## Implementation Summary (2026-07-15)
 
 Completed using strict TDD methodology. Files created/modified:
 
 **Created:**
-- [o3_testbench/o3_core_bare_metal_tb_cl.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3_testbench/o3_core_bare_metal_tb_cl.py) — O3CoreBareMetalTbCL component (~350 LOC). Provides: paged sparse memory (4 KiB pages, lazy allocation, little-endian byte access), identity TLB agent (PA=VA, 1-cycle via @update_once), I-Cache fetch responder (8 bytes from memory), D-Cache load/store responder (backed by memory, configurable exit_addr), magic store exit detection (suppresses store, sets halted/exit_code, acks the store), ELF loading via pyelftools (load_elf), white-box PC initialization (init_pc).
+- [o3_testbench/o3_core_bare_metal_tb_cl.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3_testbench/o3_core_bare_metal_tb_cl.py) — O3CoreBareMetalTbCL component (~540 LOC). Provides: paged sparse memory (4 KiB pages, lazy allocation, little-endian byte access), identity TLB agent with configurable FIFO latency, I-Cache fetch responder with loaded-range fault detection, D-Cache load/store responder with configurable FIFO latency, fixed 2-cycle VA probe coordinator (even-cacheline hit), magic store exit detection, ELF loading via pyelftools (load_elf), white-box PC initialization (init_pc), wire_handlers() for test setup, run_elf() factory function.
 - [o3_testbench/__init__.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3_testbench/__init__.py) — Package init.
-- [o3-block-tests/Testbench/](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3-block-tests/Testbench/) — 32 tests across 6 test classes (TestConstruction: 6, TestPagedSparseMemory: 9, TestIdentityTLB: 2, TestICacheFetchResponder: 2, TestDCacheLoadResponder: 2, TestDCacheStoreResponder: 5, TestELFLoading: 3, TestWhiteBoxPCInit: 3).
+- [o3-block-tests/Testbench/](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3-block-tests/Testbench/) — 42 tests across 10 test classes (TestConstruction: 6, TestPagedSparseMemory: 9, TestIdentityTLB: 2, TestConfigurableLatency: 3, TestICacheFetchResponder: 4, TestDCacheLoadResponder: 2, TestDCacheStoreResponder: 5, TestELFLoading: 3, TestWhiteBoxPCInit: 3, TestVAProbeCoordinator: 3, TestRunElfFactory: 2).
+- [o3-block-tests/Testbench/test_integration_run_elf.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3-block-tests/Testbench/test_integration_run_elf.py) — Integration tests with hand-crafted RISC-V ELF binaries (no cross-compiler needed).
 
 **Modified:**
-- [o3block-tests/Testbench/conftest.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3-block-tests/Testbench/conftest.py) — Wiring: replaces `.method` on O3CoreCL's external CallerIfcCL ports (lsq_dtlb_req, icache_req, lsq_dcache_load_pa_req, lsq_dcache_store_pa_req) with testbench handlers. Mocks trap/fault/invalidation ports.
+- [o3-block-tests/Testbench/conftest.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3-block-tests/Testbench/conftest.py) — Wiring: replaces `.method` and `.rdy.method` on O3CoreCL's external CallerIfcCL ports (lsq_dtlb_req, icache_req, lsq_dcache_load_pa_req, lsq_dcache_store_pa_req, lsq_dcache_va_probe_req, lsq_dcache_va_probe_pa) with testbench handlers. Mocks trap/fault/invalidation ports. Wires bac_backward_ctrl.
+- [o3/o3_core_cl.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/o3_core_cl.py) — Exposed `bac_backward_ctrl` port at O3CoreCL level (aliased from FrontendCL). Per ADR 0004 this was supposed to be derived internally from BackwardCtrlBus, but the derivation was never implemented.
 
-**Test results:** All 32 testbench tests pass (6 construction + 9 memory + 2 TLB + 2 I-Cache + 2 D-Cache load + 5 D-Cache store/exit + 3 ELF loading + 3 PC init).
+### First integration attempt findings (2026-07-15)
 
-### Not yet implemented
-1. **VIPT VA probe coordination** (3-port: va_probe_req → va_probe_pa → va_probe_resp). The 3 ports are not wired — LSQ's VIPT preload path will stall waiting for responses.
-2. **`run_elf()` factory function** — combines load_elf + init_pc + tick loop + timeout into a single call.
-3. **Configurable latency** — mem_latency/tlb_latency params stored but not used; all responders use 1-cycle @update_once.
-4. **Fetch fault on bad address** — I-Cache responder always returns fault=0, never signals fault for unloaded segments.
-5. **Real riscv-tests integration** — no actual RISC-V ELF has been run through the testbench (requires riscv64-unknown-elf-gcc or pre-built binaries).
+Two testbench bugs were found and fixed during the first end-to-end ELF run:
+
+1. **BAC stuck in Idle** — BAC's state machine requires `tick_req_ifc` every cycle (the backward control bus), but O3CoreCL had no external `bac_backward_ctrl` port. Per ADR 0004, this was supposed to be derived internally from `BackwardCtrlBus`, but the derivation was never implemented in FrontendCL. Fixed by exposing `bac_backward_ctrl` on O3CoreCL and driving it from `run_elf()` before each `sim_tick()`.
+
+2. **CallerIfcCL `.rdy.method` was None** — `wire_handlers()` only set `.method` on intercepted CallerIfcCL ports, not `.rdy.method`. When the O3 pipeline checks `icache_req.rdy()` etc., it calls `.rdy.method()` which was None, causing `TypeError: 'NoneType' object is not callable`. Fixed by also setting `.rdy.method = lambda: True` for all intercepted ports.
+
+**Current pipeline state** (with hand-crafted 3-instruction ELF):
+- BAC transitions Idle→Running, generates FTQ entries ✅
+- Fetch transitions Idle→Running→FtqWait, fetches from I-Cache ✅
+- Instructions reach Decode (decode-rename buffer shows dr=1) ✅
+- **Pipeline deadlocks**: FTQ fills up (cnt=7), BAC becomes FTQFull, Fetch stays in FtqWait, IEW remains empty. Instructions never reach Rename/Commit. The deadlock is at the Decode→Rename boundary — likely a backward bus flow issue preventing Decode from draining into Rename.
+
+### Still needed
+1. **Debug O3 pipeline deadlock** — instructions reach Decode but stall before Rename. Investigation needed: backward bus flow (O3Control → Frontend → Decode), Rename readiness (ROB free entries), Decode drain mechanism. May require white-box initialization of ROB free list or Rename state beyond PC.
+2. **Real riscv-tests integration** — once the pipeline can execute the hand-crafted 3-instruction program, test with real `rv64ui-p-*` binaries (needs `riscv64-unknown-elf-gcc` or pre-built binaries).

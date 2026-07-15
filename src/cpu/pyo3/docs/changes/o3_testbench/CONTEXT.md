@@ -3,8 +3,11 @@
 ## Glossary
 
 **O3CoreCL Bare-Metal Testbench (TbCL)**:
-A PyMTL3 Component wrapping O3CoreCL that provides: (1) identity TLB (PA=VA) with configurable latency, (2) paged sparse memory pre-loaded from a RISC-V ELF, (3) I-Cache fetch responder with loaded-range fault detection, (4) D-Cache load/store responder, (5) magic-store exit detection at a configurable MMIO address, (6) fixed-latency VIPT VA probe coordination. The testbench is the first real consumer of O3CoreCL's new external interface ports.
+A PyMTL3 Component wrapping O3CoreCL that provides: (1) identity TLB (PA=VA) with configurable FIFO latency, (2) paged sparse memory pre-loaded from a RISC-V ELF, (3) I-Cache fetch responder with loaded-range fault detection, (4) D-Cache load/store responder with configurable FIFO latency, (5) magic-store exit detection at a configurable MMIO address, (6) fixed 2-cycle VIPT VA probe coordination (even-cacheline hit). All ADR 0011 (CSRFileCL) and ADR 0012 (testbench) features are **implemented and tested** except real riscv-tests integration (requires riscv64-unknown-elf-gcc build). The testbench is the first real consumer of O3CoreCL's new external interface ports.
 _Avoid_: "gem5 wrapper", "PyO3CPUCL" (that wrapper is stale, uses old interface names), "agent" (vague - use TbCL).
+
+**wire_handlers()**:
+A method on O3CoreBareMetalTbCL that wires all testbench handler methods to O3CoreCL's external CallerIfcCL ports after `apply()` + `sim_reset()` (CallerIfcCL.method is only available after elaboration). Replaces the manual wiring in conftest.py. Called by `run_elf()` automatically.
 
 **Magic store exit**:
 Testbench termination mechanism. The RISC-V program writes its exit code to a fixed MMIO address (default 0x80001000) via a normal store instruction. The testbench intercepts the store via `lsq_dcache_store_pa_req` - if `phys_addr == EXIT_ADDR`, the store is suppressed (not written to memory), the store data is captured as the exit code, and the testbench sets `halted = True`. Convention matches QEMU/Renode bare-metal test harnesses.

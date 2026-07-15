@@ -1,3 +1,6 @@
 [submodule "pymtl3_submodule"]
 	path = pymtl3_submodule
 	url = git@github.com:rain91508-cmd/pymtl3.git
+[submodule "src/cpu/pyo3/riscv-tests"]
+	path = src/cpu/pyo3/riscv-tests
+	url = https://github.com/riscv-software-src/riscv-tests

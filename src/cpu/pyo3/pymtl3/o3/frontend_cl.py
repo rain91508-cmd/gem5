@@ -186,20 +186,31 @@ class FrontendCL(Component):
         # External CalleeIfcCL — incoming interfaces
         # ------------------------------------------------------------------
 
-        # Backward control bus — multicast to Fetch and Decode via CallerIfcCL.
+        # Backward control bus — multicast to Fetch, Decode, and BAC.
+        # Per ADR 0004: BACBackwardCtrlBus is derived internally from
+        # BackwardCtrlBus + Decode BPU correction.  No separate external
+        # bac_backward_ctrl input is needed.
+        #
         # Forwarding happens inside the CalleeIfcCL method body (Layer 1),
         # not in @update_once, to avoid creating a combinational scheduling
         # cycle with Fetch/Decode up_dispatch blocks.
         def _backward_ctrl_method(req):
-            """Receive BackwardCtrlBus.  Forward to Fetch and Decode."""
+            """Receive BackwardCtrlBus.  Forward to Fetch, Decode, and BAC."""
             if req is None:
                 return
             if s.call_fetch_bc.rdy():
                 s.call_fetch_bc(req)
             if s.call_decode_bc.rdy():
                 s.call_decode_bc(req)
+            # ADR 0004: derive BACBackwardCtrlBus from BackwardCtrlBus
+            # and forward to BAC via call_bac_bc.
+            _forward_bac_bc_from_backward_bus(req)
 
         def _backward_ctrl_rdy():
+            # BAC readiness is NOT gated here — the backward bus must always
+            # reach Fetch and Decode.  BAC derivation is best-effort: if BAC
+            # is not ready, the BAC tick is simply dropped for this cycle
+            # (BAC internally buffers via _pending_tick_req).
             return s.call_fetch_bc.rdy() and s.call_decode_bc.rdy()
 
         s.backward_ctrl = CalleeIfcCL(
@@ -258,6 +269,55 @@ class FrontendCL(Component):
         s.bac_backward_ctrl = CalleeIfcCL(
             method=_bac_backward_ctrl_method, rdy=_bac_backward_ctrl_rdy
         )
+
+        # ------------------------------------------------------------------
+        # ADR 0004: Derive BACBackwardCtrlBus from BackwardCtrlBus.
+        # Maps BackwardCtrlBus fields to BACBackwardCtrlBus fields, then
+        # merges any pending Decode BPU correction before forwarding to BAC.
+        # This replaces the separate external bac_backward_ctrl input.
+        # ------------------------------------------------------------------
+        def _forward_bac_bc_from_backward_bus(bc):
+            """Derive BACBackwardCtrlBus from BackwardCtrlBus.
+
+            Per ADR 0004, BackwardCtrlBus carries bc_bb_idx which BAC needs.
+            The Decode BPU correction is merged here (same as the old
+            _bac_backward_ctrl_method pattern).
+            """
+            from o3.interfaces.bac_ctrl_ifc import BACBackwardCtrlBus
+
+            bac_bus = BACBackwardCtrlBus()
+            # Map per-thread fields from BackwardCtrlBus to BACBackwardCtrlBus
+            for tid in range(s._cfg_max_threads):
+                bac_bus.bc_commit_squash[tid] = (
+                    bc.commit_info[tid].squash
+                )
+                bac_bus.commit_info[tid] = bc.commit_info[tid]
+                bac_bus.bc_bb_idx[tid] = bc.bc_bb_idx[tid]
+                bac_bus.bc_commit_bb_idx[tid] = bc.bc_commit_bb_idx[tid]
+                bac_bus.bc_drain_stall[tid] = bc.stalls_drain[tid]
+                # bc_committed_pc: BackwardCtrlBus doesn't carry this
+                # explicitly, but commit_info.pc serves the same role.
+                bac_bus.bc_committed_pc[tid] = bc.commit_info[tid].pc
+
+            # Merge pending Decode BPU correction (same as old pattern)
+            if (s._pending_decode_bpu_correction_valid
+                    and s._pending_decode_bpu_correction is not None):
+                corr = s._pending_decode_bpu_correction
+                s._pending_decode_bpu_correction = None
+                s._pending_decode_bpu_correction_valid = False
+                bac_bus.dec_bpu_squash = corr.dec_bpu_squash
+                bac_bus.dec_bpu_tid = corr.dec_bpu_tid
+                bac_bus.dec_bpu_next_pc = corr.dec_bpu_next_pc
+                bac_bus.dec_bpu_branch_mispredict = corr.dec_bpu_branch_mispredict
+                bac_bus.dec_bpu_branch_taken = corr.dec_bpu_branch_taken
+                bac_bus.dec_bpu_bb_idx = corr.dec_bpu_bb_idx
+                bac_bus.dec_bpu_btb_miss = corr.dec_bpu_btb_miss
+
+            # Best-effort: skip if BAC isn't ready (it will catch up next cycle
+            # via the next backward bus).  Fetch and Decode must NOT be gated
+            # by BAC readiness.
+            if s.call_bac_bc.rdy():
+                s.call_bac_bc(bac_bus)
 
         # ------------------------------------------------------------------
         # External outgoing interface — ADR 0002 alias pattern.
