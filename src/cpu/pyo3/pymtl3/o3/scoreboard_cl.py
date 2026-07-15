@@ -35,16 +35,24 @@ if _pymtl3_dir not in sys.path:
 
 from pymtl3 import (
     CalleeIfcCL,
+    CallerIfcCL,
     Component,
     M,
     U,
     update_ff,
+    update_once,
 )
 
 from .interfaces.rename_scoreboard_ifc import (
     SBQueryResp,
     SBSetSquashReq,
     SBUnsetReq,
+)
+from .interfaces.rename_scoreboard_vec_ifc import (
+    RenameScoreboardQueryReq,
+    RenameScoreboardQueryResp,
+    RenameScoreboardSetReq,
+    RenameScoreboardUnsetReq,
 )
 from .interfaces.types import (
     REG_CLASS_MISC,
@@ -380,6 +388,163 @@ class ScoreboardCL(Component):
                         rdy=_setRegSquash_rdy,
                     ),
                 )
+
+        # -------------------------------------------------------------------
+        # Layer 1 (bundle): ADR 0007 — Bundle-level CalleeIfcCL ports.
+        # These accept the vectorized dataclasses from RenameCL
+        # (sb_unset / sb_set / sb_query) and the single PhysRegId from
+        # WriteBackCL (sb_setReg). Internally dispatch to the same
+        # pending_unset / pending_sq_set / pending_wb_set arrays as the
+        # per-slot ports. Per-slot ports remain for backwards compat.
+        # -------------------------------------------------------------------
+
+        # --- unset_req: bundle from Rename.sb_unset (RenameScoreboardUnsetReq)
+        # Iterates sb_unset_valid[] + sb_unset_phys_reg[] and writes to
+        # pending_unset[i * MaxDestRegs + d]. Short-circuits serializing regs.
+        def _unset_req_method(req):
+            for i in range(cfg_max_rename_width):
+                for d in range(cfg_max_dest_regs):
+                    slot = i * cfg_max_dest_regs + d
+                    if req.sb_unset_valid[slot]:
+                        phys = req.sb_unset_phys_reg[slot]
+                        idx = phys.flat_index
+                        if s.cfg_is_always_ready[idx]:
+                            continue  # short-circuit serializing register
+                        buf = s.pending_unset[slot]
+                        buf.valid = True
+                        buf.phys_reg = phys
+
+        def _unset_req_rdy():
+            # Bundle port always ready — pending_unset capacity matches bundle
+            # size, and @update_ff clears pending at end of cycle.
+            return True
+
+        s.unset_req = CalleeIfcCL(
+            method=_unset_req_method, rdy=_unset_req_rdy,
+        )
+
+        # --- set_req: bundle from Rename.sb_set (RenameScoreboardSetReq)
+        # Squash-walk set: marks squashed destination regs ready.
+        # Iterates sq_sb_set_valid[] + sq_sb_set_phys_reg[] and writes to
+        # pending_sq_set[s * MaxDestRegs + d]. Short-circuits serializing regs.
+        def _set_req_method(req):
+            for sq in range(cfg_squash_width):
+                for d in range(cfg_max_dest_regs):
+                    slot = sq * cfg_max_dest_regs + d
+                    if req.sq_sb_set_valid[slot]:
+                        phys = req.sq_sb_set_phys_reg[slot]
+                        idx = phys.flat_index
+                        if s.cfg_is_always_ready[idx]:
+                            continue
+                        buf = s.pending_sq_set[slot]
+                        buf.valid = True
+                        buf.phys_reg = phys
+
+        def _set_req_rdy():
+            return True
+
+        s.set_req = CalleeIfcCL(
+            method=_set_req_method, rdy=_set_req_rdy,
+        )
+
+        # --- query_req: bundle from Rename.sb_query (RenameScoreboardQueryReq)
+        # Returns RenameScoreboardQueryResp. Iterates sb_query_valid[] +
+        # sb_query_phys_reg[] and computes per-slot readiness using the same
+        # logic as getReg_<i>_<s>: (state | sq_bypass) & ~unset_bypass.
+        def _query_req_method(req):
+            resp = RenameScoreboardQueryResp()
+            for i in range(cfg_max_rename_width):
+                for src in range(cfg_max_src_regs):
+                    slot = i * cfg_max_src_regs + src
+                    if not req.sb_query_valid[slot]:
+                        resp.sb_query_ready[slot] = False
+                        continue
+                    phys = req.sb_query_phys_reg[slot]
+                    idx = phys.flat_index
+                    # Spec §2.3 short-circuit
+                    if s.cfg_is_always_ready[idx]:
+                        resp.sb_query_ready[slot] = True
+                        continue
+                    # Spec §3.4: sq_bypass = OR over pending_sq_set
+                    sq_bypass = 0
+                    for j in range(s.cfg_pending_sq_set_size):
+                        if (
+                            s.pending_sq_set[j].valid
+                            and s.pending_sq_set[j].phys_reg.flat_index == idx
+                        ):
+                            sq_bypass = 1
+                            break
+                    # Spec §3.4, §4.4: unset_bypass = OR over pending_unset
+                    unset_bypass = 0
+                    for j in range(s.cfg_pending_unset_size):
+                        if (
+                            s.pending_unset[j].valid
+                            and s.pending_unset[j].phys_reg.flat_index == idx
+                        ):
+                            unset_bypass = 1
+                            break
+                    ready = (s.state_reg_scoreboard[idx] | sq_bypass) & ~unset_bypass
+                    resp.sb_query_ready[slot] = bool(ready)
+            return resp
+
+        def _query_req_rdy():
+            return True
+
+        s.query_req = CalleeIfcCL(
+            method=_query_req_method, rdy=_query_req_rdy,
+        )
+
+        # --- wb_set_req: single PhysRegId from WriteBack.sb_setReg
+        # Routes to the first free slot in pending_wb_set[]. Short-circuits
+        # serializing regs. With WritebackWidth * MaxDestRegs slots and
+        # WritebackWidth writes per cycle, capacity is sufficient.
+        def _wb_set_req_method(phys_reg):
+            idx = phys_reg.flat_index
+            if s.cfg_is_always_ready[idx]:
+                return  # short-circuit serializing register
+            for j in range(s.cfg_pending_wb_set_size):
+                if not s.pending_wb_set[j].valid:
+                    buf = s.pending_wb_set[j]
+                    buf.valid = True
+                    buf.phys_reg = phys_reg
+                    return
+            # No free slot — overflow. This shouldn't happen if WritebackWidth
+            # * MaxDestRegs >= max concurrent writebacks per cycle.
+
+        def _wb_set_req_rdy():
+            # True when at least one pending_wb_set slot is free.
+            for j in range(s.cfg_pending_wb_set_size):
+                if not s.pending_wb_set[j].valid:
+                    return True
+            return False
+
+        s.wb_set_req = CalleeIfcCL(
+            method=_wb_set_req_method, rdy=_wb_set_req_rdy,
+        )
+
+        # --- Constraints for bundle ports (mirror per-slot constraints) ---
+        # M(unset_req) < M(getReg_*) — intra-group RAW bypass visibility
+        # M(set_req) < M(getReg_*) — squash bypass visibility
+        # M(wb_set_req) < M(getReg_*) — no constraint needed (wb doesn't bypass)
+        bundle_constraints = []
+        for gi in range(cfg_max_rename_width):
+            for gs in range(cfg_max_src_regs):
+                get_port = getattr(s, f"getReg_{gi}_{gs}")
+                bundle_constraints.append(M(s.unset_req) < M(get_port))
+                bundle_constraints.append(M(s.unset_req.rdy) < M(get_port))
+                bundle_constraints.append(M(s.set_req) < M(get_port))
+                bundle_constraints.append(M(s.set_req.rdy) < M(get_port))
+        # query_req must run AFTER unset_req and set_req (so it sees their
+        # pending writes for bypass). Spec §3.4, §4.4.
+        for gi in range(cfg_max_rename_width):
+            for gs in range(cfg_max_src_regs):
+                get_port = getattr(s, f"getReg_{gi}_{gs}")
+                bundle_constraints.append(M(s.unset_req) < M(s.query_req))
+                bundle_constraints.append(M(s.set_req) < M(s.query_req))
+                bundle_constraints.append(M(s.query_req) < M(get_port))
+                bundle_constraints.append(M(s.query_req.rdy) < M(get_port))
+        if bundle_constraints:
+            s.add_constraints(*bundle_constraints)
 
         # -------------------------------------------------------------------
         # Constraints (Spec §4.4)

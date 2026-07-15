@@ -97,3 +97,41 @@ def make_iew(**kwargs):
     # lsq_execute_resp is internal (LSQ //= WriteBack) - do NOT mock.
 
     return dut
+
+
+# ---------------------------------------------------------------------------
+# ADR 0005/0006: Helpers for driving the new single backward_ctrl_in bus
+# input on IEWCL. These replace the prior per-signal CalleeIfcCL inputs
+# (bc_iew_squash, stalls_drain, scheduleNonSpec).
+# ---------------------------------------------------------------------------
+
+def drive_bc_iew_squash(dut, tid, seqnum):
+    """Drive a squash via the new backward_ctrl_in bus input.
+
+    Replaces the prior dut.bc_iew_squash(tid, seqnum) call. Builds a
+    BackwardCtrlBus with bc_iew_squash[tid]=True and
+    bc_rename_squash_seqnum[tid]=seqnum, then fires backward_ctrl_in.
+    """
+    from o3.interfaces.backward_ctrl_ifc import BackwardCtrlBus
+    bus = BackwardCtrlBus()
+    nt = dut.cfg_max_threads
+    bus.bc_iew_squash = [False] * nt
+    bus.bc_iew_squash[tid] = True
+    bus.bc_rename_squash_seqnum = [0] * nt
+    bus.bc_rename_squash_seqnum[tid] = seqnum
+    dut.backward_ctrl_in(bus)
+
+
+def drive_stalls_drain(dut, tid):
+    """Drive a drain via the new backward_ctrl_in bus input.
+
+    Replaces the prior dut.stalls_drain(tid) call. Builds a
+    BackwardCtrlBus with stalls_drain[tid]=True, then fires
+    backward_ctrl_in.
+    """
+    from o3.interfaces.backward_ctrl_ifc import BackwardCtrlBus
+    bus = BackwardCtrlBus()
+    nt = dut.cfg_max_threads
+    bus.stalls_drain = [False] * nt
+    bus.stalls_drain[tid] = True
+    dut.backward_ctrl_in(bus)

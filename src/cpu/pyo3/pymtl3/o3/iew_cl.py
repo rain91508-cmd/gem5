@@ -178,18 +178,38 @@ class IEWCL(Component):
         # --- Exported CalleeIfcCL ports (inputs from external blocks) ---
         s.rename_to_iew = s.dispatch.rename_to_iew
 
-        def _bc_squash_method(tid, seqnum):
-            s.pending_ic_squash_seqnum[tid] = seqnum
+        # ADR 0005: Single backward_ctrl_in bus input decodes bc_iew_squash
+        # + bc_rename_squash_seqnum → pending_ic_squash_seqnum, and
+        # stalls_drain → pending_stalls_drain. Replaces the prior per-signal
+        # CalleeIfcCL inputs (bc_iew_squash, stalls_drain, scheduleNonSpec).
+        # Note: bc_non_spec_seqnum is NOT the squash boundary — it carries the
+        # non-spec instruction seqnum (handled by the direct nonSpecInstReady
+        # CallerIfcCL per ADR 0006/0008). The squash boundary is in
+        # bc_rename_squash_seqnum (set alongside bc_iew_squash during squash).
+        def _backward_ctrl_in_method(bus):
+            if bus is None:
+                return
+            for tid in range(s.cfg_max_threads):
+                if tid < len(bus.bc_iew_squash) and bus.bc_iew_squash[tid]:
+                    sn = (
+                        bus.bc_rename_squash_seqnum[tid]
+                        if tid < len(bus.bc_rename_squash_seqnum)
+                        else 0
+                    )
+                    s.pending_ic_squash_seqnum[tid] = sn
+                if tid < len(bus.stalls_drain) and bus.stalls_drain[tid]:
+                    s.pending_stalls_drain[tid] = True
 
-        def _bc_squash_rdy():
-            # R20: guard checks pending_ic_squash_seqnum availability
+        def _backward_ctrl_in_rdy():
+            # Ready when all pending buffers can accept: squash buffers all
+            # cleared AND drain buffers can accept (stateless flag set).
             for tid in range(s.cfg_max_threads):
                 if s.pending_ic_squash_seqnum[tid] > 0:
                     return False
             return True
 
-        s.bc_iew_squash = CalleeIfcCL(
-            method=_bc_squash_method, rdy=_bc_squash_rdy,
+        s.backward_ctrl_in = CalleeIfcCL(
+            method=_backward_ctrl_in_method, rdy=_backward_ctrl_in_rdy,
         )
 
         # --- Exported CallerIfcCL ports (outputs to external blocks) ---
@@ -211,33 +231,36 @@ class IEWCL(Component):
         # Direct alias pattern: sub-block's CalleeIfcCL exposed at parent level.
         s.commit_stores = s.lsq.commit_stores
         s.commit_loads = s.lsq.commit_loads
-        s.nonSpecInstReady = s.lsq.nonSpecInstReady
-        s.fence_complete = s.lsq.fence_complete
-        s.violation_ack = s.lsq.violation_ack
-        s.tlbi_inv = s.lsq.tlbi_inv
-        s.snoop_inv = s.lsq.snoop_inv
-
-        # --- Commit → IQ scheduleNonSpec (non-speculative ECALL/CSRRW release) ---
-        # Broadcasts to all IQ clusters (each cluster checks if it owns the seqnum).
-        def _schedule_non_spec_method(seqnum):
+        # ADR 0006: nonSpecInstReady is now a new CalleeIfcCL that fans out
+        # to IQ clusters (scheduleNonSpec) + LSQ (nonSpecInstReady) in one
+        # shot. Replaces the prior pattern of separate scheduleNonSpec +
+        # aliased LSQ nonSpecInstReady.
+        def _non_spec_inst_ready_method(seqnum):
             s.iq.int_iq.scheduleNonSpec(seqnum)
             s.iq.branch_iq.scheduleNonSpec(seqnum)
             s.iq.float_iq.scheduleNonSpec(seqnum)
             s.iq.vector_iq.scheduleNonSpec(seqnum)
             s.iq.mem_iq.scheduleNonSpec(seqnum)
+            s.lsq.nonSpecInstReady(seqnum)
 
-        def _schedule_non_spec_rdy():
+        def _non_spec_inst_ready_rdy():
             return (
                 s.iq.int_iq.scheduleNonSpec.rdy() and
                 s.iq.branch_iq.scheduleNonSpec.rdy() and
                 s.iq.float_iq.scheduleNonSpec.rdy() and
                 s.iq.vector_iq.scheduleNonSpec.rdy() and
-                s.iq.mem_iq.scheduleNonSpec.rdy()
+                s.iq.mem_iq.scheduleNonSpec.rdy() and
+                s.lsq.nonSpecInstReady.rdy()
             )
 
-        s.scheduleNonSpec = CalleeIfcCL(
-            method=_schedule_non_spec_method, rdy=_schedule_non_spec_rdy,
+        s.nonSpecInstReady = CalleeIfcCL(
+            method=_non_spec_inst_ready_method,
+            rdy=_non_spec_inst_ready_rdy,
         )
+        s.fence_complete = s.lsq.fence_complete
+        s.violation_ack = s.lsq.violation_ack
+        s.tlbi_inv = s.lsq.tlbi_inv
+        s.snoop_inv = s.lsq.snoop_inv
 
         # ================================================================
         # @update_once: ic_squash fan-out
@@ -257,8 +280,10 @@ class IEWCL(Component):
 
         s.up_control = up_control
         s.add_constraints(
-            M(s.bc_iew_squash) < U(up_control),
-            M(s.bc_iew_squash.rdy) < U(up_control),
+            # ADR 0005: backward_ctrl_in populates pending_ic_squash_seqnum,
+            # which up_control consumes.
+            M(s.backward_ctrl_in) < U(up_control),
+            M(s.backward_ctrl_in.rdy) < U(up_control),
             M(s.write_back.ic_squash) < U(up_control),
             M(s.write_back.ic_squash.rdy) < U(up_control),
         )
@@ -388,20 +413,12 @@ class IEWCL(Component):
         # ================================================================
 
         # --- Drain state ---
+        # ADR 0005: pending_stalls_drain is populated by backward_ctrl_in
+        # (decoding bus.stalls_drain[tid]); no longer has a dedicated
+        # stalls_drain CalleeIfcCL input.
         s.pending_stalls_drain = [False] * s.cfg_max_threads
         s.state_ic_drain = [False] * s.cfg_max_threads
         s.next_drained = [False] * s.cfg_max_threads
-
-        # --- stalls_drain CalleeIfcCL input ---
-        def _stalls_drain_method():
-            def method(tid):
-                if 0 <= tid < s.cfg_max_threads:
-                    s.pending_stalls_drain[tid] = True
-            return method
-
-        s.stalls_drain = CalleeIfcCL(
-            method=_stalls_drain_method(), rdy=lambda: True,
-        )
 
         # --- 6 exported CallerIfcCL outputs for ic_drain broadcast ---
         s.ic_drain_dispatch = CallerIfcCL(Type=None)
@@ -506,8 +523,10 @@ class IEWCL(Component):
         )
 
         s.add_constraints(
-            M(s.stalls_drain) < U(up_commit_drain),
-            M(s.stalls_drain.rdy) < U(up_commit_drain),
+            # ADR 0005: backward_ctrl_in populates pending_stalls_drain,
+            # which up_commit_drain consumes.
+            M(s.backward_ctrl_in) < U(up_commit_drain),
+            M(s.backward_ctrl_in.rdy) < U(up_commit_drain),
             M(s.dispatch.ic_drain) < U(up_broadcast_drain),
             M(s.dispatch.ic_drain.rdy) < U(up_broadcast_drain),
             M(s.iq.ic_drain) < U(up_broadcast_drain),

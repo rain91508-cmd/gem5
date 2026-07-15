@@ -1,3 +1,28 @@
+"""O3CoreCL — Top-level O3 CPU core (CL implementation).
+
+ADR 0001 (o3_core): Composes 4 sub-components:
+  - FrontendCL  (BAC + Fetch + Decode)
+  - O3ControlCL (Rename + Commit + ROB)
+  - IEWCL       (Dispatch + IQ + FUPool + LSQ + WriteBack + PhysRegFile)
+  - ScoreboardCL (shared resource: Rename unsets, WriteBack sets)
+
+O3CoreCL is stateless beyond what sub-components own. It is pure wiring +
+aliases. External interfaces exposed:
+  - I-Cache: icache_req (alias from Frontend), icache_resp (CalleeIfcCL)
+  - D-TLB: lsq_dtlb_req (alias from IEW), dtlb_resp (CalleeIfcCL)
+  - D-Cache VA probe: lsq_dcache_va_probe_req, lsq_dcache_va_probe_pa,
+    dcache_va_probe_resp
+  - D-Cache PA: lsq_dcache_load_pa_req, lsq_dcache_store_pa_req,
+    lsq_dcache_load_resp, lsq_dcache_store_resp
+  - Invalidation: tlbi_inv, snoop_inv (CalleeIfcCL inputs, aliased from IEW)
+  - Trap/fault: cpu_trap (alias from O3Control→Commit), wb_fault/wb_csr_write
+    (alias from IEW→WriteBack)
+  - get_pc(tid) method (aliased from O3Control→Commit)
+
+Integration into pyo3_cpu_cl.py (wrapping with PyO3MMUCL and PyO3PL2CacheCL)
+is left for future work.
+"""
+
 import os
 import sys
 
@@ -5,209 +30,203 @@ _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
-from pymtl3 import *
+from pymtl3 import (
+    CallerIfcCL, CalleeIfcCL, Component,
+)
 
-from .bac_cl import BACCL
-from .commit_cl import CommitCL
-from .decode_cl import DecodeCL
-from .fetch_cl import FetchCL
-from .free_list_cl import FreeListCL
-from .ftq_cl import FTQCL
+from .frontend_cl import FrontendCL
 from .iew_cl import IEWCL
-from .interfaces.fetch_bac_ifc import (
-    BACToFetchResteerResp,
-    FetchToBACResteerReq,
-)
-from .interfaces.renamemap_checkpoint_ifc import (
-    RenameMapCheckpointRestoreReq,
-    RenameMapCheckpointRestoreResp,
-    RenameMapCheckpointSaveReq,
-    RenameMapCheckpointSaveResp,
-)
+from .o3_control_cl import O3ControlCL
 from .params import O3Params as P
-from .phys_reg_file_cl import PhysRegFileCL
-from .rename_cl import RenameCL
-from .rename_map_cl import RenameMapCL
-from .rob_cl import ROBCL
 from .scoreboard_cl import ScoreboardCL
 
 
 class O3CoreCL(Component):
-    """Out-of-Order pipeline core matching gem5 O3 architecture.
+    """Top-level O3 CPU core — composes Frontend + O3Control + IEW + Scoreboard.
 
-    Drop-in replacement for SimplePipelineCL. Exposes the same external
-    interfaces: MMU translation (ifetch/dmem), PL2 cache (ifetch/dmem),
-    and trace request for checker CPU.
-
-    Internal hierarchy (matching C++ O3 cpu.hh):
-        BAC, FTQ, Fetch, Decode, Rename, IEW, Commit   (pipeline stages)
-        ROB, PhysRegFile, FreeList, RenameMap, Scoreboard  (shared resources)
-        IQ, LSQ, FUPool, MemDepUnit, BPredUnit          (nested in stages)
+    Stateless beyond sub-components. Exposes cache, TLB/MMU, and interrupt
+    interfaces for external wiring in pyo3_cpu_cl.py.
     """
 
-    def construct(s, cfg_bridge=None):
-        s.bridge = cfg_bridge
+    def construct(
+        s,
+        cfg_max_threads=P.MaxThreads,
+        cfg_fetch_width=P.MaxWidth,
+        cfg_decode_width=P.MaxWidth,
+        cfg_rename_width=P.RenameWidth,
+        cfg_commit_width=P.commitWidth,
+        cfg_rob_size=P.ROBSize,
+        cfg_dispatch_width=P.MaxWidth,
+        cfg_ftq_entries=P.FTQEntries,
+        cfg_fetch_queue_size=P.FetchQueueDepth,
+        cfg_fetch_buffer_size=16,
+        cfg_cache_blk_size=64,
+        cfg_preload_buf_size=16,
+        cfg_decode_rename_buf_size=16,
+        cfg_num_phys_regs_per_class=None,
+        cfg_num_arch_regs_per_class=None,
+    ):
+        # ------------------------------------------------------------------
+        # Sub-components (ADR 0001)
+        # ------------------------------------------------------------------
 
-        s.bac = BACCL()
-        s.ftq = FTQCL()
-        s.fetch = FetchCL()
-        s.decode = DecodeCL()
-        s.rename = RenameCL()
-        s.iew = IEWCL()
-        s.commit = CommitCL()
+        s.frontend = FrontendCL(
+            cfg_max_threads=cfg_max_threads,
+            cfg_fetch_width=cfg_fetch_width,
+            cfg_decode_width=cfg_decode_width,
+            cfg_rename_width=cfg_rename_width,
+            cfg_ftq_entries=cfg_ftq_entries,
+            cfg_fetch_queue_size=cfg_fetch_queue_size,
+            cfg_fetch_buffer_size=cfg_fetch_buffer_size,
+            cfg_cache_blk_size=cfg_cache_blk_size,
+            cfg_preload_buf_size=cfg_preload_buf_size,
+            cfg_decode_rename_buf_size=cfg_decode_rename_buf_size,
+        )
 
-        s.rob = ROBCL()
-        s.reg_file = PhysRegFileCL()
-        s.free_list = FreeListCL()
-        s.rename_map = RenameMapCL()
+        _control_kwargs = {
+            "cfg_max_threads": cfg_max_threads,
+            "cfg_rob_size": cfg_rob_size,
+            "cfg_rename_width": cfg_rename_width,
+            "cfg_commit_width": cfg_commit_width,
+        }
+        if cfg_num_phys_regs_per_class is not None:
+            _control_kwargs["cfg_num_phys_regs_per_class"] = (
+                cfg_num_phys_regs_per_class
+            )
+        if cfg_num_arch_regs_per_class is not None:
+            _control_kwargs["cfg_num_arch_regs_per_class"] = (
+                cfg_num_arch_regs_per_class
+            )
+        s.control = O3ControlCL(**_control_kwargs)
+
+        s.iew = IEWCL(
+            cfg_max_threads=cfg_max_threads,
+            cfg_dispatch_width=cfg_dispatch_width,
+        )
+
         s.scoreboard = ScoreboardCL()
 
-        s.mmu_ifetch_request = CallerIfcCL(Type=None)  # @export
+        # ------------------------------------------------------------------
+        # Pipeline wiring: Frontend → O3Control → IEW → O3Control
+        # ------------------------------------------------------------------
 
-        def mmu_ifetch_resp_method(resp):
-            pass
+        # Frontend.decode_to_rename → Rename.decode_from
+        s.frontend.decode_to_rename //= s.control.decode_from
 
-        def mmu_ifetch_resp_rdy():
-            return True
+        # Rename.rename_to_iew → IEW.rename_to_iew
+        s.control.rename_to_iew //= s.iew.rename_to_iew
 
-        s.mmu_ifetch_response = CalleeIfcCL(
-            method=mmu_ifetch_resp_method, rdy=mmu_ifetch_resp_rdy
+        # IEW.iew_to_commit → Commit.iew_from
+        s.iew.iew_to_commit //= s.control.iew_from
+
+        # IEW.backward_ctrl_out → O3Control.backward_ctrl_in
+        # (IEW's aggregated BC bus feeds into O3Control's merge)
+        s.iew.backward_ctrl_out //= s.control.backward_ctrl_in
+
+        # O3Control.backward_ctrl_out → Frontend.backward_ctrl
+        # (merged BC bus → Frontend)
+        s.control.backward_ctrl_out //= s.frontend.backward_ctrl
+
+        # O3Control.iew_backward_ctrl → IEW.backward_ctrl_in
+        # (merged BC bus → IEW, ADR 0005)
+        s.control.iew_backward_ctrl //= s.iew.backward_ctrl_in
+
+        # ------------------------------------------------------------------
+        # Scoreboard wiring (ADR 0007: bundle ports)
+        # ------------------------------------------------------------------
+
+        # Rename.sb_unset → Scoreboard.unset_req
+        s.control.rename.sb_unset //= s.scoreboard.unset_req
+
+        # Rename.sb_set → Scoreboard.set_req
+        s.control.rename.sb_set //= s.scoreboard.set_req
+
+        # Rename.sb_query → Scoreboard.query_req
+        s.control.rename.sb_query //= s.scoreboard.query_req
+
+        # WriteBack.sb_setReg → Scoreboard.wb_set_req
+        s.iew.wb_sb_setReg //= s.scoreboard.wb_set_req
+
+        # ------------------------------------------------------------------
+        # ROB wiring (IEW → ROB)
+        # ------------------------------------------------------------------
+
+        # WriteBack.wb_rob_update → ROB.rob_wb_update (via O3Control alias)
+        s.iew.wb_rob_update //= s.control.rob_wb_update
+
+        # ------------------------------------------------------------------
+        # Commit → LSQ pass-through ports (ADR 0008)
+        # ------------------------------------------------------------------
+
+        s.control.commit_stores //= s.iew.commit_stores
+        s.control.commit_loads //= s.iew.commit_loads
+        s.control.nonSpecInstReady //= s.iew.nonSpecInstReady
+        s.control.fence_complete //= s.iew.fence_complete
+        s.control.violation_ack //= s.iew.violation_ack
+
+        # ------------------------------------------------------------------
+        # External interfaces — I-Cache (ADR 0003: skip I-Cache, alias Fetch)
+        # ------------------------------------------------------------------
+
+        # Frontend's icache_req/icache_resp are aliased from Fetch
+        # (CallerIfcCL/CalleeIfcCL respectively). Expose at top level.
+        s.icache_req = s.frontend.icache_req
+        s.icache_resp = s.frontend.icache_resp
+
+        # ------------------------------------------------------------------
+        # External interfaces — D-TLB (aliased from IEW.LSQ)
+        # ------------------------------------------------------------------
+
+        s.lsq_dtlb_req = s.iew.lsq_dtlb_req
+        s.dtlb_resp = s.iew.dtlb_resp
+
+        # ------------------------------------------------------------------
+        # External interfaces — D-Cache VA probe (VIPT speculative L1 load)
+        # ------------------------------------------------------------------
+
+        s.lsq_dcache_va_probe_req = s.iew.lsq_dcache_va_probe_req
+        s.lsq_dcache_va_probe_pa = s.iew.lsq_dcache_va_probe_pa
+        s.dcache_va_probe_resp = s.iew.dcache_va_probe_resp
+
+        # ------------------------------------------------------------------
+        # External interfaces — D-Cache PA load/store
+        # ------------------------------------------------------------------
+
+        s.lsq_dcache_load_pa_req = s.iew.lsq_dcache_load_pa_req
+        s.lsq_dcache_store_pa_req = s.iew.lsq_dcache_store_pa_req
+        s.lsq_dcache_load_resp = s.iew.lsq_dcache_load_resp
+        s.lsq_dcache_store_resp = s.iew.lsq_dcache_store_resp
+
+        # ------------------------------------------------------------------
+        # External interfaces — Invalidation (CalleeIfcCL inputs, aliased
+        # from IEW.LSQ)
+        # ------------------------------------------------------------------
+
+        s.tlbi_inv = s.iew.tlbi_inv
+        s.snoop_inv = s.iew.snoop_inv
+
+        # ------------------------------------------------------------------
+        # External interfaces — Trap/fault (CallerIfcCL outputs, aliased)
+        # ------------------------------------------------------------------
+
+        # cpu_trap aliased from O3Control → Commit
+        s.cpu_trap = s.control.cpu_trap
+
+        # wb_fault, wb_csr_write aliased from IEW → WriteBack
+        s.wb_fault = s.iew.wb_fault
+        s.wb_csr_write = s.iew.wb_csr_write
+
+        # ------------------------------------------------------------------
+        # Architectural state queries (ADR 0009: method, not port)
+        # ------------------------------------------------------------------
+
+        # get_pc(tid) aliased from O3Control → Commit
+        s.get_pc = s.control.commit.get_pc
+
+    def line_trace(s):
+        return (
+            f"O3Core[FE:{s.frontend.line_trace()} "
+            f"CTL:{s.control.line_trace()} "
+            f"IEW:{s.iew.line_trace()} "
+            f"SB:{s.scoreboard.line_trace()}]"
         )
-
-        s.mmu_dmem_request = CallerIfcCL(Type=None)  # @export
-
-        def mmu_dmem_resp_method(resp):
-            pass
-
-        def mmu_dmem_resp_rdy():
-            return True
-
-        s.mmu_dmem_response = CalleeIfcCL(
-            method=mmu_dmem_resp_method, rdy=mmu_dmem_resp_rdy
-        )
-
-        s.ifetch_request = CallerIfcCL(Type=None)  # @export
-
-        def ifetch_resp_method(resp):
-            pass
-
-        def ifetch_resp_rdy():
-            return True
-
-        s.ifetch_response = CalleeIfcCL(
-            method=ifetch_resp_method, rdy=ifetch_resp_rdy
-        )
-
-        s.dmem_request = CallerIfcCL(Type=None)  # @export
-
-        def dmem_resp_method(resp):
-            pass
-
-        def dmem_resp_rdy():
-            return True
-
-        s.dmem_response = CalleeIfcCL(
-            method=dmem_resp_method, rdy=dmem_resp_rdy
-        )
-
-        s.trace_request = CallerIfcCL(Type=None)  # @export
-
-        s.pc = 0
-        s.reg_arch = [0] * 32
-
-        s.bac.bac_to_ftq //= s.ftq.bac_to_ftq
-
-        s.fetch.fetch_to_decode //= s.decode.fetch_from
-
-        s.decode.decode_to_rename //= s.rename.decode_from
-
-        s.rename.rename_to_iew //= s.iew.rename_from
-
-        s.iew.iew_to_commit //= s.commit.iew_from
-
-        s.fetch.icache_req //= s.ifetch_request
-        s.ifetch_response //= s.fetch.icache_resp
-
-        s.iew.lsq.lsq_dtlb_req //= s.mmu_dmem_request
-        s.mmu_dmem_response //= s.iew.lsq.lsq_dtlb_resp
-
-        s.iew.lsq.lsq_dcache_req //= s.dmem_request
-        # D-Cache responses use separate load/store ports.
-        # TODO: external PL2 dmem_response needs to fan out to both.
-        # For now both wired to the same CalleeIfcCL — when external
-        # D-Cache model exists, split dmem_response into load/store.
-        s.dmem_response //= s.iew.lsq.lsq_dcache_load_resp
-        s.dmem_response //= s.iew.lsq.lsq_dcache_store_resp
-
-        s.commit.trace_request //= s.trace_request
-
-        s.rename.rmap_req //= s.rename_map.rename_req
-        s.rename_map.rename_resp //= s.rename.rmap_resp
-
-        s.commit.cmt_rmap_req //= s.rename_map.set_req
-
-        s.rename.fl_req //= s.free_list.alloc_req
-        s.free_list.alloc_resp //= s.rename.fl_resp
-
-        s.commit.cmt_fl_req //= s.free_list.free_req
-
-        s.rename.sb_req //= s.scoreboard.unset_req
-        s.iew.wb_sb_req //= s.scoreboard.set_req
-
-        s.rename.rob_req //= s.rob.rob_insert
-        s.rob.rob_insert_resp //= s.rename.rob_resp
-        s.rob.rob_squash_walk //= s.rename.rob_squash_walk
-
-        s.iew.wb_rob_update //= s.rob.rob_wb_update
-
-        s.commit.rob_req //= s.rob.rob_commit
-        s.rob.rob_commit_resp //= s.commit.rob_resp
-
-        s.iew.wb_rf_write //= s.reg_file.write_req
-
-        # Fetch <-> BAC bac_resteer interface
-        s.fetch.bac_resteer_to_bac //= s.bac.bac_resteer_from_fetch
-        s.bac.bac_resteer_to_fetch //= s.fetch.bac_resteer_from_bac
-
-        # TODO: Backward control bus wiring (Section 3.3)
-        # The backward ctrl bus is a shared TimeBuffer that carries signals
-        # from Commit/Decode/IEW/Rename back to Fetch. When the TimeBuffer
-        # infrastructure is implemented, connect:
-        # For now, Fetch receives backward ctrl via its CalleeIfcCL port.
-
-        # Rename <-> RenameMap checkpoint interface
-        s.rename.checkpoint_save_req //= s.rename_map.checkpoint_save_req
-        s.rename_map.checkpoint_save_resp //= s.rename.checkpoint_save_resp
-        s.rename.checkpoint_restore_req //= s.rename_map.checkpoint_restore_req
-        s.rename_map.checkpoint_restore_resp //= (
-            s.rename.checkpoint_restore_resp
-        )
-
-        # ADR 0024 D2: IQ <-> MemDepUnit wiring removed (MemDepUnitCL deleted;
-        # StoreSet logic moved to LSQ-private StoreSetCL).  C3 will re-wire
-        # IQ to LSQ.store_set for StoreSet predictions.
-        # s.iew.iq.mdu_wakeup_from_memdep //= (
-        #     s.iew.iq.mem_dep_unit.mdu_wakeup_to_iq
-        # )
-
-        @update_ff
-        def up_o3_core():
-            if s.reset:
-                s.pc = 0
-            else:
-                pass
-
-    def get_pc(s):
-        return s.pc
-
-    def set_pc(s, pc):
-        s.pc = int(pc) & 0xFFFFFFFFFFFFFFFF
-
-    def get_reg(s, idx):
-        if idx == 0:
-            return 0
-        return s.reg_arch[idx]
-
-    def set_reg(s, idx, val):
-        if idx != 0:
-            s.reg_arch[idx] = int(val) & 0xFFFFFFFFFFFFFFFF

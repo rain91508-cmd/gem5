@@ -14,7 +14,7 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 from o3.interfaces.lsq_dcache_ifc import LoadDCacheResp, StoreDCacheResp, LoadToDCacheReq, StoreToDCacheReq, VAProbeResp
 
-from conftest import make_iew
+from conftest import make_iew, drive_bc_iew_squash, drive_stalls_drain
 from o3.interfaces.fu_complete_ifc import (
     FUCompleteBundle,
     FUDestResult,
@@ -416,20 +416,20 @@ class TestIcSquashFanOut:
 
     def test_bc_iew_squash_propagates_to_writeback_pending(self):
         dut = make_iew()
-        dut.bc_iew_squash(0, 100)
+        drive_bc_iew_squash(dut, 0, 100)
         dut.sim_tick()
         assert dut.write_back.pending_squash_boundary[0] == 100
 
     def test_bc_iew_squash_per_thread_isolation(self):
         dut = make_iew(cfg_max_threads=2)
-        dut.bc_iew_squash(1, 300)
+        drive_bc_iew_squash(dut, 1, 300)
         dut.sim_tick()
         assert dut.write_back.pending_squash_boundary[1] == 300
         assert dut.write_back.pending_squash_boundary[0] == 0
 
     def test_bc_iew_squash_clears_pending_in_parent(self):
         dut = make_iew()
-        dut.bc_iew_squash(0, 400)
+        drive_bc_iew_squash(dut, 0, 400)
         dut.sim_tick()
         assert dut.pending_ic_squash_seqnum[0] == 0
 
@@ -443,7 +443,7 @@ class TestIcSquashFanOut:
             original(tid, seqnum)
 
         dut.ic_squash_wb.method = _spy
-        dut.bc_iew_squash(0, 555)
+        drive_bc_iew_squash(dut, 0, 555)
         dut.sim_tick()
         assert captured == [(0, 555)]
 
@@ -720,7 +720,7 @@ class TestE2EWbFaultPath:
         for _ in range(3):
             dut.sim_tick()
         # Simulate Commit: release non-spec instruction at ROB head.
-        dut.scheduleNonSpec(42)
+        dut.nonSpecInstReady(42)
         # Pipeline: IQ issue → ReadOperand → FUPool → WriteBack
         for _ in range(10):
             if dut.write_back.pending_complete:
@@ -772,7 +772,7 @@ class TestE2EWbCsrWritePath:
             dut.sim_tick()
         # Simulate Commit: release non-spec instruction (+2 ticks for
         # @update_once/@update_ff ordering: up_process runs before up_commit).
-        dut.scheduleNonSpec(99)
+        dut.nonSpecInstReady(99)
         for _ in range(3):
             dut.sim_tick()
         # Tick: IQ releases → issue → FUPool → WriteBack → csr_write
@@ -1859,7 +1859,7 @@ class TestE2EIcSquashFunctional:
         )
 
         # Squash with boundary=50 (entries with seqnum > 50 are squashed)
-        dut.bc_iew_squash(0, 50)
+        drive_bc_iew_squash(dut, 0, 50)
         dut.sim_tick()  # up_control → ic_squash_iq → pending_squash[0]=50
         dut.sim_tick()  # IQ up_commit → state_squash_boundary[0]=50
 
@@ -1873,7 +1873,7 @@ class TestE2EIcSquashFunctional:
         # scheduleNonSpec sets pending_non_spec_release on IntIQCL.
         # Next tick: up_commit clears is_non_spec, then up_process issues
         # the entry with squashed=True (seqnum=51 > boundary=50).
-        dut.scheduleNonSpec(51)
+        dut.nonSpecInstReady(51)
         dut.sim_tick()  # up_commit → is_non_spec=False; up_process → iq_issue(squashed=True)
 
         # Verify the entry was issued with squashed=True
@@ -1952,7 +1952,7 @@ class TestE2EIcSquashFunctional:
         ), "LQ entry with seqnum=61 not found — insert did not complete"
 
         # Squash with boundary=60 (entries with seqnum > 60 are squashed)
-        dut.bc_iew_squash(0, 60)
+        drive_bc_iew_squash(dut, 0, 60)
         # T1: up_control → ic_squash_lsq → pending_squash=True.
         #     Same tick: lsq.up_process → squash walk → lq_squash_entry(idx)
         #     → lq_core.pending_squash_entries.append(idx)
@@ -2701,7 +2701,7 @@ class TestInterSubBlockInterfaces:
         dut = make_iew()
 
         # Drive squash
-        dut.bc_iew_squash(0, 999)
+        drive_bc_iew_squash(dut, 0, 999)
         dut.sim_tick()
 
         # Dispatch should have received it
@@ -3158,7 +3158,7 @@ class TestE2EPureSquashEffect:
         # Squash mid-flight (instruction is in FUPool pipeline, 3-cycle latency)
         # bc_iew_squash(tid, boundary) uses EXCLUSIVE semantics: instructions
         # with seqnum > boundary are squashed. To squash seqnum=60, pass 59.
-        dut.bc_iew_squash(0, 59)
+        drive_bc_iew_squash(dut, 0, 59)
 
         # Tick enough for completion to have happened (3-cycle + margin)
         for _ in range(8):
@@ -3220,7 +3220,7 @@ class TestE2EPureSquashEffect:
         # Squash before issue (instruction still in IQ, sources not ready)
         # bc_iew_squash(tid, boundary) uses EXCLUSIVE semantics: instructions
         # with seqnum > boundary are squashed. To squash seqnum=61, pass 60.
-        dut.bc_iew_squash(0, 60)
+        drive_bc_iew_squash(dut, 0, 60)
 
         # Now make sources ready - but instruction is squashed
         dut.phys_reg_file.state_int[10] = 100
@@ -4864,7 +4864,7 @@ class TestE2EPureIcSquashFunctional:
 
         # Squash with boundary=4 (entries with seqnum > 4 are squashed).
         # ADD has seqnum=5 > 4, so it will be squashed at issue time.
-        dut.bc_iew_squash(tid=0, seqnum=4)
+        drive_bc_iew_squash(dut, 0, 4)
         # Tick to propagate squash: up_control → ic_squash_iq →
         # pending_squash → up_commit → state_squash_boundary.
         dut.sim_tick()
@@ -4872,7 +4872,7 @@ class TestE2EPureIcSquashFunctional:
 
         # Release the non-speculative entry. The IQ now selects it for
         # issue. Since seqnum=5 > boundary=4, it's issued with squashed=True.
-        dut.scheduleNonSpec(5)
+        dut.nonSpecInstReady(5)
 
         # Tick until iq_issue fires or max ticks
         for _ in range(15):
@@ -5716,7 +5716,7 @@ class TestE2EPureSquashDuringFuCompute:
         # Squash mid-flight (instruction in FUPool pipeline, 4-cycle latency)
         # bc_iew_squash(tid, boundary): instructions with seqnum > boundary
         # are squashed. To squash seqnum=70, pass 69.
-        dut.bc_iew_squash(0, 69)
+        drive_bc_iew_squash(dut, 0, 69)
 
         # Tick enough for completion to have happened (4-cycle + margin)
         for _ in range(10):
@@ -5821,7 +5821,7 @@ class TestE2EPureSquashDuringLsqExecute:
         assert dcache_load_calls, "D-Cache load req never fired"
 
         # Squash the load (seqnum=80, boundary=79)
-        dut.bc_iew_squash(0, 79)
+        drive_bc_iew_squash(dut, 0, 79)
 
         # One tick for squash to propagate to LSQ
         dut.sim_tick()
@@ -5970,7 +5970,7 @@ class TestE2EPureSquashThreadIsolation:
         dut.sim_tick()
 
         # Squash tid=0 (boundary=89 squashes seqnum=90)
-        dut.bc_iew_squash(0, 89)
+        drive_bc_iew_squash(dut, 0, 89)
 
         # Tick enough for both instructions to complete
         for _ in range(20):
@@ -7089,15 +7089,17 @@ class TestE2EPureStrictlyOrderedLoadReplay:
 
 class TestStructuralDrainWiring:
     """W3: Verify drain wiring - 6 ic_drain_* CallerIfcCL outputs wired to
-    sub-blocks, stalls_drain CalleeIfcCL input exists, drain_complete
-    CalleeIfcCL exists."""
+    sub-blocks, backward_ctrl_in CalleeIfcCL input exists (carries
+    stalls_drain[tid] signal per ADR 0005), drain_complete CalleeIfcCL
+    exists."""
 
     def test_drain_ports_exist_and_wired(self):
         dut = make_iew()
 
-        # stalls_drain input
-        assert hasattr(dut, 'stalls_drain'), (
-            "IEWCL must have stalls_drain CalleeIfcCL input"
+        # ADR 0005: stalls_drain is now decoded from backward_ctrl_in bus
+        # (bus.stalls_drain[tid]); no dedicated stalls_drain CalleeIfcCL.
+        assert hasattr(dut, 'backward_ctrl_in'), (
+            "IEWCL must have backward_ctrl_in CalleeIfcCL input"
         )
         # drain_complete query
         assert hasattr(dut, 'drain_complete'), (
@@ -7162,7 +7164,7 @@ class TestE2EPureDrainComplete:
         dut.rename_to_iew(req)
 
         # Fire stalls_drain for thread 0
-        dut.stalls_drain(0)
+        drive_stalls_drain(dut, 0)
 
         # Tick until both instructions complete and drain_complete returns True.
         # Note: drain_complete may return True before IQ is fully drained
@@ -7193,7 +7195,7 @@ class TestE2EPureDrainHoldsAfterStallsDrainDeasserts:
         dut.sim_tick()
 
         # Fire stalls_drain(0) - single pulse
-        dut.stalls_drain(0)
+        drive_stalls_drain(dut, 0)
 
         # Tick 1 cycle: pending_stalls_drain -> state_ic_drain committed
         dut.sim_tick()

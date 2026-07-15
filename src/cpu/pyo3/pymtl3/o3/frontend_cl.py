@@ -182,13 +182,6 @@ class FrontendCL(Component):
         s._pending_decode_bpu_correction = None
         s._pending_decode_bpu_correction_valid = False
 
-        # Debug counters and last-captured requests (written in CalleeIfcCL
-        # methods, read in line_trace and tests)
-        s._pending_icache_req_count = 0
-        s._pending_decode_to_rename_count = 0
-        s._pending_last_icache_req = None
-        s._pending_last_decode_to_rename_req = None
-
         # ------------------------------------------------------------------
         # External CalleeIfcCL — incoming interfaces
         # ------------------------------------------------------------------
@@ -267,42 +260,17 @@ class FrontendCL(Component):
         )
 
         # ------------------------------------------------------------------
-        # External outgoing interface stubs
-        # Sub-component CallerIfcCL interfaces need CalleeIfcCL partners
-        # on the parent to capture their calls.  We create CalleeIfcCL
-        # as named attributes (no _ prefix) for PyMTL3 elaboration,
-        # then wire sub-component CallerIfcCL to them via //=.
+        # External outgoing interface — ADR 0002 alias pattern.
+        # Sub-component CallerIfcCL interfaces are exposed at the parent
+        # level via direct assignment (not //=). The parent (O3CoreCL) wires
+        # these aliases to external CalleeIfcCL partners via //=.
         # ------------------------------------------------------------------
 
-        # I-Cache request capture (counter + last request, not list — R24)
-        def icache_req_sink_method(req):
-            s._pending_icache_req_count += 1
-            s._pending_last_icache_req = req
+        # I-Cache request: alias from Fetch (Type=FetchToICacheReq propagated)
+        s.icache_req = s.fetch.icache_req
 
-        def icache_req_sink_rdy():
-            # Reference pending variables to satisfy R20.
-            _ = s._pending_last_icache_req
-            return s._pending_icache_req_count < (1 << 31)
-
-        s.icache_req_sink = CalleeIfcCL(
-            method=icache_req_sink_method, rdy=icache_req_sink_rdy
-        )
-        s.fetch.icache_req //= s.icache_req_sink
-
-        # Decode-to-Rename capture (counter + last request, not list — R24)
-        def decode_to_rename_sink_method(req):
-            s._pending_decode_to_rename_count += 1
-            s._pending_last_decode_to_rename_req = req
-
-        def decode_to_rename_sink_rdy():
-            # Reference pending variables to satisfy R20.
-            _ = s._pending_last_decode_to_rename_req
-            return s._pending_decode_to_rename_count < (1 << 31)
-
-        s.decode_to_rename_sink = CalleeIfcCL(
-            method=decode_to_rename_sink_method, rdy=decode_to_rename_sink_rdy
-        )
-        s.decode.decode_to_rename //= s.decode_to_rename_sink
+        # Decode-to-Rename: alias from Decode (Type=DecodeToRenameReq propagated)
+        s.decode_to_rename = s.decode.decode_to_rename
 
         # Decode→Fetch squash (Decode Block Spec Section 1.4)
         # Wire Decode's decode_squash_to_fetch CallerIfcCL directly to FetchCL
@@ -351,10 +319,6 @@ class FrontendCL(Component):
                 # Clear all pending buffers
                 s._pending_decode_bpu_correction = None
                 s._pending_decode_bpu_correction_valid = False
-                s._pending_icache_req_count = 0
-                s._pending_decode_to_rename_count = 0
-                s._pending_last_icache_req = None
-                s._pending_last_decode_to_rename_req = None
                 s._state_cycle_count = 0
             else:
                 # Latch next-state (sub-components handle their own state)
@@ -500,9 +464,10 @@ class FrontendCL(Component):
         parts[idx] = "Decode:[" + " ".join(decode_parts) + "]"
         idx += 1
 
-        # Outgoing interface activity
-        ic_reqs = s._pending_icache_req_count
-        dr_reqs = s._pending_decode_to_rename_count
+        # Outgoing interface activity (aliases — no pending counters; use
+        # decode's _state_dr_count as a proxy for activity)
+        ic_reqs = 0  # icache_req is now an alias — no internal counter
+        dr_reqs = s.decode._state_dr_count[0] if s._cfg_max_threads > 0 else 0
         bp_reqs = int(s._pending_decode_bpu_correction_valid)
         parts[idx] = f"Out:[ic={ic_reqs} dr={dr_reqs} bp={bp_reqs}]"
         idx += 1

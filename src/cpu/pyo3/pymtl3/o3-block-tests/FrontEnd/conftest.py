@@ -63,6 +63,13 @@ def make_frontend(**kwargs):
     """Construct a FrontendCL instance with default parameters using real pymtl3.
     
     Applies DefaultPassGroup(), then calls sim_reset().
+    
+    ADR 0002: FrontendCL now exposes icache_req/decode_to_rename as CallerIfcCL
+    aliases (not CalleeIfcCL sinks). To preserve test observability, we spy on
+    the CallerIfcCL's .method attribute after apply(). The spy maintains
+    backward-compatible attributes:
+      _pending_icache_req_count, _pending_decode_to_rename_count,
+      _pending_last_icache_req, _pending_last_decode_to_rename_req
     """
     from o3.frontend_cl import FrontendCL
     
@@ -98,6 +105,43 @@ def make_frontend(**kwargs):
     fe = FrontendCL(**defaults)
     fe.apply(DefaultPassGroup())
     fe.sim_reset()
+    
+    # ADR 0002: Spy on CallerIfcCL aliases for test observability.
+    # The alias pattern exposes s.fetch.icache_req as s.icache_req (CallerIfcCL).
+    # We wrap the CallerIfcCL's .method to capture requests while still
+    # forwarding to the original (if any). This maintains backward-compatible
+    # attributes used by existing tests.
+    fe._pending_icache_req_count = 0
+    fe._pending_decode_to_rename_count = 0
+    fe._pending_last_icache_req = None
+    fe._pending_last_decode_to_rename_req = None
+    
+    # CallerIfcCL.method is a MethodPort; .method.method is the actual callable
+    # (None when the CallerIfcCL is not wired to a CalleeIfcCL partner).
+    _orig_icache_callable = fe.icache_req.method.method
+    _orig_dtr_callable = fe.decode_to_rename.method.method
+    
+    def _icache_spy(req):
+        fe._pending_icache_req_count += 1
+        fe._pending_last_icache_req = req
+        if _orig_icache_callable is not None:
+            return _orig_icache_callable(req)
+    
+    def _dtr_spy(req):
+        fe._pending_decode_to_rename_count += 1
+        fe._pending_last_decode_to_rename_req = req
+        if _orig_dtr_callable is not None:
+            return _orig_dtr_callable(req)
+    
+    fe.icache_req.method.method = _icache_spy
+    fe.decode_to_rename.method.method = _dtr_spy
+    # Provide rdy.method so Fetch/Decode's `s.icache_req.rdy()` calls succeed
+    # (CallerIfcCL.rdy() calls rdy.method; None → TypeError).
+    if fe.icache_req.rdy.method is None:
+        fe.icache_req.rdy.method = lambda: True
+    if fe.decode_to_rename.rdy.method is None:
+        fe.decode_to_rename.rdy.method = lambda: True
+    
     return fe
 
 

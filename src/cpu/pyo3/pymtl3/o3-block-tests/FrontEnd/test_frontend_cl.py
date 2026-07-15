@@ -180,19 +180,21 @@ class TestConstructionAndReset:
         assert fe.bac.ftq.is_ready(0) is True
 
     def test_sim_reset_clears_pending_buffers(self):
-        """sim_reset() clears all pending interface buffers."""
+        """sim_reset() clears FrontendCL's internal pending buffers.
+
+        ADR 0002: _pending_icache_req_count / _pending_decode_to_rename_count
+        are now test-spy attributes (managed by conftest's make_frontend spy),
+        not FrontendCL state. Only _pending_decode_bpu_correction is still
+        internal FrontendCL state (cleared by @update_ff on reset).
+        """
         fe = make_frontend()
-        # Inject some pending data
+        # Inject some pending data into FrontendCL's internal state
         fe._pending_decode_bpu_correction_valid = True
         fe._pending_decode_bpu_correction = DecodeBPUCorrectionReq()
-        fe._pending_icache_req_count = 5
-        fe._pending_decode_to_rename_count = 3
         fe.sim_reset()
-        # After reset, pending buffers should be cleared
+        # After reset, FrontendCL's internal pending buffers should be cleared
         assert fe._pending_decode_bpu_correction_valid is False
         assert fe._pending_decode_bpu_correction is None
-        assert fe._pending_icache_req_count == 0
-        assert fe._pending_decode_to_rename_count == 0
 
     def test_line_trace_format(self):
         """line_trace() returns a non-empty formatted string."""
@@ -469,9 +471,12 @@ class TestDecodeFlow:
         assert hasattr(fe.fetch, 'decode_drain_sel')
 
     def test_decode_to_rename_interface_exists(self):
-        """Decode's decode_to_rename CallerIfcCL is wired to Frontend capture."""
+        """Decode's decode_to_rename CallerIfcCL is exposed via Frontend alias."""
         fe = make_frontend()
-        assert hasattr(fe, 'decode_to_rename_sink')
+        # ADR 0002: FrontendCL exposes decode_to_rename as an alias of
+        # s.decode.decode_to_rename (CallerIfcCL, not a CalleeIfcCL sink).
+        assert hasattr(fe, 'decode_to_rename')
+        assert fe.decode_to_rename is fe.decode.decode_to_rename
 
 
 # ======================================================================

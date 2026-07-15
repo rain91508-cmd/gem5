@@ -180,20 +180,32 @@ class O3ControlCL(Component):
         # Exported CallerIfcCL interfaces
         # ------------------------------------------------------------------
 
-        # cpu_trap: exported CallerIfcCL port.
-        # Commit's internal s.cpu_trap CallerIfcCL checks rdy.method before
-        # calling; when unconnected (rdy.method is None) the call is skipped.
-        # A full implementation would connect commit.cpu_trap to an external
-        # callee via a bridge component (//= requires same-hierarchy endpoints).
-        s.cpu_trap = CallerIfcCL()  # @export  # cl_check: allow=R20
+        # ADR 0009: Alias pattern replaces Type=None stubs. Sub-component
+        # CallerIfcCLs are exposed at the parent level via direct assignment
+        # (s.x = s.sub.x). The parent (O3CoreCL) wires these aliases to
+        # external CalleeIfcCL partners via //=.
 
-        # rename_to_iew: exported CallerIfcCL port.
-        # Accessible as dut.rename_to_iew on the parent, and also as
-        # dut.rename.rename_to_iew on the sub-component.
-        s.rename_to_iew = CallerIfcCL(Type=None)  # @export  # cl_check: allow=R20
+        # cpu_trap: aliased from Commit
+        s.cpu_trap = s.commit.cpu_trap
 
-        # backward_ctrl_out: driven by up_backward_bus
+        # rename_to_iew: aliased from Rename (Type=RenameToIEWReq propagates)
+        s.rename_to_iew = s.rename.rename_to_iew
+
+        # ADR 0008: 5 LSQ pass-through CallerIfcCLs aliased from Commit.
+        # O3CoreCL wires each to IEW's matching CalleeIfcCL input via //=.
+        s.commit_stores = s.commit.commit_stores
+        s.commit_loads = s.commit.commit_loads
+        s.nonSpecInstReady = s.commit.nonSpecInstReady
+        s.fence_complete = s.commit.fence_complete
+        s.violation_ack = s.commit.violation_ack
+
+        # backward_ctrl_out: driven by up_backward_bus (Frontend consumer)
         s.backward_ctrl_out = CallerIfcCL(Type=None)
+
+        # ADR 0005: iew_backward_ctrl: driven by up_backward_bus (IEW consumer).
+        # Single source multi-consumer: same bus fired to 3 CallerIfcCL outputs
+        # (call_rename_bc, backward_ctrl_out, iew_backward_ctrl).
+        s.iew_backward_ctrl = CallerIfcCL(Type=BackwardCtrlBus)
 
         # ------------------------------------------------------------------
         # Internal CallerIfcCL ports (connected to sub-components for
@@ -229,6 +241,9 @@ class O3ControlCL(Component):
             if nt > P.MaxThreads:
                 bus.commit_info = [CommitInfo() for _ in range(nt)]
                 bus.stalls_drain = [False] * nt
+                # ADR 0004 (o3_core): bc_bb_idx carries BAC's per-thread
+                # buffer index (default 0).
+                bus.bc_bb_idx = [0] * nt
                 bus.bc_commit_bb_idx = [None] * nt
                 bus.bc_rename_block = [False] * nt
                 bus.bc_rename_unblock = [False] * nt
@@ -382,12 +397,20 @@ class O3ControlCL(Component):
             if s.call_rename_bc.rdy():
                 s.call_rename_bc(bus)
 
-            # Export via backward_ctrl_out
+            # Export via backward_ctrl_out (Frontend consumer)
             if (
                 s.backward_ctrl_out.rdy.method is not None
                 and s.backward_ctrl_out.rdy()
             ):
                 s.backward_ctrl_out(bus)
+
+            # ADR 0005: Export via iew_backward_ctrl (IEW consumer).
+            # Single source multi-consumer: same bus fired to 3 outputs.
+            if (
+                s.iew_backward_ctrl.rdy.method is not None
+                and s.iew_backward_ctrl.rdy()
+            ):
+                s.iew_backward_ctrl(bus)
 
         # ------------------------------------------------------------------
         # @update_once: Squash walk bridge

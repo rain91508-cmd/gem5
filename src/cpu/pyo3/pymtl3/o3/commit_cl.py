@@ -361,6 +361,28 @@ class CommitCL(Component):
         s.cmt_fl_req = CallerIfcCL()
         s.cpu_trap = CallerIfcCL()
 
+        # ADR 0008: 5 LSQ pass-through CallerIfcCL outputs.
+        # These fire from up_commit at the appropriate commit-stage transitions
+        # and are wired (via O3Control aliases) to IEW's matching CalleeIfcCL
+        # inputs.
+        # commit_stores(tid, youngest_seqnum): fire after every normal commit
+        # to pop SQ entries with seqnum <= youngest_seqnum.
+        s.commit_stores = CallerIfcCL(Type=None)
+        # commit_loads(tid, youngest_seqnum): fire after every normal commit
+        # to pop LQ entries with seqnum <= youngest_seqnum.
+        s.commit_loads = CallerIfcCL(Type=None)
+        # nonSpecInstReady(seqnum): fire when a non-speculative instruction
+        # reaches commit head (ADR 0006: replaces the prior scheduleNonSpec
+        # + aliased LSQ nonSpecInstReady pattern).
+        s.nonSpecInstReady = CallerIfcCL(Type=None)
+        # fence_complete(seqnum): fire when a FENCE reaches commit. TODO:
+        # needs a robhi_is_fence flag on ROBHeadInst — for now, this port is
+        # declared but not fired (placeholder for future work).
+        s.fence_complete = CallerIfcCL(Type=None)
+        # violation_ack(tid): fire after processing an IEW squash that was
+        # triggered by a memory-ordering violation (ic_mispredict_inst empty).
+        s.violation_ack = CallerIfcCL(Type=None)
+
         # ==================================================================
         # Layer 4: @update_once — per-cycle pipeline (Spec Section 3.1)
         # ==================================================================
@@ -693,6 +715,16 @@ class CommitCL(Component):
                                         )
                                         break
                             squash_active[tid] = True
+                            # ADR 0008: fire violation_ack to clear LSQ's
+                            # sticky violation flag when the IEW squash was
+                            # triggered by a memory-ordering violation
+                            # (detected by empty ic_mispredict_inst —
+                            # branch mispredicts carry a non-empty list).
+                            if not iew.ic_mispredict_inst:
+                                if (s.violation_ack.rdy.method
+                                        is not None
+                                        and s.violation_ack.rdy()):
+                                    s.violation_ack(tid)
                 s._pending_iew = None
 
             # --------------------------------------------------------------
@@ -853,6 +885,12 @@ class CommitCL(Component):
                                 rob_req.rob_clear_can_commit_thread = (
                                     selected_tid
                                 )
+                                # ADR 0008/0006: fire nonSpecInstReady
+                                # directly to IEW (fans out to IQ + LSQ).
+                                if (s.nonSpecInstReady.rdy.method
+                                        is not None
+                                        and s.nonSpecInstReady.rdy()):
+                                    s.nonSpecInstReady(head.robhi_seqnum)
                                 # Strictly-ordered load handling (Spec 3.5)
                                 # COMMIT-S1: use dedicated robhi_strictly_ordered
                                 # flag (not robhi_is_store proxy).
@@ -985,6 +1023,22 @@ class CommitCL(Component):
 
                             # PC advance
                             commit_new_pc[selected_tid] = head.robhi_pc + 4
+
+                            # ADR 0008: fire commit_stores + commit_loads to
+                            # LSQ after a normal commit. The LSQ pops entries
+                            # with seqnum <= youngest_seqnum. Both are safe
+                            # to call every commit (no-op if no matching
+                            # entries).
+                            if (s.commit_stores.rdy.method is not None
+                                    and s.commit_stores.rdy()):
+                                s.commit_stores(
+                                    selected_tid, head.robhi_seqnum,
+                                )
+                            if (s.commit_loads.rdy.method is not None
+                                    and s.commit_loads.rdy()):
+                                s.commit_loads(
+                                    selected_tid, head.robhi_seqnum,
+                                )
 
                             # SerializeAfter Phase 1 / squashAfter (Spec 3.8)
                             # COMMIT-S3: use dedicated robhi_serialize_after
