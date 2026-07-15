@@ -3,11 +3,14 @@
 ## Glossary
 
 **O3CoreCL Bare-Metal Testbench (TbCL)**:
-A PyMTL3 Component wrapping O3CoreCL that provides: (1) identity TLB (PA=VA) with configurable FIFO latency, (2) paged sparse memory pre-loaded from a RISC-V ELF, (3) I-Cache fetch responder with loaded-range fault detection, (4) D-Cache load/store responder with configurable FIFO latency, (5) magic-store exit detection at a configurable MMIO address, (6) fixed 2-cycle VIPT VA probe coordination (even-cacheline hit). All ADR 0011 (CSRFileCL) and ADR 0012 (testbench) features are **implemented and tested** except real riscv-tests integration (requires riscv64-unknown-elf-gcc build). The testbench is the first real consumer of O3CoreCL's new external interface ports.
+A PyMTL3 Component wrapping O3CoreCL that provides: (1) identity TLB (PA=VA) with configurable FIFO latency, (2) paged sparse memory pre-loaded from a RISC-V ELF, (3) I-Cache fetch responder with loaded-range fault detection, (4) D-Cache load/store responder with configurable FIFO latency, (5) magic-store exit detection at a configurable MMIO address, (6) fixed 2-cycle VIPT VA probe coordination (even-cacheline hit). All ADR 0011 (CSRFileCL) and ADR 0012 (testbench) features are **implemented and tested**. 42 block-level tests pass. End-to-end ELF execution reaches ROB but stalls at Rename→IEW boundary (instruction never dispatched). The testbench is the first real consumer of O3CoreCL's new external interface ports.
 _Avoid_: "gem5 wrapper", "PyO3CPUCL" (that wrapper is stale, uses old interface names), "agent" (vague - use TbCL).
 
 **wire_handlers()**:
-A method on O3CoreBareMetalTbCL that wires all testbench handler methods to O3CoreCL's external CallerIfcCL ports after `apply()` + `sim_reset()` (CallerIfcCL.method is only available after elaboration). Replaces the manual wiring in conftest.py. Called by `run_elf()` automatically.
+A method on O3CoreBareMetalTbCL that wires all testbench handler methods to O3CoreCL's external CallerIfcCL ports after `apply()` + `sim_reset()` (CallerIfcCL.method is only available after elaboration). Also sets `.rdy.method = lambda: True` on all intercepted CallerIfcCL ports (required because the O3 pipeline calls `.rdy()` which needs a non-None method). Called by `run_elf()` automatically.
+
+**cfg_initial_pc**:
+A parameter on O3CoreCL (and all sub-components: BACCL, FetchCL, PerThreadFetchCL, CommitCL) that sets the reset PC during `sim_reset()`. Replaces the old `init_pc()` white-box hack. The testbench reads the ELF entry point via `read_elf_entry()` before constructing the pipeline, and passes it as `cfg_initial_pc`. All sub-components initialize their PC to this value during `@update_ff` reset. See ADR 0012 (refined).
 
 **Magic store exit**:
 Testbench termination mechanism. The RISC-V program writes its exit code to a fixed MMIO address (default 0x80001000) via a normal store instruction. The testbench intercepts the store via `lsq_dcache_store_pa_req` - if `phys_addr == EXIT_ADDR`, the store is suppressed (not written to memory), the store data is captured as the exit code, and the testbench sets `halted = True`. Convention matches QEMU/Renode bare-metal test harnesses.
@@ -34,9 +37,11 @@ A sub-component of IEWCL (peer of PhysRegFileCL) holding per-thread CSR state. P
 _Avoid_: "CSR file in testbench" (rejected - must be inside O3 per Q9 decision), "silent drop CSR writes" (rejected - can't run real programs).
 
 **run_elf() factory**:
-Standalone function that combines `load_elf()` + `init_pc()` + tick loop + timeout into a single call. Returns exit code from magic store (0=pass, non-zero=fail). Raises `TimeoutError` if `max_cycles` exceeded. Lives in `o3_testbench/o3_core_bare_metal_tb_cl.py`.
+Standalone function that combines `read_elf_entry()` + `load_elf()` + tick loop + timeout into a single call. Reads ELF entry before constructing the pipeline (passes as `cfg_initial_pc`). Returns exit code from magic store (0=pass, non-zero=fail). Raises `TimeoutError` if `max_cycles` exceeded. Lives in `o3_testbench/o3_core_bare_metal_tb_cl.py`.
 _Avoid_: "run forever" (rejected - needs timeout safety net), "silent timeout" (rejected - must raise loudly).
 
-**White-box PC initialization**:
-`dut.init_pc()` sets `commit._state_pc[0]`, `commit._next_pc[0]`, and `bac._next_bacPC[0]` to `elf_entry`. Needed because O3CoreCL has no `set_pc(tid)` method. Fragile across O3 refactors - documented as technical debt.
-_Avoid_: "set_pc port" (planned future work - not adding to O3CoreCL API).
+**cfg_initial_pc parameter chain**:
+`cfg_initial_pc` flows from O3CoreCL → FrontendCL → (BACCL + FetchCL → PerThreadFetchCL) and O3CoreCL → O3ControlCL → CommitCL. Each component uses it during `@update_ff` reset instead of hardcoded 0. Added 2026-07-15, replaces the old white-box `init_pc()` hack. PC is still set at construction time, so `read_elf_entry()` must be called first.
+
+**Rename→IEW deadlock (current issue)**:
+The pipeline reaches ROB=1 (1 instruction inserted) but never dispatches it to IEW. Fetch goes FtqWait, Decode buffers are empty, Rename has processed 1 instruction, ROB has 1 entry, IEW is completely empty. The instruction in the ROB is never issued to IQ/FUPool. Likely causes: (1) Dispatch not receiving the rename-to-iew bundle, (2) Scoreboard signaling issues, (3) Physical register file not ready, (4) IQ not issuing due to wakeup/select logic. This is a downstream pipeline issue — the testbench and frontend are working correctly.

@@ -124,13 +124,4 @@ def make_testbench(**kwargs):
     dut.core.lsq_dcache_va_probe_pa.method = dut._va_probe_pa_method
     dut.core.lsq_dcache_va_probe_pa.rdy.method = lambda: True
 
-    # Clear stale pending backward bus from sim_reset().
-    # sim_reset() fires @update_once blocks which deliver a backward bus
-    # to Fetch.  Fetch's @update_ff clears _pending_bc_valid during reset
-    # but @update_once runs after, setting it again.  This stale bus
-    # blocks subsequent backward bus deliveries and causes spurious
-    # I-Cache requests in later tests.
-    dut.core.frontend.fetch._pending_bc = None
-    dut.core.frontend.fetch._pending_bc_valid = False
-
     return dut

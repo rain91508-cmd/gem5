@@ -168,36 +168,51 @@ def run_elf(elf_path, exit_addr=0x80001000, ...) -> int:
 4. Implement `run_elf()` factory function (standalone, TimeoutError on max_cycles). ✅
 5. Add `pyelftools` to dependencies. ✅
 6. Tests: `o3-block-tests/Testbench/` - 42 tests across 10 test classes. ✅
-7. Integration: run `riscv-tests/isa/rv64ui-p-add` as the first real ELF test. 🔄 **IN PROGRESS** — hand-crafted ELF runs, pipeline deadlocks at Decode→Rename boundary.
+7. Integration: run `riscv-tests/isa/rv64ui-p-add` as the first real ELF test. 🔄 **IN PROGRESS** — hand-crafted ELF reaches ROB=1, stalls at Rename→IEW boundary.
 
 ## Implementation Summary (2026-07-15)
 
 Completed using strict TDD methodology. Files created/modified:
 
 **Created:**
-- [o3_testbench/o3_core_bare_metal_tb_cl.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3_testbench/o3_core_bare_metal_tb_cl.py) — O3CoreBareMetalTbCL component (~540 LOC). Provides: paged sparse memory (4 KiB pages, lazy allocation, little-endian byte access), identity TLB agent with configurable FIFO latency, I-Cache fetch responder with loaded-range fault detection, D-Cache load/store responder with configurable FIFO latency, fixed 2-cycle VA probe coordinator (even-cacheline hit), magic store exit detection, ELF loading via pyelftools (load_elf), white-box PC initialization (init_pc), wire_handlers() for test setup, run_elf() factory function.
+- [o3_testbench/o3_core_bare_metal_tb_cl.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3_testbench/o3_core_bare_metal_tb_cl.py) — O3CoreBareMetalTbCL component (~530 LOC). Provides: paged sparse memory (4 KiB pages, lazy allocation, little-endian byte access), identity TLB agent with configurable FIFO latency, I-Cache fetch responder with loaded-range fault detection, D-Cache load/store responder with configurable FIFO latency, fixed 2-cycle VA probe coordinator (even-cacheline hit), magic store exit detection, ELF loading via pyelftools (load_elf), `cfg_initial_pc` parameter for PC initialization (replaces old `init_pc()`), `read_elf_entry()` helper, `wire_handlers()` for test setup, `run_elf()` factory function.
 - [o3_testbench/__init__.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3_testbench/__init__.py) — Package init.
-- [o3-block-tests/Testbench/](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3-block-tests/Testbench/) — 42 tests across 10 test classes (TestConstruction: 6, TestPagedSparseMemory: 9, TestIdentityTLB: 2, TestConfigurableLatency: 3, TestICacheFetchResponder: 4, TestDCacheLoadResponder: 2, TestDCacheStoreResponder: 5, TestELFLoading: 3, TestWhiteBoxPCInit: 3, TestVAProbeCoordinator: 3, TestRunElfFactory: 2).
+- [o3-block-tests/Testbench/](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3-block-tests/Testbench/) — 42 tests across 11 test classes (TestConstruction: 6, TestPagedSparseMemory: 9, TestIdentityTLB: 2, TestConfigurableLatency: 3, TestICacheFetchResponder: 4, TestDCacheLoadResponder: 2, TestDCacheStoreResponder: 5, TestELFLoading: 3, TestInitialPC: 3, TestVAProbeCoordinator: 3, TestRunElfFactory: 2).
 - [o3-block-tests/Testbench/test_integration_run_elf.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3-block-tests/Testbench/test_integration_run_elf.py) — Integration tests with hand-crafted RISC-V ELF binaries (no cross-compiler needed).
 
-**Modified:**
-- [o3-block-tests/Testbench/conftest.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3-block-tests/Testbench/conftest.py) — Wiring: replaces `.method` and `.rdy.method` on O3CoreCL's external CallerIfcCL ports (lsq_dtlb_req, icache_req, lsq_dcache_load_pa_req, lsq_dcache_store_pa_req, lsq_dcache_va_probe_req, lsq_dcache_va_probe_pa) with testbench handlers. Mocks trap/fault/invalidation ports. Wires bac_backward_ctrl.
-- [o3/o3_core_cl.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/o3_core_cl.py) — Exposed `bac_backward_ctrl` port at O3CoreCL level (aliased from FrontendCL). Per ADR 0004 this was supposed to be derived internally from BackwardCtrlBus, but the derivation was never implemented.
+**Modified (ADR 0004 — BAC backward bus derivation):**
+- [o3/frontend_cl.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/frontend_cl.py) — `_backward_ctrl_method` now derives `BACBackwardCtrlBus` from `BackwardCtrlBus` and forwards to BAC via `_forward_bac_bc_from_backward_bus()`. No separate `bac_backward_ctrl` external input needed per ADR 0004. The derivation maps `commit_info.squash`→`bc_commit_squash`, `bc_bb_idx`, `stalls_drain`→`bc_drain_stall`, etc., and merges Decode BPU correction.
+- [o3/o3_core_cl.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/o3_core_cl.py) — Removed `bac_backward_ctrl` external port (no longer needed per ADR 0004).
 
-### First integration attempt findings (2026-07-15)
+**Modified (cfg_initial_pc parameter chain — 7 files):**
+- [o3/o3_core_cl.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/o3_core_cl.py) — Added `cfg_initial_pc=0` param, passes to FrontendCL and O3ControlCL.
+- [o3/frontend_cl.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/frontend_cl.py) — Added `cfg_initial_pc=0` param, passes to BACCL and FetchCL.
+- [o3/bac_cl.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/bac_cl.py) — Added `cfg_initial_pc=0` param; reset uses `s._cfg_initial_pc` for `_state_reg_bacPC` and `_next_bacPC`.
+- [o3/fetch_cl.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/fetch_cl.py) — Added `cfg_initial_pc=0` param, passes to PerThreadFetchCL. Also fixed: `_pending_bc = None` after consuming pending backward bus in `@update_ff`.
+- [o3/per_thread_fetch_cl.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/per_thread_fetch_cl.py) — Added `cfg_initial_pc=0` param; reset uses `s._cfg_initial_pc` for `_state_pc` and `_next_pc`.
+- [o3/o3_control_cl.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/o3_control_cl.py) — Added `cfg_initial_pc=0` param, passes to CommitCL.
+- [o3/commit_cl.py](file:///home/cp/gem5/src/cpu/pyo3/pymtl3/o3/commit_cl.py) — Added `cfg_initial_pc=0` param; reset uses `s._cfg_initial_pc` for `_state_pc` and `_next_pc`. Also fixed: backward bus defaults changed from `free_rob_entries=0, rob_empty=False` to `free_rob_entries=ROBSize, rob_empty=True`.
 
-Two testbench bugs were found and fixed during the first end-to-end ELF run:
+### Integration findings (2026-07-15)
 
-1. **BAC stuck in Idle** — BAC's state machine requires `tick_req_ifc` every cycle (the backward control bus), but O3CoreCL had no external `bac_backward_ctrl` port. Per ADR 0004, this was supposed to be derived internally from `BackwardCtrlBus`, but the derivation was never implemented in FrontendCL. Fixed by exposing `bac_backward_ctrl` on O3CoreCL and driving it from `run_elf()` before each `sim_tick()`.
+**Bugs found and fixed:**
 
-2. **CallerIfcCL `.rdy.method` was None** — `wire_handlers()` only set `.method` on intercepted CallerIfcCL ports, not `.rdy.method`. When the O3 pipeline checks `icache_req.rdy()` etc., it calls `.rdy.method()` which was None, causing `TypeError: 'NoneType' object is not callable`. Fixed by also setting `.rdy.method = lambda: True` for all intercepted ports.
+1. **BAC stuck in Idle** — BAC's state machine requires `tick_req_ifc` every cycle. Per ADR 0004, `BACBackwardCtrlBus` should be derived from `BackwardCtrlBus` internally in FrontendCL, but this derivation was never implemented. **Fix**: Implemented ADR 0004 derivation in `_backward_ctrl_method`.
 
-**Current pipeline state** (with hand-crafted 3-instruction ELF):
-- BAC transitions Idle→Running, generates FTQ entries ✅
-- Fetch transitions Idle→Running→FtqWait, fetches from I-Cache ✅
-- Instructions reach Decode (decode-rename buffer shows dr=1) ✅
-- **Pipeline deadlocks**: FTQ fills up (cnt=7), BAC becomes FTQFull, Fetch stays in FtqWait, IEW remains empty. Instructions never reach Rename/Commit. The deadlock is at the Decode→Rename boundary — likely a backward bus flow issue preventing Decode from draining into Rename.
+2. **CallerIfcCL `.rdy.method` was None** — `wire_handlers()` set `.method` on intercepted CallerIfcCL ports but not `.rdy.method`. The O3 pipeline calls `.rdy()` which calls `.rdy.method()` — was None → crash. **Fix**: Set `.rdy.method = lambda: True` for all intercepted ports.
 
-### Still needed
-1. **Debug O3 pipeline deadlock** — instructions reach Decode but stall before Rename. Investigation needed: backward bus flow (O3Control → Frontend → Decode), Rename readiness (ROB free entries), Decode drain mechanism. May require white-box initialization of ROB free list or Rename state beyond PC.
-2. **Real riscv-tests integration** — once the pipeline can execute the hand-crafted 3-instruction program, test with real `rv64ui-p-*` binaries (needs `riscv64-unknown-elf-gcc` or pre-built binaries).
+3. **Fetch `_pending_bc` not cleared after consumption** — `@update_ff` consumed `_pending_bc_valid` but didn't set `_pending_bc = None`. The rdy lambda checks `not (_pending_bc_valid or _pending_bc is not None)`, so non-None `_pending_bc` kept rdy False forever. **Fix**: Added `s._pending_bc = None` after consumption.
+
+4. **Commit backward bus defaults caused Rename block** — After reset, `_next_bc_free_rob_entries[tid]` defaulted to 0 (ROB full) and `_next_bc_rob_empty[tid]` defaulted to False (not empty). Rename saw 0 free ROB entries and blocked immediately. **Fix**: Changed defaults to `ROBSize` and `True` respectively.
+
+**Current pipeline state** (hand-crafted 3-instruction ELF at 0x1000):
+- ✅ BAC: Idle→Running, generates non-branch FT entries at correct PC
+- ✅ Fetch: Idle→Running→FtqWait, fetches from I-Cache
+- ✅ Decode: receives instructions, sends to Rename
+- ✅ Rename: processes 1 instruction, inserts into ROB
+- ✅ ROB: gets 1 entry at cycle ~7
+- ❌ **Deadlock at Rename→IEW boundary**: The instruction in the ROB is never dispatched to IEW. IEW is completely empty. FTQ fills up, Fetch goes FtqWait, pipeline stalls. No execution, no commit.
+
+**Remaining issues to debug:**
+1. **Rename→IEW deadlock**: 1 instruction in ROB, IEW empty. Check: Dispatch reception of rename_to_iew bundle, Scoreboard signals, IQ wakeup/select, Physical register file readiness, WriteBack stall.
+2. **No real riscv-tests**: Once the pipeline executes the 3-instruction program, test with `rv64ui-p-*` binaries (needs `riscv64-unknown-elf-gcc` or pre-built).

@@ -457,14 +457,6 @@ class O3CoreBareMetalTbCL(Component):
         s.core.lsq_dcache_va_probe_pa.method = s._va_probe_pa_method
         s.core.lsq_dcache_va_probe_pa.rdy.method = lambda: True
 
-        # Clear stale pending backward bus from sim_reset().
-        # sim_reset() fires @update_once blocks which deliver a backward bus
-        # to Fetch, but Fetch's @update_ff reset clears the pending buffer
-        # BEFORE @update_once fires — so the bus gets stuck.  Clearing it
-        # here ensures the first sim_tick() can deliver a fresh backward bus.
-        s.core.frontend.fetch._pending_bc = None
-        s.core.frontend.fetch._pending_bc_valid = False
-
     def line_trace(s):
         return f"TB[halted={s.halted} exit={s.exit_code}]"
 
