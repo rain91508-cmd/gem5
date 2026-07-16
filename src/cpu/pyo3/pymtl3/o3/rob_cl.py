@@ -428,7 +428,16 @@ class ROBCL(Component):
             if req.rob_clear_can_commit_req:
                 resp.rob_clear_can_commit_ack = True
 
-            s._pending_commit_req = req
+            # Only buffer state-mutating requests (retire, squash, clear).
+            # Read-only requests (read_head, find, free_entries query) are
+            # combinational and should not block subsequent operations.
+            has_mutation = (
+                req.rob_retire_req or
+                req.rob_squash_req or
+                req.rob_clear_can_commit_req
+            )
+            if has_mutation:
+                s._pending_commit_req = req
             return resp
 
         s.rob_commit = CalleeIfcCL(
