@@ -30,6 +30,7 @@ def make_mem_iq(**kwargs):
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
     dut.iq_issue.method = lambda req: None
+    dut.iq_issue.rdy.method = lambda: True
     return dut
 
 

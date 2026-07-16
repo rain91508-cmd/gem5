@@ -168,9 +168,12 @@ class O3ControlWithMocks(Component):
         s.cpu_trap_mock = MockCapture()
 
         # Connect mocks to the actual sub-component CallerIfcCL ports.
-        # O3ControlCL's own rename_to_iew is a standalone port; the real
-        # output comes from RenameCL's rename_to_iew.
-        s.dut.rename.rename_to_iew //= s.rename_to_iew_mock.recv
+        # O3ControlCL uses an intercept pattern: Rename's rename_to_iew
+        # (CallerIfcCL) //= O3Control's rename_to_iew (CalleeIfcCL intercept),
+        # which forwards to call_rename_to_iew (external CallerIfcCL).
+        # The mock must connect to call_rename_to_iew (the external output),
+        # NOT to s.dut.rename.rename_to_iew (already internally connected).
+        s.dut.call_rename_to_iew //= s.rename_to_iew_mock.recv
 
         # backward_ctrl_out is driven by O3ControlCL's up_backward_bus
         # bridge, NOT by a sub-component port.

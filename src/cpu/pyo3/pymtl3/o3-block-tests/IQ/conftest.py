@@ -38,6 +38,7 @@ def make_int_iq(**kwargs):
     dut.sim_reset()
     # Mock CallerIfcCL outputs (no downstream connected in unit tests).
     dut.iq_issue.method = lambda req: None
+    dut.iq_issue.rdy.method = lambda: True
     return dut
 
 
@@ -58,5 +59,7 @@ def make_iq(**kwargs):
     # Mock all 5 cluster iq_issue CallerIfcCL outputs.
     for name in ("iq_issue_int", "iq_issue_float", "iq_issue_branch",
                  "iq_issue_vector", "iq_issue_mem"):
-        getattr(dut, name).method = lambda req: None
+        port = getattr(dut, name)
+        port.method = lambda req: None
+        port.rdy.method = lambda: True
     return dut
