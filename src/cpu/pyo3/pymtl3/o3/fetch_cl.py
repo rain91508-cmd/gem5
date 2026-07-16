@@ -260,6 +260,7 @@ class FetchCL(Component):
         s._pending_bac_resteer_ack_valid = [False] * cfg_max_threads
         s._pending_ftq_clear_head_history = [False] * cfg_max_threads
         s._pending_ftq_pop_req = [False] * cfg_max_threads
+        s._pending_clear_ftq_head = [False] * cfg_max_threads
         s._pending_decode_squash = None
         s._pending_decode_squash_valid = False
 
@@ -324,30 +325,31 @@ class FetchCL(Component):
 
             Spec reference: Fetch Block Spec Section 3.2 FTQ -> Fetch interface.
             Uses ftq_tid for per-thread routing (-1 = apply to all threads).
+
+            NOTE: Invalid head pushes (head_valid=False or head_entry is None)
+            are NOT buffered because:
+              1. The squash path already clears _state_ftq_head via
+                 _pending_clear_ftq_head in up_dispatch.
+              2. Buffering an invalid head would block the rdy() for a
+                 subsequent valid head push from the same @update_once cycle
+                 (e.g., FTQ squash + bac_to_ftq insert in the same cycle).
             """
             if req is None:
                 return
+            if not req.ftq_head_valid or req.ftq_head_entry is None:
+                return  # Skip invalid pushes (handled by _pending_clear_ftq_head)
             if req.ftq_tid == -1:
                 for tid in range(s._cfg_max_threads):
-                    if req.ftq_head_valid and req.ftq_head_entry is not None:
-                        s._pending_ftq_head[tid] = req.ftq_head_entry
-                        s._pending_ftq_head_valid[tid] = True
-                    else:
-                        s._pending_ftq_head[tid] = None
-                        s._pending_ftq_head_valid[tid] = True
-            else:
-                tid = req.ftq_tid
-                if req.ftq_head_valid and req.ftq_head_entry is not None:
                     s._pending_ftq_head[tid] = req.ftq_head_entry
                     s._pending_ftq_head_valid[tid] = True
-                else:
-                    s._pending_ftq_head[tid] = None
-                    s._pending_ftq_head_valid[tid] = True
+            else:
+                tid = req.ftq_tid
+                s._pending_ftq_head[tid] = req.ftq_head_entry
+                s._pending_ftq_head_valid[tid] = True
 
         s.ftq_from = CalleeIfcCL(
             method=ftq_from_method,
-            rdy=lambda: not (any(s._pending_ftq_head_valid) or
-                             any(h is not None for h in s._pending_ftq_head)),
+            rdy=lambda: not any(s._pending_ftq_head_valid),
         )
 
         # I-Cache -> Fetch (Fetch Block Spec Section 3.3.17)
@@ -571,6 +573,12 @@ class FetchCL(Component):
                     )
                     s._fq_flush_all(tid)
                     s._next_thread_skip[tid] = True
+                    # Clear cached FTQ head so Fetch doesn't see stale
+                    # FTQ data after squash. FTQ will push an invalid head
+                    # in the same cycle via its own squash handling, but
+                    # clearing locally ensures the cache is clean even if
+                    # the FTQ push has a timing bubble.
+                    s._pending_clear_ftq_head[tid] = True
 
                 # GAP-03: Drain stall from backward bus (Spec Change 6)
                 if bc.stalls_drain[tid]:
@@ -590,6 +598,8 @@ class FetchCL(Component):
                 )
                 s._fq_flush_all(tid)
                 s._next_thread_skip[tid] = True
+                # Clear cached FTQ head (same rationale as commit squash)
+                s._pending_clear_ftq_head[tid] = True
                 s._pending_decode_squash = None
                 s._pending_decode_squash_valid = False
 
@@ -711,9 +721,14 @@ class FetchCL(Component):
             Spec reference: Fetch Block Spec Section 2.10 SMT Fetch Policy.
             RoundRobin policy:
               - Filter candidates to threads in eligible status
-                (Running, IcacheAccessComplete, Idle)
+                (Running, IcacheAccessComplete, Idle, Squashing, FtqWait)
               - Rotate through priority_list
               - Return selected thread ID or InvalidThreadID
+
+            Squashing threads MUST be ticked so they can transition out
+            of the Squashing transient state (Priority 6 in
+            _check_signals_and_update). Excluding them causes a
+            permanent deadlock once any thread enters Squashing.
 
             Thread selection and data availability are separate concerns.
             A thread may be Running but waiting for I-cache data; the
@@ -745,6 +760,7 @@ class FetchCL(Component):
                     FetchStatus.IcacheAccessComplete,
                     FetchStatus.Idle,
                     FetchStatus.FtqWait,
+                    FetchStatus.Squashing,
                 ):
                     # Mark selected thread as skipped (equivalent to moving to back)
                     s._next_thread_skip[tid] = True
@@ -1021,6 +1037,7 @@ class FetchCL(Component):
                     FetchStatus.IcacheAccessComplete,
                     FetchStatus.Idle,
                     FetchStatus.FtqWait,
+                    FetchStatus.Squashing,
                 ):
                     count += 1
             return count
@@ -1278,6 +1295,7 @@ class FetchCL(Component):
                 s._pending_icache_resp_consumed = [False] * cfg_max_threads
                 s._pending_ftq_clear_head_history = [False] * cfg_max_threads
                 s._pending_ftq_pop_req = [False] * cfg_max_threads
+                s._pending_clear_ftq_head = [False] * cfg_max_threads
 
                 # Reset CallerIfcCL buffers
                 s._next_caller_icache_req_valid = False
@@ -1316,6 +1334,14 @@ class FetchCL(Component):
             else:
                 # --- Apply pending CalleeIfcCL buffers to state ---
 
+                # Squash-triggered FTQ head clear (applied first so that
+                # any concurrent FTQ push of a fresh head from BAC's new
+                # fetch targets overrides the cleared state).
+                for tid in range(s._cfg_max_threads):
+                    if s._pending_clear_ftq_head[tid]:
+                        s._state_ftq_head[tid] = None
+                        s._pending_clear_ftq_head[tid] = False
+
                 # FTQ head entries (Fetch Block Spec Section 3.2)
                 for tid in range(s._cfg_max_threads):
                     if s._pending_ftq_head_valid[tid]:
@@ -1327,6 +1353,7 @@ class FetchCL(Component):
                     if s._pending_icache_resp_valid[tid]:
                         s._state_icache_resp_buf[tid] = s._pending_icache_resp[tid]
                         s._pending_icache_resp_valid[tid] = False
+                        s._pending_icache_resp[tid] = None  # Clear stale ref so rdy() can accept next response
 
                 # Backward control bus (Fetch Block Spec Section 3.3)
                 if s._pending_bc_valid:
@@ -1342,6 +1369,7 @@ class FetchCL(Component):
                             s._pending_bac_resteer_ack[tid]
                         )
                         s._pending_bac_resteer_ack_valid[tid] = False
+                        s._pending_bac_resteer_ack[tid] = None  # Clear stale ref so rdy() can accept next ack
 
                 # Apply pending icache resp consumed flags (R15: clear state buffer)
                 for tid in range(s._cfg_max_threads):

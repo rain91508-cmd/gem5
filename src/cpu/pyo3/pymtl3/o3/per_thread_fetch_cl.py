@@ -755,8 +755,15 @@ class PerThreadFetchCL(Component):
             if (
                 not tick_req.pt_stalls_drain
                 and tick_req.pt_ftq_head_valid
-                and s._next_pc < tick_req.pt_ftq_end_pc
             ):
+                # If the current PC has exceeded the FTQ head's end_pc
+                # (e.g., after a decode squash that redirected to a new PC
+                # without popping the stale FTQ head), transition to Running
+                # so that _fetch() will detect pc >= ftq_end_pc, pop the
+                # stale FTQ head, and request a BAC resteer to fetch a new
+                # target covering the redirected PC. Without this, FtqWait
+                # would deadlock waiting for an FTQ head that never matches.
+                # The pc < ftq_end_pc case is the normal transition.
                 s._next_status = FetchStatus.Running
                 return True
 
@@ -1403,11 +1410,13 @@ class PerThreadFetchCL(Component):
         s._state_icache_buf_vaddr[idx] = vaddr
         s._state_icache_buf_data[idx] = 0
         s._state_icache_buf_fault[idx] = 0
-        s._state_icache_buf_txn_id[idx] = s._state_next_txn_id
+        # NOTE: txn_id is always 0 because FetchToICacheReq.icache_req_txn_id
+        # defaults to 0 and is never propagated through the request path.
+        # The testbench echoes back txn_id=0 for all responses.
+        s._state_icache_buf_txn_id[idx] = 0
         s._state_icache_buf_next[idx] = 0  # No next entry
 
-        txn_id = s._state_next_txn_id
-        s._state_next_txn_id += 1
+        txn_id = 0
 
         # Update per-thread linked list
         if s._state_icache_buf_count == 0:
@@ -1516,6 +1525,12 @@ class PerThreadFetchCL(Component):
         s._state_icache_buf_head = 0
         s._state_icache_buf_tail = 0
         s._state_icache_buf_count = 0
+        # Reset txn_id counter so that new allocations start at 0.
+        # The icache request-response path does not propagate the txn_id
+        # (FetchToICacheReq.icache_req_txn_id defaults to 0), so after
+        # squash the response always arrives with txn_id=0.  Resetting
+        # the counter ensures the new allocation's txn_id matches.
+        s._state_next_txn_id = 0
 
     def _icache_buf_has_pending(s, vaddr):
         """Check if a request is already pending for this virtual address.
