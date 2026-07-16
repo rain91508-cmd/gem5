@@ -24,8 +24,10 @@ class CommitToROBReq:
 
     Commit issues read/retire/clear as combinational operations; squash is a
     one-cycle pulse that starts a multi-cycle walk. Checkpoint metadata
-    (ADR 0005, Spec Section 1.5) is carried alongside the thread field
-    ``rob_squash_thread`` which doubles as the checkpoint-owner thread.
+    (ADR 0005, Spec Section 1.5) was previously carried on this dataclass
+    but is now split into dedicated ``ROBCkptSaveReq`` / ``ROBCkptRestoreReq``
+    interfaces driven by Rename (per spec §1.5 — "Rename signals checkpoint
+    save/restore events as metadata updates").
     """
 
     rob_read_head_req: bool = False
@@ -47,12 +49,6 @@ class CommitToROBReq:
     bc_thread_exiting: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
     )
-    # Checkpoint metadata update (ADR 0005, Spec Section 1.5).
-    # rob_squash_thread identifies the owning thread for both save and restore.
-    rob_ckpt_save_valid: bool = False
-    rob_ckpt_save_seqnum: int = 0
-    rob_ckpt_restore_valid: bool = False
-    rob_ckpt_restore_seqnum: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -74,10 +70,6 @@ class CommitToROBReq:
                 self.rob_clear_can_commit_seqnum
             ),
             "bc_thread_exiting": [bool(v) for v in self.bc_thread_exiting],
-            "rob_ckpt_save_valid": bool(self.rob_ckpt_save_valid),
-            "rob_ckpt_save_seqnum": _u48(self.rob_ckpt_save_seqnum),
-            "rob_ckpt_restore_valid": bool(self.rob_ckpt_restore_valid),
-            "rob_ckpt_restore_seqnum": _u48(self.rob_ckpt_restore_seqnum),
         }
 
     @classmethod
@@ -106,10 +98,6 @@ class CommitToROBReq:
             bc_thread_exiting=d.get(
                 "bc_thread_exiting", [False] * P.MaxThreads
             ),
-            rob_ckpt_save_valid=d.get("rob_ckpt_save_valid", False),
-            rob_ckpt_save_seqnum=d.get("rob_ckpt_save_seqnum", 0),
-            rob_ckpt_restore_valid=d.get("rob_ckpt_restore_valid", False),
-            rob_ckpt_restore_seqnum=d.get("rob_ckpt_restore_seqnum", 0),
         )
 
 
@@ -353,6 +341,91 @@ class ROBClearCanCommitResp:
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "ROBClearCanCommitResp":
+        return cls(ack=d.get("ack", False))
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint metadata update interfaces (ADR 0005, Spec §1.5).
+#
+# Rename signals checkpoint save/restore events as metadata updates so the
+# ROB can bound the Phase 2 forward-replay range (spec §3.6).  The ROB does
+# NOT initiate saves/restores; it consumes them as metadata updates.
+# Per ADR 0005 §8, save captures pre-rename state: ckpt_seqnum =
+# trigger.seqNum, recorded before the trigger's dest regs are renamed.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ROBCkptSaveReq:
+    """Rename -> ROB checkpoint save metadata (spec §1.5, ADR 0005).
+
+    On save, the ROB records:
+      - ``ckpt_seqnum[tid] = seqnum`` (the trigger instruction's seqNum)
+      - ``ckpt_slot_index[tid] = tail_ptr[tid]`` (SRAM slot where the
+        trigger will be inserted; pre-rename capture per ADR 0005 §8)
+
+    The trigger itself is not yet in the ROB at save time.  After save,
+    Rename resumes and inserts the trigger at ``tail_ptr[tid]``, making
+    that slot the oldest surviving entry when this checkpoint is later
+    restored (Phase 2 walk range: ``ckpt_seqnum < seqnum <= SQ``).
+    """
+    tid: int = 0
+    seqnum: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"tid": self.tid, "seqnum": _u48(self.seqnum)}
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ROBCkptSaveReq":
+        return cls(tid=d.get("tid", 0), seqnum=d.get("seqnum", 0))
+
+
+@dataclass
+class ROBCkptSaveResp:
+    """Response for rob_ckpt_save."""
+    ack: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"ack": bool(self.ack)}
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ROBCkptSaveResp":
+        return cls(ack=d.get("ack", False))
+
+
+@dataclass
+class ROBCkptRestoreReq:
+    """Rename -> ROB checkpoint restore metadata (spec §1.5, ADR 0005).
+
+    On restore, the ROB records:
+      - ``ckpt_seqnum[tid] = seqnum`` (the restored checkpoint's seqNum)
+      - ``ckpt_slot_index[tid]`` recomputed by scanning from head for the
+        first entry with ``seqnum > seqnum`` (oldest surviving entry,
+        matching Phase 2 walk start per spec §3.6.1).  Falls back to
+        ``head_ptr[tid]`` if no such entry exists (empty ROB or all
+        entries older than the checkpoint).
+    """
+    tid: int = 0
+    seqnum: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"tid": self.tid, "seqnum": _u48(self.seqnum)}
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ROBCkptRestoreReq":
+        return cls(tid=d.get("tid", 0), seqnum=d.get("seqnum", 0))
+
+
+@dataclass
+class ROBCkptRestoreResp:
+    """Response for rob_ckpt_restore."""
+    ack: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"ack": bool(self.ack)}
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ROBCkptRestoreResp":
         return cls(ack=d.get("ack", False))
 
 

@@ -216,9 +216,7 @@ def make_inst(seqnum, tid=0, pc=0, num_dests=0,
 def make_commit_req(read_head=False, retire=False, squash=False, find=False,
                     thread=0, retire_count=0, squash_seqnum=0, find_seqnum=0,
                     clear_can_commit=False, clear_seqnum=0,
-                    bc_thread_exiting=None,
-                    ckpt_save_valid=False, ckpt_save_seqnum=0,
-                    ckpt_restore_valid=False, ckpt_restore_seqnum=0):
+                    bc_thread_exiting=None):
     """Create a CommitToROBReq.
 
     Args:
@@ -234,10 +232,11 @@ def make_commit_req(read_head=False, retire=False, squash=False, find=False,
         clear_seqnum: seqnum of head entry being cleared
         bc_thread_exiting: per-thread thread-exiting override (Spec 3.5).
             Accepts an int (sets that thread to True) or a list of bools.
-        ckpt_save_valid: ADR 0005 checkpoint save metadata pulse
-        ckpt_save_seqnum: seqnum of the trigger instruction (save)
-        ckpt_restore_valid: ADR 0005 checkpoint restore metadata pulse
-        ckpt_restore_seqnum: seqnum of the restored checkpoint
+
+    Note: ADR 0005 checkpoint save/restore metadata is now driven by
+    Rename via the dedicated ``rob_ckpt_save`` / ``rob_ckpt_restore``
+    CalleeIfcCLs (see ``rob_ckpt_save`` / ``rob_ckpt_restore`` helpers).
+    The legacy ckpt_* fields on CommitToROBReq have been removed.
     """
     from o3.interfaces.commit_rob_ifc import CommitToROBReq
     from o3.params import O3Params as P
@@ -257,10 +256,6 @@ def make_commit_req(read_head=False, retire=False, squash=False, find=False,
         rob_clear_can_commit_req=clear_can_commit,
         rob_clear_can_commit_thread=thread,
         rob_clear_can_commit_seqnum=clear_seqnum,
-        rob_ckpt_save_valid=ckpt_save_valid,
-        rob_ckpt_save_seqnum=ckpt_save_seqnum,
-        rob_ckpt_restore_valid=ckpt_restore_valid,
-        rob_ckpt_restore_seqnum=ckpt_restore_seqnum,
     )
     if bc_thread_exiting is not None:
         if isinstance(bc_thread_exiting, int):
@@ -302,6 +297,28 @@ def rob_clear_can_commit(rob, tid=0, seqnum=0):
     """Clear can_commit via rob_clear_can_commit CalleeIfcCL."""
     from o3.interfaces.commit_rob_ifc import ROBClearCanCommitReq
     return rob.rob_clear_can_commit(ROBClearCanCommitReq(tid=tid, seqnum=seqnum))
+
+
+def rob_ckpt_save(rob, tid=0, seqnum=0):
+    """Issue checkpoint save via rob_ckpt_save CalleeIfcCL (ADR 0005, §1.5).
+
+    On save, the ROB records ``ckpt_seqnum[tid] = seqnum`` and
+    ``ckpt_slot_index[tid] = tail_ptr[tid]`` (slot where the trigger
+    will be inserted; pre-rename capture per ADR 0005 §8).
+    """
+    from o3.interfaces.commit_rob_ifc import ROBCkptSaveReq
+    return rob.rob_ckpt_save(ROBCkptSaveReq(tid=tid, seqnum=seqnum))
+
+
+def rob_ckpt_restore(rob, tid=0, seqnum=0):
+    """Issue checkpoint restore via rob_ckpt_restore CalleeIfcCL (ADR 0005, §1.5).
+
+    On restore, the ROB records ``ckpt_seqnum[tid] = seqnum`` and
+    recomputes ``ckpt_slot_index[tid]`` by scanning from head for the
+    first entry with ``seqnum > seqnum`` (oldest surviving entry).
+    """
+    from o3.interfaces.commit_rob_ifc import ROBCkptRestoreReq
+    return rob.rob_ckpt_restore(ROBCkptRestoreReq(tid=tid, seqnum=seqnum))
 
 
 # ---------------------------------------------------------------------------

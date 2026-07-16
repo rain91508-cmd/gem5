@@ -50,6 +50,10 @@ from .interfaces.commit_rob_ifc import (
     ROBSquashResp,
     ROBClearCanCommitReq,
     ROBClearCanCommitResp,
+    ROBCkptSaveReq,
+    ROBCkptSaveResp,
+    ROBCkptRestoreReq,
+    ROBCkptRestoreResp,
 )
 from .interfaces.wb_rob_ifc import WBToROBUpdate
 from .interfaces.types import PhysRegId, RegId, FaultInfo
@@ -246,6 +250,10 @@ class ROBCL(Component):
         # Each entry: [req, walk_ptr, in_progress, done, abort]
         s._pending_replay_walk = None
         s._pending_free_walk = None
+        # ADR 0005: checkpoint metadata pending buffers (spec §1.5).
+        # One slot each — save/restore are 1-cycle pulses from Rename.
+        s._pending_ckpt_save_req = None
+        s._pending_ckpt_restore_req = None
 
         # ------------------------------------------------------------------
         # Pre-allocated response objects (reused across calls)
@@ -481,6 +489,51 @@ class ROBCL(Component):
             method=_rob_clear_can_commit_method,
             rdy=lambda: s._pending_clear_can_commit_req is None,
             Type=ROBClearCanCommitResp,
+        )
+
+        # ------------------------------------------------------------------
+        # rob_ckpt_save -- Spec §1.5, ADR 0005: Checkpoint save metadata
+        # ------------------------------------------------------------------
+
+        def _rob_ckpt_save_method(req):
+            """Buffer checkpoint save metadata for @update_ff (spec §1.5).
+
+            On save, ``ckpt_seqnum[tid] = seqnum`` and
+            ``ckpt_slot_index[tid] = tail_ptr[tid]`` (slot where the
+            trigger will be inserted; pre-rename capture per ADR 0005 §8).
+            """
+            resp = ROBCkptSaveResp()
+            resp.ack = True
+            s._pending_ckpt_save_req = req
+            return resp
+
+        s.rob_ckpt_save = CalleeIfcCL(
+            method=_rob_ckpt_save_method,
+            rdy=lambda: s._pending_ckpt_save_req is None,
+            Type=ROBCkptSaveResp,
+        )
+
+        # ------------------------------------------------------------------
+        # rob_ckpt_restore -- Spec §1.5, ADR 0005: Checkpoint restore metadata
+        # ------------------------------------------------------------------
+
+        def _rob_ckpt_restore_method(req):
+            """Buffer checkpoint restore metadata for @update_ff (spec §1.5).
+
+            On restore, ``ckpt_seqnum[tid] = seqnum`` and
+            ``ckpt_slot_index[tid]`` is recomputed by scanning from head
+            for the first entry with ``seqnum > seqnum`` (oldest surviving
+            entry, matching Phase 2 walk start per spec §3.6.1).
+            """
+            resp = ROBCkptRestoreResp()
+            resp.ack = True
+            s._pending_ckpt_restore_req = req
+            return resp
+
+        s.rob_ckpt_restore = CalleeIfcCL(
+            method=_rob_ckpt_restore_method,
+            rdy=lambda: s._pending_ckpt_restore_req is None,
+            Type=ROBCkptRestoreResp,
         )
 
         # ------------------------------------------------------------------
@@ -843,6 +896,8 @@ class ROBCL(Component):
                 s._pending_wb_update = None
                 s._pending_replay_walk = None
                 s._pending_free_walk = None
+                s._pending_ckpt_save_req = None
+                s._pending_ckpt_restore_req = None
                 return
 
             # Clear entries_changed pulse (spec Section 1.6)
@@ -870,10 +925,51 @@ class ROBCL(Component):
             squash_req = s._pending_squash_req
             clear_cc_req = s._pending_clear_can_commit_req
 
-            # 2. Process checkpoint metadata (ADR 0005, Spec Section 1.5)
-            # NOTE: checkpoint save/restore was carried on CommitToROBReq;
-            # it is not yet split into a separate interface.  Skip for now.
-            # TODO: add rob_ckpt_save / rob_ckpt_restore CalleeIfcCLs.
+            # 2. Process checkpoint metadata (ADR 0005, Spec §1.5, §2.1, §3.6)
+            # Save: ckpt_seqnum = trigger seqnum, ckpt_slot_index = tail_ptr
+            # (slot where trigger will be inserted; pre-rename capture).
+            if s._pending_ckpt_save_req is not None:
+                sreq = s._pending_ckpt_save_req
+                stid = sreq.tid
+                if stid < s._cfg_max_threads:
+                    s._state_ckpt_seqnum[stid] = sreq.seqnum
+                    s._state_ckpt_save_seqnum[stid] = sreq.seqnum
+                    max_e = s._state_max_entries[stid]
+                    if max_e > 0:
+                        s._state_ckpt_slot_index[stid] = (
+                            s._state_tail_ptr[stid] % max_e
+                        )
+                    else:
+                        s._state_ckpt_slot_index[stid] = 0
+                s._pending_ckpt_save_req = None
+
+            # Restore: ckpt_seqnum = restored seqnum; recompute
+            # ckpt_slot_index by scanning from head for first entry with
+            # seqnum > restore_seqnum (oldest surviving entry, matching
+            # Phase 2 walk start per spec §3.6.1).  Fall back to head_ptr
+            # if no such entry exists (empty ROB or all entries older).
+            if s._pending_ckpt_restore_req is not None:
+                rreq = s._pending_ckpt_restore_req
+                rtid = rreq.tid
+                if rtid < s._cfg_max_threads:
+                    s._state_ckpt_seqnum[rtid] = rreq.seqnum
+                    s._state_ckpt_restore_seqnum[rtid] = rreq.seqnum
+                    new_slot = s._state_head_ptr[rtid]
+                    cnt = s._state_count[rtid]
+                    max_e = s._state_max_entries[rtid]
+                    for i in range(s._cfg_rob_size):
+                        if i >= cnt:
+                            break
+                        lp = s._state_head_ptr[rtid] + i
+                        if max_e > 0:
+                            lp = lp % max_e
+                        phys_idx = s._phys_index(rtid, lp)
+                        entry = s._state_rob_entries[phys_idx]
+                        if entry.seqnum > rreq.seqnum:
+                            new_slot = lp
+                            break
+                    s._state_ckpt_slot_index[rtid] = new_slot
+                s._pending_ckpt_restore_req = None
 
             # 3. Initiate squash (spec Section 3.5)
             if squash_req is not None:

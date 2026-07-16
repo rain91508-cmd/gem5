@@ -58,6 +58,12 @@ from .interfaces.rename_rob_ifc import (
     RenameROBInsertResp,
     RenameROBSquashWalkResp,
 )
+from .interfaces.commit_rob_ifc import (
+    ROBCkptSaveReq,
+    ROBCkptSaveResp,
+    ROBCkptRestoreReq,
+    ROBCkptRestoreResp,
+)
 from .interfaces.rename_commit_fip_ifc import (
     RenameCommitFIPWriteReq,
     RenameCommitFIPWriteResp,
@@ -527,6 +533,14 @@ class RenameCL(Component):
         # Rename -> Commit FIP write (Spec Section 1.8)
         s.cmt_fip_write = CallerIfcCL(Type=RenameCommitFIPWriteResp)
 
+        # ADR 0005: Rename -> ROB checkpoint metadata (spec §1.5).
+        # ckpt_save/ckpt_restore update ROB's ckpt_seqnum/ckpt_slot_index
+        # to bound Phase 2 forward replay range.  External //= wired at
+        # O3ControlCL (s.rename.rob_ckpt_save //= s.rob.rob_ckpt_save).
+        # Guarded call sites allow standalone Rename tests (unconnected).
+        s.rob_ckpt_save = CallerIfcCL(Type=ROBCkptSaveResp)
+        s.rob_ckpt_restore = CallerIfcCL(Type=ROBCkptRestoreResp)
+
         # ------------------------------------------------------------------
         # Internal CallerIfcCL ports (connected to RenameMapCL sub-component
         # for CalleeIfcCL method forwarding — avoids direct sub-component
@@ -995,6 +1009,16 @@ class RenameCL(Component):
                                 ckpt_req.rmap_ckpt_restore_tid = tid
                                 ckpt_req.rmap_ckpt_restore_seqnum = squash_sq
                                 s.call_rename_map_ckpt_restore(ckpt_req)
+                            # ADR 0005: Notify ROB to update its
+                            # ckpt_seqnum/ckpt_slot_index metadata
+                            # (spec §1.5).  Guarded so standalone
+                            # Rename tests (unconnected CallerIfcCL)
+                            # do not crash.
+                            if (s.rob_ckpt_restore.rdy.method is not None
+                                    and s.rob_ckpt_restore.rdy()):
+                                s.rob_ckpt_restore(ROBCkptRestoreReq(
+                                    tid=tid, seqnum=best_seqnum,
+                                ))
                         else:
                             # CAM miss (architectural impossibility per
                             # ADR 0005 interval-counter safety net, but
@@ -1326,6 +1350,15 @@ class RenameCL(Component):
                         s._pending_ckpt_meta_save = (
                             save_slot, tid, ckpt_trigger_seqnum
                         )
+                        # ADR 0005: Notify ROB to update its
+                        # ckpt_seqnum/ckpt_slot_index metadata
+                        # (spec §1.5).  Guarded so standalone Rename
+                        # tests (unconnected CallerIfcCL) do not crash.
+                        if (s.rob_ckpt_save.rdy.method is not None
+                                and s.rob_ckpt_save.rdy()):
+                            s.rob_ckpt_save(ROBCkptSaveReq(
+                                tid=tid, seqnum=ckpt_trigger_seqnum,
+                            ))
 
                 if len(collected) == 0:
                     # Could not collect any (LQ/SQ full or serialize stall)

@@ -111,6 +111,11 @@ class O3ControlCL(Component):
         # 1. Rename.rob_insert -> ROB.rob_insert
         s.rename.rob_insert //= s.rob.rob_insert
 
+        # 2. ADR 0005: Rename.rob_ckpt_save/restore -> ROB.rob_ckpt_save/restore
+        # Checkpoint metadata updates bound Phase 2 forward replay range.
+        s.rename.rob_ckpt_save //= s.rob.rob_ckpt_save
+        s.rename.rob_ckpt_restore //= s.rob.rob_ckpt_restore
+
         # 3. Rename.cmt_fip_write -> Commit.fip_write
         s.rename.cmt_fip_write //= s.commit.fip_write
 

@@ -29,6 +29,8 @@ from .conftest import (
     rob_retire,
     rob_squash,
     rob_clear_can_commit,
+    rob_ckpt_save,
+    rob_ckpt_restore,
 )
 
 
@@ -934,23 +936,95 @@ class TestSquashRecoveryWalkADR0005:
     def test_rob_ckpt_metadata_save_restore(self):
         """ADR 0005: checkpoint save/restore metadata updates ckpt_seqnum.
 
-        Save: rob_ckpt_save_valid + rob_ckpt_save_seqnum sets
-        ckpt_seqnum[tid] = save_seqnum and ckpt_slot_index[tid] = tail_ptr.
-        Restore: rob_ckpt_restore_valid + rob_ckpt_restore_seqnum sets
-        ckpt_seqnum[tid] = restore_seqnum and recomputes ckpt_slot_index.
+        Save: rob_ckpt_save sets ckpt_seqnum[tid] = save_seqnum and
+        ckpt_slot_index[tid] = tail_ptr[tid] (slot where the trigger
+        will be inserted; pre-rename capture per ADR 0005 §8).
+        Restore: rob_ckpt_restore sets ckpt_seqnum[tid] = restore_seqnum
+        and recomputes ckpt_slot_index[tid] by scanning from head for
+        the first entry with seqnum > restore_seqnum (oldest surviving
+        entry, matching Phase 2 walk start per spec §3.6.1).
         """
         rob = make_rob()
-        # Insert 3 entries (seqnums 1,2,3)
+        # Insert 2 entries (seqnums 1, 2).  Per ADR 0005 §8 pre-rename
+        # capture, save happens BEFORE the trigger is renamed/inserted,
+        # so the trigger (seqnum=3) is not yet in the ROB at save time.
+        # After insert: tail_ptr[0] = 2 (next free slot).
+        # Both entries marked can_commit=True so seqnum=1 can be retired
+        # later (retire requires head.can_commit).
         rob.rob_insert(make_insert_req(
-            [True, True, True], thread=0,
-            inst_list=[make_inst(1), make_inst(2), make_inst(3)],
+            [True, True], thread=0,
+            inst_list=[make_inst(1), make_inst(2)],
+            set_can_commit=[True, True],
         ))
         rob.sim_tick()
-        # TODO: ckpt save/restore not yet split into separate CalleeIfcCLs.
-        # The old CommitToROBReq carried rob_ckpt_save_valid/rob_ckpt_restore_valid
-        # which need rob_ckpt_save / rob_ckpt_restore interfaces.
-        import pytest
-        pytest.skip("ckpt save/restore interfaces not yet split from CommitToROBReq")
+        assert rob.get_tail_ptr(0) == 2
+
+        # Save checkpoint with seqnum=3 (trigger's seqnum, not yet in ROB).
+        # ckpt_slot_index should be tail_ptr=2 (where trigger will go).
+        resp = rob_ckpt_save(rob, tid=0, seqnum=3)
+        assert resp.ack is True
+        rob.sim_tick()  # @update_ff commits the state update
+        assert rob.get_ckpt_seqnum(0) == 3
+        assert rob.get_ckpt_slot_index(0) == 2
+
+        # Insert the trigger (seqnum=3) at slot 2; tail_ptr becomes 3.
+        rob.rob_insert(make_insert_req(
+            [True], thread=0, inst_list=[make_inst(3)],
+        ))
+        rob.sim_tick()
+        assert rob.get_tail_ptr(0) == 3
+
+        # Insert one more entry (seqnum=4) at slot 3; tail_ptr becomes 4.
+        rob.rob_insert(make_insert_req(
+            [True], thread=0, inst_list=[make_inst(4)],
+        ))
+        rob.sim_tick()
+        assert rob.get_tail_ptr(0) == 4
+
+        # Retire seqnum=1 (advances head_ptr from 0 to 1; ROB now has
+        # seqnums 2,3,4 at slots 1,2,3; head_ptr=1, count=3, tail_ptr=4).
+        rob_retire(rob, tid=0, count=1)
+        rob.sim_tick()
+        assert rob.get_head_ptr(0) == 1
+        assert rob.get_count(0) == 3
+
+        # Restore checkpoint with seqnum=3.  ROB scans from head (slot 1)
+        # for the first entry with seqnum > 3.  Slot 1 (seqnum=2) ≤ 3,
+        # slot 2 (seqnum=3) ≤ 3, slot 3 (seqnum=4) > 3 → match at slot 3.
+        resp = rob_ckpt_restore(rob, tid=0, seqnum=3)
+        assert resp.ack is True
+        rob.sim_tick()  # @update_ff commits the state update
+        assert rob.get_ckpt_seqnum(0) == 3
+        assert rob.get_ckpt_slot_index(0) == 3
+
+    def test_rob_ckpt_save_reset_to_zero(self):
+        """Reset clears ckpt_seqnum and ckpt_slot_index (Spec §6.3)."""
+        rob = make_rob()
+        rob_ckpt_save(rob, tid=0, seqnum=42)
+        rob.sim_tick()
+        assert rob.get_ckpt_seqnum(0) == 42
+        # Re-run reset to verify clearing.
+        rob.sim_reset()
+        assert rob.get_ckpt_seqnum(0) == 0
+        assert rob.get_ckpt_slot_index(0) == 0
+
+    def test_rob_ckpt_restore_falls_back_to_head_ptr(self):
+        """Restore with no surviving entry (all older than ckpt_seqnum)
+        falls back to head_ptr (Spec §3.6.1 — Phase 2 walk range empty).
+        """
+        rob = make_rob()
+        # Insert 2 entries (seqnums 1, 2); head_ptr=0, count=2.
+        rob.rob_insert(make_insert_req(
+            [True, True], thread=0,
+            inst_list=[make_inst(1), make_inst(2)],
+        ))
+        rob.sim_tick()
+        # Restore with seqnum=10 (greater than all in-ROB seqnums).
+        # No entry has seqnum > 10 → fall back to head_ptr=0.
+        rob_ckpt_restore(rob, tid=0, seqnum=10)
+        rob.sim_tick()
+        assert rob.get_ckpt_seqnum(0) == 10
+        assert rob.get_ckpt_slot_index(0) == 0  # head_ptr[0]
 
 
 class TestFindBySeqNum:
