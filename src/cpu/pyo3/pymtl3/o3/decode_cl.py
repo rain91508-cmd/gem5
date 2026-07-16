@@ -1524,21 +1524,23 @@ class DecodeCL(Component):
 
             # Decode -> Rename (Spec Section 1.2)
             if s._next_caller_decode_to_rename_valid:
-                _rdy = s.decode_to_rename.rdy.method is not None and s.decode_to_rename.rdy()
-                if s.decode_to_rename.rdy.method is None or _rdy:
-                    if s.decode_to_rename.rdy.method is not None:
+                _is_connected = s.decode_to_rename.rdy.method is not None
+                _rdy = _is_connected and s.decode_to_rename.rdy()
+                if not _is_connected or _rdy:
+                    if _is_connected:
                         s.decode_to_rename(s._next_caller_decode_to_rename_req)
-                    # Drain DR buffer entries that were sent to Rename.
-                    # Rename receives instruction data via the DecodeToRenameReq
-                    # message; the DR buffer copies are no longer needed.
-                    # Pop count entries for the selected thread.
-                    _drain_tid = s._next_caller_decode_to_rename_req.dr_insts[0].dr_inst_tid if (
-                        s._next_caller_decode_to_rename_req.dr_size > 0
-                        and s._next_caller_decode_to_rename_req.dr_insts[0] is not None
-                    ) else 0
-                    _drain_count = s._next_caller_decode_to_rename_req.dr_size
-                    for _ in range(_drain_count):
-                        _dr_pop_head(_drain_tid)
+                        # Drain DR buffer entries that were sent to Rename.
+                        # Rename receives instruction data via the DecodeToRenameReq
+                        # message; the DR buffer copies are no longer needed.
+                        # Only drain when the interface is connected (standalone
+                        # tests rely on DR buffer retaining entries for dr_pop).
+                        _drain_tid = s._next_caller_decode_to_rename_req.dr_insts[0].dr_inst_tid if (
+                            s._next_caller_decode_to_rename_req.dr_size > 0
+                            and s._next_caller_decode_to_rename_req.dr_insts[0] is not None
+                        ) else 0
+                        _drain_count = s._next_caller_decode_to_rename_req.dr_size
+                        for _ in range(_drain_count):
+                            _dr_pop_head(_drain_tid)
                     s._next_caller_decode_to_rename_valid = False
                     # NOTE: This fix unblocks the Decode→Rename pipeline but
                     # exposes pre-existing bugs in the execution backend

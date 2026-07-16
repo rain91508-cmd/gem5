@@ -81,20 +81,121 @@ def reset_pymtl3_test_state():
 # ---------------------------------------------------------------------------
 
 class MockROB(Component):
-    """Mock ROB callee that captures CommitToROBReq calls."""
+    """Mock ROB callee that captures CommitToROBReq calls.
+
+    Provides split CalleeIfcCL interfaces (rob_read_head, rob_retire,
+    rob_squash, rob_clear_can_commit) matching CommitCL's split
+    CallerIfcCL ports.  Also keeps the legacy rob_commit for backward
+    compatibility with tests that push via commit.rob_resp().
+    """
 
     def construct(s, max_threads=1):
-        s.captured_reqs = []
-        s.next_resp = None
+        from o3.interfaces.commit_rob_ifc import (
+            ROBToCommitResp,
+            ROBReadHeadResp,
+            ROBRetireResp,
+            ROBSquashResp,
+            ROBClearCanCommitResp,
+        )
+
+        s.captured_reqs = []       # Legacy CommitToROBReq captures (for test assertions)
+        s.next_resp = None         # Pre-canned ROBToCommitResp for rob_read_head
         s._max_threads = max_threads
 
+        # --- rob_read_head: read-only, always ready ---
+        def _rob_read_head_method(req):
+            """Return the pre-canned ROBToCommitResp or a default empty one."""
+            if s.next_resp is not None:
+                resp_val = s.next_resp
+            else:
+                resp_val = _make_default_resp()
+            # Build a ROBReadHeadResp from the legacy ROBToCommitResp fields
+            from o3.interfaces.commit_rob_ifc import ROBReadHeadResp
+            return ROBReadHeadResp(
+                head_inst=resp_val.rob_head_inst,
+                head_valid=resp_val.rob_head_valid,
+                head_ready=resp_val.rob_head_ready,
+                head_valid_per_thread=list(resp_val.rob_head_valid_per_thread),
+                head_ready_per_thread=list(resp_val.rob_head_ready_per_thread),
+                free_entries_per_thread=list(resp_val.rob_free_entries_per_thread),
+                is_empty_per_thread=list(resp_val.rob_is_empty_per_thread),
+                entries_changed=list(resp_val.rob_entries_changed),
+                youngest_seqnum=list(resp_val.rob_youngest_seqnum),
+                can_commit=resp_val.rob_can_commit,
+                free_entries=resp_val.rob_free_entries,
+                find_inst=resp_val.rob_find_inst,
+            )
+
+        s.rob_read_head = CalleeIfcCL(
+            method=_rob_read_head_method,
+            rdy=lambda: True,
+        )
+
+        # --- rob_retire: captures retire requests ---
+        def _rob_retire_method(req):
+            """Capture retire request as a legacy CommitToROBReq for test assertions."""
+            from o3.interfaces.commit_rob_ifc import CommitToROBReq
+            creq = CommitToROBReq()
+            creq.rob_retire_req = True
+            creq.rob_retire_thread = req.tid
+            creq.rob_retire_count = req.count
+            s.captured_reqs.append(creq)
+            return ROBRetireResp()
+
+        s.rob_retire = CalleeIfcCL(
+            method=_rob_retire_method,
+            rdy=lambda: True,
+        )
+
+        # --- rob_squash: captures squash requests ---
+        def _rob_squash_method(req):
+            """Capture squash request as a legacy CommitToROBReq for test assertions."""
+            from o3.interfaces.commit_rob_ifc import CommitToROBReq
+            creq = CommitToROBReq()
+            creq.rob_squash_req = True
+            creq.rob_squash_thread = req.tid
+            creq.rob_squash_seqnum = req.seqnum
+            s.captured_reqs.append(creq)
+            return ROBSquashResp()
+
+        s.rob_squash = CalleeIfcCL(
+            method=_rob_squash_method,
+            rdy=lambda: True,
+        )
+
+        # --- rob_clear_can_commit: captures clear_can_commit requests ---
+        def _rob_clear_can_commit_method(req):
+            """Capture clear_can_commit request as a legacy CommitToROBReq for test assertions."""
+            from o3.interfaces.commit_rob_ifc import CommitToROBReq
+            creq = CommitToROBReq()
+            creq.rob_clear_can_commit_req = True
+            creq.rob_clear_can_commit_thread = req.tid
+            creq.rob_clear_can_commit_seqnum = req.seqnum
+            s.captured_reqs.append(creq)
+            return ROBClearCanCommitResp()
+
+        s.rob_clear_can_commit = CalleeIfcCL(
+            method=_rob_clear_can_commit_method,
+            rdy=lambda: True,
+        )
+
+        # --- Legacy rob_commit (for tests that push via commit.rob_resp) ---
         def _rob_commit_method(req):
             s.captured_reqs.append(req)
             if s.next_resp is not None:
                 return s.next_resp
-            from o3.interfaces.commit_rob_ifc import ROBToCommitResp
+            return _make_default_resp()
+
+        def _rob_commit_rdy():
+            return True
+
+        s.rob_commit = CalleeIfcCL(
+            method=_rob_commit_method,
+            rdy=_rob_commit_rdy,
+        )
+
+        def _make_default_resp():
             resp = ROBToCommitResp()
-            # Size per-thread arrays to match the caller's thread config
             nt = s._max_threads
             if nt > len(resp.rob_youngest_seqnum):
                 resp.rob_head_valid_per_thread = [False] * nt
@@ -105,14 +206,6 @@ class MockROB(Component):
                 resp.rob_squash_done = [False] * nt
                 resp.rob_entries_changed = [False] * nt
             return resp
-
-        def _rob_commit_rdy():
-            return True
-
-        s.rob_commit = CalleeIfcCL(
-            method=_rob_commit_method,
-            rdy=_rob_commit_rdy,
-        )
 
     def line_trace(s):
         return "MockROB"
@@ -220,6 +313,12 @@ class CommitTestHarness(Component):
         s.trap_mock = MockCpuTrap()
 
         # Connect CallerIfcCL → CalleeIfcCL
+        # Split ROB interfaces (ADR: rob_commit split into 4 separate interfaces)
+        s.commit.rob_read_head //= s.rob_mock.rob_read_head
+        s.commit.rob_retire //= s.rob_mock.rob_retire
+        s.commit.rob_squash //= s.rob_mock.rob_squash
+        s.commit.rob_clear_can_commit //= s.rob_mock.rob_clear_can_commit
+        # Legacy rob_req (kept for backward compat; CommitCL no longer drives it)
         s.commit.rob_req //= s.rob_mock.rob_commit
         s.commit.cmt_rmap_req //= s.rmap_mock.commit_set_req
         s.commit.cmt_fl_req //= s.fl_mock.free_req
