@@ -615,7 +615,7 @@ class FUPoolCL(Component):
             # --- System/Priv (Branch cluster per IQ spec §2.1) ---
             elif category == 'SYSTEM_PRIV':
                 return SystemPrivOperands(
-                    priv_mode=getattr(inst, 'priv_mode', 0),
+                    priv_mode=getattr(inst, 'priv_mode', 3),  # default M-mode for bare-metal
                     mepc=getattr(inst, 'mepc', 0),
                     sepc=getattr(inst, 'sepc', 0),
                 )

@@ -1117,6 +1117,12 @@ class PerThreadFetchCL(Component):
             else:
                 # Create fault DynInst immediately
                 # Spec reference: Section 2.5 DynInst Creation
+                # NOTE: Do NOT transition to TrapPending here.  The faulting
+                # instruction flows through the pipeline and is handled by
+                # Commit.  TrapPending would block the SMT arbiter from
+                # ticking this thread, preventing already-fetched instructions
+                # (e.g., ECALL in the same cache line) from draining into
+                # Decode and reaching Commit.
                 s.build_inst(
                     pc=s._next_pc,
                     next_pc=s._next_pc + s._cfg_inst_size,
@@ -1124,7 +1130,6 @@ class PerThreadFetchCL(Component):
                     ftq_is_branch=s._pending_ftq_is_branch,
                     ftq_predicted_taken=s._pending_ftq_predicted_taken,
                 )
-                s._next_status = FetchStatus.TrapPending
 
             # Discard the linked buffer entry
             if s._state_icache_buf_head == idx:

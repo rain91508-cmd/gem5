@@ -639,7 +639,21 @@ def format SystemOp(code, *opt_flags) {{
     # Determine if this is a trap instruction (ECALL, EBREAK, MRET, SRET, WFI, MNRET)
     trap_names = {'ecall', 'ebreak', 'mret', 'sret', 'wfi', 'mnret'}
     is_trap = name in trap_names
-    post = '        _result.trap_detect = trap_detect\n        _result.trap_type = trap_type\n        _result.trap_cause = trap_cause\n' if is_trap else ''
+    # Unconditional traps: set both trap_detect (legacy) and fault_detect (wire path).
+    # ADR 0002 originally intended Commit to detect traps from op_class on the
+    # Instruction object, but the ROB head struct (robhi) does not carry op_class
+    # and CommitCL only checks robhi_fault.fault_valid.  Until CommitCL gains
+    # op_class awareness, unconditional traps propagate via the fault_detect wire.
+    if is_trap:
+        post = (
+            '        _result.trap_detect = trap_detect\n'
+            '        _result.trap_type = trap_type\n'
+            '        _result.trap_cause = trap_cause\n'
+            '        _result.fault_detect = True\n'
+            '        _result.fault_type = trap_cause\n'
+        )
+    else:
+        post = ''
     # SRET-from-U-mode fault: SRET in U-mode (priv_mode==0) is illegal
     if name == 'sret':
         post += '        if operands.priv_mode == 0:\n            _result.fault_detect = True\n            _result.fault_type = 1  # FAULT_ILLEGAL_SRET\n'

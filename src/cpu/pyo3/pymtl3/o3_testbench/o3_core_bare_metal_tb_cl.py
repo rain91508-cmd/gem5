@@ -455,7 +455,17 @@ class O3CoreBareMetalTbCL(Component):
         The .method handles the request, and .rdy.method must return True
         (always ready) for the O3 pipeline's rdy() checks to pass.
         """
-        s.core.cpu_trap.method = lambda *a, **kw: None
+        # cpu_trap mock: for bare-metal, set trap redirect PC to mtvec.
+        # The reset_vector code sets mtvec = 0x80000004 (trap_vector label).
+        # In gem5 C++, cpu->trap() writes CSRs and redirects PC to mtvec.
+        # Here we update CommitCL's _next_trap_pc so the trapSquash handler
+        # drives the correct redirect PC on the backward bus.
+        _commit = s.core.control.commit
+        _trap_vector = 0x80000004
+        def _cpu_trap_handler(fault_info):
+            tid = 0  # single-thread
+            _commit._next_trap_pc[tid] = _trap_vector
+        s.core.cpu_trap.method = _cpu_trap_handler
         s.core.wb_fault.method = lambda *a, **kw: None
         s.core.tlbi_inv.method = lambda *a, **kw: None
         s.core.snoop_inv.method = lambda *a, **kw: None

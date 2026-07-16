@@ -179,6 +179,7 @@ class CommitCL(Component):
         s._state_trap_in_flight = [False] * s._cfg_max_threads
         s._state_trap_pending = [False] * s._cfg_max_threads
         s._state_trap_count = [0] * s._cfg_max_threads
+        s._state_trap_pc = [0] * s._cfg_max_threads  # PC to redirect to on trapSquash
         s._state_committed_stores = [False] * s._cfg_max_threads
         s._state_check_empty_rob = [False] * s._cfg_max_threads
         s._state_has_stores_to_wb_prev = [False] * s._cfg_max_threads
@@ -213,6 +214,7 @@ class CommitCL(Component):
         s._next_trap_in_flight = [False] * s._cfg_max_threads
         s._next_trap_pending = [False] * s._cfg_max_threads
         s._next_trap_count = [0] * s._cfg_max_threads
+        s._next_trap_pc = [0] * s._cfg_max_threads  # PC to redirect to on trapSquash
         s._next_committed_stores = [False] * s._cfg_max_threads
         s._next_check_empty_rob = [False] * s._cfg_max_threads
         s._next_has_stores_to_wb_prev = [False] * s._cfg_max_threads
@@ -418,6 +420,7 @@ class CommitCL(Component):
                 s._next_trap_in_flight[tid] = s._state_trap_in_flight[tid]
                 s._next_trap_pending[tid] = s._state_trap_pending[tid]
                 s._next_trap_count[tid] = s._state_trap_count[tid]
+                s._next_trap_pc[tid] = s._state_trap_pc[tid]
                 s._next_committed_stores[tid] = False
                 s._next_check_empty_rob[tid] = False
                 # hasStoresToWB_prev: copy state default; overridden after
@@ -631,6 +634,10 @@ class CommitCL(Component):
                     s._next_bc_iew_rob_squashing[tid] = True
                     s._next_bc_rename_squash_seqnum[tid] = sq_seqnum
                     s._next_bc_done_seqnum[tid] = sq_seqnum
+                    # Drive the trap redirect PC (set by cpu_trap during fault
+                    # detection).  For bare-metal, this is the trap vector
+                    # address (mtvec = 0x80000004).
+                    s._next_bc_commit_pc[tid] = s._state_trap_pc[tid]
                     squash_active[tid] = True
                     continue
 
@@ -943,10 +950,18 @@ class CommitCL(Component):
                                 s._next_no_squash_from_tc[selected_tid] = (
                                     True
                                 )
-                                # Call cpu_trap
+                                # Call cpu_trap (updates ISA state: CSRs, PC)
                                 if (s.cpu_trap.rdy.method is not None and
                                         s.cpu_trap.rdy()):
                                     s.cpu_trap(head.robhi_fault)
+                                # Store trap PC for the squash redirect.
+                                # cpu_trap sets the PC to mtvec (trap handler).
+                                # For bare-metal, mtvec=0x80000004 (trap_vector).
+                                # Use head.robhi_pc as fallback; testbench
+                                # cpu_trap mock should update this.
+                                s._next_trap_pc[selected_tid] = (
+                                    head.robhi_pc
+                                )
                                 # Schedule trap squash (Bug Fix m3:
                                 # trapCount = trapLatency, not trapLatency-1.
                                 # Authoritative latency is trapLatency+1
@@ -1355,6 +1370,7 @@ class CommitCL(Component):
                     s._state_trap_in_flight[tid] = s._next_trap_in_flight[tid]
                     s._state_trap_pending[tid] = s._next_trap_pending[tid]
                     s._state_trap_count[tid] = s._next_trap_count[tid]
+                    s._state_trap_pc[tid] = s._next_trap_pc[tid]
                     s._state_committed_stores[tid] = s._next_committed_stores[tid]
                     s._state_check_empty_rob[tid] = s._next_check_empty_rob[tid]
                     s._state_has_stores_to_wb_prev[tid] = s._next_has_stores_to_wb_prev[tid]

@@ -1018,17 +1018,23 @@ def _extract_csr(result):
 def _extract_system_priv(result):
     """Extract SYSTEM_PRIV result.
 
-    pyisa ADR 0002 refinement (2026-07-05):
-      trap_detect/trap_type/trap_cause are DEPRECATED and IGNORED here.
-      Unconditional trap TYPE (ECALL/MRET/SRET/WFI) comes from op_class,
-      read by Commit directly from the Instruction object — NOT a Bits
-      wire on fu_complete. Operand-dependent faults (illegal SRET from
-      U-mode) are forwarded via fault_detect/fault_type.
+    ADR 0002 (2026-07-05) intended unconditional traps (ECALL/MRET/SRET/WFI)
+    to be detected by Commit from op_class on the Instruction object, NOT
+    via a Bits wire.  However, the ROB head struct (robhi) does not carry
+    op_class and CommitCL only checks robhi_fault.fault_valid.  Until that
+    gap is closed, unconditional traps propagate via fault_detect/fault_type
+    (set by SystemOp format alongside the deprecated trap_* fields).
+
+    Operand-dependent faults (illegal SRET from U-mode) are also forwarded.
     """
     return ExtractedResult(
         actual_target=result.new_npc,
-        fault_detect=result.fault_detect,
-        fault_type=result.fault_type,
+        fault_detect=result.fault_detect or result.trap_detect,
+        fault_type=(
+            result.fault_type if result.fault_detect
+            else result.trap_cause if result.trap_detect
+            else 0
+        ),
     )
 
 def _extract_system_fence(result):

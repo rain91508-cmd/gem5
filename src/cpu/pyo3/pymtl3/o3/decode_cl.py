@@ -1528,7 +1528,23 @@ class DecodeCL(Component):
                 if s.decode_to_rename.rdy.method is None or _rdy:
                     if s.decode_to_rename.rdy.method is not None:
                         s.decode_to_rename(s._next_caller_decode_to_rename_req)
+                    # Drain DR buffer entries that were sent to Rename.
+                    # Rename receives instruction data via the DecodeToRenameReq
+                    # message; the DR buffer copies are no longer needed.
+                    # Pop count entries for the selected thread.
+                    _drain_tid = s._next_caller_decode_to_rename_req.dr_insts[0].dr_inst_tid if (
+                        s._next_caller_decode_to_rename_req.dr_size > 0
+                        and s._next_caller_decode_to_rename_req.dr_insts[0] is not None
+                    ) else 0
+                    _drain_count = s._next_caller_decode_to_rename_req.dr_size
+                    for _ in range(_drain_count):
+                        _dr_pop_head(_drain_tid)
                     s._next_caller_decode_to_rename_valid = False
+                    # NOTE: This fix unblocks the Decode→Rename pipeline but
+                    # exposes pre-existing bugs in the execution backend
+                    # (missing pyisa symbols like CSRIMMrvSext, FUPool rdy
+                    # failures).  Those need separate fixes before the full
+                    # pipeline can run end-to-end.
 
             # Decode -> Fetch: internal Frontend squash (Spec Section 1.4)
             if s._next_caller_decode_squash_to_fetch_valid:

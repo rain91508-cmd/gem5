@@ -110,6 +110,13 @@ Decode → instList (unified) + IQ entry → iq_to_exec reg → fu_operand → F
 - **Trap:** Unconditional, from decode. `compute()` does NOT detect traps. Commit executes the trap using `op_class` (trap_type from decode).
 - This refines ADR 0012: `trap_detect` is replaced by `fault_detect` for operand-dependent faults; trap type comes from `op_class`.
 
+**Amendment (2026-07-16):** The original plan for Commit to detect unconditional traps from `op_class` on the Instruction object cannot be implemented yet because:
+1. The ROB head struct (`robhi` in `commit_rob_ifc.py`) does not carry `op_class` or an Instruction object reference.
+2. CommitCL (`commit_cl.py`) only checks `robhi_fault.fault_valid` — there is no code path for op_class-based trap detection.
+3. Adding `op_class` to `robhi` and plumbing it through Rename→Dispatch→IQ→ROB would be a multi-file change touching the entire rename-to-commit pipeline.
+
+Until CommitCL gains `op_class` awareness, unconditional traps (ECALL, EBREAK, MRET, SRET, WFI, MNRET) propagate via the `fault_detect` wire path: the `SystemOp` ISA format sets both `trap_detect` (legacy) and `fault_detect=True, fault_type=trap_cause` on the Result. `_extract_system_priv()` forwards either `fault_detect` or `trap_detect` (fallback) to the FUPool completion bundle. This follows the existing FUPool → WriteBack → ROB → CommitCL fault path without architectural changes.
+
 ## Alternatives Considered
 
 1. **pyisa produces all instruction-derived metadata (everything in Result):** Rejected — duplicates decode work and couples pyisa to downstream block needs. The Instruction object already carries decoded state.
