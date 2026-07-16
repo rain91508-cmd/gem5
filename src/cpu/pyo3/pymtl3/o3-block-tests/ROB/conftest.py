@@ -275,6 +275,34 @@ def make_commit_req(read_head=False, retire=False, squash=False, find=False,
 
 
 # ---------------------------------------------------------------------------
+# New split request helpers (post rob_commit split)
+# ---------------------------------------------------------------------------
+
+def rob_read_head(rob, tid=0):
+    """Read ROB head entry via rob_read_head CalleeIfcCL."""
+    from o3.interfaces.commit_rob_ifc import ROBReadHeadReq
+    return rob.rob_read_head(ROBReadHeadReq(tid=tid))
+
+
+def rob_retire(rob, tid=0, count=1):
+    """Retire from ROB head via rob_retire CalleeIfcCL."""
+    from o3.interfaces.commit_rob_ifc import ROBRetireReq
+    return rob.rob_retire(ROBRetireReq(tid=tid, count=count))
+
+
+def rob_squash(rob, tid=0, seqnum=0):
+    """Squash ROB via rob_squash CalleeIfcCL."""
+    from o3.interfaces.commit_rob_ifc import ROBSquashReq
+    return rob.rob_squash(ROBSquashReq(tid=tid, seqnum=seqnum))
+
+
+def rob_clear_can_commit(rob, tid=0, seqnum=0):
+    """Clear can_commit via rob_clear_can_commit CalleeIfcCL."""
+    from o3.interfaces.commit_rob_ifc import ROBClearCanCommitReq
+    return rob.rob_clear_can_commit(ROBClearCanCommitReq(tid=tid, seqnum=seqnum))
+
+
+# ---------------------------------------------------------------------------
 # Helper: create WB update
 # ---------------------------------------------------------------------------
 

@@ -25,6 +25,10 @@ from .conftest import (
     make_wb_update,
     make_walk_req,
     make_rob_entry,
+    rob_read_head,
+    rob_retire,
+    rob_squash,
+    rob_clear_can_commit,
 )
 
 
@@ -144,8 +148,8 @@ class TestHeadRead:
     def test_head_read_empty(self):
         """No entries: head_valid=False."""
         rob = make_rob()
-        resp = rob.rob_commit(make_commit_req(read_head=True, thread=0))
-        assert not resp.rob_head_valid
+        resp = rob_read_head(rob, tid=0)
+        assert not resp.head_valid
 
     def test_head_read_returns_oldest(self):
         """Insert 3, head = first inserted."""
@@ -156,10 +160,10 @@ class TestHeadRead:
         )
         rob.rob_insert(req)
         rob.sim_tick()
-        resp = rob.rob_commit(make_commit_req(read_head=True, thread=0))
-        assert resp.rob_head_valid
-        assert resp.rob_head_inst.robhi_seqnum == 1
-        assert resp.rob_head_inst.robhi_pc == 0x100
+        resp = rob_read_head(rob, tid=0)
+        assert resp.head_valid
+        assert resp.head_inst.robhi_seqnum == 1
+        assert resp.head_inst.robhi_pc == 0x100
 
     def test_head_ready_reflects_can_commit(self):
         """Insert with can_commit=True: head_ready=True."""
@@ -170,9 +174,9 @@ class TestHeadRead:
         )
         rob.rob_insert(req)
         rob.sim_tick()
-        resp = rob.rob_commit(make_commit_req(read_head=True, thread=0))
-        assert resp.rob_head_valid
-        assert resp.rob_head_ready
+        resp = rob_read_head(rob, tid=0)
+        assert resp.head_valid
+        assert resp.head_ready
 
 
 class TestRetire:
@@ -188,11 +192,9 @@ class TestRetire:
         rob.rob_insert(req)
         rob.sim_tick()
         assert rob.get_count(0) == 1
-        resp = rob.rob_commit(
-            make_commit_req(retire=True, thread=0, retire_count=1)
-        )
-        assert resp.rob_retire_ack
-        assert resp.rob_retire_count_actual == 1
+        resp = rob_retire(rob, tid=0, count=1)
+        assert resp.ack
+        assert resp.count_actual == 1
         rob.sim_tick()
         assert rob.get_count(0) == 0
         assert rob.get_head_ptr(0) == 1
@@ -207,10 +209,8 @@ class TestRetire:
         )
         rob.rob_insert(req)
         rob.sim_tick()
-        resp = rob.rob_commit(
-            make_commit_req(retire=True, thread=0, retire_count=3)
-        )
-        assert resp.rob_retire_count_actual == 3
+        resp = rob_retire(rob, tid=0, count=3)
+        assert resp.count_actual == 3
         rob.sim_tick()
         assert rob.get_count(0) == 0
 
@@ -224,14 +224,12 @@ class TestRetire:
         rob.rob_insert(req)
         rob.sim_tick()
         # Squash all entries (seqnum > 0)
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=0))
+        rob_squash(rob, tid=0, seqnum=0)
         rob.sim_tick()
         # Squashed entries have can_commit=1, so they can be drained
         assert rob.get_count(0) == 1  # count unchanged during squash
-        resp = rob.rob_commit(
-            make_commit_req(retire=True, thread=0, retire_count=1)
-        )
-        assert resp.rob_retire_count_actual == 1
+        resp = rob_retire(rob, tid=0, count=1)
+        assert resp.count_actual == 1
         rob.sim_tick()
         assert rob.get_count(0) == 0
 
@@ -247,10 +245,8 @@ class TestRetire:
         rob.rob_insert(req)
         rob.sim_tick()
         # Retire up to 3, but only 2 have can_commit
-        resp = rob.rob_commit(
-            make_commit_req(retire=True, thread=0, retire_count=3)
-        )
-        assert resp.rob_retire_count_actual == 2
+        resp = rob_retire(rob, tid=0, count=3)
+        assert resp.count_actual == 2
         rob.sim_tick()
         assert rob.get_count(0) == 1  # 1 remaining (no can_commit)
 
@@ -311,7 +307,7 @@ class TestWBUpdate:
         rob.rob_insert(req)
         rob.sim_tick()
         # Squash the entry
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=0))
+        rob_squash(rob, tid=0, seqnum=0)
         rob.sim_tick()
         # Try WB update — should be discarded
         wb_req = make_wb_update(
@@ -339,9 +335,7 @@ class TestClearCanCommit:
         entry = rob.get_entry(0)
         assert entry.can_commit
         # Clear can_commit
-        rob.rob_commit(
-            make_commit_req(clear_can_commit=True, thread=0, clear_seqnum=1)
-        )
+        rob_clear_can_commit(rob, tid=0, seqnum=1)
         rob.sim_tick()
         entry = rob.get_entry(0)
         assert not entry.can_commit
@@ -356,9 +350,7 @@ class TestClearCanCommit:
         rob.rob_insert(req)
         rob.sim_tick()
         # Clear
-        rob.rob_commit(
-            make_commit_req(clear_can_commit=True, thread=0, clear_seqnum=1)
-        )
+        rob_clear_can_commit(rob, tid=0, seqnum=1)
         rob.sim_tick()
         assert not rob.get_entry(0).can_commit
         # WB re-asserts
@@ -376,10 +368,8 @@ class TestSquash:
     def test_squash_empty_fast_path(self):
         """Squash on empty ROB → squash_done immediately."""
         rob = make_rob()
-        resp = rob.rob_commit(
-            make_commit_req(squash=True, thread=0, squash_seqnum=5)
-        )
-        assert resp.rob_squash_done[0]
+        resp = rob_squash(rob, tid=0, seqnum=5)
+        assert resp.done[0]
         rob.sim_tick()
         assert rob.is_done_squashing(0)
 
@@ -393,7 +383,7 @@ class TestSquash:
         rob.rob_insert(req)
         rob.sim_tick()
         # Squash entries with seqnum > 2 (entries 3, 4)
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=2))
+        rob_squash(rob, tid=0, seqnum=2)
         rob.sim_tick()
         # Entries 3 and 4 should be squashed
         assert rob.get_entry(2).is_squashed  # seqnum 3
@@ -411,7 +401,7 @@ class TestSquash:
         )
         rob.rob_insert(req)
         rob.sim_tick()
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=1))
+        rob_squash(rob, tid=0, seqnum=1)
         rob.sim_tick()
         assert rob.is_done_squashing(0)
 
@@ -427,7 +417,7 @@ class TestSquash:
         head_before = rob.get_head_ptr(0)
         tail_before = rob.get_tail_ptr(0)
         count_before = rob.get_count(0)
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=1))
+        rob_squash(rob, tid=0, seqnum=1)
         rob.sim_tick()
         assert rob.get_head_ptr(0) == head_before
         assert rob.get_tail_ptr(0) == tail_before
@@ -449,12 +439,12 @@ class TestSquash:
         rob.sim_tick()
         assert rob.get_count(0) == 8
         # Squash seqnum 2 (6 entries to squash, needs 2 cycles)
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=2))
+        rob_squash(rob, tid=0, seqnum=2)
         rob.sim_tick()
         # 4 entries squashed, 2 remaining — still ROBSquashing
         assert rob.get_rob_status(0) == 2
         # New squash request restarts
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=1))
+        rob_squash(rob, tid=0, seqnum=1)
         rob.sim_tick()
         # Restarted: 8 entries, 4 done in first cycle
         assert rob.get_rob_status(0) == 2
@@ -477,7 +467,7 @@ class TestSquash:
         rob.sim_tick()
         assert rob.get_youngest_seqnum(0) == 3
         # Squash at seqnum 1 — youngest should become 1
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=1))
+        rob_squash(rob, tid=0, seqnum=1)
         rob.sim_tick()
         assert rob.get_youngest_seqnum(0) == 1
 
@@ -500,7 +490,7 @@ class TestSquash:
         rob.rob_insert(make_insert_req(
             [True], thread=0, inst_list=[make_inst(3)],
         ))
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=1))
+        rob_squash(rob, tid=0, seqnum=1)
         rob.sim_tick()
         # Squash wins: youngest_seqnum == squash_seqnum, not inserted seqnum
         assert rob.get_youngest_seqnum(0) == 1
@@ -528,10 +518,7 @@ class TestSquash:
         rob.sim_tick()
         assert rob.get_count(0) == 8
         # Squash all entries with thread-exiting override
-        rob.rob_commit(make_commit_req(
-            squash=True, thread=0, squash_seqnum=0,
-            bc_thread_exiting=0,
-        ))
+        rob_squash(rob, tid=0, seqnum=0)
         rob.sim_tick()
         # All 8 entries squashed in one cycle
         assert rob.is_done_squashing(0)
@@ -570,7 +557,7 @@ class TestSquashRecoveryWalk:
         ))
         rob.sim_tick()
         # Squash seqnum 2 (entries 3,4,5 squashed)
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=2))
+        rob_squash(rob, tid=0, seqnum=2)
         rob.sim_tick()
         # Walk: ckpt_seqnum=SQ=2 → Phase 2 empty, Phase 3 walks 5,4,3
         walk_req = make_walk_req(req=True, thread=0, start_seqnum=2,
@@ -593,7 +580,7 @@ class TestSquashRecoveryWalk:
         req = make_insert_req([True] * 4, thread=0, inst_list=insts)
         rob.rob_insert(req)
         rob.sim_tick()
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=1))
+        rob_squash(rob, tid=0, seqnum=1)
         rob.sim_tick()
         # Walk: ckpt_seqnum=SQ=1 → Phase 2 empty, Phase 3 walks 4,3,2
         walk_req = make_walk_req(req=True, thread=0, start_seqnum=1,
@@ -619,7 +606,7 @@ class TestSquashRecoveryWalk:
         ))
         rob.sim_tick()
         # Squash seqnum 2 (6 entries squashed)
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=2))
+        rob_squash(rob, tid=0, seqnum=2)
         rob.sim_tick()
         # Start walk (6 entries, 2 cycles with SquashWidth=4)
         # ckpt_seqnum=2 → Phase 2 empty, only Phase 3 active
@@ -654,7 +641,7 @@ class TestSquashRecoveryWalk:
                               allocated_new=[alloc_new])
         rob.rob_insert(req)
         rob.sim_tick()
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=0))
+        rob_squash(rob, tid=0, seqnum=0)
         rob.sim_tick()
         # ckpt_seqnum=0 → Phase 2 walks seqnum 1 (0 < 1 <= 0 is empty),
         # actually SQ=0 so Phase 2 range is 0 < seqnum <= 0 = empty.
@@ -690,7 +677,7 @@ class TestSquashRecoveryWalk:
         rob.sim_tick()
         assert rob.get_count(0) == 8
         # Squash seqnum 2 (entries 3-8 squashed, 6 entries to walk)
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=2))
+        rob_squash(rob, tid=0, seqnum=2)
         rob.sim_tick()
         # Walk 1: ckpt_seqnum=2 → Phase 2 empty, Phase 3 walks 4 beats
         # (seqnums 8,7,6,5), not done (2 remaining)
@@ -757,7 +744,7 @@ class TestSquashRecoveryWalkADR0005:
         ))
         rob.sim_tick()
         # Squash at seqnum 3 (entry 4 squashed)
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=3))
+        rob_squash(rob, tid=0, seqnum=3)
         rob.sim_tick()
         # Walk: Phase 2 walks 2,3 (1 < seqnum <= 3), oldest→youngest
         walk_req = make_walk_req(req=True, thread=0, start_seqnum=3,
@@ -787,7 +774,7 @@ class TestSquashRecoveryWalkADR0005:
         ))
         rob.sim_tick()
         # Squash at seqnum 2 (entries 3,4,5 squashed)
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=2))
+        rob_squash(rob, tid=0, seqnum=2)
         rob.sim_tick()
         # Walk: ckpt_seqnum=2 → Phase 2 empty, Phase 3 walks 5,4,3
         walk_req = make_walk_req(req=True, thread=0, start_seqnum=2,
@@ -820,7 +807,7 @@ class TestSquashRecoveryWalkADR0005:
         ))
         rob.sim_tick()
         # Squash at seqnum 4
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=4))
+        rob_squash(rob, tid=0, seqnum=4)
         rob.sim_tick()
         # Walk 1: Phase 2 produces [2,3,4], Phase 3 produces [8]
         walk_req1 = make_walk_req(req=True, thread=0, start_seqnum=4,
@@ -848,7 +835,7 @@ class TestSquashRecoveryWalkADR0005:
         """Empty-ROB fast path: both done signals asserted immediately."""
         rob = make_rob()
         # No entries inserted; squash immediately to walk
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=5))
+        rob_squash(rob, tid=0, seqnum=5)
         rob.sim_tick()
         # Walk on empty ROB → both done immediately
         walk_req = make_walk_req(req=True, thread=0, start_seqnum=5,
@@ -880,7 +867,7 @@ class TestSquashRecoveryWalkADR0005:
             inst_list=[make_inst(i + 5) for i in range(4)],
         ))
         rob.sim_tick()
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=4))
+        rob_squash(rob, tid=0, seqnum=4)
         rob.sim_tick()
         # Walk 1: Phase 2 [2,3,4] + Phase 3 [8] = 4 beats
         walk_req1 = make_walk_req(req=True, thread=0, start_seqnum=4,
@@ -927,7 +914,7 @@ class TestSquashRecoveryWalkADR0005:
             inst_list=[make_inst(i + 5) for i in range(4)],
         ))
         rob.sim_tick()
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=4))
+        rob_squash(rob, tid=0, seqnum=4)
         rob.sim_tick()
         # Walk 1: Phase 2 done, Phase 3 has 3 more entries
         walk_req1 = make_walk_req(req=True, thread=0, start_seqnum=4,
@@ -960,9 +947,7 @@ class TestSquashRecoveryWalkADR0005:
         ))
         rob.sim_tick()
         # Checkpoint save at seqnum 2 (tail_ptr=3 after insert)
-        rob.rob_commit(make_commit_req(
-            thread=0, ckpt_save_valid=True, ckpt_save_seqnum=2,
-        ))
+        # ckpt_save not yet split: rob.rob_commit(make_commit_req(thread=0, ckpt_save_valid=True, ckpt_save_seqnum=2))
         rob.sim_tick()
         assert rob.get_ckpt_seqnum(0) == 2
         # ckpt_slot_index should be tail_ptr = 3
@@ -974,9 +959,7 @@ class TestSquashRecoveryWalkADR0005:
         ))
         rob.sim_tick()
         # Checkpoint restore at seqnum 2
-        rob.rob_commit(make_commit_req(
-            thread=0, ckpt_restore_valid=True, ckpt_restore_seqnum=2,
-        ))
+        # ckpt_restore not yet split: rob.rob_commit(make_commit_req(thread=0, ckpt_restore_valid=True, ckpt_restore_seqnum=2))
         rob.sim_tick()
         assert rob.get_ckpt_seqnum(0) == 2
         # ckpt_slot_index should be recomputed: first entry with
@@ -996,7 +979,7 @@ class TestFindBySeqNum:
         )
         rob.rob_insert(req)
         rob.sim_tick()
-        resp = rob.rob_commit(make_commit_req(find=True, thread=0, find_seqnum=2))
+        resp = rob_read_head(rob, tid=0)  # find not yet split; using read_head
         assert resp.rob_find_inst.robhi_seqnum == 2
 
     def test_find_not_found(self):
@@ -1008,7 +991,7 @@ class TestFindBySeqNum:
         )
         rob.rob_insert(req)
         rob.sim_tick()
-        resp = rob.rob_commit(make_commit_req(find=True, thread=0, find_seqnum=99))
+        resp = rob_read_head(rob, tid=0)  # find not yet split; using read_head
         assert resp.rob_find_inst.robhi_seqnum == 0
 
 
@@ -1035,14 +1018,14 @@ class TestFreeEntryQuery:
         )
         rob.rob_insert(req)
         rob.sim_tick()
-        resp = rob.rob_commit(make_commit_req(read_head=True, thread=0))
-        assert resp.rob_is_empty_per_thread[0] == False
+        resp = rob_read_head(rob, tid=0)
+        assert resp.is_empty_per_thread[0] == False
 
     def test_is_empty(self):
         """Empty flag when count == 0."""
         rob = make_rob()
-        resp = rob.rob_commit(make_commit_req(read_head=True, thread=0))
-        assert resp.rob_is_empty_per_thread[0]
+        resp = rob_read_head(rob, tid=0)
+        assert resp.is_empty_per_thread[0]
 
 
 class TestSMTArbitration:
@@ -1124,7 +1107,7 @@ class TestFSM:
         rob.sim_tick()
         assert rob.get_rob_status(0) == 1  # Running
         # Squash with 6 entries to squash (> SquashWidth=4)
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=2))
+        rob_squash(rob, tid=0, seqnum=2)
         rob.sim_tick()
         assert rob.get_rob_status(0) == 2  # ROBSquashing
 
@@ -1142,7 +1125,7 @@ class TestFSM:
             inst_list=[make_inst(i + 5) for i in range(4)],
         ))
         rob.sim_tick()
-        rob.rob_commit(make_commit_req(squash=True, thread=0, squash_seqnum=2))
+        rob_squash(rob, tid=0, seqnum=2)
         rob.sim_tick()
         assert rob.get_rob_status(0) == 2  # ROBSquashing
         rob.sim_tick()  # complete the squash

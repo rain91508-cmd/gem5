@@ -175,13 +175,14 @@ class TestEndToEndRenameCommit:
         assert dut.rob.get_count(0) == 1
 
     def test_rob_commit_connection_exists(self):
-        """Commit.rob_req -> ROB.rob_commit //= connection is wired.
+        """Commit -> ROB split interfaces are wired.
 
-        After elaboration, commit.rob_req.rdy.method should be non-None,
-        indicating it is connected to rob.rob_commit.
+        After elaboration, commit.rob_read_head.rdy.method should be non-None,
+        indicating the split rob interfaces are connected.
         """
         dut = make_o3_control()
-        assert dut.commit.rob_req.rdy.method is not None
+        assert dut.commit.rob_read_head.rdy.method is not None
+        assert dut.commit.rob_retire.rdy.method is not None
 
     def test_decode_from_forwards_to_rename(self):
         """decode_from CalleeIfcCL forwards to rename.decode_from."""

@@ -322,9 +322,17 @@ class ROBCL(Component):
 
         def _rob_read_head_method(req):
             resp = ROBReadHeadResp()
+            # Size per-thread lists to match ROB's actual thread count
+            n = s._cfg_max_threads
+            resp.head_valid_per_thread = [False] * n
+            resp.head_ready_per_thread = [False] * n
+            resp.free_entries_per_thread = [0] * n
+            resp.is_empty_per_thread = [False] * n
+            resp.entries_changed = [False] * n
+            resp.youngest_seqnum = [0] * n
             tid = req.tid
             # Per-thread signals
-            for t in range(s._cfg_max_threads):
+            for t in range(n):
                 cnt = s._state_count[t]
                 resp.head_valid_per_thread[t] = (cnt > 0)
                 if cnt > 0:
