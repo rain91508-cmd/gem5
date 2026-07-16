@@ -141,6 +141,10 @@ def FUNCT12(machInst):
 def CSRIMM(machInst):
     return bits(machInst, 19, 15)
 
+def CSRIMMrvSext(machInst):
+    """CSRIMM zero-extended to 64 bits (unsigned 5-bit immediate)."""
+    return bits(machInst, 19, 15)
+
 def FD(machInst):
     return bits(machInst, 11, 7)
 
@@ -51141,6 +51145,8 @@ class Ecall(Instruction):
         _result.trap_detect = trap_detect
         _result.trap_type = trap_type
         _result.trap_cause = trap_cause
+        _result.fault_detect = True
+        _result.fault_type = trap_cause
 
         return _result
 
@@ -51192,6 +51198,8 @@ class Ebreak(Instruction):
         _result.trap_detect = trap_detect
         _result.trap_type = trap_type
         _result.trap_cause = trap_cause
+        _result.fault_detect = True
+        _result.fault_type = trap_cause
 
         return _result
 
@@ -51244,6 +51252,8 @@ class Sret(Instruction):
         _result.trap_detect = trap_detect
         _result.trap_type = trap_type
         _result.trap_cause = trap_cause
+        _result.fault_detect = True
+        _result.fault_type = trap_cause
         if operands.priv_mode == 0:
             _result.fault_detect = True
             _result.fault_type = 1  # FAULT_ILLEGAL_SRET
@@ -51300,6 +51310,8 @@ class Wfi(Instruction):
         _result.trap_detect = trap_detect
         _result.trap_type = trap_type
         _result.trap_cause = trap_cause
+        _result.fault_detect = True
+        _result.fault_type = trap_cause
 
         return _result
 
@@ -51616,6 +51628,8 @@ class Mret(Instruction):
         _result.trap_detect = trap_detect
         _result.trap_type = trap_type
         _result.trap_cause = trap_cause
+        _result.fault_detect = True
+        _result.fault_type = trap_cause
 
         return _result
 
@@ -51668,6 +51682,8 @@ class Mnret(Instruction):
         _result.trap_detect = trap_detect
         _result.trap_type = trap_type
         _result.trap_cause = trap_cause
+        _result.fault_detect = True
+        _result.fault_type = trap_cause
 
         return _result
 
