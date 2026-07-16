@@ -29,6 +29,14 @@ from .interfaces.commit_rob_ifc import (
     CommitToROBReq,
     ROBToCommitResp,
     ROBHeadInst,
+    ROBReadHeadReq,
+    ROBReadHeadResp,
+    ROBRetireReq,
+    ROBRetireResp,
+    ROBSquashReq,
+    ROBSquashResp,
+    ROBClearCanCommitReq,
+    ROBClearCanCommitResp,
 )
 from .interfaces.commit_renamemap_ifc import (
     CommitRenameMapReq,
@@ -279,6 +287,7 @@ class CommitCL(Component):
         # ------------------------------------------------------------------
 
         s._pre_rob_req = CommitToROBReq()
+        s._pre_rob_resp = ROBToCommitResp()  # legacy compat for split interfaces
         s._pre_rmap_req = CommitRenameMapReq()
         s._pre_fl_req = CommitFreeListReq()
         s._pre_fault_info = FaultInfo()
@@ -362,7 +371,11 @@ class CommitCL(Component):
         # Layer 4: CallerIfcCL ports (drive side)
         # ==================================================================
 
-        s.rob_req = CallerIfcCL(Type=ROBToCommitResp)
+        s.rob_req = CallerIfcCL(Type=ROBToCommitResp)  # legacy, being phased out
+        s.rob_read_head = CallerIfcCL(Type=ROBReadHeadResp)
+        s.rob_retire = CallerIfcCL(Type=ROBRetireResp)
+        s.rob_squash = CallerIfcCL(Type=ROBSquashResp)
+        s.rob_clear_can_commit = CallerIfcCL(Type=ROBClearCanCommitResp)
         s.cmt_rmap_req = CallerIfcCL(Type=CommitRenameMapResp)
         s.cmt_fl_req = CallerIfcCL()
         s.cpu_trap = CallerIfcCL()
@@ -503,31 +516,34 @@ class CommitCL(Component):
 
             # Get buffered ROB response.
             # If no async response (standalone test pushes via commit.rob_resp),
-            # fall back to synchronous rob_req call (the //= wired path).
+            # fall back to synchronous rob_read_head call.
             rob_resp = None
             if s._pending_rob_resp is not None:
                 rob_resp = s._pending_rob_resp
                 s._pending_rob_resp = None
             else:
-                poll_req = s._pre_rob_req
                 # Spec Section 3.9: Commit reads the ROB head entry
-                # combinationally every cycle. We request the head for
-                # _state_selected_thread (the last cycle's selection) so
-                # rob_head_inst is populated. For single-threaded this is
-                # always correct; for multi-threaded, selected_tid usually
-                # matches _state_selected_thread (round-robin advances by 1
-                # each cycle, so re-fetch is needed only on policy miss).
-                # rob_read_head_req has NO effect on up_rob state (it only
-                # drives the combinational response in _rob_commit_method).
-                poll_req.rob_read_head_req = True
-                poll_req.rob_read_head_thread = s._state_selected_thread
-                poll_req.rob_retire_req = False
-                poll_req.rob_squash_req = False
-                poll_req.rob_find_req = False
-                poll_req.rob_clear_can_commit_req = False
-                poll_req.rob_retire_count = 0
-                poll_req.rob_retire_thread = 0
-                rob_resp = s.rob_req(poll_req)
+                # combinationally every cycle using rob_read_head (separate
+                # read-only interface, always ready).
+                head_resp = s.rob_read_head(
+                    ROBReadHeadReq(tid=s._state_selected_thread)
+                )
+                # Build a legacy ROBToCommitResp from the split response
+                # for backward compatibility with the rest of up_commit.
+                rob_resp = s._pre_rob_resp
+                rob_resp.rob_head_inst = head_resp.head_inst
+                rob_resp.rob_head_valid = head_resp.head_valid
+                rob_resp.rob_head_ready = head_resp.head_ready
+                rob_resp.rob_head_valid_per_thread = list(head_resp.head_valid_per_thread)
+                rob_resp.rob_head_ready_per_thread = list(head_resp.head_ready_per_thread)
+                rob_resp.rob_free_entries_per_thread = list(head_resp.free_entries_per_thread)
+                rob_resp.rob_is_empty_per_thread = list(head_resp.is_empty_per_thread)
+                rob_resp.rob_entries_changed = list(head_resp.entries_changed)
+                rob_resp.rob_youngest_seqnum = list(head_resp.youngest_seqnum)
+                rob_resp.rob_can_commit = head_resp.can_commit
+                rob_resp.rob_free_entries = head_resp.free_entries
+                rob_resp.rob_find_inst = head_resp.find_inst
+                rob_resp.rob_squash_done = [False] * s._cfg_max_threads
 
             # rob_youngest_seqnum is owned by the ROB (ADR 0001); Commit
             # consumes it directly from the ROB response — no local copy.
@@ -1107,17 +1123,29 @@ class CommitCL(Component):
                 rob_req.rob_squash_thread = squash_rob_tid
                 rob_req.rob_squash_seqnum = squash_rob_seqnum
 
-            # Send rob_req if any operation is needed
-            rob_req_needed = (
-                rob_req.rob_retire_req or
-                rob_req.rob_squash_req or
-                rob_req.rob_find_req or
-                rob_req.rob_clear_can_commit_req
-            )
-            if rob_req_needed:
-                if (s.rob_req.rdy.method is not None and
-                        s.rob_req.rdy()):
-                    s.rob_req(rob_req)
+            # Dispatch retire via separate rob_retire interface
+            if rob_req.rob_retire_req:
+                if s.rob_retire.rdy.method is not None and s.rob_retire.rdy():
+                    s.rob_retire(ROBRetireReq(
+                        tid=rob_req.rob_retire_thread,
+                        count=rob_req.rob_retire_count,
+                    ))
+
+            # Dispatch squash via separate rob_squash interface
+            if rob_req.rob_squash_req:
+                if s.rob_squash.rdy.method is not None and s.rob_squash.rdy():
+                    s.rob_squash(ROBSquashReq(
+                        tid=rob_req.rob_squash_thread,
+                        seqnum=rob_req.rob_squash_seqnum,
+                    ))
+
+            # Dispatch clear_can_commit via separate interface
+            if rob_req.rob_clear_can_commit_req:
+                if s.rob_clear_can_commit.rdy.method is not None and s.rob_clear_can_commit.rdy():
+                    s.rob_clear_can_commit(ROBClearCanCommitReq(
+                        tid=rob_req.rob_clear_can_commit_thread,
+                        seqnum=rob_req.rob_clear_can_commit_seqnum,
+                    ))
 
             # --------------------------------------------------------------
             # 6. FIP drain to FreeList (Spec Section 3.10)

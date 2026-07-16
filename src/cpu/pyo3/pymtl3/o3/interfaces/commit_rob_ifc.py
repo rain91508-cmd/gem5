@@ -113,6 +113,204 @@ class CommitToROBReq:
         )
 
 
+# ---------------------------------------------------------------------------
+# Split request types — each operation gets its own CalleeIfcCL.
+# The original CommitToROBReq mixed read-only polls (rob_read_head,
+# rob_find) with state-mutating operations (rob_retire, rob_squash,
+# rob_clear_can_commit) in a single dataclass.  This caused read-only
+# polls to consume the single _pending_commit_req buffer slot, blocking
+# the retire dispatch in the same @update_once cycle.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ROBReadHeadReq:
+    """Read ROB head entry (combinational, no state mutation)."""
+    tid: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"tid": self.tid}
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ROBReadHeadReq":
+        return cls(tid=d.get("tid", 0))
+
+
+@dataclass
+class ROBReadHeadResp:
+    """Response for rob_read_head."""
+    head_inst: "ROBHeadInst" = field(default_factory=lambda: ROBHeadInst())
+    head_valid: bool = False
+    head_ready: bool = False
+    # Per-thread signals (carried for backward bus)
+    head_valid_per_thread: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxThreads
+    )
+    head_ready_per_thread: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxThreads
+    )
+    free_entries_per_thread: List[int] = field(
+        default_factory=lambda: [0] * P.MaxThreads
+    )
+    is_empty_per_thread: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxThreads
+    )
+    entries_changed: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxThreads
+    )
+    youngest_seqnum: List[int] = field(
+        default_factory=lambda: [0] * P.MaxThreads
+    )
+    can_commit: bool = False
+    free_entries: int = 0
+    # Find support (combinational lookup by seqnum)
+    find_inst: "ROBHeadInst" = field(default_factory=lambda: ROBHeadInst())
+    find_req: bool = False
+    find_thread: int = 0
+    find_seqnum: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "head_inst": self.head_inst.to_dict(),
+            "head_valid": bool(self.head_valid),
+            "head_ready": bool(self.head_ready),
+            "head_valid_per_thread": list(self.head_valid_per_thread),
+            "head_ready_per_thread": list(self.head_ready_per_thread),
+            "free_entries_per_thread": list(self.free_entries_per_thread),
+            "is_empty_per_thread": list(self.is_empty_per_thread),
+            "entries_changed": list(self.entries_changed),
+            "youngest_seqnum": [_u48(v) for v in self.youngest_seqnum],
+            "can_commit": bool(self.can_commit),
+            "free_entries": self.free_entries,
+            "find_inst": self.find_inst.to_dict(),
+            "find_req": bool(self.find_req),
+            "find_thread": self.find_thread,
+            "find_seqnum": _u48(self.find_seqnum),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ROBReadHeadResp":
+        return cls(
+            head_inst=ROBHeadInst.from_dict(
+                d.get("head_inst", ROBHeadInst().to_dict())
+            ),
+            head_valid=d.get("head_valid", False),
+            head_ready=d.get("head_ready", False),
+            head_valid_per_thread=d.get(
+                "head_valid_per_thread", [False] * P.MaxThreads
+            ),
+            head_ready_per_thread=d.get(
+                "head_ready_per_thread", [False] * P.MaxThreads
+            ),
+            free_entries_per_thread=d.get(
+                "free_entries_per_thread", [0] * P.MaxThreads
+            ),
+            is_empty_per_thread=d.get(
+                "is_empty_per_thread", [False] * P.MaxThreads
+            ),
+            entries_changed=d.get(
+                "entries_changed", [False] * P.MaxThreads
+            ),
+            youngest_seqnum=d.get("youngest_seqnum", [0] * P.MaxThreads),
+            can_commit=d.get("can_commit", False),
+            free_entries=d.get("free_entries", 0),
+            find_inst=ROBHeadInst.from_dict(
+                d.get("find_inst", ROBHeadInst().to_dict())
+            ),
+            find_req=d.get("find_req", False),
+            find_thread=d.get("find_thread", 0),
+            find_seqnum=d.get("find_seqnum", 0),
+        )
+
+
+@dataclass
+class ROBRetireReq:
+    """Retire (pop) ROB head entry (state mutation)."""
+    tid: int = 0
+    count: int = 0  # number of entries to retire
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"tid": self.tid, "count": self.count}
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ROBRetireReq":
+        return cls(tid=d.get("tid", 0), count=d.get("count", 0))
+
+
+@dataclass
+class ROBRetireResp:
+    """Response for rob_retire."""
+    ack: bool = False
+    count_actual: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"ack": bool(self.ack), "count_actual": self.count_actual}
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ROBRetireResp":
+        return cls(ack=d.get("ack", False), count_actual=d.get("count_actual", 0))
+
+
+@dataclass
+class ROBSquashReq:
+    """Squash ROB entries (state mutation, multi-cycle walk)."""
+    tid: int = 0
+    seqnum: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"tid": self.tid, "seqnum": _u48(self.seqnum)}
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ROBSquashReq":
+        return cls(tid=d.get("tid", 0), seqnum=d.get("seqnum", 0))
+
+
+@dataclass
+class ROBSquashResp:
+    """Response for rob_squash."""
+    ack: bool = False
+    done: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxThreads
+    )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"ack": bool(self.ack), "done": list(self.done)}
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ROBSquashResp":
+        return cls(
+            ack=d.get("ack", False),
+            done=d.get("done", [False] * P.MaxThreads),
+        )
+
+
+@dataclass
+class ROBClearCanCommitReq:
+    """Clear can_commit flag on ROB head (state mutation)."""
+    tid: int = 0
+    seqnum: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"tid": self.tid, "seqnum": _u48(self.seqnum)}
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ROBClearCanCommitReq":
+        return cls(tid=d.get("tid", 0), seqnum=d.get("seqnum", 0))
+
+
+@dataclass
+class ROBClearCanCommitResp:
+    """Response for rob_clear_can_commit."""
+    ack: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"ack": bool(self.ack)}
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ROBClearCanCommitResp":
+        return cls(ack=d.get("ack", False))
+
+
 @dataclass
 class ROBHeadInst:
     """ROB head instruction fields (Section 3.4.15).

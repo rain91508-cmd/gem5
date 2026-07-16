@@ -114,8 +114,11 @@ class O3ControlCL(Component):
         # 3. Rename.cmt_fip_write -> Commit.fip_write
         s.rename.cmt_fip_write //= s.commit.fip_write
 
-        # 4. Commit.rob_req -> ROB.rob_commit
-        s.commit.rob_req //= s.rob.rob_commit
+        # 4. Commit -> ROB: split interfaces
+        s.commit.rob_read_head //= s.rob.rob_read_head
+        s.commit.rob_retire //= s.rob.rob_retire
+        s.commit.rob_squash //= s.rob.rob_squash
+        s.commit.rob_clear_can_commit //= s.rob.rob_clear_can_commit
 
         # 5. Commit.cmt_rmap_req -> RenameMap.commit_set_req
         s.commit.cmt_rmap_req //= s.rename.rename_map.commit_set_req

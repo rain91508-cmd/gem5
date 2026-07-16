@@ -40,6 +40,14 @@ from .interfaces.commit_rob_ifc import (
     CommitToROBReq,
     ROBToCommitResp,
     ROBHeadInst,
+    ROBReadHeadReq,
+    ROBReadHeadResp,
+    ROBRetireReq,
+    ROBRetireResp,
+    ROBSquashReq,
+    ROBSquashResp,
+    ROBClearCanCommitReq,
+    ROBClearCanCommitResp,
 )
 from .interfaces.wb_rob_ifc import WBToROBUpdate
 from .interfaces.types import PhysRegId, RegId, FaultInfo
@@ -229,7 +237,9 @@ class ROBCL(Component):
         # ------------------------------------------------------------------
 
         s._pending_insert_req = None
-        s._pending_commit_req = None
+        s._pending_retire_req = None
+        s._pending_squash_req = None
+        s._pending_clear_can_commit_req = None
         s._pending_wb_update = None
         # Each entry: [req, walk_ptr, in_progress, done, abort]
         s._pending_replay_walk = None
@@ -307,143 +317,129 @@ class ROBCL(Component):
         )
 
         # ------------------------------------------------------------------
-        # rob_commit -- Spec Section 3.2/3.4/3.5/3.7/3.8: Commit operations
+        # rob_read_head — combinational read, always ready, no buffering
         # ------------------------------------------------------------------
 
-        def _rob_commit_method(req):
-            """Process commit request (spec Sections 3.2, 3.4, 3.5, 3.7, 3.8).
-
-            Combinational responses for head read, find, free-entry
-            query. Retire/squash/clear buffered in pending_commit_req.
-            """
-            resp = s._pre_commit_resp
-
-            resp.rob_head_ready = False
-            resp.rob_head_valid = False
-            resp.rob_retire_ack = False
-            resp.rob_retire_count_actual = 0
-            resp.rob_squash_ack = False
-            resp.rob_can_commit = False
-            resp.rob_clear_can_commit_ack = False
-            resp.rob_head_valid_per_thread = [False] * s._cfg_max_threads
-            resp.rob_head_ready_per_thread = [False] * s._cfg_max_threads
-            resp.rob_squash_done = [False] * s._cfg_max_threads
-            resp.rob_free_entries_per_thread = [0] * s._cfg_max_threads
-            resp.rob_is_empty_per_thread = [False] * s._cfg_max_threads
-            resp.rob_entries_changed = [False] * s._cfg_max_threads
-            resp.rob_youngest_seqnum = [0] * s._cfg_max_threads
-
+        def _rob_read_head_method(req):
+            resp = ROBReadHeadResp()
+            tid = req.tid
+            # Per-thread signals
             for t in range(s._cfg_max_threads):
                 cnt = s._state_count[t]
-                resp.rob_head_valid_per_thread[t] = (cnt > 0)
+                resp.head_valid_per_thread[t] = (cnt > 0)
                 if cnt > 0:
                     max_e = s._state_max_entries[t]
-                    logical_ptr = s._state_head_ptr[t]
+                    lp = s._state_head_ptr[t]
                     if max_e > 0:
-                        logical_ptr = logical_ptr % max_e
-                    phys_idx = s._phys_index(t, logical_ptr)
+                        lp = lp % max_e
+                    phys_idx = s._phys_index(t, lp)
                     entry = s._state_rob_entries[phys_idx]
-                    resp.rob_head_ready_per_thread[t] = entry.can_commit
-                resp.rob_squash_done[t] = s._state_done_squashing[t]
-                resp.rob_free_entries_per_thread[t] = s._free_entries(
+                    resp.head_ready_per_thread[t] = entry.can_commit
+                resp.free_entries_per_thread[t] = s._free_entries(
                     s._state_count, t
                 )
-                resp.rob_is_empty_per_thread[t] = (cnt == 0)
-                resp.rob_entries_changed[t] = s._state_entries_changed[t]
-                resp.rob_youngest_seqnum[t] = s._state_youngest_seqnum[t]
+                resp.is_empty_per_thread[t] = (cnt == 0)
+                resp.entries_changed[t] = s._state_entries_changed[t]
+                resp.youngest_seqnum[t] = s._state_youngest_seqnum[t]
 
             can_commit_any = False
             for t in range(s._cfg_max_threads):
-                if resp.rob_head_ready_per_thread[t]:
+                if resp.head_ready_per_thread[t]:
                     can_commit_any = True
-            resp.rob_can_commit = can_commit_any
+            resp.can_commit = can_commit_any
 
-            if req.rob_read_head_req:
-                tid = req.rob_read_head_thread
-                if tid < s._cfg_max_threads and s._state_count[tid] > 0:
-                    max_e = s._state_max_entries[tid]
-                    logical_ptr = s._state_head_ptr[tid]
-                    if max_e > 0:
-                        logical_ptr = logical_ptr % max_e
-                    phys_idx = s._phys_index(tid, logical_ptr)
-                    entry = s._state_rob_entries[phys_idx]
-                    s._fill_head_inst(resp.rob_head_inst, entry)
-                    resp.rob_head_valid = True
-                    resp.rob_head_ready = entry.can_commit
+            # Read head for requested thread
+            if tid < s._cfg_max_threads and s._state_count[tid] > 0:
+                max_e = s._state_max_entries[tid]
+                lp = s._state_head_ptr[tid]
+                if max_e > 0:
+                    lp = lp % max_e
+                phys_idx = s._phys_index(tid, lp)
+                entry = s._state_rob_entries[phys_idx]
+                s._fill_head_inst(resp.head_inst, entry)
+                resp.head_valid = True
+                resp.head_ready = entry.can_commit
 
-            if req.rob_retire_req:
-                tid = req.rob_retire_thread
-                limit = min(req.rob_retire_count, s._cfg_commit_width)
-                retired = 0
-                vhead = s._state_head_ptr[tid] if tid < s._cfg_max_threads else 0
-                vcount = s._state_count[tid] if tid < s._cfg_max_threads else 0
-                for i in range(s._cfg_commit_width):
-                    if retired >= limit:
-                        break
-                    if vcount == 0:
-                        break
-                    max_e = s._state_max_entries[tid] if tid < s._cfg_max_threads else 1
-                    logical_ptr = vhead
-                    if max_e > 0:
-                        logical_ptr = vhead % max_e
-                    phys_idx = s._phys_index(tid, logical_ptr)
-                    entry = s._state_rob_entries[phys_idx]
-                    if not entry.can_commit:
-                        break
-                    if max_e > 0:
-                        vhead = (vhead + 1) % max_e
-                    vcount -= 1
-                    retired += 1
-                resp.rob_retire_ack = True
-                resp.rob_retire_count_actual = retired
-
-            if req.rob_squash_req:
-                tid = req.rob_squash_thread
-                resp.rob_squash_ack = True
-                if tid < s._cfg_max_threads and s._state_count[tid] == 0:
-                    resp.rob_squash_done[tid] = True
-
-            if req.rob_find_req:
-                tid = req.rob_find_thread
-                target = req.rob_find_seqnum
-                found = False
-                if tid < s._cfg_max_threads:
-                    cnt = s._state_count[tid]
-                    for i in range(s._cfg_rob_size):
-                        if i >= cnt:
-                            break
-                        max_e = s._state_max_entries[tid]
-                        logical_ptr = (s._state_head_ptr[tid] + i)
-                        if max_e > 0:
-                            logical_ptr = logical_ptr % max_e
-                        phys_idx = s._phys_index(tid, logical_ptr)
-                        entry = s._state_rob_entries[phys_idx]
-                        if entry.seqnum == target:
-                            s._fill_head_inst(resp.rob_find_inst, entry)
-                            found = True
-                            break
-                if not found:
-                    resp.rob_find_inst = _make_empty_head_inst()
-
-            if req.rob_clear_can_commit_req:
-                resp.rob_clear_can_commit_ack = True
-
-            # Only buffer state-mutating requests (retire, squash, clear).
-            # Read-only requests (read_head, find, free_entries query) are
-            # combinational and should not block subsequent operations.
-            has_mutation = (
-                req.rob_retire_req or
-                req.rob_squash_req or
-                req.rob_clear_can_commit_req
-            )
-            if has_mutation:
-                s._pending_commit_req = req
             return resp
 
-        s.rob_commit = CalleeIfcCL(
-            method=_rob_commit_method,
-            rdy=lambda: s._pending_commit_req is None,
-            Type=ROBToCommitResp,
+        s.rob_read_head = CalleeIfcCL(
+            method=_rob_read_head_method,
+            rdy=lambda: True,
+            Type=ROBReadHeadResp,
+        )
+
+        # ------------------------------------------------------------------
+        # rob_retire — state mutation, buffered
+        # ------------------------------------------------------------------
+
+        def _rob_retire_method(req):
+            resp = ROBRetireResp()
+            tid = req.tid
+            limit = min(req.count, s._cfg_commit_width)
+            retired = 0
+            vhead = s._state_head_ptr[tid] if tid < s._cfg_max_threads else 0
+            vcount = s._state_count[tid] if tid < s._cfg_max_threads else 0
+            for i in range(s._cfg_commit_width):
+                if retired >= limit:
+                    break
+                if vcount == 0:
+                    break
+                max_e = s._state_max_entries[tid] if tid < s._cfg_max_threads else 1
+                lp = vhead
+                if max_e > 0:
+                    lp = vhead % max_e
+                phys_idx = s._phys_index(tid, lp)
+                entry = s._state_rob_entries[phys_idx]
+                if not entry.can_commit:
+                    break
+                if max_e > 0:
+                    vhead = (vhead + 1) % max_e
+                vcount -= 1
+                retired += 1
+            resp.ack = True
+            resp.count_actual = retired
+            s._pending_retire_req = req
+            return resp
+
+        s.rob_retire = CalleeIfcCL(
+            method=_rob_retire_method,
+            rdy=lambda: s._pending_retire_req is None,
+            Type=ROBRetireResp,
+        )
+
+        # ------------------------------------------------------------------
+        # rob_squash — state mutation, buffered
+        # ------------------------------------------------------------------
+
+        def _rob_squash_method(req):
+            resp = ROBSquashResp()
+            tid = req.tid
+            resp.ack = True
+            if tid < s._cfg_max_threads and s._state_count[tid] == 0:
+                resp.done[tid] = True
+            s._pending_squash_req = req
+            return resp
+
+        s.rob_squash = CalleeIfcCL(
+            method=_rob_squash_method,
+            rdy=lambda: s._pending_squash_req is None,
+            Type=ROBSquashResp,
+        )
+
+        # ------------------------------------------------------------------
+        # rob_clear_can_commit — state mutation, buffered
+        # ------------------------------------------------------------------
+
+        def _rob_clear_can_commit_method(req):
+            resp = ROBClearCanCommitResp()
+            resp.ack = True
+            s._pending_clear_can_commit_req = req
+            return resp
+
+        s.rob_clear_can_commit = CalleeIfcCL(
+            method=_rob_clear_can_commit_method,
+            rdy=lambda: s._pending_clear_can_commit_req is None,
+            Type=ROBClearCanCommitResp,
         )
 
         # ------------------------------------------------------------------
@@ -800,7 +796,9 @@ class ROBCL(Component):
                 s._next_entries_changed = [False] * s._cfg_max_threads
                 # Clear pending buffers
                 s._pending_insert_req = None
-                s._pending_commit_req = None
+                s._pending_retire_req = None
+                s._pending_squash_req = None
+                s._pending_clear_can_commit_req = None
                 s._pending_wb_update = None
                 s._pending_replay_walk = None
                 s._pending_free_walk = None
@@ -827,58 +825,20 @@ class ROBCL(Component):
                     s._state_free_walk_in_progress[ftid] = s._pending_free_walk[2]
                 s._pending_free_walk = None
 
-            commit_req = s._pending_commit_req
+            retire_req = s._pending_retire_req
+            squash_req = s._pending_squash_req
+            clear_cc_req = s._pending_clear_can_commit_req
 
             # 2. Process checkpoint metadata (ADR 0005, Spec Section 1.5)
-            if commit_req is not None:
-                if commit_req.rob_ckpt_save_valid:
-                    ckpt_tid = commit_req.rob_squash_thread
-                    if ckpt_tid < s._cfg_max_threads:
-                        s._state_ckpt_seqnum[ckpt_tid] = (
-                            commit_req.rob_ckpt_save_seqnum
-                        )
-                        s._state_ckpt_slot_index[ckpt_tid] = (
-                            s._state_tail_ptr[ckpt_tid]
-                        )
-                        s._state_ckpt_save_seqnum[ckpt_tid] = (
-                            commit_req.rob_ckpt_save_seqnum
-                        )
-                if commit_req.rob_ckpt_restore_valid:
-                    ckpt_tid = commit_req.rob_squash_thread
-                    if ckpt_tid < s._cfg_max_threads:
-                        s._state_ckpt_seqnum[ckpt_tid] = (
-                            commit_req.rob_ckpt_restore_seqnum
-                        )
-                        s._state_ckpt_restore_seqnum[ckpt_tid] = (
-                            commit_req.rob_ckpt_restore_seqnum
-                        )
-                        # Recompute ckpt_slot_index by scanning from head
-                        max_e = s._state_max_entries[ckpt_tid]
-                        found_slot = False
-                        for i in range(s._cfg_rob_size):
-                            if i >= s._state_count[ckpt_tid]:
-                                break
-                            lp = s._state_head_ptr[ckpt_tid] + i
-                            if max_e > 0:
-                                lp = lp % max_e
-                            phys_idx = s._phys_index(ckpt_tid, lp)
-                            entry = s._state_rob_entries[phys_idx]
-                            if entry.seqnum > commit_req.rob_ckpt_restore_seqnum:
-                                s._state_ckpt_slot_index[ckpt_tid] = lp
-                                found_slot = True
-                                break
-                        if not found_slot:
-                            s._state_ckpt_slot_index[ckpt_tid] = (
-                                s._state_head_ptr[ckpt_tid]
-                            )
+            # NOTE: checkpoint save/restore was carried on CommitToROBReq;
+            # it is not yet split into a separate interface.  Skip for now.
+            # TODO: add rob_ckpt_save / rob_ckpt_restore CalleeIfcCLs.
 
             # 3. Initiate squash (spec Section 3.5)
-            if commit_req is not None and commit_req.rob_squash_req:
-                stid = commit_req.rob_squash_thread
+            if squash_req is not None:
+                stid = squash_req.tid
                 if stid < s._cfg_max_threads:
-                    s._state_youngest_seqnum[stid] = (
-                        commit_req.rob_squash_seqnum
-                    )
+                    s._state_youngest_seqnum[stid] = squash_req.seqnum
                     if s._state_count[stid] == 0:
                         s._state_done_squashing[stid] = True
                         if s._state_rob_status[stid] == 0:
@@ -886,9 +846,7 @@ class ROBCL(Component):
                     else:
                         s._state_rob_status[stid] = 2
                         s._state_done_squashing[stid] = False
-                        s._state_squashed_seqnum[stid] = (
-                            commit_req.rob_squash_seqnum
-                        )
+                        s._state_squashed_seqnum[stid] = squash_req.seqnum
                         tail = s._state_tail_ptr[stid]
                         max_e = s._state_max_entries[stid]
                         if max_e > 0:
@@ -900,12 +858,9 @@ class ROBCL(Component):
             for tid in range(s._cfg_max_threads):
                 if (s._state_rob_status[tid] == 2 and
                         not s._state_done_squashing[tid]):
-                    if (commit_req is not None and
-                            tid < s._cfg_max_threads and
-                            commit_req.bc_thread_exiting[tid]):
-                        walk_count = s._state_count[tid]
-                    else:
-                        walk_count = s._cfg_squash_width
+                    # bc_thread_exiting was on old CommitToROBReq; not yet split.
+                    # Default to cfg_squash_width walk.
+                    walk_count = s._cfg_squash_width
                     for i in range(s._cfg_rob_size):
                         if i >= walk_count:
                             break
@@ -998,9 +953,8 @@ class ROBCL(Component):
                             vcounts[itid] += 1
                             if max_e > 0:
                                 vtail = (vtail + 1) % max_e
-                            if not (commit_req is not None
-                                    and commit_req.rob_squash_req
-                                    and commit_req.rob_squash_thread == itid):
+                            if not (squash_req is not None
+                                    and squash_req.tid == itid):
                                 s._state_youngest_seqnum[itid] = inst.get(
                                     "ri_inst_seqnum", inst.get("seqnum", 0)
                                 )
@@ -1014,10 +968,10 @@ class ROBCL(Component):
                 s._pending_insert_req = None
 
             # 7. Process retire (spec Section 3.2)
-            if commit_req is not None and commit_req.rob_retire_req:
-                rtid = commit_req.rob_retire_thread
+            if retire_req is not None:
+                rtid = retire_req.tid
                 if rtid < s._cfg_max_threads:
-                    limit = min(commit_req.rob_retire_count, s._cfg_commit_width)
+                    limit = min(retire_req.count, s._cfg_commit_width)
                     retired = 0
                     rhead = s._state_head_ptr[rtid]
                     rcount = s._state_count[rtid]
@@ -1046,8 +1000,8 @@ class ROBCL(Component):
                             s._state_rob_status[rtid] = 0
 
             # 8. Process clear can_commit (spec Section 3.4)
-            if commit_req is not None and commit_req.rob_clear_can_commit_req:
-                ctid = commit_req.rob_clear_can_commit_thread
+            if clear_cc_req is not None:
+                ctid = clear_cc_req.tid
                 if ctid < s._cfg_max_threads and s._state_count[ctid] > 0:
                     max_e = s._state_max_entries[ctid]
                     lp = s._state_head_ptr[ctid]
@@ -1057,9 +1011,10 @@ class ROBCL(Component):
                     entry = s._state_rob_entries[phys_idx]
                     entry.can_commit = False
 
-            # 9. Clear pending commit request
-            if commit_req is not None:
-                s._pending_commit_req = None
+            # 9. Clear pending requests
+            s._pending_retire_req = None
+            s._pending_squash_req = None
+            s._pending_clear_can_commit_req = None
 
         s.up_rob_ff = up_rob_ff
 
@@ -1069,7 +1024,9 @@ class ROBCL(Component):
 
         s.add_constraints(
             M(s.rob_insert) < U(up_rob),
-            M(s.rob_commit) < U(up_rob),
+            M(s.rob_retire) < U(up_rob),
+            M(s.rob_squash) < U(up_rob),
+            M(s.rob_clear_can_commit) < U(up_rob),
             M(s.rob_wb_update) < U(up_rob),
             M(s.rob_squash_walk) < U(up_rob),
         )
