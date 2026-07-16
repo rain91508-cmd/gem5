@@ -44,6 +44,8 @@ from .interfaces.commit_rob_ifc import (
     ROBReadHeadResp,
     ROBRetireReq,
     ROBRetireResp,
+    ROBFindReq,
+    ROBFindResp,
     ROBSquashReq,
     ROBSquashResp,
     ROBClearCanCommitReq,
@@ -374,6 +376,37 @@ class ROBCL(Component):
             method=_rob_read_head_method,
             rdy=lambda: True,
             Type=ROBReadHeadResp,
+        )
+
+        # ------------------------------------------------------------------
+        # rob_find — combinational read, always ready
+        # ------------------------------------------------------------------
+
+        def _rob_find_method(req):
+            resp = ROBFindResp()
+            tid = req.tid
+            target = req.seqnum
+            if tid < s._cfg_max_threads:
+                cnt = s._state_count[tid]
+                for i in range(s._cfg_rob_size):
+                    if i >= cnt:
+                        break
+                    max_e = s._state_max_entries[tid]
+                    lp = (s._state_head_ptr[tid] + i)
+                    if max_e > 0:
+                        lp = lp % max_e
+                    phys_idx = s._phys_index(tid, lp)
+                    entry = s._state_rob_entries[phys_idx]
+                    if entry.seqnum == target:
+                        s._fill_head_inst(resp.inst, entry)
+                        resp.found = True
+                        break
+            return resp
+
+        s.rob_find = CalleeIfcCL(
+            method=_rob_find_method,
+            rdy=lambda: True,
+            Type=ROBFindResp,
         )
 
         # ------------------------------------------------------------------
@@ -866,9 +899,11 @@ class ROBCL(Component):
             for tid in range(s._cfg_max_threads):
                 if (s._state_rob_status[tid] == 2 and
                         not s._state_done_squashing[tid]):
-                    # bc_thread_exiting was on old CommitToROBReq; not yet split.
-                    # Default to cfg_squash_width walk.
-                    walk_count = s._cfg_squash_width
+                    # bc_thread_exiting: squash all entries in one cycle
+                    if squash_req is not None and squash_req.bc_thread_exiting:
+                        walk_count = s._state_count[tid]
+                    else:
+                        walk_count = s._cfg_squash_width
                     for i in range(s._cfg_rob_size):
                         if i >= walk_count:
                             break

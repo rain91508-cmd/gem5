@@ -290,10 +290,12 @@ def rob_retire(rob, tid=0, count=1):
     return rob.rob_retire(ROBRetireReq(tid=tid, count=count))
 
 
-def rob_squash(rob, tid=0, seqnum=0):
+def rob_squash(rob, tid=0, seqnum=0, bc_thread_exiting=False):
     """Squash ROB via rob_squash CalleeIfcCL."""
     from o3.interfaces.commit_rob_ifc import ROBSquashReq
-    return rob.rob_squash(ROBSquashReq(tid=tid, seqnum=seqnum))
+    return rob.rob_squash(ROBSquashReq(
+        tid=tid, seqnum=seqnum, bc_thread_exiting=bc_thread_exiting,
+    ))
 
 
 def rob_clear_can_commit(rob, tid=0, seqnum=0):

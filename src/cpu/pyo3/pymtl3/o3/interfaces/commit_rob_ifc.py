@@ -238,6 +238,37 @@ class ROBRetireReq:
 
 
 @dataclass
+class ROBFindReq:
+    """Find ROB entry by seqnum (combinational, no state mutation)."""
+    tid: int = 0
+    seqnum: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"tid": self.tid, "seqnum": _u48(self.seqnum)}
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ROBFindReq":
+        return cls(tid=d.get("tid", 0), seqnum=d.get("seqnum", 0))
+
+
+@dataclass
+class ROBFindResp:
+    """Response for rob_find."""
+    found: bool = False
+    inst: "ROBHeadInst" = field(default_factory=lambda: ROBHeadInst())
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"found": bool(self.found), "inst": self.inst.to_dict()}
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ROBFindResp":
+        return cls(
+            found=d.get("found", False),
+            inst=ROBHeadInst.from_dict(d.get("inst", ROBHeadInst().to_dict())),
+        )
+
+
+@dataclass
 class ROBRetireResp:
     """Response for rob_retire."""
     ack: bool = False
@@ -253,16 +284,30 @@ class ROBRetireResp:
 
 @dataclass
 class ROBSquashReq:
-    """Squash ROB entries (state mutation, multi-cycle walk)."""
+    """Squash ROB entries (state mutation, multi-cycle walk).
+
+    bc_thread_exiting: when True, squash ALL entries in one cycle
+        (walk_count = count) instead of the default SquashWidth.
+        Used when a thread is exiting.
+    """
     tid: int = 0
     seqnum: int = 0
+    bc_thread_exiting: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"tid": self.tid, "seqnum": _u48(self.seqnum)}
+        return {
+            "tid": self.tid,
+            "seqnum": _u48(self.seqnum),
+            "bc_thread_exiting": bool(self.bc_thread_exiting),
+        }
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "ROBSquashReq":
-        return cls(tid=d.get("tid", 0), seqnum=d.get("seqnum", 0))
+        return cls(
+            tid=d.get("tid", 0),
+            seqnum=d.get("seqnum", 0),
+            bc_thread_exiting=d.get("bc_thread_exiting", False),
+        )
 
 
 @dataclass
