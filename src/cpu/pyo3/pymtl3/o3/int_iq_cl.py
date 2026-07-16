@@ -230,7 +230,7 @@ class IntIQCL(Component):
                     if entry["inst"].seqnum > s.state_squash_boundary[tid]:
                         squashed = True
                 # Issue via CallerIfcCL (combinational — same cycle).
-                # ReadOperand buffers into _next_fromiq in fromIQ(),
+                # ReadOperand buffers into pending_fromiq in fromIQ(),
                 # committed to state_fromiq by @update_ff, processed
                 # in the NEXT tick's @update_once (1-tick buffered path).
                 s.iq_issue(_make_iq_issue_req(

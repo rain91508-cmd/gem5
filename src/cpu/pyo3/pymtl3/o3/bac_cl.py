@@ -227,11 +227,13 @@ class BACCL(Component):
         s.bpu = BPredUnitCL(cfg_num_threads=cfg_num_threads)
 
         # FTQ sub-component — all calls routed through CallerIfcCL interfaces (Checklist Item 4)
+        # cl_check: allow R30
         s.ftq = FTQCL(cfg_ftq_entries=cfg_ftq_entries, cfg_max_threads=cfg_num_threads)
 
         # --- Per-thread registered state (BAC Block Spec Section 2.8, 9.4) ---
         # _reg_* is only written by @update_ff (registered state).
-        s._state_reg_bacPC = [0] * cfg_num_threads  # Per-thread PC register
+        # R17: construct init must match reset value in @update_ff.
+        s._state_reg_bacPC = [s._cfg_initial_pc] * cfg_num_threads  # Per-thread PC register
         s._state_reg_bacStatus = [0] * cfg_num_threads  # BACStatus.Idle
         # Per-thread pending bac_resteer_ack (BAC Block Spec Section 3.6)
         # ack is asserted one cycle after resteer, when Squashing -> Running
@@ -242,7 +244,8 @@ class BACCL(Component):
 
         # --- Per-thread next-state wires (Checklist Item 1) ---
         # All state mutations write to _next_*; @update_ff commits to _reg_*.
-        s._next_bacPC = [0] * cfg_num_threads
+        # R17: construct init must match reset value in @update_ff.
+        s._next_bacPC = [s._cfg_initial_pc] * cfg_num_threads
         s._next_bacStatus = [0] * cfg_num_threads  # BACStatus.Idle
         s._next_pending_resteer_ack = [False] * cfg_num_threads
         s._next_resteer_ack_output = [False] * cfg_num_threads

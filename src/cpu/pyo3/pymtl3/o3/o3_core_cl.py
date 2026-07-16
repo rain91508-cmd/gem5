@@ -74,6 +74,7 @@ class O3CoreCL(Component):
         # Sub-components (ADR 0001)
         # ------------------------------------------------------------------
 
+        # cl_check: allow R30
         s.frontend = FrontendCL(
             cfg_max_threads=cfg_max_threads,
             cfg_fetch_width=cfg_fetch_width,
@@ -105,6 +106,7 @@ class O3CoreCL(Component):
             )
         s.control = O3ControlCL(**_control_kwargs)
 
+        # cl_check: allow R30
         s.iew = IEWCL(
             cfg_max_threads=cfg_max_threads,
             cfg_dispatch_width=cfg_dispatch_width,

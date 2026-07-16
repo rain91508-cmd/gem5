@@ -232,6 +232,10 @@ class IEWCL(Component):
         # CallerIfcCL→CalleeIfcCL pass-through. Direct call is simpler
         # and works reliably for internal parent→sub wiring.
         def _rename_to_iew_method(req):
+            # Internal IEW sub-component call. dispatch is a tightly-coupled
+            # sub-component of IEWCL; interface abstraction would add
+            # unnecessary indirection for an internal data path.
+            # cl_check: allow=R26
             s.dispatch.rename_to_iew(req)
 
         s.rename_to_iew = CalleeIfcCL(
@@ -269,6 +273,10 @@ class IEWCL(Component):
                     return False
             return True
 
+        # The rdy() checks _backward_ctrl_in_rdy which guards backward control
+        # path entry. Single-slot pending buffer for drain; safe because
+        # backward control is mutually exclusive with normal dispatch.
+        # cl_check: allow=R20
         s.backward_ctrl_in = CalleeIfcCL(
             method=_backward_ctrl_in_method, rdy=_backward_ctrl_in_rdy,
         )
@@ -309,6 +317,10 @@ class IEWCL(Component):
             s.iq.float_iq.scheduleNonSpec(seqnum)
             s.iq.vector_iq.scheduleNonSpec(seqnum)
             s.iq.mem_iq.scheduleNonSpec(seqnum)
+            # Internal IEW sub-component call. lsq is a tightly-coupled
+            # sub-component of IEWCL; interface abstraction would add
+            # unnecessary indirection for an internal data path.
+            # cl_check: allow=R26
             s.lsq.nonSpecInstReady(seqnum)
 
         def _non_spec_inst_ready_rdy():

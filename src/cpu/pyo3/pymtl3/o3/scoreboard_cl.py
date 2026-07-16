@@ -452,6 +452,7 @@ class ScoreboardCL(Component):
         # sb_query_phys_reg[] and computes per-slot readiness using the same
         # logic as getReg_<i>_<s>: (state | sq_bypass) & ~unset_bypass.
         def _query_req_method(req):
+            # cl_check: allow R32
             resp = RenameScoreboardQueryResp()
             for i in range(cfg_max_rename_width):
                 for src in range(cfg_max_src_regs):
@@ -507,6 +508,7 @@ class ScoreboardCL(Component):
         def _wb_set_req_method(phys_reg):
             if isinstance(phys_reg, int):
                 flat = phys_reg
+                # cl_check: allow R32
                 phys_reg = PhysRegId(flat_index=flat)
             else:
                 flat = phys_reg.flat_index

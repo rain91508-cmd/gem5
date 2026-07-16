@@ -32,15 +32,15 @@ from conftest import make_read_operand, MockInstruction, MockPhysRegId, make_iq_
 class TestReset:
     """Reset behavior (Spec §6)."""
 
-    def test_after_reset_state_fromiq_is_none(self):
+    def test_after_resetstate_fromiq_is_none(self):
         """Spec §6: reset -> state_fromiq is None (no pending instruction)."""
         dut = make_read_operand()
         assert dut.state_fromiq is None
 
-    def test_after_reset_next_fromiq_is_none(self):
-        """Spec §6: reset -> _next_fromiq is None (no buffered request)."""
+    def test_after_resetpending_fromiq_is_none(self):
+        """Spec §6: reset -> pending_fromiq is None (no buffered request)."""
         dut = make_read_operand()
-        assert dut._next_fromiq is None
+        assert dut.pending_fromiq is None
 
     def test_after_reset_drain_state_cleared(self):
         """Spec §6: reset -> state_ic_drain all False."""
@@ -56,14 +56,14 @@ class TestFromIQ:
     """
 
     def test_fromiq_stores_request(self):
-        """Spec §1.1: fromIQ buffers into _next_fromiq."""
+        """Spec §1.1: fromIQ buffers into pending_fromiq."""
         dut = make_read_operand()
         inst = MockInstruction(seqnum=42)
         req = make_iq_issue_req(inst, fu_idx=1)
         dut.fromIQ(req)
-        assert dut._next_fromiq is not None
-        assert dut._next_fromiq.inst is inst
-        assert dut._next_fromiq.fu_idx == 1
+        assert dut.pending_fromiq is not None
+        assert dut.pending_fromiq.inst is inst
+        assert dut.pending_fromiq.fu_idx == 1
 
     def test_fromiq_rdy_when_empty(self):
         """Spec §1.1: fromIQ.rdy() is True when no pending request."""
@@ -93,7 +93,7 @@ class TestProcessing:
         inst = MockInstruction(seqnum=42, op_class="IntAluOp")
         req = make_iq_issue_req(inst, fu_idx=0)
         dut.fromIQ(req)
-        # Tick 1: @update_ff commits _next_fromiq -> state_fromiq,
+        # Tick 1: @update_ff commits pending_fromiq -> state_fromiq,
         #         @update_once processes state_fromiq -> handoff + clear
         dut.sim_tick()
         assert dut.state_fromiq is None

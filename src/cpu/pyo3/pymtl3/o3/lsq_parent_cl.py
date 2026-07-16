@@ -1405,6 +1405,8 @@ class LSQParentCL(Component):
                 s.pending_insert_load_is_lr = False  # N2: ADR 0024 D6
                 s.pending_insert_load_is_data_prefetch = False  # GAP-R3-2
                 s.pending_insert_load_is_fence_load = False  # ADR 0029
+                # R17: missing reset for dest_phys_reg (Bug 5).
+                s.pending_insert_load_dest_phys_reg = 0
                 s.pending_insert_load_producer_seq = 0  # C2
                 # C3: reset two-phase dependents setup pending state
                 s.pending_insert_load_dependents_setup = False

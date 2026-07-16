@@ -160,6 +160,7 @@ class DTLBProbeCL(Component):
                 # Send DTLB request
                 s.dtlb_req(tag, s.pending_translate_vaddr, s.pending_translate_tid, s.pending_translate_is_load)
                 # Send speculative L1 probe
+                # cl_check: allow R32
                 s.dcache_va_probe_req(VAProbeReq(tag=tag, vaddr=s.pending_translate_vaddr))
                 entry["l1_probed"] = True
                 s.pending_translate_req = False
@@ -204,6 +205,7 @@ class DTLBProbeCL(Component):
                             entry["result_sent"] = True
                         else:
                             # Normal DTLB hit: send PA for L1 tag comparison
+                            # cl_check: allow R32
                             s.dcache_va_probe_pa(VAProbePA(tag=tag, paddr=s.pending_dtlb_paddr))
                     else:
                         # DTLB miss: cancel L1 probe (ADR 0015)

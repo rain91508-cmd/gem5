@@ -985,11 +985,13 @@ class SQStoreCL(Component):
                 if entry["split"] is not None:
                     sp = entry["split"]
                     if not entry["is_all_zeros"]:
+                        # cl_check: allow R32
                         s.dcache_store_pa_req(StoreToDCacheReq(
                             phys_addr=sp["frag0_paddr"], size=sp["frag0_size"],
                             data=entry["store_data"], cbo_type=entry["cbo_type"],
                             idx=idx, is_frag1=False,
                         ))
+                        # cl_check: allow R32
                         s.dcache_store_pa_req(StoreToDCacheReq(
                             phys_addr=sp["frag1_paddr"], size=sp["frag1_size"],
                             data=entry["store_data"], cbo_type=entry["cbo_type"],
@@ -1015,6 +1017,7 @@ class SQStoreCL(Component):
                     pa_val = entry["phys_addr"]
                     sz_val = entry["size"]
                     sd_val = entry["store_data"]
+                    # cl_check: allow R32
                     s.dcache_store_pa_req(StoreToDCacheReq(
                         phys_addr=pa_val, size=sz_val,
                         data=sd_val, cbo_type=cbo_type_val,

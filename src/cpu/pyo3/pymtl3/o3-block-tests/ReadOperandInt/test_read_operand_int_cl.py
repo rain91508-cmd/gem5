@@ -30,9 +30,9 @@ class TestReceiveIssue:
         inst = _make_inst()
         req = IQIssueReq(inst=inst, fu_idx=2, squashed=False)
         dut.fromIQ(req)
-        # ReadOperandBaseCL uses _next_fromiq for buffered 1-tick path.
-        assert dut._next_fromiq is not None
-        assert dut._next_fromiq.inst == inst
+        # ReadOperandBaseCL uses pending_fromiq for buffered 1-tick path.
+        assert dut.pending_fromiq is not None
+        assert dut.pending_fromiq.inst == inst
 
     def test_fromiq_rdy_when_not_full(self):
         dut = make_read_operand_int()

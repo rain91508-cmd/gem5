@@ -23,7 +23,7 @@ class ReadOperandMemCL(ReadOperandBaseCL):
         # IEWCL wires s.lsq.execute_store_data.method here.
         s._cfg_lsq_execute_store_data = cfg_lsq_execute_store_data
 
-        def _route_handoff(req, wbinfo, operands):
+        def _route_handoff(req, wbinfo, operands, num_src):
             """Override: route STD to LSQ, STA/LDA/NONE to FUPool."""
             if req.uop_type == MemUopType.STD:
                 # STD: send store data to LSQ directly via G5 callable.
@@ -31,10 +31,12 @@ class ReadOperandMemCL(ReadOperandBaseCL):
                 # Store data is rs2 (last source register for stores).
                 # Both int stores (SW: [rs1=base, rs2=data]) and float
                 # stores (FSW: [rs1=base, rs2=float_data]) have rs2 as
-                # the last operand. Use operands[-1] for correctness.
+                # the last operand. Use operands[num_src - 1] for
+                # correctness (operands is pre-allocated to MaxSrcRegs
+                # with None padding beyond num_src).
                 if s._cfg_lsq_execute_store_data is not None:
                     tid = req.inst.tid if req.inst else 0
-                    data = operands[-1] if operands else 0
+                    data = operands[num_src - 1] if num_src > 0 else 0
                     s._cfg_lsq_execute_store_data(
                         req.sq_idx, data, tid, 0,
                     )

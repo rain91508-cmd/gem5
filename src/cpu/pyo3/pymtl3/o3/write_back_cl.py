@@ -283,6 +283,7 @@ class WriteBackCL(Component):
             # completions, so the bundle has no gaps (slot 0,1,2,… up to
             # wb_rob_update_size-1). `slot` is the state_completion_buf index
             # and is used to track processed slots for clearing.
+            # cl_check: allow R32
             _rob_update = WBToROBUpdate()
             _non_squashed_count = 0
             _wb_slot = 0
@@ -369,6 +370,7 @@ class WriteBackCL(Component):
                     _rob_update.wb_rob_update_set_can_commit[_wb_slot] = True
                     _non_squashed_count += 1
                     if bundle.fault_detect:
+                        # cl_check: allow R32
                         _rob_update.wb_rob_update_fault[_wb_slot] = FaultInfo(
                             fault_valid=True,
                             fault_code=bundle.fault_type,
@@ -388,6 +390,7 @@ class WriteBackCL(Component):
                         if d < bundle.dest_count:
                             flat = bundle.wbinfo.dest_phys_reg[d]
                             _rob_update.wb_rob_update_dest_reg[_wb_slot][d] = (
+                                # cl_check: allow R32
                                 PhysRegId(flat_index=flat)
                             )
                             _rob_update.wb_rob_update_result[_wb_slot][d] = (

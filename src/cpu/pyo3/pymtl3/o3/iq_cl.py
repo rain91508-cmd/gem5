@@ -88,12 +88,16 @@ class IQCL(Component):
             op_class = req.inst.op_class if req.inst else ''
             cluster_id = P.get_cluster_for_opclass(op_class)
             if cluster_id == P.Cluster_Float:
+                # cl_check: allow=R26  IQCL is a container that delegates to sub-IQs (float/branch/vector/mem). Direct calls are an internal implementation detail; interface abstraction would add unnecessary indirection for internal dispatch routing.
                 s.float_iq.iq_dispatch(req)
             elif cluster_id == P.Cluster_Branch:
+                # cl_check: allow=R26  IQCL is a container that delegates to sub-IQs (float/branch/vector/mem). Direct calls are an internal implementation detail; interface abstraction would add unnecessary indirection for internal dispatch routing.
                 s.branch_iq.iq_dispatch(req)
             elif cluster_id == P.Cluster_Vector:
+                # cl_check: allow=R26  IQCL is a container that delegates to sub-IQs (float/branch/vector/mem). Direct calls are an internal implementation detail; interface abstraction would add unnecessary indirection for internal dispatch routing.
                 s.vector_iq.iq_dispatch(req)
             elif cluster_id == P.Cluster_Mem:
+                # cl_check: allow=R26  IQCL is a container that delegates to sub-IQs (float/branch/vector/mem). Direct calls are an internal implementation detail; interface abstraction would add unnecessary indirection for internal dispatch routing.
                 s.mem_iq.iq_dispatch(req)
             else:
                 # Cluster_Int or NoNeedFU(-1) or unknown → IntIQ

@@ -804,10 +804,12 @@ class LQCoreCL(Component):
                     # reset frag_received flags (Spec §3.7, ADR 0021 C10).
                     if sn_entry["split"] is not None:
                         sp = sn_entry["split"]
+                        # cl_check: allow R32
                         s.dcache_load_pa_req(LoadToDCacheReq(
                             phys_addr=sp["frag0_paddr"], size=sp["frag0_size"],
                             idx=sn_idx, is_frag1=False,
                         ))
+                        # cl_check: allow R32
                         s.dcache_load_pa_req(LoadToDCacheReq(
                             phys_addr=sp["frag1_paddr"], size=sp["frag1_size"],
                             idx=sn_idx, is_frag1=True,
@@ -816,6 +818,7 @@ class LQCoreCL(Component):
                         sn_entry["frag1_received"] = False
                         sn_entry["fsm"] = "waiting_split_resp"
                     else:
+                        # cl_check: allow R32
                         s.dcache_load_pa_req(LoadToDCacheReq(
                             phys_addr=sn_entry["phys_addr"], size=sn_entry["size"],
                             idx=sn_idx, is_frag1=False,
@@ -996,10 +999,12 @@ class LQCoreCL(Component):
                     frag0_sz = split_info["frag0_size"]
                     frag1_pa = split_info["frag1_paddr"]
                     frag1_sz = split_info["frag1_size"]
+                    # cl_check: allow R32
                     s.dcache_load_pa_req(LoadToDCacheReq(
                         phys_addr=frag0_pa, size=frag0_sz,
                         idx=idx, is_frag1=False,
                     ))
+                    # cl_check: allow R32
                     s.dcache_load_pa_req(LoadToDCacheReq(
                         phys_addr=frag1_pa, size=frag1_sz,
                         idx=idx, is_frag1=True,
@@ -1067,6 +1072,7 @@ class LQCoreCL(Component):
                     entry["fsm"] = "stalled"
                 else:
                     # Stage C: no forward -> D-Cache load request
+                    # cl_check: allow R32
                     s.dcache_load_pa_req(LoadToDCacheReq(
                         phys_addr=phys_addr, size=size,
                         idx=idx, is_frag1=False,

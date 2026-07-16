@@ -351,6 +351,9 @@ class DecodeCL(Component):
         s._cfg_preload_buf_size = cfg_preload_buf_size
         s._cfg_decode_rename_buf_size = cfg_decode_rename_buf_size
         s._cfg_rename_width = cfg_rename_width
+        # R_FV02: range bounds must be cfg_ variables, not P.* class constants.
+        s._cfg_max_src_regs = P.MaxSrcRegs
+        s._cfg_max_dest_regs = P.MaxDestRegs
 
         # Compute total slot counts (dedicated cfg_ params for checker compliance)
         if cfg_total_preload_slots is None:
@@ -953,7 +956,8 @@ class DecodeCL(Component):
             # Per-field: source register indices (Spec Section 1.3)
             src_idx_list = decode_srcRegIdx(machInst)
             src_regs = [RegId()] * P.MaxSrcRegs
-            for i in range(P.MaxSrcRegs):
+            # R_FV02: range bound must be a cfg_ variable, not P.* constant.
+            for i in range(s._cfg_max_src_regs):
                 if i >= len(src_idx_list):
                     break
                 reg_idx = src_idx_list[i]

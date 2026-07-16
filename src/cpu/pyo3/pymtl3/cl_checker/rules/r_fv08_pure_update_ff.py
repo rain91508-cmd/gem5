@@ -45,6 +45,7 @@ class RFV08PureUpdateFF(Rule):
         "min", "max", "abs", "sum", "sorted", "enumerate", "zip",
         "list", "dict", "set", "tuple", "hex", "ord", "chr", "pow",
         "round", "repr", "hash", "isinstance", "issubclass",
+        "getattr", "hasattr", "setattr", "delattr",
         "concat", "sext", "zext", "trunc",
         "reduce_and", "reduce_or", "reduce_xor",
     }

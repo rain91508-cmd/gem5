@@ -173,7 +173,8 @@ class CommitCL(Component):
         # ------------------------------------------------------------------
 
         s._state_commit_status = [0] * s._cfg_max_threads
-        s._state_pc = [0] * s._cfg_max_threads
+        # R17: construct init must match reset value (uses _cfg_initial_pc).
+        s._state_pc = [s._cfg_initial_pc] * s._cfg_max_threads
         s._state_last_committed_seqnum = [0] * s._cfg_max_threads
         s._state_trap_in_flight = [False] * s._cfg_max_threads
         s._state_trap_pending = [False] * s._cfg_max_threads
@@ -206,7 +207,8 @@ class CommitCL(Component):
         # ------------------------------------------------------------------
 
         s._next_commit_status = [0] * s._cfg_max_threads
-        s._next_pc = [0] * s._cfg_max_threads
+        # R17: construct init must match reset value (uses _cfg_initial_pc).
+        s._next_pc = [s._cfg_initial_pc] * s._cfg_max_threads
         s._next_last_committed_seqnum = [0] * s._cfg_max_threads
         s._next_trap_in_flight = [False] * s._cfg_max_threads
         s._next_trap_pending = [False] * s._cfg_max_threads
@@ -380,6 +382,7 @@ class CommitCL(Component):
         # fence_complete(seqnum): fire when a FENCE reaches commit. TODO:
         # needs a robhi_is_fence flag on ROBHeadInst — for now, this port is
         # declared but not fired (placeholder for future work).
+        # cl_check: allow R29
         s.fence_complete = CallerIfcCL(Type=None)
         # violation_ack(tid): fire after processing an IEW squash that was
         # triggered by a memory-ordering violation (ic_mispredict_inst empty).

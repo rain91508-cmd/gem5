@@ -485,6 +485,7 @@ class DispatchCL(Component):
                     )
                     if _mi != 0:
                         from .decode_cl import _extract_mem_size
+                        # cl_check: allow R32
                         head_mem_size = _extract_mem_size(_mi)
                 if is_load:
                     # Bug 5: pass dest_phys_reg so LSQ can construct

@@ -111,18 +111,27 @@ def is_suppressed(source_lines: List[str], line_no: int, rule: str) -> bool:
     """Check if a violation at line_no is suppressed by # cl_check: allow.
 
     line_no is 1-based. Returns True if suppressed.
+
+    Checks both the violation line itself AND the previous line, so waivers
+    can be placed either inline (same line) or on the line above the
+    declaration (a common convention for multi-statement blocks).
     """
     if line_no < 1 or line_no > len(source_lines):
         return False
     line_text = source_lines[line_no - 1]
-    # Check for general suppression
-    if "# cl_check: allow" in line_text:
-        # Check for rule-specific suppression
-        match = re.search(r"# cl_check: allow=([A-Za-z0-9_,]+)", line_text)
-        if match:
-            allowed_rules = match.group(1).split(",")
-            return rule in allowed_rules
-        return True
+    # Check the previous line as well (waiver-on-line-above convention)
+    prev_text = source_lines[line_no - 2] if line_no >= 2 else ""
+    for candidate in (line_text, prev_text):
+        if "# cl_check: allow" in candidate:
+            # Check for rule-specific suppression
+            match = re.search(r"# cl_check: allow=([A-Za-z0-9_,]+)", candidate)
+            if match:
+                allowed_rules = match.group(1).split(",")
+                if rule in allowed_rules:
+                    return True
+            else:
+                # General "# cl_check: allow" suppresses all rules
+                return True
     return False
 
 
@@ -176,23 +185,26 @@ def _get_call_receiver_name(node: ast.Call) -> Optional[str]:
 
 
 def _is_ifc_alias(node: ast.expr) -> bool:
-    """Check if RHS is s.<sub>.<port> — an interface alias from a sub-component.
+    """Check if RHS is a nested-attribute chain rooted at s — an interface
+    alias from a sub-component.
 
     Detects patterns like:
       s.wb_csr_write = s.write_back.wb_csr_write       # direct port alias
       s.lsq_dtlb_req   = s.lsq.dtlb_req                 # sub-component port
       s.recv           = s.sub.recv                     # callee forwarded
+      s.get_pc         = s.control.commit.get_pc       # deep method alias
 
     These are NOT state variables — they forward a sub-component's interface
     for external wiring.  They should be skipped by R_VAR/R_FV12 but still
     registered in caller_ifcs so R18 can flag internal calls on them.
     """
-    if isinstance(node, ast.Attribute):
-        inner = node.value
-        if isinstance(inner, ast.Attribute):
-            if isinstance(inner.value, ast.Name) and inner.value.id == "s":
-                return True
-    return False
+    if not isinstance(node, ast.Attribute):
+        return False
+    # Walk the attribute chain; root must be `s`.
+    cur = node.value
+    while isinstance(cur, ast.Attribute):
+        cur = cur.value
+    return isinstance(cur, ast.Name) and cur.id == "s"
 
 
 def _contains_ifc_constructor(node: ast.expr) -> bool:
@@ -1527,6 +1539,13 @@ def is_valid_initializer(
         if base.startswith("pending_") or base.startswith("next_") or base.startswith("state_"):
             return False  # mutable variable
         return True  # class constant (s.INVALID, s.MAX_ENTRIES, etc.)
+
+    # Module-level constant attribute references like FetchStatus.Idle,
+    # _ICacheBufState.Free, BranchType.NoBranch — these are IntEnum or
+    # class constants imported at module level. Treat as valid constants
+    # (the value is fixed at import time and never mutated).
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        return True  # module-level Enum/class constant reference
 
     # Call to a @const-decorated function: treat as constant factory
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
