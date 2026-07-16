@@ -280,6 +280,14 @@ class TestICacheFetchResponder:
     The responder intercepts icache_req (CallerIfcCL from O3Core's Fetch)
     and responds via icache_resp (CalleeIfcCL on O3Core) with 8 bytes of
     instruction data from memory. 1-cycle latency via @update_once.
+
+    Note: during sim_tick(), the O3 core's Fetch unit may issue its own
+    icache_req for the reset PC (txn_id=0, vaddr=0x0). This produces an
+    extra response with txn_id=0 and fault=1 (address 0x0 is outside any
+    loaded range). Whether Fetch fires on the same cycle depends on
+    scheduler tiebreaking (Pitfall 1 in CL_TEST_DEBUG_PITFALLS.md), so
+    tests filter by the expected txn_id rather than asserting an exact
+    response count.
     """
 
     def test_icache_req_returns_instruction_data_after_tick(self):
@@ -303,9 +311,14 @@ class TestICacheFetchResponder:
                                icache_req_tid=0, icache_req_txn_id=1)
         dut.core.icache_req(req)
         dut.sim_tick()
-        # Verify the response was delivered with the instruction data
-        assert len(responses) == 1, f"Expected 1 response, got {len(responses)}"
-        resp = responses[0]
+        # Filter by txn_id: the O3 core's Fetch may emit a spurious
+        # icache_req (txn_id=0) for the reset PC during sim_tick().
+        my_resp = [r for r in responses if r.icache_resp_txn_id == 1]
+        assert len(my_resp) == 1, (
+            f"Expected 1 response with txn_id=1, got {len(my_resp)} "
+            f"(all: {responses})"
+        )
+        resp = my_resp[0]
         assert resp.icache_resp_valid is True, "Response should be valid"
         assert resp.icache_resp_data == 0x00130113, (
             f"Expected data=0x00130113, got {hex(resp.icache_resp_data)}"
@@ -339,8 +352,12 @@ class TestICacheFetchResponder:
                                icache_req_tid=0, icache_req_txn_id=2)
         dut.core.icache_req(req)
         dut.sim_tick()
-        assert len(responses) == 1, f"Expected 1 response, got {len(responses)}"
-        resp = responses[0]
+        my_resp = [r for r in responses if r.icache_resp_txn_id == 2]
+        assert len(my_resp) == 1, (
+            f"Expected 1 response with txn_id=2, got {len(my_resp)} "
+            f"(all: {responses})"
+        )
+        resp = my_resp[0]
         assert resp.icache_resp_fault == 1, (
             f"Expected fault=1 for unloaded address, got fault={resp.icache_resp_fault}"
         )
@@ -367,9 +384,13 @@ class TestICacheFetchResponder:
                                icache_req_tid=0, icache_req_txn_id=3)
         dut.core.icache_req(req)
         dut.sim_tick()
-        assert len(responses) == 1
-        assert responses[0].icache_resp_fault == 0, (
-            f"Expected fault=0 for loaded address, got {responses[0].icache_resp_fault}"
+        my_resp = [r for r in responses if r.icache_resp_txn_id == 3]
+        assert len(my_resp) == 1, (
+            f"Expected 1 response with txn_id=3, got {len(my_resp)} "
+            f"(all: {responses})"
+        )
+        assert my_resp[0].icache_resp_fault == 0, (
+            f"Expected fault=0 for loaded address, got {my_resp[0].icache_resp_fault}"
         )
 
     def test_icache_req_fault_for_address_outside_loaded_range(self, tmp_path):
@@ -395,9 +416,13 @@ class TestICacheFetchResponder:
                                icache_req_tid=0, icache_req_txn_id=4)
         dut.core.icache_req(req)
         dut.sim_tick()
-        assert len(responses) == 1
-        assert responses[0].icache_resp_fault == 1, (
-            f"Expected fault=1 for address outside loaded range, got {responses[0].icache_resp_fault}"
+        my_resp = [r for r in responses if r.icache_resp_txn_id == 4]
+        assert len(my_resp) == 1, (
+            f"Expected 1 response with txn_id=4, got {len(my_resp)} "
+            f"(all: {responses})"
+        )
+        assert my_resp[0].icache_resp_fault == 1, (
+            f"Expected fault=1 for address outside loaded range, got {my_resp[0].icache_resp_fault}"
         )
 
 

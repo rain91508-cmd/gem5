@@ -368,6 +368,94 @@ assert "required_param" in params
 
 ---
 
+## Pitfall 6: Model Emits Extra Requests During sim_tick()
+
+**The test looks flaky (Pitfall 5 symptom)** but the `reset_test_state()` fixture
+is already present and the flakiness persists. The real cause is that the test
+manually drives a `CallerIfcCL` (e.g. `icache_req`) **and** calls `sim_tick()`,
+while the model's own internal logic (e.g. the Fetch unit) drives the **same**
+`CallerIfcCL` during that `sim_tick()`. The test asserts an exact response
+count and fails when the model's internal request produces an additional
+response.
+
+### How it looks
+
+```
+Test code:
+  dut.core.icache_req(my_req)   # manual drive, txn_id=1
+  dut.sim_tick()                # also runs Fetch, which emits icache_req(txn_id=0)
+
+Responder (@update_once):
+  processes ALL pending requests → emits 2 responses (txn_id=1 AND txn_id=0)
+
+Test assertion:
+  assert len(responses) == 1     # FAILS — got 2
+```
+
+The extra response comes from the model's legitimate behavior (Fetch issuing
+for the reset PC), not from global state pollution. Whether both requests land
+in the same cycle depends on scheduler tiebreaking between the model's
+`@update_once` (Fetch) and the responder's `@update_once` — which varies
+because `random.seed(42)` from `reset_test_state()` is consumed by pytest
+internals before `apply(DefaultPassGroup())` runs.
+
+### Distinguishing from Pitfall 5
+
+| Signal | Pitfall 5 (global state) | Pitfall 6 (model self-drive) |
+|--------|--------------------------|------------------------------|
+| `reset_test_state()` fixture | MISSING | PRESENT |
+| Extra response/request has | random/stale data | valid model-generated data |
+| Fix | add the fixture | filter by unique request ID |
+
+### Diagnosis
+
+```bash
+# 1. Confirm the fixture is present
+grep -n "reset_test_state" conftest.py
+
+# 2. Check if the test manually drives a CallerIfcCL that the model
+#    also drives internally during sim_tick()
+grep -n "dut.core\.\(icache_req\|lsq_dcache\|lsq_dtlb\)" test_*.py
+
+# 3. Reproduce: run the suite with NO manual drive, just sim_tick(),
+#    and spy on the CallerIfcCL to see what the model emits on its own
+```
+
+### Fix
+
+Filter responses by a unique identifier (e.g. `txn_id`) instead of asserting
+an exact count. Each test uses a distinct `txn_id`; the model's internal
+requests use a different `txn_id` (typically 0).
+
+```python
+# BAD — breaks when Fetch also emits an icache_req during sim_tick()
+dut.core.icache_req(req)
+dut.sim_tick()
+assert len(responses) == 1
+resp = responses[0]
+
+# GOOD — filter by the test's txn_id; ignore the model's spurious requests
+dut.core.icache_req(req)
+dut.sim_tick()
+my_resp = [r for r in responses if r.icache_resp_txn_id == MY_TXN_ID]
+assert len(my_resp) == 1, f"Expected 1 response with txn_id={MY_TXN_ID}, got {len(my_resp)} (all: {responses})"
+resp = my_resp[0]
+```
+
+### 🚩 Red Flags
+
+> Test asserts `len(responses) == N` and intermittently gets `N+1`. The extra
+> response has valid structure but a different `txn_id` (often 0) and
+> model-default values (e.g. `vaddr=0x0`, `fault=1`).
+
+> `reset_test_state()` fixture is already in `conftest.py` but the flakiness
+> persists. This rules out Pitfall 5 — look for model self-drive.
+
+> The test manually drives a `CallerIfcCL` (`dut.core.<port>(req)`) that an
+> internal model block (Fetch, LSQ, etc.) also drives during `sim_tick()`.
+
+---
+
 ## Decision Tree
 
 ```
@@ -376,7 +464,10 @@ Test fails →
   ├─ _state_* wrong by 1 cycle?         → Test checks too early (Pitfall 2)
   ├─ Uses manual tick + sim_tick?       → Shadow register sync (Pitfall 3)
   ├─ Mock set but not called?           → .method.method (Pitfall 4)
-  ├─ Passes solo, fails in suite?       → Global state pollution (Pitfall 5)
+  ├─ Passes solo, fails in suite?
+  │    ├─ reset_test_state() missing?  → Global state pollution (Pitfall 5)
+  │    └─ fixture present, extra resp
+  │       has valid txn_id=0?           → Model self-drive (Pitfall 6)
   └─ None of the above?                 → Actual model logic bug
 ```
 
@@ -394,3 +485,6 @@ Test fails →
       autouse fixture (see Pitfall 5)
 - [ ] When a test passes in isolation but fails in the suite, first add the
       `reset_test_state()` fixture before debugging model logic
+- [ ] Tests that manually drive a `CallerIfcCL` the model also drives
+      internally (Fetch→`icache_req`, LSQ→`lsq_dcache_*`) filter responses
+      by a unique `txn_id` rather than asserting exact count (Pitfall 6)
