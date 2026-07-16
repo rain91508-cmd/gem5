@@ -2,361 +2,534 @@
 # This file was automatically generated from an ISA description:
 #   riscv/isa/main.isa
 
-from pyisa.riscv.runtime import (
-    RiscvISA,
-    Instruction, bits, sext, rvSext, rvSelect,
-    signed_byte, signed_half, signed_word, signed_dword,
-    StackPointerReg, ReturnAddrReg,
-    IllegalInstFault, NoFault,
-    updateFPUStatus,
-    VTYPE, get_vflmul, get_sew, get_sew_from_vtype, get_vlmax, get_new_vtype, get_new_vl,
-    elem_mask, read_vec_element, write_vec_element,
-    bits_to_float, float_to_bits,
-    bits_to_float32, float32_to_bits, bits_to_float64, float64_to_bits,
-    bits_to_float16, float16_to_bits,
-    # Bit manipulation functions (Zbb)
-    clz32, clz64, ctz32, ctz64, popCount,
-    # Division/remainder functions (M extension)
-    div, divu, rem, remu,
-    # Crypto functions (Zkn, Zks)
-    _rvk_emu_zip_32, _rvk_emu_unzip_32,
-    _rvk_emu_sha256sum0, _rvk_emu_sha256sum1,
-    _rvk_emu_sha256sig0, _rvk_emu_sha256sig1,
-    _rvk_emu_sha512sum0, _rvk_emu_sha512sum1,
-    _rvk_emu_sha512sig0, _rvk_emu_sha512sig1,
-    _rvk_emu_sha512sum0r, _rvk_emu_sha512sum1r,
-    _rvk_emu_sha512sig0l, _rvk_emu_sha512sig1l,
-    _rvk_emu_sha512sig0h, _rvk_emu_sha512sig1h,
-    _rvk_emu_sm3p0, _rvk_emu_sm3p1,
-    _rvk_emu_sm4ed, _rvk_emu_sm4ks,
-    _rvk_emu_aes64im, _rvk_emu_aes64ks1i, _rvk_emu_aes64ks2,
-    _rvk_emu_aes64es, _rvk_emu_aes64esm,
-    _rvk_emu_aes64ds, _rvk_emu_aes64dsm,
-    _rvk_emu_aes32esi, _rvk_emu_aes32esmi,
-    _rvk_emu_aes32dsi, _rvk_emu_aes32dsmi,
-    _rvk_emu_grev_32, _rvk_emu_grev_64,
-    _rvk_emu_brev8_32, _rvk_emu_brev8_64,
-    _rvk_emu_xperm4_32, _rvk_emu_xperm4_64,
-    _rvk_emu_xperm8_32, _rvk_emu_xperm8_64,
-)
 from pyisa.riscv.phase_dataclasses import (
-    IntAluRRResult, IntAluRIResult, LuiAuipcResult, IntAluCmMVSAResult,
-    LsuEaResult, LsuStoreComputeResult, LsuIntLoadResult, LsuIntStoreResult,
-    LsuFloatLoadResult, LsuFloatStoreResult, LsuAtomicResult,
-    LsuLrScResult, LsuCboResult, LsuPrefetchResult, LsuCmPushPopRetResult,
-    FpuRRResult, FpuRIResult, FpuFMAResult, FpuCompareResult,
-    FpuFloatToIntResult, FpuIntToFloatResult, FpuFmvpDxResult,
-    FpuFcvtLdResult, FpuFliResult,
-    BranchResult, JumpJalResult, JumpJalrResult,
-    JumpCJResult, JumpCJRResult, JumpCmJaltResult,
-    CsrResult, SystemPrivResult, SystemFenceResult,
-    SystemFenceIResult, SystemVsetvlResult,
-    VecAluVVResult, VecAluVXResult,
+    BranchResult,
+    CsrResult,
+    FpuCompareResult,
+    FpuFcvtLdResult,
+    FpuFliResult,
+    FpuFloatToIntResult,
+    FpuFMAResult,
+    FpuFmvpDxResult,
+    FpuIntToFloatResult,
+    FpuRIResult,
+    FpuRRResult,
+    IntAluCmMVSAResult,
+    IntAluRIResult,
+    IntAluRRResult,
+    JumpCJResult,
+    JumpCJRResult,
+    JumpCmJaltResult,
+    JumpJalResult,
+    JumpJalrResult,
+    LsuAtomicResult,
+    LsuCboResult,
+    LsuCmPushPopRetResult,
+    LsuEaResult,
+    LsuFloatLoadResult,
+    LsuFloatStoreResult,
+    LsuIntLoadResult,
+    LsuIntStoreResult,
+    LsuLrScResult,
+    LsuPrefetchResult,
+    LsuStoreComputeResult,
+    LuiAuipcResult,
+    SystemFenceIResult,
+    SystemFenceResult,
+    SystemPrivResult,
+    SystemVsetvlResult,
+    VecAluVVResult,
+    VecAluVXResult,
 )
+from pyisa.riscv.runtime import (  # Bit manipulation functions (Zbb); Division/remainder functions (M extension); Crypto functions (Zkn, Zks)
+    VTYPE,
+    IllegalInstFault,
+    Instruction,
+    NoFault,
+    ReturnAddrReg,
+    RiscvISA,
+    StackPointerReg,
+    _rvk_emu_aes32dsi,
+    _rvk_emu_aes32dsmi,
+    _rvk_emu_aes32esi,
+    _rvk_emu_aes32esmi,
+    _rvk_emu_aes64ds,
+    _rvk_emu_aes64dsm,
+    _rvk_emu_aes64es,
+    _rvk_emu_aes64esm,
+    _rvk_emu_aes64im,
+    _rvk_emu_aes64ks1i,
+    _rvk_emu_aes64ks2,
+    _rvk_emu_brev8_32,
+    _rvk_emu_brev8_64,
+    _rvk_emu_grev_32,
+    _rvk_emu_grev_64,
+    _rvk_emu_sha256sig0,
+    _rvk_emu_sha256sig1,
+    _rvk_emu_sha256sum0,
+    _rvk_emu_sha256sum1,
+    _rvk_emu_sha512sig0,
+    _rvk_emu_sha512sig0h,
+    _rvk_emu_sha512sig0l,
+    _rvk_emu_sha512sig1,
+    _rvk_emu_sha512sig1h,
+    _rvk_emu_sha512sig1l,
+    _rvk_emu_sha512sum0,
+    _rvk_emu_sha512sum0r,
+    _rvk_emu_sha512sum1,
+    _rvk_emu_sha512sum1r,
+    _rvk_emu_sm3p0,
+    _rvk_emu_sm3p1,
+    _rvk_emu_sm4ed,
+    _rvk_emu_sm4ks,
+    _rvk_emu_unzip_32,
+    _rvk_emu_xperm4_32,
+    _rvk_emu_xperm4_64,
+    _rvk_emu_xperm8_32,
+    _rvk_emu_xperm8_64,
+    _rvk_emu_zip_32,
+    bits,
+    bits_to_float,
+    bits_to_float16,
+    bits_to_float32,
+    bits_to_float64,
+    clz32,
+    clz64,
+    ctz32,
+    ctz64,
+    div,
+    divu,
+    elem_mask,
+    float16_to_bits,
+    float32_to_bits,
+    float64_to_bits,
+    float_to_bits,
+    get_new_vl,
+    get_new_vtype,
+    get_sew,
+    get_sew_from_vtype,
+    get_vflmul,
+    get_vlmax,
+    popCount,
+    read_vec_element,
+    rem,
+    remu,
+    rvSelect,
+    rvSext,
+    sext,
+    signed_byte,
+    signed_dword,
+    signed_half,
+    signed_word,
+    updateFPUStatus,
+    write_vec_element,
+)
+
 
 def RVTYPE(machInst):
-    return getattr(machInst, 'rv_type')
+    return getattr(machInst, "rv_type")
+
 
 def ENABLE_ZCD(machInst):
-    return getattr(machInst, 'enable_zcd')
+    return getattr(machInst, "enable_zcd")
+
 
 def QUADRANT(machInst):
     return bits(machInst, 1, 0)
 
+
 def OPCODE5(machInst):
     return bits(machInst, 6, 2)
+
 
 def ALL(machInst):
     return bits(machInst, 31, 0)
 
+
 def RD(machInst):
     return bits(machInst, 11, 7)
+
 
 def FUNCT3(machInst):
     return bits(machInst, 14, 12)
 
+
 def RS1(machInst):
     return bits(machInst, 19, 15)
+
 
 def RS2(machInst):
     return bits(machInst, 24, 20)
 
+
 def FUNCT7(machInst):
     return bits(machInst, 31, 25)
+
 
 def SRTYPE(machInst):
     return bits(machInst, 30, 30)
 
+
 def SHAMT5(machInst):
     return bits(machInst, 24, 20)
+
 
 def SHAMT6(machInst):
     return bits(machInst, 25, 20)
 
+
 def SHAMT6BIT5(machInst):
     return bits(machInst, 25, 25)
+
 
 def IMM12(machInst):
     return bits(machInst, 31, 20)
 
+
 def SUCC(machInst):
     return bits(machInst, 23, 20)
+
 
 def PRED(machInst):
     return bits(machInst, 27, 24)
 
+
 def IMM5(machInst):
     return bits(machInst, 11, 7)
+
 
 def IMM7(machInst):
     return bits(machInst, 31, 25)
 
+
 def IMM20(machInst):
     return bits(machInst, 31, 12)
+
 
 def BIMM12BIT11(machInst):
     return bits(machInst, 7, 7)
 
+
 def BIMM12BITS4TO1(machInst):
     return bits(machInst, 11, 8)
+
 
 def BIMM12BITS10TO5(machInst):
     return bits(machInst, 30, 25)
 
+
 def IMMSIGN(machInst):
     return bits(machInst, 31, 31)
+
 
 def UJIMMBITS10TO1(machInst):
     return bits(machInst, 30, 21)
 
+
 def UJIMMBIT11(machInst):
     return bits(machInst, 20, 20)
+
 
 def UJIMMBITS19TO12(machInst):
     return bits(machInst, 19, 12)
 
+
 def FUNCT12(machInst):
     return bits(machInst, 31, 20)
 
+
 def CSRIMM(machInst):
     return bits(machInst, 19, 15)
+
 
 def CSRIMMrvSext(machInst):
     """CSRIMM zero-extended to 64 bits (unsigned 5-bit immediate)."""
     return bits(machInst, 19, 15)
 
+
 def FD(machInst):
     return bits(machInst, 11, 7)
+
 
 def FS1(machInst):
     return bits(machInst, 19, 15)
 
+
 def FS2(machInst):
     return bits(machInst, 24, 20)
+
 
 def FS3(machInst):
     return bits(machInst, 31, 27)
 
+
 def ROUND_MODE(machInst):
     return bits(machInst, 14, 12)
+
 
 def CONV_SGN(machInst):
     return bits(machInst, 24, 20)
 
+
 def FUNCT2(machInst):
     return bits(machInst, 26, 25)
+
 
 def AMOFUNCT(machInst):
     return bits(machInst, 31, 27)
 
+
 def AQ(machInst):
     return bits(machInst, 26, 26)
+
 
 def RL(machInst):
     return bits(machInst, 25, 25)
 
+
 def COPCODE(machInst):
     return bits(machInst, 15, 13)
+
 
 def CFUNCT6LOW3(machInst):
     return bits(machInst, 12, 10)
 
+
 def CFUNCT1(machInst):
     return bits(machInst, 12, 12)
+
 
 def CFUNCT1BIT6(machInst):
     return bits(machInst, 6, 6)
 
+
 def CFUNCT2HIGH(machInst):
     return bits(machInst, 11, 10)
+
 
 def CFUNCT2LOW(machInst):
     return bits(machInst, 6, 5)
 
+
 def CFUNCT2MID(machInst):
     return bits(machInst, 9, 8)
+
 
 def JTINDEX5TO7(machInst):
     return bits(machInst, 9, 7)
 
+
 def JTINDEX(machInst):
     return bits(machInst, 9, 2)
+
 
 def RC1(machInst):
     return bits(machInst, 11, 7)
 
+
 def RC2(machInst):
     return bits(machInst, 6, 2)
+
 
 def RP1(machInst):
     return bits(machInst, 9, 7)
 
+
 def RP2(machInst):
     return bits(machInst, 4, 2)
+
 
 def R1S(machInst):
     return bits(machInst, 9, 7)
 
+
 def R2S(machInst):
     return bits(machInst, 4, 2)
+
 
 def FC1(machInst):
     return bits(machInst, 11, 7)
 
+
 def FC2(machInst):
     return bits(machInst, 6, 2)
+
 
 def FP2(machInst):
     return bits(machInst, 4, 2)
 
+
 def CJUMPIMM(machInst):
     return bits(machInst, 12, 2)
+
 
 def CJUMPIMM3TO1(machInst):
     return bits(machInst, 5, 3)
 
+
 def CJUMPIMM4TO4(machInst):
     return bits(machInst, 11, 11)
+
 
 def CJUMPIMM5TO5(machInst):
     return bits(machInst, 2, 2)
 
+
 def CJUMPIMM6TO6(machInst):
     return bits(machInst, 7, 7)
+
 
 def CJUMPIMM7TO7(machInst):
     return bits(machInst, 6, 6)
 
+
 def CJUMPIMM9TO8(machInst):
     return bits(machInst, 10, 9)
+
 
 def CJUMPIMM10TO10(machInst):
     return bits(machInst, 8, 8)
 
+
 def CJUMPIMMSIGN(machInst):
     return bits(machInst, 12, 12)
+
 
 def CIMM8(machInst):
     return bits(machInst, 12, 5)
 
+
 def CIMM6(machInst):
     return bits(machInst, 12, 7)
+
 
 def CIMM5(machInst):
     return bits(machInst, 6, 2)
 
+
 def CIMM3(machInst):
     return bits(machInst, 12, 10)
+
 
 def CIMM2(machInst):
     return bits(machInst, 6, 5)
 
+
 def CIMM1(machInst):
     return bits(machInst, 12, 12)
+
 
 def M5FUNC(machInst):
     return bits(machInst, 31, 25)
 
+
 def BIT24(machInst):
     return bits(machInst, 24, 24)
+
 
 def BIT25(machInst):
     return bits(machInst, 25, 25)
 
+
 def RNUM(machInst):
     return bits(machInst, 23, 20)
+
 
 def KFUNCT5(machInst):
     return bits(machInst, 29, 25)
 
+
 def BS(machInst):
     return bits(machInst, 31, 30)
+
 
 def VFUNCT6(machInst):
     return bits(machInst, 31, 26)
 
+
 def VFUNCT5(machInst):
     return bits(machInst, 30, 26)
+
 
 def VFUNCT3(machInst):
     return bits(machInst, 14, 12)
 
+
 def VFUNCT2(machInst):
     return bits(machInst, 30, 29)
+
 
 def VS3(machInst):
     return bits(machInst, 11, 7)
 
+
 def VS2(machInst):
     return bits(machInst, 24, 20)
+
 
 def VS1(machInst):
     return bits(machInst, 19, 15)
 
+
 def VD(machInst):
     return bits(machInst, 11, 7)
+
 
 def NF(machInst):
     return bits(machInst, 31, 29)
 
+
 def MEW(machInst):
     return bits(machInst, 28, 28)
+
 
 def MOP(machInst):
     return bits(machInst, 27, 26)
 
+
 def VM(machInst):
     return bits(machInst, 25, 25)
+
 
 def LUMOP(machInst):
     return bits(machInst, 24, 20)
 
+
 def SUMOP(machInst):
     return bits(machInst, 24, 20)
+
 
 def WIDTH(machInst):
     return bits(machInst, 14, 12)
 
+
 def BIT31(machInst):
     return bits(machInst, 31, 31)
+
 
 def BIT30(machInst):
     return bits(machInst, 30, 30)
 
+
 def SIMM5(machInst):
     return bits(machInst, 19, 15)
+
 
 def SIMM3(machInst):
     return bits(machInst, 12, 10)
 
+
 def ZIMM_VSETVLI(machInst):
     return bits(machInst, 30, 20)
+
 
 def ZIMM_VSETIVLI(machInst):
     return bits(machInst, 29, 20)
 
+
 def UIMM_VSETIVLI(machInst):
     return bits(machInst, 19, 15)
+
 
 def BIT26(machInst):
     return bits(machInst, 26, 26)
@@ -366,21 +539,26 @@ class C_addi4spn(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['StackPointerReg']
-    destRegSpecs = ['RP2 + 8']
+    srcRegSpecs = ["StackPointerReg"]
+    destRegSpecs = ["RP2 + 8"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('c_addi4spn', machInst)
+        super().__init__("c_addi4spn", machInst)
         imm = 0
 
-        imm = bits(CIMM8(self.machInst), 1, 1) << 2 | bits(CIMM8(self.machInst), 0, 0) << 3 | bits(CIMM8(self.machInst), 7, 6) << 4 | bits(CIMM8(self.machInst), 5, 2) << 6
+        imm = (
+            bits(CIMM8(self.machInst), 1, 1) << 2
+            | bits(CIMM8(self.machInst), 0, 0) << 3
+            | bits(CIMM8(self.machInst), 7, 6) << 4
+            | bits(CIMM8(self.machInst), 5, 2) << 6
+        )
 
         self.imm = imm
 
@@ -423,20 +601,20 @@ class C_fld(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'FloatMemReadOp'
+    opClass = "FloatMemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8']
-    destRegSpecs = ['FP2 + 8']
+    srcRegSpecs = ["RP1 + 8"]
+    destRegSpecs = ["FP2 + 8"]
     # Instruction category
-    category = 'LSU_FLOAT_LOAD'
+    category = "LSU_FLOAT_LOAD"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('c_fld', machInst)
+        super().__init__("c_fld", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -444,7 +622,6 @@ class C_fld(Instruction):
         offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
 
         EA = rvSext(Rp1 + offset)
 
@@ -464,7 +641,6 @@ class C_fld(Instruction):
 
         offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
 
-
         EA = rvSext(Rp1 + offset)
 
         result = LsuEaResult(eff_addr=EA)
@@ -476,30 +652,31 @@ class C_lw(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8']
-    destRegSpecs = ['RP2 + 8']
+    srcRegSpecs = ["RP1 + 8"]
+    destRegSpecs = ["RP2 + 8"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 4
 
     def __init__(self, machInst):
-        super().__init__('c_lw', machInst)
+        super().__init__("c_lw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = (bits(CIMM2(self.machInst), 1, 1) << 2 |
-                 CIMM3(self.machInst) << 3 |
-                 bits(CIMM2(self.machInst), 0, 0) << 6)
+        offset = (
+            bits(CIMM2(self.machInst), 1, 1) << 2
+            | CIMM3(self.machInst) << 3
+            | bits(CIMM2(self.machInst), 0, 0) << 6
+        )
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
 
         EA = rvSext(Rp1 + offset)
 
@@ -517,10 +694,11 @@ class C_lw(Instruction):
 
         EA = 0
 
-        offset = (bits(CIMM2(self.machInst), 1, 1) << 2 |
-                 CIMM3(self.machInst) << 3 |
-                 bits(CIMM2(self.machInst), 0, 0) << 6)
-
+        offset = (
+            bits(CIMM2(self.machInst), 1, 1) << 2
+            | CIMM3(self.machInst) << 3
+            | bits(CIMM2(self.machInst), 0, 0) << 6
+        )
 
         EA = rvSext(Rp1 + offset)
 
@@ -534,30 +712,31 @@ class C_flw(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'FloatMemReadOp'
+    opClass = "FloatMemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8']
-    destRegSpecs = ['FP2 + 8']
+    srcRegSpecs = ["RP1 + 8"]
+    destRegSpecs = ["FP2 + 8"]
     # Instruction category
-    category = 'LSU_FLOAT_LOAD'
+    category = "LSU_FLOAT_LOAD"
     # Memory access size (bytes)
     mem_size = 4
 
     def __init__(self, machInst):
-        super().__init__('c_flw', machInst)
+        super().__init__("c_flw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = (bits(CIMM2(self.machInst), 1, 1) << 2 |
-                 CIMM3(self.machInst) << 3 |
-                 bits(CIMM2(self.machInst), 0, 0) << 6)
+        offset = (
+            bits(CIMM2(self.machInst), 1, 1) << 2
+            | CIMM3(self.machInst) << 3
+            | bits(CIMM2(self.machInst), 0, 0) << 6
+        )
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
 
         EA = rvSext(Rp1 + offset)
 
@@ -575,10 +754,11 @@ class C_flw(Instruction):
 
         EA = 0
 
-        offset = (bits(CIMM2(self.machInst), 1, 1) << 2 |
-                 CIMM3(self.machInst) << 3 |
-                 bits(CIMM2(self.machInst), 0, 0) << 6)
-
+        offset = (
+            bits(CIMM2(self.machInst), 1, 1) << 2
+            | CIMM3(self.machInst) << 3
+            | bits(CIMM2(self.machInst), 0, 0) << 6
+        )
 
         EA = rvSext(Rp1 + offset)
 
@@ -591,20 +771,20 @@ class C_ld(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8']
-    destRegSpecs = ['RP2 + 8']
+    srcRegSpecs = ["RP1 + 8"]
+    destRegSpecs = ["RP2 + 8"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('c_ld', machInst)
+        super().__init__("c_ld", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -612,7 +792,6 @@ class C_ld(Instruction):
         offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
 
         EA = Rp1 + offset
 
@@ -632,7 +811,6 @@ class C_ld(Instruction):
 
         offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
 
-
         EA = Rp1 + offset
 
         result = LsuEaResult(eff_addr=EA)
@@ -644,28 +822,29 @@ class C_lbu(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8']
-    destRegSpecs = ['RP2 + 8']
+    srcRegSpecs = ["RP1 + 8"]
+    destRegSpecs = ["RP2 + 8"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 1
 
     def __init__(self, machInst):
-        super().__init__('c_lbu', machInst)
+        super().__init__("c_lbu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = (bits(CIMM2(self.machInst), 0, 0) << 1) | bits(CIMM2(self.machInst), 1, 1)
+        offset = (bits(CIMM2(self.machInst), 0, 0) << 1) | bits(
+            CIMM2(self.machInst), 1, 1
+        )
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
 
         EA = rvSext(Rp1 + offset)
 
@@ -683,8 +862,9 @@ class C_lbu(Instruction):
 
         EA = 0
 
-        offset = (bits(CIMM2(self.machInst), 0, 0) << 1) | bits(CIMM2(self.machInst), 1, 1)
-
+        offset = (bits(CIMM2(self.machInst), 0, 0) << 1) | bits(
+            CIMM2(self.machInst), 1, 1
+        )
 
         EA = rvSext(Rp1 + offset)
 
@@ -697,20 +877,20 @@ class C_lhu(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8']
-    destRegSpecs = ['RP2 + 8']
+    srcRegSpecs = ["RP1 + 8"]
+    destRegSpecs = ["RP2 + 8"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 2
 
     def __init__(self, machInst):
-        super().__init__('c_lhu', machInst)
+        super().__init__("c_lhu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -718,7 +898,6 @@ class C_lhu(Instruction):
         offset = bits(CIMM2(self.machInst), 0, 0) << 1
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
 
         EA = rvSext(Rp1 + offset)
 
@@ -738,7 +917,6 @@ class C_lhu(Instruction):
 
         offset = bits(CIMM2(self.machInst), 0, 0) << 1
 
-
         EA = rvSext(Rp1 + offset)
 
         result = LsuEaResult(eff_addr=EA)
@@ -750,20 +928,20 @@ class C_lh(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8']
-    destRegSpecs = ['RP2 + 8']
+    srcRegSpecs = ["RP1 + 8"]
+    destRegSpecs = ["RP2 + 8"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 2
 
     def __init__(self, machInst):
-        super().__init__('c_lh', machInst)
+        super().__init__("c_lh", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -771,7 +949,6 @@ class C_lh(Instruction):
         offset = bits(CIMM2(self.machInst), 0, 0) << 1
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
-
 
         EA = rvSext(Rp1 + offset)
 
@@ -791,7 +968,6 @@ class C_lh(Instruction):
 
         offset = bits(CIMM2(self.machInst), 0, 0) << 1
 
-
         EA = rvSext(Rp1 + offset)
 
         result = LsuEaResult(eff_addr=EA)
@@ -804,37 +980,36 @@ class C_sb(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'MemWriteOp'
+    opClass = "MemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
+    srcRegSpecs = ["RP1 + 8", "RP2 + 8"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_STORE'
+    category = "LSU_INT_STORE"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('c_sb', machInst)
+        super().__init__("c_sb", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = (bits(CIMM2(self.machInst), 0, 0) << 1) | bits(CIMM2(self.machInst), 1, 1)
+        offset = (bits(CIMM2(self.machInst), 0, 0) << 1) | bits(
+            CIMM2(self.machInst), 1, 1
+        )
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
         Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
 
-
         EA = rvSext(Rp1 + offset)
-
 
         Mem = Rp2
 
         xc.mem_write(EA, 1, Mem)
-
 
         return None
 
@@ -845,8 +1020,9 @@ class C_sb(Instruction):
 
         EA = 0
 
-        offset = (bits(CIMM2(self.machInst), 0, 0) << 1) | bits(CIMM2(self.machInst), 1, 1)
-
+        offset = (bits(CIMM2(self.machInst), 0, 0) << 1) | bits(
+            CIMM2(self.machInst), 1, 1
+        )
 
         EA = rvSext(Rp1 + offset)
 
@@ -861,37 +1037,34 @@ class C_sh(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'MemWriteOp'
+    opClass = "MemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
+    srcRegSpecs = ["RP1 + 8", "RP2 + 8"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_STORE'
+    category = "LSU_INT_STORE"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('c_sh', machInst)
+        super().__init__("c_sh", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = (bits(CIMM2(self.machInst), 0, 0) << 1)
+        offset = bits(CIMM2(self.machInst), 0, 0) << 1
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
         Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
 
-
         EA = rvSext(Rp1 + offset)
-
 
         Mem = Rp2
 
         xc.mem_write(EA, 2, Mem)
-
 
         return None
 
@@ -902,8 +1075,7 @@ class C_sh(Instruction):
 
         EA = 0
 
-        offset = (bits(CIMM2(self.machInst), 0, 0) << 1)
-
+        offset = bits(CIMM2(self.machInst), 0, 0) << 1
 
         EA = rvSext(Rp1 + offset)
 
@@ -919,20 +1091,20 @@ class C_fsd(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'FloatMemWriteOp'
+    opClass = "FloatMemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8', 'FP2 + 8']
+    srcRegSpecs = ["RP1 + 8", "FP2 + 8"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_FLOAT_STORE'
+    category = "LSU_FLOAT_STORE"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('c_fsd', machInst)
+        super().__init__("c_fsd", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -942,14 +1114,11 @@ class C_fsd(Instruction):
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
         Fp2_bits = xc.get_float_reg(FP2(self.machInst) + 8)
 
-
         EA = rvSext(Rp1 + offset)
-
 
         Mem = Fp2_bits & 0xFFFFFFFFFFFFFFFF
 
         xc.mem_write(EA, 8, Mem)
-
 
         return None
 
@@ -961,7 +1130,6 @@ class C_fsd(Instruction):
         EA = 0
 
         offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
-
 
         EA = rvSext(Rp1 + offset)
 
@@ -976,39 +1144,38 @@ class C_sw(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'MemWriteOp'
+    opClass = "MemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
+    srcRegSpecs = ["RP1 + 8", "RP2 + 8"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_STORE'
+    category = "LSU_INT_STORE"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('c_sw', machInst)
+        super().__init__("c_sw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = (bits(CIMM2(self.machInst), 1, 1) << 2 |
-                 CIMM3(self.machInst) << 3 |
-                 bits(CIMM2(self.machInst), 0, 0) << 6)
+        offset = (
+            bits(CIMM2(self.machInst), 1, 1) << 2
+            | CIMM3(self.machInst) << 3
+            | bits(CIMM2(self.machInst), 0, 0) << 6
+        )
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
         Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
 
-
         EA = rvSext(Rp1 + offset)
-
 
         Mem = Rp2
 
         xc.mem_write(EA, 4, Mem)
-
 
         return None
 
@@ -1019,10 +1186,11 @@ class C_sw(Instruction):
 
         EA = 0
 
-        offset = (bits(CIMM2(self.machInst), 1, 1) << 2 |
-                 CIMM3(self.machInst) << 3 |
-                 bits(CIMM2(self.machInst), 0, 0) << 6)
-
+        offset = (
+            bits(CIMM2(self.machInst), 1, 1) << 2
+            | CIMM3(self.machInst) << 3
+            | bits(CIMM2(self.machInst), 0, 0) << 6
+        )
 
         EA = rvSext(Rp1 + offset)
 
@@ -1038,39 +1206,38 @@ class C_fsw(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'FloatMemWriteOp'
+    opClass = "FloatMemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8', 'FP2 + 8']
+    srcRegSpecs = ["RP1 + 8", "FP2 + 8"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_FLOAT_STORE'
+    category = "LSU_FLOAT_STORE"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('c_fsw', machInst)
+        super().__init__("c_fsw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = (bits(CIMM2(self.machInst), 1, 1) << 2 |
-                 CIMM3(self.machInst) << 3 |
-                 bits(CIMM2(self.machInst), 0, 0) << 6)
+        offset = (
+            bits(CIMM2(self.machInst), 1, 1) << 2
+            | CIMM3(self.machInst) << 3
+            | bits(CIMM2(self.machInst), 0, 0) << 6
+        )
 
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
         Fp2_bits = xc.get_float_reg(FP2(self.machInst) + 8)
 
-
         EA = rvSext(Rp1 + offset)
-
 
         Mem = Fp2_bits & 0xFFFFFFFF
 
         xc.mem_write(EA, 4, Mem)
-
 
         return None
 
@@ -1081,10 +1248,11 @@ class C_fsw(Instruction):
 
         EA = 0
 
-        offset = (bits(CIMM2(self.machInst), 1, 1) << 2 |
-                 CIMM3(self.machInst) << 3 |
-                 bits(CIMM2(self.machInst), 0, 0) << 6)
-
+        offset = (
+            bits(CIMM2(self.machInst), 1, 1) << 2
+            | CIMM3(self.machInst) << 3
+            | bits(CIMM2(self.machInst), 0, 0) << 6
+        )
 
         EA = rvSext(Rp1 + offset)
 
@@ -1099,20 +1267,20 @@ class C_sd(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'MemWriteOp'
+    opClass = "MemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
+    srcRegSpecs = ["RP1 + 8", "RP2 + 8"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_STORE'
+    category = "LSU_INT_STORE"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('c_sd', machInst)
+        super().__init__("c_sd", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -1122,14 +1290,11 @@ class C_sd(Instruction):
         Rp1 = xc.get_int_reg(RP1(self.machInst) + 8)
         Rp2 = xc.get_int_reg(RP2(self.machInst) + 8)
 
-
         EA = Rp1 + offset
-
 
         Mem = Rp2
 
         xc.mem_write(EA, 8, Mem)
-
 
         return None
 
@@ -1142,7 +1307,6 @@ class C_sd(Instruction):
 
         offset = CIMM3(self.machInst) << 3 | CIMM2(self.machInst) << 6
 
-
         EA = Rp1 + offset
 
         store_data = Rp2
@@ -1154,18 +1318,18 @@ class C_addi(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RC1']
-    destRegSpecs = ['RC1']
+    srcRegSpecs = ["RC1"]
+    destRegSpecs = ["RC1"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('c_addi', machInst)
+        super().__init__("c_addi", machInst)
         imm = 0
 
         imm = sext(CIMM5(self.machInst) | (CIMM1(self.machInst) << 5), 6)
@@ -1219,28 +1383,33 @@ class C_jal(Instruction):
     IsInteger = True
     IsUncondControl = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['ReturnAddrReg']
+    destRegSpecs = ["ReturnAddrReg"]
     # Instruction category
-    category = 'JUMP_JAL'
+    category = "JUMP_JAL"
 
     def __init__(self, machInst):
-        super().__init__('c_jal', machInst)
+        super().__init__("c_jal", machInst)
         imm = 0
 
-        imm = sext(((CJUMPIMM3TO1(self.machInst) << 1) |
-                    (CJUMPIMM4TO4(self.machInst) << 4) |
-                    (CJUMPIMM5TO5(self.machInst) << 5) |
-                    (CJUMPIMM6TO6(self.machInst) << 6) |
-                    (CJUMPIMM7TO7(self.machInst) << 7) |
-                    (CJUMPIMM9TO8(self.machInst) << 8) |
-                    (CJUMPIMM10TO10(self.machInst) << 10) |
-                    (CJUMPIMMSIGN(self.machInst) << 11)), 12)
+        imm = sext(
+            (
+                (CJUMPIMM3TO1(self.machInst) << 1)
+                | (CJUMPIMM4TO4(self.machInst) << 4)
+                | (CJUMPIMM5TO5(self.machInst) << 5)
+                | (CJUMPIMM6TO6(self.machInst) << 6)
+                | (CJUMPIMM7TO7(self.machInst) << 7)
+                | (CJUMPIMM9TO8(self.machInst) << 8)
+                | (CJUMPIMM10TO10(self.machInst) << 10)
+                | (CJUMPIMMSIGN(self.machInst) << 11)
+            ),
+            12,
+        )
 
         self.imm = imm
 
@@ -1281,22 +1450,23 @@ class C_jal(Instruction):
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
 
+
 class C_addiw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RC1']
-    destRegSpecs = ['RC1']
+    srcRegSpecs = ["RC1"]
+    destRegSpecs = ["RC1"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('c_addiw', machInst)
+        super().__init__("c_addiw", machInst)
         imm = 0
 
         imm = sext(CIMM5(self.machInst) | (CIMM1(self.machInst) << 5), 6)
@@ -1311,9 +1481,8 @@ class C_addiw(Instruction):
         # Execute
 
         if RC1(self.machInst) == 0:
-            raise IllegalInstFault(
-                    "source reg x0", self.machInst)
-        Rc1 = (Rc1 + imm)
+            raise IllegalInstFault("source reg x0", self.machInst)
+        Rc1 = Rc1 + imm
 
         # Write destination operands
         xc.set_int_reg(RC1(self.machInst), Rc1)
@@ -1328,9 +1497,8 @@ class C_addiw(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         if RC1(self.machInst) == 0:
-            raise IllegalInstFault(
-                    "source reg x0", self.machInst)
-        Rc1 = (Rc1 + imm)
+            raise IllegalInstFault("source reg x0", self.machInst)
+        Rc1 = Rc1 + imm
 
         # Construct and return result dataclass
         _result = IntAluRIResult(result_0=Rc1)
@@ -1342,18 +1510,18 @@ class C_li(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['RC1']
+    destRegSpecs = ["RC1"]
     # Instruction category
-    category = 'LUI_AUIPC'
+    category = "LUI_AUIPC"
 
     def __init__(self, machInst):
-        super().__init__('c_li', machInst)
+        super().__init__("c_li", machInst)
         imm = 0
 
         imm = sext(CIMM5(self.machInst) | (CIMM1(self.machInst) << 5), 6)
@@ -1393,21 +1561,28 @@ class C_addi16sp(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['StackPointerReg']
-    destRegSpecs = ['StackPointerReg']
+    srcRegSpecs = ["StackPointerReg"]
+    destRegSpecs = ["StackPointerReg"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('c_addi16sp', machInst)
+        super().__init__("c_addi16sp", machInst)
         imm = 0
 
-        imm = sext(((CIMM5(self.machInst) & (1 << 4)) >> 0) | ((CIMM5(self.machInst) & (1 << 0)) << 5) | ((CIMM5(self.machInst) & (1 << 3)) << 3) | ((CIMM5(self.machInst) & (0x3 << 1)) << 6) | (CIMM1(self.machInst) << 9), 10)
+        imm = sext(
+            ((CIMM5(self.machInst) & (1 << 4)) >> 0)
+            | ((CIMM5(self.machInst) & (1 << 0)) << 5)
+            | ((CIMM5(self.machInst) & (1 << 3)) << 3)
+            | ((CIMM5(self.machInst) & (0x3 << 1)) << 6)
+            | (CIMM1(self.machInst) << 9),
+            10,
+        )
 
         self.imm = imm
 
@@ -1419,8 +1594,7 @@ class C_addi16sp(Instruction):
         # Execute
 
         if imm == 0:
-            raise IllegalInstFault(
-                    "immediate = 0", self.machInst)
+            raise IllegalInstFault("immediate = 0", self.machInst)
         sp = rvSext(sp + imm)
 
         # Write destination operands
@@ -1436,8 +1610,7 @@ class C_addi16sp(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         if imm == 0:
-            raise IllegalInstFault(
-                    "immediate = 0", self.machInst)
+            raise IllegalInstFault("immediate = 0", self.machInst)
         sp = rvSext(sp + imm)
 
         # Construct and return result dataclass
@@ -1450,18 +1623,18 @@ class C_lui(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['RC1']
+    destRegSpecs = ["RC1"]
     # Instruction category
-    category = 'LUI_AUIPC'
+    category = "LUI_AUIPC"
 
     def __init__(self, machInst):
-        super().__init__('c_lui', machInst)
+        super().__init__("c_lui", machInst)
         imm = 0
 
         imm = sext(CIMM5(self.machInst) | (CIMM1(self.machInst) << 5), 6) << 12
@@ -1476,8 +1649,7 @@ class C_lui(Instruction):
 
         # RC1(self.machInst) == 0 is HINT
         if imm == 0:
-            raise IllegalInstFault(
-                    "immediate = 0", self.machInst)
+            raise IllegalInstFault("immediate = 0", self.machInst)
         Rc1 = imm
 
         # Write destination operands
@@ -1493,8 +1665,7 @@ class C_lui(Instruction):
 
         # RC1(self.machInst) == 0 is HINT
         if imm == 0:
-            raise IllegalInstFault(
-                    "immediate = 0", self.machInst)
+            raise IllegalInstFault("immediate = 0", self.machInst)
         Rc1 = imm
 
         # Construct and return result dataclass
@@ -1507,18 +1678,18 @@ class C_srli(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8']
-    destRegSpecs = ['RP1 + 8']
+    srcRegSpecs = ["RP1 + 8"]
+    destRegSpecs = ["RP1 + 8"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('c_srli', machInst)
+        super().__init__("c_srli", machInst)
         imm = 0
 
         imm = CIMM5(self.machInst) | (CIMM1(self.machInst) << 5)
@@ -1533,8 +1704,7 @@ class C_srli(Instruction):
         # Execute
 
         if rvSelect(CIMM1(self.machInst), False, xc.isa.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
         if imm == 0:
             pass  # C.SRLI64, HINT for RV32/RV64
         # The MSB can never be 1, hence no need to sign ext.
@@ -1553,8 +1723,7 @@ class C_srli(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         if rvSelect(CIMM1(self.machInst), False, self.machInst.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
         if imm == 0:
             pass  # C.SRLI64, HINT for RV32/RV64
         # The MSB can never be 1, hence no need to sign ext.
@@ -1570,18 +1739,18 @@ class C_srai(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8']
-    destRegSpecs = ['RP1 + 8']
+    srcRegSpecs = ["RP1 + 8"]
+    destRegSpecs = ["RP1 + 8"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('c_srai', machInst)
+        super().__init__("c_srai", machInst)
         imm = 0
 
         imm = CIMM5(self.machInst) | (CIMM1(self.machInst) << 5)
@@ -1596,8 +1765,7 @@ class C_srai(Instruction):
         # Execute
 
         if rvSelect(CIMM1(self.machInst), False, xc.isa.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
         if imm == 0:
             pass  # C.SRAI64, HINT for RV32/RV64
         Rp1 = rvSext(Rp1) >> imm
@@ -1615,8 +1783,7 @@ class C_srai(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         if rvSelect(CIMM1(self.machInst), False, self.machInst.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
         if imm == 0:
             pass  # C.SRAI64, HINT for RV32/RV64
         Rp1 = rvSext(Rp1) >> imm
@@ -1631,18 +1798,18 @@ class C_andi(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8']
-    destRegSpecs = ['RP1 + 8']
+    srcRegSpecs = ["RP1 + 8"]
+    destRegSpecs = ["RP1 + 8"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('c_andi', machInst)
+        super().__init__("c_andi", machInst)
         imm = 0
 
         imm = CIMM5(self.machInst)
@@ -1684,18 +1851,18 @@ class C_sub(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
-    destRegSpecs = ['RP1 + 8']
+    srcRegSpecs = ["RP1 + 8", "RP2 + 8"]
+    destRegSpecs = ["RP1 + 8"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('c_sub', machInst)
+        super().__init__("c_sub", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -1730,18 +1897,18 @@ class C_xor(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
-    destRegSpecs = ['RP1 + 8']
+    srcRegSpecs = ["RP1 + 8", "RP2 + 8"]
+    destRegSpecs = ["RP1 + 8"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('c_xor', machInst)
+        super().__init__("c_xor", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -1776,18 +1943,18 @@ class C_or(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
-    destRegSpecs = ['RP1 + 8']
+    srcRegSpecs = ["RP1 + 8", "RP2 + 8"]
+    destRegSpecs = ["RP1 + 8"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('c_or', machInst)
+        super().__init__("c_or", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -1822,18 +1989,18 @@ class C_and(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
-    destRegSpecs = ['RP1 + 8']
+    srcRegSpecs = ["RP1 + 8", "RP2 + 8"]
+    destRegSpecs = ["RP1 + 8"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('c_and', machInst)
+        super().__init__("c_and", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -1868,18 +2035,18 @@ class C_subw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
-    destRegSpecs = ['RP1 + 8']
+    srcRegSpecs = ["RP1 + 8", "RP2 + 8"]
+    destRegSpecs = ["RP1 + 8"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('c_subw', machInst)
+        super().__init__("c_subw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -1914,18 +2081,18 @@ class C_addw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
-    destRegSpecs = ['RP1 + 8']
+    srcRegSpecs = ["RP1 + 8", "RP2 + 8"]
+    destRegSpecs = ["RP1 + 8"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('c_addw', machInst)
+        super().__init__("c_addw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -1960,18 +2127,18 @@ class C_mul(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntMultOp'
+    opClass = "IntMultOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8', 'RP2 + 8']
-    destRegSpecs = ['RP1 + 8']
+    srcRegSpecs = ["RP1 + 8", "RP2 + 8"]
+    destRegSpecs = ["RP1 + 8"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('c_mul', machInst)
+        super().__init__("c_mul", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -2006,18 +2173,18 @@ class C_zext_b(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8']
-    destRegSpecs = ['RP1 + 8']
+    srcRegSpecs = ["RP1 + 8"]
+    destRegSpecs = ["RP1 + 8"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('c_zext_b', machInst)
+        super().__init__("c_zext_b", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -2050,18 +2217,18 @@ class C_sext_b(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8']
-    destRegSpecs = ['RP1 + 8']
+    srcRegSpecs = ["RP1 + 8"]
+    destRegSpecs = ["RP1 + 8"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('c_sext_b', machInst)
+        super().__init__("c_sext_b", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -2094,18 +2261,18 @@ class C_zext_h(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8']
-    destRegSpecs = ['RP1 + 8']
+    srcRegSpecs = ["RP1 + 8"]
+    destRegSpecs = ["RP1 + 8"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('c_zext_h', machInst)
+        super().__init__("c_zext_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -2138,18 +2305,18 @@ class C_sext_h(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8']
-    destRegSpecs = ['RP1 + 8']
+    srcRegSpecs = ["RP1 + 8"]
+    destRegSpecs = ["RP1 + 8"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('c_sext_h', machInst)
+        super().__init__("c_sext_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -2182,18 +2349,18 @@ class C_zext_w(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8']
-    destRegSpecs = ['RP1 + 8']
+    srcRegSpecs = ["RP1 + 8"]
+    destRegSpecs = ["RP1 + 8"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('c_zext_w', machInst)
+        super().__init__("c_zext_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -2226,18 +2393,18 @@ class C_not(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8']
-    destRegSpecs = ['RP1 + 8']
+    srcRegSpecs = ["RP1 + 8"]
+    destRegSpecs = ["RP1 + 8"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('c_not', machInst)
+        super().__init__("c_not", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -2272,7 +2439,7 @@ class C_j(Instruction):
     IsDirectControl = True
     IsUncondControl = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -2280,20 +2447,25 @@ class C_j(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'JUMP_CJ'
+    category = "JUMP_CJ"
 
     def __init__(self, machInst):
-        super().__init__('c_j', machInst)
+        super().__init__("c_j", machInst)
         imm = 0
 
-        imm = sext(((CJUMPIMM3TO1(self.machInst) << 1) |
-                    (CJUMPIMM4TO4(self.machInst) << 4) |
-                    (CJUMPIMM5TO5(self.machInst) << 5) |
-                    (CJUMPIMM6TO6(self.machInst) << 6) |
-                    (CJUMPIMM7TO7(self.machInst) << 7) |
-                    (CJUMPIMM9TO8(self.machInst) << 8) |
-                    (CJUMPIMM10TO10(self.machInst) << 10) |
-                    (CJUMPIMMSIGN(self.machInst) << 11)), 12)
+        imm = sext(
+            (
+                (CJUMPIMM3TO1(self.machInst) << 1)
+                | (CJUMPIMM4TO4(self.machInst) << 4)
+                | (CJUMPIMM5TO5(self.machInst) << 5)
+                | (CJUMPIMM6TO6(self.machInst) << 6)
+                | (CJUMPIMM7TO7(self.machInst) << 7)
+                | (CJUMPIMM9TO8(self.machInst) << 8)
+                | (CJUMPIMM10TO10(self.machInst) << 10)
+                | (CJUMPIMMSIGN(self.machInst) << 11)
+            ),
+            12,
+        )
 
         self.imm = imm
 
@@ -2329,6 +2501,7 @@ class C_j(Instruction):
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
 
+
 class C_beqz(Instruction):
     # Instruction flags
     IsCondControl = True
@@ -2336,25 +2509,30 @@ class C_beqz(Instruction):
     IsDirectControl = True
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8']
+    srcRegSpecs = ["RP1 + 8"]
     destRegSpecs = []
     # Instruction category
-    category = 'BRANCH'
+    category = "BRANCH"
 
     def __init__(self, machInst):
-        super().__init__('c_beqz', machInst)
+        super().__init__("c_beqz", machInst)
         imm = 0
 
-        imm = sext(((bits(CIMM5(self.machInst), 2, 1) << 1) |
-                    (bits(CIMM3(self.machInst), 1, 0) << 3) |
-                    (bits(CIMM5(self.machInst), 0, 0) << 5) |
-                    (bits(CIMM5(self.machInst), 4, 3) << 6) |
-                    (bits(CIMM3(self.machInst), 2, 2) << 8)), 9)
+        imm = sext(
+            (
+                (bits(CIMM5(self.machInst), 2, 1) << 1)
+                | (bits(CIMM3(self.machInst), 1, 0) << 3)
+                | (bits(CIMM5(self.machInst), 0, 0) << 5)
+                | (bits(CIMM5(self.machInst), 4, 3) << 6)
+                | (bits(CIMM3(self.machInst), 2, 2) << 8)
+            ),
+            9,
+        )
 
         self.imm = imm
 
@@ -2399,6 +2577,7 @@ class C_beqz(Instruction):
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
+
 
 class C_bnez(Instruction):
     # Instruction flags
@@ -2407,25 +2586,30 @@ class C_bnez(Instruction):
     IsDirectControl = True
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RP1 + 8']
+    srcRegSpecs = ["RP1 + 8"]
     destRegSpecs = []
     # Instruction category
-    category = 'BRANCH'
+    category = "BRANCH"
 
     def __init__(self, machInst):
-        super().__init__('c_bnez', machInst)
+        super().__init__("c_bnez", machInst)
         imm = 0
 
-        imm = sext(((bits(CIMM5(self.machInst), 2, 1) << 1) |
-                    (bits(CIMM3(self.machInst), 1, 0) << 3) |
-                    (bits(CIMM5(self.machInst), 0, 0) << 5) |
-                    (bits(CIMM5(self.machInst), 4, 3) << 6) |
-                    (bits(CIMM3(self.machInst), 2, 2) << 8)), 9)
+        imm = sext(
+            (
+                (bits(CIMM5(self.machInst), 2, 1) << 1)
+                | (bits(CIMM3(self.machInst), 1, 0) << 3)
+                | (bits(CIMM5(self.machInst), 0, 0) << 5)
+                | (bits(CIMM5(self.machInst), 4, 3) << 6)
+                | (bits(CIMM3(self.machInst), 2, 2) << 8)
+            ),
+            9,
+        )
 
         self.imm = imm
 
@@ -2471,22 +2655,23 @@ class C_bnez(Instruction):
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
 
+
 class C_slli(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RC1']
-    destRegSpecs = ['RC1']
+    srcRegSpecs = ["RC1"]
+    destRegSpecs = ["RC1"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('c_slli', machInst)
+        super().__init__("c_slli", machInst)
         imm = 0
 
         imm = CIMM5(self.machInst) | (CIMM1(self.machInst) << 5)
@@ -2501,8 +2686,7 @@ class C_slli(Instruction):
         # Execute
 
         if rvSelect(CIMM1(self.machInst), False, xc.isa.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
         if imm == 0:
             pass  # C.SLLI64, HINT for RV32/RV64
         # RC1(self.machInst) == 0 is HINT
@@ -2521,8 +2705,7 @@ class C_slli(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         if rvSelect(CIMM1(self.machInst), False, self.machInst.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
         if imm == 0:
             pass  # C.SLLI64, HINT for RV32/RV64
         # RC1(self.machInst) == 0 is HINT
@@ -2540,28 +2723,31 @@ class C_fldsp(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'FloatMemReadOp'
+    opClass = "FloatMemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['StackPointerReg']
-    destRegSpecs = ['FC1']
+    srcRegSpecs = ["StackPointerReg"]
+    destRegSpecs = ["FC1"]
     # Instruction category
-    category = 'LSU_FLOAT_LOAD'
+    category = "LSU_FLOAT_LOAD"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('c_fldsp', machInst)
+        super().__init__("c_fldsp", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = bits(CIMM5(self.machInst), 4, 3) << 3 | CIMM1(self.machInst) << 5 | bits(CIMM5(self.machInst), 2, 0) << 6
+        offset = (
+            bits(CIMM5(self.machInst), 4, 3) << 3
+            | CIMM1(self.machInst) << 5
+            | bits(CIMM5(self.machInst), 2, 0) << 6
+        )
 
         sp = xc.get_int_reg(StackPointerReg(self.machInst))
-
 
         EA = rvSext(sp + offset)
 
@@ -2579,8 +2765,11 @@ class C_fldsp(Instruction):
 
         EA = 0
 
-        offset = bits(CIMM5(self.machInst), 4, 3) << 3 | CIMM1(self.machInst) << 5 | bits(CIMM5(self.machInst), 2, 0) << 6
-
+        offset = (
+            bits(CIMM5(self.machInst), 4, 3) << 3
+            | CIMM1(self.machInst) << 5
+            | bits(CIMM5(self.machInst), 2, 0) << 6
+        )
 
         EA = rvSext(sp + offset)
 
@@ -2593,36 +2782,38 @@ class C_lwsp(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['StackPointerReg']
-    destRegSpecs = ['RC1']
+    srcRegSpecs = ["StackPointerReg"]
+    destRegSpecs = ["RC1"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 4
 
     def __init__(self, machInst):
-        super().__init__('c_lwsp', machInst)
+        super().__init__("c_lwsp", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = bits(CIMM5(self.machInst), 4, 2) << 2 | CIMM1(self.machInst) << 5 | bits(CIMM5(self.machInst), 1, 0) << 6
+        offset = (
+            bits(CIMM5(self.machInst), 4, 2) << 2
+            | CIMM1(self.machInst) << 5
+            | bits(CIMM5(self.machInst), 1, 0) << 6
+        )
 
         sp = xc.get_int_reg(StackPointerReg(self.machInst))
-
 
         EA = rvSext(sp + offset)
 
         Mem = xc.mem_read(EA, 4)
 
         if RC1(self.machInst) == 0:
-            raise IllegalInstFault(
-                    "source reg x0", self.machInst)
+            raise IllegalInstFault("source reg x0", self.machInst)
         Rc1 = Mem
 
         xc.set_int_reg(RC1(self.machInst), Rc1)
@@ -2635,8 +2826,11 @@ class C_lwsp(Instruction):
 
         EA = 0
 
-        offset = bits(CIMM5(self.machInst), 4, 2) << 2 | CIMM1(self.machInst) << 5 | bits(CIMM5(self.machInst), 1, 0) << 6
-
+        offset = (
+            bits(CIMM5(self.machInst), 4, 2) << 2
+            | CIMM1(self.machInst) << 5
+            | bits(CIMM5(self.machInst), 1, 0) << 6
+        )
 
         EA = rvSext(sp + offset)
 
@@ -2650,28 +2844,30 @@ class C_flwsp(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'FloatMemReadOp'
+    opClass = "FloatMemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['StackPointerReg']
-    destRegSpecs = ['FC1']
+    srcRegSpecs = ["StackPointerReg"]
+    destRegSpecs = ["FC1"]
     # Instruction category
-    category = 'LSU_FLOAT_LOAD'
+    category = "LSU_FLOAT_LOAD"
     # Memory access size (bytes)
     mem_size = 4
 
     def __init__(self, machInst):
-        super().__init__('c_flwsp', machInst)
+        super().__init__("c_flwsp", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = bits(CIMM5(self.machInst), 4, 2) << 2 | bits(CIMM2(self.machInst), 1, 0) << 6
+        offset = (
+            bits(CIMM5(self.machInst), 4, 2) << 2
+            | bits(CIMM2(self.machInst), 1, 0) << 6
+        )
 
         sp = xc.get_int_reg(StackPointerReg(self.machInst))
-
 
         EA = rvSext(sp + offset)
 
@@ -2689,8 +2885,10 @@ class C_flwsp(Instruction):
 
         EA = 0
 
-        offset = bits(CIMM5(self.machInst), 4, 2) << 2 | bits(CIMM2(self.machInst), 1, 0) << 6
-
+        offset = (
+            bits(CIMM5(self.machInst), 4, 2) << 2
+            | bits(CIMM2(self.machInst), 1, 0) << 6
+        )
 
         EA = rvSext(sp + offset)
 
@@ -2703,36 +2901,38 @@ class C_ldsp(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['StackPointerReg']
-    destRegSpecs = ['RC1']
+    srcRegSpecs = ["StackPointerReg"]
+    destRegSpecs = ["RC1"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('c_ldsp', machInst)
+        super().__init__("c_ldsp", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = bits(CIMM5(self.machInst), 4, 3) << 3 | CIMM1(self.machInst) << 5 | bits(CIMM5(self.machInst), 2, 0) << 6
+        offset = (
+            bits(CIMM5(self.machInst), 4, 3) << 3
+            | CIMM1(self.machInst) << 5
+            | bits(CIMM5(self.machInst), 2, 0) << 6
+        )
 
         sp = xc.get_int_reg(StackPointerReg(self.machInst))
-
 
         EA = sp + offset
 
         Mem = xc.mem_read(EA, 8)
 
         if RC1(self.machInst) == 0:
-            raise IllegalInstFault(
-                    "source reg x0", self.machInst)
+            raise IllegalInstFault("source reg x0", self.machInst)
         Rc1 = Mem
 
         xc.set_int_reg(RC1(self.machInst), Rc1)
@@ -2745,8 +2945,11 @@ class C_ldsp(Instruction):
 
         EA = 0
 
-        offset = bits(CIMM5(self.machInst), 4, 3) << 3 | CIMM1(self.machInst) << 5 | bits(CIMM5(self.machInst), 2, 0) << 6
-
+        offset = (
+            bits(CIMM5(self.machInst), 4, 3) << 3
+            | CIMM1(self.machInst) << 5
+            | bits(CIMM5(self.machInst), 2, 0) << 6
+        )
 
         EA = sp + offset
 
@@ -2761,18 +2964,18 @@ class C_jr(Instruction):
     IsInteger = True
     IsUncondControl = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RC1']
+    srcRegSpecs = ["RC1"]
     destRegSpecs = []
     # Instruction category
-    category = 'JUMP_CJR'
+    category = "JUMP_CJR"
 
     def __init__(self, machInst):
-        super().__init__('c_jr', machInst)
+        super().__init__("c_jr", machInst)
         imm = 0
         imm = 0
         self.imm = imm
@@ -2785,8 +2988,7 @@ class C_jr(Instruction):
         # Execute
 
         if RC1(self.machInst) == 0:
-            raise IllegalInstFault(
-                    "source reg x0", self.machInst)
+            raise IllegalInstFault("source reg x0", self.machInst)
         NPC = rvSext(Rc1 & ~0x1)
 
         # Write destination operands
@@ -2802,8 +3004,7 @@ class C_jr(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         if RC1(self.machInst) == 0:
-            raise IllegalInstFault(
-                    "source reg x0", self.machInst)
+            raise IllegalInstFault("source reg x0", self.machInst)
         NPC = rvSext(Rc1 & ~0x1)
 
         # Construct and return result dataclass
@@ -2816,22 +3017,23 @@ class C_jr(Instruction):
             return pc + int(self.imm)
         return (int(rs1_val) + int(self.imm)) & ~1
 
+
 class C_mv(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RC2']
-    destRegSpecs = ['RC1']
+    srcRegSpecs = ["RC2"]
+    destRegSpecs = ["RC1"]
     # Instruction category
-    category = 'INT_ALU_CM_MV'
+    category = "INT_ALU_CM_MV"
 
     def __init__(self, machInst):
-        super().__init__('c_mv', machInst)
+        super().__init__("c_mv", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -2867,7 +3069,7 @@ class C_ebreak(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'IprAccessOp'
+    opClass = "IprAccessOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -2875,10 +3077,10 @@ class C_ebreak(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'SYSTEM_PRIV'
+    category = "SYSTEM_PRIV"
 
     def __init__(self, machInst):
-        super().__init__('c_ebreak', machInst)
+        super().__init__("c_ebreak", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -2920,18 +3122,18 @@ class C_jalr(Instruction):
     IsInteger = True
     IsUncondControl = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RC1']
-    destRegSpecs = ['ReturnAddrReg']
+    srcRegSpecs = ["RC1"]
+    destRegSpecs = ["ReturnAddrReg"]
     # Instruction category
-    category = 'JUMP_JALR'
+    category = "JUMP_JALR"
 
     def __init__(self, machInst):
-        super().__init__('c_jalr', machInst)
+        super().__init__("c_jalr", machInst)
         imm = 0
         imm = 0
         self.imm = imm
@@ -2974,22 +3176,23 @@ class C_jalr(Instruction):
             return pc + int(self.imm)
         return (int(rs1_val) + int(self.imm)) & ~1
 
+
 class C_add(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RC1', 'RC2']
-    destRegSpecs = ['RC1']
+    srcRegSpecs = ["RC1", "RC2"]
+    destRegSpecs = ["RC1"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('c_add', machInst)
+        super().__init__("c_add", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -3028,7 +3231,7 @@ class Cm_jt(Instruction):
     IsIndirectControl = True
     IsUncondControl = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -3036,10 +3239,10 @@ class Cm_jt(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'JUMP_CJ'
+    category = "JUMP_CJ"
 
     def __init__(self, machInst):
-        super().__init__('cm_jt', machInst)
+        super().__init__("cm_jt", machInst)
         imm = 0
         # imm computed in execute block
         self.imm = imm
@@ -3081,6 +3284,7 @@ class Cm_jt(Instruction):
             return pc + int(self.imm)
         return (int(rs1_val) + int(self.imm)) & ~1
 
+
 class Cm_jalt(Instruction):
     # Instruction flags
     IsCall = True
@@ -3089,18 +3293,18 @@ class Cm_jalt(Instruction):
     IsInteger = True
     IsUncondControl = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['ReturnAddrReg']
+    destRegSpecs = ["ReturnAddrReg"]
     # Instruction category
-    category = 'JUMP_JALR'
+    category = "JUMP_JALR"
 
     def __init__(self, machInst):
-        super().__init__('cm_jalt', machInst)
+        super().__init__("cm_jalt", machInst)
         imm = 0
         # imm computed in execute block
         self.imm = imm
@@ -3147,11 +3351,12 @@ class Cm_jalt(Instruction):
             return pc + int(self.imm)
         return (int(rs1_val) + int(self.imm)) & ~1
 
+
 class Cm_mvsa01(Instruction):
     # Instruction flags
     pass  # No flags
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -3159,10 +3364,10 @@ class Cm_mvsa01(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'ZCMP_MV'
+    category = "ZCMP_MV"
 
     def __init__(self, machInst):
-        super().__init__('cm_mvsa01', machInst)
+        super().__init__("cm_mvsa01", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -3175,7 +3380,7 @@ class Cm_mvsa01(Instruction):
             raise IllegalInstFault("invalid rdrs1", self.machInst)
         if rdrs2 == 0 or rdrs2 == 2:
             raise IllegalInstFault("invalid rdrs2", self.machInst)
-        if 'operands' in dir():
+        if "operands" in dir():
             val_a0 = operands.src_val_0
             val_a1 = operands.src_val_1
             result_0 = val_a0
@@ -3203,7 +3408,7 @@ class Cm_mvsa01(Instruction):
             raise IllegalInstFault("invalid rdrs1", self.machInst)
         if rdrs2 == 0 or rdrs2 == 2:
             raise IllegalInstFault("invalid rdrs2", self.machInst)
-        if 'operands' in dir():
+        if "operands" in dir():
             val_a0 = operands.src_val_0
             val_a1 = operands.src_val_1
             result_0 = val_a0
@@ -3228,7 +3433,7 @@ class Cm_mva01s(Instruction):
     # Instruction flags
     pass  # No flags
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -3236,10 +3441,10 @@ class Cm_mva01s(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'ZCMP_MV'
+    category = "ZCMP_MV"
 
     def __init__(self, machInst):
-        super().__init__('cm_mva01s', machInst)
+        super().__init__("cm_mva01s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -3252,7 +3457,7 @@ class Cm_mva01s(Instruction):
             raise IllegalInstFault("invalid rdrs1", self.machInst)
         if rdrs2 == 0 or rdrs2 == 2:
             raise IllegalInstFault("invalid rdrs2", self.machInst)
-        if 'operands' in dir():
+        if "operands" in dir():
             val_s0 = operands.src_val_0
             val_s1 = operands.src_val_1
             result_0 = val_s0
@@ -3280,7 +3485,7 @@ class Cm_mva01s(Instruction):
             raise IllegalInstFault("invalid rdrs1", self.machInst)
         if rdrs2 == 0 or rdrs2 == 2:
             raise IllegalInstFault("invalid rdrs2", self.machInst)
-        if 'operands' in dir():
+        if "operands" in dir():
             val_s0 = operands.src_val_0
             val_s1 = operands.src_val_1
             result_0 = val_s0
@@ -3305,18 +3510,18 @@ class Cm_push(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['StackPointerReg']
-    destRegSpecs = ['StackPointerReg']
+    srcRegSpecs = ["StackPointerReg"]
+    destRegSpecs = ["StackPointerReg"]
     # Instruction category
-    category = 'ZCMP_STACK'
+    category = "ZCMP_STACK"
 
     def __init__(self, machInst):
-        super().__init__('cm_push', machInst)
+        super().__init__("cm_push", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -3340,7 +3545,7 @@ class Cm_push(Instruction):
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        if 'operands' in dir():
+        if "operands" in dir():
             # Pure compute() path: no xc access
             sp = operands.sp
             reg_list = all_regs[start_idx:12]
@@ -3389,7 +3594,7 @@ class Cm_push(Instruction):
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        if 'operands' in dir():
+        if "operands" in dir():
             # Pure compute() path: no xc access
             sp = operands.sp
             reg_list = all_regs[start_idx:12]
@@ -3427,18 +3632,18 @@ class Cm_pop(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['StackPointerReg']
-    destRegSpecs = ['StackPointerReg']
+    srcRegSpecs = ["StackPointerReg"]
+    destRegSpecs = ["StackPointerReg"]
     # Instruction category
-    category = 'ZCMP_STACK'
+    category = "ZCMP_STACK"
 
     def __init__(self, machInst):
-        super().__init__('cm_pop', machInst)
+        super().__init__("cm_pop", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -3462,7 +3667,7 @@ class Cm_pop(Instruction):
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        if 'operands' in dir():
+        if "operands" in dir():
             # Pure compute() path: no xc access
             sp = operands.sp
             reg_list = all_regs[start_idx:12]
@@ -3510,7 +3715,7 @@ class Cm_pop(Instruction):
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        if 'operands' in dir():
+        if "operands" in dir():
             # Pure compute() path: no xc access
             sp = operands.sp
             reg_list = all_regs[start_idx:12]
@@ -3548,18 +3753,18 @@ class Cm_popretz(Instruction):
     IsControl = True
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['StackPointerReg']
-    destRegSpecs = ['StackPointerReg']
+    srcRegSpecs = ["StackPointerReg"]
+    destRegSpecs = ["StackPointerReg"]
     # Instruction category
-    category = 'ZCMP_STACK'
+    category = "ZCMP_STACK"
 
     def __init__(self, machInst):
-        super().__init__('cm_popretz', machInst)
+        super().__init__("cm_popretz", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -3583,7 +3788,7 @@ class Cm_popretz(Instruction):
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        if 'operands' in dir():
+        if "operands" in dir():
             # Pure compute() path: no xc access
             sp = operands.sp
             reg_list = all_regs[start_idx:12]
@@ -3635,7 +3840,7 @@ class Cm_popretz(Instruction):
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        if 'operands' in dir():
+        if "operands" in dir():
             # Pure compute() path: no xc access
             sp = operands.sp
             reg_list = all_regs[start_idx:12]
@@ -3676,18 +3881,18 @@ class Cm_popret(Instruction):
     IsControl = True
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['StackPointerReg']
-    destRegSpecs = ['StackPointerReg']
+    srcRegSpecs = ["StackPointerReg"]
+    destRegSpecs = ["StackPointerReg"]
     # Instruction category
-    category = 'ZCMP_STACK'
+    category = "ZCMP_STACK"
 
     def __init__(self, machInst):
-        super().__init__('cm_popret', machInst)
+        super().__init__("cm_popret", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -3711,7 +3916,7 @@ class Cm_popret(Instruction):
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        if 'operands' in dir():
+        if "operands" in dir():
             # Pure compute() path: no xc access
             sp = operands.sp
             reg_list = all_regs[start_idx:12]
@@ -3762,7 +3967,7 @@ class Cm_popret(Instruction):
         min_stack = num_regs * reg_bytes
         extra_stack = (spimm + 1) * 16
         stack_adj = max(min_stack, extra_stack)
-        if 'operands' in dir():
+        if "operands" in dir():
             # Pure compute() path: no xc access
             sp = operands.sp
             reg_list = all_regs[start_idx:12]
@@ -3804,37 +4009,37 @@ class C_fsdsp(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'FloatMemWriteOp'
+    opClass = "FloatMemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['StackPointerReg', 'FC2']
+    srcRegSpecs = ["StackPointerReg", "FC2"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_FLOAT_STORE'
+    category = "LSU_FLOAT_STORE"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('c_fsdsp', machInst)
+        super().__init__("c_fsdsp", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = bits(CIMM5(self.machInst), 4, 2) << 3 | bits(CIMM2(self.machInst), 1, 0) << 6
+        offset = (
+            bits(CIMM5(self.machInst), 4, 2) << 3
+            | bits(CIMM2(self.machInst), 1, 0) << 6
+        )
 
         sp = xc.get_int_reg(StackPointerReg(self.machInst))
         Fc2_bits = xc.get_float_reg(FC2(self.machInst))
 
-
         EA = rvSext(sp + offset)
-
 
         Mem = Fc2_bits & 0xFFFFFFFFFFFFFFFF
 
         xc.mem_write(EA, 8, Mem)
-
 
         return None
 
@@ -3845,8 +4050,10 @@ class C_fsdsp(Instruction):
 
         EA = 0
 
-        offset = bits(CIMM5(self.machInst), 4, 2) << 3 | bits(CIMM2(self.machInst), 1, 0) << 6
-
+        offset = (
+            bits(CIMM5(self.machInst), 4, 2) << 3
+            | bits(CIMM2(self.machInst), 1, 0) << 6
+        )
 
         EA = rvSext(sp + offset)
 
@@ -3861,37 +4068,37 @@ class C_swsp(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'MemWriteOp'
+    opClass = "MemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['StackPointerReg', 'RC2']
+    srcRegSpecs = ["StackPointerReg", "RC2"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_STORE'
+    category = "LSU_INT_STORE"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('c_swsp', machInst)
+        super().__init__("c_swsp", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = bits(CIMM6(self.machInst), 5, 2) << 2 | bits(CIMM6(self.machInst), 1, 0) << 6
+        offset = (
+            bits(CIMM6(self.machInst), 5, 2) << 2
+            | bits(CIMM6(self.machInst), 1, 0) << 6
+        )
 
         sp = xc.get_int_reg(StackPointerReg(self.machInst))
         Rc2 = xc.get_int_reg(RC2(self.machInst))
 
-
         EA = rvSext(sp + offset)
-
 
         Mem = Rc2
 
         xc.mem_write(EA, 4, Mem)
-
 
         return None
 
@@ -3902,8 +4109,10 @@ class C_swsp(Instruction):
 
         EA = 0
 
-        offset = bits(CIMM6(self.machInst), 5, 2) << 2 | bits(CIMM6(self.machInst), 1, 0) << 6
-
+        offset = (
+            bits(CIMM6(self.machInst), 5, 2) << 2
+            | bits(CIMM6(self.machInst), 1, 0) << 6
+        )
 
         EA = rvSext(sp + offset)
 
@@ -3919,37 +4128,37 @@ class C_fswsp(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'FloatMemWriteOp'
+    opClass = "FloatMemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['StackPointerReg', 'FC2']
+    srcRegSpecs = ["StackPointerReg", "FC2"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_FLOAT_STORE'
+    category = "LSU_FLOAT_STORE"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('c_fswsp', machInst)
+        super().__init__("c_fswsp", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = bits(CIMM6(self.machInst), 5, 2) << 2 | bits(CIMM6(self.machInst), 1, 0) << 6
+        offset = (
+            bits(CIMM6(self.machInst), 5, 2) << 2
+            | bits(CIMM6(self.machInst), 1, 0) << 6
+        )
 
         sp = xc.get_int_reg(StackPointerReg(self.machInst))
         Fc2_bits = xc.get_float_reg(FC2(self.machInst))
 
-
         EA = rvSext(sp + offset)
-
 
         Mem = Fc2_bits & 0xFFFFFFFF
 
         xc.mem_write(EA, 4, Mem)
-
 
         return None
 
@@ -3960,8 +4169,10 @@ class C_fswsp(Instruction):
 
         EA = 0
 
-        offset = bits(CIMM6(self.machInst), 5, 2) << 2 | bits(CIMM6(self.machInst), 1, 0) << 6
-
+        offset = (
+            bits(CIMM6(self.machInst), 5, 2) << 2
+            | bits(CIMM6(self.machInst), 1, 0) << 6
+        )
 
         EA = rvSext(sp + offset)
 
@@ -3976,37 +4187,37 @@ class C_sdsp(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'MemWriteOp'
+    opClass = "MemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['StackPointerReg', 'RC2']
+    srcRegSpecs = ["StackPointerReg", "RC2"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_STORE'
+    category = "LSU_INT_STORE"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('c_sdsp', machInst)
+        super().__init__("c_sdsp", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
 
-        offset = bits(CIMM6(self.machInst), 5, 3) << 3 | bits(CIMM6(self.machInst), 2, 0) << 6
+        offset = (
+            bits(CIMM6(self.machInst), 5, 3) << 3
+            | bits(CIMM6(self.machInst), 2, 0) << 6
+        )
 
         sp = xc.get_int_reg(StackPointerReg(self.machInst))
         Rc2 = xc.get_int_reg(RC2(self.machInst))
 
-
         EA = sp + offset
-
 
         Mem = Rc2
 
         xc.mem_write(EA, 8, Mem)
-
 
         return None
 
@@ -4017,8 +4228,10 @@ class C_sdsp(Instruction):
 
         EA = 0
 
-        offset = bits(CIMM6(self.machInst), 5, 3) << 3 | bits(CIMM6(self.machInst), 2, 0) << 6
-
+        offset = (
+            bits(CIMM6(self.machInst), 5, 3) << 3
+            | bits(CIMM6(self.machInst), 2, 0) << 6
+        )
 
         EA = sp + offset
 
@@ -4032,20 +4245,20 @@ class Lb(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 1
 
     def __init__(self, machInst):
-        super().__init__('lb', machInst)
+        super().__init__("lb", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -4077,20 +4290,20 @@ class Lh(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 2
 
     def __init__(self, machInst):
-        super().__init__('lh', machInst)
+        super().__init__("lh", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -4122,20 +4335,20 @@ class Lw(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 4
 
     def __init__(self, machInst):
-        super().__init__('lw', machInst)
+        super().__init__("lw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -4167,20 +4380,20 @@ class Ld(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('ld', machInst)
+        super().__init__("ld", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -4212,20 +4425,20 @@ class Lbu(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 1
 
     def __init__(self, machInst):
-        super().__init__('lbu', machInst)
+        super().__init__("lbu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -4257,20 +4470,20 @@ class Lhu(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 2
 
     def __init__(self, machInst):
-        super().__init__('lhu', machInst)
+        super().__init__("lhu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -4302,20 +4515,20 @@ class Lwu(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 4
 
     def __init__(self, machInst):
-        super().__init__('lwu', machInst)
+        super().__init__("lwu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -4348,20 +4561,20 @@ class Flh(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'FloatMemReadOp'
+    opClass = "FloatMemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'LSU_FLOAT_LOAD'
+    category = "LSU_FLOAT_LOAD"
     # Memory access size (bytes)
     mem_size = 2
 
     def __init__(self, machInst):
-        super().__init__('flh', machInst)
+        super().__init__("flh", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -4394,20 +4607,20 @@ class Flw(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'FloatMemReadOp'
+    opClass = "FloatMemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'LSU_FLOAT_LOAD'
+    category = "LSU_FLOAT_LOAD"
     # Memory access size (bytes)
     mem_size = 4
 
     def __init__(self, machInst):
-        super().__init__('flw', machInst)
+        super().__init__("flw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -4440,20 +4653,20 @@ class Fld(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'FloatMemReadOp'
+    opClass = "FloatMemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'LSU_FLOAT_LOAD'
+    category = "LSU_FLOAT_LOAD"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('fld', machInst)
+        super().__init__("fld", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -4485,18 +4698,18 @@ class Vle8_v(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RS1']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RS1"]
 
     def __init__(self, machInst):
-        super().__init__('vle8_v', machInst)
+        super().__init__("vle8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -4548,9 +4761,9 @@ class Vlseg2e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4559,7 +4772,7 @@ class Vlseg2e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg2e8_v', machInst)
+        super().__init__("vlseg2e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -4589,9 +4802,9 @@ class Vlseg3e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4600,7 +4813,7 @@ class Vlseg3e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg3e8_v', machInst)
+        super().__init__("vlseg3e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -4630,9 +4843,9 @@ class Vlseg4e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4641,7 +4854,7 @@ class Vlseg4e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg4e8_v', machInst)
+        super().__init__("vlseg4e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -4671,9 +4884,9 @@ class Vlseg5e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4682,7 +4895,7 @@ class Vlseg5e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg5e8_v', machInst)
+        super().__init__("vlseg5e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -4712,9 +4925,9 @@ class Vlseg6e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4723,7 +4936,7 @@ class Vlseg6e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg6e8_v', machInst)
+        super().__init__("vlseg6e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -4753,9 +4966,9 @@ class Vlseg7e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4764,7 +4977,7 @@ class Vlseg7e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg7e8_v', machInst)
+        super().__init__("vlseg7e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -4794,9 +5007,9 @@ class Vlseg8e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4805,7 +5018,7 @@ class Vlseg8e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg8e8_v', machInst)
+        super().__init__("vlseg8e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -4835,9 +5048,9 @@ class Vl1re8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4846,7 +5059,7 @@ class Vl1re8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vl1re8_v', machInst)
+        super().__init__("vl1re8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -4876,9 +5089,9 @@ class Vl2re8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4887,7 +5100,7 @@ class Vl2re8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vl2re8_v', machInst)
+        super().__init__("vl2re8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -4917,9 +5130,9 @@ class Vl4re8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4928,7 +5141,7 @@ class Vl4re8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vl4re8_v', machInst)
+        super().__init__("vl4re8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -4958,9 +5171,9 @@ class Vl8re8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -4969,7 +5182,7 @@ class Vl8re8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vl8re8_v', machInst)
+        super().__init__("vl8re8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -4999,9 +5212,9 @@ class Vlm_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5010,7 +5223,7 @@ class Vlm_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlm_v', machInst)
+        super().__init__("vlm_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5041,18 +5254,18 @@ class Vle8ff_v(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RS1']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RS1"]
 
     def __init__(self, machInst):
-        super().__init__('vle8ff_v', machInst)
+        super().__init__("vle8ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5106,9 +5319,9 @@ class Vlseg2e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5117,7 +5330,7 @@ class Vlseg2e8ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg2e8ff_v', machInst)
+        super().__init__("vlseg2e8ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5147,9 +5360,9 @@ class Vlseg3e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5158,7 +5371,7 @@ class Vlseg3e8ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg3e8ff_v', machInst)
+        super().__init__("vlseg3e8ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5188,9 +5401,9 @@ class Vlseg4e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5199,7 +5412,7 @@ class Vlseg4e8ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg4e8ff_v', machInst)
+        super().__init__("vlseg4e8ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5229,9 +5442,9 @@ class Vlseg5e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5240,7 +5453,7 @@ class Vlseg5e8ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg5e8ff_v', machInst)
+        super().__init__("vlseg5e8ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5270,9 +5483,9 @@ class Vlseg6e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5281,7 +5494,7 @@ class Vlseg6e8ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg6e8ff_v', machInst)
+        super().__init__("vlseg6e8ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5311,9 +5524,9 @@ class Vlseg7e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5322,7 +5535,7 @@ class Vlseg7e8ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg7e8ff_v', machInst)
+        super().__init__("vlseg7e8ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5352,9 +5565,9 @@ class Vlseg8e8ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5363,7 +5576,7 @@ class Vlseg8e8ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg8e8ff_v', machInst)
+        super().__init__("vlseg8e8ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5394,18 +5607,18 @@ class Vluxei8_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vluxei8_v', machInst)
+        super().__init__("vluxei8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5420,7 +5633,9 @@ class Vluxei8_v(Instruction):
 
         Vd[vdElemIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -5436,18 +5651,18 @@ class Vlse8_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlse8_v', machInst)
+        super().__init__("vlse8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5462,7 +5677,9 @@ class Vlse8_v(Instruction):
 
         Vd[microIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -5478,18 +5695,18 @@ class Vlsseg2e8_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg2e8_v', machInst)
+        super().__init__("vlsseg2e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5504,7 +5721,9 @@ class Vlsseg2e8_v(Instruction):
 
         Vd[microIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -5520,18 +5739,18 @@ class Vlsseg3e8_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg3e8_v', machInst)
+        super().__init__("vlsseg3e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5546,7 +5765,9 @@ class Vlsseg3e8_v(Instruction):
 
         Vd[microIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -5562,18 +5783,18 @@ class Vlsseg4e8_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg4e8_v', machInst)
+        super().__init__("vlsseg4e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5588,7 +5809,9 @@ class Vlsseg4e8_v(Instruction):
 
         Vd[microIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -5604,18 +5827,18 @@ class Vlsseg5e8_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg5e8_v', machInst)
+        super().__init__("vlsseg5e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5630,7 +5853,9 @@ class Vlsseg5e8_v(Instruction):
 
         Vd[microIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -5646,18 +5871,18 @@ class Vlsseg6e8_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg6e8_v', machInst)
+        super().__init__("vlsseg6e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5672,7 +5897,9 @@ class Vlsseg6e8_v(Instruction):
 
         Vd[microIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -5688,18 +5915,18 @@ class Vlsseg7e8_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg7e8_v', machInst)
+        super().__init__("vlsseg7e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5714,7 +5941,9 @@ class Vlsseg7e8_v(Instruction):
 
         Vd[microIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -5730,18 +5959,18 @@ class Vlsseg8e8_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg8e8_v', machInst)
+        super().__init__("vlsseg8e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5756,7 +5985,9 @@ class Vlsseg8e8_v(Instruction):
 
         Vd[microIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -5772,18 +6003,18 @@ class Vloxei8_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vloxei8_v', machInst)
+        super().__init__("vloxei8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5798,7 +6029,9 @@ class Vloxei8_v(Instruction):
 
         Vd[vdElemIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -5814,18 +6047,18 @@ class Vle16_v(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RS1']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RS1"]
 
     def __init__(self, machInst):
-        super().__init__('vle16_v', machInst)
+        super().__init__("vle16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5877,9 +6110,9 @@ class Vlseg2e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5888,7 +6121,7 @@ class Vlseg2e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg2e16_v', machInst)
+        super().__init__("vlseg2e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5918,9 +6151,9 @@ class Vlseg3e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5929,7 +6162,7 @@ class Vlseg3e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg3e16_v', machInst)
+        super().__init__("vlseg3e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -5959,9 +6192,9 @@ class Vlseg4e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -5970,7 +6203,7 @@ class Vlseg4e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg4e16_v', machInst)
+        super().__init__("vlseg4e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6000,9 +6233,9 @@ class Vlseg5e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6011,7 +6244,7 @@ class Vlseg5e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg5e16_v', machInst)
+        super().__init__("vlseg5e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6041,9 +6274,9 @@ class Vlseg6e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6052,7 +6285,7 @@ class Vlseg6e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg6e16_v', machInst)
+        super().__init__("vlseg6e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6082,9 +6315,9 @@ class Vlseg7e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6093,7 +6326,7 @@ class Vlseg7e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg7e16_v', machInst)
+        super().__init__("vlseg7e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6123,9 +6356,9 @@ class Vlseg8e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6134,7 +6367,7 @@ class Vlseg8e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg8e16_v', machInst)
+        super().__init__("vlseg8e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6165,18 +6398,18 @@ class Vl1re16_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vl1re16_v', machInst)
+        super().__init__("vl1re16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6191,7 +6424,9 @@ class Vl1re16_v(Instruction):
 
         Vd[i] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -6207,18 +6442,18 @@ class Vl2re16_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vl2re16_v', machInst)
+        super().__init__("vl2re16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6233,7 +6468,9 @@ class Vl2re16_v(Instruction):
 
         Vd[i] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -6249,18 +6486,18 @@ class Vl4re16_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vl4re16_v', machInst)
+        super().__init__("vl4re16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6275,7 +6512,9 @@ class Vl4re16_v(Instruction):
 
         Vd[i] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -6291,18 +6530,18 @@ class Vl8re16_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vl8re16_v', machInst)
+        super().__init__("vl8re16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6317,7 +6556,9 @@ class Vl8re16_v(Instruction):
 
         Vd[i] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -6333,18 +6574,18 @@ class Vle16ff_v(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RS1']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RS1"]
 
     def __init__(self, machInst):
-        super().__init__('vle16ff_v', machInst)
+        super().__init__("vle16ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6396,9 +6637,9 @@ class Vlseg2e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6407,7 +6648,7 @@ class Vlseg2e16ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg2e16ff_v', machInst)
+        super().__init__("vlseg2e16ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6437,9 +6678,9 @@ class Vlseg3e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6448,7 +6689,7 @@ class Vlseg3e16ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg3e16ff_v', machInst)
+        super().__init__("vlseg3e16ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6478,9 +6719,9 @@ class Vlseg4e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6489,7 +6730,7 @@ class Vlseg4e16ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg4e16ff_v', machInst)
+        super().__init__("vlseg4e16ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6519,9 +6760,9 @@ class Vlseg5e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6530,7 +6771,7 @@ class Vlseg5e16ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg5e16ff_v', machInst)
+        super().__init__("vlseg5e16ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6560,9 +6801,9 @@ class Vlseg6e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6571,7 +6812,7 @@ class Vlseg6e16ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg6e16ff_v', machInst)
+        super().__init__("vlseg6e16ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6601,9 +6842,9 @@ class Vlseg7e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6612,7 +6853,7 @@ class Vlseg7e16ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg7e16ff_v', machInst)
+        super().__init__("vlseg7e16ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6642,9 +6883,9 @@ class Vlseg8e16ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -6653,7 +6894,7 @@ class Vlseg8e16ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg8e16ff_v', machInst)
+        super().__init__("vlseg8e16ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6684,18 +6925,18 @@ class Vluxei16_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vluxei16_v', machInst)
+        super().__init__("vluxei16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6710,7 +6951,9 @@ class Vluxei16_v(Instruction):
 
         Vd[vdElemIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -6726,18 +6969,18 @@ class Vlse16_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlse16_v', machInst)
+        super().__init__("vlse16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6752,7 +6995,9 @@ class Vlse16_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -6768,18 +7013,18 @@ class Vlsseg2e16_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg2e16_v', machInst)
+        super().__init__("vlsseg2e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6794,7 +7039,9 @@ class Vlsseg2e16_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -6810,18 +7057,18 @@ class Vlsseg3e16_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg3e16_v', machInst)
+        super().__init__("vlsseg3e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6836,7 +7083,9 @@ class Vlsseg3e16_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -6852,18 +7101,18 @@ class Vlsseg4e16_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg4e16_v', machInst)
+        super().__init__("vlsseg4e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6878,7 +7127,9 @@ class Vlsseg4e16_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -6894,18 +7145,18 @@ class Vlsseg5e16_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg5e16_v', machInst)
+        super().__init__("vlsseg5e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6920,7 +7171,9 @@ class Vlsseg5e16_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -6936,18 +7189,18 @@ class Vlsseg6e16_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg6e16_v', machInst)
+        super().__init__("vlsseg6e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -6962,7 +7215,9 @@ class Vlsseg6e16_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -6978,18 +7233,18 @@ class Vlsseg7e16_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg7e16_v', machInst)
+        super().__init__("vlsseg7e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7004,7 +7259,9 @@ class Vlsseg7e16_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -7020,18 +7277,18 @@ class Vlsseg8e16_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg8e16_v', machInst)
+        super().__init__("vlsseg8e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7046,7 +7303,9 @@ class Vlsseg8e16_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -7062,18 +7321,18 @@ class Vloxei16_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vloxei16_v', machInst)
+        super().__init__("vloxei16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7088,7 +7347,9 @@ class Vloxei16_v(Instruction):
 
         Vd[vdElemIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -7104,18 +7365,18 @@ class Vle32_v(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RS1']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RS1"]
 
     def __init__(self, machInst):
-        super().__init__('vle32_v', machInst)
+        super().__init__("vle32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7167,9 +7428,9 @@ class Vlseg2e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -7178,7 +7439,7 @@ class Vlseg2e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg2e32_v', machInst)
+        super().__init__("vlseg2e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7208,9 +7469,9 @@ class Vlseg3e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -7219,7 +7480,7 @@ class Vlseg3e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg3e32_v', machInst)
+        super().__init__("vlseg3e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7249,9 +7510,9 @@ class Vlseg4e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -7260,7 +7521,7 @@ class Vlseg4e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg4e32_v', machInst)
+        super().__init__("vlseg4e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7290,9 +7551,9 @@ class Vlseg5e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -7301,7 +7562,7 @@ class Vlseg5e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg5e32_v', machInst)
+        super().__init__("vlseg5e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7331,9 +7592,9 @@ class Vlseg6e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -7342,7 +7603,7 @@ class Vlseg6e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg6e32_v', machInst)
+        super().__init__("vlseg6e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7372,9 +7633,9 @@ class Vlseg7e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -7383,7 +7644,7 @@ class Vlseg7e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg7e32_v', machInst)
+        super().__init__("vlseg7e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7413,9 +7674,9 @@ class Vlseg8e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -7424,7 +7685,7 @@ class Vlseg8e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg8e32_v', machInst)
+        super().__init__("vlseg8e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7455,18 +7716,18 @@ class Vl1re32_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vl1re32_v', machInst)
+        super().__init__("vl1re32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7481,7 +7742,9 @@ class Vl1re32_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -7497,18 +7760,18 @@ class Vl2re32_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vl2re32_v', machInst)
+        super().__init__("vl2re32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7523,7 +7786,9 @@ class Vl2re32_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -7539,18 +7804,18 @@ class Vl4re32_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vl4re32_v', machInst)
+        super().__init__("vl4re32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7565,7 +7830,9 @@ class Vl4re32_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -7581,18 +7848,18 @@ class Vl8re32_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vl8re32_v', machInst)
+        super().__init__("vl8re32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7607,7 +7874,9 @@ class Vl8re32_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -7623,18 +7892,18 @@ class Vle32ff_v(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RS1']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RS1"]
 
     def __init__(self, machInst):
-        super().__init__('vle32ff_v', machInst)
+        super().__init__("vle32ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7686,9 +7955,9 @@ class Vlseg2e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -7697,7 +7966,7 @@ class Vlseg2e32ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg2e32ff_v', machInst)
+        super().__init__("vlseg2e32ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7727,9 +7996,9 @@ class Vlseg3e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -7738,7 +8007,7 @@ class Vlseg3e32ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg3e32ff_v', machInst)
+        super().__init__("vlseg3e32ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7768,9 +8037,9 @@ class Vlseg4e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -7779,7 +8048,7 @@ class Vlseg4e32ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg4e32ff_v', machInst)
+        super().__init__("vlseg4e32ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7809,9 +8078,9 @@ class Vlseg5e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -7820,7 +8089,7 @@ class Vlseg5e32ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg5e32ff_v', machInst)
+        super().__init__("vlseg5e32ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7850,9 +8119,9 @@ class Vlseg6e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -7861,7 +8130,7 @@ class Vlseg6e32ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg6e32ff_v', machInst)
+        super().__init__("vlseg6e32ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7891,9 +8160,9 @@ class Vlseg7e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -7902,7 +8171,7 @@ class Vlseg7e32ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg7e32ff_v', machInst)
+        super().__init__("vlseg7e32ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7932,9 +8201,9 @@ class Vlseg8e32ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -7943,7 +8212,7 @@ class Vlseg8e32ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg8e32ff_v', machInst)
+        super().__init__("vlseg8e32ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -7974,18 +8243,18 @@ class Vluxei32_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vluxei32_v', machInst)
+        super().__init__("vluxei32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8000,7 +8269,9 @@ class Vluxei32_v(Instruction):
 
         Vd[vdElemIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -8016,18 +8287,18 @@ class Vlse32_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlse32_v', machInst)
+        super().__init__("vlse32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8042,7 +8313,9 @@ class Vlse32_v(Instruction):
 
         Vd[microIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -8058,18 +8331,18 @@ class Vlsseg2e32_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg2e32_v', machInst)
+        super().__init__("vlsseg2e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8084,7 +8357,9 @@ class Vlsseg2e32_v(Instruction):
 
         Vd[microIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -8100,18 +8375,18 @@ class Vlsseg3e32_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg3e32_v', machInst)
+        super().__init__("vlsseg3e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8126,7 +8401,9 @@ class Vlsseg3e32_v(Instruction):
 
         Vd[microIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -8142,18 +8419,18 @@ class Vlsseg4e32_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg4e32_v', machInst)
+        super().__init__("vlsseg4e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8168,7 +8445,9 @@ class Vlsseg4e32_v(Instruction):
 
         Vd[microIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -8184,18 +8463,18 @@ class Vlsseg5e32_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg5e32_v', machInst)
+        super().__init__("vlsseg5e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8210,7 +8489,9 @@ class Vlsseg5e32_v(Instruction):
 
         Vd[microIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -8226,18 +8507,18 @@ class Vlsseg6e32_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg6e32_v', machInst)
+        super().__init__("vlsseg6e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8252,7 +8533,9 @@ class Vlsseg6e32_v(Instruction):
 
         Vd[microIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -8268,18 +8551,18 @@ class Vlsseg7e32_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg7e32_v', machInst)
+        super().__init__("vlsseg7e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8294,7 +8577,9 @@ class Vlsseg7e32_v(Instruction):
 
         Vd[microIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -8310,18 +8595,18 @@ class Vlsseg8e32_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg8e32_v', machInst)
+        super().__init__("vlsseg8e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8336,7 +8621,9 @@ class Vlsseg8e32_v(Instruction):
 
         Vd[microIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -8352,18 +8639,18 @@ class Vloxei32_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vloxei32_v', machInst)
+        super().__init__("vloxei32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8378,7 +8665,9 @@ class Vloxei32_v(Instruction):
 
         Vd[vdElemIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -8394,18 +8683,18 @@ class Vle64_v(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RS1']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RS1"]
 
     def __init__(self, machInst):
-        super().__init__('vle64_v', machInst)
+        super().__init__("vle64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8457,9 +8746,9 @@ class Vlseg2e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -8468,7 +8757,7 @@ class Vlseg2e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg2e64_v', machInst)
+        super().__init__("vlseg2e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8498,9 +8787,9 @@ class Vlseg3e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -8509,7 +8798,7 @@ class Vlseg3e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg3e64_v', machInst)
+        super().__init__("vlseg3e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8539,9 +8828,9 @@ class Vlseg4e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -8550,7 +8839,7 @@ class Vlseg4e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg4e64_v', machInst)
+        super().__init__("vlseg4e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8580,9 +8869,9 @@ class Vlseg5e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -8591,7 +8880,7 @@ class Vlseg5e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg5e64_v', machInst)
+        super().__init__("vlseg5e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8621,9 +8910,9 @@ class Vlseg6e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -8632,7 +8921,7 @@ class Vlseg6e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg6e64_v', machInst)
+        super().__init__("vlseg6e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8662,9 +8951,9 @@ class Vlseg7e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -8673,7 +8962,7 @@ class Vlseg7e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg7e64_v', machInst)
+        super().__init__("vlseg7e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8703,9 +8992,9 @@ class Vlseg8e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -8714,7 +9003,7 @@ class Vlseg8e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg8e64_v', machInst)
+        super().__init__("vlseg8e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8745,18 +9034,18 @@ class Vl1re64_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vl1re64_v', machInst)
+        super().__init__("vl1re64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8771,7 +9060,9 @@ class Vl1re64_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -8787,18 +9078,18 @@ class Vl2re64_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vl2re64_v', machInst)
+        super().__init__("vl2re64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8813,7 +9104,9 @@ class Vl2re64_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -8829,18 +9122,18 @@ class Vl4re64_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vl4re64_v', machInst)
+        super().__init__("vl4re64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8855,7 +9148,9 @@ class Vl4re64_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -8871,18 +9166,18 @@ class Vl8re64_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vl8re64_v', machInst)
+        super().__init__("vl8re64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8897,7 +9192,9 @@ class Vl8re64_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -8913,18 +9210,18 @@ class Vle64ff_v(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RS1']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RS1"]
 
     def __init__(self, machInst):
-        super().__init__('vle64ff_v', machInst)
+        super().__init__("vle64ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -8976,9 +9273,9 @@ class Vlseg2e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -8987,7 +9284,7 @@ class Vlseg2e64ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg2e64ff_v', machInst)
+        super().__init__("vlseg2e64ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -9017,9 +9314,9 @@ class Vlseg3e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -9028,7 +9325,7 @@ class Vlseg3e64ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg3e64ff_v', machInst)
+        super().__init__("vlseg3e64ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -9058,9 +9355,9 @@ class Vlseg4e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -9069,7 +9366,7 @@ class Vlseg4e64ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg4e64ff_v', machInst)
+        super().__init__("vlseg4e64ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -9099,9 +9396,9 @@ class Vlseg5e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -9110,7 +9407,7 @@ class Vlseg5e64ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg5e64ff_v', machInst)
+        super().__init__("vlseg5e64ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -9140,9 +9437,9 @@ class Vlseg6e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -9151,7 +9448,7 @@ class Vlseg6e64ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg6e64ff_v', machInst)
+        super().__init__("vlseg6e64ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -9181,9 +9478,9 @@ class Vlseg7e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -9192,7 +9489,7 @@ class Vlseg7e64ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg7e64ff_v', machInst)
+        super().__init__("vlseg7e64ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -9222,9 +9519,9 @@ class Vlseg8e64ff_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -9233,7 +9530,7 @@ class Vlseg8e64ff_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vlseg8e64ff_v', machInst)
+        super().__init__("vlseg8e64ff_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -9264,18 +9561,18 @@ class Vluxei64_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vluxei64_v', machInst)
+        super().__init__("vluxei64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -9290,7 +9587,9 @@ class Vluxei64_v(Instruction):
 
         Vd[vdElemIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -9306,18 +9605,18 @@ class Vlse64_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlse64_v', machInst)
+        super().__init__("vlse64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -9332,7 +9631,9 @@ class Vlse64_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -9348,18 +9649,18 @@ class Vlsseg2e64_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg2e64_v', machInst)
+        super().__init__("vlsseg2e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -9374,7 +9675,9 @@ class Vlsseg2e64_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -9390,18 +9693,18 @@ class Vlsseg3e64_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg3e64_v', machInst)
+        super().__init__("vlsseg3e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -9416,7 +9719,9 @@ class Vlsseg3e64_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -9432,18 +9737,18 @@ class Vlsseg4e64_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg4e64_v', machInst)
+        super().__init__("vlsseg4e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -9458,7 +9763,9 @@ class Vlsseg4e64_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -9474,18 +9781,18 @@ class Vlsseg5e64_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg5e64_v', machInst)
+        super().__init__("vlsseg5e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -9500,7 +9807,9 @@ class Vlsseg5e64_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -9516,18 +9825,18 @@ class Vlsseg6e64_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg6e64_v', machInst)
+        super().__init__("vlsseg6e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -9542,7 +9851,9 @@ class Vlsseg6e64_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -9558,18 +9869,18 @@ class Vlsseg7e64_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg7e64_v', machInst)
+        super().__init__("vlsseg7e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -9584,7 +9895,9 @@ class Vlsseg7e64_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -9600,18 +9913,18 @@ class Vlsseg8e64_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vlsseg8e64_v', machInst)
+        super().__init__("vlsseg8e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -9626,7 +9939,9 @@ class Vlsseg8e64_v(Instruction):
 
         Vd = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -9642,18 +9957,18 @@ class Vloxei64_v(Instruction):
     IsLoad = True
     IsVector = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Instruction category
-    category = 'VEC_LSU_UNIT_STRIDE_LOAD'
+    category = "VEC_LSU_UNIT_STRIDE_LOAD"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['VD']
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vloxei64_v', machInst)
+        super().__init__("vloxei64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -9668,7 +9983,9 @@ class Vloxei64_v(Instruction):
 
         Vd[vdElemIdx] = Mem
 
-        _result = VecLsuUnitStrideLoadResult(eff_addrs=eff_addrs, elem_sizes=elem_sizes)
+        _result = VecLsuUnitStrideLoadResult(
+            eff_addrs=eff_addrs, elem_sizes=elem_sizes
+        )
 
         return _result
 
@@ -9684,7 +10001,7 @@ class Fence(Instruction):
     IsReadBarrier = True
     IsWriteBarrier = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = "No_OpClass"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -9692,15 +10009,15 @@ class Fence(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'SYSTEM_FENCE'
+    category = "SYSTEM_FENCE"
 
     def __init__(self, machInst):
-        super().__init__('fence', machInst)
+        super().__init__("fence", machInst)
         imm = 0
-        imm = sext(IMM12(self.machInst), 12);
-        self.fence_pred = bits(self.machInst, 31, 28);
-        self.fence_succ = bits(self.machInst, 27, 24);
-        self.fm = bits(self.machInst, 23, 20);
+        imm = sext(IMM12(self.machInst), 12)
+        self.fence_pred = bits(self.machInst, 31, 28)
+        self.fence_succ = bits(self.machInst, 27, 24)
+        self.fm = bits(self.machInst, 23, 20)
 
         self.imm = imm
 
@@ -9738,7 +10055,7 @@ class Fence_i(Instruction):
     IsSerializeAfter = True
     IsSquashAfter = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = "No_OpClass"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -9746,15 +10063,15 @@ class Fence_i(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'SYSTEM_FENCE_I'
+    category = "SYSTEM_FENCE_I"
 
     def __init__(self, machInst):
-        super().__init__('fence_i', machInst)
+        super().__init__("fence_i", machInst)
         imm = 0
-        imm = sext(IMM12(self.machInst), 12);
-        self.fence_pred = bits(self.machInst, 31, 28);
-        self.fence_succ = bits(self.machInst, 27, 24);
-        self.fm = bits(self.machInst, 23, 20);
+        imm = sext(IMM12(self.machInst), 12)
+        self.fence_pred = bits(self.machInst, 31, 28)
+        self.fence_succ = bits(self.machInst, 27, 24)
+        self.fm = bits(self.machInst, 23, 20)
 
         self.imm = imm
 
@@ -9792,20 +10109,20 @@ class Cbo_inval(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'MemWriteOp'
+    opClass = "MemWriteOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1']
+    srcRegSpecs = ["RS1"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_STORE'
+    category = "LSU_INT_STORE"
     # Memory access size (bytes)
     mem_size = 64
 
     def __init__(self, machInst):
-        super().__init__('cbo_inval', machInst)
+        super().__init__("cbo_inval", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -9824,7 +10141,6 @@ class Cbo_inval(Instruction):
         Mem = 0
 
         xc.mem_write(EA, 64, Mem)
-
 
         return None
 
@@ -9846,20 +10162,20 @@ class Cbo_clean(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'MemWriteOp'
+    opClass = "MemWriteOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1']
+    srcRegSpecs = ["RS1"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_STORE'
+    category = "LSU_INT_STORE"
     # Memory access size (bytes)
     mem_size = 64
 
     def __init__(self, machInst):
-        super().__init__('cbo_clean', machInst)
+        super().__init__("cbo_clean", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -9876,7 +10192,6 @@ class Cbo_clean(Instruction):
         Mem = 0
 
         xc.mem_write(EA, 64, Mem)
-
 
         return None
 
@@ -9898,20 +10213,20 @@ class Cbo_flush(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'MemWriteOp'
+    opClass = "MemWriteOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1']
+    srcRegSpecs = ["RS1"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_STORE'
+    category = "LSU_INT_STORE"
     # Memory access size (bytes)
     mem_size = 64
 
     def __init__(self, machInst):
-        super().__init__('cbo_flush', machInst)
+        super().__init__("cbo_flush", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -9928,7 +10243,6 @@ class Cbo_flush(Instruction):
         Mem = 0
 
         xc.mem_write(EA, 64, Mem)
-
 
         return None
 
@@ -9950,20 +10264,20 @@ class Cbo_zero(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'MemWriteOp'
+    opClass = "MemWriteOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1']
+    srcRegSpecs = ["RS1"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_STORE'
+    category = "LSU_INT_STORE"
     # Memory access size (bytes)
     mem_size = 64
 
     def __init__(self, machInst):
-        super().__init__('cbo_zero', machInst)
+        super().__init__("cbo_zero", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -9980,7 +10294,6 @@ class Cbo_zero(Instruction):
         Mem = 0
 
         xc.mem_write(EA, 64, Mem)
-
 
         return None
 
@@ -10000,20 +10313,20 @@ class Slli(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('slli', machInst)
+        super().__init__("slli", machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -10024,8 +10337,7 @@ class Slli(Instruction):
         # Execute
 
         if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
         Rd = rvSext(Rs1 << imm)
 
         # Write destination operands
@@ -10041,8 +10353,7 @@ class Slli(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         if rvSelect(SHAMT6BIT5(self.machInst), False, self.machInst.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
         Rd = rvSext(Rs1 << imm)
 
         # Construct and return result dataclass
@@ -10055,20 +10366,20 @@ class Zip(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('zip', machInst)
+        super().__init__("zip", machInst)
         imm = 0
-        imm = SHAMT5(self.machInst); 
+        imm = SHAMT5(self.machInst)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -10104,18 +10415,18 @@ class Sha256sum0(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('sha256sum0', machInst)
+        super().__init__("sha256sum0", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -10153,18 +10464,18 @@ class Sha256sum1(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('sha256sum1', machInst)
+        super().__init__("sha256sum1", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -10202,18 +10513,18 @@ class Sha256sig0(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('sha256sig0', machInst)
+        super().__init__("sha256sig0", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -10251,18 +10562,18 @@ class Sha256sig1(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('sha256sig1', machInst)
+        super().__init__("sha256sig1", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -10300,18 +10611,18 @@ class Sha512sum0(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('sha512sum0', machInst)
+        super().__init__("sha512sum0", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -10349,18 +10660,18 @@ class Sha512sum1(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('sha512sum1', machInst)
+        super().__init__("sha512sum1", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -10398,18 +10709,18 @@ class Sha512sig0(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('sha512sig0', machInst)
+        super().__init__("sha512sig0", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -10447,18 +10758,18 @@ class Sha512sig1(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('sha512sig1', machInst)
+        super().__init__("sha512sig1", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -10496,18 +10807,18 @@ class Sm3p0(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('sm3p0', machInst)
+        super().__init__("sm3p0", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -10545,18 +10856,18 @@ class Sm3p1(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('sm3p1', machInst)
+        super().__init__("sm3p1", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -10594,20 +10905,20 @@ class Bseti(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('bseti', machInst)
+        super().__init__("bseti", machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -10618,8 +10929,7 @@ class Bseti(Instruction):
         # Execute
 
         if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
         index = imm & rvSelect(31, 63, xc.isa.rv_type)
         Rd = sext(Rs1 | (1 << index))
 
@@ -10636,8 +10946,7 @@ class Bseti(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         if rvSelect(SHAMT6BIT5(self.machInst), False, self.machInst.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
         index = imm & rvSelect(31, 63, self.machInst.rv_type)
         Rd = sext(Rs1 | (1 << index))
 
@@ -10651,18 +10960,18 @@ class Aes64im(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('aes64im', machInst)
+        super().__init__("aes64im", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -10700,20 +11009,20 @@ class Aes64ks1i(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('aes64ks1i', machInst)
+        super().__init__("aes64ks1i", machInst)
         imm = 0
-        imm = RNUM(self.machInst); 
+        imm = RNUM(self.machInst)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -10749,20 +11058,20 @@ class Bclri(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('bclri', machInst)
+        super().__init__("bclri", machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -10773,8 +11082,7 @@ class Bclri(Instruction):
         # Execute
 
         if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
         index = imm & rvSelect(31, 63, xc.isa.rv_type)
         Rd = sext(Rs1 & (~(1 << index)))
 
@@ -10791,8 +11099,7 @@ class Bclri(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         if rvSelect(SHAMT6BIT5(self.machInst), False, self.machInst.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
         index = imm & rvSelect(31, 63, self.machInst.rv_type)
         Rd = sext(Rs1 & (~(1 << index)))
 
@@ -10806,20 +11113,20 @@ class Binvi(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('binvi', machInst)
+        super().__init__("binvi", machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -10830,8 +11137,7 @@ class Binvi(Instruction):
         # Execute
 
         if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
         index = imm & rvSelect(31, 63, xc.isa.rv_type)
         Rd = sext(Rs1 ^ (1 << index))
 
@@ -10848,8 +11154,7 @@ class Binvi(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         if rvSelect(SHAMT6BIT5(self.machInst), False, self.machInst.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
         index = imm & rvSelect(31, 63, self.machInst.rv_type)
         Rd = sext(Rs1 ^ (1 << index))
 
@@ -10863,18 +11168,18 @@ class Clz(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('clz', machInst)
+        super().__init__("clz", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -10882,7 +11187,11 @@ class Clz(Instruction):
 
         # Execute
 
-        Rd = clz32(Rs1) if self.machInst.rv_type == RiscvISA.RV32 else clz64(Rs1)
+        Rd = (
+            clz32(Rs1)
+            if self.machInst.rv_type == RiscvISA.RV32
+            else clz64(Rs1)
+        )
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -10895,7 +11204,11 @@ class Clz(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = clz32(Rs1) if self.machInst.rv_type == RiscvISA.RV32 else clz64(Rs1)
+        Rd = (
+            clz32(Rs1)
+            if self.machInst.rv_type == RiscvISA.RV32
+            else clz64(Rs1)
+        )
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)
@@ -10907,18 +11220,18 @@ class Ctz(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('ctz', machInst)
+        super().__init__("ctz", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -10926,7 +11239,11 @@ class Ctz(Instruction):
 
         # Execute
 
-        Rd = ctz32(Rs1) if self.machInst.rv_type == RiscvISA.RV32 else ctz64(Rs1)
+        Rd = (
+            ctz32(Rs1)
+            if self.machInst.rv_type == RiscvISA.RV32
+            else ctz64(Rs1)
+        )
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -10939,7 +11256,11 @@ class Ctz(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = ctz32(Rs1) if self.machInst.rv_type == RiscvISA.RV32 else ctz64(Rs1)
+        Rd = (
+            ctz32(Rs1)
+            if self.machInst.rv_type == RiscvISA.RV32
+            else ctz64(Rs1)
+        )
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)
@@ -10951,18 +11272,18 @@ class Cpop(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('cpop', machInst)
+        super().__init__("cpop", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -10970,7 +11291,11 @@ class Cpop(Instruction):
 
         # Execute
 
-        Rd = popCount(bits(Rs1, 31, 0)) if self.machInst.rv_type == RiscvISA.RV32 else popCount(Rs1)
+        Rd = (
+            popCount(bits(Rs1, 31, 0))
+            if self.machInst.rv_type == RiscvISA.RV32
+            else popCount(Rs1)
+        )
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -10983,7 +11308,11 @@ class Cpop(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = popCount(bits(Rs1, 31, 0)) if self.machInst.rv_type == RiscvISA.RV32 else popCount(Rs1)
+        Rd = (
+            popCount(bits(Rs1, 31, 0))
+            if self.machInst.rv_type == RiscvISA.RV32
+            else popCount(Rs1)
+        )
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)
@@ -10995,18 +11324,18 @@ class Sext_b(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sext_b', machInst)
+        super().__init__("sext_b", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -11039,18 +11368,18 @@ class Sext_h(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sext_h', machInst)
+        super().__init__("sext_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -11083,18 +11412,18 @@ class Addi(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('addi', machInst)
+        super().__init__("addi", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -11132,18 +11461,18 @@ class Slti(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('slti', machInst)
+        super().__init__("slti", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -11181,20 +11510,20 @@ class Sltiu(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('sltiu', machInst)
+        super().__init__("sltiu", machInst)
         imm = 0
-        imm = sext(IMM12(self.machInst) & 0xFFFFFFFFFFFFFFFF, 12); 
+        imm = sext(IMM12(self.machInst) & 0xFFFFFFFFFFFFFFFF, 12)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -11230,18 +11559,18 @@ class Xori(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('xori', machInst)
+        super().__init__("xori", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -11279,20 +11608,20 @@ class Srli(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('srli', machInst)
+        super().__init__("srli", machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -11303,8 +11632,7 @@ class Srli(Instruction):
         # Execute
 
         if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
 
         Rd = rvSext(Rs1 >> imm)
 
@@ -11321,8 +11649,7 @@ class Srli(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         if rvSelect(SHAMT6BIT5(self.machInst), False, self.machInst.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
 
         Rd = rvSext(Rs1 >> imm)
 
@@ -11336,20 +11663,20 @@ class Unzip(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('unzip', machInst)
+        super().__init__("unzip", machInst)
         imm = 0
-        imm = SHAMT5(self.machInst); 
+        imm = SHAMT5(self.machInst)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -11385,20 +11712,20 @@ class Orc_b(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('orc_b', machInst)
+        super().__init__("orc_b", machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -11409,14 +11736,14 @@ class Orc_b(Instruction):
         # Execute
 
         result = 0
-        result |= (0xff if bits(Rs1, 7, 0) else 0x0)
-        result |= (0xff if bits(Rs1, 15, 8) else 0x0) << 8
-        result |= (0xff if bits(Rs1, 23, 16) else 0x0) << 16
-        result |= (0xff if bits(Rs1, 31, 24) else 0x0) << 24
-        result |= (0xff if bits(Rs1, 39, 32) else 0x0) << 32
-        result |= (0xff if bits(Rs1, 47, 40) else 0x0) << 40
-        result |= (0xff if bits(Rs1, 55, 48) else 0x0) << 48
-        result |= (0xff if bits(Rs1, 63, 56) else 0x0) << 56
+        result |= 0xFF if bits(Rs1, 7, 0) else 0x0
+        result |= (0xFF if bits(Rs1, 15, 8) else 0x0) << 8
+        result |= (0xFF if bits(Rs1, 23, 16) else 0x0) << 16
+        result |= (0xFF if bits(Rs1, 31, 24) else 0x0) << 24
+        result |= (0xFF if bits(Rs1, 39, 32) else 0x0) << 32
+        result |= (0xFF if bits(Rs1, 47, 40) else 0x0) << 40
+        result |= (0xFF if bits(Rs1, 55, 48) else 0x0) << 48
+        result |= (0xFF if bits(Rs1, 63, 56) else 0x0) << 56
         Rd = rvSext(result)
 
         # Write destination operands
@@ -11432,14 +11759,14 @@ class Orc_b(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         result = 0
-        result |= (0xff if bits(Rs1, 7, 0) else 0x0)
-        result |= (0xff if bits(Rs1, 15, 8) else 0x0) << 8
-        result |= (0xff if bits(Rs1, 23, 16) else 0x0) << 16
-        result |= (0xff if bits(Rs1, 31, 24) else 0x0) << 24
-        result |= (0xff if bits(Rs1, 39, 32) else 0x0) << 32
-        result |= (0xff if bits(Rs1, 47, 40) else 0x0) << 40
-        result |= (0xff if bits(Rs1, 55, 48) else 0x0) << 48
-        result |= (0xff if bits(Rs1, 63, 56) else 0x0) << 56
+        result |= 0xFF if bits(Rs1, 7, 0) else 0x0
+        result |= (0xFF if bits(Rs1, 15, 8) else 0x0) << 8
+        result |= (0xFF if bits(Rs1, 23, 16) else 0x0) << 16
+        result |= (0xFF if bits(Rs1, 31, 24) else 0x0) << 24
+        result |= (0xFF if bits(Rs1, 39, 32) else 0x0) << 32
+        result |= (0xFF if bits(Rs1, 47, 40) else 0x0) << 40
+        result |= (0xFF if bits(Rs1, 55, 48) else 0x0) << 48
+        result |= (0xFF if bits(Rs1, 63, 56) else 0x0) << 56
         Rd = rvSext(result)
 
         # Construct and return result dataclass
@@ -11452,20 +11779,20 @@ class Srai(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('srai', machInst)
+        super().__init__("srai", machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -11476,8 +11803,7 @@ class Srai(Instruction):
         # Execute
 
         if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
 
         Rd = rvSext(Rs1) >> imm
 
@@ -11494,8 +11820,7 @@ class Srai(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         if rvSelect(SHAMT6BIT5(self.machInst), False, self.machInst.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
 
         Rd = rvSext(Rs1) >> imm
 
@@ -11509,20 +11834,20 @@ class Bexti(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('bexti', machInst)
+        super().__init__("bexti", machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -11533,8 +11858,7 @@ class Bexti(Instruction):
         # Execute
 
         if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
 
         index = imm & rvSelect(31, 63, xc.isa.rv_type)
         Rd = (Rs1 >> index) & 0x1
@@ -11552,8 +11876,7 @@ class Bexti(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         if rvSelect(SHAMT6BIT5(self.machInst), False, self.machInst.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
 
         index = imm & rvSelect(31, 63, self.machInst.rv_type)
         Rd = (Rs1 >> index) & 0x1
@@ -11568,20 +11891,20 @@ class Rori(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('rori', machInst)
+        super().__init__("rori", machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -11592,12 +11915,13 @@ class Rori(Instruction):
         # Execute
 
         if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
 
         xlen = rvSelect(32, 64, xc.isa.rv_type)
-        Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF >> imm)
-            | (Rs1 << ((xlen - imm) & (xlen - 1))))
+        Rd = sext(
+            (Rs1 & 0xFFFFFFFFFFFFFFFF >> imm)
+            | (Rs1 << ((xlen - imm) & (xlen - 1)))
+        )
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -11612,12 +11936,13 @@ class Rori(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         if rvSelect(SHAMT6BIT5(self.machInst), False, self.machInst.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
 
         xlen = rvSelect(32, 64, self.machInst.rv_type)
-        Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF >> imm)
-            | (Rs1 << ((xlen - imm) & (xlen - 1))))
+        Rd = sext(
+            (Rs1 & 0xFFFFFFFFFFFFFFFF >> imm)
+            | (Rs1 << ((xlen - imm) & (xlen - 1)))
+        )
 
         # Construct and return result dataclass
         _result = IntAluRIResult(result_0=Rd)
@@ -11629,18 +11954,18 @@ class Rev8(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('rev8', machInst)
+        super().__init__("rev8", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -11649,8 +11974,7 @@ class Rev8(Instruction):
         # Execute
 
         if rvSelect(SHAMT6BIT5(self.machInst), False, xc.isa.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
         if self.machInst.rv_type == RiscvISA.RV32:
             Rd = _rvk_emu_grev_32(Rs1, 0x18)
         else:
@@ -11668,8 +11992,7 @@ class Rev8(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         if rvSelect(SHAMT6BIT5(self.machInst), False, self.machInst.rv_type):
-            raise IllegalInstFault(
-                    "shmat[5] != 0", self.machInst)
+            raise IllegalInstFault("shmat[5] != 0", self.machInst)
         if self.machInst.rv_type == RiscvISA.RV32:
             Rd = _rvk_emu_grev_32(Rs1, 0x18)
         else:
@@ -11685,18 +12008,18 @@ class Brev8(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('brev8', machInst)
+        super().__init__("brev8", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -11737,20 +12060,20 @@ class Prefetch_i(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1']
+    srcRegSpecs = ["RS1"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('prefetch_i', machInst)
+        super().__init__("prefetch_i", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -11762,8 +12085,8 @@ class Prefetch_i(Instruction):
         EA = rvSext(Rs1 + offset)
         Mem = xc.mem_read(EA, 8)
 
-        temp = Mem; temp = temp
-
+        temp = Mem
+        temp = temp
 
         return None
 
@@ -11786,20 +12109,20 @@ class Prefetch_r(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1']
+    srcRegSpecs = ["RS1"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('prefetch_r', machInst)
+        super().__init__("prefetch_r", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -11811,8 +12134,8 @@ class Prefetch_r(Instruction):
         EA = rvSext(Rs1 + offset)
         Mem = xc.mem_read(EA, 8)
 
-        temp = Mem; temp = temp
-
+        temp = Mem
+        temp = temp
 
         return None
 
@@ -11835,20 +12158,20 @@ class Prefetch_w(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1']
+    srcRegSpecs = ["RS1"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('prefetch_w', machInst)
+        super().__init__("prefetch_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -11860,8 +12183,8 @@ class Prefetch_w(Instruction):
         EA = rvSext(Rs1 + offset)
         Mem = xc.mem_read(EA, 8)
 
-        temp = Mem; temp = temp
-
+        temp = Mem
+        temp = temp
 
         return None
 
@@ -11882,18 +12205,18 @@ class Ori_hint(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('ori_hint', machInst)
+        super().__init__("ori_hint", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -11931,18 +12254,18 @@ class Ori(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('ori', machInst)
+        super().__init__("ori", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -11980,18 +12303,18 @@ class Andi(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('andi', machInst)
+        super().__init__("andi", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -12029,20 +12352,20 @@ class Auipc(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['RD']
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LUI_AUIPC'
+    category = "LUI_AUIPC"
 
     def __init__(self, machInst):
-        super().__init__('auipc', machInst)
+        super().__init__("auipc", machInst)
         imm = 0
-        imm = IMM20(self.machInst);
+        imm = IMM20(self.machInst)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -12078,18 +12401,18 @@ class Addiw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('addiw', machInst)
+        super().__init__("addiw", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -12101,7 +12424,7 @@ class Addiw(Instruction):
 
         # Execute
 
-        Rd = (Rs1 + imm)
+        Rd = Rs1 + imm
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
@@ -12115,7 +12438,7 @@ class Addiw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = (Rs1 + imm)
+        Rd = Rs1 + imm
 
         # Construct and return result dataclass
         _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
@@ -12127,20 +12450,20 @@ class Slliw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('slliw', machInst)
+        super().__init__("slliw", machInst)
         imm = 0
-        imm = SHAMT5(self.machInst); 
+        imm = SHAMT5(self.machInst)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -12176,20 +12499,20 @@ class Slli_uw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('slli_uw', machInst)
+        super().__init__("slli_uw", machInst)
         imm = 0
-        imm = SHAMT6(self.machInst); 
+        imm = SHAMT6(self.machInst)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -12199,7 +12522,7 @@ class Slli_uw(Instruction):
 
         # Execute
 
-        Rd = ((Rs1)) << imm
+        Rd = (Rs1) << imm
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -12213,7 +12536,7 @@ class Slli_uw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = ((Rs1)) << imm
+        Rd = (Rs1) << imm
 
         # Construct and return result dataclass
         _result = IntAluRIResult(result_0=Rd)
@@ -12225,18 +12548,18 @@ class Clzw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('clzw', machInst)
+        super().__init__("clzw", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -12274,18 +12597,18 @@ class Ctzw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('ctzw', machInst)
+        super().__init__("ctzw", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -12323,18 +12646,18 @@ class Cpopw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('cpopw', machInst)
+        super().__init__("cpopw", machInst)
         imm = 0
         imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
@@ -12372,20 +12695,20 @@ class Srliw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('srliw', machInst)
+        super().__init__("srliw", machInst)
         imm = 0
-        imm = SHAMT5(self.machInst); 
+        imm = SHAMT5(self.machInst)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -12395,7 +12718,7 @@ class Srliw(Instruction):
 
         # Execute
 
-        Rd = (Rs1 >> imm)
+        Rd = Rs1 >> imm
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -12409,7 +12732,7 @@ class Srliw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = (Rs1 >> imm)
+        Rd = Rs1 >> imm
 
         # Construct and return result dataclass
         _result = IntAluRIResult(result_0=Rd)
@@ -12421,20 +12744,20 @@ class Sraiw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('sraiw', machInst)
+        super().__init__("sraiw", machInst)
         imm = 0
-        imm = SHAMT5(self.machInst); 
+        imm = SHAMT5(self.machInst)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -12470,20 +12793,20 @@ class Roriw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RI'
+    category = "INT_ALU_RI"
 
     def __init__(self, machInst):
-        super().__init__('roriw', machInst)
+        super().__init__("roriw", machInst)
         imm = 0
-        imm = SHAMT5(self.machInst); 
+        imm = SHAMT5(self.machInst)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -12493,8 +12816,7 @@ class Roriw(Instruction):
 
         # Execute
 
-        Rd = ((Rs1 >> imm)
-            | (Rs1 << ((32 - imm) & (32 - 1))))
+        Rd = (Rs1 >> imm) | (Rs1 << ((32 - imm) & (32 - 1)))
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -12508,8 +12830,7 @@ class Roriw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = ((Rs1 >> imm)
-            | (Rs1 << ((32 - imm) & (32 - 1))))
+        Rd = (Rs1 >> imm) | (Rs1 << ((32 - imm) & (32 - 1)))
 
         # Construct and return result dataclass
         _result = IntAluRIResult(result_0=Rd)
@@ -12522,20 +12843,20 @@ class Sb(Instruction):
     IsInteger = True
     IsStore = True
     # Operation class
-    opClass = 'MemWriteOp'
+    opClass = "MemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
+    srcRegSpecs = ["RS1", "RS2"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_STORE'
+    category = "LSU_INT_STORE"
     # Memory access size (bytes)
     mem_size = 1
 
     def __init__(self, machInst):
-        super().__init__('sb', machInst)
+        super().__init__("sb", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -12546,8 +12867,6 @@ class Sb(Instruction):
         EA = rvSext(Rs1 + offset)
 
         xc.mem_write(EA, 1, Rs2 & 0xFF)
-
-
 
         return None
 
@@ -12569,20 +12888,20 @@ class Sh(Instruction):
     IsInteger = True
     IsStore = True
     # Operation class
-    opClass = 'MemWriteOp'
+    opClass = "MemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
+    srcRegSpecs = ["RS1", "RS2"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_STORE'
+    category = "LSU_INT_STORE"
     # Memory access size (bytes)
     mem_size = 2
 
     def __init__(self, machInst):
-        super().__init__('sh', machInst)
+        super().__init__("sh", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -12593,8 +12912,6 @@ class Sh(Instruction):
         EA = rvSext(Rs1 + offset)
 
         xc.mem_write(EA, 2, Rs2 & 0xFFFF)
-
-
 
         return None
 
@@ -12616,20 +12933,20 @@ class Sw(Instruction):
     IsInteger = True
     IsStore = True
     # Operation class
-    opClass = 'MemWriteOp'
+    opClass = "MemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
+    srcRegSpecs = ["RS1", "RS2"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_STORE'
+    category = "LSU_INT_STORE"
     # Memory access size (bytes)
     mem_size = 4
 
     def __init__(self, machInst):
-        super().__init__('sw', machInst)
+        super().__init__("sw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -12640,8 +12957,6 @@ class Sw(Instruction):
         EA = rvSext(Rs1 + offset)
 
         xc.mem_write(EA, 4, Rs2 & 0xFFFFFFFF)
-
-
 
         return None
 
@@ -12663,20 +12978,20 @@ class Sd(Instruction):
     IsInteger = True
     IsStore = True
     # Operation class
-    opClass = 'MemWriteOp'
+    opClass = "MemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
+    srcRegSpecs = ["RS1", "RS2"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_STORE'
+    category = "LSU_INT_STORE"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('sd', machInst)
+        super().__init__("sd", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -12687,8 +13002,6 @@ class Sd(Instruction):
         EA = rvSext(Rs1 + offset)
 
         xc.mem_write(EA, 8, Rs2)
-
-
 
         return None
 
@@ -12712,20 +13025,20 @@ class Fsh(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'FloatMemWriteOp'
+    opClass = "FloatMemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1', 'FS2']
+    srcRegSpecs = ["RS1", "FS2"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_FLOAT_STORE'
+    category = "LSU_FLOAT_STORE"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('fsh', machInst)
+        super().__init__("fsh", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -12738,7 +13051,6 @@ class Fsh(Instruction):
         Mem = Fs2_bits & 0xFFFF
 
         xc.mem_write(EA, 2, Mem)
-
 
         return None
 
@@ -12762,20 +13074,20 @@ class Fsw(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'FloatMemWriteOp'
+    opClass = "FloatMemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1', 'FS2']
+    srcRegSpecs = ["RS1", "FS2"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_FLOAT_STORE'
+    category = "LSU_FLOAT_STORE"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('fsw', machInst)
+        super().__init__("fsw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -12788,7 +13100,6 @@ class Fsw(Instruction):
         Mem = Fs2_bits & 0xFFFFFFFF
 
         xc.mem_write(EA, 4, Mem)
-
 
         return None
 
@@ -12812,20 +13123,20 @@ class Fsd(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'FloatMemWriteOp'
+    opClass = "FloatMemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1', 'FS2']
+    srcRegSpecs = ["RS1", "FS2"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_FLOAT_STORE'
+    category = "LSU_FLOAT_STORE"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('fsd', machInst)
+        super().__init__("fsd", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -12838,7 +13149,6 @@ class Fsd(Instruction):
         Mem = Fs2_bits & 0xFFFFFFFFFFFFFFFF
 
         xc.mem_write(EA, 8, Mem)
-
 
         return None
 
@@ -12860,18 +13170,18 @@ class Vse8_v(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RS1']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RS1"]
 
     def __init__(self, machInst):
-        super().__init__('vse8_v', machInst)
+        super().__init__("vse8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -12922,9 +13232,9 @@ class Vsseg2e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -12933,7 +13243,7 @@ class Vsseg2e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg2e8_v', machInst)
+        super().__init__("vsseg2e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -12963,9 +13273,9 @@ class Vsseg3e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -12974,7 +13284,7 @@ class Vsseg3e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg3e8_v', machInst)
+        super().__init__("vsseg3e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13004,9 +13314,9 @@ class Vsseg4e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13015,7 +13325,7 @@ class Vsseg4e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg4e8_v', machInst)
+        super().__init__("vsseg4e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13045,9 +13355,9 @@ class Vsseg5e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13056,7 +13366,7 @@ class Vsseg5e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg5e8_v', machInst)
+        super().__init__("vsseg5e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13086,9 +13396,9 @@ class Vsseg6e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13097,7 +13407,7 @@ class Vsseg6e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg6e8_v', machInst)
+        super().__init__("vsseg6e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13127,9 +13437,9 @@ class Vsseg7e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13138,7 +13448,7 @@ class Vsseg7e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg7e8_v', machInst)
+        super().__init__("vsseg7e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13168,9 +13478,9 @@ class Vsseg8e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13179,7 +13489,7 @@ class Vsseg8e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg8e8_v', machInst)
+        super().__init__("vsseg8e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13209,9 +13519,9 @@ class Vs1r_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13220,7 +13530,7 @@ class Vs1r_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vs1r_v', machInst)
+        super().__init__("vs1r_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13250,9 +13560,9 @@ class Vs2r_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13261,7 +13571,7 @@ class Vs2r_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vs2r_v', machInst)
+        super().__init__("vs2r_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13291,9 +13601,9 @@ class Vs4r_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13302,7 +13612,7 @@ class Vs4r_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vs4r_v', machInst)
+        super().__init__("vs4r_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13332,9 +13642,9 @@ class Vs8r_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13343,7 +13653,7 @@ class Vs8r_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vs8r_v', machInst)
+        super().__init__("vs8r_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13373,9 +13683,9 @@ class Vsm_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13384,7 +13694,7 @@ class Vsm_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsm_v', machInst)
+        super().__init__("vsm_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13414,9 +13724,9 @@ class Vsuxei8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13425,7 +13735,7 @@ class Vsuxei8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsuxei8_v', machInst)
+        super().__init__("vsuxei8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13455,9 +13765,9 @@ class Vsse8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13466,7 +13776,7 @@ class Vsse8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsse8_v', machInst)
+        super().__init__("vsse8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13496,9 +13806,9 @@ class Vssseg2e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13507,7 +13817,7 @@ class Vssseg2e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg2e8_v', machInst)
+        super().__init__("vssseg2e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13537,9 +13847,9 @@ class Vssseg3e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13548,7 +13858,7 @@ class Vssseg3e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg3e8_v', machInst)
+        super().__init__("vssseg3e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13578,9 +13888,9 @@ class Vssseg4e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13589,7 +13899,7 @@ class Vssseg4e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg4e8_v', machInst)
+        super().__init__("vssseg4e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13619,9 +13929,9 @@ class Vssseg5e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13630,7 +13940,7 @@ class Vssseg5e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg5e8_v', machInst)
+        super().__init__("vssseg5e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13660,9 +13970,9 @@ class Vssseg6e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13671,7 +13981,7 @@ class Vssseg6e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg6e8_v', machInst)
+        super().__init__("vssseg6e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13701,9 +14011,9 @@ class Vssseg7e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13712,7 +14022,7 @@ class Vssseg7e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg7e8_v', machInst)
+        super().__init__("vssseg7e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13742,9 +14052,9 @@ class Vssseg8e8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13753,7 +14063,7 @@ class Vssseg8e8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg8e8_v', machInst)
+        super().__init__("vssseg8e8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13783,9 +14093,9 @@ class Vsoxei8_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13794,7 +14104,7 @@ class Vsoxei8_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsoxei8_v', machInst)
+        super().__init__("vsoxei8_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13825,18 +14135,18 @@ class Vse16_v(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RS1']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RS1"]
 
     def __init__(self, machInst):
-        super().__init__('vse16_v', machInst)
+        super().__init__("vse16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13887,9 +14197,9 @@ class Vsseg2e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13898,7 +14208,7 @@ class Vsseg2e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg2e16_v', machInst)
+        super().__init__("vsseg2e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13928,9 +14238,9 @@ class Vsseg3e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13939,7 +14249,7 @@ class Vsseg3e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg3e16_v', machInst)
+        super().__init__("vsseg3e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -13969,9 +14279,9 @@ class Vsseg4e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -13980,7 +14290,7 @@ class Vsseg4e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg4e16_v', machInst)
+        super().__init__("vsseg4e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14010,9 +14320,9 @@ class Vsseg5e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14021,7 +14331,7 @@ class Vsseg5e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg5e16_v', machInst)
+        super().__init__("vsseg5e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14051,9 +14361,9 @@ class Vsseg6e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14062,7 +14372,7 @@ class Vsseg6e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg6e16_v', machInst)
+        super().__init__("vsseg6e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14092,9 +14402,9 @@ class Vsseg7e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14103,7 +14413,7 @@ class Vsseg7e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg7e16_v', machInst)
+        super().__init__("vsseg7e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14133,9 +14443,9 @@ class Vsseg8e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14144,7 +14454,7 @@ class Vsseg8e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg8e16_v', machInst)
+        super().__init__("vsseg8e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14174,9 +14484,9 @@ class Vsuxei16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14185,7 +14495,7 @@ class Vsuxei16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsuxei16_v', machInst)
+        super().__init__("vsuxei16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14215,9 +14525,9 @@ class Vsse16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14226,7 +14536,7 @@ class Vsse16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsse16_v', machInst)
+        super().__init__("vsse16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14256,9 +14566,9 @@ class Vssseg2e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14267,7 +14577,7 @@ class Vssseg2e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg2e16_v', machInst)
+        super().__init__("vssseg2e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14297,9 +14607,9 @@ class Vssseg3e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14308,7 +14618,7 @@ class Vssseg3e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg3e16_v', machInst)
+        super().__init__("vssseg3e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14338,9 +14648,9 @@ class Vssseg4e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14349,7 +14659,7 @@ class Vssseg4e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg4e16_v', machInst)
+        super().__init__("vssseg4e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14379,9 +14689,9 @@ class Vssseg5e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14390,7 +14700,7 @@ class Vssseg5e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg5e16_v', machInst)
+        super().__init__("vssseg5e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14420,9 +14730,9 @@ class Vssseg6e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14431,7 +14741,7 @@ class Vssseg6e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg6e16_v', machInst)
+        super().__init__("vssseg6e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14461,9 +14771,9 @@ class Vssseg7e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14472,7 +14782,7 @@ class Vssseg7e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg7e16_v', machInst)
+        super().__init__("vssseg7e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14502,9 +14812,9 @@ class Vssseg8e16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14513,7 +14823,7 @@ class Vssseg8e16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg8e16_v', machInst)
+        super().__init__("vssseg8e16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14543,9 +14853,9 @@ class Vsoxei16_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14554,7 +14864,7 @@ class Vsoxei16_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsoxei16_v', machInst)
+        super().__init__("vsoxei16_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14585,18 +14895,18 @@ class Vse32_v(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RS1']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RS1"]
 
     def __init__(self, machInst):
-        super().__init__('vse32_v', machInst)
+        super().__init__("vse32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14647,9 +14957,9 @@ class Vsseg2e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14658,7 +14968,7 @@ class Vsseg2e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg2e32_v', machInst)
+        super().__init__("vsseg2e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14688,9 +14998,9 @@ class Vsseg3e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14699,7 +15009,7 @@ class Vsseg3e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg3e32_v', machInst)
+        super().__init__("vsseg3e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14729,9 +15039,9 @@ class Vsseg4e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14740,7 +15050,7 @@ class Vsseg4e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg4e32_v', machInst)
+        super().__init__("vsseg4e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14770,9 +15080,9 @@ class Vsseg5e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14781,7 +15091,7 @@ class Vsseg5e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg5e32_v', machInst)
+        super().__init__("vsseg5e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14811,9 +15121,9 @@ class Vsseg6e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14822,7 +15132,7 @@ class Vsseg6e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg6e32_v', machInst)
+        super().__init__("vsseg6e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14852,9 +15162,9 @@ class Vsseg7e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14863,7 +15173,7 @@ class Vsseg7e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg7e32_v', machInst)
+        super().__init__("vsseg7e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14893,9 +15203,9 @@ class Vsseg8e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14904,7 +15214,7 @@ class Vsseg8e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg8e32_v', machInst)
+        super().__init__("vsseg8e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14934,9 +15244,9 @@ class Vsuxei32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14945,7 +15255,7 @@ class Vsuxei32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsuxei32_v', machInst)
+        super().__init__("vsuxei32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -14975,9 +15285,9 @@ class Vsse32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -14986,7 +15296,7 @@ class Vsse32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsse32_v', machInst)
+        super().__init__("vsse32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15016,9 +15326,9 @@ class Vssseg2e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15027,7 +15337,7 @@ class Vssseg2e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg2e32_v', machInst)
+        super().__init__("vssseg2e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15057,9 +15367,9 @@ class Vssseg3e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15068,7 +15378,7 @@ class Vssseg3e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg3e32_v', machInst)
+        super().__init__("vssseg3e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15098,9 +15408,9 @@ class Vssseg4e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15109,7 +15419,7 @@ class Vssseg4e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg4e32_v', machInst)
+        super().__init__("vssseg4e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15139,9 +15449,9 @@ class Vssseg5e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15150,7 +15460,7 @@ class Vssseg5e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg5e32_v', machInst)
+        super().__init__("vssseg5e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15180,9 +15490,9 @@ class Vssseg6e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15191,7 +15501,7 @@ class Vssseg6e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg6e32_v', machInst)
+        super().__init__("vssseg6e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15221,9 +15531,9 @@ class Vssseg7e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15232,7 +15542,7 @@ class Vssseg7e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg7e32_v', machInst)
+        super().__init__("vssseg7e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15262,9 +15572,9 @@ class Vssseg8e32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15273,7 +15583,7 @@ class Vssseg8e32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg8e32_v', machInst)
+        super().__init__("vssseg8e32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15303,9 +15613,9 @@ class Vsoxei32_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15314,7 +15624,7 @@ class Vsoxei32_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsoxei32_v', machInst)
+        super().__init__("vsoxei32_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15345,18 +15655,18 @@ class Vse64_v(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RS1']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RS1"]
 
     def __init__(self, machInst):
-        super().__init__('vse64_v', machInst)
+        super().__init__("vse64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15407,9 +15717,9 @@ class Vsseg2e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15418,7 +15728,7 @@ class Vsseg2e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg2e64_v', machInst)
+        super().__init__("vsseg2e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15448,9 +15758,9 @@ class Vsseg3e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15459,7 +15769,7 @@ class Vsseg3e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg3e64_v', machInst)
+        super().__init__("vsseg3e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15489,9 +15799,9 @@ class Vsseg4e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15500,7 +15810,7 @@ class Vsseg4e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg4e64_v', machInst)
+        super().__init__("vsseg4e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15530,9 +15840,9 @@ class Vsseg5e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15541,7 +15851,7 @@ class Vsseg5e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg5e64_v', machInst)
+        super().__init__("vsseg5e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15571,9 +15881,9 @@ class Vsseg6e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15582,7 +15892,7 @@ class Vsseg6e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg6e64_v', machInst)
+        super().__init__("vsseg6e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15612,9 +15922,9 @@ class Vsseg7e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15623,7 +15933,7 @@ class Vsseg7e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg7e64_v', machInst)
+        super().__init__("vsseg7e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15653,9 +15963,9 @@ class Vsseg8e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15664,7 +15974,7 @@ class Vsseg8e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsseg8e64_v', machInst)
+        super().__init__("vsseg8e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15694,9 +16004,9 @@ class Vsuxei64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15705,7 +16015,7 @@ class Vsuxei64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsuxei64_v', machInst)
+        super().__init__("vsuxei64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15735,9 +16045,9 @@ class Vsse64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15746,7 +16056,7 @@ class Vsse64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsse64_v', machInst)
+        super().__init__("vsse64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15776,9 +16086,9 @@ class Vssseg2e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15787,7 +16097,7 @@ class Vssseg2e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg2e64_v', machInst)
+        super().__init__("vssseg2e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15817,9 +16127,9 @@ class Vssseg3e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15828,7 +16138,7 @@ class Vssseg3e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg3e64_v', machInst)
+        super().__init__("vssseg3e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15858,9 +16168,9 @@ class Vssseg4e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15869,7 +16179,7 @@ class Vssseg4e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg4e64_v', machInst)
+        super().__init__("vssseg4e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15899,9 +16209,9 @@ class Vssseg5e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15910,7 +16220,7 @@ class Vssseg5e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg5e64_v', machInst)
+        super().__init__("vssseg5e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15940,9 +16250,9 @@ class Vssseg6e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15951,7 +16261,7 @@ class Vssseg6e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg6e64_v', machInst)
+        super().__init__("vssseg6e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -15981,9 +16291,9 @@ class Vssseg7e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -15992,7 +16302,7 @@ class Vssseg7e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg7e64_v', machInst)
+        super().__init__("vssseg7e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -16022,9 +16332,9 @@ class Vssseg8e64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -16033,7 +16343,7 @@ class Vssseg8e64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssseg8e64_v', machInst)
+        super().__init__("vssseg8e64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -16063,9 +16373,9 @@ class Vsoxei64_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -16074,7 +16384,7 @@ class Vsoxei64_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsoxei64_v', machInst)
+        super().__init__("vsoxei64_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -16104,18 +16414,18 @@ class Lr_w(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_LR_SC'
+    category = "LSU_LR_SC"
 
     def __init__(self, machInst):
-        super().__init__('lr_w', machInst)
+        super().__init__("lr_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16145,18 +16455,18 @@ class Sc_w(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_LR_SC'
+    category = "LSU_LR_SC"
 
     def __init__(self, machInst):
-        super().__init__('sc_w', machInst)
+        super().__init__("sc_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16189,18 +16499,18 @@ class Amoadd_w(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_ATOMIC'
+    category = "LSU_ATOMIC"
 
     def __init__(self, machInst):
-        super().__init__('amoadd_w', machInst)
+        super().__init__("amoadd_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16208,9 +16518,9 @@ class Amoadd_w(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        self.amo_op = 'add'
+        self.amo_op = "add"
         EA = rvSext(Rs1)
-        old_val = xc.atomic_rmw(EA, 4, Rs2, 'add')
+        old_val = xc.atomic_rmw(EA, 4, Rs2, "add")
         Rd = rvSext(old_val)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -16234,18 +16544,18 @@ class Amoswap_w(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_ATOMIC'
+    category = "LSU_ATOMIC"
 
     def __init__(self, machInst):
-        super().__init__('amoswap_w', machInst)
+        super().__init__("amoswap_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16253,9 +16563,9 @@ class Amoswap_w(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        self.amo_op = 'swap'
+        self.amo_op = "swap"
         EA = rvSext(Rs1)
-        old_val = xc.atomic_rmw(EA, 4, Rs2, 'swap')
+        old_val = xc.atomic_rmw(EA, 4, Rs2, "swap")
         Rd = rvSext(old_val)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -16279,18 +16589,18 @@ class Amoxor_w(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_ATOMIC'
+    category = "LSU_ATOMIC"
 
     def __init__(self, machInst):
-        super().__init__('amoxor_w', machInst)
+        super().__init__("amoxor_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16298,9 +16608,9 @@ class Amoxor_w(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        self.amo_op = 'xor'
+        self.amo_op = "xor"
         EA = rvSext(Rs1)
-        old_val = xc.atomic_rmw(EA, 4, Rs2, 'xor')
+        old_val = xc.atomic_rmw(EA, 4, Rs2, "xor")
         Rd = rvSext(old_val)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -16324,18 +16634,18 @@ class Amoor_w(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_ATOMIC'
+    category = "LSU_ATOMIC"
 
     def __init__(self, machInst):
-        super().__init__('amoor_w', machInst)
+        super().__init__("amoor_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16343,9 +16653,9 @@ class Amoor_w(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        self.amo_op = 'or'
+        self.amo_op = "or"
         EA = rvSext(Rs1)
-        old_val = xc.atomic_rmw(EA, 4, Rs2, 'or')
+        old_val = xc.atomic_rmw(EA, 4, Rs2, "or")
         Rd = rvSext(old_val)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -16369,18 +16679,18 @@ class Amoand_w(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_ATOMIC'
+    category = "LSU_ATOMIC"
 
     def __init__(self, machInst):
-        super().__init__('amoand_w', machInst)
+        super().__init__("amoand_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16388,9 +16698,9 @@ class Amoand_w(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        self.amo_op = 'and'
+        self.amo_op = "and"
         EA = rvSext(Rs1)
-        old_val = xc.atomic_rmw(EA, 4, Rs2, 'and')
+        old_val = xc.atomic_rmw(EA, 4, Rs2, "and")
         Rd = rvSext(old_val)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -16414,18 +16724,18 @@ class Amomin_w(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_ATOMIC'
+    category = "LSU_ATOMIC"
 
     def __init__(self, machInst):
-        super().__init__('amomin_w', machInst)
+        super().__init__("amomin_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16433,9 +16743,9 @@ class Amomin_w(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        self.amo_op = 'min'
+        self.amo_op = "min"
         EA = rvSext(Rs1)
-        old_val = xc.atomic_rmw(EA, 4, Rs2, 'min')
+        old_val = xc.atomic_rmw(EA, 4, Rs2, "min")
         Rd = rvSext(old_val)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -16459,18 +16769,18 @@ class Amomax_w(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_ATOMIC'
+    category = "LSU_ATOMIC"
 
     def __init__(self, machInst):
-        super().__init__('amomax_w', machInst)
+        super().__init__("amomax_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16478,9 +16788,9 @@ class Amomax_w(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        self.amo_op = 'max'
+        self.amo_op = "max"
         EA = rvSext(Rs1)
-        old_val = xc.atomic_rmw(EA, 4, Rs2, 'max')
+        old_val = xc.atomic_rmw(EA, 4, Rs2, "max")
         Rd = rvSext(old_val)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -16504,18 +16814,18 @@ class Amominu_w(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_ATOMIC'
+    category = "LSU_ATOMIC"
 
     def __init__(self, machInst):
-        super().__init__('amominu_w', machInst)
+        super().__init__("amominu_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16523,9 +16833,9 @@ class Amominu_w(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        self.amo_op = 'minu'
+        self.amo_op = "minu"
         EA = rvSext(Rs1)
-        old_val = xc.atomic_rmw(EA, 4, Rs2, 'minu')
+        old_val = xc.atomic_rmw(EA, 4, Rs2, "minu")
         Rd = rvSext(old_val)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -16549,18 +16859,18 @@ class Amomaxu_w(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_ATOMIC'
+    category = "LSU_ATOMIC"
 
     def __init__(self, machInst):
-        super().__init__('amomaxu_w', machInst)
+        super().__init__("amomaxu_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16568,9 +16878,9 @@ class Amomaxu_w(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        self.amo_op = 'maxu'
+        self.amo_op = "maxu"
         EA = rvSext(Rs1)
-        old_val = xc.atomic_rmw(EA, 4, Rs2, 'maxu')
+        old_val = xc.atomic_rmw(EA, 4, Rs2, "maxu")
         Rd = rvSext(old_val)
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -16594,18 +16904,18 @@ class Lr_d(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_LR_SC'
+    category = "LSU_LR_SC"
 
     def __init__(self, machInst):
-        super().__init__('lr_d', machInst)
+        super().__init__("lr_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16635,18 +16945,18 @@ class Sc_d(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_LR_SC'
+    category = "LSU_LR_SC"
 
     def __init__(self, machInst):
-        super().__init__('sc_d', machInst)
+        super().__init__("sc_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16679,18 +16989,18 @@ class Amoadd_d(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_ATOMIC'
+    category = "LSU_ATOMIC"
 
     def __init__(self, machInst):
-        super().__init__('amoadd_d', machInst)
+        super().__init__("amoadd_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16698,9 +17008,9 @@ class Amoadd_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        self.amo_op = 'add'
+        self.amo_op = "add"
         EA = Rs1
-        Rd = xc.atomic_rmw(EA, 8, Rs2, 'add')
+        Rd = xc.atomic_rmw(EA, 8, Rs2, "add")
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -16723,18 +17033,18 @@ class Amoswap_d(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_ATOMIC'
+    category = "LSU_ATOMIC"
 
     def __init__(self, machInst):
-        super().__init__('amoswap_d', machInst)
+        super().__init__("amoswap_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16742,9 +17052,9 @@ class Amoswap_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        self.amo_op = 'swap'
+        self.amo_op = "swap"
         EA = Rs1
-        Rd = xc.atomic_rmw(EA, 8, Rs2, 'swap')
+        Rd = xc.atomic_rmw(EA, 8, Rs2, "swap")
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -16767,18 +17077,18 @@ class Amoxor_d(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_ATOMIC'
+    category = "LSU_ATOMIC"
 
     def __init__(self, machInst):
-        super().__init__('amoxor_d', machInst)
+        super().__init__("amoxor_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16786,9 +17096,9 @@ class Amoxor_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        self.amo_op = 'xor'
+        self.amo_op = "xor"
         EA = Rs1
-        Rd = xc.atomic_rmw(EA, 8, Rs2, 'xor')
+        Rd = xc.atomic_rmw(EA, 8, Rs2, "xor")
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -16811,18 +17121,18 @@ class Amoor_d(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_ATOMIC'
+    category = "LSU_ATOMIC"
 
     def __init__(self, machInst):
-        super().__init__('amoor_d', machInst)
+        super().__init__("amoor_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16830,9 +17140,9 @@ class Amoor_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        self.amo_op = 'or'
+        self.amo_op = "or"
         EA = Rs1
-        Rd = xc.atomic_rmw(EA, 8, Rs2, 'or')
+        Rd = xc.atomic_rmw(EA, 8, Rs2, "or")
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -16855,18 +17165,18 @@ class Amoand_d(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_ATOMIC'
+    category = "LSU_ATOMIC"
 
     def __init__(self, machInst):
-        super().__init__('amoand_d', machInst)
+        super().__init__("amoand_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16874,9 +17184,9 @@ class Amoand_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        self.amo_op = 'and'
+        self.amo_op = "and"
         EA = Rs1
-        Rd = xc.atomic_rmw(EA, 8, Rs2, 'and')
+        Rd = xc.atomic_rmw(EA, 8, Rs2, "and")
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -16899,18 +17209,18 @@ class Amomin_d(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_ATOMIC'
+    category = "LSU_ATOMIC"
 
     def __init__(self, machInst):
-        super().__init__('amomin_d', machInst)
+        super().__init__("amomin_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16918,9 +17228,9 @@ class Amomin_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        self.amo_op = 'min'
+        self.amo_op = "min"
         EA = Rs1
-        Rd = xc.atomic_rmw(EA, 8, Rs2, 'min')
+        Rd = xc.atomic_rmw(EA, 8, Rs2, "min")
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -16943,18 +17253,18 @@ class Amomax_d(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_ATOMIC'
+    category = "LSU_ATOMIC"
 
     def __init__(self, machInst):
-        super().__init__('amomax_d', machInst)
+        super().__init__("amomax_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -16962,9 +17272,9 @@ class Amomax_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        self.amo_op = 'max'
+        self.amo_op = "max"
         EA = Rs1
-        Rd = xc.atomic_rmw(EA, 8, Rs2, 'max')
+        Rd = xc.atomic_rmw(EA, 8, Rs2, "max")
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -16987,18 +17297,18 @@ class Amominu_d(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_ATOMIC'
+    category = "LSU_ATOMIC"
 
     def __init__(self, machInst):
-        super().__init__('amominu_d', machInst)
+        super().__init__("amominu_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17006,9 +17316,9 @@ class Amominu_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        self.amo_op = 'minu'
+        self.amo_op = "minu"
         EA = Rs1
-        Rd = xc.atomic_rmw(EA, 8, Rs2, 'minu')
+        Rd = xc.atomic_rmw(EA, 8, Rs2, "minu")
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -17031,18 +17341,18 @@ class Amomaxu_d(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_ATOMIC'
+    category = "LSU_ATOMIC"
 
     def __init__(self, machInst):
-        super().__init__('amomaxu_d', machInst)
+        super().__init__("amomaxu_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17050,9 +17360,9 @@ class Amomaxu_d(Instruction):
         Rs2 = xc.get_int_reg(RS2(self.machInst))
 
         # Execute
-        self.amo_op = 'maxu'
+        self.amo_op = "maxu"
         EA = Rs1
-        Rd = xc.atomic_rmw(EA, 8, Rs2, 'maxu')
+        Rd = xc.atomic_rmw(EA, 8, Rs2, "maxu")
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
 
@@ -17075,18 +17385,18 @@ class Add(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('add', machInst)
+        super().__init__("add", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17121,18 +17431,18 @@ class Sub(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sub', machInst)
+        super().__init__("sub", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17167,18 +17477,18 @@ class Mul(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntMultOp'
+    opClass = "IntMultOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('mul', machInst)
+        super().__init__("mul", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17213,18 +17523,18 @@ class Sha512sum0r(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sha512sum0r', machInst)
+        super().__init__("sha512sum0r", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17259,18 +17569,18 @@ class Sha512sum1r(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sha512sum1r', machInst)
+        super().__init__("sha512sum1r", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17305,18 +17615,18 @@ class Sha512sig0l(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sha512sig0l', machInst)
+        super().__init__("sha512sig0l", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17351,18 +17661,18 @@ class Sha512sig1l(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sha512sig1l', machInst)
+        super().__init__("sha512sig1l", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17397,18 +17707,18 @@ class Sha512sig0h(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sha512sig0h', machInst)
+        super().__init__("sha512sig0h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17443,18 +17753,18 @@ class Sha512sig1h(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sha512sig1h', machInst)
+        super().__init__("sha512sig1h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17489,18 +17799,18 @@ class Aes32esi(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('aes32esi', machInst)
+        super().__init__("aes32esi", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17533,18 +17843,18 @@ class Aes32esmi(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('aes32esmi', machInst)
+        super().__init__("aes32esmi", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17577,18 +17887,18 @@ class Aes32dsi(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('aes32dsi', machInst)
+        super().__init__("aes32dsi", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17621,18 +17931,18 @@ class Aes32dsmi(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('aes32dsmi', machInst)
+        super().__init__("aes32dsmi", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17665,18 +17975,18 @@ class Sm4ed(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sm4ed', machInst)
+        super().__init__("sm4ed", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17709,18 +18019,18 @@ class Aes64es(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('aes64es', machInst)
+        super().__init__("aes64es", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17755,18 +18065,18 @@ class Sm4ks(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sm4ks', machInst)
+        super().__init__("sm4ks", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17799,18 +18109,18 @@ class Aes64esm(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('aes64esm', machInst)
+        super().__init__("aes64esm", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17845,18 +18155,18 @@ class Aes64ds(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('aes64ds', machInst)
+        super().__init__("aes64ds", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17891,18 +18201,18 @@ class Aes64dsm(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('aes64dsm', machInst)
+        super().__init__("aes64dsm", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17937,18 +18247,18 @@ class Aes64ks2(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('aes64ks2', machInst)
+        super().__init__("aes64ks2", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -17983,18 +18293,18 @@ class Sll(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sll', machInst)
+        super().__init__("sll", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18003,7 +18313,10 @@ class Sll(Instruction):
 
         # Execute
 
-        Rd = sext(Rs1 << rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), xc.isa.rv_type), 64)
+        Rd = sext(
+            Rs1 << rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), xc.isa.rv_type),
+            64,
+        )
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -18017,7 +18330,13 @@ class Sll(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = sext(Rs1 << rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), self.machInst.rv_type), 64)
+        Rd = sext(
+            Rs1
+            << rvSelect(
+                bits(Rs2, 4, 0), bits(Rs2, 5, 0), self.machInst.rv_type
+            ),
+            64,
+        )
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)
@@ -18029,18 +18348,18 @@ class Mulh(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntMultOp'
+    opClass = "IntMultOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('mulh', machInst)
+        super().__init__("mulh", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18081,18 +18400,18 @@ class Clmul(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('clmul', machInst)
+        super().__init__("clmul", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18135,18 +18454,18 @@ class Bset(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('bset', machInst)
+        super().__init__("bset", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18183,18 +18502,18 @@ class Bclr(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('bclr', machInst)
+        super().__init__("bclr", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18231,18 +18550,18 @@ class Rol(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('rol', machInst)
+        super().__init__("rol", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18253,8 +18572,11 @@ class Rol(Instruction):
 
         xlen = rvSelect(32, 64, xc.isa.rv_type)
         shamt = Rs2 & (xlen - 1)
-        Rd = sext((Rs1 << shamt)
-            | (Rs1 & 0xFFFFFFFFFFFFFFFF >> ((xlen - shamt) & (xlen - 1))), 64)
+        Rd = sext(
+            (Rs1 << shamt)
+            | (Rs1 & 0xFFFFFFFFFFFFFFFF >> ((xlen - shamt) & (xlen - 1))),
+            64,
+        )
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -18270,8 +18592,11 @@ class Rol(Instruction):
 
         xlen = rvSelect(32, 64, self.machInst.rv_type)
         shamt = Rs2 & (xlen - 1)
-        Rd = sext((Rs1 << shamt)
-            | (Rs1 & 0xFFFFFFFFFFFFFFFF >> ((xlen - shamt) & (xlen - 1))), 64)
+        Rd = sext(
+            (Rs1 << shamt)
+            | (Rs1 & 0xFFFFFFFFFFFFFFFF >> ((xlen - shamt) & (xlen - 1))),
+            64,
+        )
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)
@@ -18283,18 +18608,18 @@ class Binv(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('binv', machInst)
+        super().__init__("binv", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18331,18 +18656,18 @@ class Slt(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('slt', machInst)
+        super().__init__("slt", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18377,18 +18702,18 @@ class Mulhsu(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntMultOp'
+    opClass = "IntMultOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('mulhsu', machInst)
+        super().__init__("mulhsu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18429,18 +18754,18 @@ class Clmulr(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('clmulr', machInst)
+        super().__init__("clmulr", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18454,7 +18779,7 @@ class Clmulr(Instruction):
         zextRs1 = Rs1 & 0xFFFFFFFFFFFFFFFF
         for i in range(xlen):
             if (Rs2 >> i) & 1:
-                result ^= zextRs1 >> (xlen-i-1)
+                result ^= zextRs1 >> (xlen - i - 1)
         Rd = rvSext(result)
 
         # Write destination operands
@@ -18474,7 +18799,7 @@ class Clmulr(Instruction):
         zextRs1 = Rs1 & 0xFFFFFFFFFFFFFFFF
         for i in range(xlen):
             if (Rs2 >> i) & 1:
-                result ^= zextRs1 >> (xlen-i-1)
+                result ^= zextRs1 >> (xlen - i - 1)
         Rd = rvSext(result)
 
         # Construct and return result dataclass
@@ -18487,18 +18812,18 @@ class Sh1add(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sh1add', machInst)
+        super().__init__("sh1add", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18533,18 +18858,18 @@ class Xperm4(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('xperm4', machInst)
+        super().__init__("xperm4", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18585,18 +18910,18 @@ class Sltu(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sltu', machInst)
+        super().__init__("sltu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18631,18 +18956,18 @@ class Mulhu(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntMultOp'
+    opClass = "IntMultOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('mulhu', machInst)
+        super().__init__("mulhu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18683,18 +19008,18 @@ class Clmulh(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('clmulh', machInst)
+        super().__init__("clmulh", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18708,7 +19033,7 @@ class Clmulh(Instruction):
         zextRs1 = Rs1 & 0xFFFFFFFFFFFFFFFF
         for i in range(1, xlen):
             if (Rs2 >> i) & 1:
-                result ^= zextRs1 >> (xlen-i)
+                result ^= zextRs1 >> (xlen - i)
         # The MSB can never be 1, no need to sign extend.
         Rd = result
 
@@ -18729,7 +19054,7 @@ class Clmulh(Instruction):
         zextRs1 = Rs1 & 0xFFFFFFFFFFFFFFFF
         for i in range(1, xlen):
             if (Rs2 >> i) & 1:
-                result ^= zextRs1 >> (xlen-i)
+                result ^= zextRs1 >> (xlen - i)
         # The MSB can never be 1, no need to sign extend.
         Rd = result
 
@@ -18743,18 +19068,18 @@ class Xor(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('xor', machInst)
+        super().__init__("xor", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18789,18 +19114,18 @@ class Div(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntDivOp'
+    opClass = "IntDivOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('div', machInst)
+        super().__init__("div", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18841,18 +19166,18 @@ class Pack(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('pack', machInst)
+        super().__init__("pack", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18863,8 +19188,8 @@ class Pack(Instruction):
 
         xlen = rvSelect(32, 64, xc.isa.rv_type)
         Rd = sext(
-            (bits(Rs2, xlen/2-1, 0, 64) << (xlen / 2)) | \
-            bits(Rs1, xlen/2-1, 0)
+            (bits(Rs2, xlen / 2 - 1, 0, 64) << (xlen / 2))
+            | bits(Rs1, xlen / 2 - 1, 0)
         )
 
         # Write destination operands
@@ -18881,8 +19206,8 @@ class Pack(Instruction):
 
         xlen = rvSelect(32, 64, self.machInst.rv_type)
         Rd = sext(
-            (bits(Rs2, xlen/2-1, 0, 64) << (xlen / 2)) | \
-            bits(Rs1, xlen/2-1, 0)
+            (bits(Rs2, xlen / 2 - 1, 0, 64) << (xlen / 2))
+            | bits(Rs1, xlen / 2 - 1, 0)
         )
 
         # Construct and return result dataclass
@@ -18895,18 +19220,18 @@ class Min(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('min', machInst)
+        super().__init__("min", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18941,18 +19266,18 @@ class Sh2add(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sh2add', machInst)
+        super().__init__("sh2add", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -18987,18 +19312,18 @@ class Xperm8(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('xperm8', machInst)
+        super().__init__("xperm8", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19039,18 +19364,18 @@ class Xnor(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('xnor', machInst)
+        super().__init__("xnor", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19085,18 +19410,18 @@ class Srl(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('srl', machInst)
+        super().__init__("srl", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19105,8 +19430,11 @@ class Srl(Instruction):
 
         # Execute
 
-        Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF) >>
-                    rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), xc.isa.rv_type), 64)
+        Rd = sext(
+            (Rs1 & 0xFFFFFFFFFFFFFFFF)
+            >> rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), xc.isa.rv_type),
+            64,
+        )
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -19120,8 +19448,13 @@ class Srl(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF) >>
-                    rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), self.machInst.rv_type), 64)
+        Rd = sext(
+            (Rs1 & 0xFFFFFFFFFFFFFFFF)
+            >> rvSelect(
+                bits(Rs2, 4, 0), bits(Rs2, 5, 0), self.machInst.rv_type
+            ),
+            64,
+        )
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)
@@ -19133,18 +19466,18 @@ class Divu(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntDivOp'
+    opClass = "IntDivOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('divu', machInst)
+        super().__init__("divu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19185,18 +19518,18 @@ class Czero_eqz(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('czero_eqz', machInst)
+        super().__init__("czero_eqz", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19231,18 +19564,18 @@ class Sra(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sra', machInst)
+        super().__init__("sra", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19251,7 +19584,9 @@ class Sra(Instruction):
 
         # Execute
 
-        Rd = rvSext(Rs1) >> rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), xc.isa.rv_type)
+        Rd = rvSext(Rs1) >> rvSelect(
+            bits(Rs2, 4, 0), bits(Rs2, 5, 0), xc.isa.rv_type
+        )
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -19265,7 +19600,9 @@ class Sra(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = rvSext(Rs1) >> rvSelect(bits(Rs2, 4, 0), bits(Rs2, 5, 0), self.machInst.rv_type)
+        Rd = rvSext(Rs1) >> rvSelect(
+            bits(Rs2, 4, 0), bits(Rs2, 5, 0), self.machInst.rv_type
+        )
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)
@@ -19277,18 +19614,18 @@ class Minu(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('minu', machInst)
+        super().__init__("minu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19323,18 +19660,18 @@ class Bext(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('bext', machInst)
+        super().__init__("bext", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19343,7 +19680,7 @@ class Bext(Instruction):
 
         # Execute
 
-        Rs2 &= (rvSelect(32, 64, xc.isa.rv_type) - 1)
+        Rs2 &= rvSelect(32, 64, xc.isa.rv_type) - 1
         # It doesn't need to sign ext because MSB is always 0
         Rd = (Rs1 >> Rs2) & 0x1
 
@@ -19359,7 +19696,7 @@ class Bext(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rs2 &= (rvSelect(32, 64, self.machInst.rv_type) - 1)
+        Rs2 &= rvSelect(32, 64, self.machInst.rv_type) - 1
         # It doesn't need to sign ext because MSB is always 0
         Rd = (Rs1 >> Rs2) & 0x1
 
@@ -19373,18 +19710,18 @@ class Ror(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('ror', machInst)
+        super().__init__("ror", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19395,8 +19732,10 @@ class Ror(Instruction):
 
         xlen = rvSelect(32, 64, xc.isa.rv_type)
         shamt = Rs2 & (xlen - 1)
-        Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF >> shamt)
-            | (Rs1 << ((xlen - shamt) & (xlen - 1))))
+        Rd = sext(
+            (Rs1 & 0xFFFFFFFFFFFFFFFF >> shamt)
+            | (Rs1 << ((xlen - shamt) & (xlen - 1)))
+        )
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -19412,8 +19751,10 @@ class Ror(Instruction):
 
         xlen = rvSelect(32, 64, self.machInst.rv_type)
         shamt = Rs2 & (xlen - 1)
-        Rd = sext((Rs1 & 0xFFFFFFFFFFFFFFFF >> shamt)
-            | (Rs1 << ((xlen - shamt) & (xlen - 1))))
+        Rd = sext(
+            (Rs1 & 0xFFFFFFFFFFFFFFFF >> shamt)
+            | (Rs1 << ((xlen - shamt) & (xlen - 1)))
+        )
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)
@@ -19425,18 +19766,18 @@ class Or(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('or', machInst)
+        super().__init__("or", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19471,18 +19812,18 @@ class Rem(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntDivOp'
+    opClass = "IntDivOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('rem', machInst)
+        super().__init__("rem", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19523,18 +19864,18 @@ class Max(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('max', machInst)
+        super().__init__("max", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19569,18 +19910,18 @@ class Sh3add(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sh3add', machInst)
+        super().__init__("sh3add", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19615,18 +19956,18 @@ class Orn(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('orn', machInst)
+        super().__init__("orn", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19661,18 +20002,18 @@ class And(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('and', machInst)
+        super().__init__("and", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19707,18 +20048,18 @@ class Remu(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntDivOp'
+    opClass = "IntDivOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('remu', machInst)
+        super().__init__("remu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19759,18 +20100,18 @@ class Packh(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('packh', machInst)
+        super().__init__("packh", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19807,18 +20148,18 @@ class Maxu(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('maxu', machInst)
+        super().__init__("maxu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19853,18 +20194,18 @@ class Czero_nez(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('czero_nez', machInst)
+        super().__init__("czero_nez", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19899,18 +20240,18 @@ class Andn(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('andn', machInst)
+        super().__init__("andn", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -19945,20 +20286,20 @@ class Lui(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['RD']
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LUI_AUIPC'
+    category = "LUI_AUIPC"
 
     def __init__(self, machInst):
-        super().__init__('lui', machInst)
+        super().__init__("lui", machInst)
         imm = 0
-        imm = IMM20(self.machInst);
+        imm = IMM20(self.machInst)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -19967,7 +20308,7 @@ class Lui(Instruction):
 
         # Execute
 
-        Rd = (sext(imm, 20) << 12)
+        Rd = sext(imm, 20) << 12
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -19980,7 +20321,7 @@ class Lui(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = (sext(imm, 20) << 12)
+        Rd = sext(imm, 20) << 12
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)
@@ -19992,18 +20333,18 @@ class Addw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('addw', machInst)
+        super().__init__("addw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -20038,18 +20379,18 @@ class Mulw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntMultOp'
+    opClass = "IntMultOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('mulw', machInst)
+        super().__init__("mulw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -20058,7 +20399,7 @@ class Mulw(Instruction):
 
         # Execute
 
-        Rd = (Rs1*Rs2)
+        Rd = Rs1 * Rs2
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -20072,7 +20413,7 @@ class Mulw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = (Rs1*Rs2)
+        Rd = Rs1 * Rs2
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)
@@ -20084,18 +20425,18 @@ class Add_uw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('add_uw', machInst)
+        super().__init__("add_uw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -20130,18 +20471,18 @@ class Subw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('subw', machInst)
+        super().__init__("subw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -20176,18 +20517,18 @@ class Sllw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sllw', machInst)
+        super().__init__("sllw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -20222,18 +20563,18 @@ class Rolw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('rolw', machInst)
+        super().__init__("rolw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -20243,8 +20584,7 @@ class Rolw(Instruction):
         # Execute
 
         shamt = Rs2 & (32 - 1)
-        Rd = ((Rs1 << shamt)
-            | (Rs1 >> ((32 - shamt) & (32 - 1))))
+        Rd = (Rs1 << shamt) | (Rs1 >> ((32 - shamt) & (32 - 1)))
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -20259,8 +20599,7 @@ class Rolw(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         shamt = Rs2 & (32 - 1)
-        Rd = ((Rs1 << shamt)
-            | (Rs1 >> ((32 - shamt) & (32 - 1))))
+        Rd = (Rs1 << shamt) | (Rs1 >> ((32 - shamt) & (32 - 1)))
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)
@@ -20272,18 +20611,18 @@ class Sh1add_uw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sh1add_uw', machInst)
+        super().__init__("sh1add_uw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -20318,18 +20657,18 @@ class Divw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntDivOp'
+    opClass = "IntDivOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('divw', machInst)
+        super().__init__("divw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -20364,18 +20703,18 @@ class Packw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('packw', machInst)
+        super().__init__("packw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -20410,18 +20749,18 @@ class Sh2add_uw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sh2add_uw', machInst)
+        super().__init__("sh2add_uw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -20456,18 +20795,18 @@ class Srlw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('srlw', machInst)
+        super().__init__("srlw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -20476,7 +20815,7 @@ class Srlw(Instruction):
 
         # Execute
 
-        Rd = (Rs1 >> bits(Rs2, 4, 0))
+        Rd = Rs1 >> bits(Rs2, 4, 0)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -20490,7 +20829,7 @@ class Srlw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = (Rs1 >> bits(Rs2, 4, 0))
+        Rd = Rs1 >> bits(Rs2, 4, 0)
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)
@@ -20502,18 +20841,18 @@ class Divuw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntDivOp'
+    opClass = "IntDivOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('divuw', machInst)
+        super().__init__("divuw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -20548,18 +20887,18 @@ class Sraw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sraw', machInst)
+        super().__init__("sraw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -20594,18 +20933,18 @@ class Rorw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('rorw', machInst)
+        super().__init__("rorw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -20615,8 +20954,7 @@ class Rorw(Instruction):
         # Execute
 
         shamt = Rs2 & (32 - 1)
-        Rd = ((Rs1 >> shamt)
-            | (Rs1 << ((32 - shamt) & (32 - 1))))
+        Rd = (Rs1 >> shamt) | (Rs1 << ((32 - shamt) & (32 - 1)))
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -20631,8 +20969,7 @@ class Rorw(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         shamt = Rs2 & (32 - 1)
-        Rd = ((Rs1 >> shamt)
-            | (Rs1 << ((32 - shamt) & (32 - 1))))
+        Rd = (Rs1 >> shamt) | (Rs1 << ((32 - shamt) & (32 - 1)))
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)
@@ -20644,18 +20981,18 @@ class Remw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntDivOp'
+    opClass = "IntDivOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('remw', machInst)
+        super().__init__("remw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -20690,18 +21027,18 @@ class Sh3add_uw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('sh3add_uw', machInst)
+        super().__init__("sh3add_uw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -20736,18 +21073,18 @@ class Remuw(Instruction):
     # Instruction flags
     IsInteger = True
     # Operation class
-    opClass = 'IntDivOp'
+    opClass = "IntDivOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('remuw', machInst)
+        super().__init__("remuw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -20782,18 +21119,18 @@ class Fmadd_s(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatMultAccOp'
+    opClass = "FloatMultAccOp"
     # Register operand counts
     numSrcRegs = 3
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2', 'FS3']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2", "FS3"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_FMA'
+    category = "FPU_FMA"
 
     def __init__(self, machInst):
-        super().__init__('fmadd_s', machInst)
+        super().__init__("fmadd_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -20811,7 +21148,6 @@ class Fmadd_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -20844,18 +21180,18 @@ class Fmadd_d(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatMultAccOp'
+    opClass = "FloatMultAccOp"
     # Register operand counts
     numSrcRegs = 3
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2', 'FS3']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2", "FS3"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_FMA'
+    category = "FPU_FMA"
 
     def __init__(self, machInst):
-        super().__init__('fmadd_d', machInst)
+        super().__init__("fmadd_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -20873,7 +21209,6 @@ class Fmadd_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -20906,18 +21241,18 @@ class Fmadd_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatMultAccOp'
+    opClass = "FloatMultAccOp"
     # Register operand counts
     numSrcRegs = 3
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2', 'FS3']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2", "FS3"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_FMA'
+    category = "FPU_FMA"
 
     def __init__(self, machInst):
-        super().__init__('fmadd_h', machInst)
+        super().__init__("fmadd_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -20935,7 +21270,6 @@ class Fmadd_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -20968,18 +21302,18 @@ class Fmsub_s(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatMultAccOp'
+    opClass = "FloatMultAccOp"
     # Register operand counts
     numSrcRegs = 3
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2', 'FS3']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2", "FS3"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_FMA'
+    category = "FPU_FMA"
 
     def __init__(self, machInst):
-        super().__init__('fmsub_s', machInst)
+        super().__init__("fmsub_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -20997,7 +21331,6 @@ class Fmsub_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -21030,18 +21363,18 @@ class Fmsub_d(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatMultAccOp'
+    opClass = "FloatMultAccOp"
     # Register operand counts
     numSrcRegs = 3
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2', 'FS3']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2", "FS3"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_FMA'
+    category = "FPU_FMA"
 
     def __init__(self, machInst):
-        super().__init__('fmsub_d', machInst)
+        super().__init__("fmsub_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -21059,7 +21392,6 @@ class Fmsub_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -21092,18 +21424,18 @@ class Fmsub_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatMultAccOp'
+    opClass = "FloatMultAccOp"
     # Register operand counts
     numSrcRegs = 3
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2', 'FS3']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2", "FS3"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_FMA'
+    category = "FPU_FMA"
 
     def __init__(self, machInst):
-        super().__init__('fmsub_h', machInst)
+        super().__init__("fmsub_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -21121,7 +21453,6 @@ class Fmsub_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -21154,18 +21485,18 @@ class Fnmsub_s(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatMultAccOp'
+    opClass = "FloatMultAccOp"
     # Register operand counts
     numSrcRegs = 3
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2', 'FS3']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2", "FS3"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_FMA'
+    category = "FPU_FMA"
 
     def __init__(self, machInst):
-        super().__init__('fnmsub_s', machInst)
+        super().__init__("fnmsub_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -21183,7 +21514,6 @@ class Fnmsub_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -21216,18 +21546,18 @@ class Fnmsub_d(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatMultAccOp'
+    opClass = "FloatMultAccOp"
     # Register operand counts
     numSrcRegs = 3
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2', 'FS3']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2", "FS3"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_FMA'
+    category = "FPU_FMA"
 
     def __init__(self, machInst):
-        super().__init__('fnmsub_d', machInst)
+        super().__init__("fnmsub_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -21245,7 +21575,6 @@ class Fnmsub_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -21278,18 +21607,18 @@ class Fnmsub_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatMultAccOp'
+    opClass = "FloatMultAccOp"
     # Register operand counts
     numSrcRegs = 3
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2', 'FS3']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2", "FS3"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_FMA'
+    category = "FPU_FMA"
 
     def __init__(self, machInst):
-        super().__init__('fnmsub_h', machInst)
+        super().__init__("fnmsub_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -21307,7 +21636,6 @@ class Fnmsub_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -21340,18 +21668,18 @@ class Fnmadd_s(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatMultAccOp'
+    opClass = "FloatMultAccOp"
     # Register operand counts
     numSrcRegs = 3
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2', 'FS3']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2", "FS3"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_FMA'
+    category = "FPU_FMA"
 
     def __init__(self, machInst):
-        super().__init__('fnmadd_s', machInst)
+        super().__init__("fnmadd_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -21369,7 +21697,6 @@ class Fnmadd_s(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -21402,18 +21729,18 @@ class Fnmadd_d(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatMultAccOp'
+    opClass = "FloatMultAccOp"
     # Register operand counts
     numSrcRegs = 3
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2', 'FS3']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2", "FS3"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_FMA'
+    category = "FPU_FMA"
 
     def __init__(self, machInst):
-        super().__init__('fnmadd_d', machInst)
+        super().__init__("fnmadd_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -21431,7 +21758,6 @@ class Fnmadd_d(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -21464,18 +21790,18 @@ class Fnmadd_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatMultAccOp'
+    opClass = "FloatMultAccOp"
     # Register operand counts
     numSrcRegs = 3
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2', 'FS3']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2", "FS3"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_FMA'
+    category = "FPU_FMA"
 
     def __init__(self, machInst):
-        super().__init__('fnmadd_h', machInst)
+        super().__init__("fnmadd_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -21493,7 +21819,6 @@ class Fnmadd_h(Instruction):
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
         Fs3_bits = xc.get_float_reg(FS3(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -21526,18 +21851,18 @@ class Fadd_s(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fadd_s', machInst)
+        super().__init__("fadd_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -21553,7 +21878,6 @@ class Fadd_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -21583,18 +21907,18 @@ class Fadd_d(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fadd_d', machInst)
+        super().__init__("fadd_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -21610,7 +21934,6 @@ class Fadd_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -21640,18 +21963,18 @@ class Fadd_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fadd_h', machInst)
+        super().__init__("fadd_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -21667,7 +21990,6 @@ class Fadd_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -21697,18 +22019,18 @@ class Fsub_s(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fsub_s', machInst)
+        super().__init__("fsub_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -21724,7 +22046,6 @@ class Fsub_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -21754,18 +22075,18 @@ class Fsub_d(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fsub_d', machInst)
+        super().__init__("fsub_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -21781,7 +22102,6 @@ class Fsub_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -21811,18 +22131,18 @@ class Fsub_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fsub_h', machInst)
+        super().__init__("fsub_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -21838,7 +22158,6 @@ class Fsub_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -21868,18 +22187,18 @@ class Fmul_s(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatMultOp'
+    opClass = "FloatMultOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fmul_s', machInst)
+        super().__init__("fmul_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -21895,7 +22214,6 @@ class Fmul_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -21925,18 +22243,18 @@ class Fmul_d(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatMultOp'
+    opClass = "FloatMultOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fmul_d', machInst)
+        super().__init__("fmul_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -21952,7 +22270,6 @@ class Fmul_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -21982,18 +22299,18 @@ class Fmul_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatMultOp'
+    opClass = "FloatMultOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fmul_h', machInst)
+        super().__init__("fmul_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -22009,7 +22326,6 @@ class Fmul_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -22039,18 +22355,18 @@ class Fdiv_s(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatDivOp'
+    opClass = "FloatDivOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fdiv_s', machInst)
+        super().__init__("fdiv_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -22066,7 +22382,6 @@ class Fdiv_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -22096,18 +22411,18 @@ class Fdiv_d(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatDivOp'
+    opClass = "FloatDivOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fdiv_d', machInst)
+        super().__init__("fdiv_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -22123,7 +22438,6 @@ class Fdiv_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -22153,18 +22467,18 @@ class Fdiv_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatDivOp'
+    opClass = "FloatDivOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fdiv_h', machInst)
+        super().__init__("fdiv_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -22180,7 +22494,6 @@ class Fdiv_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -22210,7 +22523,7 @@ class Fsgnj_s(Instruction):
     # Instruction flags
     pass  # No flags
     # Operation class
-    opClass = 'FloatMiscOp'
+    opClass = "FloatMiscOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -22218,10 +22531,10 @@ class Fsgnj_s(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fsgnj_s', machInst)
+        super().__init__("fsgnj_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -22232,7 +22545,6 @@ class Fsgnj_s(Instruction):
         # Declare operands
 
         # Read source operands
-
 
         fs1 = xc.get_float_reg(FS1(self.machInst))
         fs2 = xc.get_float_reg(FS2(self.machInst))
@@ -22261,7 +22573,7 @@ class Fsgnjn_s(Instruction):
     # Instruction flags
     pass  # No flags
     # Operation class
-    opClass = 'FloatMiscOp'
+    opClass = "FloatMiscOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -22269,10 +22581,10 @@ class Fsgnjn_s(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fsgnjn_s', machInst)
+        super().__init__("fsgnjn_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -22283,7 +22595,6 @@ class Fsgnjn_s(Instruction):
         # Declare operands
 
         # Read source operands
-
 
         fs1 = xc.get_float_reg(FS1(self.machInst))
         fs2 = xc.get_float_reg(FS2(self.machInst))
@@ -22312,7 +22623,7 @@ class Fsgnjx_s(Instruction):
     # Instruction flags
     pass  # No flags
     # Operation class
-    opClass = 'FloatMiscOp'
+    opClass = "FloatMiscOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -22320,10 +22631,10 @@ class Fsgnjx_s(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fsgnjx_s', machInst)
+        super().__init__("fsgnjx_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -22334,7 +22645,6 @@ class Fsgnjx_s(Instruction):
         # Declare operands
 
         # Read source operands
-
 
         fs1 = xc.get_float_reg(FS1(self.machInst))
         fs2 = xc.get_float_reg(FS2(self.machInst))
@@ -22363,7 +22673,7 @@ class Fsgnj_d(Instruction):
     # Instruction flags
     pass  # No flags
     # Operation class
-    opClass = 'FloatMiscOp'
+    opClass = "FloatMiscOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -22371,10 +22681,10 @@ class Fsgnj_d(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fsgnj_d', machInst)
+        super().__init__("fsgnj_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -22386,10 +22696,12 @@ class Fsgnj_d(Instruction):
 
         # Read source operands
 
-
         fs1 = xc.get_float_reg(FS1(self.machInst))
         fs2 = xc.get_float_reg(FS2(self.machInst))
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | (fs2 & 0x7FFFFFFFFFFFFFFF))
+        xc.set_float_reg(
+            FD(self.machInst),
+            (fs1 & 0x8000000000000000) | (fs2 & 0x7FFFFFFFFFFFFFFF),
+        )
 
         # Write destination operands
 
@@ -22402,7 +22714,10 @@ class Fsgnj_d(Instruction):
 
         fs1 = xc.get_float_reg(FS1(self.machInst))
         fs2 = xc.get_float_reg(FS2(self.machInst))
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | (fs2 & 0x7FFFFFFFFFFFFFFF))
+        xc.set_float_reg(
+            FD(self.machInst),
+            (fs1 & 0x8000000000000000) | (fs2 & 0x7FFFFFFFFFFFFFFF),
+        )
 
         # Construct and return result dataclass
         return IntAluRRResult()
@@ -22412,7 +22727,7 @@ class Fsgnjn_d(Instruction):
     # Instruction flags
     pass  # No flags
     # Operation class
-    opClass = 'FloatMiscOp'
+    opClass = "FloatMiscOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -22420,10 +22735,10 @@ class Fsgnjn_d(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fsgnjn_d', machInst)
+        super().__init__("fsgnjn_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -22435,10 +22750,12 @@ class Fsgnjn_d(Instruction):
 
         # Read source operands
 
-
         fs1 = xc.get_float_reg(FS1(self.machInst))
         fs2 = xc.get_float_reg(FS2(self.machInst))
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | ((~fs2) & 0x7FFFFFFFFFFFFFFF))
+        xc.set_float_reg(
+            FD(self.machInst),
+            (fs1 & 0x8000000000000000) | ((~fs2) & 0x7FFFFFFFFFFFFFFF),
+        )
 
         # Write destination operands
 
@@ -22451,7 +22768,10 @@ class Fsgnjn_d(Instruction):
 
         fs1 = xc.get_float_reg(FS1(self.machInst))
         fs2 = xc.get_float_reg(FS2(self.machInst))
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | ((~fs2) & 0x7FFFFFFFFFFFFFFF))
+        xc.set_float_reg(
+            FD(self.machInst),
+            (fs1 & 0x8000000000000000) | ((~fs2) & 0x7FFFFFFFFFFFFFFF),
+        )
 
         # Construct and return result dataclass
         return IntAluRRResult()
@@ -22461,7 +22781,7 @@ class Fsgnjx_d(Instruction):
     # Instruction flags
     pass  # No flags
     # Operation class
-    opClass = 'FloatMiscOp'
+    opClass = "FloatMiscOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -22469,10 +22789,10 @@ class Fsgnjx_d(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'INT_ALU_RR'
+    category = "INT_ALU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fsgnjx_d', machInst)
+        super().__init__("fsgnjx_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -22484,10 +22804,12 @@ class Fsgnjx_d(Instruction):
 
         # Read source operands
 
-
         fs1 = xc.get_float_reg(FS1(self.machInst))
         fs2 = xc.get_float_reg(FS2(self.machInst))
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | ((fs1 ^ fs2) & 0x7FFFFFFFFFFFFFFF))
+        xc.set_float_reg(
+            FD(self.machInst),
+            (fs1 & 0x8000000000000000) | ((fs1 ^ fs2) & 0x7FFFFFFFFFFFFFFF),
+        )
 
         # Write destination operands
 
@@ -22500,7 +22822,10 @@ class Fsgnjx_d(Instruction):
 
         fs1 = xc.get_float_reg(FS1(self.machInst))
         fs2 = xc.get_float_reg(FS2(self.machInst))
-        xc.set_float_reg(FD(self.machInst), (fs1 & 0x8000000000000000) | ((fs1 ^ fs2) & 0x7FFFFFFFFFFFFFFF))
+        xc.set_float_reg(
+            FD(self.machInst),
+            (fs1 & 0x8000000000000000) | ((fs1 ^ fs2) & 0x7FFFFFFFFFFFFFFF),
+        )
 
         # Construct and return result dataclass
         return IntAluRRResult()
@@ -22510,18 +22835,18 @@ class Fsgnj_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatMiscOp'
+    opClass = "FloatMiscOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fsgnj_h', machInst)
+        super().__init__("fsgnj_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -22537,7 +22862,6 @@ class Fsgnj_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = Fs1_bits & 0xFFFF
         fs2 = Fs2_bits & 0xFFFF
@@ -22569,18 +22893,18 @@ class Fsgnjn_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatMiscOp'
+    opClass = "FloatMiscOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fsgnjn_h', machInst)
+        super().__init__("fsgnjn_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -22596,7 +22920,6 @@ class Fsgnjn_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = Fs1_bits & 0xFFFF
         fs2 = Fs2_bits & 0xFFFF
@@ -22628,18 +22951,18 @@ class Fsgnjx_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatMiscOp'
+    opClass = "FloatMiscOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fsgnjx_h', machInst)
+        super().__init__("fsgnjx_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -22655,7 +22978,6 @@ class Fsgnjx_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = Fs1_bits & 0xFFFF
         fs2 = Fs2_bits & 0xFFFF
@@ -22687,18 +23009,18 @@ class Fmin_s(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fmin_s', machInst)
+        super().__init__("fmin_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -22714,7 +23036,6 @@ class Fmin_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -22744,18 +23065,18 @@ class Fmax_s(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fmax_s', machInst)
+        super().__init__("fmax_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -22771,7 +23092,6 @@ class Fmax_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -22801,18 +23121,18 @@ class Fminm_s(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fminm_s', machInst)
+        super().__init__("fminm_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -22828,7 +23148,6 @@ class Fminm_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -22864,18 +23183,18 @@ class Fmaxm_s(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fmaxm_s', machInst)
+        super().__init__("fmaxm_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -22891,7 +23210,6 @@ class Fmaxm_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -22927,18 +23245,18 @@ class Fmin_d(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fmin_d', machInst)
+        super().__init__("fmin_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -22954,7 +23272,6 @@ class Fmin_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -22984,18 +23301,18 @@ class Fmax_d(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fmax_d', machInst)
+        super().__init__("fmax_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -23011,7 +23328,6 @@ class Fmax_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -23041,18 +23357,18 @@ class Fminm_d(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fminm_d', machInst)
+        super().__init__("fminm_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -23068,7 +23384,6 @@ class Fminm_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -23104,18 +23419,18 @@ class Fmaxm_d(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fmaxm_d', machInst)
+        super().__init__("fmaxm_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -23131,7 +23446,6 @@ class Fmaxm_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -23167,18 +23481,18 @@ class Fmin_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fmin_h', machInst)
+        super().__init__("fmin_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -23194,7 +23508,6 @@ class Fmin_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -23224,18 +23537,18 @@ class Fmax_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fmax_h', machInst)
+        super().__init__("fmax_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -23251,7 +23564,6 @@ class Fmax_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -23281,18 +23593,18 @@ class Fminm_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fminm_h', machInst)
+        super().__init__("fminm_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -23308,7 +23620,6 @@ class Fminm_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -23344,18 +23655,18 @@ class Fmaxm_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fmaxm_h', machInst)
+        super().__init__("fmaxm_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -23371,7 +23682,6 @@ class Fmaxm_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -23407,18 +23717,18 @@ class Fcvt_s_d(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_s_d', machInst)
+        super().__init__("fcvt_s_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -23432,7 +23742,6 @@ class Fcvt_s_d(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         Fd_bits = float32_to_bits(float(fs1))
@@ -23459,18 +23768,18 @@ class Fcvt_s_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_s_h', machInst)
+        super().__init__("fcvt_s_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -23484,7 +23793,6 @@ class Fcvt_s_h(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         Fd_bits = float32_to_bits(float(fs1))
@@ -23511,18 +23819,18 @@ class Fround_s(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fround_s', machInst)
+        super().__init__("fround_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -23537,8 +23845,8 @@ class Fround_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
-
         import math
+
         fs1 = bits_to_float32(Fs1_bits)
         if fs1 != fs1:
             Fd_bits = Fs1_bits
@@ -23559,6 +23867,7 @@ class Fround_s(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         import math
+
         fs1 = bits_to_float32(Fs1_bits)
         if fs1 != fs1:
             Fd_bits = Fs1_bits
@@ -23575,18 +23884,18 @@ class Froundnx_s(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('froundnx_s', machInst)
+        super().__init__("froundnx_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -23601,8 +23910,8 @@ class Froundnx_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
-
         import math
+
         fs1 = bits_to_float32(Fs1_bits)
         if fs1 != fs1:
             Fd_bits = Fs1_bits
@@ -23623,6 +23932,7 @@ class Froundnx_s(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         import math
+
         fs1 = bits_to_float32(Fs1_bits)
         if fs1 != fs1:
             Fd_bits = Fs1_bits
@@ -23639,18 +23949,18 @@ class Fcvt_d_s(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_d_s', machInst)
+        super().__init__("fcvt_d_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -23664,7 +23974,6 @@ class Fcvt_d_s(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         Fd_bits = float64_to_bits(float(fs1))
@@ -23691,18 +24000,18 @@ class Fcvt_d_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_d_h', machInst)
+        super().__init__("fcvt_d_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -23716,7 +24025,6 @@ class Fcvt_d_h(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         Fd_bits = float64_to_bits(float(fs1))
@@ -23743,18 +24051,18 @@ class Fround_d(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fround_d', machInst)
+        super().__init__("fround_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -23769,8 +24077,8 @@ class Fround_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
-
         import math
+
         fs1 = bits_to_float64(Fs1_bits)
         if fs1 != fs1:
             Fd_bits = Fs1_bits
@@ -23791,6 +24099,7 @@ class Fround_d(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         import math
+
         fs1 = bits_to_float64(Fs1_bits)
         if fs1 != fs1:
             Fd_bits = Fs1_bits
@@ -23807,18 +24116,18 @@ class Froundnx_d(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('froundnx_d', machInst)
+        super().__init__("froundnx_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -23833,8 +24142,8 @@ class Froundnx_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
-
         import math
+
         fs1 = bits_to_float64(Fs1_bits)
         if fs1 != fs1:
             Fd_bits = Fs1_bits
@@ -23855,6 +24164,7 @@ class Froundnx_d(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         import math
+
         fs1 = bits_to_float64(Fs1_bits)
         if fs1 != fs1:
             Fd_bits = Fs1_bits
@@ -23871,18 +24181,18 @@ class Fcvt_h_s(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_h_s', machInst)
+        super().__init__("fcvt_h_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -23896,7 +24206,6 @@ class Fcvt_h_s(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         Fd_bits = float16_to_bits(fs1)
@@ -23923,18 +24232,18 @@ class Fcvt_h_d(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_h_d', machInst)
+        super().__init__("fcvt_h_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -23948,7 +24257,6 @@ class Fcvt_h_d(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         Fd_bits = float16_to_bits(fs1)
@@ -23975,18 +24283,18 @@ class Fround_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fround_h', machInst)
+        super().__init__("fround_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -24001,8 +24309,8 @@ class Fround_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
-
         import math
+
         fs1 = bits_to_float16(Fs1_bits)
         if fs1 != fs1:
             Fd_bits = Fs1_bits & 0xFFFF
@@ -24023,6 +24331,7 @@ class Fround_h(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         import math
+
         fs1 = bits_to_float16(Fs1_bits)
         if fs1 != fs1:
             Fd_bits = Fs1_bits & 0xFFFF
@@ -24039,18 +24348,18 @@ class Froundnx_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('froundnx_h', machInst)
+        super().__init__("froundnx_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -24065,8 +24374,8 @@ class Froundnx_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
-
         import math
+
         fs1 = bits_to_float16(Fs1_bits)
         if fs1 != fs1:
             Fd_bits = Fs1_bits & 0xFFFF
@@ -24087,6 +24396,7 @@ class Froundnx_h(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         import math
+
         fs1 = bits_to_float16(Fs1_bits)
         if fs1 != fs1:
             Fd_bits = Fs1_bits & 0xFFFF
@@ -24103,18 +24413,18 @@ class Fsqrt_s(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatSqrtOp'
+    opClass = "FloatSqrtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fsqrt_s', machInst)
+        super().__init__("fsqrt_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -24129,8 +24439,8 @@ class Fsqrt_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
-
         import math
+
         fs1 = bits_to_float32(Fs1_bits)
         Fd_bits = float32_to_bits(math.sqrt(fs1))
 
@@ -24146,6 +24456,7 @@ class Fsqrt_s(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         import math
+
         fs1 = bits_to_float32(Fs1_bits)
         Fd_bits = float32_to_bits(math.sqrt(fs1))
 
@@ -24157,18 +24468,18 @@ class Fsqrt_d(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatSqrtOp'
+    opClass = "FloatSqrtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fsqrt_d', machInst)
+        super().__init__("fsqrt_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -24183,8 +24494,8 @@ class Fsqrt_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
-
         import math
+
         fs1 = bits_to_float64(Fs1_bits)
         Fd_bits = float64_to_bits(math.sqrt(fs1))
 
@@ -24200,6 +24511,7 @@ class Fsqrt_d(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         import math
+
         fs1 = bits_to_float64(Fs1_bits)
         Fd_bits = float64_to_bits(math.sqrt(fs1))
 
@@ -24211,18 +24523,18 @@ class Fsqrt_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatSqrtOp'
+    opClass = "FloatSqrtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fsqrt_h', machInst)
+        super().__init__("fsqrt_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -24237,8 +24549,8 @@ class Fsqrt_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
 
-
         import math
+
         fs1 = bits_to_float16(Fs1_bits)
         Fd_bits = float16_to_bits(math.sqrt(fs1))
 
@@ -24254,6 +24566,7 @@ class Fsqrt_h(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         import math
+
         fs1 = bits_to_float16(Fs1_bits)
         Fd_bits = float16_to_bits(math.sqrt(fs1))
 
@@ -24266,18 +24579,18 @@ class Fle_s(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fle_s', machInst)
+        super().__init__("fle_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -24293,7 +24606,6 @@ class Fle_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -24330,18 +24642,18 @@ class Flt_s(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('flt_s', machInst)
+        super().__init__("flt_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -24357,7 +24669,6 @@ class Flt_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -24394,18 +24705,18 @@ class Feq_s(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('feq_s', machInst)
+        super().__init__("feq_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -24421,7 +24732,6 @@ class Feq_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -24458,18 +24768,18 @@ class Fleq_s(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fleq_s', machInst)
+        super().__init__("fleq_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -24485,7 +24795,6 @@ class Fleq_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -24522,18 +24831,18 @@ class Fltq_s(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fltq_s', machInst)
+        super().__init__("fltq_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -24549,7 +24858,6 @@ class Fltq_s(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         fs2 = bits_to_float32(Fs2_bits)
@@ -24586,18 +24894,18 @@ class Fle_d(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fle_d', machInst)
+        super().__init__("fle_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -24613,7 +24921,6 @@ class Fle_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -24650,18 +24957,18 @@ class Flt_d(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('flt_d', machInst)
+        super().__init__("flt_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -24677,7 +24984,6 @@ class Flt_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -24714,18 +25020,18 @@ class Feq_d(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('feq_d', machInst)
+        super().__init__("feq_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -24741,7 +25047,6 @@ class Feq_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -24778,18 +25083,18 @@ class Fleq_d(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fleq_d', machInst)
+        super().__init__("fleq_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -24805,7 +25110,6 @@ class Fleq_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -24842,18 +25146,18 @@ class Fltq_d(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fltq_d', machInst)
+        super().__init__("fltq_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -24869,7 +25173,6 @@ class Fltq_d(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         fs2 = bits_to_float64(Fs2_bits)
@@ -24906,18 +25209,18 @@ class Fle_h(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fle_h', machInst)
+        super().__init__("fle_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -24933,7 +25236,6 @@ class Fle_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -24970,18 +25272,18 @@ class Flt_h(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('flt_h', machInst)
+        super().__init__("flt_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -24997,7 +25299,6 @@ class Flt_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -25034,18 +25335,18 @@ class Feq_h(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('feq_h', machInst)
+        super().__init__("feq_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -25061,7 +25362,6 @@ class Feq_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -25098,18 +25398,18 @@ class Fleq_h(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fleq_h', machInst)
+        super().__init__("fleq_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -25125,7 +25425,6 @@ class Fleq_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -25162,18 +25461,18 @@ class Fltq_h(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCmpOp'
+    opClass = "FloatCmpOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1', 'FS2']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1", "FS2"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fltq_h', machInst)
+        super().__init__("fltq_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -25189,7 +25488,6 @@ class Fltq_h(Instruction):
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
         Fs2_bits = xc.get_float_reg(FS2(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         fs2 = bits_to_float16(Fs2_bits)
@@ -25226,18 +25524,18 @@ class Fmvp_d_x(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["RS1", "RS2"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fmvp_d_x', machInst)
+        super().__init__("fmvp_d_x", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -25253,7 +25551,6 @@ class Fmvp_d_x(Instruction):
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
         Rs2 = xc.get_int_reg(RS2(self.machInst))
-
 
         Fd_bits = ((Rs2 & 0xFFFFFFFF) << 32) | (Rs1 & 0xFFFFFFFF)
 
@@ -25280,18 +25577,18 @@ class Fcvt_w_s(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_w_s', machInst)
+        super().__init__("fcvt_w_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -25305,7 +25602,6 @@ class Fcvt_w_s(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         if fs1 != fs1:
@@ -25355,18 +25651,18 @@ class Fcvt_wu_s(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_wu_s', machInst)
+        super().__init__("fcvt_wu_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -25380,7 +25676,6 @@ class Fcvt_wu_s(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         if fs1 != fs1:
@@ -25422,18 +25717,18 @@ class Fcvt_l_s(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_l_s', machInst)
+        super().__init__("fcvt_l_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -25447,7 +25742,6 @@ class Fcvt_l_s(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         if fs1 != fs1:
@@ -25489,18 +25783,18 @@ class Fcvt_lu_s(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_lu_s', machInst)
+        super().__init__("fcvt_lu_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -25514,7 +25808,6 @@ class Fcvt_lu_s(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         if fs1 != fs1:
@@ -25556,18 +25849,18 @@ class Fcvt_w_d(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_w_d', machInst)
+        super().__init__("fcvt_w_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -25581,7 +25874,6 @@ class Fcvt_w_d(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         if fs1 != fs1:
@@ -25623,18 +25915,18 @@ class Fcvt_wu_d(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_wu_d', machInst)
+        super().__init__("fcvt_wu_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -25648,7 +25940,6 @@ class Fcvt_wu_d(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         if fs1 != fs1:
@@ -25690,18 +25981,18 @@ class Fcvt_l_d(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RD', 'FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RD", "FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RR'
+    category = "FPU_RR"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_l_d', machInst)
+        super().__init__("fcvt_l_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -25716,7 +26007,6 @@ class Fcvt_l_d(Instruction):
         # Read source operands
         Rd = xc.get_int_reg(RD(self.machInst))
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         if fs1 != fs1:
@@ -25761,18 +26051,18 @@ class Fcvt_lu_d(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_lu_d', machInst)
+        super().__init__("fcvt_lu_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -25786,7 +26076,6 @@ class Fcvt_lu_d(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         if fs1 != fs1:
@@ -25828,18 +26117,18 @@ class Fcvtmod_w_d(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvtmod_w_d', machInst)
+        super().__init__("fcvtmod_w_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -25853,7 +26142,6 @@ class Fcvtmod_w_d(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         if fs1 != fs1:
@@ -25895,18 +26183,18 @@ class Fcvt_w_h(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_w_h', machInst)
+        super().__init__("fcvt_w_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -25920,7 +26208,6 @@ class Fcvt_w_h(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         if fs1 != fs1:
@@ -25962,18 +26249,18 @@ class Fcvt_wu_h(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_wu_h', machInst)
+        super().__init__("fcvt_wu_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -25987,7 +26274,6 @@ class Fcvt_wu_h(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         if fs1 != fs1:
@@ -26029,18 +26315,18 @@ class Fcvt_l_h(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_l_h', machInst)
+        super().__init__("fcvt_l_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -26054,7 +26340,6 @@ class Fcvt_l_h(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         if fs1 != fs1:
@@ -26096,18 +26381,18 @@ class Fcvt_lu_h(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_lu_h', machInst)
+        super().__init__("fcvt_lu_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -26121,7 +26406,6 @@ class Fcvt_lu_h(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         if fs1 != fs1:
@@ -26163,18 +26447,18 @@ class Fcvt_s_w(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_s_w', machInst)
+        super().__init__("fcvt_s_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -26188,7 +26472,6 @@ class Fcvt_s_w(Instruction):
 
         # Read source operands
         Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
-
 
         Fd_bits = float32_to_bits(float(Rs1))
 
@@ -26214,18 +26497,18 @@ class Fcvt_s_wu(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_s_wu', machInst)
+        super().__init__("fcvt_s_wu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -26239,7 +26522,6 @@ class Fcvt_s_wu(Instruction):
 
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
-
 
         Fd_bits = float32_to_bits(float(Rs1 & 0xFFFFFFFF))
 
@@ -26265,18 +26547,18 @@ class Fcvt_s_l(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_s_l', machInst)
+        super().__init__("fcvt_s_l", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -26290,7 +26572,6 @@ class Fcvt_s_l(Instruction):
 
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
-
 
         Fd_bits = float32_to_bits(float(Rs1))
 
@@ -26316,18 +26597,18 @@ class Fcvt_s_lu(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_s_lu', machInst)
+        super().__init__("fcvt_s_lu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -26341,7 +26622,6 @@ class Fcvt_s_lu(Instruction):
 
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
-
 
         Fd_bits = float32_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
 
@@ -26367,18 +26647,18 @@ class Fcvt_d_w(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_d_w', machInst)
+        super().__init__("fcvt_d_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -26392,7 +26672,6 @@ class Fcvt_d_w(Instruction):
 
         # Read source operands
         Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
-
 
         Fd_bits = float64_to_bits(float(Rs1))
 
@@ -26418,18 +26697,18 @@ class Fcvt_d_wu(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_d_wu', machInst)
+        super().__init__("fcvt_d_wu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -26443,7 +26722,6 @@ class Fcvt_d_wu(Instruction):
 
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
-
 
         Fd_bits = float64_to_bits(float(Rs1 & 0xFFFFFFFF))
 
@@ -26469,18 +26747,18 @@ class Fcvt_d_l(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_d_l', machInst)
+        super().__init__("fcvt_d_l", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -26494,7 +26772,6 @@ class Fcvt_d_l(Instruction):
 
         # Read source operands
         Rs1 = signed_dword(xc.get_int_reg(RS1(self.machInst)))
-
 
         Fd_bits = float64_to_bits(float(Rs1))
 
@@ -26520,18 +26797,18 @@ class Fcvt_d_lu(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_d_lu', machInst)
+        super().__init__("fcvt_d_lu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -26545,7 +26822,6 @@ class Fcvt_d_lu(Instruction):
 
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
-
 
         Fd_bits = float64_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
 
@@ -26571,18 +26847,18 @@ class Fcvt_h_w(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_h_w', machInst)
+        super().__init__("fcvt_h_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -26596,7 +26872,6 @@ class Fcvt_h_w(Instruction):
 
         # Read source operands
         Rs1 = signed_word(xc.get_int_reg(RS1(self.machInst)))
-
 
         Fd_bits = float16_to_bits(float(Rs1))
 
@@ -26622,18 +26897,18 @@ class Fcvt_h_wu(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_h_wu', machInst)
+        super().__init__("fcvt_h_wu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -26647,7 +26922,6 @@ class Fcvt_h_wu(Instruction):
 
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
-
 
         Fd_bits = float16_to_bits(float(Rs1 & 0xFFFFFFFF))
 
@@ -26673,18 +26947,18 @@ class Fcvt_h_l(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_h_l', machInst)
+        super().__init__("fcvt_h_l", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -26698,7 +26972,6 @@ class Fcvt_h_l(Instruction):
 
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
-
 
         Fd_bits = float16_to_bits(float(Rs1))
 
@@ -26724,18 +26997,18 @@ class Fcvt_h_lu(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fcvt_h_lu', machInst)
+        super().__init__("fcvt_h_lu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -26749,7 +27022,6 @@ class Fcvt_h_lu(Instruction):
 
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
-
 
         Fd_bits = float16_to_bits(float(Rs1 & 0xFFFFFFFFFFFFFFFF))
 
@@ -26775,18 +27047,18 @@ class Fmv_x_w(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fmv_x_w', machInst)
+        super().__init__("fmv_x_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -26800,7 +27072,6 @@ class Fmv_x_w(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         result = Fs1_bits & 0xFFFFFFFF
         if (result & 0x80000000) != 0:
@@ -26832,18 +27103,18 @@ class Fclass_s(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatMiscOp'
+    opClass = "FloatMiscOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fclass_s', machInst)
+        super().__init__("fclass_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -26857,7 +27128,6 @@ class Fclass_s(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float32(Fs1_bits)
         b = Fs1_bits & 0xFFFFFFFF
@@ -26937,18 +27207,18 @@ class Fmv_x_d(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fmv_x_d', machInst)
+        super().__init__("fmv_x_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -26962,7 +27232,6 @@ class Fmv_x_d(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         Rd = Fs1_bits
 
@@ -26988,18 +27257,18 @@ class Fmvh_x_d(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fmvh_x_d', machInst)
+        super().__init__("fmvh_x_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -27013,7 +27282,6 @@ class Fmvh_x_d(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         Rd = sext(Fs1_bits >> 32, 32)
 
@@ -27039,18 +27307,18 @@ class Fclass_d(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatMiscOp'
+    opClass = "FloatMiscOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fclass_d', machInst)
+        super().__init__("fclass_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -27064,7 +27332,6 @@ class Fclass_d(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float64(Fs1_bits)
         b = Fs1_bits & 0xFFFFFFFFFFFFFFFF
@@ -27144,18 +27411,18 @@ class Fmv_x_h(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fmv_x_h', machInst)
+        super().__init__("fmv_x_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -27169,7 +27436,6 @@ class Fmv_x_h(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         result = Fs1_bits & 0xFFFF
         if result & 0x8000:
@@ -27201,18 +27467,18 @@ class Fclass_h(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatMiscOp'
+    opClass = "FloatMiscOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['FS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["FS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fclass_h', machInst)
+        super().__init__("fclass_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -27226,7 +27492,6 @@ class Fclass_h(Instruction):
 
         # Read source operands
         Fs1_bits = xc.get_float_reg(FS1(self.machInst))
-
 
         fs1 = bits_to_float16(Fs1_bits)
         b = Fs1_bits & 0xFFFF
@@ -27306,18 +27571,18 @@ class Fmv_w_x(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fmv_w_x', machInst)
+        super().__init__("fmv_w_x", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -27331,7 +27596,6 @@ class Fmv_w_x(Instruction):
 
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
-
 
         Fd_bits = Rs1 & 0xFFFFFFFF
 
@@ -27356,18 +27620,18 @@ class Fli_s(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['FD']
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fli_s', machInst)
+        super().__init__("fli_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -27380,28 +27644,27 @@ class Fli_s(Instruction):
 
         # Read source operands
 
-
         imm = [
-            0xbf800000,
+            0xBF800000,
             0x00800000,
             0x37800000,
             0x38000000,
-            0x3b800000,
-            0x3c000000,
-            0x3d800000,
-            0x3e000000,
-            0x3e800000,
-            0x3ea00000,
-            0x3ec00000,
-            0x3ee00000,
-            0x3f000000,
-            0x3f200000,
-            0x3f400000,
-            0x3f600000,
-            0x3f800000,
-            0x3fa00000,
-            0x3fc00000,
-            0x3fe00000,
+            0x3B800000,
+            0x3C000000,
+            0x3D800000,
+            0x3E000000,
+            0x3E800000,
+            0x3EA00000,
+            0x3EC00000,
+            0x3EE00000,
+            0x3F000000,
+            0x3F200000,
+            0x3F400000,
+            0x3F600000,
+            0x3F800000,
+            0x3FA00000,
+            0x3FC00000,
+            0x3FE00000,
             0x40000000,
             0x40200000,
             0x40400000,
@@ -27412,8 +27675,8 @@ class Fli_s(Instruction):
             0x43800000,
             0x47000000,
             0x47800000,
-            0x7f800000,
-            0x7FC00000
+            0x7F800000,
+            0x7FC00000,
         ]
         Fd_bits = imm[RS1(self.machInst)] & 0xFFFFFFFF
 
@@ -27428,26 +27691,26 @@ class Fli_s(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         imm = [
-            0xbf800000,
+            0xBF800000,
             0x00800000,
             0x37800000,
             0x38000000,
-            0x3b800000,
-            0x3c000000,
-            0x3d800000,
-            0x3e000000,
-            0x3e800000,
-            0x3ea00000,
-            0x3ec00000,
-            0x3ee00000,
-            0x3f000000,
-            0x3f200000,
-            0x3f400000,
-            0x3f600000,
-            0x3f800000,
-            0x3fa00000,
-            0x3fc00000,
-            0x3fe00000,
+            0x3B800000,
+            0x3C000000,
+            0x3D800000,
+            0x3E000000,
+            0x3E800000,
+            0x3EA00000,
+            0x3EC00000,
+            0x3EE00000,
+            0x3F000000,
+            0x3F200000,
+            0x3F400000,
+            0x3F600000,
+            0x3F800000,
+            0x3FA00000,
+            0x3FC00000,
+            0x3FE00000,
             0x40000000,
             0x40200000,
             0x40400000,
@@ -27458,8 +27721,8 @@ class Fli_s(Instruction):
             0x43800000,
             0x47000000,
             0x47800000,
-            0x7f800000,
-            0x7FC00000
+            0x7F800000,
+            0x7FC00000,
         ]
         Fd_bits = imm[RS1(self.machInst)] & 0xFFFFFFFF
 
@@ -27472,18 +27735,18 @@ class Fmv_d_x(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fmv_d_x', machInst)
+        super().__init__("fmv_d_x", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -27497,7 +27760,6 @@ class Fmv_d_x(Instruction):
 
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
-
 
         Fd_bits = Rs1 & 0xFFFFFFFFFFFFFFFF
 
@@ -27522,18 +27784,18 @@ class Fli_d(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['FD']
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fli_d', machInst)
+        super().__init__("fli_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -27546,28 +27808,27 @@ class Fli_d(Instruction):
 
         # Read source operands
 
-
         imm = [
-            0xbff0000000000000,
+            0xBFF0000000000000,
             0x0010000000000000,
-            0x3ef0000000000000,
-            0x3f00000000000000,
-            0x3f70000000000000,
-            0x3f80000000000000,
-            0x3fb0000000000000,
-            0x3fc0000000000000,
-            0x3fd0000000000000,
-            0x3fd4000000000000,
-            0x3fd8000000000000,
-            0x3fdc000000000000,
-            0x3fe0000000000000,
-            0x3fe4000000000000,
-            0x3fe8000000000000,
-            0x3fec000000000000,
-            0x3ff0000000000000,
-            0x3ff4000000000000,
-            0x3ff8000000000000,
-            0x3ffc000000000000,
+            0x3EF0000000000000,
+            0x3F00000000000000,
+            0x3F70000000000000,
+            0x3F80000000000000,
+            0x3FB0000000000000,
+            0x3FC0000000000000,
+            0x3FD0000000000000,
+            0x3FD4000000000000,
+            0x3FD8000000000000,
+            0x3FDC000000000000,
+            0x3FE0000000000000,
+            0x3FE4000000000000,
+            0x3FE8000000000000,
+            0x3FEC000000000000,
+            0x3FF0000000000000,
+            0x3FF4000000000000,
+            0x3FF8000000000000,
+            0x3FFC000000000000,
             0x4000000000000000,
             0x4004000000000000,
             0x4008000000000000,
@@ -27576,10 +27837,10 @@ class Fli_d(Instruction):
             0x4030000000000000,
             0x4060000000000000,
             0x4070000000000000,
-            0x40e0000000000000,
-            0x40f0000000000000,
-            0x7ff0000000000000,
-            0x7FF8000000000000
+            0x40E0000000000000,
+            0x40F0000000000000,
+            0x7FF0000000000000,
+            0x7FF8000000000000,
         ]
         Fd_bits = imm[RS1(self.machInst)] & 0xFFFFFFFFFFFFFFFF
 
@@ -27594,26 +27855,26 @@ class Fli_d(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         imm = [
-            0xbff0000000000000,
+            0xBFF0000000000000,
             0x0010000000000000,
-            0x3ef0000000000000,
-            0x3f00000000000000,
-            0x3f70000000000000,
-            0x3f80000000000000,
-            0x3fb0000000000000,
-            0x3fc0000000000000,
-            0x3fd0000000000000,
-            0x3fd4000000000000,
-            0x3fd8000000000000,
-            0x3fdc000000000000,
-            0x3fe0000000000000,
-            0x3fe4000000000000,
-            0x3fe8000000000000,
-            0x3fec000000000000,
-            0x3ff0000000000000,
-            0x3ff4000000000000,
-            0x3ff8000000000000,
-            0x3ffc000000000000,
+            0x3EF0000000000000,
+            0x3F00000000000000,
+            0x3F70000000000000,
+            0x3F80000000000000,
+            0x3FB0000000000000,
+            0x3FC0000000000000,
+            0x3FD0000000000000,
+            0x3FD4000000000000,
+            0x3FD8000000000000,
+            0x3FDC000000000000,
+            0x3FE0000000000000,
+            0x3FE4000000000000,
+            0x3FE8000000000000,
+            0x3FEC000000000000,
+            0x3FF0000000000000,
+            0x3FF4000000000000,
+            0x3FF8000000000000,
+            0x3FFC000000000000,
             0x4000000000000000,
             0x4004000000000000,
             0x4008000000000000,
@@ -27622,10 +27883,10 @@ class Fli_d(Instruction):
             0x4030000000000000,
             0x4060000000000000,
             0x4070000000000000,
-            0x40e0000000000000,
-            0x40f0000000000000,
-            0x7ff0000000000000,
-            0x7FF8000000000000
+            0x40E0000000000000,
+            0x40F0000000000000,
+            0x7FF0000000000000,
+            0x7FF8000000000000,
         ]
         Fd_bits = imm[RS1(self.machInst)] & 0xFFFFFFFFFFFFFFFF
 
@@ -27638,18 +27899,18 @@ class Fmv_h_x(Instruction):
     IsFloating = True
     IsInteger = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['FD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fmv_h_x', machInst)
+        super().__init__("fmv_h_x", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -27663,7 +27924,6 @@ class Fmv_h_x(Instruction):
 
         # Read source operands
         Rs1 = xc.get_int_reg(RS1(self.machInst))
-
 
         Fd_bits = Rs1 & 0xFFFF
 
@@ -27688,18 +27948,18 @@ class Fli_h(Instruction):
     # Instruction flags
     IsFloating = True
     # Operation class
-    opClass = 'FloatCvtOp'
+    opClass = "FloatCvtOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['FD']
+    destRegSpecs = ["FD"]
     # Instruction category
-    category = 'FPU_RI'
+    category = "FPU_RI"
 
     def __init__(self, machInst):
-        super().__init__('fli_h', machInst)
+        super().__init__("fli_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Check and update FPU status
@@ -27712,15 +27972,14 @@ class Fli_h(Instruction):
 
         # Read source operands
 
-
         imm = [
-            0xbc00,
+            0xBC00,
             0x0400,
             0x0100,
             0x0200,
-            0x1c00,
+            0x1C00,
             0x2000,
-            0x2c00,
+            0x2C00,
             0x3000,
             0x3400,
             0x3500,
@@ -27728,24 +27987,24 @@ class Fli_h(Instruction):
             0x3700,
             0x3800,
             0x3900,
-            0x3a00,
-            0x3b00,
-            0x3c00,
-            0x3d00,
-            0x3e00,
-            0x3f00,
+            0x3A00,
+            0x3B00,
+            0x3C00,
+            0x3D00,
+            0x3E00,
+            0x3F00,
             0x4000,
             0x4100,
             0x4200,
             0x4400,
             0x4800,
-            0x4c00,
+            0x4C00,
             0x5800,
-            0x5c00,
+            0x5C00,
             0x7800,
-            0x7c00,
-            0x7c00,
-            0x7E00
+            0x7C00,
+            0x7C00,
+            0x7E00,
         ]
         Fd_bits = imm[RS1(self.machInst)] & 0xFFFF
 
@@ -27760,13 +28019,13 @@ class Fli_h(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         imm = [
-            0xbc00,
+            0xBC00,
             0x0400,
             0x0100,
             0x0200,
-            0x1c00,
+            0x1C00,
             0x2000,
-            0x2c00,
+            0x2C00,
             0x3000,
             0x3400,
             0x3500,
@@ -27774,24 +28033,24 @@ class Fli_h(Instruction):
             0x3700,
             0x3800,
             0x3900,
-            0x3a00,
-            0x3b00,
-            0x3c00,
-            0x3d00,
-            0x3e00,
-            0x3f00,
+            0x3A00,
+            0x3B00,
+            0x3C00,
+            0x3D00,
+            0x3E00,
+            0x3F00,
             0x4000,
             0x4100,
             0x4200,
             0x4400,
             0x4800,
-            0x4c00,
+            0x4C00,
             0x5800,
-            0x5c00,
+            0x5C00,
             0x7800,
-            0x7c00,
-            0x7c00,
-            0x7E00
+            0x7C00,
+            0x7C00,
+            0x7E00,
         ]
         Fd_bits = imm[RS1(self.machInst)] & 0xFFFF
 
@@ -27803,9 +28062,9 @@ class Vadd_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27814,7 +28073,7 @@ class Vadd_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vadd_vv', machInst)
+        super().__init__("vadd_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -27867,9 +28126,9 @@ class Vandn_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27878,7 +28137,7 @@ class Vandn_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vandn_vv', machInst)
+        super().__init__("vandn_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -27933,9 +28192,9 @@ class Vsub_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -27944,7 +28203,7 @@ class Vsub_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsub_vv', machInst)
+        super().__init__("vsub_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -27999,9 +28258,9 @@ class Vminu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28010,7 +28269,7 @@ class Vminu_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vminu_vv', machInst)
+        super().__init__("vminu_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -28063,9 +28322,9 @@ class Vmin_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28074,7 +28333,7 @@ class Vmin_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmin_vv', machInst)
+        super().__init__("vmin_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -28134,9 +28393,9 @@ class Vmaxu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28145,7 +28404,7 @@ class Vmaxu_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmaxu_vv', machInst)
+        super().__init__("vmaxu_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -28198,9 +28457,9 @@ class Vmax_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28209,7 +28468,7 @@ class Vmax_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmax_vv', machInst)
+        super().__init__("vmax_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -28269,9 +28528,9 @@ class Vand_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28280,7 +28539,7 @@ class Vand_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vand_vv', machInst)
+        super().__init__("vand_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -28333,9 +28592,9 @@ class Vor_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28344,7 +28603,7 @@ class Vor_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vor_vv', machInst)
+        super().__init__("vor_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -28397,9 +28656,9 @@ class Vxor_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28408,7 +28667,7 @@ class Vxor_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vxor_vv', machInst)
+        super().__init__("vxor_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -28461,9 +28720,9 @@ class Vrgather_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28472,7 +28731,7 @@ class Vrgather_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vrgather_vv', machInst)
+        super().__init__("vrgather_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -28531,9 +28790,9 @@ class Vrgatherei16_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28542,7 +28801,7 @@ class Vrgatherei16_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vrgatherei16_vv', machInst)
+        super().__init__("vrgatherei16_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -28601,9 +28860,9 @@ class Vadc_vvm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28612,7 +28871,7 @@ class Vadc_vvm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vadc_vvm', machInst)
+        super().__init__("vadc_vvm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -28671,9 +28930,9 @@ class Vsbc_vvm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28682,7 +28941,7 @@ class Vsbc_vvm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsbc_vvm', machInst)
+        super().__init__("vsbc_vvm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -28739,9 +28998,9 @@ class Vror_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28750,7 +29009,7 @@ class Vror_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vror_vv', machInst)
+        super().__init__("vror_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -28807,9 +29066,9 @@ class Vrol_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28818,7 +29077,7 @@ class Vrol_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vrol_vv', machInst)
+        super().__init__("vrol_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -28875,9 +29134,9 @@ class Vmerge_vvm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28886,7 +29145,7 @@ class Vmerge_vvm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmerge_vvm', machInst)
+        super().__init__("vmerge_vvm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -28941,9 +29200,9 @@ class Vmv_v_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -28952,7 +29211,7 @@ class Vmv_v_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmv_v_v', machInst)
+        super().__init__("vmv_v_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -28999,9 +29258,9 @@ class Vsaddu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29010,7 +29269,7 @@ class Vsaddu_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsaddu_vv', machInst)
+        super().__init__("vsaddu_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -29069,9 +29328,9 @@ class Vsadd_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29080,7 +29339,7 @@ class Vsadd_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsadd_vv', machInst)
+        super().__init__("vsadd_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -29152,9 +29411,9 @@ class Vssubu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29163,7 +29422,7 @@ class Vssubu_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssubu_vv', machInst)
+        super().__init__("vssubu_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -29220,9 +29479,9 @@ class Vssub_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29231,7 +29490,7 @@ class Vssub_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssub_vv', machInst)
+        super().__init__("vssub_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -29303,9 +29562,9 @@ class Vsmul_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29314,7 +29573,7 @@ class Vsmul_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsmul_vv', machInst)
+        super().__init__("vsmul_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -29388,9 +29647,9 @@ class Vsll_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29399,7 +29658,7 @@ class Vsll_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsll_vv', machInst)
+        super().__init__("vsll_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -29456,9 +29715,9 @@ class Vsrl_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29467,7 +29726,7 @@ class Vsrl_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsrl_vv', machInst)
+        super().__init__("vsrl_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -29522,9 +29781,9 @@ class Vsra_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29533,7 +29792,7 @@ class Vsra_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsra_vv', machInst)
+        super().__init__("vsra_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -29593,9 +29852,9 @@ class Vssrl_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29604,7 +29863,7 @@ class Vssrl_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssrl_vv', machInst)
+        super().__init__("vssrl_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -29663,9 +29922,9 @@ class Vssra_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29674,7 +29933,7 @@ class Vssra_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssra_vv', machInst)
+        super().__init__("vssra_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -29736,9 +29995,9 @@ class Vwredsumu_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29747,7 +30006,7 @@ class Vwredsumu_vs(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwredsumu_vs', machInst)
+        super().__init__("vwredsumu_vs", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -29799,9 +30058,9 @@ class Vwredsum_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29810,7 +30069,7 @@ class Vwredsum_vs(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwredsum_vs', machInst)
+        super().__init__("vwredsum_vs", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -29864,9 +30123,9 @@ class Vmadc_vvm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29875,7 +30134,7 @@ class Vmadc_vvm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmadc_vvm', machInst)
+        super().__init__("vmadc_vvm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -29932,9 +30191,9 @@ class Vmadc_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -29943,7 +30202,7 @@ class Vmadc_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmadc_vv', machInst)
+        super().__init__("vmadc_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -29998,9 +30257,9 @@ class Vmsbc_vvm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30009,7 +30268,7 @@ class Vmsbc_vvm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsbc_vvm', machInst)
+        super().__init__("vmsbc_vvm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -30064,9 +30323,9 @@ class Vmsbc_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30075,7 +30334,7 @@ class Vmsbc_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsbc_vv', machInst)
+        super().__init__("vmsbc_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -30128,9 +30387,9 @@ class Vmseq_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30139,7 +30398,7 @@ class Vmseq_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmseq_vv', machInst)
+        super().__init__("vmseq_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -30192,9 +30451,9 @@ class Vmsne_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30203,7 +30462,7 @@ class Vmsne_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsne_vv', machInst)
+        super().__init__("vmsne_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -30256,9 +30515,9 @@ class Vmsltu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30267,7 +30526,7 @@ class Vmsltu_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsltu_vv', machInst)
+        super().__init__("vmsltu_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -30320,9 +30579,9 @@ class Vmslt_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30331,7 +30590,7 @@ class Vmslt_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmslt_vv', machInst)
+        super().__init__("vmslt_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -30390,9 +30649,9 @@ class Vmsleu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30401,7 +30660,7 @@ class Vmsleu_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsleu_vv', machInst)
+        super().__init__("vmsleu_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -30454,9 +30713,9 @@ class Vmsle_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30465,7 +30724,7 @@ class Vmsle_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsle_vv', machInst)
+        super().__init__("vmsle_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -30524,9 +30783,9 @@ class Vnsrl_wv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30535,7 +30794,7 @@ class Vnsrl_wv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vnsrl_wv', machInst)
+        super().__init__("vnsrl_wv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -30592,9 +30851,9 @@ class Vnsra_wv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30603,7 +30862,7 @@ class Vnsra_wv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vnsra_wv', machInst)
+        super().__init__("vnsra_wv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -30668,9 +30927,9 @@ class Vnclipu_wv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30679,7 +30938,7 @@ class Vnclipu_wv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vnclipu_wv', machInst)
+        super().__init__("vnclipu_wv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -30744,9 +31003,9 @@ class Vnclip_wv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30755,7 +31014,7 @@ class Vnclip_wv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vnclip_wv', machInst)
+        super().__init__("vnclip_wv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -30835,9 +31094,9 @@ class Vwsll_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30846,7 +31105,7 @@ class Vwsll_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwsll_vv', machInst)
+        super().__init__("vwsll_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -30903,9 +31162,9 @@ class Vfadd_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30914,7 +31173,7 @@ class Vfadd_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfadd_vv', machInst)
+        super().__init__("vfadd_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -30972,9 +31231,9 @@ class Vfsub_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -30983,7 +31242,7 @@ class Vfsub_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfsub_vv', machInst)
+        super().__init__("vfsub_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -31041,9 +31300,9 @@ class Vfmin_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31052,7 +31311,7 @@ class Vfmin_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfmin_vv', machInst)
+        super().__init__("vfmin_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -31110,9 +31369,9 @@ class Vfmax_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31121,7 +31380,7 @@ class Vfmax_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfmax_vv', machInst)
+        super().__init__("vfmax_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -31179,9 +31438,9 @@ class Vfsgnj_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31190,7 +31449,7 @@ class Vfsgnj_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfsgnj_vv', machInst)
+        super().__init__("vfsgnj_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -31248,9 +31507,9 @@ class Vfsgnjn_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31259,7 +31518,7 @@ class Vfsgnjn_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfsgnjn_vv', machInst)
+        super().__init__("vfsgnjn_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -31317,9 +31576,9 @@ class Vfsgnjx_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31328,7 +31587,7 @@ class Vfsgnjx_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfsgnjx_vv', machInst)
+        super().__init__("vfsgnjx_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -31388,9 +31647,9 @@ class Vfredusum_vs(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31399,7 +31658,7 @@ class Vfredusum_vs(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfredusum_vs', machInst)
+        super().__init__("vfredusum_vs", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -31454,9 +31713,9 @@ class Vfredosum_vs(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31465,7 +31724,7 @@ class Vfredosum_vs(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfredosum_vs', machInst)
+        super().__init__("vfredosum_vs", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -31520,9 +31779,9 @@ class Vfredmin_vs(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31531,7 +31790,7 @@ class Vfredmin_vs(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfredmin_vs', machInst)
+        super().__init__("vfredmin_vs", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -31588,9 +31847,9 @@ class Vfredmax_vs(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31599,7 +31858,7 @@ class Vfredmax_vs(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfredmax_vs', machInst)
+        super().__init__("vfredmax_vs", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -31656,9 +31915,9 @@ class Vfmv_f_s(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31667,7 +31926,7 @@ class Vfmv_f_s(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfmv_f_s', machInst)
+        super().__init__("vfmv_f_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -31710,9 +31969,9 @@ class Vfcvt_xu_f_v(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31721,7 +31980,7 @@ class Vfcvt_xu_f_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfcvt_xu_f_v', machInst)
+        super().__init__("vfcvt_xu_f_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -31778,9 +32037,9 @@ class Vfcvt_x_f_v(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31789,7 +32048,7 @@ class Vfcvt_x_f_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfcvt_x_f_v', machInst)
+        super().__init__("vfcvt_x_f_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -31846,9 +32105,9 @@ class Vfcvt_f_xu_v(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31857,7 +32116,7 @@ class Vfcvt_f_xu_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfcvt_f_xu_v', machInst)
+        super().__init__("vfcvt_f_xu_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -31909,9 +32168,9 @@ class Vfcvt_f_x_v(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31920,7 +32179,7 @@ class Vfcvt_f_x_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfcvt_f_x_v', machInst)
+        super().__init__("vfcvt_f_x_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -31976,9 +32235,9 @@ class Vfcvt_rtz_xu_f_v(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -31987,7 +32246,7 @@ class Vfcvt_rtz_xu_f_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfcvt_rtz_xu_f_v', machInst)
+        super().__init__("vfcvt_rtz_xu_f_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -32044,9 +32303,9 @@ class Vfcvt_rtz_x_f_v(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32055,7 +32314,7 @@ class Vfcvt_rtz_x_f_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfcvt_rtz_x_f_v', machInst)
+        super().__init__("vfcvt_rtz_x_f_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -32112,9 +32371,9 @@ class Vfwcvt_xu_f_v(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32123,7 +32382,7 @@ class Vfwcvt_xu_f_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwcvt_xu_f_v', machInst)
+        super().__init__("vfwcvt_xu_f_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -32182,9 +32441,9 @@ class Vfwcvt_x_f_v(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32193,7 +32452,7 @@ class Vfwcvt_x_f_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwcvt_x_f_v', machInst)
+        super().__init__("vfwcvt_x_f_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -32252,9 +32511,9 @@ class Vfwcvt_f_xu_v(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32263,7 +32522,7 @@ class Vfwcvt_f_xu_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwcvt_f_xu_v', machInst)
+        super().__init__("vfwcvt_f_xu_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -32317,9 +32576,9 @@ class Vfwcvt_f_x_v(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32328,7 +32587,7 @@ class Vfwcvt_f_x_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwcvt_f_x_v', machInst)
+        super().__init__("vfwcvt_f_x_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -32386,9 +32645,9 @@ class Vfwcvt_f_f_v(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32397,7 +32656,7 @@ class Vfwcvt_f_f_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwcvt_f_f_v', machInst)
+        super().__init__("vfwcvt_f_f_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -32451,9 +32710,9 @@ class Vfwcvt_rtz_xu_f_v(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32462,7 +32721,7 @@ class Vfwcvt_rtz_xu_f_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwcvt_rtz_xu_f_v', machInst)
+        super().__init__("vfwcvt_rtz_xu_f_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -32521,9 +32780,9 @@ class Vfwcvt_rtz_x_f_v(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32532,7 +32791,7 @@ class Vfwcvt_rtz_x_f_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwcvt_rtz_x_f_v', machInst)
+        super().__init__("vfwcvt_rtz_x_f_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -32591,9 +32850,9 @@ class Vfncvt_xu_f_w(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32602,7 +32861,7 @@ class Vfncvt_xu_f_w(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfncvt_xu_f_w', machInst)
+        super().__init__("vfncvt_xu_f_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -32661,9 +32920,9 @@ class Vfncvt_x_f_w(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32672,7 +32931,7 @@ class Vfncvt_x_f_w(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfncvt_x_f_w', machInst)
+        super().__init__("vfncvt_x_f_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -32731,9 +32990,9 @@ class Vfncvt_f_xu_w(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32742,7 +33001,7 @@ class Vfncvt_f_xu_w(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfncvt_f_xu_w', machInst)
+        super().__init__("vfncvt_f_xu_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -32796,9 +33055,9 @@ class Vfncvt_f_x_w(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32807,7 +33066,7 @@ class Vfncvt_f_x_w(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfncvt_f_x_w', machInst)
+        super().__init__("vfncvt_f_x_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -32865,9 +33124,9 @@ class Vfncvt_f_f_w(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32876,7 +33135,7 @@ class Vfncvt_f_f_w(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfncvt_f_f_w', machInst)
+        super().__init__("vfncvt_f_f_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -32930,9 +33189,9 @@ class Vfncvt_rod_f_f_w(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -32941,7 +33200,7 @@ class Vfncvt_rod_f_f_w(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfncvt_rod_f_f_w', machInst)
+        super().__init__("vfncvt_rod_f_f_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -32995,9 +33254,9 @@ class Vfncvt_rtz_xu_f_w(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33006,7 +33265,7 @@ class Vfncvt_rtz_xu_f_w(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfncvt_rtz_xu_f_w', machInst)
+        super().__init__("vfncvt_rtz_xu_f_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -33065,9 +33324,9 @@ class Vfncvt_rtz_x_f_w(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33076,7 +33335,7 @@ class Vfncvt_rtz_x_f_w(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfncvt_rtz_x_f_w', machInst)
+        super().__init__("vfncvt_rtz_x_f_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -33135,9 +33394,9 @@ class Vfsqrt_v(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33146,7 +33405,7 @@ class Vfsqrt_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfsqrt_v', machInst)
+        super().__init__("vfsqrt_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -33157,6 +33416,7 @@ class Vfsqrt_v(Instruction):
         vtype = xc.get_vtype()
         sew = get_sew_from_vtype(vtype)
         import math
+
         for i in range(vl):
             vs2_val = xc.read_vec_element(vs2, i, sew)
             fval = bits_to_float(vs2_val, sew)
@@ -33177,6 +33437,7 @@ class Vfsqrt_v(Instruction):
         vtype = operands.vtype
         sew = get_sew_from_vtype(vtype)
         import math
+
         result_vec = VecBits(0, 128, sew)
         for i in range(vl):
             vs2_val = operands.vec_src_1.get_element(i, sew)
@@ -33200,9 +33461,9 @@ class Vfrsqrt7_v(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33211,7 +33472,7 @@ class Vfrsqrt7_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfrsqrt7_v', machInst)
+        super().__init__("vfrsqrt7_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -33222,6 +33483,7 @@ class Vfrsqrt7_v(Instruction):
         vtype = xc.get_vtype()
         sew = get_sew_from_vtype(vtype)
         import math
+
         for i in range(vl):
             vs2_val = xc.read_vec_element(vs2, i, sew)
             fval = bits_to_float(vs2_val, sew)
@@ -33242,6 +33504,7 @@ class Vfrsqrt7_v(Instruction):
         vtype = operands.vtype
         sew = get_sew_from_vtype(vtype)
         import math
+
         result_vec = VecBits(0, 128, sew)
         for i in range(vl):
             vs2_val = operands.vec_src_1.get_element(i, sew)
@@ -33265,9 +33528,9 @@ class Vfrec7_v(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33276,7 +33539,7 @@ class Vfrec7_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfrec7_v', machInst)
+        super().__init__("vfrec7_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -33328,9 +33591,9 @@ class Vfclass_v(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33339,7 +33602,7 @@ class Vfclass_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfclass_v', machInst)
+        super().__init__("vfclass_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -33350,6 +33613,7 @@ class Vfclass_v(Instruction):
         vtype = xc.get_vtype()
         sew = get_sew_from_vtype(vtype)
         import math
+
         for i in range(vl):
             vs2_val = xc.read_vec_element(vs2, i, sew)
             fval = bits_to_float(vs2_val, sew)
@@ -33381,6 +33645,7 @@ class Vfclass_v(Instruction):
         vtype = operands.vtype
         sew = get_sew_from_vtype(vtype)
         import math
+
         result_vec = VecBits(0, 128, sew)
         for i in range(vl):
             vs2_val = operands.vec_src_1.get_element(i, sew)
@@ -33415,9 +33680,9 @@ class Vmfeq_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33426,7 +33691,7 @@ class Vmfeq_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmfeq_vv', machInst)
+        super().__init__("vmfeq_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -33484,9 +33749,9 @@ class Vmfle_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33495,7 +33760,7 @@ class Vmfle_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmfle_vv', machInst)
+        super().__init__("vmfle_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -33553,9 +33818,9 @@ class Vmflt_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33564,7 +33829,7 @@ class Vmflt_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmflt_vv', machInst)
+        super().__init__("vmflt_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -33622,9 +33887,9 @@ class Vmfne_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33633,7 +33898,7 @@ class Vmfne_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmfne_vv', machInst)
+        super().__init__("vmfne_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -33691,9 +33956,9 @@ class Vfdiv_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33702,7 +33967,7 @@ class Vfdiv_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfdiv_vv', machInst)
+        super().__init__("vfdiv_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -33760,9 +34025,9 @@ class Vfmul_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33771,7 +34036,7 @@ class Vfmul_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfmul_vv', machInst)
+        super().__init__("vfmul_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -33829,9 +34094,9 @@ class Vfmadd_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33840,7 +34105,7 @@ class Vfmadd_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfmadd_vv', machInst)
+        super().__init__("vfmadd_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -33904,9 +34169,9 @@ class Vfnmadd_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33915,7 +34180,7 @@ class Vfnmadd_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfnmadd_vv', machInst)
+        super().__init__("vfnmadd_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -33979,9 +34244,9 @@ class Vfmsub_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -33990,7 +34255,7 @@ class Vfmsub_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfmsub_vv', machInst)
+        super().__init__("vfmsub_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -34054,9 +34319,9 @@ class Vfnmsub_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34065,7 +34330,7 @@ class Vfnmsub_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfnmsub_vv', machInst)
+        super().__init__("vfnmsub_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -34129,9 +34394,9 @@ class Vfmacc_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34140,7 +34405,7 @@ class Vfmacc_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfmacc_vv', machInst)
+        super().__init__("vfmacc_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -34204,9 +34469,9 @@ class Vfnmacc_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34215,7 +34480,7 @@ class Vfnmacc_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfnmacc_vv', machInst)
+        super().__init__("vfnmacc_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -34279,9 +34544,9 @@ class Vfmsac_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34290,7 +34555,7 @@ class Vfmsac_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfmsac_vv', machInst)
+        super().__init__("vfmsac_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -34354,9 +34619,9 @@ class Vfnmsac_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34365,7 +34630,7 @@ class Vfnmsac_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfnmsac_vv', machInst)
+        super().__init__("vfnmsac_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -34429,9 +34694,9 @@ class Vfwredusum_vs(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34440,7 +34705,7 @@ class Vfwredusum_vs(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwredusum_vs', machInst)
+        super().__init__("vfwredusum_vs", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -34497,9 +34762,9 @@ class Vfwredosum_vs(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34508,7 +34773,7 @@ class Vfwredosum_vs(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwredosum_vs', machInst)
+        super().__init__("vfwredosum_vs", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -34565,9 +34830,9 @@ class Vfwadd_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34576,7 +34841,7 @@ class Vfwadd_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwadd_vv', machInst)
+        super().__init__("vfwadd_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -34636,9 +34901,9 @@ class Vfwsub_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34647,7 +34912,7 @@ class Vfwsub_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwsub_vv', machInst)
+        super().__init__("vfwsub_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -34707,9 +34972,9 @@ class Vfwadd_wv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34718,7 +34983,7 @@ class Vfwadd_wv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwadd_wv', machInst)
+        super().__init__("vfwadd_wv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -34778,9 +35043,9 @@ class Vfwsub_wv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34789,7 +35054,7 @@ class Vfwsub_wv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwsub_wv', machInst)
+        super().__init__("vfwsub_wv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -34849,9 +35114,9 @@ class Vfwmul_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34860,7 +35125,7 @@ class Vfwmul_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwmul_vv', machInst)
+        super().__init__("vfwmul_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -34920,9 +35185,9 @@ class Vfwmacc_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -34931,7 +35196,7 @@ class Vfwmacc_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwmacc_vv', machInst)
+        super().__init__("vfwmacc_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -34995,9 +35260,9 @@ class Vfwnmacc_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35006,7 +35271,7 @@ class Vfwnmacc_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwnmacc_vv', machInst)
+        super().__init__("vfwnmacc_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -35070,9 +35335,9 @@ class Vfwmsac_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35081,7 +35346,7 @@ class Vfwmsac_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwmsac_vv', machInst)
+        super().__init__("vfwmsac_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -35145,9 +35410,9 @@ class Vfwnmsac_vv(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35156,7 +35421,7 @@ class Vfwnmsac_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwnmsac_vv', machInst)
+        super().__init__("vfwnmsac_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -35219,9 +35484,9 @@ class Vredsum_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35230,7 +35495,7 @@ class Vredsum_vs(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vredsum_vs', machInst)
+        super().__init__("vredsum_vs", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -35285,9 +35550,9 @@ class Vredand_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35296,7 +35561,7 @@ class Vredand_vs(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vredand_vs', machInst)
+        super().__init__("vredand_vs", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -35349,9 +35614,9 @@ class Vredor_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35360,7 +35625,7 @@ class Vredor_vs(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vredor_vs', machInst)
+        super().__init__("vredor_vs", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -35413,9 +35678,9 @@ class Vredxor_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35424,7 +35689,7 @@ class Vredxor_vs(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vredxor_vs', machInst)
+        super().__init__("vredxor_vs", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -35477,9 +35742,9 @@ class Vredminu_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35488,7 +35753,7 @@ class Vredminu_vs(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vredminu_vs', machInst)
+        super().__init__("vredminu_vs", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -35543,9 +35808,9 @@ class Vredmin_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35554,7 +35819,7 @@ class Vredmin_vs(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vredmin_vs', machInst)
+        super().__init__("vredmin_vs", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -35614,9 +35879,9 @@ class Vredmaxu_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35625,7 +35890,7 @@ class Vredmaxu_vs(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vredmaxu_vs', machInst)
+        super().__init__("vredmaxu_vs", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -35680,9 +35945,9 @@ class Vredmax_vs(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35691,7 +35956,7 @@ class Vredmax_vs(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vredmax_vs', machInst)
+        super().__init__("vredmax_vs", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -35751,9 +36016,9 @@ class Vaaddu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35762,7 +36027,7 @@ class Vaaddu_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vaaddu_vv', machInst)
+        super().__init__("vaaddu_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -35816,9 +36081,9 @@ class Vaadd_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35827,7 +36092,7 @@ class Vaadd_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vaadd_vv', machInst)
+        super().__init__("vaadd_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -35887,9 +36152,9 @@ class Vasubu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35898,7 +36163,7 @@ class Vasubu_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vasubu_vv', machInst)
+        super().__init__("vasubu_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -35952,9 +36217,9 @@ class Vasub_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -35963,7 +36228,7 @@ class Vasub_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vasub_vv', machInst)
+        super().__init__("vasub_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -36023,9 +36288,9 @@ class Vclmul_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -36034,7 +36299,7 @@ class Vclmul_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vclmul_vv', machInst)
+        super().__init__("vclmul_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -36094,9 +36359,9 @@ class Vclmulh_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -36105,7 +36370,7 @@ class Vclmulh_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vclmulh_vv', machInst)
+        super().__init__("vclmulh_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -36166,9 +36431,9 @@ class Vmv_x_s(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -36177,7 +36442,7 @@ class Vmv_x_s(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmv_x_s', machInst)
+        super().__init__("vmv_x_s", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -36219,9 +36484,9 @@ class Vcpop_m(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -36230,7 +36495,7 @@ class Vcpop_m(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vcpop_m', machInst)
+        super().__init__("vcpop_m", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -36246,7 +36511,7 @@ class Vcpop_m(Instruction):
                 popcount += vs2_bit
             else:
                 v0_bit = xc.read_vec_element(0, i, 1)
-                popcount += (vs2_bit & v0_bit)
+                popcount += vs2_bit & v0_bit
         xc.set_int_reg(vd, popcount)
 
         return None
@@ -36268,7 +36533,7 @@ class Vcpop_m(Instruction):
                 popcount += vs2_bit
             else:
                 v0_bit = operands.v0.get_element(i, 1)
-                popcount += (vs2_bit & v0_bit)
+                popcount += vs2_bit & v0_bit
         result_0 = popcount
 
         _result = VecAluVVResult(vec_result=result_vec)
@@ -36286,9 +36551,9 @@ class Vfirst_m(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -36297,7 +36562,7 @@ class Vfirst_m(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfirst_m', machInst)
+        super().__init__("vfirst_m", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -36357,9 +36622,9 @@ class Vzext_vf8(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -36368,7 +36633,7 @@ class Vzext_vf8(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vzext_vf8', machInst)
+        super().__init__("vzext_vf8", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -36419,9 +36684,9 @@ class Vsext_vf8(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -36430,7 +36695,7 @@ class Vsext_vf8(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsext_vf8', machInst)
+        super().__init__("vsext_vf8", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -36487,9 +36752,9 @@ class Vzext_vf4(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -36498,7 +36763,7 @@ class Vzext_vf4(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vzext_vf4', machInst)
+        super().__init__("vzext_vf4", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -36549,9 +36814,9 @@ class Vsext_vf4(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -36560,7 +36825,7 @@ class Vsext_vf4(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsext_vf4', machInst)
+        super().__init__("vsext_vf4", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -36617,9 +36882,9 @@ class Vzext_vf2(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -36628,7 +36893,7 @@ class Vzext_vf2(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vzext_vf2', machInst)
+        super().__init__("vzext_vf2", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -36679,9 +36944,9 @@ class Vsext_vf2(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -36690,7 +36955,7 @@ class Vsext_vf2(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsext_vf2', machInst)
+        super().__init__("vsext_vf2", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -36747,9 +37012,9 @@ class Vmsbf_m(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -36758,7 +37023,7 @@ class Vmsbf_m(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsbf_m', machInst)
+        super().__init__("vmsbf_m", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -36817,9 +37082,9 @@ class Vmsof_m(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -36828,7 +37093,7 @@ class Vmsof_m(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsof_m', machInst)
+        super().__init__("vmsof_m", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -36885,9 +37150,9 @@ class Vmsif_m(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -36896,7 +37161,7 @@ class Vmsif_m(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsif_m', machInst)
+        super().__init__("vmsif_m", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -36957,9 +37222,9 @@ class Viota_m(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -36968,7 +37233,7 @@ class Viota_m(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('viota_m', machInst)
+        super().__init__("viota_m", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -37025,9 +37290,9 @@ class Vid_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -37036,7 +37301,7 @@ class Vid_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vid_v', machInst)
+        super().__init__("vid_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -37079,9 +37344,9 @@ class Vcompress_vm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -37090,7 +37355,7 @@ class Vcompress_vm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vcompress_vm', machInst)
+        super().__init__("vcompress_vm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -37153,9 +37418,9 @@ class Vmandn_mm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -37164,7 +37429,7 @@ class Vmandn_mm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmandn_mm', machInst)
+        super().__init__("vmandn_mm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -37213,9 +37478,9 @@ class Vmand_mm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -37224,7 +37489,7 @@ class Vmand_mm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmand_mm', machInst)
+        super().__init__("vmand_mm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -37273,9 +37538,9 @@ class Vmor_mm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -37284,7 +37549,7 @@ class Vmor_mm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmor_mm', machInst)
+        super().__init__("vmor_mm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -37333,9 +37598,9 @@ class Vmxor_mm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -37344,7 +37609,7 @@ class Vmxor_mm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmxor_mm', machInst)
+        super().__init__("vmxor_mm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -37393,9 +37658,9 @@ class Vmorn_mm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -37404,7 +37669,7 @@ class Vmorn_mm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmorn_mm', machInst)
+        super().__init__("vmorn_mm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -37453,9 +37718,9 @@ class Vmnand_mm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -37464,7 +37729,7 @@ class Vmnand_mm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmnand_mm', machInst)
+        super().__init__("vmnand_mm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -37513,9 +37778,9 @@ class Vmnor_mm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -37524,7 +37789,7 @@ class Vmnor_mm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmnor_mm', machInst)
+        super().__init__("vmnor_mm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -37573,9 +37838,9 @@ class Vmxnor_mm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -37584,7 +37849,7 @@ class Vmxnor_mm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmxnor_mm', machInst)
+        super().__init__("vmxnor_mm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -37633,9 +37898,9 @@ class Vdivu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -37644,7 +37909,7 @@ class Vdivu_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vdivu_vv', machInst)
+        super().__init__("vdivu_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -37704,9 +37969,9 @@ class Vdiv_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -37715,7 +37980,7 @@ class Vdiv_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vdiv_vv', machInst)
+        super().__init__("vdiv_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -37785,9 +38050,9 @@ class Vremu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -37796,7 +38061,7 @@ class Vremu_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vremu_vv', machInst)
+        super().__init__("vremu_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -37855,9 +38120,9 @@ class Vrem_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -37866,7 +38131,7 @@ class Vrem_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vrem_vv', machInst)
+        super().__init__("vrem_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -37936,9 +38201,9 @@ class Vmulhu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -37947,7 +38212,7 @@ class Vmulhu_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmulhu_vv', machInst)
+        super().__init__("vmulhu_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -38002,9 +38267,9 @@ class Vmul_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -38013,7 +38278,7 @@ class Vmul_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmul_vv', machInst)
+        super().__init__("vmul_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -38068,9 +38333,9 @@ class Vmulhsu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -38079,7 +38344,7 @@ class Vmulhsu_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmulhsu_vv', machInst)
+        super().__init__("vmulhsu_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -38138,9 +38403,9 @@ class Vmulh_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -38149,7 +38414,7 @@ class Vmulh_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmulh_vv', machInst)
+        super().__init__("vmulh_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -38210,9 +38475,9 @@ class Vmadd_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -38221,7 +38486,7 @@ class Vmadd_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmadd_vv', machInst)
+        super().__init__("vmadd_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -38280,9 +38545,9 @@ class Vnmsub_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -38291,7 +38556,7 @@ class Vnmsub_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vnmsub_vv', machInst)
+        super().__init__("vnmsub_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -38350,9 +38615,9 @@ class Vmacc_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -38361,7 +38626,7 @@ class Vmacc_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmacc_vv', machInst)
+        super().__init__("vmacc_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -38420,9 +38685,9 @@ class Vnmsac_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -38431,7 +38696,7 @@ class Vnmsac_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vnmsac_vv', machInst)
+        super().__init__("vnmsac_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -38490,9 +38755,9 @@ class Vwaddu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -38501,7 +38766,7 @@ class Vwaddu_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwaddu_vv', machInst)
+        super().__init__("vwaddu_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -38555,9 +38820,9 @@ class Vwadd_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -38566,7 +38831,7 @@ class Vwadd_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwadd_vv', machInst)
+        super().__init__("vwadd_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -38630,9 +38895,9 @@ class Vwsubu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -38641,7 +38906,7 @@ class Vwsubu_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwsubu_vv', machInst)
+        super().__init__("vwsubu_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -38695,9 +38960,9 @@ class Vwsub_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -38706,7 +38971,7 @@ class Vwsub_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwsub_vv', machInst)
+        super().__init__("vwsub_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -38770,9 +39035,9 @@ class Vwaddu_wv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -38781,7 +39046,7 @@ class Vwaddu_wv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwaddu_wv', machInst)
+        super().__init__("vwaddu_wv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -38835,9 +39100,9 @@ class Vwadd_wv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -38846,7 +39111,7 @@ class Vwadd_wv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwadd_wv', machInst)
+        super().__init__("vwadd_wv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -38912,9 +39177,9 @@ class Vwsubu_wv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -38923,7 +39188,7 @@ class Vwsubu_wv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwsubu_wv', machInst)
+        super().__init__("vwsubu_wv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -38977,9 +39242,9 @@ class Vwsub_wv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -38988,7 +39253,7 @@ class Vwsub_wv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwsub_wv', machInst)
+        super().__init__("vwsub_wv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -39054,9 +39319,9 @@ class Vwmulu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -39065,7 +39330,7 @@ class Vwmulu_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwmulu_vv', machInst)
+        super().__init__("vwmulu_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -39119,9 +39384,9 @@ class Vwmulsu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -39130,7 +39395,7 @@ class Vwmulsu_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwmulsu_vv', machInst)
+        super().__init__("vwmulsu_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -39190,9 +39455,9 @@ class Vwmul_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -39201,7 +39466,7 @@ class Vwmul_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwmul_vv', machInst)
+        super().__init__("vwmul_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -39265,9 +39530,9 @@ class Vwmaccu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -39276,7 +39541,7 @@ class Vwmaccu_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwmaccu_vv', machInst)
+        super().__init__("vwmaccu_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -39334,9 +39599,9 @@ class Vwmacc_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -39345,7 +39610,7 @@ class Vwmacc_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwmacc_vv', machInst)
+        super().__init__("vwmacc_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -39419,9 +39684,9 @@ class Vwmaccsu_vv(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -39430,7 +39695,7 @@ class Vwmaccsu_vv(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwmaccsu_vv', machInst)
+        super().__init__("vwmaccsu_vv", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -39500,9 +39765,9 @@ class Vadd_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -39511,7 +39776,7 @@ class Vadd_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vadd_vi', machInst)
+        super().__init__("vadd_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -39572,9 +39837,9 @@ class Vrsub_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -39583,7 +39848,7 @@ class Vrsub_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vrsub_vi', machInst)
+        super().__init__("vrsub_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -39642,9 +39907,9 @@ class Vand_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -39653,7 +39918,7 @@ class Vand_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vand_vi', machInst)
+        super().__init__("vand_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -39712,9 +39977,9 @@ class Vor_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -39723,7 +39988,7 @@ class Vor_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vor_vi', machInst)
+        super().__init__("vor_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -39782,9 +40047,9 @@ class Vxor_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -39793,7 +40058,7 @@ class Vxor_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vxor_vi', machInst)
+        super().__init__("vxor_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -39852,9 +40117,9 @@ class Vslideup_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -39863,7 +40128,7 @@ class Vslideup_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vslideup_vi', machInst)
+        super().__init__("vslideup_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -39920,9 +40185,9 @@ class Vslidedown_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -39931,7 +40196,7 @@ class Vslidedown_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vslidedown_vi', machInst)
+        super().__init__("vslidedown_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -39988,9 +40253,9 @@ class Vrgather_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -39999,7 +40264,7 @@ class Vrgather_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vrgather_vi', machInst)
+        super().__init__("vrgather_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -40037,7 +40302,7 @@ class Vrgather_vi(Instruction):
         if idx >= vlmax:
             result_vec = VecBits(0, 128, sew)
         for i in range(vl):
-                result_vec.set_element(i, sew, 0)
+            result_vec.set_element(i, sew, 0)
         else:
             for i in range(vl):
                 val = operands.vec_src_1.get_element(idx, sew)
@@ -40058,9 +40323,9 @@ class Vadc_vim(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -40069,7 +40334,7 @@ class Vadc_vim(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vadc_vim', machInst)
+        super().__init__("vadc_vim", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -40126,9 +40391,9 @@ class Vror_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -40137,7 +40402,7 @@ class Vror_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vror_vi', machInst)
+        super().__init__("vror_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -40196,9 +40461,9 @@ class Vmerge_vim(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -40207,7 +40472,7 @@ class Vmerge_vim(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmerge_vim', machInst)
+        super().__init__("vmerge_vim", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -40268,9 +40533,9 @@ class Vmv_v_i(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -40279,7 +40544,7 @@ class Vmv_v_i(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmv_v_i', machInst)
+        super().__init__("vmv_v_i", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -40332,9 +40597,9 @@ class Vsaddu_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -40343,7 +40608,7 @@ class Vsaddu_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsaddu_vi', machInst)
+        super().__init__("vsaddu_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -40406,9 +40671,9 @@ class Vsadd_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -40417,7 +40682,7 @@ class Vsadd_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsadd_vi', machInst)
+        super().__init__("vsadd_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -40489,9 +40754,9 @@ class Vsll_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -40500,7 +40765,7 @@ class Vsll_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsll_vi', machInst)
+        super().__init__("vsll_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -40559,9 +40824,9 @@ class Vsrl_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -40570,7 +40835,7 @@ class Vsrl_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsrl_vi', machInst)
+        super().__init__("vsrl_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -40627,9 +40892,9 @@ class Vssrl_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -40638,7 +40903,7 @@ class Vssrl_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssrl_vi', machInst)
+        super().__init__("vssrl_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -40697,9 +40962,9 @@ class Vsra_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -40708,7 +40973,7 @@ class Vsra_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsra_vi', machInst)
+        super().__init__("vsra_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -40770,9 +41035,9 @@ class Vssra_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -40781,7 +41046,7 @@ class Vssra_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssra_vi', machInst)
+        super().__init__("vssra_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -40843,9 +41108,9 @@ class Vmv1r_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -40854,7 +41119,7 @@ class Vmv1r_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmv1r_v', machInst)
+        super().__init__("vmv1r_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -40899,9 +41164,9 @@ class Vmv2r_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -40910,7 +41175,7 @@ class Vmv2r_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmv2r_v', machInst)
+        super().__init__("vmv2r_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -40955,9 +41220,9 @@ class Vmv4r_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -40966,7 +41231,7 @@ class Vmv4r_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmv4r_v', machInst)
+        super().__init__("vmv4r_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -41011,9 +41276,9 @@ class Vmv8r_v(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -41022,7 +41287,7 @@ class Vmv8r_v(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmv8r_v', machInst)
+        super().__init__("vmv8r_v", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -41067,9 +41332,9 @@ class Vmadc_vim(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -41078,7 +41343,7 @@ class Vmadc_vim(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmadc_vim', machInst)
+        super().__init__("vmadc_vim", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -41133,9 +41398,9 @@ class Vmadc_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -41144,7 +41409,7 @@ class Vmadc_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmadc_vi', machInst)
+        super().__init__("vmadc_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -41197,9 +41462,9 @@ class Vmseq_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -41208,7 +41473,7 @@ class Vmseq_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmseq_vi', machInst)
+        super().__init__("vmseq_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -41263,9 +41528,9 @@ class Vmsne_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -41274,7 +41539,7 @@ class Vmsne_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsne_vi', machInst)
+        super().__init__("vmsne_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -41329,9 +41594,9 @@ class Vmsleu_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -41340,7 +41605,7 @@ class Vmsleu_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsleu_vi', machInst)
+        super().__init__("vmsleu_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -41397,9 +41662,9 @@ class Vmsle_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -41408,7 +41673,7 @@ class Vmsle_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsle_vi', machInst)
+        super().__init__("vmsle_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -41467,9 +41732,9 @@ class Vmsgtu_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -41478,7 +41743,7 @@ class Vmsgtu_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsgtu_vi', machInst)
+        super().__init__("vmsgtu_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -41535,9 +41800,9 @@ class Vmsgt_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -41546,7 +41811,7 @@ class Vmsgt_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsgt_vi', machInst)
+        super().__init__("vmsgt_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -41605,9 +41870,9 @@ class Vnsrl_wi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -41616,7 +41881,7 @@ class Vnsrl_wi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vnsrl_wi', machInst)
+        super().__init__("vnsrl_wi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -41669,9 +41934,9 @@ class Vnsra_wi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -41680,7 +41945,7 @@ class Vnsra_wi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vnsra_wi', machInst)
+        super().__init__("vnsra_wi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -41739,9 +42004,9 @@ class Vnclipu_wi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -41750,7 +42015,7 @@ class Vnclipu_wi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vnclipu_wi', machInst)
+        super().__init__("vnclipu_wi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -41809,9 +42074,9 @@ class Vnclip_wi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -41820,7 +42085,7 @@ class Vnclip_wi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vnclip_wi', machInst)
+        super().__init__("vnclip_wi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -41892,9 +42157,9 @@ class Vwsll_vi(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -41903,7 +42168,7 @@ class Vwsll_vi(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwsll_vi', machInst)
+        super().__init__("vwsll_vi", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -41955,9 +42220,9 @@ class Vadd_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -41966,7 +42231,7 @@ class Vadd_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vadd_vx', machInst)
+        super().__init__("vadd_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -42021,9 +42286,9 @@ class Vandn_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -42032,7 +42297,7 @@ class Vandn_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vandn_vx', machInst)
+        super().__init__("vandn_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -42087,9 +42352,9 @@ class Vsub_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -42098,7 +42363,7 @@ class Vsub_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsub_vx', machInst)
+        super().__init__("vsub_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -42153,9 +42418,9 @@ class Vrsub_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -42164,7 +42429,7 @@ class Vrsub_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vrsub_vx', machInst)
+        super().__init__("vrsub_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -42220,18 +42485,18 @@ class Vminu_vx(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'VS2']
-    destRegSpecs = ['VD']
+    srcRegSpecs = ["RS1", "VS2"]
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vminu_vx', machInst)
+        super().__init__("vminu_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -42263,18 +42528,18 @@ class Vmin_vx(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'VS2']
-    destRegSpecs = ['VD']
+    srcRegSpecs = ["RS1", "VS2"]
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vmin_vx', machInst)
+        super().__init__("vmin_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -42306,18 +42571,18 @@ class Vmaxu_vx(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'VS2']
-    destRegSpecs = ['VD']
+    srcRegSpecs = ["RS1", "VS2"]
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vmaxu_vx', machInst)
+        super().__init__("vmaxu_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -42349,18 +42614,18 @@ class Vmax_vx(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'VS2']
-    destRegSpecs = ['VD']
+    srcRegSpecs = ["RS1", "VS2"]
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vmax_vx', machInst)
+        super().__init__("vmax_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -42392,18 +42657,18 @@ class Vand_vx(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'VS2']
-    destRegSpecs = ['VD']
+    srcRegSpecs = ["RS1", "VS2"]
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vand_vx', machInst)
+        super().__init__("vand_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -42435,18 +42700,18 @@ class Vor_vx(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'VS2']
-    destRegSpecs = ['VD']
+    srcRegSpecs = ["RS1", "VS2"]
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vor_vx', machInst)
+        super().__init__("vor_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -42478,18 +42743,18 @@ class Vxor_vx(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'VS2']
-    destRegSpecs = ['VD']
+    srcRegSpecs = ["RS1", "VS2"]
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vxor_vx', machInst)
+        super().__init__("vxor_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -42520,9 +42785,9 @@ class Vslideup_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -42531,7 +42796,7 @@ class Vslideup_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vslideup_vx', machInst)
+        super().__init__("vslideup_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -42590,9 +42855,9 @@ class Vslidedown_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -42601,7 +42866,7 @@ class Vslidedown_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vslidedown_vx', machInst)
+        super().__init__("vslidedown_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -42660,9 +42925,9 @@ class Vrgather_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -42671,7 +42936,7 @@ class Vrgather_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vrgather_vx', machInst)
+        super().__init__("vrgather_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -42711,7 +42976,7 @@ class Vrgather_vx(Instruction):
         if idx >= vlmax:
             result_vec = VecBits(0, 128, sew)
         for i in range(vl):
-                result_vec.set_element(i, sew, 0)
+            result_vec.set_element(i, sew, 0)
         else:
             for i in range(vl):
                 val = operands.vec_src_1.get_element(idx, sew)
@@ -42732,9 +42997,9 @@ class Vadc_vxm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -42743,7 +43008,7 @@ class Vadc_vxm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vadc_vxm', machInst)
+        super().__init__("vadc_vxm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -42800,9 +43065,9 @@ class Vsbc_vxm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -42811,7 +43076,7 @@ class Vsbc_vxm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsbc_vxm', machInst)
+        super().__init__("vsbc_vxm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -42868,9 +43133,9 @@ class Vror_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -42879,7 +43144,7 @@ class Vror_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vror_vx', machInst)
+        super().__init__("vror_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -42936,9 +43201,9 @@ class Vrol_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -42947,7 +43212,7 @@ class Vrol_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vrol_vx', machInst)
+        super().__init__("vrol_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -43004,9 +43269,9 @@ class Vmerge_vxm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -43015,7 +43280,7 @@ class Vmerge_vxm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmerge_vxm', machInst)
+        super().__init__("vmerge_vxm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -43072,9 +43337,9 @@ class Vmv_v_x(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -43083,7 +43348,7 @@ class Vmv_v_x(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmv_v_x', machInst)
+        super().__init__("vmv_v_x", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -43133,23 +43398,22 @@ class Vsaddu_vx(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'VS2']
-    destRegSpecs = ['VD']
+    srcRegSpecs = ["RS1", "VS2"]
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vsaddu_vx', machInst)
+        super().__init__("vsaddu_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
-        Vd[i] = sat_addu<vu>(Vs2[i], Rs1,
-            vxsatptr)
+        Vd[i] = sat_addu < vu > (Vs2[i], Rs1, vxsatptr)
 
         return None
 
@@ -43159,8 +43423,7 @@ class Vsaddu_vx(Instruction):
 
         # Execute computation (pure - no xc access)
 
-        Vd[i] = sat_addu<vu>(Vs2[i], Rs1,
-            vxsatptr)
+        Vd[i] = sat_addu < vu > (Vs2[i], Rs1, vxsatptr)
 
         _result = VecAluVVResult(vec_result=result_vec)
 
@@ -43178,23 +43441,22 @@ class Vsadd_vx(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'VS2']
-    destRegSpecs = ['VD']
+    srcRegSpecs = ["RS1", "VS2"]
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vsadd_vx', machInst)
+        super().__init__("vsadd_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
-        Vd[i] = sat_add<vi>(Vs2[i], Rs1,
-            vxsatptr)
+        Vd[i] = sat_add < vi > (Vs2[i], Rs1, vxsatptr)
 
         return None
 
@@ -43204,8 +43466,7 @@ class Vsadd_vx(Instruction):
 
         # Execute computation (pure - no xc access)
 
-        Vd[i] = sat_add<vi>(Vs2[i], Rs1,
-            vxsatptr)
+        Vd[i] = sat_add < vi > (Vs2[i], Rs1, vxsatptr)
 
         _result = VecAluVVResult(vec_result=result_vec)
 
@@ -43223,23 +43484,22 @@ class Vssubu_vx(Instruction):
     IsInteger = True
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1', 'VS2']
-    destRegSpecs = ['VD']
+    srcRegSpecs = ["RS1", "VS2"]
+    destRegSpecs = ["VD"]
 
     def __init__(self, machInst):
-        super().__init__('vssubu_vx', machInst)
+        super().__init__("vssubu_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
-        Vd[i] = sat_subu<vu>(Vs2[i], Rs1,
-            vxsatptr)
+        Vd[i] = sat_subu < vu > (Vs2[i], Rs1, vxsatptr)
 
         return None
 
@@ -43249,8 +43509,7 @@ class Vssubu_vx(Instruction):
 
         # Execute computation (pure - no xc access)
 
-        Vd[i] = sat_subu<vu>(Vs2[i], Rs1,
-            vxsatptr)
+        Vd[i] = sat_subu < vu > (Vs2[i], Rs1, vxsatptr)
 
         _result = VecAluVVResult(vec_result=result_vec)
 
@@ -43267,9 +43526,9 @@ class Vssub_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -43278,7 +43537,7 @@ class Vssub_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssub_vx', machInst)
+        super().__init__("vssub_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -43350,9 +43609,9 @@ class Vsmul_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -43361,7 +43620,7 @@ class Vsmul_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsmul_vx', machInst)
+        super().__init__("vsmul_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -43435,9 +43694,9 @@ class Vsll_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -43446,7 +43705,7 @@ class Vsll_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsll_vx', machInst)
+        super().__init__("vsll_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -43503,9 +43762,9 @@ class Vsrl_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -43514,7 +43773,7 @@ class Vsrl_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsrl_vx', machInst)
+        super().__init__("vsrl_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -43569,9 +43828,9 @@ class Vsra_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -43580,7 +43839,7 @@ class Vsra_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsra_vx', machInst)
+        super().__init__("vsra_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -43640,9 +43899,9 @@ class Vssrl_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -43651,7 +43910,7 @@ class Vssrl_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssrl_vx', machInst)
+        super().__init__("vssrl_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -43708,9 +43967,9 @@ class Vssra_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -43719,7 +43978,7 @@ class Vssra_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vssra_vx', machInst)
+        super().__init__("vssra_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -43779,9 +44038,9 @@ class Vnsrl_wx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -43790,7 +44049,7 @@ class Vnsrl_wx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vnsrl_wx', machInst)
+        super().__init__("vnsrl_wx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -43845,9 +44104,9 @@ class Vnsra_wx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -43856,7 +44115,7 @@ class Vnsra_wx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vnsra_wx', machInst)
+        super().__init__("vnsra_wx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -43917,9 +44176,9 @@ class Vnclipu_wx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -43928,7 +44187,7 @@ class Vnclipu_wx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vnclipu_wx', machInst)
+        super().__init__("vnclipu_wx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -43989,9 +44248,9 @@ class Vnclip_wx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -44000,7 +44259,7 @@ class Vnclip_wx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vnclip_wx', machInst)
+        super().__init__("vnclip_wx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -44074,9 +44333,9 @@ class Vmadc_vxm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -44085,7 +44344,7 @@ class Vmadc_vxm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmadc_vxm', machInst)
+        super().__init__("vmadc_vxm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -44142,9 +44401,9 @@ class Vmadc_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -44153,7 +44412,7 @@ class Vmadc_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmadc_vx', machInst)
+        super().__init__("vmadc_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -44208,9 +44467,9 @@ class Vmsbc_vxm(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -44219,7 +44478,7 @@ class Vmsbc_vxm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsbc_vxm', machInst)
+        super().__init__("vmsbc_vxm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -44274,9 +44533,9 @@ class Vmsbc_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -44285,7 +44544,7 @@ class Vmsbc_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsbc_vx', machInst)
+        super().__init__("vmsbc_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -44338,9 +44597,9 @@ class Vmseq_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -44349,7 +44608,7 @@ class Vmseq_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmseq_vx', machInst)
+        super().__init__("vmseq_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -44402,9 +44661,9 @@ class Vmsne_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -44413,7 +44672,7 @@ class Vmsne_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsne_vx', machInst)
+        super().__init__("vmsne_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -44466,9 +44725,9 @@ class Vmsltu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -44477,7 +44736,7 @@ class Vmsltu_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsltu_vx', machInst)
+        super().__init__("vmsltu_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -44530,9 +44789,9 @@ class Vmslt_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -44541,7 +44800,7 @@ class Vmslt_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmslt_vx', machInst)
+        super().__init__("vmslt_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -44600,9 +44859,9 @@ class Vmsleu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -44611,7 +44870,7 @@ class Vmsleu_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsleu_vx', machInst)
+        super().__init__("vmsleu_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -44664,9 +44923,9 @@ class Vmsle_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -44675,7 +44934,7 @@ class Vmsle_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsle_vx', machInst)
+        super().__init__("vmsle_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -44734,9 +44993,9 @@ class Vmsgtu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -44745,7 +45004,7 @@ class Vmsgtu_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsgtu_vx', machInst)
+        super().__init__("vmsgtu_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -44798,9 +45057,9 @@ class Vmsgt_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -44809,7 +45068,7 @@ class Vmsgt_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmsgt_vx', machInst)
+        super().__init__("vmsgt_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -44868,9 +45127,9 @@ class Vwsll_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -44879,7 +45138,7 @@ class Vwsll_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwsll_vx', machInst)
+        super().__init__("vwsll_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -44934,9 +45193,9 @@ class Vfadd_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -44945,7 +45204,7 @@ class Vfadd_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfadd_vf', machInst)
+        super().__init__("vfadd_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -45003,9 +45262,9 @@ class Vfsub_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -45014,7 +45273,7 @@ class Vfsub_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfsub_vf', machInst)
+        super().__init__("vfsub_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -45072,9 +45331,9 @@ class Vfmin_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -45083,7 +45342,7 @@ class Vfmin_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfmin_vf', machInst)
+        super().__init__("vfmin_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -45141,9 +45400,9 @@ class Vfmax_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -45152,7 +45411,7 @@ class Vfmax_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfmax_vf', machInst)
+        super().__init__("vfmax_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -45210,9 +45469,9 @@ class Vfsgnj_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -45221,7 +45480,7 @@ class Vfsgnj_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfsgnj_vf', machInst)
+        super().__init__("vfsgnj_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -45279,9 +45538,9 @@ class Vfsgnjn_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -45290,7 +45549,7 @@ class Vfsgnjn_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfsgnjn_vf', machInst)
+        super().__init__("vfsgnjn_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -45348,9 +45607,9 @@ class Vfsgnjx_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -45359,7 +45618,7 @@ class Vfsgnjx_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfsgnjx_vf', machInst)
+        super().__init__("vfsgnjx_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -45419,9 +45678,9 @@ class Vfslide1up_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -45430,7 +45689,7 @@ class Vfslide1up_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfslide1up_vf', machInst)
+        super().__init__("vfslide1up_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -45492,9 +45751,9 @@ class Vfslide1down_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -45503,7 +45762,7 @@ class Vfslide1down_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfslide1down_vf', machInst)
+        super().__init__("vfslide1down_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -45565,9 +45824,9 @@ class Vfmv_s_f(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -45576,7 +45835,7 @@ class Vfmv_s_f(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfmv_s_f', machInst)
+        super().__init__("vfmv_s_f", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -45627,9 +45886,9 @@ class Vfmerge_vfm(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -45638,7 +45897,7 @@ class Vfmerge_vfm(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfmerge_vfm', machInst)
+        super().__init__("vfmerge_vfm", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -45702,9 +45961,9 @@ class Vfmv_v_f(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -45713,7 +45972,7 @@ class Vfmv_v_f(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfmv_v_f', machInst)
+        super().__init__("vfmv_v_f", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -45765,9 +46024,9 @@ class Vmfeq_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -45776,7 +46035,7 @@ class Vmfeq_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmfeq_vf', machInst)
+        super().__init__("vmfeq_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -45834,9 +46093,9 @@ class Vmfle_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -45845,7 +46104,7 @@ class Vmfle_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmfle_vf', machInst)
+        super().__init__("vmfle_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -45903,9 +46162,9 @@ class Vmflt_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -45914,7 +46173,7 @@ class Vmflt_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmflt_vf', machInst)
+        super().__init__("vmflt_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -45972,9 +46231,9 @@ class Vmfne_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -45983,7 +46242,7 @@ class Vmfne_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmfne_vf', machInst)
+        super().__init__("vmfne_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -46041,9 +46300,9 @@ class Vmfgt_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -46052,7 +46311,7 @@ class Vmfgt_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmfgt_vf', machInst)
+        super().__init__("vmfgt_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -46110,9 +46369,9 @@ class Vmfge_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -46121,7 +46380,7 @@ class Vmfge_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmfge_vf', machInst)
+        super().__init__("vmfge_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -46179,9 +46438,9 @@ class Vfdiv_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -46190,7 +46449,7 @@ class Vfdiv_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfdiv_vf', machInst)
+        super().__init__("vfdiv_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -46248,9 +46507,9 @@ class Vfrdiv_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -46259,7 +46518,7 @@ class Vfrdiv_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfrdiv_vf', machInst)
+        super().__init__("vfrdiv_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -46317,9 +46576,9 @@ class Vfmul_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -46328,7 +46587,7 @@ class Vfmul_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfmul_vf', machInst)
+        super().__init__("vfmul_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -46386,9 +46645,9 @@ class Vfrsub_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -46397,7 +46656,7 @@ class Vfrsub_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfrsub_vf', machInst)
+        super().__init__("vfrsub_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -46455,9 +46714,9 @@ class Vfmadd_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -46466,7 +46725,7 @@ class Vfmadd_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfmadd_vf', machInst)
+        super().__init__("vfmadd_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -46534,9 +46793,9 @@ class Vfnmadd_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -46545,7 +46804,7 @@ class Vfnmadd_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfnmadd_vf', machInst)
+        super().__init__("vfnmadd_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -46613,9 +46872,9 @@ class Vfmsub_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -46624,7 +46883,7 @@ class Vfmsub_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfmsub_vf', machInst)
+        super().__init__("vfmsub_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -46692,9 +46951,9 @@ class Vfnmsub_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -46703,7 +46962,7 @@ class Vfnmsub_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfnmsub_vf', machInst)
+        super().__init__("vfnmsub_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -46771,9 +47030,9 @@ class Vfmacc_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -46782,7 +47041,7 @@ class Vfmacc_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfmacc_vf', machInst)
+        super().__init__("vfmacc_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -46850,9 +47109,9 @@ class Vfnmacc_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -46861,7 +47120,7 @@ class Vfnmacc_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfnmacc_vf', machInst)
+        super().__init__("vfnmacc_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -46929,9 +47188,9 @@ class Vfmsac_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -46940,7 +47199,7 @@ class Vfmsac_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfmsac_vf', machInst)
+        super().__init__("vfmsac_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -47008,9 +47267,9 @@ class Vfnmsac_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -47019,7 +47278,7 @@ class Vfnmsac_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfnmsac_vf', machInst)
+        super().__init__("vfnmsac_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -47087,9 +47346,9 @@ class Vfwadd_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -47098,7 +47357,7 @@ class Vfwadd_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwadd_vf', machInst)
+        super().__init__("vfwadd_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -47158,9 +47417,9 @@ class Vfwsub_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -47169,7 +47428,7 @@ class Vfwsub_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwsub_vf', machInst)
+        super().__init__("vfwsub_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -47229,9 +47488,9 @@ class Vfwadd_wf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -47240,7 +47499,7 @@ class Vfwadd_wf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwadd_wf', machInst)
+        super().__init__("vfwadd_wf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -47300,9 +47559,9 @@ class Vfwsub_wf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -47311,7 +47570,7 @@ class Vfwsub_wf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwsub_wf', machInst)
+        super().__init__("vfwsub_wf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -47371,9 +47630,9 @@ class Vfwmul_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -47382,7 +47641,7 @@ class Vfwmul_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwmul_vf', machInst)
+        super().__init__("vfwmul_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -47442,9 +47701,9 @@ class Vfwmacc_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -47453,7 +47712,7 @@ class Vfwmacc_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwmacc_vf', machInst)
+        super().__init__("vfwmacc_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -47517,9 +47776,9 @@ class Vfwnmacc_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -47528,7 +47787,7 @@ class Vfwnmacc_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwnmacc_vf', machInst)
+        super().__init__("vfwnmacc_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -47592,9 +47851,9 @@ class Vfwmsac_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -47603,7 +47862,7 @@ class Vfwmsac_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwmsac_vf', machInst)
+        super().__init__("vfwmsac_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -47667,9 +47926,9 @@ class Vfwnmsac_vf(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -47678,7 +47937,7 @@ class Vfwnmsac_vf(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vfwnmsac_vf', machInst)
+        super().__init__("vfwnmsac_vf", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -47741,9 +48000,9 @@ class Vaaddu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -47752,7 +48011,7 @@ class Vaaddu_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vaaddu_vx', machInst)
+        super().__init__("vaaddu_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -47806,9 +48065,9 @@ class Vaadd_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -47817,7 +48076,7 @@ class Vaadd_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vaadd_vx', machInst)
+        super().__init__("vaadd_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -47877,9 +48136,9 @@ class Vclmul_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -47888,7 +48147,7 @@ class Vclmul_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vclmul_vx', machInst)
+        super().__init__("vclmul_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -47948,9 +48207,9 @@ class Vclmulh_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -47959,7 +48218,7 @@ class Vclmulh_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vclmulh_vx', machInst)
+        super().__init__("vclmulh_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -48019,9 +48278,9 @@ class Vslide1up_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -48030,7 +48289,7 @@ class Vslide1up_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vslide1up_vx', machInst)
+        super().__init__("vslide1up_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -48089,9 +48348,9 @@ class Vslide1down_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -48100,7 +48359,7 @@ class Vslide1down_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vslide1down_vx', machInst)
+        super().__init__("vslide1down_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -48160,9 +48419,9 @@ class Vmv_s_x(Instruction):
     IsFloating = True
     IsVector = True
     # Operation class
-    opClass = 'FloatAddOp'
+    opClass = "FloatAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -48171,7 +48430,7 @@ class Vmv_s_x(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmv_s_x', machInst)
+        super().__init__("vmv_s_x", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -48219,9 +48478,9 @@ class Vasubu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -48230,7 +48489,7 @@ class Vasubu_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vasubu_vx', machInst)
+        super().__init__("vasubu_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -48284,9 +48543,9 @@ class Vasub_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -48295,7 +48554,7 @@ class Vasub_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vasub_vx', machInst)
+        super().__init__("vasub_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -48355,9 +48614,9 @@ class Vdivu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -48366,7 +48625,7 @@ class Vdivu_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vdivu_vx', machInst)
+        super().__init__("vdivu_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -48426,9 +48685,9 @@ class Vdiv_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -48437,7 +48696,7 @@ class Vdiv_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vdiv_vx', machInst)
+        super().__init__("vdiv_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -48507,9 +48766,9 @@ class Vremu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -48518,7 +48777,7 @@ class Vremu_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vremu_vx', machInst)
+        super().__init__("vremu_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -48577,9 +48836,9 @@ class Vrem_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -48588,7 +48847,7 @@ class Vrem_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vrem_vx', machInst)
+        super().__init__("vrem_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -48658,9 +48917,9 @@ class Vmulhu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -48669,7 +48928,7 @@ class Vmulhu_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmulhu_vx', machInst)
+        super().__init__("vmulhu_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -48724,9 +48983,9 @@ class Vmul_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -48735,7 +48994,7 @@ class Vmul_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmul_vx', machInst)
+        super().__init__("vmul_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -48790,9 +49049,9 @@ class Vmulhsu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -48801,7 +49060,7 @@ class Vmulhsu_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmulhsu_vx', machInst)
+        super().__init__("vmulhsu_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -48860,9 +49119,9 @@ class Vmulh_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -48871,7 +49130,7 @@ class Vmulh_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmulh_vx', machInst)
+        super().__init__("vmulh_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -48932,9 +49191,9 @@ class Vmadd_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -48943,7 +49202,7 @@ class Vmadd_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmadd_vx', machInst)
+        super().__init__("vmadd_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -49002,9 +49261,9 @@ class Vnmsub_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -49013,7 +49272,7 @@ class Vnmsub_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vnmsub_vx', machInst)
+        super().__init__("vnmsub_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -49072,9 +49331,9 @@ class Vmacc_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -49083,7 +49342,7 @@ class Vmacc_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vmacc_vx', machInst)
+        super().__init__("vmacc_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -49142,9 +49401,9 @@ class Vnmsac_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -49153,7 +49412,7 @@ class Vnmsac_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vnmsac_vx', machInst)
+        super().__init__("vnmsac_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -49212,9 +49471,9 @@ class Vwaddu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -49223,7 +49482,7 @@ class Vwaddu_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwaddu_vx', machInst)
+        super().__init__("vwaddu_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -49277,9 +49536,9 @@ class Vwadd_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -49288,7 +49547,7 @@ class Vwadd_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwadd_vx', machInst)
+        super().__init__("vwadd_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -49352,9 +49611,9 @@ class Vwsubu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -49363,7 +49622,7 @@ class Vwsubu_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwsubu_vx', machInst)
+        super().__init__("vwsubu_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -49417,9 +49676,9 @@ class Vwsub_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -49428,7 +49687,7 @@ class Vwsub_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwsub_vx', machInst)
+        super().__init__("vwsub_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -49492,9 +49751,9 @@ class Vwaddu_wx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -49503,7 +49762,7 @@ class Vwaddu_wx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwaddu_wx', machInst)
+        super().__init__("vwaddu_wx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -49557,9 +49816,9 @@ class Vwadd_wx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -49568,7 +49827,7 @@ class Vwadd_wx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwadd_wx', machInst)
+        super().__init__("vwadd_wx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -49634,9 +49893,9 @@ class Vwsubu_wx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -49645,7 +49904,7 @@ class Vwsubu_wx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwsubu_wx', machInst)
+        super().__init__("vwsubu_wx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -49699,9 +49958,9 @@ class Vwsub_wx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -49710,7 +49969,7 @@ class Vwsub_wx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwsub_wx', machInst)
+        super().__init__("vwsub_wx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -49776,9 +50035,9 @@ class Vwmulu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -49787,7 +50046,7 @@ class Vwmulu_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwmulu_vx', machInst)
+        super().__init__("vwmulu_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -49841,9 +50100,9 @@ class Vwmulsu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -49852,7 +50111,7 @@ class Vwmulsu_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwmulsu_vx', machInst)
+        super().__init__("vwmulsu_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -49912,9 +50171,9 @@ class Vwmul_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -49923,7 +50182,7 @@ class Vwmul_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwmul_vx', machInst)
+        super().__init__("vwmul_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -49987,9 +50246,9 @@ class Vwmaccu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -49998,7 +50257,7 @@ class Vwmaccu_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwmaccu_vx', machInst)
+        super().__init__("vwmaccu_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -50056,9 +50315,9 @@ class Vwmacc_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -50067,7 +50326,7 @@ class Vwmacc_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwmacc_vx', machInst)
+        super().__init__("vwmacc_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -50141,9 +50400,9 @@ class Vwmaccus_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -50152,7 +50411,7 @@ class Vwmaccus_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwmaccus_vx', machInst)
+        super().__init__("vwmaccus_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -50222,9 +50481,9 @@ class Vwmaccsu_vx(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'VEC_ALU_VV'
+    category = "VEC_ALU_VV"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -50233,7 +50492,7 @@ class Vwmaccsu_vx(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vwmaccsu_vx', machInst)
+        super().__init__("vwmaccsu_vx", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -50303,9 +50562,9 @@ class Vsetvli(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'SYSTEM_VSETVL'
+    category = "SYSTEM_VSETVL"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -50314,13 +50573,13 @@ class Vsetvli(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsetvli', machInst)
+        super().__init__("vsetvli", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
         rd_bits = RD(self.machInst)
         rs1_bits = RS1(self.machInst)
-        if 'operands' in dir():
+        if "operands" in dir():
             requested_vl = operands.src_val_0
             old_vtype = operands.vtype_val
             current_vl = operands.csr_vl
@@ -50333,7 +50592,7 @@ class Vsetvli(Instruction):
         new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
         vlmax = get_vlmax(new_vtype_val, 128)
         new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
-        if 'operands' in dir():
+        if "operands" in dir():
             result_0 = new_vl
             new_vl = new_vl
             new_vtype = new_vtype_val
@@ -50351,7 +50610,7 @@ class Vsetvli(Instruction):
 
         rd_bits = RD(self.machInst)
         rs1_bits = RS1(self.machInst)
-        if 'operands' in dir():
+        if "operands" in dir():
             requested_vl = operands.src_val_0
             old_vtype = operands.vtype_val
             current_vl = operands.csr_vl
@@ -50364,7 +50623,7 @@ class Vsetvli(Instruction):
         new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
         vlmax = get_vlmax(new_vtype_val, 128)
         new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
-        if 'operands' in dir():
+        if "operands" in dir():
             result_0 = new_vl
             new_vl = new_vl
             new_vtype = new_vtype_val
@@ -50372,7 +50631,6 @@ class Vsetvli(Instruction):
             xc.set_int_reg(RD(self.machInst), new_vl)
             xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
             xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
-
 
         # Return result dataclass
         try:
@@ -50385,9 +50643,9 @@ class Vsetvl(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'SYSTEM_VSETVL'
+    category = "SYSTEM_VSETVL"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -50396,13 +50654,13 @@ class Vsetvl(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsetvl', machInst)
+        super().__init__("vsetvl", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
         rd_bits = RD(self.machInst)
         rs1_bits = RS1(self.machInst)
-        if 'operands' in dir():
+        if "operands" in dir():
             requested_vl = operands.src_val_0
             requested_vtype = operands.src_val_1
             old_vtype = operands.vtype_val
@@ -50416,7 +50674,7 @@ class Vsetvl(Instruction):
         new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
         vlmax = get_vlmax(new_vtype_val, 128)
         new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
-        if 'operands' in dir():
+        if "operands" in dir():
             result_0 = new_vl
             new_vl = new_vl
             new_vtype = new_vtype_val
@@ -50434,7 +50692,7 @@ class Vsetvl(Instruction):
 
         rd_bits = RD(self.machInst)
         rs1_bits = RS1(self.machInst)
-        if 'operands' in dir():
+        if "operands" in dir():
             requested_vl = operands.src_val_0
             requested_vtype = operands.src_val_1
             old_vtype = operands.vtype_val
@@ -50448,7 +50706,7 @@ class Vsetvl(Instruction):
         new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
         vlmax = get_vlmax(new_vtype_val, 128)
         new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
-        if 'operands' in dir():
+        if "operands" in dir():
             result_0 = new_vl
             new_vl = new_vl
             new_vtype = new_vtype_val
@@ -50456,7 +50714,6 @@ class Vsetvl(Instruction):
             xc.set_int_reg(RD(self.machInst), new_vl)
             xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
             xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
-
 
         # Return result dataclass
         try:
@@ -50469,9 +50726,9 @@ class Vsetivli(Instruction):
     # Instruction flags
     IsVector = True
     # Operation class
-    opClass = 'SimdAddOp'
+    opClass = "SimdAddOp"
     # Instruction category
-    category = 'SYSTEM_VSETVL'
+    category = "SYSTEM_VSETVL"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -50480,7 +50737,7 @@ class Vsetivli(Instruction):
     destRegSpecs = []
 
     def __init__(self, machInst):
-        super().__init__('vsetivli', machInst)
+        super().__init__("vsetivli", machInst)
 
     def execute(self, xc=None, trace_data=None):
 
@@ -50488,7 +50745,7 @@ class Vsetivli(Instruction):
         rs1_bits = -1
         requested_vl = UIMM_VSETIVLI(self.machInst)
         requested_vtype = ZIMM_VSETIVLI(self.machInst)
-        if 'operands' in dir():
+        if "operands" in dir():
             old_vtype = operands.vtype_val
             current_vl = operands.csr_vl
         else:
@@ -50498,7 +50755,7 @@ class Vsetivli(Instruction):
         new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
         vlmax = get_vlmax(new_vtype_val, 128)
         new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
-        if 'operands' in dir():
+        if "operands" in dir():
             result_0 = new_vl
             new_vl = new_vl
             new_vtype = new_vtype_val
@@ -50518,7 +50775,7 @@ class Vsetivli(Instruction):
         rs1_bits = -1
         requested_vl = UIMM_VSETIVLI(self.machInst)
         requested_vtype = ZIMM_VSETIVLI(self.machInst)
-        if 'operands' in dir():
+        if "operands" in dir():
             old_vtype = operands.vtype_val
             current_vl = operands.csr_vl
         else:
@@ -50528,7 +50785,7 @@ class Vsetivli(Instruction):
         new_vtype_val = get_new_vtype(old_vtype, requested_vtype, 64)
         vlmax = get_vlmax(new_vtype_val, 128)
         new_vl = get_new_vl(current_vl, requested_vl, vlmax, rd_bits, rs1_bits)
-        if 'operands' in dir():
+        if "operands" in dir():
             result_0 = new_vl
             new_vl = new_vl
             new_vtype = new_vtype_val
@@ -50536,7 +50793,6 @@ class Vsetivli(Instruction):
             xc.set_int_reg(RD(self.machInst), new_vl)
             xc.write_misc_reg(RiscvISA.MISCREG_VL, new_vl)
             xc.write_misc_reg(RiscvISA.MISCREG_VTYPE, new_vtype_val)
-
 
         # Return result dataclass
         try:
@@ -50553,20 +50809,26 @@ class Beq(Instruction):
     IsDirectControl = True
     IsInteger = True
     # Operation class
-    opClass = 'CondBranchOp'
+    opClass = "CondBranchOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
+    srcRegSpecs = ["RS1", "RS2"]
     destRegSpecs = []
     # Instruction category
-    category = 'BRANCH'
+    category = "BRANCH"
 
     def __init__(self, machInst):
-        super().__init__('beq', machInst)
+        super().__init__("beq", machInst)
         imm = 0
-        imm = (BIMM12BITS4TO1(self.machInst) << 1) | (BIMM12BITS10TO5(self.machInst) << 5) | (BIMM12BIT11(self.machInst) << 11) | (IMMSIGN(self.machInst) << 12); imm = sext(imm, 13)
+        imm = (
+            (BIMM12BITS4TO1(self.machInst) << 1)
+            | (BIMM12BITS10TO5(self.machInst) << 5)
+            | (BIMM12BIT11(self.machInst) << 11)
+            | (IMMSIGN(self.machInst) << 12)
+        )
+        imm = sext(imm, 13)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -50606,13 +50868,14 @@ class Beq(Instruction):
 
         # Construct and return result dataclass (new_npc for branches)
         _result = BranchResult(new_npc=NPC)
-        _result.branch_taken = (NPC != operands.npc_val)
+        _result.branch_taken = NPC != operands.npc_val
 
         return _result
 
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
+
 
 class Bne(Instruction):
     # Instruction flags
@@ -50622,20 +50885,26 @@ class Bne(Instruction):
     IsDirectControl = True
     IsInteger = True
     # Operation class
-    opClass = 'CondBranchOp'
+    opClass = "CondBranchOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
+    srcRegSpecs = ["RS1", "RS2"]
     destRegSpecs = []
     # Instruction category
-    category = 'BRANCH'
+    category = "BRANCH"
 
     def __init__(self, machInst):
-        super().__init__('bne', machInst)
+        super().__init__("bne", machInst)
         imm = 0
-        imm = (BIMM12BITS4TO1(self.machInst) << 1) | (BIMM12BITS10TO5(self.machInst) << 5) | (BIMM12BIT11(self.machInst) << 11) | (IMMSIGN(self.machInst) << 12); imm = sext(imm, 13)
+        imm = (
+            (BIMM12BITS4TO1(self.machInst) << 1)
+            | (BIMM12BITS10TO5(self.machInst) << 5)
+            | (BIMM12BIT11(self.machInst) << 11)
+            | (IMMSIGN(self.machInst) << 12)
+        )
+        imm = sext(imm, 13)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -50675,13 +50944,14 @@ class Bne(Instruction):
 
         # Construct and return result dataclass (new_npc for branches)
         _result = BranchResult(new_npc=NPC)
-        _result.branch_taken = (NPC != operands.npc_val)
+        _result.branch_taken = NPC != operands.npc_val
 
         return _result
 
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
+
 
 class Blt(Instruction):
     # Instruction flags
@@ -50691,20 +50961,26 @@ class Blt(Instruction):
     IsDirectControl = True
     IsInteger = True
     # Operation class
-    opClass = 'CondBranchOp'
+    opClass = "CondBranchOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
+    srcRegSpecs = ["RS1", "RS2"]
     destRegSpecs = []
     # Instruction category
-    category = 'BRANCH'
+    category = "BRANCH"
 
     def __init__(self, machInst):
-        super().__init__('blt', machInst)
+        super().__init__("blt", machInst)
         imm = 0
-        imm = (BIMM12BITS4TO1(self.machInst) << 1) | (BIMM12BITS10TO5(self.machInst) << 5) | (BIMM12BIT11(self.machInst) << 11) | (IMMSIGN(self.machInst) << 12); imm = sext(imm, 13)
+        imm = (
+            (BIMM12BITS4TO1(self.machInst) << 1)
+            | (BIMM12BITS10TO5(self.machInst) << 5)
+            | (BIMM12BIT11(self.machInst) << 11)
+            | (IMMSIGN(self.machInst) << 12)
+        )
+        imm = sext(imm, 13)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -50744,13 +51020,14 @@ class Blt(Instruction):
 
         # Construct and return result dataclass (new_npc for branches)
         _result = BranchResult(new_npc=NPC)
-        _result.branch_taken = (NPC != operands.npc_val)
+        _result.branch_taken = NPC != operands.npc_val
 
         return _result
 
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
+
 
 class Bge(Instruction):
     # Instruction flags
@@ -50760,20 +51037,26 @@ class Bge(Instruction):
     IsDirectControl = True
     IsInteger = True
     # Operation class
-    opClass = 'CondBranchOp'
+    opClass = "CondBranchOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
+    srcRegSpecs = ["RS1", "RS2"]
     destRegSpecs = []
     # Instruction category
-    category = 'BRANCH'
+    category = "BRANCH"
 
     def __init__(self, machInst):
-        super().__init__('bge', machInst)
+        super().__init__("bge", machInst)
         imm = 0
-        imm = (BIMM12BITS4TO1(self.machInst) << 1) | (BIMM12BITS10TO5(self.machInst) << 5) | (BIMM12BIT11(self.machInst) << 11) | (IMMSIGN(self.machInst) << 12); imm = sext(imm, 13)
+        imm = (
+            (BIMM12BITS4TO1(self.machInst) << 1)
+            | (BIMM12BITS10TO5(self.machInst) << 5)
+            | (BIMM12BIT11(self.machInst) << 11)
+            | (IMMSIGN(self.machInst) << 12)
+        )
+        imm = sext(imm, 13)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -50813,13 +51096,14 @@ class Bge(Instruction):
 
         # Construct and return result dataclass (new_npc for branches)
         _result = BranchResult(new_npc=NPC)
-        _result.branch_taken = (NPC != operands.npc_val)
+        _result.branch_taken = NPC != operands.npc_val
 
         return _result
 
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
+
 
 class Bltu(Instruction):
     # Instruction flags
@@ -50829,20 +51113,26 @@ class Bltu(Instruction):
     IsDirectControl = True
     IsInteger = True
     # Operation class
-    opClass = 'CondBranchOp'
+    opClass = "CondBranchOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
+    srcRegSpecs = ["RS1", "RS2"]
     destRegSpecs = []
     # Instruction category
-    category = 'BRANCH'
+    category = "BRANCH"
 
     def __init__(self, machInst):
-        super().__init__('bltu', machInst)
+        super().__init__("bltu", machInst)
         imm = 0
-        imm = (BIMM12BITS4TO1(self.machInst) << 1) | (BIMM12BITS10TO5(self.machInst) << 5) | (BIMM12BIT11(self.machInst) << 11) | (IMMSIGN(self.machInst) << 12); imm = sext(imm, 13)
+        imm = (
+            (BIMM12BITS4TO1(self.machInst) << 1)
+            | (BIMM12BITS10TO5(self.machInst) << 5)
+            | (BIMM12BIT11(self.machInst) << 11)
+            | (IMMSIGN(self.machInst) << 12)
+        )
+        imm = sext(imm, 13)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -50882,13 +51172,14 @@ class Bltu(Instruction):
 
         # Construct and return result dataclass (new_npc for branches)
         _result = BranchResult(new_npc=NPC)
-        _result.branch_taken = (NPC != operands.npc_val)
+        _result.branch_taken = NPC != operands.npc_val
 
         return _result
 
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
+
 
 class Bgeu(Instruction):
     # Instruction flags
@@ -50898,20 +51189,26 @@ class Bgeu(Instruction):
     IsDirectControl = True
     IsInteger = True
     # Operation class
-    opClass = 'CondBranchOp'
+    opClass = "CondBranchOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
+    srcRegSpecs = ["RS1", "RS2"]
     destRegSpecs = []
     # Instruction category
-    category = 'BRANCH'
+    category = "BRANCH"
 
     def __init__(self, machInst):
-        super().__init__('bgeu', machInst)
+        super().__init__("bgeu", machInst)
         imm = 0
-        imm = (BIMM12BITS4TO1(self.machInst) << 1) | (BIMM12BITS10TO5(self.machInst) << 5) | (BIMM12BIT11(self.machInst) << 11) | (IMMSIGN(self.machInst) << 12); imm = sext(imm, 13)
+        imm = (
+            (BIMM12BITS4TO1(self.machInst) << 1)
+            | (BIMM12BITS10TO5(self.machInst) << 5)
+            | (BIMM12BIT11(self.machInst) << 11)
+            | (IMMSIGN(self.machInst) << 12)
+        )
+        imm = sext(imm, 13)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -50951,13 +51248,14 @@ class Bgeu(Instruction):
 
         # Construct and return result dataclass (new_npc for branches)
         _result = BranchResult(new_npc=NPC)
-        _result.branch_taken = (NPC != operands.npc_val)
+        _result.branch_taken = NPC != operands.npc_val
 
         return _result
 
     # Optional: downstream can implement real PC state manipulation.
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
+
 
 class Jalr(Instruction):
     # Instruction flags
@@ -50967,20 +51265,20 @@ class Jalr(Instruction):
     IsJump = True
     IsUncondControl = True
     # Operation class
-    opClass = 'DirectBranchOp'
+    opClass = "DirectBranchOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'JUMP_JALR'
+    category = "JUMP_JALR"
 
     def __init__(self, machInst):
-        super().__init__('jalr', machInst)
+        super().__init__("jalr", machInst)
         imm = 0
-        imm = sext(IMM12(self.machInst), 12);
+        imm = sext(IMM12(self.machInst), 12)
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
@@ -51021,6 +51319,7 @@ class Jalr(Instruction):
             return pc + int(self.imm)
         return (int(rs1_val) + int(self.imm)) & ~1
 
+
 class Jal(Instruction):
     # Instruction flags
     IsControl = True
@@ -51029,21 +51328,26 @@ class Jal(Instruction):
     IsJump = True
     IsUncondControl = True
     # Operation class
-    opClass = 'DirectBranchOp'
+    opClass = "DirectBranchOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['RD']
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'JUMP_JAL'
+    category = "JUMP_JAL"
 
     def __init__(self, machInst):
-        super().__init__('jal', machInst)
+        super().__init__("jal", machInst)
         imm = 0
 
-        imm = (UJIMMBITS10TO1(self.machInst) << 1) | (UJIMMBIT11(self.machInst) << 11) | (UJIMMBITS19TO12(self.machInst) << 12) | (IMMSIGN(self.machInst) << 20)
+        imm = (
+            (UJIMMBITS10TO1(self.machInst) << 1)
+            | (UJIMMBIT11(self.machInst) << 11)
+            | (UJIMMBITS19TO12(self.machInst) << 12)
+            | (IMMSIGN(self.machInst) << 20)
+        )
         imm = sext(imm, 21)
 
         self.imm = imm
@@ -51085,13 +51389,14 @@ class Jal(Instruction):
     def branch_target(self, pc: int) -> int:
         return pc + int(self.imm)
 
+
 class Ecall(Instruction):
     # Instruction flags
     IsNonSpeculative = True
     IsSerializeAfter = True
     IsSyscall = True
     # Operation class
-    opClass = 'IprAccessOp'
+    opClass = "IprAccessOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -51099,10 +51404,10 @@ class Ecall(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'SYSTEM_PRIV'
+    category = "SYSTEM_PRIV"
 
     def __init__(self, machInst):
-        super().__init__('ecall', machInst)
+        super().__init__("ecall", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -51156,7 +51461,7 @@ class Ebreak(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'IprAccessOp'
+    opClass = "IprAccessOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -51164,10 +51469,10 @@ class Ebreak(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'SYSTEM_PRIV'
+    category = "SYSTEM_PRIV"
 
     def __init__(self, machInst):
-        super().__init__('ebreak', machInst)
+        super().__init__("ebreak", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -51210,7 +51515,7 @@ class Sret(Instruction):
     IsReturn = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -51218,10 +51523,10 @@ class Sret(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'SYSTEM_PRIV'
+    category = "SYSTEM_PRIV"
 
     def __init__(self, machInst):
-        super().__init__('sret', machInst)
+        super().__init__("sret", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -51268,7 +51573,7 @@ class Wfi(Instruction):
     IsSerializeAfter = True
     IsSquashAfter = True
     # Operation class
-    opClass = 'IprAccessOp'
+    opClass = "IprAccessOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -51276,10 +51581,10 @@ class Wfi(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'SYSTEM_PRIV'
+    category = "SYSTEM_PRIV"
 
     def __init__(self, machInst):
-        super().__init__('wfi', machInst)
+        super().__init__("wfi", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -51321,7 +51626,7 @@ class Sfence_vma(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = "No_OpClass"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -51329,10 +51634,10 @@ class Sfence_vma(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'SYSTEM_PRIV'
+    category = "SYSTEM_PRIV"
 
     def __init__(self, machInst):
-        super().__init__('sfence_vma', machInst)
+        super().__init__("sfence_vma", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -51365,7 +51670,7 @@ class Sinval_vvma(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = "No_OpClass"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -51373,10 +51678,10 @@ class Sinval_vvma(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'SYSTEM_PRIV'
+    category = "SYSTEM_PRIV"
 
     def __init__(self, machInst):
-        super().__init__('sinval_vvma', machInst)
+        super().__init__("sinval_vvma", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -51409,7 +51714,7 @@ class Sfence_w_inval(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = "No_OpClass"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -51417,10 +51722,10 @@ class Sfence_w_inval(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'SYSTEM_PRIV'
+    category = "SYSTEM_PRIV"
 
     def __init__(self, machInst):
-        super().__init__('sfence_w_inval', machInst)
+        super().__init__("sfence_w_inval", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -51453,7 +51758,7 @@ class Sfence_inval_ir(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = "No_OpClass"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -51461,10 +51766,10 @@ class Sfence_inval_ir(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'SYSTEM_PRIV'
+    category = "SYSTEM_PRIV"
 
     def __init__(self, machInst):
-        super().__init__('sfence_inval_ir', machInst)
+        super().__init__("sfence_inval_ir", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -51497,7 +51802,7 @@ class Hfence_vvma(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = "No_OpClass"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -51505,10 +51810,10 @@ class Hfence_vvma(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'SYSTEM_PRIV'
+    category = "SYSTEM_PRIV"
 
     def __init__(self, machInst):
-        super().__init__('hfence_vvma', machInst)
+        super().__init__("hfence_vvma", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -51541,7 +51846,7 @@ class Hinval_vvma(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = "No_OpClass"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -51549,10 +51854,10 @@ class Hinval_vvma(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'SYSTEM_PRIV'
+    category = "SYSTEM_PRIV"
 
     def __init__(self, machInst):
-        super().__init__('hinval_vvma', machInst)
+        super().__init__("hinval_vvma", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -51586,7 +51891,7 @@ class Mret(Instruction):
     IsReturn = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -51594,10 +51899,10 @@ class Mret(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'SYSTEM_PRIV'
+    category = "SYSTEM_PRIV"
 
     def __init__(self, machInst):
-        super().__init__('mret', machInst)
+        super().__init__("mret", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -51640,7 +51945,7 @@ class Mnret(Instruction):
     IsReturn = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -51648,10 +51953,10 @@ class Mnret(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'SYSTEM_PRIV'
+    category = "SYSTEM_PRIV"
 
     def __init__(self, machInst):
-        super().__init__('mnret', machInst)
+        super().__init__("mnret", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -51694,18 +51999,18 @@ class Hfence_gvma(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'No_OpClass'
+    opClass = "No_OpClass"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
+    srcRegSpecs = ["RS1", "RS2"]
     destRegSpecs = []
     # Instruction category
-    category = 'SYSTEM_PRIV'
+    category = "SYSTEM_PRIV"
 
     def __init__(self, machInst):
-        super().__init__('hfence_gvma', machInst)
+        super().__init__("hfence_gvma", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -51722,19 +52027,14 @@ class Hfence_gvma(Instruction):
 
         # Check RVH bit (bit 7) in MISA
         if not (misa & (1 << 7)):
-            raise IllegalInstFault(
-                            "hfence needs RVH",
-                            self.machInst)
+            raise IllegalInstFault("hfence needs RVH", self.machInst)
         # Check TVM bit (bit 20) in STATUS
         tvm = (status >> 20) & 0x1
         if pm < PRV_S or (pm == PRV_S and tvm == 1):
-            raise IllegalInstFault(
-                        "hfence in U or TVM on",
-                        self.machInst)
+            raise IllegalInstFault("hfence in U or TVM on", self.machInst)
         # MMU demapPage not available in Python backend
         # xc.tcBase().getMMUPtr().demapPage(Rs1, Rs2)
         pass  # Fence operation is implicit
-
 
         # Write destination operands
 
@@ -51755,19 +52055,14 @@ class Hfence_gvma(Instruction):
 
         # Check RVH bit (bit 7) in MISA
         if not (misa & (1 << 7)):
-            raise IllegalInstFault(
-                            "hfence needs RVH",
-                            self.machInst)
+            raise IllegalInstFault("hfence needs RVH", self.machInst)
         # Check TVM bit (bit 20) in STATUS
         tvm = (status >> 20) & 0x1
         if pm < PRV_S or (pm == PRV_S and tvm == 1):
-            raise IllegalInstFault(
-                        "hfence in U or TVM on",
-                        self.machInst)
+            raise IllegalInstFault("hfence in U or TVM on", self.machInst)
         # MMU demapPage not available in Python backend
         # xc.tcBase().getMMUPtr().demapPage(Rs1, Rs2)
         pass  # Fence operation is implicit
-
 
         # Construct and return result dataclass
         _result = SystemPrivResult()
@@ -51780,7 +52075,7 @@ class Hinval_gvma(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'IprAccessOp'
+    opClass = "IprAccessOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -51788,10 +52083,10 @@ class Hinval_gvma(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'SYSTEM_PRIV'
+    category = "SYSTEM_PRIV"
 
     def __init__(self, machInst):
-        super().__init__('hinval_gvma', machInst)
+        super().__init__("hinval_gvma", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -51823,18 +52118,18 @@ class Csrrw(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'IprAccessOp'
+    opClass = "IprAccessOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'CSR'
+    category = "CSR"
 
     def __init__(self, machInst):
-        super().__init__('csrrw', machInst)
+        super().__init__("csrrw", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -51842,7 +52137,7 @@ class Csrrw(Instruction):
 
         # Execute
         self.csr_num = bits(self.machInst, 31, 20)
-        self.csr_write_valid = (True)
+        self.csr_write_valid = True
 
         csr_num = bits(self.machInst, 31, 20)
         # CSR value pre-read at Phase A -> csr_val
@@ -51862,7 +52157,7 @@ class Csrrw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
         self.csr_num = bits(self.machInst, 31, 20)
-        self.csr_write_valid = (True)
+        self.csr_write_valid = True
 
         csr_num = bits(self.machInst, 31, 20)
         # CSR value pre-read at Phase A -> csr_val
@@ -51885,18 +52180,18 @@ class Csrrs(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'IprAccessOp'
+    opClass = "IprAccessOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'CSR'
+    category = "CSR"
 
     def __init__(self, machInst):
-        super().__init__('csrrs', machInst)
+        super().__init__("csrrs", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -51904,7 +52199,7 @@ class Csrrs(Instruction):
 
         # Execute
         self.csr_num = bits(self.machInst, 31, 20)
-        self.csr_write_valid = (RS1(self.machInst) != 0)
+        self.csr_write_valid = RS1(self.machInst) != 0
 
         csr_num = bits(self.machInst, 31, 20)
         data = operands.csr_val
@@ -51922,7 +52217,7 @@ class Csrrs(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
         self.csr_num = bits(self.machInst, 31, 20)
-        self.csr_write_valid = (RS1(self.machInst) != 0)
+        self.csr_write_valid = RS1(self.machInst) != 0
 
         csr_num = bits(self.machInst, 31, 20)
         data = operands.csr_val
@@ -51943,18 +52238,18 @@ class Csrrc(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'IprAccessOp'
+    opClass = "IprAccessOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'CSR'
+    category = "CSR"
 
     def __init__(self, machInst):
-        super().__init__('csrrc', machInst)
+        super().__init__("csrrc", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -51962,7 +52257,7 @@ class Csrrc(Instruction):
 
         # Execute
         self.csr_num = bits(self.machInst, 31, 20)
-        self.csr_write_valid = (RS1(self.machInst) != 0)
+        self.csr_write_valid = RS1(self.machInst) != 0
 
         csr_num = bits(self.machInst, 31, 20)
         data = operands.csr_val
@@ -51980,7 +52275,7 @@ class Csrrc(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
         self.csr_num = bits(self.machInst, 31, 20)
-        self.csr_write_valid = (RS1(self.machInst) != 0)
+        self.csr_write_valid = RS1(self.machInst) != 0
 
         csr_num = bits(self.machInst, 31, 20)
         data = operands.csr_val
@@ -52001,25 +52296,25 @@ class Csrrwi(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'IprAccessOp'
+    opClass = "IprAccessOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['RD']
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'CSR'
+    category = "CSR"
 
     def __init__(self, machInst):
-        super().__init__('csrrwi', machInst)
+        super().__init__("csrrwi", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
 
         # Execute
         self.csr_num = bits(self.machInst, 31, 20)
-        self.csr_write_valid = (True)
+        self.csr_write_valid = True
 
         csr_num = bits(self.machInst, 31, 20)
         data = operands.csr_val
@@ -52036,7 +52331,7 @@ class Csrrwi(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
         self.csr_num = bits(self.machInst, 31, 20)
-        self.csr_write_valid = (True)
+        self.csr_write_valid = True
 
         csr_num = bits(self.machInst, 31, 20)
         data = operands.csr_val
@@ -52057,25 +52352,25 @@ class Csrrsi(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'IprAccessOp'
+    opClass = "IprAccessOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['RD']
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'CSR'
+    category = "CSR"
 
     def __init__(self, machInst):
-        super().__init__('csrrsi', machInst)
+        super().__init__("csrrsi", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
 
         # Execute
         self.csr_num = bits(self.machInst, 31, 20)
-        self.csr_write_valid = (uimm != 0)
+        self.csr_write_valid = uimm != 0
 
         csr_num = bits(self.machInst, 31, 20)
         data = operands.csr_val
@@ -52092,7 +52387,7 @@ class Csrrsi(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
         self.csr_num = bits(self.machInst, 31, 20)
-        self.csr_write_valid = (uimm != 0)
+        self.csr_write_valid = uimm != 0
 
         csr_num = bits(self.machInst, 31, 20)
         data = operands.csr_val
@@ -52113,25 +52408,25 @@ class Csrrci(Instruction):
     IsNonSpeculative = True
     IsSerializeAfter = True
     # Operation class
-    opClass = 'IprAccessOp'
+    opClass = "IprAccessOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 1
     # Register index specifications
     srcRegSpecs = []
-    destRegSpecs = ['RD']
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'CSR'
+    category = "CSR"
 
     def __init__(self, machInst):
-        super().__init__('csrrci', machInst)
+        super().__init__("csrrci", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
 
         # Execute
         self.csr_num = bits(self.machInst, 31, 20)
-        self.csr_write_valid = (uimm != 0)
+        self.csr_write_valid = uimm != 0
 
         csr_num = bits(self.machInst, 31, 20)
         data = operands.csr_val
@@ -52148,7 +52443,7 @@ class Csrrci(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
         self.csr_num = bits(self.machInst, 31, 20)
-        self.csr_write_valid = (uimm != 0)
+        self.csr_write_valid = uimm != 0
 
         csr_num = bits(self.machInst, 31, 20)
         data = operands.csr_val
@@ -52168,20 +52463,20 @@ class Hlv_b(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('hlv_b', machInst)
+        super().__init__("hlv_b", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -52213,20 +52508,20 @@ class Hlv_bu(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('hlv_bu', machInst)
+        super().__init__("hlv_bu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -52259,20 +52554,20 @@ class Hsv_b(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'MemWriteOp'
+    opClass = "MemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
+    srcRegSpecs = ["RS1", "RS2"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_STORE'
+    category = "LSU_INT_STORE"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('hsv_b', machInst)
+        super().__init__("hsv_b", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -52285,7 +52580,6 @@ class Hsv_b(Instruction):
         Mem = Rs2
 
         xc.mem_write(EA, 1, Mem)
-
 
         return None
 
@@ -52307,20 +52601,20 @@ class Hlv_h(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('hlv_h', machInst)
+        super().__init__("hlv_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -52352,20 +52646,20 @@ class Hlv_hu(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('hlv_hu', machInst)
+        super().__init__("hlv_hu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -52397,20 +52691,20 @@ class Hlvx_hu(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('hlvx_hu', machInst)
+        super().__init__("hlvx_hu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -52443,20 +52737,20 @@ class Hsv_h(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'MemWriteOp'
+    opClass = "MemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
+    srcRegSpecs = ["RS1", "RS2"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_STORE'
+    category = "LSU_INT_STORE"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('hsv_h', machInst)
+        super().__init__("hsv_h", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -52469,7 +52763,6 @@ class Hsv_h(Instruction):
         Mem = Rs2
 
         xc.mem_write(EA, 2, Mem)
-
 
         return None
 
@@ -52491,20 +52784,20 @@ class Hlv_w(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('hlv_w', machInst)
+        super().__init__("hlv_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -52536,20 +52829,20 @@ class Hlv_wu(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('hlv_wu', machInst)
+        super().__init__("hlv_wu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -52581,20 +52874,20 @@ class Hlvx_wu(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('hlvx_wu', machInst)
+        super().__init__("hlvx_wu", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -52627,20 +52920,20 @@ class Hsv_w(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'MemWriteOp'
+    opClass = "MemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
+    srcRegSpecs = ["RS1", "RS2"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_STORE'
+    category = "LSU_INT_STORE"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('hsv_w', machInst)
+        super().__init__("hsv_w", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -52653,7 +52946,6 @@ class Hsv_w(Instruction):
         Mem = Rs2
 
         xc.mem_write(EA, 4, Mem)
-
 
         return None
 
@@ -52675,20 +52967,20 @@ class Hlv_d(Instruction):
     IsInteger = True
     IsLoad = True
     # Operation class
-    opClass = 'MemReadOp'
+    opClass = "MemReadOp"
     # Register operand counts
     numSrcRegs = 1
     numDestRegs = 1
     # Register index specifications
-    srcRegSpecs = ['RS1']
-    destRegSpecs = ['RD']
+    srcRegSpecs = ["RS1"]
+    destRegSpecs = ["RD"]
     # Instruction category
-    category = 'LSU_INT_LOAD'
+    category = "LSU_INT_LOAD"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('hlv_d', machInst)
+        super().__init__("hlv_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -52721,20 +53013,20 @@ class Hsv_d(Instruction):
     IsLoad = True
     IsStore = True
     # Operation class
-    opClass = 'MemWriteOp'
+    opClass = "MemWriteOp"
     # Register operand counts
     numSrcRegs = 2
     numDestRegs = 0
     # Register index specifications
-    srcRegSpecs = ['RS1', 'RS2']
+    srcRegSpecs = ["RS1", "RS2"]
     destRegSpecs = []
     # Instruction category
-    category = 'LSU_INT_STORE'
+    category = "LSU_INT_STORE"
     # Memory access size (bytes)
     mem_size = 8
 
     def __init__(self, machInst):
-        super().__init__('hsv_d', machInst)
+        super().__init__("hsv_d", machInst)
 
     def execute(self, xc=None, trace_data=None):
         EA = 0
@@ -52747,7 +53039,6 @@ class Hsv_d(Instruction):
         Mem = Rs2
 
         xc.mem_write(EA, 8, Mem)
-
 
         return None
 
@@ -52768,7 +53059,7 @@ class M5Op(Instruction):
     # Instruction flags
     pass  # No flags
     # Operation class
-    opClass = 'IntAluOp'
+    opClass = "IntAluOp"
     # Register operand counts
     numSrcRegs = 0
     numDestRegs = 0
@@ -52776,10 +53067,10 @@ class M5Op(Instruction):
     srcRegSpecs = []
     destRegSpecs = []
     # Instruction category
-    category = 'PSEUDO_OP'
+    category = "PSEUDO_OP"
 
     def __init__(self, machInst):
-        super().__init__('M5Op', machInst)
+        super().__init__("M5Op", machInst)
 
     def execute(self, xc=None, trace_data=None):
         # Read source operands
@@ -52799,4 +53090,3 @@ class M5Op(Instruction):
         _result = IntAluRRResult()
 
         return _result
-
