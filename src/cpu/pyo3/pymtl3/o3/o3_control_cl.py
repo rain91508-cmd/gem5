@@ -452,6 +452,18 @@ class O3ControlCL(Component):
             for tid in range(s._cfg_max_threads):
                 squash = s.commit._next_bc_rename_squash[tid]
                 rob_squashing = s.commit._next_bc_rename_rob_squashing[tid]
+                # Also continue walking while Rename is in Squashing and
+                # hasn't seen both done flags — Commit may exit
+                # ROBSquashing (internal walk done) before Rename's
+                # replay/free walks complete.
+                _REN_SQUASHING = 5
+                rename_needs_walk = (
+                    s.rename.get_status(tid) == _REN_SQUASHING
+                    and not (
+                        s.rename.get_replay_walk_done(tid)
+                        and s.rename.get_free_walk_done(tid)
+                    )
+                )
 
                 if squash:
                     walk_req = _make_squash_walk_req(
@@ -461,7 +473,7 @@ class O3ControlCL(Component):
                             s.commit._next_bc_rename_squash_seqnum[tid]
                         ),
                     )
-                elif rob_squashing:
+                elif rob_squashing or rename_needs_walk:
                     walk_req = _make_squash_walk_req(
                         rob_squash_walk_req=False,
                         rob_squash_walk_thread=tid,
@@ -473,13 +485,23 @@ class O3ControlCL(Component):
                 # Call ROB squash walk (via CallerIfcCL //= rob.rob_squash_walk)
                 if s.call_rob_squash_walk.rdy():
                     walk_resp = s.call_rob_squash_walk(walk_req)
-                    # Forward to Rename if there is valid data
+                    # Forward to Rename if there is valid data OR done/abort
+                    # flags are set. The done flags (rob_replay_walk_done,
+                    # rob_free_walk_done) are required for Rename to exit
+                    # Squashing status — they may appear in a beat with no
+                    # data when the walk has just completed.
                     has_data = False
                     for i in range(s._cfg_squash_width):
                         if walk_resp.rob_squash_walk_valid[i]:
                             has_data = True
                             break
-                    if has_data and s.call_rename_squash_walk.rdy():
+                    has_done = (
+                        walk_resp.rob_replay_walk_done
+                        or walk_resp.rob_free_walk_done
+                        or walk_resp.rob_squash_walk_abort
+                    )
+                    print(f"DBG BRIDGE tid={tid} squash={squash} rob_squashing={rob_squashing} has_data={has_data} has_done={has_done} replay_done={walk_resp.rob_replay_walk_done} free_done={walk_resp.rob_free_walk_done} rename_rdy={s.call_rename_squash_walk.rdy()}")
+                    if (has_data or has_done) and s.call_rename_squash_walk.rdy():
                         s.call_rename_squash_walk(walk_resp)
 
         # ------------------------------------------------------------------

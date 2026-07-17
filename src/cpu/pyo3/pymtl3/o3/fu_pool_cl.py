@@ -460,6 +460,17 @@ class FUPoolCL(Component):
                     operands = _build_operands(req.inst, req.operands_data)
                     result = req.inst.compute(operands)
 
+                    # DBG: trace compute for test_6/test_7 instructions
+                    _pc = getattr(req.inst, 'pc', 0)
+                    _seqnum = req.seqnum
+                    if 60 <= _seqnum <= 500:
+                        _cat = getattr(req.inst, 'category', '?')
+                        _r0 = getattr(result, 'result_0', '?')
+                        _od = req.operands_data
+                        _od_str = [f"0x{x & 0xFFFFFFFFFFFFFFFF:x}" if isinstance(x, int) else str(x) for x in _od]
+                        _r0_str = f"0x{_r0 & 0xFFFFFFFFFFFFFFFF:x}" if isinstance(_r0, int) else str(_r0)
+                        print(f"DBG FU-COMPUTE seqnum={_seqnum} pc=0x{_pc:x} cat={_cat} opers={_od_str} result_0={_r0_str}")
+
                     # Extract results
                     if _extract_results is not None:
                         category = getattr(req.inst, 'category', None)
@@ -588,10 +599,13 @@ class FUPoolCL(Component):
                     imm=getattr(inst, 'imm', 0),
                 )
             elif category == 'JUMP_JAL':
+                _pc = getattr(inst, 'pc', 0)
+                _imm = getattr(inst, 'imm', 0)
+                print(f"DBG FU-JAL pc={hex(_pc)} imm={hex(_imm)} target={hex(_pc + _imm)}")
                 return JumpJalOperands(
-                    pc_val=getattr(inst, 'pc', 0),
+                    pc_val=_pc,
                     npc_val=getattr(inst, 'npc', 0),
-                    imm=getattr(inst, 'imm', 0),
+                    imm=_imm,
                 )
             elif category == 'JUMP_JALR':
                 return JumpJalrOperands(
@@ -783,6 +797,7 @@ class FUPoolCL(Component):
                 if s.state_complete_int[fu].valid:
                     bundle = s.state_complete_int[fu]
                     s.pending_complete_fired_int[fu] = True
+                    print(f"DBG FU-COMPLETE seqnum={bundle.seqnum} fu={fu} squashed={bundle.squashed}")
                     s.fu_complete(bundle)
             # Float cluster
             for fu in range(s.cfg_num_fus_float):

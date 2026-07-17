@@ -141,6 +141,7 @@ class WriteBackCL(Component):
         # -------------------------------------------------------------------
         def _fu_complete_method():
             def method(bundle):
+                print(f"DBG WB-FU_COMPLETE seqnum={bundle.seqnum} tid={bundle.tid} squashed={bundle.squashed}")
                 s.pending_completion_inserts.append(bundle)
                 s.pending_complete[bundle.tid] += 1
             return method
@@ -310,12 +311,14 @@ class WriteBackCL(Component):
                         is_squashed = True
 
                 if is_squashed:
+                    print(f"DBG WB-WAKE seqnum={bundle.seqnum} squashed=True dests={list(bundle.wbinfo.dest_phys_reg[:bundle.dest_count])}")
                     s.wb_wake_destreg(
                         list(bundle.wbinfo.dest_phys_reg[:bundle.dest_count]),
                         bundle.decr_wb_outstanding,
                     )
                 else:
                     # Normal: wakeup → setReg → rf_write → CSR/branch/fault/ROB
+                    print(f"DBG WB-WAKE seqnum={bundle.seqnum} squashed=False dests={list(bundle.wbinfo.dest_phys_reg[:bundle.dest_count])}")
                     s.wb_wake_destreg(
                         list(bundle.wbinfo.dest_phys_reg[:bundle.dest_count]),
                         bundle.decr_wb_outstanding,

@@ -80,6 +80,15 @@ class IEWCL(Component):
             cfg_dispatch_width=cfg_dispatch_width,
         )
         s.iq = IQCL(cfg_max_threads=cfg_max_threads)
+        # Scoreboard created here (sibling of IQ). Reference passed to IQ
+        # via object.__setattr__ to bypass PyMTL3's Component child detection.
+        s.scoreboard = ScoreboardCL()  # cl_check: allow=R30
+        # Lost-wakeup fix: pass scoreboard reference to each cluster IQ for
+        # insert-time readiness check. Use object.__setattr__ to avoid
+        # PyMTL3 treating the scoreboard as a child of the IQ.
+        for _ciq in (s.iq.int_iq, s.iq.float_iq, s.iq.branch_iq,
+                      s.iq.vector_iq, s.iq.mem_iq):
+            object.__setattr__(_ciq, '_sb_ref', s.scoreboard)
         s.ro_int = ReadOperandIntCL()
         s.ro_float = ReadOperandFloatCL()
         s.ro_branch = ReadOperandBranchCL()
@@ -165,11 +174,22 @@ class IEWCL(Component):
         # 3 CalleeIfcCL bundle ports aliased to IEW's boundary (sb_unset,
         # sb_set, sb_query). The prior wb_sb_setReg external CallerIfcCL
         # is dropped — internal wiring replaces it.
-        s.scoreboard = ScoreboardCL()  # cl_check: allow=R30
+        # (Scoreboard component created earlier, sibling of IQ.)
         s.write_back.sb_setReg //= s.scoreboard.wb_set_req
         s.sb_unset = s.scoreboard.unset_req
         s.sb_set = s.scoreboard.set_req
         s.sb_query = s.scoreboard.query_req
+
+        # Lost-wakeup fix: constraint ensures Scoreboard.up_commit runs before
+        # IQ.up_commit so the IQ sees the latest committed scoreboard state
+        # when checking source readiness at insert time.
+        s.add_constraints(
+            U(s.scoreboard.up_commit) < U(s.iq.int_iq.up_commit),
+            U(s.scoreboard.up_commit) < U(s.iq.float_iq.up_commit),
+            U(s.scoreboard.up_commit) < U(s.iq.branch_iq.up_commit),
+            U(s.scoreboard.up_commit) < U(s.iq.vector_iq.up_commit),
+            U(s.scoreboard.up_commit) < U(s.iq.mem_iq.up_commit),
+        )
 
         # --- CSRFileCL (ADR 0011): peer of PhysRegFile + Scoreboard ---
         # IEW owns CSR state. Combinational read (csr_read) wired to all

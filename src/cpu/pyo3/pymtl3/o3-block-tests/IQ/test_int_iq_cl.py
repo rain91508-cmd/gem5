@@ -148,23 +148,31 @@ class TestSquash:
         dut = make_int_iq()
         dut.ic_squash(seqnum=100, tid=0)
         dut.sim_tick()
-        dut.sim_tick()
+        # Boundary set on first tick (auto-clear skipped same cycle)
         assert dut.state_squash_boundary[0] == 100
+        dut.sim_tick()
+        # Auto-clear on second tick: no squashed entries remain → boundary cleared
+        assert dut.state_squash_boundary[0] == 0
 
-    def test_squashed_issued_with_flag(self):
+    def test_squashed_entries_invalidated_immediately(self):
+        """Squashed entries (seqnum > boundary) are invalidated in the same
+        cycle as the squash, not lazily at issue time."""
         dut = make_int_iq(cfg_iq_size=8)
-        issue_calls = []
-        dut.iq_issue.method = lambda req: issue_calls.append(req)
-
+        # Insert a NOT-ready entry with seqnum=60 so it stays in IQ
+        # (ready entries get issued and freed immediately)
+        dut.iq_dispatch(_make_req(
+            seqnum=60, num_src=1, ready_src=[False],
+            src_regs=[PhysRegId(reg_class=REG_CLASS_INT, index=5, flat_index=5)],
+        ))
+        dut.sim_tick()
+        dut.sim_tick()
+        # Verify entry was inserted
+        assert _find_valid_entry(dut) is not None
+        # Squash at seqnum=50 — entry with seqnum=60 should be invalidated
         dut.ic_squash(seqnum=50, tid=0)
         dut.sim_tick()
-        dut.sim_tick()
-        dut.iq_dispatch(_make_req(seqnum=60, ready_src=[True, True]))
-        dut.sim_tick()
-        dut.sim_tick()
-
-        assert len(issue_calls) >= 1
-        assert issue_calls[0].squashed is True
+        # Entry should be gone (invalidated by squash)
+        assert _find_valid_entry(dut) is None
 
 
 def _find_valid_entry(dut):

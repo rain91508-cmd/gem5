@@ -48,26 +48,34 @@ class IQCL(Component):
         s.cfg_iq_size_mem = cfg_iq_size_mem
         # -------------------------------------------------------------------
         # 5 cluster IQ sub-components
+        # (Scoreboard reference is set by IEWCL via object.__setattr__ on
+        # each cluster IQ's _sb_ref attribute, for insert-time readiness
+        # check — lost-wakeup fix.)
         # -------------------------------------------------------------------
         s.int_iq = IntIQCL(  # cl_check: allow=R30
             cfg_iq_size=cfg_iq_size_int,
             cfg_max_threads=cfg_max_threads,
+            cfg_issue_width=P.IssueWidth_Int,
         )
         s.float_iq = FloatIQCL(
             cfg_iq_size=cfg_iq_size_float,
             cfg_max_threads=cfg_max_threads,
+            cfg_issue_width=P.IssueWidth_Float,
         )
         s.branch_iq = BranchIQCL(
             cfg_iq_size=cfg_iq_size_branch,
             cfg_max_threads=cfg_max_threads,
+            cfg_issue_width=P.IssueWidth_Branch,
         )
         s.vector_iq = VectorIQCL(
             cfg_iq_size=cfg_iq_size_vector,
             cfg_max_threads=cfg_max_threads,
+            cfg_issue_width=P.IssueWidth_Vector,
         )
         s.mem_iq = MemIQCL(  # cl_check: allow=R30
             cfg_iq_size=cfg_iq_size_mem,
             cfg_max_threads=cfg_max_threads,
+            cfg_issue_width=P.IssueWidth_Mem,
         )
 
         # -------------------------------------------------------------------
@@ -82,39 +90,52 @@ class IQCL(Component):
         s.iq_dispatch_default //= s.int_iq.iq_dispatch
 
         # -------------------------------------------------------------------
+        # Overflow buffer: when container rdy (or) says "yes" but the target
+        # cluster is full, buffer the req here. Drained by @update_ff
+        # up_drain_overflow after cluster IQs clear their pending_inserts.
+        # -------------------------------------------------------------------
+        s.pending_overflow = []  # list of reqs awaiting cluster space
+
+        # cl_check: const_func
+        def _get_cluster_iq(cluster_id):
+            if cluster_id == P.Cluster_Float:
+                return s.float_iq
+            elif cluster_id == P.Cluster_Branch:
+                return s.branch_iq
+            elif cluster_id == P.Cluster_Vector:
+                return s.vector_iq
+            elif cluster_id == P.Cluster_Mem:
+                return s.mem_iq
+            else:
+                return s.int_iq
+
+        # -------------------------------------------------------------------
         # Layer 1: iq_dispatch CalleeIfcCL (routes to cluster)
         # -------------------------------------------------------------------
         def _dispatch_method(req):
             op_class = req.inst.op_class if req.inst else ''
             cluster_id = P.get_cluster_for_opclass(op_class)
-            if cluster_id == P.Cluster_Float:
-                # cl_check: allow=R26  IQCL is a container that delegates to sub-IQs (float/branch/vector/mem). Direct calls are an internal implementation detail; interface abstraction would add unnecessary indirection for internal dispatch routing.
-                s.float_iq.iq_dispatch(req)
-            elif cluster_id == P.Cluster_Branch:
-                # cl_check: allow=R26  IQCL is a container that delegates to sub-IQs (float/branch/vector/mem). Direct calls are an internal implementation detail; interface abstraction would add unnecessary indirection for internal dispatch routing.
-                s.branch_iq.iq_dispatch(req)
-            elif cluster_id == P.Cluster_Vector:
-                # cl_check: allow=R26  IQCL is a container that delegates to sub-IQs (float/branch/vector/mem). Direct calls are an internal implementation detail; interface abstraction would add unnecessary indirection for internal dispatch routing.
-                s.vector_iq.iq_dispatch(req)
-            elif cluster_id == P.Cluster_Mem:
-                # cl_check: allow=R26  IQCL is a container that delegates to sub-IQs (float/branch/vector/mem). Direct calls are an internal implementation detail; interface abstraction would add unnecessary indirection for internal dispatch routing.
-                s.mem_iq.iq_dispatch(req)
+            target_iq = _get_cluster_iq(cluster_id)
+            if target_iq.iq_dispatch.rdy():
+                target_iq.iq_dispatch(req)
             else:
-                # Cluster_Int or NoNeedFU(-1) or unknown → IntIQ
-                s.iq_dispatch_default(req)
+                # Target cluster full — buffer for later drain
+                s.pending_overflow += [req]
 
         def _dispatch_rdy():
-            # IQ-1: Conservative rdy — require ALL clusters to have space.
-            # The target cluster is determined by op_class at dispatch time,
-            # but rdy() has no access to the request. Using `or` is permissive
-            # and unsafe (dispatch could call into a full cluster, causing
-            # RuntimeError or silent drop). Using `and` is conservative but
-            # safe (stalls until every cluster can accept any op_class).
+            # If overflow pending, stop accepting new dispatches until
+            # overflow is drained (prevents unbounded overflow growth).
+            if s.pending_overflow:
+                return False
+            # Permissive rdy — return True if ANY cluster has space.
+            # Each cluster IQ supports multi-insert per cycle (pending_inserts
+            # list). If the target cluster is full, _dispatch_method buffers
+            # the req in pending_overflow for next-cycle drain.
             return (
-                s.int_iq.iq_dispatch.rdy() and
-                s.float_iq.iq_dispatch.rdy() and
-                s.branch_iq.iq_dispatch.rdy() and
-                s.vector_iq.iq_dispatch.rdy() and
+                s.int_iq.iq_dispatch.rdy() or
+                s.float_iq.iq_dispatch.rdy() or
+                s.branch_iq.iq_dispatch.rdy() or
+                s.vector_iq.iq_dispatch.rdy() or
                 s.mem_iq.iq_dispatch.rdy()
             )
 
@@ -209,6 +230,32 @@ class IQCL(Component):
         s.up_commit_drain = up_commit_drain
 
         # -------------------------------------------------------------------
+        # @update_ff: drain pending_overflow → cluster IQs
+        # Runs AFTER cluster IQs' up_commit (which clears pending_inserts
+        # and inserts them into state_entries). This ensures rdy() reflects
+        # the post-commit state, so overflow reqs are only forwarded when
+        # the cluster truly has space.
+        # -------------------------------------------------------------------
+        @update_ff
+        def up_drain_overflow():
+            if s.reset:
+                s.pending_overflow = []
+            elif s.pending_overflow:
+                remaining = []
+                for oi in range(len(s.pending_overflow)):
+                    req = s.pending_overflow[oi]
+                    op_class = req.inst.op_class if req.inst else ''
+                    cluster_id = P.get_cluster_for_opclass(op_class)
+                    target_iq = _get_cluster_iq(cluster_id)
+                    if target_iq.iq_dispatch.rdy():
+                        target_iq.iq_dispatch(req)
+                    else:
+                        remaining += [req]
+                s.pending_overflow = remaining
+
+        s.up_drain_overflow = up_drain_overflow
+
+        # -------------------------------------------------------------------
         # Phase 3 (W4): Backward bus contribution.
         # Fires every cycle with IQ's contribution to the backward bus:
         #   bc_free_iq_entries[tid] - total free entries across all 5 clusters
@@ -279,3 +326,17 @@ class IQCL(Component):
             s.bc_contribution(bus)
 
         s.up_bc_contribute = up_bc_contribute
+
+        # -------------------------------------------------------------------
+        # Constraints (Pitfall 1)
+        # up_drain_overflow must run AFTER all cluster IQs' up_commit so
+        # that pending_inserts are cleared and state_entries updated before
+        # the overflow drain checks rdy().
+        # -------------------------------------------------------------------
+        s.add_constraints(
+            U(s.int_iq.up_commit) < U(s.up_drain_overflow),
+            U(s.float_iq.up_commit) < U(s.up_drain_overflow),
+            U(s.branch_iq.up_commit) < U(s.up_drain_overflow),
+            U(s.vector_iq.up_commit) < U(s.up_drain_overflow),
+            U(s.mem_iq.up_commit) < U(s.up_drain_overflow),
+        )

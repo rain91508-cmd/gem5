@@ -633,8 +633,13 @@ class BACCL(Component):
                 end_pc = search_addr
 
                 # Branch prediction if branch found
+                # Default next_pc for no-branch case: next FTQ starts at end_pc
+                # (exclusive upper bound, BAC Block Spec Section 3.3: pc = pc +
+                # fetchTargetWidth, pred_target = pc).  Branch-found cases
+                # overwrite next_pc below with fallthrough (end_pc + inst_size)
+                # or predicted target.
                 predict_taken = False
-                next_pc = end_pc + s._cfg_min_inst_size  # Conservative fallthrough
+                next_pc = end_pc
                 pred_resp = None
 
                 if branch_found and btb_resp is not None:

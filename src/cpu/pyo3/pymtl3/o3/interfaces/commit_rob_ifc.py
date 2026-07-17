@@ -149,6 +149,9 @@ class ROBReadHeadResp:
     youngest_seqnum: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
     )
+    done_squashing_per_thread: List[bool] = field(
+        default_factory=lambda: [True] * P.MaxThreads
+    )
     can_commit: bool = False
     free_entries: int = 0
     # Find support (combinational lookup by seqnum)
@@ -168,6 +171,7 @@ class ROBReadHeadResp:
             "is_empty_per_thread": list(self.is_empty_per_thread),
             "entries_changed": list(self.entries_changed),
             "youngest_seqnum": [_u48(v) for v in self.youngest_seqnum],
+            "done_squashing_per_thread": list(self.done_squashing_per_thread),
             "can_commit": bool(self.can_commit),
             "free_entries": self.free_entries,
             "find_inst": self.find_inst.to_dict(),
@@ -200,6 +204,9 @@ class ROBReadHeadResp:
                 "entries_changed", [False] * P.MaxThreads
             ),
             youngest_seqnum=d.get("youngest_seqnum", [0] * P.MaxThreads),
+            done_squashing_per_thread=d.get(
+                "done_squashing_per_thread", [True] * P.MaxThreads
+            ),
             can_commit=d.get("can_commit", False),
             free_entries=d.get("free_entries", 0),
             find_inst=ROBHeadInst.from_dict(

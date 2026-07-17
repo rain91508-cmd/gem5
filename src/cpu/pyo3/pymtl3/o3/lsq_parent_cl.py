@@ -1260,7 +1260,8 @@ class LSQParentCL(Component):
 
             # Fire squash_complete pulse (Spec §3.8)
             if s.pending_squash_complete:
-                s.squash_complete(s.pending_squash_tid)
+                if s.squash_complete.rdy.method is not None:
+                    s.squash_complete(s.pending_squash_tid)
 
             # ADR 0017 + ADR 0024 D2: Direct LSQ→StoreSet training path.
             # When LQCoreCL detects a violation, forward (store_pc, load_pc)

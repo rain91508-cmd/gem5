@@ -204,6 +204,15 @@ class ROBCL(Component):
         s._state_free_walk_in_progress = [False] * s._cfg_max_threads
         s._state_replay_walk_ptr = [0] * s._cfg_max_threads
         s._state_free_walk_ptr = [0] * s._cfg_max_threads
+        # Save original SQ and ckpt_seqnum from the first walk request
+        # so continue walks use the correct bounds (the bridge sends
+        # start_seqnum=0 on continue requests).
+        s._state_walk_sq = [0] * s._cfg_max_threads
+        s._state_walk_ckpt_seqnum = [0] * s._cfg_max_threads
+        # Save tail_ptr at new-walk time so continue walks can detect
+        # end-of-ROB (after squash, count/tail may change, but the walk
+        # must still process all entries that existed at squash time).
+        s._state_walk_tail = [0] * s._cfg_max_threads
         s._state_ckpt_seqnum = [0] * s._cfg_max_threads
         s._state_ckpt_slot_index = [0] * s._cfg_max_threads
         s._state_ckpt_save_seqnum = [0] * s._cfg_max_threads
@@ -228,6 +237,8 @@ class ROBCL(Component):
         s._next_free_walk_in_progress = [False] * s._cfg_max_threads
         s._next_replay_walk_ptr = [0] * s._cfg_max_threads
         s._next_free_walk_ptr = [0] * s._cfg_max_threads
+        s._next_walk_sq = [0] * s._cfg_max_threads
+        s._next_walk_ckpt_seqnum = [0] * s._cfg_max_threads
         s._next_ckpt_seqnum = [0] * s._cfg_max_threads
         s._next_ckpt_slot_index = [0] * s._cfg_max_threads
         s._next_ckpt_save_seqnum = [0] * s._cfg_max_threads
@@ -340,6 +351,7 @@ class ROBCL(Component):
             resp.is_empty_per_thread = [False] * n
             resp.entries_changed = [False] * n
             resp.youngest_seqnum = [0] * n
+            resp.done_squashing_per_thread = [True] * n
             tid = req.tid
             # Per-thread signals
             for t in range(n):
@@ -359,6 +371,7 @@ class ROBCL(Component):
                 resp.is_empty_per_thread[t] = (cnt == 0)
                 resp.entries_changed[t] = s._state_entries_changed[t]
                 resp.youngest_seqnum[t] = s._state_youngest_seqnum[t]
+                resp.done_squashing_per_thread[t] = s._state_done_squashing[t]
 
             can_commit_any = False
             for t in range(s._cfg_max_threads):
@@ -590,7 +603,16 @@ class ROBCL(Component):
             ckpt_seqnum = req.rob_squash_walk_ckpt_seqnum
             abort = False
 
+            print(f"DBG WALK tid={tid} new_req={req.rob_squash_walk_req} SQ={SQ} ckpt={ckpt_seqnum} replay_in_prog={s._state_replay_walk_in_progress[tid]} free_in_prog={s._state_free_walk_in_progress[tid]} saved_sq={s._state_walk_sq[tid]} saved_ckpt={s._state_walk_ckpt_seqnum[tid]} count={s._state_count[tid]}")
+
             if req.rob_squash_walk_req:
+                # New walk request — SQ and ckpt_seqnum are saved in the
+                # pending entry (not _next_*) because up_rob's state→next
+                # copy would clobber _next_walk_sq before up_rob_ff commits.
+                # The bridge sends start_seqnum=0 on continue reqs, so
+                # continue walks read from _state_walk_sq (committed from
+                # the pending entry by up_rob_ff).
+
                 # New walk request
                 if (s._state_replay_walk_in_progress[tid]
                         or s._state_free_walk_in_progress[tid]):
@@ -601,8 +623,8 @@ class ROBCL(Component):
                 if s._state_count[tid] == 0:
                     resp.rob_replay_walk_done = True
                     resp.rob_free_walk_done = True
-                    s._pending_replay_walk = [req, 0, False, True, abort]
-                    s._pending_free_walk = [req, 0, False, True, abort]
+                    s._pending_replay_walk = [req, 0, False, True, abort, SQ, ckpt_seqnum, s._state_tail_ptr[tid]]
+                    s._pending_free_walk = [req, 0, False, True, abort, SQ, ckpt_seqnum, s._state_tail_ptr[tid]]
                     return resp
 
                 max_e = s._state_max_entries[tid]
@@ -633,8 +655,8 @@ class ROBCL(Component):
 
                 if abort:
                     # Abort cycle: re-initialize pointers, no beats
-                    s._pending_replay_walk = [req, replay_ptr, True, False, abort]
-                    s._pending_free_walk = [req, free_ptr, True, False, abort]
+                    s._pending_replay_walk = [req, replay_ptr, True, False, abort, SQ, ckpt_seqnum, s._state_tail_ptr[tid]]
+                    s._pending_free_walk = [req, free_ptr, True, False, abort, SQ, ckpt_seqnum, s._state_tail_ptr[tid]]
                     return resp
 
                 # Produce beats for both phases
@@ -653,8 +675,13 @@ class ROBCL(Component):
                 beat_idx = 0
 
                 # Phase 2 beats (oldest->youngest, NOT FIP-limited)
+                _walk_tail = s._state_tail_ptr[tid]
                 for i in range(s._cfg_squash_width):
                     if replay_done:
+                        break
+                    # Stop if we've reached tail (all valid entries processed)
+                    if replay_ptr == _walk_tail:
+                        replay_done = True
                         break
                     phys_idx = s._phys_index(tid, replay_ptr)
                     entry = s._state_rob_entries[phys_idx]
@@ -701,13 +728,19 @@ class ROBCL(Component):
                 resp.rob_replay_walk_done = replay_done
                 resp.rob_free_walk_done = free_done
 
-                s._pending_replay_walk = [req, replay_ptr, not replay_done, replay_done, abort]
-                s._pending_free_walk = [req, free_ptr, not free_done, free_done, abort]
+                print(f"DBG WALK-NEW tid={tid} replay_done={replay_done} free_done={free_done} replay_ptr={replay_ptr} free_ptr={free_ptr} SQ={SQ} ckpt={ckpt_seqnum} abort={abort}")
+
+                s._pending_replay_walk = [req, replay_ptr, not replay_done, replay_done, abort, SQ, ckpt_seqnum, s._state_tail_ptr[tid]]
+                s._pending_free_walk = [req, free_ptr, not free_done, free_done, abort, SQ, ckpt_seqnum, s._state_tail_ptr[tid]]
                 return resp
 
             elif (s._state_replay_walk_in_progress[tid]
                     or s._state_free_walk_in_progress[tid]):
-                # Continue active walk(s)
+                # Continue active walk(s) — use saved SQ and ckpt_seqnum
+                # from the original new-walk request (the bridge sends
+                # start_seqnum=0 on continue requests).
+                SQ = s._state_walk_sq[tid]
+                ckpt_seqnum = s._state_walk_ckpt_seqnum[tid]
                 max_e = s._state_max_entries[tid]
                 replay_ptr = s._state_replay_walk_ptr[tid]
                 free_ptr = s._state_free_walk_ptr[tid]
@@ -720,8 +753,14 @@ class ROBCL(Component):
                 beat_idx = 0
 
                 # Phase 2 beats (NOT FIP-limited)
+                _walk_tail = s._state_walk_tail[tid]
                 for i in range(s._cfg_squash_width):
                     if replay_done:
+                        break
+                    # Stop if we've reached the saved tail (all entries that
+                    # existed at squash time have been processed)
+                    if replay_ptr == _walk_tail:
+                        replay_done = True
                         break
                     phys_idx = s._phys_index(tid, replay_ptr)
                     entry = s._state_rob_entries[phys_idx]
@@ -769,16 +808,18 @@ class ROBCL(Component):
                 resp.rob_replay_walk_done = replay_done
                 resp.rob_free_walk_done = free_done
 
-                s._pending_replay_walk = [req, replay_ptr, not replay_done, replay_done, False]
-                s._pending_free_walk = [req, free_ptr, not free_done, free_done, False]
+                print(f"DBG WALK-CONT tid={tid} replay_done={replay_done} free_done={free_done} replay_ptr={replay_ptr} free_ptr={free_ptr} SQ={SQ} ckpt={ckpt_seqnum}")
+
+                s._pending_replay_walk = [req, replay_ptr, not replay_done, replay_done, False, s._state_walk_sq[tid], s._state_walk_ckpt_seqnum[tid], s._state_walk_tail[tid]]
+                s._pending_free_walk = [req, free_ptr, not free_done, free_done, False, s._state_walk_sq[tid], s._state_walk_ckpt_seqnum[tid], s._state_walk_tail[tid]]
                 return resp
 
             else:
                 # No active walk and no new request
                 resp.rob_replay_walk_done = True
                 resp.rob_free_walk_done = True
-                s._pending_replay_walk = [req, 0, False, True, False]
-                s._pending_free_walk = [req, 0, False, True, False]
+                s._pending_replay_walk = [req, 0, False, True, False, s._state_walk_sq[tid], s._state_walk_ckpt_seqnum[tid], s._state_walk_tail[tid]]
+                s._pending_free_walk = [req, 0, False, True, False, s._state_walk_sq[tid], s._state_walk_ckpt_seqnum[tid], s._state_walk_tail[tid]]
                 return resp
 
         s.rob_squash_walk = CalleeIfcCL(
@@ -815,6 +856,9 @@ class ROBCL(Component):
                 s._next_free_walk_in_progress[tid] = s._state_free_walk_in_progress[tid]
                 s._next_replay_walk_ptr[tid] = s._state_replay_walk_ptr[tid]
                 s._next_free_walk_ptr[tid] = s._state_free_walk_ptr[tid]
+                # Note: _next_walk_sq/_next_walk_ckpt_seqnum are NOT copied
+                # from _state_* here — they are saved in the pending entry
+                # by the walk method and committed by up_rob_ff directly.
                 s._next_ckpt_seqnum[tid] = s._state_ckpt_seqnum[tid]
                 s._next_ckpt_slot_index[tid] = s._state_ckpt_slot_index[tid]
                 s._next_ckpt_save_seqnum[tid] = s._state_ckpt_save_seqnum[tid]
@@ -862,6 +906,9 @@ class ROBCL(Component):
                 s._state_free_walk_in_progress = [False] * s._cfg_max_threads
                 s._state_replay_walk_ptr = [0] * s._cfg_max_threads
                 s._state_free_walk_ptr = [0] * s._cfg_max_threads
+                s._state_walk_sq = [0] * s._cfg_max_threads
+                s._state_walk_ckpt_seqnum = [0] * s._cfg_max_threads
+                s._state_walk_tail = [0] * s._cfg_max_threads
                 s._state_ckpt_seqnum = [0] * s._cfg_max_threads
                 s._state_ckpt_slot_index = [0] * s._cfg_max_threads
                 s._state_ckpt_save_seqnum = [0] * s._cfg_max_threads
@@ -882,6 +929,8 @@ class ROBCL(Component):
                 s._next_free_walk_in_progress = [False] * s._cfg_max_threads
                 s._next_replay_walk_ptr = [0] * s._cfg_max_threads
                 s._next_free_walk_ptr = [0] * s._cfg_max_threads
+                s._next_walk_sq = [0] * s._cfg_max_threads
+                s._next_walk_ckpt_seqnum = [0] * s._cfg_max_threads
                 s._next_ckpt_seqnum = [0] * s._cfg_max_threads
                 s._next_ckpt_slot_index = [0] * s._cfg_max_threads
                 s._next_ckpt_save_seqnum = [0] * s._cfg_max_threads
@@ -911,6 +960,10 @@ class ROBCL(Component):
                 if rtid < s._cfg_max_threads:
                     s._state_replay_walk_ptr[rtid] = s._pending_replay_walk[1]
                     s._state_replay_walk_in_progress[rtid] = s._pending_replay_walk[2]
+                    # Commit saved SQ/ckpt_seqnum/tail from pending entry (index 5/6/7).
+                    s._state_walk_sq[rtid] = s._pending_replay_walk[5]
+                    s._state_walk_ckpt_seqnum[rtid] = s._pending_replay_walk[6]
+                    s._state_walk_tail[rtid] = s._pending_replay_walk[7]
                 s._pending_replay_walk = None
 
             if s._pending_free_walk is not None:

@@ -560,11 +560,13 @@ class SystemPrivResult:
 
 @dataclass
 class SystemFenceResult:
-    pass
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class SystemFenceIResult:
-    pass
+    fault_detect: bool = False
+    fault_type: int = 0
 
 @dataclass
 class SystemVsetvlResult:

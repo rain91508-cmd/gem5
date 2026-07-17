@@ -67,6 +67,11 @@ class DispatchCL(Component):
         s.cfg_dispatch_width = cfg_dispatch_width
         s.cfg_max_src_regs = cfg_max_src_regs
         s.cfg_max_dest_regs = cfg_max_dest_regs
+        # FIFO capacity must be >= 2 * rename_width so the dispatch can
+        # always accept a full rename batch (up to cfg_rename_width
+        # instructions for any single thread) even when the FIFO already
+        # holds cfg_rename_width entries from the previous batch.
+        s.cfg_dispatch_fifo_capacity = 2 * cfg_rename_width
 
         # -------------------------------------------------------------------
         # Persistent state — @update_ff commits pops, filters, FSM.
@@ -141,10 +146,19 @@ class DispatchCL(Component):
             # R20: guard checks pending_rename_req availability
             if s.pending_rename_req is not None:
                 return False
+            # The rename batch can contain up to cfg_rename_width
+            # instructions for any combination of threads. To guarantee
+            # the ENTIRE batch is accepted (no silent drops), EVERY
+            # thread's FIFO must have cfg_rename_width free space.
+            # Account for pending_rename_entries (not yet committed to
+            # state_fifos) using the worst case: all pending entries are
+            # for the same thread.
+            pending = s.pending_rename_entries_count
             for tid in range(s.cfg_max_threads):
-                if len(s.state_fifos[tid]) < s.cfg_rename_width:
-                    return True
-            return False
+                if (len(s.state_fifos[tid]) + pending + s.cfg_rename_width
+                        > s.cfg_dispatch_fifo_capacity):
+                    return False
+            return True
 
         s.rename_to_iew = CalleeIfcCL(
             method=_rename_method, rdy=_rename_rdy,
@@ -321,6 +335,8 @@ class DispatchCL(Component):
 
             # --- PC ---
             pc = inst_dict.get("ri_inst_pc", inst_dict.get("pc", 0))
+            inst_size = inst_dict.get("ri_inst_size", inst_dict.get("size", 4))
+            npc = pc + inst_size
 
             real_inst = inst_dict.get("inst")
             if real_inst is None and mach_inst != 0:
@@ -346,6 +362,8 @@ class DispatchCL(Component):
                 real_inst.phys_dest_reg = phys_dest
                 real_inst.numSrcRegs = num_srcs
                 real_inst.numDestRegs = num_dests
+                real_inst.pc = pc
+                real_inst.npc = npc
                 inst = real_inst
             else:
                 inst = types.SimpleNamespace(
@@ -356,6 +374,8 @@ class DispatchCL(Component):
                     phys_dest_reg=phys_dest,
                     numSrcRegs=num_srcs,
                     numDestRegs=num_dests,
+                    pc=pc,
+                    npc=npc,
                 )
 
             return IQDispatchReq(
@@ -381,6 +401,10 @@ class DispatchCL(Component):
         @update_once
         def up_process():
             # ---- 1. Push rename into pending_rename_entries (R15/R24 fix) ----
+            # Accept ALL valid instructions from the batch. The rdy()
+            # check guarantees the FIFOs have enough space for the entire
+            # batch (cfg_rename_width free space per thread). No capacity
+            # check here — dropping instructions causes ROB/IQ divergence.
             s.pending_rename_entries_count = 0
             if s.pending_rename_req is not None:
                 req = s.pending_rename_req
@@ -393,11 +417,10 @@ class DispatchCL(Component):
                     if inst_dict is None:
                         continue
                     tid = inst_dict.get("tid", 0)
-                    if len(s.state_fifos[tid]) + s.pending_rename_entries_count < s.cfg_rename_width:
-                        idx = s.pending_rename_entries_count
-                        s.pending_rename_entries[idx] = inst_dict
-                        s.pending_rename_entries_tid[idx] = tid
-                        s.pending_rename_entries_count += 1
+                    idx = s.pending_rename_entries_count
+                    s.pending_rename_entries[idx] = inst_dict
+                    s.pending_rename_entries_tid[idx] = tid
+                    s.pending_rename_entries_count += 1
                 s.pending_rename_req = None
 
             # ---- 2. Process squash: buffer filter boundaries (R15 fix) ----
@@ -411,13 +434,17 @@ class DispatchCL(Component):
                     s.pending_squash_seqnum[tid] = 0
 
             # ---- 3. Build pre-allocated dispatch view (R_FV04 fix) ----
-            # Combine state_fifos + pending entries, apply squash filter
+            # Combine state_fifos + pending entries, apply squash filter.
+            # Limit to cfg_rename_width entries per thread (the dispatch
+            # only reads the HEAD entry; extra entries are unnecessary).
             for tid in range(s.cfg_max_threads):
                 boundary = s.pending_fifo_filter[tid]
                 base = tid * s.cfg_rename_width
                 count = 0
                 # Copy from state_fifos (committed state)
-                for ei in range(s.cfg_rename_width):
+                for ei in range(s.cfg_dispatch_fifo_capacity):
+                    if count >= s.cfg_rename_width:
+                        break
                     if ei >= len(s.state_fifos[tid]):
                         break
                     entry = s.state_fifos[tid][ei]
@@ -428,6 +455,8 @@ class DispatchCL(Component):
                     count += 1
                 # Copy pending entries for this tid (R_FV02: use cfg_rename_width bound)
                 for pi in range(s.cfg_rename_width):
+                    if count >= s.cfg_rename_width:
+                        break
                     if pi >= s.pending_rename_entries_count:
                         break
                     if s.pending_rename_entries_tid[pi] == tid:
@@ -440,6 +469,8 @@ class DispatchCL(Component):
                 s.next_dispatch_view_counts[tid] = count
 
             # ---- 4. Round-robin dispatch with FSM awareness ----
+            # Dispatch up to cfg_dispatch_width instructions per cycle,
+            # advancing the head within each thread's dispatch view.
             dispatched_count = 0
             start_tid = s.state_rr_tid
 
@@ -452,70 +483,78 @@ class DispatchCL(Component):
                 if cur_fsm == FSM_IDLE or cur_fsm == FSM_SQUASHING:
                     continue
 
-                if s.next_dispatch_view_counts[tid] == 0:
+                view_count = s.next_dispatch_view_counts[tid]
+                if view_count == 0:
                     continue
 
                 base = tid * s.cfg_rename_width
-                head_inst = s.next_dispatch_view[base]
-                is_load = head_inst.get("ri_inst_is_load", head_inst.get("IsLoad", False))
-                is_store = head_inst.get("ri_inst_is_store", head_inst.get("IsStore", False))
+                # Inner loop: dispatch multiple instructions from this thread
+                for view_idx in range(view_count):
+                    if dispatched_count >= s.cfg_dispatch_width:
+                        break
 
-                load_blocked = is_load and not s.lsq_insert_load.rdy()
-                store_blocked = is_store and not s.lsq_insert_store.rdy()
-                iq_blocked = not s.iq_dispatch.rdy()
+                    head_inst = s.next_dispatch_view[base + view_idx]
+                    if head_inst is None:
+                        break
+                    is_load = head_inst.get("ri_inst_is_load", head_inst.get("IsLoad", False))
+                    is_store = head_inst.get("ri_inst_is_store", head_inst.get("IsStore", False))
 
-                if load_blocked or store_blocked or iq_blocked:
-                    if cur_fsm == FSM_RUNNING:
-                        s.pending_fsm_next[tid] = FSM_BLOCKED
-                    continue
+                    load_blocked = is_load and not s.lsq_insert_load.rdy()
+                    store_blocked = is_store and not s.lsq_insert_store.rdy()
+                    iq_blocked = not s.iq_dispatch.rdy()
 
-                if cur_fsm == FSM_BLOCKED:
-                    s.pending_fsm_next[tid] = FSM_RUNNING
+                    if load_blocked or store_blocked or iq_blocked:
+                        if cur_fsm == FSM_RUNNING:
+                            s.pending_fsm_next[tid] = FSM_BLOCKED
+                        break
 
-                dispatched_count += 1
-                iq_req = _build_iq_req(head_inst)
-                head_seqnum = head_inst.get("ri_inst_seqnum", head_inst.get("seqnum", 0))
-                head_pc = head_inst.get("ri_inst_pc", head_inst.get("pc", 0))
-                # Decode mem_size from mach_inst if not explicitly provided
-                head_mem_size = head_inst.get("mem_size", 0)
-                if head_mem_size == 0:
-                    _mi = head_inst.get(
-                        "ri_inst_static_opcode",
-                        head_inst.get("dr_inst_static_opcode", 0),
-                    )
-                    if _mi != 0:
-                        from .decode_cl import _extract_mem_size
-                        # cl_check: allow R32
-                        head_mem_size = _extract_mem_size(_mi)
-                if is_load:
-                    # Bug 5: pass dest_phys_reg so LSQ can construct
-                    # LSQExecuteRespBundle with correct wbinfo.dest_phys_reg
-                    # for WriteBack.  Loads have exactly 1 dest reg (even
-                    # lw x0 maps to a phys reg); default 0 if list is empty.
-                    dest_phys_reg = (
-                        iq_req.phys_dest_reg[0].flat_index
-                        if iq_req.phys_dest_reg else 0
-                    )
-                    lq_idx = s.lsq_insert_load(
-                        head_seqnum, tid,
-                        head_pc,
-                        mem_size=head_mem_size,
-                        is_lr=head_inst.get("IsLR", False),
-                        dest_phys_reg=dest_phys_reg,
-                    )
-                    iq_req.lq_idx = lq_idx
-                elif is_store:
-                    sq_idx = s.lsq_insert_store(
-                        head_seqnum, tid,
-                        head_pc,
-                        is_atomic=head_inst.get("IsAtomic", False),
-                        mem_size=head_mem_size,
-                        is_sc=head_inst.get("IsSC", False),
-                    )
-                    iq_req.sq_idx = sq_idx
-                s.iq_dispatch(iq_req)
+                    if cur_fsm == FSM_BLOCKED:
+                        s.pending_fsm_next[tid] = FSM_RUNNING
 
-                s.pending_fifo_pops[tid] += 1
+                    dispatched_count += 1
+                    iq_req = _build_iq_req(head_inst)
+                    head_seqnum = head_inst.get("ri_inst_seqnum", head_inst.get("seqnum", 0))
+                    head_pc = head_inst.get("ri_inst_pc", head_inst.get("pc", 0))
+                    # Decode mem_size from mach_inst if not explicitly provided
+                    head_mem_size = head_inst.get("mem_size", 0)
+                    if head_mem_size == 0:
+                        _mi = head_inst.get(
+                            "ri_inst_static_opcode",
+                            head_inst.get("dr_inst_static_opcode", 0),
+                        )
+                        if _mi != 0:
+                            from .decode_cl import _extract_mem_size
+                            # cl_check: allow R32
+                            head_mem_size = _extract_mem_size(_mi)
+                    if is_load:
+                        # Bug 5: pass dest_phys_reg so LSQ can construct
+                        # LSQExecuteRespBundle with correct wbinfo.dest_phys_reg
+                        # for WriteBack.  Loads have exactly 1 dest reg (even
+                        # lw x0 maps to a phys reg); default 0 if list is empty.
+                        dest_phys_reg = (
+                            iq_req.phys_dest_reg[0].flat_index
+                            if iq_req.phys_dest_reg else 0
+                        )
+                        lq_idx = s.lsq_insert_load(
+                            head_seqnum, tid,
+                            head_pc,
+                            mem_size=head_mem_size,
+                            is_lr=head_inst.get("IsLR", False),
+                            dest_phys_reg=dest_phys_reg,
+                        )
+                        iq_req.lq_idx = lq_idx
+                    elif is_store:
+                        sq_idx = s.lsq_insert_store(
+                            head_seqnum, tid,
+                            head_pc,
+                            is_atomic=head_inst.get("IsAtomic", False),
+                            mem_size=head_mem_size,
+                            is_sc=head_inst.get("IsSC", False),
+                        )
+                        iq_req.sq_idx = sq_idx
+                    s.iq_dispatch(iq_req)
+
+                    s.pending_fifo_pops[tid] += 1
 
             s.next_rr_tid = (start_tid + 1) % s.cfg_max_threads  # R15: buffer via next_
 
@@ -552,9 +591,12 @@ class DispatchCL(Component):
                 # ---- 0. Snapshot state_was_blocked BEFORE push/pop (W4) ----
                 # Captures last cycle's FIFO fullness so next cycle's
                 # @update_once can detect full->non-full transition.
+                # "Blocked" = FIFO can't accept a full rename batch
+                # (len + cfg_rename_width > cfg_dispatch_fifo_capacity).
                 for tid in range(s.cfg_max_threads):
                     s.state_was_blocked[tid] = (
-                        len(s.state_fifos[tid]) >= s.cfg_rename_width
+                        len(s.state_fifos[tid]) + s.cfg_rename_width
+                        > s.cfg_dispatch_fifo_capacity
                     )
 
                 # ---- 1. Commit pending rename entries -> state_fifos (R24: += instead of .append) ----
@@ -570,11 +612,17 @@ class DispatchCL(Component):
                     boundary = s.pending_fifo_filter[tid]
                     if boundary > 0:
                         filtered = []
-                        for si in range(s.cfg_rename_width):
+                        for si in range(s.cfg_dispatch_fifo_capacity):
                             if si >= len(s.state_fifos[tid]):
                                 break
                             entry = s.state_fifos[tid][si]
-                            if entry.get("seqnum", 0) <= boundary:
+                            # Bug fix: entries use "ri_inst_seqnum" key
+                            # (from Rename's to_dict). The old "seqnum"
+                            # key is only used by test harnesses.
+                            entry_seqnum = entry.get(
+                                "ri_inst_seqnum", entry.get("seqnum", 0)
+                            )
+                            if entry_seqnum <= boundary:
                                 filtered += [entry]
                         s.state_fifos[tid] = filtered
                         s.state_squash_boundary[tid] = boundary
@@ -637,7 +685,11 @@ class DispatchCL(Component):
             block_list = [False] * s.cfg_max_threads
             unblock_list = [False] * s.cfg_max_threads
             for tid in range(s.cfg_max_threads):
-                fifo_full = len(s.state_fifos[tid]) >= s.cfg_rename_width
+                # "Full" = can't accept a full rename batch
+                fifo_full = (
+                    len(s.state_fifos[tid]) + s.cfg_rename_width
+                    > s.cfg_dispatch_fifo_capacity
+                )
                 block_list[tid] = fifo_full
                 unblock_list[tid] = (
                     s.state_was_blocked[tid] and not fifo_full

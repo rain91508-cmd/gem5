@@ -10392,7 +10392,7 @@ class Zip(Instruction):
         Rd = _rvk_emu_zip_32(Rs1)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -10406,7 +10406,7 @@ class Zip(Instruction):
         Rd = _rvk_emu_zip_32(Rs1)
 
         # Construct and return result dataclass
-        _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRIResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -10441,7 +10441,7 @@ class Sha256sum0(Instruction):
         Rd = _rvk_emu_sha256sum0(Rs1)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -10455,7 +10455,7 @@ class Sha256sum0(Instruction):
         Rd = _rvk_emu_sha256sum0(Rs1)
 
         # Construct and return result dataclass
-        _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRIResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -10490,7 +10490,7 @@ class Sha256sum1(Instruction):
         Rd = _rvk_emu_sha256sum1(Rs1)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -10504,7 +10504,7 @@ class Sha256sum1(Instruction):
         Rd = _rvk_emu_sha256sum1(Rs1)
 
         # Construct and return result dataclass
-        _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRIResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -10539,7 +10539,7 @@ class Sha256sig0(Instruction):
         Rd = _rvk_emu_sha256sig0(Rs1)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -10553,7 +10553,7 @@ class Sha256sig0(Instruction):
         Rd = _rvk_emu_sha256sig0(Rs1)
 
         # Construct and return result dataclass
-        _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRIResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -10588,7 +10588,7 @@ class Sha256sig1(Instruction):
         Rd = _rvk_emu_sha256sig1(Rs1)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -10602,7 +10602,7 @@ class Sha256sig1(Instruction):
         Rd = _rvk_emu_sha256sig1(Rs1)
 
         # Construct and return result dataclass
-        _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRIResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -10833,7 +10833,7 @@ class Sm3p0(Instruction):
         Rd = _rvk_emu_sm3p0(Rs1)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -10847,7 +10847,7 @@ class Sm3p0(Instruction):
         Rd = _rvk_emu_sm3p0(Rs1)
 
         # Construct and return result dataclass
-        _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRIResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -10882,7 +10882,7 @@ class Sm3p1(Instruction):
         Rd = _rvk_emu_sm3p1(Rs1)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -10896,7 +10896,7 @@ class Sm3p1(Instruction):
         Rd = _rvk_emu_sm3p1(Rs1)
 
         # Construct and return result dataclass
-        _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRIResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -11689,7 +11689,7 @@ class Unzip(Instruction):
         Rd = _rvk_emu_unzip_32(Rs1)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -11703,7 +11703,7 @@ class Unzip(Instruction):
         Rd = _rvk_emu_unzip_32(Rs1)
 
         # Construct and return result dataclass
-        _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRIResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -12427,7 +12427,7 @@ class Addiw(Instruction):
         Rd = Rs1 + imm
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -12441,7 +12441,7 @@ class Addiw(Instruction):
         Rd = Rs1 + imm
 
         # Construct and return result dataclass
-        _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRIResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -17546,7 +17546,7 @@ class Sha512sum0r(Instruction):
         Rd = _rvk_emu_sha512sum0r(Rs1, Rs2)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -17560,7 +17560,7 @@ class Sha512sum0r(Instruction):
         Rd = _rvk_emu_sha512sum0r(Rs1, Rs2)
 
         # Construct and return result dataclass
-        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -17592,7 +17592,7 @@ class Sha512sum1r(Instruction):
         Rd = _rvk_emu_sha512sum1r(Rs1, Rs2)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -17606,7 +17606,7 @@ class Sha512sum1r(Instruction):
         Rd = _rvk_emu_sha512sum1r(Rs1, Rs2)
 
         # Construct and return result dataclass
-        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -17638,7 +17638,7 @@ class Sha512sig0l(Instruction):
         Rd = _rvk_emu_sha512sig0l(Rs1, Rs2)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -17652,7 +17652,7 @@ class Sha512sig0l(Instruction):
         Rd = _rvk_emu_sha512sig0l(Rs1, Rs2)
 
         # Construct and return result dataclass
-        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -17684,7 +17684,7 @@ class Sha512sig1l(Instruction):
         Rd = _rvk_emu_sha512sig1l(Rs1, Rs2)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -17698,7 +17698,7 @@ class Sha512sig1l(Instruction):
         Rd = _rvk_emu_sha512sig1l(Rs1, Rs2)
 
         # Construct and return result dataclass
-        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -17730,7 +17730,7 @@ class Sha512sig0h(Instruction):
         Rd = _rvk_emu_sha512sig0h(Rs1, Rs2)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -17744,7 +17744,7 @@ class Sha512sig0h(Instruction):
         Rd = _rvk_emu_sha512sig0h(Rs1, Rs2)
 
         # Construct and return result dataclass
-        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -17776,7 +17776,7 @@ class Sha512sig1h(Instruction):
         Rd = _rvk_emu_sha512sig1h(Rs1, Rs2)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -17790,7 +17790,7 @@ class Sha512sig1h(Instruction):
         Rd = _rvk_emu_sha512sig1h(Rs1, Rs2)
 
         # Construct and return result dataclass
-        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -17821,7 +17821,7 @@ class Aes32esi(Instruction):
         bs = BS(self.machInst)
         Rd = _rvk_emu_aes32esi(Rs1, Rs2, bs)
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -17834,7 +17834,7 @@ class Aes32esi(Instruction):
         bs = BS(self.machInst)
         Rd = _rvk_emu_aes32esi(Rs1, Rs2, bs)
         # Construct and return result dataclass
-        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -17865,7 +17865,7 @@ class Aes32esmi(Instruction):
         bs = BS(self.machInst)
         Rd = _rvk_emu_aes32esmi(Rs1, Rs2, bs)
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -17878,7 +17878,7 @@ class Aes32esmi(Instruction):
         bs = BS(self.machInst)
         Rd = _rvk_emu_aes32esmi(Rs1, Rs2, bs)
         # Construct and return result dataclass
-        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -17909,7 +17909,7 @@ class Aes32dsi(Instruction):
         bs = BS(self.machInst)
         Rd = _rvk_emu_aes32dsi(Rs1, Rs2, bs)
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -17922,7 +17922,7 @@ class Aes32dsi(Instruction):
         bs = BS(self.machInst)
         Rd = _rvk_emu_aes32dsi(Rs1, Rs2, bs)
         # Construct and return result dataclass
-        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -17953,7 +17953,7 @@ class Aes32dsmi(Instruction):
         bs = BS(self.machInst)
         Rd = _rvk_emu_aes32dsmi(Rs1, Rs2, bs)
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -17966,7 +17966,7 @@ class Aes32dsmi(Instruction):
         bs = BS(self.machInst)
         Rd = _rvk_emu_aes32dsmi(Rs1, Rs2, bs)
         # Construct and return result dataclass
-        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -17997,7 +17997,7 @@ class Sm4ed(Instruction):
         bs = BS(self.machInst)
         Rd = _rvk_emu_sm4ed(Rs1, Rs2, bs)
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -18010,7 +18010,7 @@ class Sm4ed(Instruction):
         bs = BS(self.machInst)
         Rd = _rvk_emu_sm4ed(Rs1, Rs2, bs)
         # Construct and return result dataclass
-        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 
@@ -18087,7 +18087,7 @@ class Sm4ks(Instruction):
         bs = BS(self.machInst)
         Rd = _rvk_emu_sm4ks(Rs1, Rs2, bs)
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), Rd & 0xFFFFFFFF)
+        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
 
         return None
 
@@ -18100,7 +18100,7 @@ class Sm4ks(Instruction):
         bs = BS(self.machInst)
         Rd = _rvk_emu_sm4ks(Rs1, Rs2, bs)
         # Construct and return result dataclass
-        _result = IntAluRRResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRRResult(result_0=signed_word(Rd & 0xFFFFFFFF))
 
         return _result
 

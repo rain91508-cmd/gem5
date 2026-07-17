@@ -91,7 +91,7 @@ class IntIQCL(Component):
         # Layer 1 pending: dispatch insert, wakeup deltas, squash delta
         # (set by CalleeIfcCL methods, consumed by @update_ff)
         # -------------------------------------------------------------------
-        s.pending_insert = None  # IQDispatchReq or None
+        s.pending_inserts = []  # list of IQDispatchReq (multi-insert per cycle)
         s.pending_wakeup_dests = []  # list of (flat_indices, decr_wb_outstanding)
         s.pending_squash = [0] * s.cfg_max_threads
         s.pending_non_spec_release = 0  # seqnum to unblock (from Commit)
@@ -122,16 +122,21 @@ class IntIQCL(Component):
         # Layer 1: iq_dispatch CalleeIfcCL
         # -------------------------------------------------------------------
         def _dispatch_method(req):
-            s.pending_insert = req
+            s.pending_inserts += [req]
 
         def _dispatch_rdy():
-            # R20: guard checks pending_insert availability
-            if s.pending_insert is not None:
+            # R20: guard checks pending_inserts capacity
+            # Allow up to MaxWidth inserts per cycle (dispatch width).
+            if len(s.pending_inserts) >= P.MaxWidth:
                 return False
+            # Check free slots: count both valid entries AND pending inserts
+            # (pending_inserts will consume slots in @update_ff this cycle).
+            used = 0
             for i in range(s.cfg_iq_size):
-                if not s.state_entries[i]["valid"]:
-                    return True
-            return False
+                if s.state_entries[i]["valid"]:
+                    used += 1
+            free = s.cfg_iq_size - used - len(s.pending_inserts)
+            return free > 0
 
         s.iq_dispatch = CalleeIfcCL(
             method=_dispatch_method, rdy=_dispatch_rdy,
@@ -141,6 +146,7 @@ class IntIQCL(Component):
         # Layer 1: wb_wake_destreg CalleeIfcCL (ADR 0028)
         # -------------------------------------------------------------------
         def _wake_method(dest_regs, decr_wb_outstanding):
+            print(f"DBG IQ-WAKE dests={list(dest_regs)} decr={decr_wb_outstanding}")
             s.pending_wakeup_dests += [(list(dest_regs), decr_wb_outstanding)]  # R24: += instead of .append
 
         def _wake_rdy():
@@ -260,13 +266,14 @@ class IntIQCL(Component):
                 s.state_depend_graph = _make_depend_graph()
                 s.state_age_matrix = _make_age_matrix()
                 s.state_squash_boundary = [0] * s.cfg_max_threads
-                s.pending_insert = None
+                s.pending_inserts = []
                 s.pending_wakeup_dests = []
                 s.pending_squash = [0] * s.cfg_max_threads
                 s.pending_issues = []
                 s.pending_free_indices = []  # R17
                 s.pending_non_spec_release = 0
             else:
+                print(f"DBG IQ-UPCOMMIT id={id(s)} pend_ins={len(s.pending_inserts)} pend_wake={len(s.pending_wakeup_dests)}")
                 # --- 1. Deallocate issued entries ---
                 # R23: use range(N) instead of iterating list
                 for pi in range(s.cfg_iq_size):
@@ -311,6 +318,7 @@ class IntIQCL(Component):
                         if 0 <= flat_idx < s.cfg_num_phys_regs:
                             dg = s.state_depend_graph[flat_idx]
                             ndg = len(dg)
+                            print(f"DBG IQ-APPLY-WAKE flat_idx={flat_idx} dg_len={ndg} entries={[dg[i] for i in range(min(ndg, s.cfg_iq_size))]}")
                             for dgi in range(s.cfg_iq_size):
                                 if dgi >= ndg:
                                     break
@@ -325,6 +333,7 @@ class IntIQCL(Component):
                                                 break
                                             if srcs[s_idx].flat_index == flat_idx:
                                                 s.state_entries[dep_idx]["src_ready"][s_idx] = True
+                                                print(f"DBG IQ-WOKE entry={dep_idx} seqnum={dep_inst.seqnum} src_idx={s_idx} flat={flat_idx}")
                                                 break
                                         # R_FV08: explicit loop instead of all()
                                         # Bug fix: bound by ns (actual src reg count),
@@ -338,11 +347,12 @@ class IntIQCL(Component):
                                                 _all_ready = False
                                                 break
                                         s.state_entries[dep_idx]["all_srcs_ready"] = _all_ready
+                                        print(f"DBG IQ-READY entry={dep_idx} seqnum={dep_inst.seqnum} all_ready={_all_ready}")
                 s.pending_wakeup_dests.clear()
 
-                # --- 3. Apply dispatch insert ---
-                if s.pending_insert is not None:
-                    req = s.pending_insert
+                # --- 3. Apply dispatch inserts (multi-insert per cycle) ---
+                for _ins_idx in range(len(s.pending_inserts)):
+                    req = s.pending_inserts[_ins_idx]
                     for i in range(s.cfg_iq_size):
                         if not s.state_entries[i]["valid"]:
                             entry = s.state_entries[i]
@@ -354,11 +364,39 @@ class IntIQCL(Component):
                             # (no real data dependencies), block issue until
                             # scheduleNonSpec from Commit.
                             entry["is_non_spec"] = getattr(req, "is_non_speculative", False)
-                            # R_FV02: use cfg_max_src_regs
+                            # Lost-wakeup fix: check scoreboard at insert time.
+                            # ready_src_idx from rename may be stale (producer
+                            # completed between rename and dispatch). Query the
+                            # current scoreboard state to catch missed wakeups.
+                            # Requires constraint: Scoreboard.up_commit < up_commit.
+                            # _sb_ref is set by IEWCL via object.__setattr__.
+                            _sb = getattr(s, '_sb_ref', None)
+                            nps = len(req.phys_src_reg) if req.phys_src_reg else 0
                             for s_idx in range(s.cfg_max_src_regs):
                                 if s_idx >= req.num_src_regs:
                                     break
-                                entry["src_ready"][s_idx] = req.ready_src_idx[s_idx]
+                                src_ready = bool(req.ready_src_idx[s_idx]) if s_idx < len(req.ready_src_idx) else True
+                                if not src_ready and _sb is not None:
+                                    if s_idx < nps:
+                                        flat = req.phys_src_reg[s_idx].flat_index
+                                        if 0 <= flat < s.cfg_num_phys_regs:
+                                            # Check state_reg_scoreboard AND
+                                            # pending_unset bypass (same logic as
+                                            # Scoreboard.getReg). A phys reg is
+                                            # ready only if state=1 AND no
+                                            # pending_unset. Without the bypass
+                                            # check, the IQ would incorrectly
+                                            # mark a just-unset reg as ready.
+                                            sb_val = _sb.state_reg_scoreboard[flat]
+                                            if sb_val:
+                                                unset_pending = False
+                                                for pu in _sb.pending_unset:
+                                                    if pu.valid and pu.phys_reg.flat_index == flat:
+                                                        unset_pending = True
+                                                        break
+                                                if not unset_pending:
+                                                    src_ready = True
+                                entry["src_ready"][s_idx] = src_ready
                             # R_FV08: explicit loop instead of all()
                             _all_ready = True
                             for s_idx in range(s.cfg_max_src_regs):
@@ -371,11 +409,10 @@ class IntIQCL(Component):
                             # Non-spec: no dependGraph registration (no real deps)
                             if not entry["is_non_spec"]:
                                 # Register as dependent of not-ready producers
-                                nps = len(req.phys_src_reg)
                                 for s_idx in range(s.cfg_max_src_regs):
                                     if s_idx >= nps:
                                         break
-                                    if s_idx < len(req.ready_src_idx) and not req.ready_src_idx[s_idx]:
+                                    if not entry["src_ready"][s_idx]:
                                         src_reg = req.phys_src_reg[s_idx]
                                         if 0 <= src_reg.flat_index < s.cfg_num_phys_regs:
                                             s.state_depend_graph[src_reg.flat_index] += [i]
@@ -384,7 +421,7 @@ class IntIQCL(Component):
                                 if s.state_entries[j]["valid"] and j != i:
                                     s.state_age_matrix[j][i] = True
                             break
-                    s.pending_insert = None
+                s.pending_inserts.clear()
 
                 # --- 4. Apply non-spec release (Commit → IQ) ---
                 if s.pending_non_spec_release > 0:
@@ -396,11 +433,64 @@ class IntIQCL(Component):
                             break
                     s.pending_non_spec_release = 0
 
-                # --- 5. Apply squash ---
+                # --- 5. Apply squash: set boundary AND invalidate squashed entries ---
+                # Squashed entries (seqnum > boundary) must be immediately
+                # invalidated, not just lazily marked at issue time. Otherwise
+                # not-ready squashed entries would stay in the IQ forever,
+                # blocking dispatch and wasting entries.
+                _squash_this_cycle = [False] * s.cfg_max_threads
                 for tid in range(s.cfg_max_threads):
                     if s.pending_squash[tid] > 0:
                         s.state_squash_boundary[tid] = s.pending_squash[tid]
                         s.pending_squash[tid] = 0
+                        _squash_this_cycle[tid] = True
+                        # Invalidate all entries with seqnum > boundary
+                        for i in range(s.cfg_iq_size):
+                            entry = s.state_entries[i]
+                            if (entry["valid"] and entry["inst"] is not None
+                                    and entry["tid"] == tid
+                                    and entry["inst"].seqnum > s.state_squash_boundary[tid]):
+                                # Clean up depend_graph: remove this entry from
+                                # all source registers' dependent lists
+                                inst = entry["inst"]
+                                if inst is not None:
+                                    srcs = inst.phys_src_reg if inst.phys_src_reg else []
+                                    n_srcs = len(srcs)
+                                    for sri in range(s.cfg_max_src_regs):
+                                        if sri >= n_srcs:
+                                            break
+                                        flat = srcs[sri].flat_index
+                                        if 0 <= flat < s.cfg_num_phys_regs:
+                                            dg = s.state_depend_graph[flat]
+                                            if i in dg:
+                                                dg.remove(i)
+                                # Clean up age_matrix
+                                for j in range(s.cfg_iq_size):
+                                    s.state_age_matrix[i][j] = False
+                                    s.state_age_matrix[j][i] = False
+                                # Invalidate entry
+                                entry["valid"] = False
+                                entry["inst"] = None
+
+                # --- 6. Auto-clear squash boundary when no squashed entries remain ---
+                # Once all entries with seqnum > boundary have been invalidated
+                # (above) or issued, clear the boundary so new instructions
+                # from the correct path (post-redirect) are not marked as squashed.
+                # Skip auto-clear in the same cycle as the squash to allow the
+                # boundary to persist for at least one cycle (correct behavior:
+                # new entries from the wrong path may still arrive this cycle).
+                for tid in range(s.cfg_max_threads):
+                    if s.state_squash_boundary[tid] > 0 and not _squash_this_cycle[tid]:
+                        has_squashed = False
+                        for i in range(s.cfg_iq_size):
+                            entry_i = s.state_entries[i]
+                            if (entry_i["valid"] and entry_i["inst"] is not None
+                                    and entry_i["tid"] == tid
+                                    and entry_i["inst"].seqnum > s.state_squash_boundary[tid]):
+                                has_squashed = True
+                                break
+                        if not has_squashed:
+                            s.state_squash_boundary[tid] = 0
 
         s.up_commit = up_commit
 

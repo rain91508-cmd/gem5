@@ -82,7 +82,7 @@ class MemIQCL(Component):
         # -------------------------------------------------------------------
         # Layer 1 pending (set by CalleeIfcCL, consumed by @update_ff)
         # -------------------------------------------------------------------
-        s.pending_insert = None
+        s.pending_inserts = []  # list of IQDispatchReq (multi-insert per cycle)
         s.pending_wakeup_dests = []
         s.pending_squash = [0] * s.cfg_max_threads
 
@@ -95,17 +95,19 @@ class MemIQCL(Component):
 
         # --- iq_dispatch CalleeIfcCL ---
         def _dispatch_method(req):
-            s.pending_insert = req
+            s.pending_inserts += [req]
 
         def _dispatch_rdy():
-            # R20: guard checks pending_insert availability
-            if s.pending_insert is not None:
+            # R20: guard checks pending_inserts capacity
+            if len(s.pending_inserts) >= P.MaxWidth:
                 return False
             # MEMIQ-1: Require at least 2 free entries — stores split into
             # STA+STD (2 entries). Loads only need 1, but we can't know the
             # next request type at rdy() time. Conservative but safe.
+            # Account for pending_inserts (each may need 1-2 slots).
             free = sum(1 for i in range(s.cfg_iq_size)
                        if not s.state_entries[i]["valid"])
+            free -= len(s.pending_inserts)  # each pending takes at least 1 slot
             return free >= 2
 
         s.iq_dispatch = CalleeIfcCL(method=_dispatch_method, rdy=_dispatch_rdy)
@@ -234,7 +236,7 @@ class MemIQCL(Component):
                 s.state_depend_graph = _make_depend_graph()
                 s.state_age_matrix = _make_age_matrix()
                 s.state_squash_boundary = [0] * s.cfg_max_threads
-                s.pending_insert = None
+                s.pending_inserts = []
                 s.pending_wakeup_dests = []
                 s.pending_squash = [0] * s.cfg_max_threads
                 s.pending_issues = []
@@ -309,13 +311,40 @@ class MemIQCL(Component):
                                     e["all_srcs_ready"] = _all_ready if ns2 > 0 else True
                 s.pending_wakeup_dests.clear()
 
-                # --- 3. Apply dispatch insert (STA/STD/LDA splitting) ---
+                # --- 3. Apply dispatch inserts (multi-insert, STA/STD/LDA splitting) ---
                 # R_FV08: fully inlined — no helper functions
-                if s.pending_insert is not None:
-                    req = s.pending_insert
+                # Failed inserts (not enough slots) are retained for retry.
+                remaining = []
+                for _ins_idx in range(len(s.pending_inserts)):
+                    req = s.pending_inserts[_ins_idx]
+                    _inserted = False
                     is_store = req.is_store
                     is_load = req.is_load
                     seqnum = req.inst.seqnum if req.inst else 0
+                    # Lost-wakeup fix: check scoreboard at insert time.
+                    # ready_src_idx from rename may be stale. Update it with
+                    # current scoreboard state to catch missed wakeups.
+                    # _sb_ref is set by IEWCL via object.__setattr__.
+                    _sb = getattr(s, '_sb_ref', None)
+                    if _sb is not None:
+                        _nps = len(req.phys_src_reg) if req.phys_src_reg else 0
+                        for _si in range(s.cfg_max_src_regs):
+                            if _si >= req.num_src_regs:
+                                break
+                            if _si < len(req.ready_src_idx) and not req.ready_src_idx[_si]:
+                                if _si < _nps:
+                                    _flat = req.phys_src_reg[_si].flat_index
+                                    if 0 <= _flat < s.cfg_num_phys_regs:
+                                        # Check state AND pending_unset bypass
+                                        # (same logic as Scoreboard.getReg)
+                                        if _sb.state_reg_scoreboard[_flat]:
+                                            unset_pending = False
+                                            for pu in _sb.pending_unset:
+                                                if pu.valid and pu.phys_reg.flat_index == _flat:
+                                                    unset_pending = True
+                                                    break
+                                            if not unset_pending:
+                                                req.ready_src_idx[_si] = 1
 
                     if is_store:
                         idx1 = -1
@@ -381,7 +410,7 @@ class MemIQCL(Component):
                                 e["inst"] = None
                                 e["uop_type"] = None
                             else:
-                                s.pending_insert = None
+                                _inserted = True
                     elif is_load:
                         for i in range(s.cfg_iq_size):
                             if not s.state_entries[i]["valid"]:
@@ -408,7 +437,7 @@ class MemIQCL(Component):
                                 for j in range(s.cfg_iq_size):
                                     if s.state_entries[j]["valid"] and j != i:
                                         s.state_age_matrix[j][i] = True
-                                s.pending_insert = None
+                                _inserted = True
                                 break
                     else:
                         for i in range(s.cfg_iq_size):
@@ -436,14 +465,61 @@ class MemIQCL(Component):
                                 for j in range(s.cfg_iq_size):
                                     if s.state_entries[j]["valid"] and j != i:
                                         s.state_age_matrix[j][i] = True
-                                s.pending_insert = None
+                                _inserted = True
                                 break
+                    if not _inserted:
+                        remaining += [req]
+                s.pending_inserts = remaining
 
-                # --- 4. Apply squash ---
+                # --- 4. Apply squash: set boundary AND invalidate squashed entries ---
+                # Squashed entries (seqnum > boundary) must be immediately
+                # invalidated, not just lazily marked at issue time. Otherwise
+                # not-ready squashed entries would stay in the IQ forever.
+                _squash_this_cycle = [False] * s.cfg_max_threads
                 for tid in range(s.cfg_max_threads):
                     if s.pending_squash[tid] > 0:
                         s.state_squash_boundary[tid] = s.pending_squash[tid]
                         s.pending_squash[tid] = 0
+                        _squash_this_cycle[tid] = True
+                        # Invalidate all entries with seqnum > boundary
+                        for i in range(s.cfg_iq_size):
+                            entry = s.state_entries[i]
+                            if (entry["valid"] and entry["inst"] is not None
+                                    and entry["tid"] == tid
+                                    and entry["inst"].seqnum > s.state_squash_boundary[tid]):
+                                inst = entry["inst"]
+                                if inst is not None:
+                                    srcs = inst.phys_src_reg if inst.phys_src_reg else []
+                                    n_srcs = len(srcs)
+                                    for sri in range(s.cfg_max_src_regs):
+                                        if sri >= n_srcs:
+                                            break
+                                        flat = srcs[sri].flat_index
+                                        if 0 <= flat < s.cfg_num_phys_regs:
+                                            dg = s.state_depend_graph[flat]
+                                            if i in dg:
+                                                dg.remove(i)
+                                for j in range(s.cfg_iq_size):
+                                    s.state_age_matrix[i][j] = False
+                                    s.state_age_matrix[j][i] = False
+                                entry["valid"] = False
+                                entry["inst"] = None
+
+                # --- 5. Auto-clear squash boundary when no squashed entries remain ---
+                # Skip auto-clear in the same cycle as the squash to allow the
+                # boundary to persist for at least one cycle.
+                for tid in range(s.cfg_max_threads):
+                    if s.state_squash_boundary[tid] > 0 and not _squash_this_cycle[tid]:
+                        has_squashed = False
+                        for i in range(s.cfg_iq_size):
+                            entry_i = s.state_entries[i]
+                            if (entry_i["valid"] and entry_i["inst"] is not None
+                                    and entry_i["tid"] == tid
+                                    and entry_i["inst"].seqnum > s.state_squash_boundary[tid]):
+                                has_squashed = True
+                                break
+                        if not has_squashed:
+                            s.state_squash_boundary[tid] = 0
 
         s.up_commit = up_commit
 

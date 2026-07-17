@@ -877,6 +877,9 @@ class PerThreadFetchCL(Component):
                 s._next_pc = tick_req.pt_ftq_start_pc
             # Upper-bound check: PC has exceeded FTQ entry
             if s._next_pc >= tick_req.pt_ftq_end_pc:
+                print(f"DBG UB-RESTEER tid={s._cfg_tid} pc={hex(s._next_pc)} "
+                      f"ftq=[{hex(tick_req.pt_ftq_start_pc)},{hex(tick_req.pt_ftq_end_pc)}) "
+                      f"status={s._next_status}")
                 s._pending_resp.pt_bac_resteer_req_valid = True
                 s._pending_resp.pt_bac_resteer_req_pc = s._next_pc
                 s._pending_resp.pt_ftq_pop_req = True
@@ -912,6 +915,17 @@ class PerThreadFetchCL(Component):
 
             # Check decode stall (back-pressure)
             if tick_req.pt_stalls_decode:
+                break
+
+            # FTQ boundary check: stop fetching if current_pc has reached
+            # the end of the FTQ entry.  Without this check, the fetch
+            # loop would overshoot end_pc and fetch instructions from
+            # the next FTQ entry without popping the current one first,
+            # causing UB-RESTEER and stale head desync.
+            if (
+                tick_req.pt_ftq_head_valid
+                and current_pc >= tick_req.pt_ftq_end_pc
+            ):
                 break
 
             # Check if we have enough data in the active buffer
@@ -963,6 +977,11 @@ class PerThreadFetchCL(Component):
             # taken → control miss.  Resteer BAC with fallthrough PC, clear the
             # stale FTQ head, and stop the fetch loop.
             if not inst.fd_inst_is_branch and s._pending_ftq_predicted_taken:
+                print(f"DBG CTRL-MISS tid={s._cfg_tid} pc={hex(current_pc)} "
+                      f"next_pc={hex(next_pc)} ftq=[{hex(tick_req.pt_ftq_start_pc)},"
+                      f"{hex(tick_req.pt_ftq_end_pc)}) is_branch={inst.fd_inst_is_branch} "
+                      f"ftq_pred_taken={s._pending_ftq_predicted_taken} "
+                      f"ftq_is_branch={tick_req.pt_ftq_is_branch}")
                 s._pending_resp.pt_bac_resteer_req_valid = True
                 s._pending_resp.pt_bac_resteer_req_pc = next_pc
                 s._pending_resp.pt_ftq_pop_req = True

@@ -73,11 +73,19 @@ class ReadOperandBaseCL(Component):
         # --- Layer 1: fromIQ CalleeIfcCL ---
         # Buffers the IQ issue request. Committed to state_fromiq by
         # @update_ff, processed by @update_once in the next tick.
+        import traceback as _tb
+        s._dbg_trace = False  # set True to enable tracebacks
+
         def _fromiq_method(req):
+            seqnum = req.inst.seqnum if req and req.inst else '?'
+            print(f"DBG RO-FROMIQ seqnum={seqnum} id={id(s)} before_set pending={s.pending_fromiq is not None} state={s.state_fromiq is not None}")
             s.pending_fromiq = req
+            print(f"DBG RO-FROMIQ seqnum={seqnum} after_set pending={s.pending_fromiq is not None} state={s.state_fromiq is not None}")
 
         def _fromiq_rdy():
-            return s.pending_fromiq is None and s.state_fromiq is None
+            r = s.pending_fromiq is None and s.state_fromiq is None
+            print(f"DBG RO-RDY id={id(s)} pending={s.pending_fromiq is not None} state={s.state_fromiq is not None} -> {r}")
+            return r
 
         s.fromIQ = CalleeIfcCL(method=_fromiq_method, rdy=_fromiq_rdy)
 
@@ -121,10 +129,12 @@ class ReadOperandBaseCL(Component):
         # behavior and breaking tests.
         @update_once
         def up_process():
+            print(f"DBG RO-UP_PROCESS-ENTER id={id(s)} state={s.state_fromiq is not None} pending={s.pending_fromiq is not None}")
             if s.state_fromiq is None:
                 return
             req = s.state_fromiq
             inst = req.inst
+            print(f"DBG RO-UP_PROCESS seqnum={inst.seqnum if inst else '?'} fu_idx={req.fu_idx}")
 
             # Read source operands from PhysRegFile.
             # R_FV02: range bound must be a cfg_ constant; break early when
@@ -213,6 +223,7 @@ class ReadOperandBaseCL(Component):
                     wbinfo=wbinfo,
                 )
                 s.fu_operand(fu_req)
+                print(f"DBG RO-HANDOFF-DONE seqnum={inst.seqnum} fu_idx={req.fu_idx} op_class={inst.op_class if inst else '?'}")
 
             # cl_check: allow R15
             s.state_fromiq = None
@@ -240,6 +251,7 @@ class ReadOperandBaseCL(Component):
             else:
                 # Commit new pending request to state (overwrites None
                 # if a new req arrived; preserves None if no new req).
+                print(f"DBG RO-UP_COMMIT id={id(s)} pending={s.pending_fromiq is not None} state={s.state_fromiq is not None}")
                 s.state_fromiq = s.pending_fromiq
                 s.pending_fromiq = None
                 # Commit ic_drain -> state_ic_drain

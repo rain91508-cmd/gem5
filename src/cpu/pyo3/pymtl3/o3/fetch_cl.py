@@ -568,6 +568,7 @@ class FetchCL(Component):
                 # Spec reference: Fetch Block Spec Section 2.11 Priority 2
                 ci = bc.commit_info[tid]
                 if ci.squash:
+                    print(f"DBG COMMIT-SQUASH tid={tid} pc={hex(ci.pc)}")
                     s._cfg_pt_squash[tid](
                         s._make_squash_req(ci.pc, tid)
                     )
@@ -593,6 +594,7 @@ class FetchCL(Component):
             ds = s._pending_decode_squash
             if ds is not None and ds.dec_squash_valid:
                 tid = ds.dec_squash_tid
+                print(f"DBG DECODE-SQUASH tid={tid} pc={hex(ds.dec_squash_next_pc)}")
                 s._cfg_pt_squash[tid](
                     s._make_squash_req(ds.dec_squash_next_pc, tid)
                 )
@@ -708,6 +710,10 @@ class FetchCL(Component):
                 if s._pending_ftq_pop_req[tid] and s.ftq_pop_head.rdy():
                     s._do_ftq_pop_head(s._make_pop_head_req(tid))
                     s._pending_ftq_pop_req[tid] = False
+                    s._pending_clear_ftq_head[tid] = True
+                    print(f"DBG POP-DISPATCH tid={tid} clear_ftq_head=SET")
+                elif s._pending_ftq_pop_req[tid]:
+                    print(f"DBG POP-BLOCKED tid={tid} rdy=False")
 
             # Step 8: Update global fetch status (Fetch Block Spec Section 5.3)
             update_fetch_status()
@@ -1339,12 +1345,18 @@ class FetchCL(Component):
                 # fetch targets overrides the cleared state).
                 for tid in range(s._cfg_max_threads):
                     if s._pending_clear_ftq_head[tid]:
+                        old = s._state_ftq_head[tid]
+                        old_str = "None" if old is None else f"[{hex(old.start_pc)},{hex(old.end_pc)})"
+                        print(f"DBG UPDFF-CLEAR tid={tid} old={old_str}")
                         s._state_ftq_head[tid] = None
                         s._pending_clear_ftq_head[tid] = False
 
                 # FTQ head entries (Fetch Block Spec Section 3.2)
                 for tid in range(s._cfg_max_threads):
                     if s._pending_ftq_head_valid[tid]:
+                        new = s._pending_ftq_head[tid]
+                        new_str = "None" if new is None else f"[{hex(new.start_pc)},{hex(new.end_pc)})"
+                        print(f"DBG UPDFF-PUSH tid={tid} new={new_str}")
                         s._state_ftq_head[tid] = s._pending_ftq_head[tid]
                         s._pending_ftq_head_valid[tid] = False
 

@@ -953,6 +953,14 @@ class DecodeCL(Component):
                 dest_regs[i] = RegId(reg_class=reg_class, index=reg_idx)
             inst.fd_inst_flat_dest_reg = dest_regs[: P.MaxDestRegs]
 
+            # RISC-V: x0 is hardwired to zero. Writes to x0 are discarded.
+            # Do not rename x0 — keep it pointing to its initial phys reg
+            # (always ready), so x0-reading instructions never stall.
+            if (inst.fd_inst_num_dests > 0
+                    and dest_regs[0].reg_class == 0
+                    and dest_regs[0].index == 0):
+                inst.fd_inst_num_dests = 0
+
             # Per-field: source register indices (Spec Section 1.3)
             src_idx_list = decode_srcRegIdx(machInst)
             src_regs = [RegId()] * P.MaxSrcRegs
@@ -1187,13 +1195,25 @@ class DecodeCL(Component):
             )
 
             # Thread state (Spec Section 6.3)
-            s._next_decode_status[tid] = DecodeStatus.Squashing
+            # For BTB miss (Case 3), no squash is sent to Fetch, so decode
+            # should NOT enter Squashing state — the remaining instructions
+            # in pb are still valid (fallthrough path) and will be handled
+            # when the branch executes and redirects the pipeline.
+            if not is_btb_miss:
+                s._next_decode_status[tid] = DecodeStatus.Squashing
 
-            # Flush preload buffer for this thread (Spec Section 3.3)
-            _pb_flush_all(tid)
+                # Flush preload buffer for this thread (Spec Section 3.3)
+                # Only flush when actually squashing (Case 1/2).  For BTB
+                # miss (Case 3), younger instructions in pb are still valid.
+                _pb_flush_all(tid)
 
-            # Flush decode-to-rename buffer for this thread (Spec Section 3.3)
-            _dr_flush_all(tid)
+            # NOTE: _dr_flush_all is intentionally NOT called here.
+            # The decode-to-rename buffer only contains OLDER instructions
+            # (decoded before the branch in this cycle or previous cycles).
+            # Flushing dr would lose valid instructions that must reach
+            # Rename and eventually Commit.  The branch instruction itself
+            # is pushed to dr by the caller (decode loop) after this
+            # function returns True.
 
             # Activity
             s._next_wrote_to_time_buffer = True
@@ -1380,12 +1400,11 @@ class DecodeCL(Component):
                 tid = (start + i) % s._cfg_max_threads
                 # Thread eligible: has data (from Fetch or preload buffer),
                 # rename not stalled, decode-to-rename not full, not Squashing
-                if (
-                    (fd_has_data[tid] or _pb_not_empty(tid))
-                    and not s._next_stalls_rename[tid]
-                    and _dr_not_full(tid)
-                    and s._next_decode_status[tid] != DecodeStatus.Squashing
-                ):
+                _has_data = (fd_has_data[tid] or _pb_not_empty(tid))
+                _stall = s._next_stalls_rename[tid]
+                _dr_full = not _dr_not_full(tid)
+                _squash = (s._next_decode_status[tid] == DecodeStatus.Squashing)
+                if _has_data and not _stall and not _dr_full and not _squash:
                     selected_tid = tid
                     s._next_rr_ptr = (tid + 1) % s._cfg_max_threads
                     s._next_tid_sel = tid
@@ -1397,6 +1416,8 @@ class DecodeCL(Component):
                 count = 0
                 decoded_insts = [None] * s._cfg_decode_width
                 decoded_valid = [False] * s._cfg_decode_width
+                _dbg_pb_cnt_before = sum(1 for i in range(s._cfg_decode_width) if s._pending_pb_push_buf_valid[i] and s._pending_pb_push_buf_tid[i] == selected_tid) + (1 if _pb_not_empty(selected_tid) else 0)
+                print(f"DBG DECODE-LOOP tid={selected_tid} pb_cnt={_dbg_pb_cnt_before} stall={s._next_stalls_rename[selected_tid]} dr_full={not _dr_not_full(selected_tid)}")
 
                 for _ in range(s._cfg_decode_width):
                     if count >= s._cfg_decode_width or not _pb_not_empty(selected_tid):
@@ -1407,6 +1428,7 @@ class DecodeCL(Component):
 
                     # Skip squashed instructions (Spec Section 3.2)
                     if inst.fd_inst_squashed:
+                        print(f"DBG DECODE-SKIP pc={hex(inst.fd_inst_pc)} squashed=True")
                         continue
 
                     # Save raw machInst for branch target computation.
@@ -1435,9 +1457,21 @@ class DecodeCL(Component):
                             ftq_is_branch=ftq_is_branch,
                         )
                         if mispredict:
-                            # On mispredict, break out of instruction loop
-                            # (Spec Section 3.3: single mispredict per cycle
-                            # per thread — only the first is detected)
+                            # On mispredict, still send the branch instruction
+                            # to Rename so it can flow through the pipeline and
+                            # retire at Commit.  Without this, the branch would
+                            # be popped from pb but never forwarded, leaving a
+                            # "hole" in the seqnum stream and preventing Commit
+                            # from making progress.
+                            dr_inst = _convert_to_decode_rename(inst)
+                            _dr_push_tail(selected_tid, dr_inst)
+                            decoded_insts[count] = dr_inst
+                            decoded_valid[count] = True
+                            count += 1
+                            s._next_wrote_to_time_buffer = True
+                            # Break out of instruction loop (Spec Section 3.3:
+                            # single mispredict per cycle per thread — only
+                            # the first is detected)
                             break
 
                     # Convert to DynInstDecodeRename and push to
@@ -1448,10 +1482,12 @@ class DecodeCL(Component):
                         decoded_valid[count] = True
                         count += 1
                         s._next_wrote_to_time_buffer = True
+                        print(f"DBG DECODE-PUSH-DR pc={hex(inst.fd_inst_pc)} count={count}")
                     else:
                         # decode-to-rename buffer full — stop decoding
                         # Push inst back to preload buffer head
                         _pb_push_tail(selected_tid, inst)
+                        print(f"DBG DECODE-DR-FULL pc={hex(inst.fd_inst_pc)}")
                         break
 
                 # Buffer decode_to_rename request (Spec Section 1.2)
@@ -1463,6 +1499,7 @@ class DecodeCL(Component):
                     s._pre_decode_to_rename_req.dr_size = count
                     s._next_caller_decode_to_rename_req = s._pre_decode_to_rename_req
                     s._next_caller_decode_to_rename_valid = True
+                    print(f"DBG DECODE-TO-RENAME tid={selected_tid} count={count}")
 
             # -----------------------------------------------------------------
             # Decode -> Fetch: drain thread selection (Spec Change 7: pull model)
