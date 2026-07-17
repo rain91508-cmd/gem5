@@ -457,20 +457,19 @@ class O3CoreBareMetalTbCL(Component):
         The .method handles the request, and .rdy.method must return True
         (always ready) for the O3 pipeline's rdy() checks to pass.
         """
-        # cpu_trap mock: for bare-metal, set trap redirect PC to mtvec.
-        # The reset_vector code sets mtvec = 0x80000004 (trap_vector label).
+        # cpu_trap: external trap handler hook (optional).
         # In gem5 C++, cpu->trap() writes CSRs and redirects PC to mtvec.
-        # Here we update CommitCL's _next_trap_pc so the trapSquash handler
-        # drives the correct redirect PC on the backward bus.
-        _commit = s.core.control.commit
-        _trap_vector = 0x80000004
-        def _cpu_trap_handler(fault_info):
-            tid = 0  # single-thread
-            _commit._next_trap_pc[tid] = _trap_vector
-        s.core.cpu_trap.method = _cpu_trap_handler
+        # CommitCL handles the trap PC internally (mtvec = 0x80000004 for
+        # bare-metal RISC-V), so no mock is required for basic functionality.
+        # This hook is kept for future full-system integration.
+        s.core.cpu_trap.method = lambda *a, **kw: None
+        s.core.cpu_trap.rdy.method = lambda: True
         s.core.wb_fault.method = lambda *a, **kw: None
+        s.core.wb_fault.rdy.method = lambda: True
         s.core.tlbi_inv.method = lambda *a, **kw: None
+        s.core.tlbi_inv.rdy.method = lambda: True
         s.core.snoop_inv.method = lambda *a, **kw: None
+        s.core.snoop_inv.rdy.method = lambda: True
         # CallerIfcCL ports: set both method and rdy.method
         s.core.lsq_dtlb_req.method = s._dtlb_req_method
         s.core.lsq_dtlb_req.rdy.method = lambda: True

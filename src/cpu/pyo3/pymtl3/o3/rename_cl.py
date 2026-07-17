@@ -1576,6 +1576,22 @@ class RenameCL(Component):
                             )
 
                 # --------------------------------------------------
+                # Pre-check: rename_to_iew rdy (must succeed before
+                # we commit to ROB insert).  If dispatch is not ready,
+                # block and retry next cycle.  This prevents ROB/IQ
+                # divergence where ROB has the entry but IQ doesn't.
+                # --------------------------------------------------
+                _iew_rdy = (
+                    s.rename_to_iew.rdy.method is None
+                    or s.rename_to_iew.rdy()
+                )
+                if not _iew_rdy:
+                    s._next_bc_rename_block[tid] = True
+                    if status in (RenameStatus.Running, RenameStatus.Idle):
+                        s._next_rename_status[tid] = RenameStatus.Blocked
+                    continue
+
+                # --------------------------------------------------
                 # Build rob_insert request and call (Spec Section 3.7)
                 # ADR 0005: populate rob_insert_allocated_new (Spec §1.6).
                 # --------------------------------------------------
@@ -1651,12 +1667,6 @@ class RenameCL(Component):
                         s._next_rename_status[tid] = RenameStatus.Blocked
                     continue
 
-                # Pop accepted instructions from queue
-                for _ in range(s._cfg_max_width * s._cfg_max_dest_regs):
-                    if _ >= num_accepted:
-                        break
-                    _queue_pop(source, tid)
-
                 # Build rename_to_iew request (Spec Section 1.2)
                 for inst_idx in range(s._cfg_max_width * s._cfg_max_dest_regs):
                     if inst_idx >= num_accepted:
@@ -1670,8 +1680,19 @@ class RenameCL(Component):
                     ] = ri_inst.to_dict()
                 to_iew_index += num_accepted
                 s._pre_rename_to_iew_req.ri_size = to_iew_index
-                s._next_caller_rename_to_iew_req = s._pre_rename_to_iew_req
-                s._next_caller_rename_to_iew_valid = True
+
+                # Dispatch rename_to_iew immediately.  The pre-check above
+                # guarantees rdy() is True, so this always succeeds.
+                if s.rename_to_iew.rdy.method is not None:
+                    s.rename_to_iew(s._pre_rename_to_iew_req)
+                    print(f"DBG RENAME-TO-IEW size={s._pre_rename_to_iew_req.ri_size}")
+
+                # Pop accepted instructions from queue (safe now: both
+                # ROB insert and rename_to_iew dispatch succeeded).
+                for _ in range(s._cfg_max_width * s._cfg_max_dest_regs):
+                    if _ >= num_accepted:
+                        break
+                    _queue_pop(source, tid)
 
                 s._next_wrote_to_time_buffer = True
 
@@ -1693,19 +1714,11 @@ class RenameCL(Component):
                 s._next_rr_ptr = (s._state_rr_ptr + 1) % s._cfg_max_threads
 
             # --------------------------------------------------------------
-            # Phase 5: Dispatch rename_to_iew (Spec Section 1.2)
-            # Check rdy() before calling (like DecodeCL pattern).
+            # Phase 5: (REMOVED — rename_to_iew dispatch moved inline
+            # into Phase 4, immediately after building the request and
+            # BEFORE popping from the queue.  This prevents ROB/IQ
+            # divergence when dispatch fails.)
             # --------------------------------------------------------------
-            if s._next_caller_rename_to_iew_valid:
-                _rdy = (
-                    s.rename_to_iew.rdy.method is not None
-                    and s.rename_to_iew.rdy()
-                )
-                if s.rename_to_iew.rdy.method is None or _rdy:
-                    if s.rename_to_iew.rdy.method is not None:
-                        s.rename_to_iew(s._next_caller_rename_to_iew_req)
-                        print(f"DBG RENAME-TO-IEW size={s._next_caller_rename_to_iew_req.ri_size}")
-                    s._next_caller_rename_to_iew_valid = False
 
         # ==================================================================
         # Layer 5: @update_ff — sequential state updates

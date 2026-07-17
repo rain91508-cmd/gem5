@@ -559,8 +559,12 @@ class FetchCL(Component):
             # Step 2: Process squashes (commit + decode)
             # (Fetch Block Spec Section 2.20 step 2, Section 2.11)
             # Parallel scan: OK for small cfg_max_threads (<=8)
+            # Read from _pending_bc for same-cycle visibility (like Rename
+            # and Decode do).  Using _state_bc_snapshot introduces a 1-cycle
+            # delay relative to BAC, causing fetch to miss squash redirects.
+            pending_bc = s._pending_bc if s._pending_bc_valid else None
             for tid in range(s._cfg_max_threads):
-                bc = s._state_bc_snapshot[tid]
+                bc = pending_bc
                 if bc is None:
                     continue
 
@@ -609,7 +613,7 @@ class FetchCL(Component):
             # (Fetch Block Spec Section 2.20 step 3, Section 3.3)
             # Parallel scan: OK for small cfg_max_threads (<=8)
             for tid in range(s._cfg_max_threads):
-                bc = s._state_bc_snapshot[tid]
+                bc = pending_bc
                 if bc is None:
                     continue
                 ci = bc.commit_info[tid]
@@ -923,7 +927,12 @@ class FetchCL(Component):
             only carries signals that originate outside the per-thread
             component (backward ctrl bus, FTQ head, global counters).
             """
-            bc = s._state_bc_snapshot[tid]
+            # Use same-cycle _pending_bc for backward bus visibility.
+            # _state_bc_snapshot is 1 cycle behind, causing fetch to
+            # process squashes after BAC has already advanced past the
+            # redirect PC.
+            pending_bc = s._pending_bc if s._pending_bc_valid else None
+            bc = pending_bc
             ci = bc.commit_info[tid] if bc is not None else None
             return PerThreadFetchTickReq(
                 pt_stalls_decode=s._next_stalls_decode[tid],

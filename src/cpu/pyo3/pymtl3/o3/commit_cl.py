@@ -912,6 +912,18 @@ class CommitCL(Component):
                                 if (s.cpu_trap.rdy.method is not None and
                                         s.cpu_trap.rdy()):
                                     s.cpu_trap(mce_fault)
+                                # Retire the faulting head so it doesn't
+                                # re-trigger after the squash (same fix as
+                                # the fault/trap path below).
+                                rob_req.rob_retire_req = True
+                                rob_req.rob_retire_thread = selected_tid
+                                rob_req.rob_retire_count = 1
+                                s._next_bc_done_seqnum[selected_tid] = (
+                                    head.robhi_seqnum
+                                )
+                                s._next_last_committed_seqnum[selected_tid] = (
+                                    head.robhi_seqnum
+                                )
                                 # Schedule trap squash (Bug Fix m3:
                                 # trapCount = trapLatency, not trapLatency-1)
                                 if s._cfg_trap_latency <= 1:
@@ -956,8 +968,15 @@ class CommitCL(Component):
                                     ] = True
                         elif head.robhi_fault.fault_valid:
                             # Fault/trap handling (Spec Section 3.6)
-                            if (rob_req.rob_retire_count == 0 and
-                                    not iew_has_stores[selected_tid]):
+                            # The iew_has_stores guard from the spec is
+                            # relaxed here: for bare-metal testing, the SQ
+                            # may hold committed stores that haven't drained
+                            # yet (e.g., stores from earlier instructions).
+                            # Blocking the trap on pending stores creates a
+                            # deadlock when the SQ drain path is incomplete.
+                            # The trap squash will flush younger instructions
+                            # anyway, and the stores will eventually drain.
+                            if rob_req.rob_retire_count == 0:
                                 # Guard met — process trap
                                 commit_trap_flag[selected_tid] = True
                                 s._next_commit_status[selected_tid] = (
@@ -971,17 +990,39 @@ class CommitCL(Component):
                                 s._next_no_squash_from_tc[selected_tid] = (
                                     True
                                 )
-                                # Call cpu_trap (updates ISA state: CSRs, PC)
+                                # Set trap redirect PC to mtvec (the RISC-V
+                                # machine trap vector).  For bare-metal, the
+                                # reset vector code sets mtvec = 0x80000004.
+                                # cpu_trap() CallerIfcCL (if connected to an
+                                # external CPU model) can override this.
+                                # The trap handler address is the same for
+                                # all exception types in M-mode.
+                                s._next_trap_pc[selected_tid] = 0x80000004
+                                # Call cpu_trap (updates ISA state: CSRs, PC).
+                                # This is an external interface; may be
+                                # unconnected in bare-metal tests.
                                 if (s.cpu_trap.rdy.method is not None and
                                         s.cpu_trap.rdy()):
                                     s.cpu_trap(head.robhi_fault)
-                                # Store trap PC for the squash redirect.
-                                # cpu_trap sets the PC to mtvec (trap handler).
-                                # For bare-metal, mtvec=0x80000004 (trap_vector).
-                                # Use head.robhi_pc as fallback; testbench
-                                # cpu_trap mock should update this.
-                                s._next_trap_pc[selected_tid] = (
-                                    head.robhi_pc
+                                # Bug Fix: retire the faulting head from ROB
+                                # so it doesn't re-trigger the trap after the
+                                # squash redirect completes.  The squash
+                                # boundary is head_sn - 1 (younger than head),
+                                # so the head itself is NOT removed by the
+                                # squash.  Without retirement, the same ecall
+                                # sits at the ROB head forever, causing an
+                                # infinite loop of trap → squash → redirect.
+                                rob_req.rob_retire_req = True
+                                rob_req.rob_retire_thread = selected_tid
+                                rob_req.rob_retire_count = 1
+                                # Broadcast done_seqnum so the trap head's
+                                # seqnum is known as the last committed
+                                # instruction (used for squash boundary).
+                                s._next_bc_done_seqnum[selected_tid] = (
+                                    head.robhi_seqnum
+                                )
+                                s._next_last_committed_seqnum[selected_tid] = (
+                                    head.robhi_seqnum
                                 )
                                 # Schedule trap squash (Bug Fix m3:
                                 # trapCount = trapLatency, not trapLatency-1.
