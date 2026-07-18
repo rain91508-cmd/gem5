@@ -1,0 +1,18 @@
+{
+  "name": "cl-checker-fix",
+  "leadAgentId": "6f0aaa48b3f842e3b0bc283512ca751b",
+  "workspacePath": "/home/cp/gem5",
+  "createdAt": "2026-07-10T09:14:48.311Z",
+  "options": {
+    "workspacePath": "/home/cp/gem5",
+    "isAutoTeam": false
+  },
+  "members": [
+    {
+      "memberId": "team-lead@cl-checker-fix",
+      "name": "team-lead",
+      "role": "Team Lead - coordinates the team and interacts with the user"
+    }
+  ],
+  "isAutoTeam": false
+}
