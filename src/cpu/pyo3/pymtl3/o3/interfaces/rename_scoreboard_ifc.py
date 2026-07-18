@@ -137,6 +137,42 @@ class SBSetSquashReq:
         )
 
 
+@dataclass
+class SBSetProducerReq:
+    """Per-slot Dispatch → Scoreboard setProducer request (ADR 0033 §2, §11).
+
+    After IQ allocation returns the local index, Dispatch computes the
+    producer's global IQ ID (cluster_base + local_index) and writes it to
+    the Scoreboard via the pending_set_producer buffer. Slot indexing
+    mirrors pending_unset (slot = i * MaxDestRegs + d).
+
+    Fields:
+        valid:              asserted when this slot carries a valid setProducer.
+        flat_index:         destination physical register's flat index.
+        producer_global_id: global IQ entry ID of the producing instruction
+                            (cluster_base + local_index; see ADR 0033 §1).
+    """
+
+    valid: bool = False
+    flat_index: int = 0
+    producer_global_id: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "valid": bool(self.valid),
+            "flat_index": int(self.flat_index),
+            "producer_global_id": int(self.producer_global_id),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "SBSetProducerReq":
+        return cls(
+            valid=d.get("valid", False),
+            flat_index=d.get("flat_index", 0),
+            producer_global_id=d.get("producer_global_id", 0),
+        )
+
+
 # ---------------------------------------------------------------------------
 # Backwards-compatibility aliases for the legacy scalar names. New code should
 # use the per-slot dataclasses (SBUnsetReq, SBQueryReq, SBQueryResp,

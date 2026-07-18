@@ -169,6 +169,11 @@ class ReadOperandBaseCL(Component):
                     raw_mach = int(inst.machInst._value) if hasattr(inst.machInst, '_value') else int(inst.machInst)
                     wbinfo.csr_num = (raw_mach >> 20) & 0xFFF
                     wbinfo.csr_write_valid = True
+                # ADR 0033 §10: stamp cluster_id + iq_local_id from inst
+                # (set at Dispatch per ADR 0033 §1). Use getattr for default
+                # 0 when inst doesn't carry these fields (older test mocks).
+                wbinfo.cluster_id = getattr(inst, 'cluster_id', 0)
+                wbinfo.iq_local_id = getattr(inst, 'iq_local_id', 0)
 
             # Notify WriteBack
             s.ro_inst_issued(inst.seqnum, inst.tid)

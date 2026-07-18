@@ -39,6 +39,41 @@ def make_int_iq(**kwargs):
     # Mock CallerIfcCL outputs (no downstream connected in unit tests).
     dut.iq_issue.method = lambda req: None
     dut.iq_issue.rdy.method = lambda: True
+    # ADR 0033: mock broadcast_wakeup CallerIfcCL (fires to IQ parent).
+    # Capture calls for verification; use a list to collect wakeup masks.
+    if hasattr(dut, "broadcast_wakeup"):
+        dut.broadcast_wakeup.method = lambda mask: None
+        dut.broadcast_wakeup.rdy.method = lambda: True
+    # ADR 0033 §12: mock broadcast_nack CallerIfcCL (fires to IQ parent).
+    if hasattr(dut, "broadcast_nack"):
+        dut.broadcast_nack.method = lambda mask: None
+        dut.broadcast_nack.rdy.method = lambda: True
+    return dut
+
+
+def make_mem_iq(**kwargs):
+    """Create a standalone MemIQCL with mocked outputs for unit testing.
+
+    Mocks iq_issue, broadcast_wakeup, broadcast_nack CallerIfcCLs.
+    Used by ADR 0033 tests (test_mem_iq_cl_adr0033.py).
+    """
+    from o3.mem_iq_cl import MemIQCL
+    defaults = {}
+    defaults.update(kwargs)
+    dut = MemIQCL(**defaults)
+    dut.apply(DefaultPassGroup())
+    dut.sim_reset()
+    # Mock CallerIfcCL outputs (no downstream connected in unit tests).
+    dut.iq_issue.method = lambda req: None
+    dut.iq_issue.rdy.method = lambda: True
+    # ADR 0033: mock broadcast_wakeup CallerIfcCL (fires to IQ parent).
+    if hasattr(dut, "broadcast_wakeup"):
+        dut.broadcast_wakeup.method = lambda mask: None
+        dut.broadcast_wakeup.rdy.method = lambda: True
+    # ADR 0033 §12: mock broadcast_nack CallerIfcCL (fires to IQ parent).
+    if hasattr(dut, "broadcast_nack"):
+        dut.broadcast_nack.method = lambda mask: None
+        dut.broadcast_nack.rdy.method = lambda: True
     return dut
 
 

@@ -36,7 +36,8 @@ def make_write_back(**kwargs):
     # Mock CallerIfcCL outputs (no downstream connected in unit tests).
     # Per Pitfall 4: CallerIfcCL uses .method = mock (replaces CallerPort).
     # WB-NEW-2-13: mocks accept individual params (hard constraint).
-    dut.wb_wake_destreg.method = lambda dest_regs, decr: None  # ADR 0028
+    # ADR 0033 §15: wb_wake_destreg CallerIfcCL REMOVED — wakeup is now
+    # driven by FUPool/LSQ fu_real_complete (fired at issue, not at WB).
     # ADR 0010: rf_write is per-class per-port 2D list.
     for cls_ports in dut.rf_write:
         for port in cls_ports:

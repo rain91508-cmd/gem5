@@ -59,6 +59,9 @@ def make_lsq_parent(**kwargs):
     # reaches fsm='executed'. Default no-op mock; tests that verify store
     # completion override this.
     dut.lsq_execute_resp.method = lambda *a, **k: None
+    # ADR 0033 §9 Q13 + §10: LSQ-owned fu_real_complete for LDA completion.
+    # Default no-op mock; tests that verify LDA completion override this.
+    dut.fu_real_complete.method = lambda *a, **k: None
     # ADR 0028: fu_or_lsq_done_idx removed (IQ entry freed at issue time).
     # ADR 0025: ro_inst_executed removed (completion arrival IS executed signal).
     # G6: dcache_resp is now a parent-level CalleeIfcCL (ADR 0023).  Its

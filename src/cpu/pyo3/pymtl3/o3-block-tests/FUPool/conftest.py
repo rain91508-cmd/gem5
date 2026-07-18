@@ -95,6 +95,11 @@ def make_fupool(**kwargs):
     # Mock CallerIfcCL outputs that are not wired to a parent.
     # ADR 0028: fu_or_lsq_done_idx removed (IQ entry freed at issue time).
     dut.fu_complete.method = lambda *a, **kw: None
+    # ADR 0033 §10: fu_real_complete fired by FUPool for IQ dealloc + wakeup.
+    dut.fu_real_complete.method = lambda *a, **kw: None
+    # ADR 0030: fu_complete_lsq_load/store for STA/LDA eff_addr handoff.
+    dut.fu_complete_lsq_load.method = lambda *a, **kw: None
+    dut.fu_complete_lsq_store.method = lambda *a, **kw: None
 
     return dut
 

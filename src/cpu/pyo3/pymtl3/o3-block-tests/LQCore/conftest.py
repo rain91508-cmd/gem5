@@ -41,4 +41,8 @@ def make_lq_core(**kwargs):
     # C3: translate_req CallerIfcCL mock (Spec §1.11, ADR 0021 C3).
     if hasattr(dut, "translate_req"):
         dut.translate_req.method = lambda *a, **k: None
+    # ADR 0033 §9 Q13 + §10: fu_real_complete CallerIfcCL mock — fired at
+    # D-Cache response, split-merge, and forward-hit LDA completion sites.
+    if hasattr(dut, "fu_real_complete"):
+        dut.fu_real_complete.method = lambda *a, **k: None
     return dut

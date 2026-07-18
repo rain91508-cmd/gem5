@@ -6,7 +6,8 @@ LSQParentCL + PhysRegFileCL + ScoreboardCL (ADR 0010).
 Wires the full O3 execution pipeline:
   Dispatch → IQ + LSQ
   IQ → ReadOperand[cluster] → FUPool/LSQ
-  FUPool/LSQ → WriteBack → IQ (wb_wake_destreg)
+  FUPool/LSQ → WriteBack (rf_write + sb_setReg)
+  FUPool/LSQ → IQ fu_real_complete (ADR 0033 wakeup, replaces wb_wake_destreg)
   WriteBack → Scoreboard (sb_setReg → wb_set_req, internal per ADR 0010)
 
 External ports (exported to O3_Execution):
@@ -112,12 +113,23 @@ class IEWCL(Component):
         s.ic_squash_lsq //= s.lsq.ic_squash
         s.ic_squash_wb //= s.write_back.ic_squash
 
-        # --- Internal wiring: Dispatch → IQ + LSQ ---
+        # --- Internal wiring: Dispatch → IQ + LSQ (ADR 0033 batched) ---
         # DISPATCH-5-6-7: LSQ insert now via CallerIfcCL //= connection
         # (previously passed as cfg_ plain method, bypassing rdy() check).
+        # ADR 0033 §2: iq_dispatch is batched (List[IQDispatchReq] -> List[int]).
         s.dispatch.iq_dispatch //= s.iq.iq_dispatch
         s.dispatch.lsq_insert_load //= s.lsq.insert_load
         s.dispatch.lsq_insert_store //= s.lsq.insert_store
+        # ADR 0033 §11: Dispatch ↔ Scoreboard setProducer/getProducer.
+        # Dispatch writes producer_id (cluster_base + local_idx) for each
+        # dest reg after iq_dispatch returns local indices. Dispatch reads
+        # producer_id for each not-ready source (with shadow override first).
+        s.dispatch.sb_set_producer //= s.scoreboard.set_producer
+        s.dispatch.sb_get_producer //= s.scoreboard.get_producer
+        # ADR 0033 §11: Dispatch → IQ iq_set_dependency. Sets consumer_mask
+        # bit on producer's entry AND increments consumer's pending_src_count
+        # (handled inside IQ parent's iq_set_dependency routing).
+        s.dispatch.iq_set_dependency //= s.iq.iq_set_dependency
 
         # --- Internal wiring: IQ → ReadOperand[cluster] ---
         s.iq.iq_issue_int //= s.ro_int.fromIQ
@@ -218,12 +230,33 @@ class IEWCL(Component):
         s.fu_pool.fu_complete_lsq_load //= s.lsq.execute_load
         s.fu_pool.fu_complete_lsq_store //= s.lsq.execute_store_addr
 
+        # --- Internal wiring: FUPool -> IQ (ADR 0033 §10: fu_real_complete) ---
+        # FUPool fires fu_real_complete(cluster_id, iq_local_id) for:
+        #   - Normal non-LDA completions (at completion cycle)
+        #   - Q12 squashed non-LDA fast path (at issue cycle)
+        #   - STA/STD dealloc-at-issue (at issue cycle)
+        # LSQ fires fu_real_complete for LDA completion (Layer 4d):
+        #   - Q13 squashed LDA fast path (at execute_load cycle)
+        #   - Translation fault LDA (at translate_result cycle)
+        #   - Normal LDA completion (at D-Cache response cycle)
+        #   - Forward hit LDA (at forward_query cycle)
+        #   - Split merge LDA (at D-Cache frag merge cycle)
+        # pymtl3 //= is one-to-one, so IQ exposes two CalleeIfcCLs that
+        # route to the same internal _fu_real_complete_method.
+        s.fu_pool.fu_real_complete //= s.iq.fu_real_complete
+        s.lsq.fu_real_complete //= s.iq.fu_real_complete_from_lsq
+
         # --- Internal wiring: LSQ → WriteBack ---
         s.lsq.lsq_execute_resp //= s.write_back.lsq_execute_resp
         s.ro_mem.direct_complete //= s.write_back.direct_complete
 
-        # --- Internal wiring: WriteBack → IQ (wb_wake_destreg) ---
-        s.write_back.wb_wake_destreg //= s.iq.wb_wake_destreg
+        # ADR 0033 §10, §15: legacy wb_wake_destreg wiring REMOVED.
+        # Wakeup is now driven by FU/LSQ → IQ fu_real_complete + IQ internal
+        # broadcast_wakeup fanout. WriteBack's role is narrowed to:
+        #   - rf_write (PhysRegFile write)
+        #   - sb_setReg (Scoreboard set, clears producer_id)
+        #   - wb_rob_update / wb_mispredict / wb_fault / wb_csr_write
+        # Layer 4c/4d will wire fu_real_complete from FUPool and LSQ to IQ.
 
         # --- LSQP-1: VIPT speculative L1 ports ---
         s.lsq_dtlb_req = s.lsq.dtlb_req  # → external DTLB

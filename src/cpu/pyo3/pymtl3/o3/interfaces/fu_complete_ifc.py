@@ -55,7 +55,7 @@ class FUDestResult:
 
 @dataclass
 class WBInfo:
-    """WriteBack info bundle (ADR 0025 — minimal).
+    """WriteBack info bundle (ADR 0025 — minimal; ADR 0033 §10 extension).
 
     Carries fields needed by WriteBack that are NOT on FUCompleteBundle.
     Populated by ReadOperand at dispatch time and forwarded through FUPool.
@@ -63,6 +63,12 @@ class WBInfo:
     ADR 0025 rationale: instead of holding an instruction object reference
     (which may be removed), ReadOperand reads necessary info and passes it
     to FU/LSQ. WBInfo travels with the completion bundle.
+
+    ADR 0033 §10 extension: cluster_id + iq_local_id added so FU/LSQ can
+    fire fu_real_complete(cluster_id, iq_local_id) to the IQ parent for
+    deallocate + wakeup broadcast (replaces legacy wb_complete / wb_wake_destreg).
+    Populated by ReadOperand from inst.cluster_id / inst.iq_local_id (set at
+    Dispatch per ADR 0033 §1).
 
     Fields:
         dest_phys_reg:   array of physical register flat indices
@@ -78,6 +84,13 @@ class WBInfo:
                          which holds the OLD CSR value for the rd register
                          write (CSR semantics: rd = old CSR value,
                          CSR[csr_num] = rs1/computed new value).
+        cluster_id:      ADR 0033 §10 — producing instruction's cluster
+                         (0=Int, 1=Float, 2=Branch, 3=Vector, 4=Mem).
+                         Used by FU/LSQ to fire fu_real_complete(cluster_id,
+                         iq_local_id) → IQ parent → producing cluster.
+        iq_local_id:     ADR 0033 §10 — producing instruction's local index
+                         within its cluster's IQ. Paired with cluster_id
+                         for fu_real_complete routing.
     """
     dest_phys_reg: List[int] = field(
         default_factory=lambda: [0, 0]  # MaxDestRegs
@@ -86,6 +99,9 @@ class WBInfo:
     csr_num: int = 0
     csr_write_valid: bool = False
     new_csr_val: int = 0
+    # ADR 0033 §10: cluster routing for fu_real_complete
+    cluster_id: int = 0
+    iq_local_id: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -94,6 +110,8 @@ class WBInfo:
             "csr_num": int(self.csr_num),
             "csr_write_valid": bool(self.csr_write_valid),
             "new_csr_val": int(self.new_csr_val),
+            "cluster_id": int(self.cluster_id),
+            "iq_local_id": int(self.iq_local_id),
         }
 
     @classmethod
@@ -104,6 +122,8 @@ class WBInfo:
             csr_num=d.get("csr_num", 0),
             csr_write_valid=d.get("csr_write_valid", False),
             new_csr_val=d.get("new_csr_val", 0),
+            cluster_id=d.get("cluster_id", 0),
+            iq_local_id=d.get("iq_local_id", 0),
         )
 
 
@@ -218,7 +238,7 @@ class FUCompleteBundle:
 
 @dataclass
 class LSQExecuteRespBundle:
-    """LSQ → WriteBack execution response (Spec §1.2, ADR 0007/0025).
+    """LSQ → WriteBack execution response (Spec §1.2, ADR 0007/0025/0033).
 
     Carries load/store/AMO/SC execution results from the LSQ. Loads are
     async (D-Cache response latency); stores/AMO are combinational at
@@ -228,6 +248,14 @@ class LSQExecuteRespBundle:
     through the same up_process path. The result field maps to
     result_data[0] for loads/AMOs/SCs (dest_count=1); stores have
     dest_count=0 (no register write).
+
+    ADR 0033 §10: cluster_id + iq_local_id added at the bundle top level
+    (NOT just on wbinfo) so the LSQ can fire fu_real_complete(cluster_id,
+    iq_local_id) directly to the IQ parent for LDA deallocate + wakeup
+    broadcast (per §9 Memory-Op Entry Lifecycle — LDA's IQ entry survives
+    until LSQ fires fu_real_complete). The LSQ stamps these from the LQ
+    entry, which carries them from Dispatch → ReadOperand → FUPool
+    fu_complete_lsq_load → LSQ execute_load.
 
     Fields:
         valid:      execute response valid
@@ -240,6 +268,8 @@ class LSQExecuteRespBundle:
         squashed:   squashed-bypass flag
         dest_count: 1 for load/AMO/SC, 0 for store
         wbinfo:     ADR 0025 — WBInfo sub-bundle (dest_phys_reg, flags, etc.)
+        cluster_id:     ADR 0033 §10 — producing LDA's cluster (=4 Mem)
+        iq_local_id:    ADR 0033 §10 — producing LDA's local index in Mem IQ
     """
     valid: bool = False
     seqnum: int = 0
@@ -251,6 +281,12 @@ class LSQExecuteRespBundle:
     squashed: bool = False
     dest_count: int = 0
     wbinfo: "WBInfo" = field(default_factory=WBInfo)
+    # ADR 0033 §10: top-level cluster routing for LSQ-fired fu_real_complete.
+    # Mirrored on wbinfo.cluster_id / wbinfo.iq_local_id for WriteBack's
+    # narrowed role; the top-level fields are what the LSQ uses to call
+    # iq.fu_real_complete(cluster_id, iq_local_id) directly.
+    cluster_id: int = 0
+    iq_local_id: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -264,6 +300,8 @@ class LSQExecuteRespBundle:
             "squashed": bool(self.squashed),
             "dest_count": int(self.dest_count),
             "wbinfo": self.wbinfo.to_dict(),
+            "cluster_id": int(self.cluster_id),
+            "iq_local_id": int(self.iq_local_id),
         }
 
     @classmethod
@@ -279,6 +317,8 @@ class LSQExecuteRespBundle:
             squashed=d.get("squashed", False),
             dest_count=d.get("dest_count", 0),
             wbinfo=WBInfo.from_dict(d.get("wbinfo", {})),
+            cluster_id=d.get("cluster_id", 0),
+            iq_local_id=d.get("iq_local_id", 0),
         )
 
     def to_fu_complete_bundle(self) -> "FUCompleteBundle":
@@ -294,6 +334,12 @@ class LSQExecuteRespBundle:
             wbinfo=self.wbinfo,
             decr_wb_outstanding=False,  # LSQ always sets 0 per spec
         )
+        # ADR 0033 §10: forward cluster_id + iq_local_id to wbinfo so
+        # WriteBack (narrowed role) can route fu_real_complete if needed.
+        # The top-level LSQExecuteRespBundle fields remain the LSQ's
+        # direct path for fu_real_complete.
+        bundle.wbinfo.cluster_id = self.cluster_id
+        bundle.wbinfo.iq_local_id = self.iq_local_id
         if self.dest_count > 0:
             bundle.result_data[0] = FUDestResult(valid=True, data=self.result)
         return bundle
@@ -307,12 +353,21 @@ class LSQExecuteRespBundle:
 
     @classmethod
     def create_load(cls, seqnum, tid, result, fault, dest_phys_reg,
-                    squashed=False, is_async=True, is_sc=False):
+                    squashed=False, is_async=True, is_sc=False,
+                    cluster_id=0, iq_local_id=0):
         """Factory for load/AMO execute responses (dest_count=1).
 
         Loads/AMOs write one physical register (dest_count=1).  Even for
         squashed/predicated bypass, dest_phys_reg must be valid so WriteBack
-        can call wb_wake_destreg to wake dependent instructions.
+        can call sb_setReg + rf_write for the load's destination (ADR 0033
+        §10 narrowed role: WriteBack no longer fires wakeup — that is owned
+        by fu_real_complete → IQ internal broadcast_wakeup fanout).
+
+        ADR 0033 §10: cluster_id + iq_local_id stamped by the LSQ from the
+        LQ entry (which carries them from Dispatch → ReadOperand → FUPool
+        fu_complete_lsq_load → LSQ execute_load). The LSQ uses these to
+        fire fu_real_complete(cluster_id, iq_local_id) → IQ parent for LDA
+        deallocate + wakeup broadcast (per §9 Memory-Op Entry Lifecycle).
 
         Args:
             seqnum:         SeqNum of completing load
@@ -324,6 +379,8 @@ class LSQExecuteRespBundle:
             is_async:       True for D-Cache response (latency);
                             False for forward hit / translation fault
             is_sc:          True for SC result bit (load returns SC success)
+            cluster_id:     ADR 0033 §10 — producing LDA's cluster (default 0)
+            iq_local_id:    ADR 0033 §10 — producing LDA's local index (default 0)
         """
         return cls(
             valid=True,
@@ -336,6 +393,8 @@ class LSQExecuteRespBundle:
             squashed=squashed,
             dest_count=1,
             wbinfo=WBInfo(dest_phys_reg=[dest_phys_reg, 0]),
+            cluster_id=cluster_id,
+            iq_local_id=iq_local_id,
         )
 
     @classmethod
@@ -343,8 +402,9 @@ class LSQExecuteRespBundle:
         """Factory for store execute responses (dest_count=0).
 
         Stores do not write a physical register (dest_count=0).  Used for
-        the squashed-store bypass path — WriteBack calls wb_wake_destreg
-        with an empty dest_phys_reg list (no-op wakeup).
+        the squashed-store bypass path — WriteBack marks the slot processed
+        (ADR 0033 §10 narrowed role: no wakeup firing — STA/STD IQ entries
+        are deallocated at issue by FUPool's STA/STD fast path).
         """
         return cls(
             valid=True,

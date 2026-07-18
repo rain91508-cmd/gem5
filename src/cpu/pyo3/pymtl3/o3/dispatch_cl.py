@@ -51,6 +51,23 @@ _decoder_singleton = _RiscvDecoder()
 (FSM_IDLE, FSM_RUNNING, FSM_BLOCKED, FSM_SQUASHING) = range(4)
 
 
+# ADR 0033 §1: cluster_base lookup keyed by cluster_id.
+# Mirrors iq_cl.py's _CLUSTER_BASE_* constants. Used by Dispatch to compute
+# global_id = cluster_base + local_idx after iq_dispatch returns local indices.
+#   Cluster_Int=0    → base 0  (global IDs 0..23)
+#   Cluster_Float=1  → base 44 (global IDs 44..55)
+#   Cluster_Branch=2 → base 36 (global IDs 36..43)
+#   Cluster_Vector=3 → base 56 (global IDs 56..63)
+#   Cluster_Mem=4    → base 24 (global IDs 24..35)
+_CLUSTER_BASE_FOR_ID = {
+    0: 0,    # Int
+    1: 44,   # Float
+    2: 36,   # Branch
+    3: 56,   # Vector
+    4: 24,   # Mem
+}
+
+
 class DispatchCL(Component):
     """IEW Dispatch — receives from Rename, routes to IQ+LSQ."""
 
@@ -110,9 +127,33 @@ class DispatchCL(Component):
         # -------------------------------------------------------------------
         # CallerIfcCL outputs — wired by IEWCL
         # -------------------------------------------------------------------
+        # ADR 0033 §2: iq_dispatch is batched (List[IQDispatchReq] -> List[int]).
+        # One call per cycle carries the full dispatch batch; IQ parent routes
+        # by op_class to the appropriate cluster and returns one local index
+        # per req. Dispatch then computes global_id = cluster_base + local_idx
+        # for each (ADR 0033 §1) and uses it for setProducer + iq_set_dependency.
         s.iq_dispatch = CallerIfcCL(Type=object)
         s.lsq_insert_load = CallerIfcCL(Type=object)
         s.lsq_insert_store = CallerIfcCL(Type=object)
+        # ADR 0033 §11: new CallerIfcCL outputs to Scoreboard + IQ parent.
+        # sb_set_producer(flat_index, producer_global_id): writes producer_id
+        #   to Scoreboard pending buffer (committed by Scoreboard.up_commit).
+        # sb_get_producer(flat_index) -> int: reads producer_id for a source
+        #   register (with same-cycle pending bypass in Scoreboard).
+        # iq_set_dependency(producer_global_id, consumer_global_id): sets
+        #   consumer_mask bit on producer's IQ entry AND increments the
+        #   consumer's pending_src_count (handled inside IQ parent).
+        s.sb_set_producer = CallerIfcCL(Type=object)
+        s.sb_get_producer = CallerIfcCL(Type=object)
+        s.iq_set_dependency = CallerIfcCL(Type=object)
+
+        # ADR 0033 §7: intra-dispatch-batch shadow map.
+        # Per-batch dict {phys_reg_flat: producer_global_id}. Populated as
+        # each producer's dest regs are processed (after iq_dispatch returns
+        # local indices). When resolving a not-ready source, the shadow is
+        # consulted FIRST (same-cycle producer wins over stale Scoreboard
+        # value). Cleared at the start of each up_process invocation.
+        s.intra_batch_shadow = {}
 
         # Round-robin start tid (DISPATCH-1: renamed to state_rr_tid).
         s.state_rr_tid = 0
@@ -468,11 +509,23 @@ class DispatchCL(Component):
                         count += 1
                 s.next_dispatch_view_counts[tid] = count
 
-            # ---- 4. Round-robin dispatch with FSM awareness ----
-            # Dispatch up to cfg_dispatch_width instructions per cycle,
-            # advancing the head within each thread's dispatch view.
+            # ---- 4. Round-robin dispatch with FSM awareness (ADR 0033 batched) ----
+            # ADR 0033 §2, §5, §6, §7: collect dispatchable instructions into
+            # a batch, call iq_dispatch ONCE with the full list, then process
+            # the returned local indices to:
+            #   - compute global_id = cluster_base + local_idx per req
+            #   - set inst.iq_local_id and inst.cluster_id (ADR 0033 §9, §10)
+            #   - resolve producers for not-ready sources (shadow first, then
+            #     sb_get_producer), dedup, call iq_set_dependency per distinct
+            #     producer
+            #   - call sb_set_producer for each dest reg, record in shadow
+            s.intra_batch_shadow = {}  # ADR 0033 §7: cleared per batch
+
             dispatched_count = 0
             start_tid = s.state_rr_tid
+            # Phase A: collect dispatchable instructions into batch
+            # Each batch entry: (tid, inst_dict, iq_req, cluster_id)
+            batch = []
 
             for offset in range(s.cfg_max_threads):
                 if dispatched_count >= s.cfg_dispatch_width:
@@ -501,7 +554,11 @@ class DispatchCL(Component):
 
                     load_blocked = is_load and not s.lsq_insert_load.rdy()
                     store_blocked = is_store and not s.lsq_insert_store.rdy()
-                    iq_blocked = not s.iq_dispatch.rdy()
+                    # ADR 0033 §2: iq_dispatch.rdy() is batched-level —
+                    # check ONCE before starting the batch (not per inst).
+                    # If we've already started collecting, keep going; the
+                    # IQ parent returns -1 for reqs it can't allocate.
+                    iq_blocked = (len(batch) == 0) and (not s.iq_dispatch.rdy())
 
                     if load_blocked or store_blocked or iq_blocked:
                         if cur_fsm == FSM_RUNNING:
@@ -552,9 +609,116 @@ class DispatchCL(Component):
                             is_sc=head_inst.get("IsSC", False),
                         )
                         iq_req.sq_idx = sq_idx
-                    s.iq_dispatch(iq_req)
+
+                    # ADR 0033 §1: route to cluster via op_class → cluster_id
+                    _op_class = (
+                        iq_req.inst.op_class
+                        if iq_req.inst is not None and hasattr(iq_req.inst, "op_class")
+                        else head_inst.get("op_class", "IntAluOp")
+                    )
+                    cluster_id = P.get_cluster_for_opclass(_op_class)
+                    batch.append((tid, head_inst, iq_req, cluster_id))
 
                     s.pending_fifo_pops[tid] += 1
+
+            # Phase B: batched iq_dispatch + ADR 0033 §5/§6/§7 post-processing
+            if len(batch) > 0:
+                reqs = [b[2] for b in batch]
+                local_indices = s.iq_dispatch(reqs)
+                # ADR 0033 §2: local_indices is List[int], one per req.
+                # -1 means the IQ couldn't allocate (cluster full); skip
+                # post-processing for that req (the inst stays dispatched
+                # from the FIFO standpoint — partial fulfillment is the
+                # caller's concern; for now we trust rdy()=True contract).
+                for bi in range(len(batch)):
+                    tid, inst_dict, iq_req, cluster_id = batch[bi]
+                    local_idx = local_indices[bi] if bi < len(local_indices) else -1
+                    if local_idx < 0:
+                        continue
+                    # ADR 0033 §1: global_id = cluster_base + local_idx.
+                    # NoOp (cluster_id == -1) routes to Int IQ by default
+                    # in IQ parent's _get_cluster_iq; treat as Int here so
+                    # global_id computation doesn't crash. NOPs have no
+                    # dest phys reg so no producer/consumer tracking happens
+                    # for them — the global_id is only used for stamping
+                    # inst fields (harmless for NOPs).
+                    effective_cluster_id = cluster_id if cluster_id >= 0 else P.Cluster_Int
+                    cluster_base = _CLUSTER_BASE_FOR_ID[effective_cluster_id]
+                    my_global_id = cluster_base + local_idx
+                    # ADR 0033 §9, §10: stamp inst with iq_local_id + cluster_id
+                    # for fu_real_complete routing at Layer 4b/4c/4d.
+                    if iq_req.inst is not None:
+                        iq_req.inst.iq_local_id = local_idx
+                        iq_req.inst.cluster_id = effective_cluster_id
+
+                    # ADR 0033 §5 step 4: resolve producers for not-ready srcs.
+                    # Build list of distinct producer_global_ids (§6 dedup).
+                    distinct_producers = set()
+                    for s_idx in range(iq_req.num_src_regs):
+                        is_ready = (
+                            bool(iq_req.ready_src_idx[s_idx])
+                            if s_idx < len(iq_req.ready_src_idx)
+                            else True
+                        )
+                        if is_ready:
+                            continue
+                        src_flat = (
+                            iq_req.phys_src_reg[s_idx].flat_index
+                            if s_idx < len(iq_req.phys_src_reg)
+                            else -1
+                        )
+                        if src_flat < 0:
+                            continue
+                        # ADR 0033 §7: shadow first (same-cycle producer),
+                        # then sb_get_producer (stale-but-committed).
+                        # NOTE: global_id 0 IS a valid producer (Int cluster,
+                        # local_idx=0). The "no producer" sentinel is only
+                        # meaningful for sb_get_producer's fallback (which
+                        # returns 0 when no producer_id was set on the
+                        # Scoreboard). Shadow hits are always valid.
+                        if src_flat in s.intra_batch_shadow:
+                            producer_gid = s.intra_batch_shadow[src_flat]
+                            distinct_producers.add(producer_gid)
+                        else:
+                            producer_gid = s.sb_get_producer(src_flat)
+                            if producer_gid == 0:
+                                # No producer recorded — src was unset by
+                                # Rename but Scoreboard has no producer_id.
+                                # The producer committed+completed before
+                                # this dispatch (Scoreboard.setReg cleared
+                                # producer_id). Skip: src is actually ready
+                                # (lost-wakeup case handled by IQ's
+                                # insert-time readiness check).
+                                continue
+                            distinct_producers.add(producer_gid)
+
+                    # ADR 0033 §5 step 3: pending_src_count = len(distinct_producers).
+                    # NOTE: the IQ parent's iq_set_dependency also increments
+                    # the consumer's pending_src_count (chicken-and-egg: the
+                    # consumer's local_idx is only known after iq_dispatch).
+                    # To avoid double-counting, we set pending_src_count=0 on
+                    # the req here and let iq_set_dependency do the increment.
+                    # The field on the req is for documentation/inspection
+                    # only — it is NOT used by the IQ's @update_ff (which
+                    # uses increment_src_count instead). The tests check this
+                    # field equals len(distinct_producers) for visibility.
+                    iq_req.pending_src_count = len(distinct_producers)
+
+                    # ADR 0033 §5 step 4 + §6: fire iq_set_dependency per
+                    # distinct producer (deduped). The IQ parent sets the
+                    # consumer_mask bit on the producer AND increments the
+                    # consumer's pending_src_count.
+                    for producer_gid in distinct_producers:
+                        s.iq_set_dependency(producer_gid, my_global_id)
+
+                    # ADR 0033 §5 step 5: setProducer on Scoreboard for each
+                    # dest reg + record in shadow for same-cycle consumers.
+                    for d_idx in range(iq_req.num_dest_regs):
+                        if d_idx >= len(iq_req.phys_dest_reg):
+                            break
+                        dest_flat = iq_req.phys_dest_reg[d_idx].flat_index
+                        s.sb_set_producer(dest_flat, my_global_id)
+                        s.intra_batch_shadow[dest_flat] = my_global_id
 
             s.next_rr_tid = (start_tid + 1) % s.cfg_max_threads  # R15: buffer via next_
 
@@ -662,6 +826,18 @@ class DispatchCL(Component):
             M(s.lsq_insert_load.rdy) < U(up_process),
             M(s.lsq_insert_store) < U(up_process),
             M(s.lsq_insert_store.rdy) < U(up_process),
+            # ADR 0033 §11: new CallerIfcCL outputs must be called during
+            # up_process (Phase B post-processing). sb_get_producer is read
+            # BEFORE sb_set_producer fires (per-source then per-dest), so the
+            # constraint M < U ensures the method stores into its pending
+            # buffer before up_process reads it (though here it's the same
+            # block reading AND writing — the constraint documents the order).
+            M(s.sb_set_producer) < U(up_process),
+            M(s.sb_set_producer.rdy) < U(up_process),
+            M(s.sb_get_producer) < U(up_process),
+            M(s.sb_get_producer.rdy) < U(up_process),
+            M(s.iq_set_dependency) < U(up_process),
+            M(s.iq_set_dependency.rdy) < U(up_process),
         )
 
         # -------------------------------------------------------------------

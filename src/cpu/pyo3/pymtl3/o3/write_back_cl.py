@@ -124,7 +124,6 @@ class WriteBackCL(Component):
                 for cls in range(s.cfg_num_reg_classes)
             ]
         s.sb_setReg = CallerIfcCL()
-        s.wb_wake_destreg = CallerIfcCL()
         s.wb_csr_write = CallerIfcCL()
         # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL REMOVED.
         # IEWCL (merged IEWControl per ADR 0020/0024) consumes mispredict
@@ -311,18 +310,17 @@ class WriteBackCL(Component):
                         is_squashed = True
 
                 if is_squashed:
-                    print(f"DBG WB-WAKE seqnum={bundle.seqnum} squashed=True dests={list(bundle.wbinfo.dest_phys_reg[:bundle.dest_count])}")
-                    s.wb_wake_destreg(
-                        list(bundle.wbinfo.dest_phys_reg[:bundle.dest_count]),
-                        bundle.decr_wb_outstanding,
-                    )
+                    # ADR 0033 §10, §15: legacy wb_wake_destreg removed.
+                    # Squashed completions do NOT fire wakeup — the IQ
+                    # entry was already deallocated by fu_real_complete at
+                    # issue time (Q12 squashed fast path in FUPool/LSQ).
+                    # WriteBack just marks the slot processed so @update_ff
+                    # can clear it and decrement in-flight count.
+                    pass
                 else:
-                    # Normal: wakeup → setReg → rf_write → CSR/branch/fault/ROB
-                    print(f"DBG WB-WAKE seqnum={bundle.seqnum} squashed=False dests={list(bundle.wbinfo.dest_phys_reg[:bundle.dest_count])}")
-                    s.wb_wake_destreg(
-                        list(bundle.wbinfo.dest_phys_reg[:bundle.dest_count]),
-                        bundle.decr_wb_outstanding,
-                    )
+                    # Normal: setReg → rf_write → CSR/branch/fault/ROB
+                    # ADR 0033 §10: wakeup is now driven by FUPool/LSQ
+                    # fu_real_complete (fired at issue, not at WB).
                     # R_FV02: use cfg_max_dest_regs (compile-time constant)
                     for d in range(s.cfg_max_dest_regs):
                         if d >= bundle.dest_count:

@@ -1,15 +1,19 @@
-"""IntIQCL — Integer cluster IQ (2026-07-09 grilling, ADR 0028).
+"""IntIQCL — Integer cluster IQ (ADR 0033: Global IQ ID + consumer_mask).
 
-Per-cluster IQ for integer ops. Tracks operand readiness via dependGraph +
-regScoreboard shadow. N×N age matrix selects oldest ready entry each cycle.
-Combined IQ entry (= instList) — freed at issue.
+Per-cluster IQ for integer ops. Tracks operand readiness via per-entry
+consumer_mask (64-bit bit-vector) + pending_src_count (counter-based
+wakeup). N×N age matrix selects oldest ready entry each cycle.
+Combined IQ entry (= instList) — freed at fu_real_complete (ADR 0033 §9).
 
-ADR 0028: wb_wake_destreg carries dest_reg_flat_indices for direct-indexed
-dependGraph lookup (no seqnum CAM). No fu_or_lsq_done_idx callback.
+ADR 0033 supersedes ADR 0028:
+- dependGraph REMOVED → replaced by per-entry consumer_mask
+- wb_wake_destreg REMOVED → replaced by fu_real_complete + wb_wakeup
+- Eager squash invalidation REMOVED → replaced by issue-time detection (lazy squash)
+- IQ entry lifecycle: "allocate at dispatch, deallocate at fu_real_complete"
 
 5-Layer Design Pattern:
   Layer 1: CalleeIfcCL methods → pending_*
-  Layer 2-4: @update_once → process wakeups, select, issue
+  Layer 2-4: @update_once → select, issue, broadcast wakeup
   Layer 5: @update_ff → commit state_*, clear consumed slots
 """
 
@@ -38,6 +42,7 @@ class IntIQCL(Component):
         cfg_max_dest_regs=P.MaxDestRegs,
         cfg_num_phys_regs=P.NumPhysIntRegs,
         cfg_issue_width=1,
+        cfg_cluster_base=0,  # ADR 0033 §1: global ID = cluster_base + local_index
     ):
         s.cfg_iq_size = cfg_iq_size
         s.cfg_max_threads = cfg_max_threads
@@ -45,6 +50,7 @@ class IntIQCL(Component):
         s.cfg_max_dest_regs = cfg_max_dest_regs
         s.cfg_num_phys_regs = cfg_num_phys_regs
         s.cfg_issue_width = cfg_issue_width
+        s.cfg_cluster_base = cfg_cluster_base
 
         # -------------------------------------------------------------------
         # Persistent state (INTIQ-1 fix: only @update_ff writes these).
@@ -59,6 +65,12 @@ class IntIQCL(Component):
                 "all_srcs_ready": False,
                 "is_non_spec": False,     # Non-speculative: wait for commit head
                 "seqnum": 0,              # For scheduleNonSpec CAM lookup
+                # ADR 0033 fields (§3, §4, §9, §12)
+                "consumer_mask": 0,       # 64-bit bit-vector: bit k = consumer global ID k depends on this
+                "pending_src_count": 0,   # Counter: distinct producers this entry depends on
+                "issued": False,          # True once issued to ReadOperand
+                "acked_mask": 0,          # 64-bit: consumers already acked (early-complete)
+                "last_ack_mask": 0,       # 64-bit: snapshot of mask used for most recent ack (NACK mask)
             }
 
         # cl_check: const_func
@@ -69,13 +81,6 @@ class IntIQCL(Component):
             return result
 
         # cl_check: const_func
-        def _make_depend_graph():
-            result = [None] * s.cfg_num_phys_regs
-            for i in range(s.cfg_num_phys_regs):
-                result[i] = []
-            return result
-
-        # cl_check: const_func
         def _make_age_matrix():
             result = [None] * s.cfg_iq_size
             for i in range(s.cfg_iq_size):
@@ -83,18 +88,36 @@ class IntIQCL(Component):
             return result
 
         s.state_entries = _make_state_entries()
-        s.state_depend_graph = _make_depend_graph()
         s.state_age_matrix = _make_age_matrix()
         s.state_squash_boundary = [0] * s.cfg_max_threads
 
         # -------------------------------------------------------------------
-        # Layer 1 pending: dispatch insert, wakeup deltas, squash delta
+        # Layer 1 pending: dispatch insert, squash delta
         # (set by CalleeIfcCL methods, consumed by @update_ff)
         # -------------------------------------------------------------------
-        s.pending_inserts = []  # list of IQDispatchReq (multi-insert per cycle)
-        s.pending_wakeup_dests = []  # list of (flat_indices, decr_wb_outstanding)
+        s.pending_inserts = []  # list of (idx, IQDispatchReq) tuples (ADR 0033 batched)
         s.pending_squash = [0] * s.cfg_max_threads
         s.pending_non_spec_release = 0  # seqnum to unblock (from Commit)
+        # ADR 0033 §3: pending add_consumer ops (producer_local_idx, consumer_global_id)
+        s.pending_add_consumers = []
+        # ADR 0033 §4: pending increment_src_count ops (consumer_local_idx).
+        # Each call increments the consumer's pending_src_count by 1, applied
+        # in @update_ff. Dispatch calls this via IQ parent's iq_set_dependency
+        # for each distinct producer of the consumer instruction.
+        s.pending_increment_src_counts = []
+        # ADR 0033 §9, §10: pending fu_real_complete ops (wakeup_mask, local_idx)
+        # wakeup_mask captured combinationally in Layer 1; local_idx for dealloc.
+        s.pending_fu_real_completes = []
+        # ADR 0033 §10: pending _wb_wakeup masks (broadcast from other clusters)
+        s.pending_wakeups = []
+        # ADR 0033 §12: pending fu_early_complete ops (wakeup_mask, local_idx)
+        # wakeup_mask captured combinationally = consumer_mask at ack time.
+        s.pending_fu_early_completes = []
+        # ADR 0033 §12: pending fu_nack ops (nack_mask, local_idx)
+        # nack_mask captured combinationally = last_ack_mask at nack time.
+        s.pending_fu_nacks = []
+        # ADR 0033 §12: pending wb_nack masks (broadcast from other clusters)
+        s.pending_nacks = []
 
         # -------------------------------------------------------------------
         # Pending ops: @update_once → @update_ff
@@ -108,6 +131,10 @@ class IntIQCL(Component):
         # CallerIfcCL outputs
         # -------------------------------------------------------------------
         s.iq_issue = CallerIfcCL(Type=object)  # IQIssueReq
+        # ADR 0033 §10: broadcast wakeup mask to IQ parent (parent broadcasts to all 5 clusters)
+        s.broadcast_wakeup = CallerIfcCL(Type=int)  # 64-bit wakeup mask
+        # ADR 0033 §12: broadcast nack mask to IQ parent (parent broadcasts to all 5 clusters)
+        s.broadcast_nack = CallerIfcCL(Type=int)  # 64-bit nack mask
 
         # R32: Local helper wrapping external constructor.
         # cl_check: const_func
@@ -119,18 +146,47 @@ class IntIQCL(Component):
             )
 
         # -------------------------------------------------------------------
-        # Layer 1: iq_dispatch CalleeIfcCL
+        # Layer 1: iq_dispatch CalleeIfcCL (ADR 0033 §2 — batched)
+        # Signature: iq_dispatch(reqs: List[IQDispatchReq]) -> List[int]
+        # Single call per cluster per cycle. Scans state_entries for free
+        # slots combinationally, returns local indices. No state mutation
+        # in method body — entries are marked valid in @update_ff.
         # -------------------------------------------------------------------
-        def _dispatch_method(req):
-            s.pending_inserts += [req]
+        def _dispatch_method(reqs):
+            # Combinational free-slot scan (ADR 0033 §2).
+            # Returns up to len(reqs) distinct local indices.
+            # Buffers (idx, req) pairs in pending_inserts for @update_ff.
+            indices = []
+            for req in reqs:
+                if len(indices) >= len(reqs):
+                    break
+                # Find next free slot (not valid, not in pending_inserts)
+                found = False
+                for i in range(s.cfg_iq_size):
+                    if s.state_entries[i]["valid"]:
+                        continue
+                    # Check not already allocated in this batch
+                    if i in indices:
+                        continue
+                    # Check not in pending_inserts (not yet committed)
+                    already_pending = False
+                    for pidx, preq in s.pending_inserts:
+                        if pidx == i:
+                            already_pending = True
+                            break
+                    if already_pending:
+                        continue
+                    indices.append(i)
+                    s.pending_inserts.append((i, req))
+                    found = True
+                    break
+                if not found:
+                    break  # no more free slots
+            return indices
 
         def _dispatch_rdy():
-            # R20: guard checks pending_inserts capacity
-            # Allow up to MaxWidth inserts per cycle (dispatch width).
-            if len(s.pending_inserts) >= P.MaxWidth:
-                return False
-            # Check free slots: count both valid entries AND pending inserts
-            # (pending_inserts will consume slots in @update_ff this cycle).
+            # R20: rdy if at least 1 free slot (permissive — allows
+            # partial fulfillment; Dispatch checks returned count).
             used = 0
             for i in range(s.cfg_iq_size):
                 if s.state_entries[i]["valid"]:
@@ -143,18 +199,166 @@ class IntIQCL(Component):
         )
 
         # -------------------------------------------------------------------
-        # Layer 1: wb_wake_destreg CalleeIfcCL (ADR 0028)
+        # Layer 1: add_consumer CalleeIfcCL (ADR 0033 §3)
+        # Signature: add_consumer(producer_local_idx: int, consumer_global_id: int) -> None
+        # Sets bit `consumer_global_id` in the producer's consumer_mask.
+        # Buffered through pending_add_consumers; applied in @update_ff.
+        # Called by IQ parent (which received iq_set_dependency from Dispatch).
         # -------------------------------------------------------------------
-        def _wake_method(dest_regs, decr_wb_outstanding):
-            print(f"DBG IQ-WAKE dests={list(dest_regs)} decr={decr_wb_outstanding}")
-            s.pending_wakeup_dests += [(list(dest_regs), decr_wb_outstanding)]  # R24: += instead of .append
+        def _add_consumer_method(producer_local_idx, consumer_global_id):
+            # ADR 0033 §3, §7: Don't check state_entries[idx]["valid"] here —
+            # the producer entry might have been inserted via iq_dispatch in
+            # the same cycle (same-dispatch-batch producer resolved via
+            # intra_batch_shadow in Dispatch). The entry is still in
+            # pending_inserts, not yet committed to state. The @update_ff
+            # block applies inserts (section 1) BEFORE add_consumer (section
+            # 3b), so the entry will be valid by the time the consumer bit
+            # is set. The @update_ff block also re-checks validity defensively.
+            if 0 <= producer_local_idx < s.cfg_iq_size:
+                s.pending_add_consumers.append(
+                    (producer_local_idx, consumer_global_id)
+                )
 
-        def _wake_rdy():
-            # R20: guard checks pending_wakeup_dests capacity
-            return len(s.pending_wakeup_dests) < s.cfg_iq_size
+        def _add_consumer_rdy():
+            # R20: permissive — always accept (bounded by dispatch_width × max_src_regs
+            # per cycle per ADR 0033 §11 Open Question 3).
+            return True
 
-        s.wb_wake_destreg = CalleeIfcCL(
-            method=_wake_method, rdy=_wake_rdy,
+        s.add_consumer = CalleeIfcCL(
+            method=_add_consumer_method, rdy=_add_consumer_rdy,
+        )
+
+        # -------------------------------------------------------------------
+        # Layer 1: increment_src_count CalleeIfcCL (ADR 0033 §4, §5)
+        # Signature: increment_src_count(consumer_local_idx: int) -> None
+        # Increments the consumer's pending_src_count by 1, applied in
+        # @update_ff. Called by IQ parent (which received iq_set_dependency
+        # from Dispatch) for each distinct producer of the consumer.
+        # -------------------------------------------------------------------
+        def _increment_src_count_method(consumer_local_idx):
+            if 0 <= consumer_local_idx < s.cfg_iq_size:
+                # ADR 0033 §4, §5: Don't check state_entries[idx]["valid"]
+                # here — the consumer entry was just inserted via iq_dispatch
+                # in the same cycle (still in pending_inserts, not yet
+                # committed to state). The @update_ff block applies inserts
+                # (section 1) BEFORE increments (section 3b'), so the entry
+                # will be valid by the time the increment is applied. The
+                # @update_ff block also re-checks validity defensively.
+                s.pending_increment_src_counts.append(consumer_local_idx)
+
+        def _increment_src_count_rdy():
+            return True
+
+        s.increment_src_count = CalleeIfcCL(
+            method=_increment_src_count_method, rdy=_increment_src_count_rdy,
+        )
+
+        # -------------------------------------------------------------------
+        # Layer 1: fu_real_complete CalleeIfcCL (ADR 0033 §9, §10)
+        # Signature: fu_real_complete(producer_local_idx: int) -> None
+        # Reads producer's consumer_mask & ~acked_mask combinationally,
+        # captures the wakeup_mask, buffers (wakeup_mask, local_idx) for
+        # @update_once (broadcast) and @update_ff (dealloc).
+        # Called by IQ parent (which received fu_real_complete(cluster_id, iq_local_id)
+        # from FU/LSQ and routed to this producing cluster).
+        # -------------------------------------------------------------------
+        def _fu_real_complete_method(producer_local_idx):
+            if 0 <= producer_local_idx < s.cfg_iq_size:
+                entry = s.state_entries[producer_local_idx]
+                if entry["valid"]:
+                    # Capture wakeup mask combinationally (ADR 0033 §10)
+                    wakeup_mask = entry["consumer_mask"] & ~entry["acked_mask"]
+                    s.pending_fu_real_completes.append((wakeup_mask, producer_local_idx))
+
+        def _fu_real_complete_rdy():
+            return True
+
+        s.fu_real_complete = CalleeIfcCL(
+            method=_fu_real_complete_method, rdy=_fu_real_complete_rdy,
+        )
+
+        # -------------------------------------------------------------------
+        # Layer 1: wb_wakeup CalleeIfcCL (ADR 0033 §10)
+        # Signature: wb_wakeup(wakeup_mask: int) -> None
+        # Receives wakeup broadcast from IQ parent (which received
+        # broadcast_wakeup from producing cluster). Buffers mask for
+        # @update_ff to decrement pending_src_count on matching entries.
+        # -------------------------------------------------------------------
+        def _wb_wakeup_method(wakeup_mask):
+            s.pending_wakeups.append(wakeup_mask)
+
+        def _wb_wakeup_rdy():
+            return True
+
+        s.wb_wakeup = CalleeIfcCL(
+            method=_wb_wakeup_method, rdy=_wb_wakeup_rdy,
+        )
+
+        # -------------------------------------------------------------------
+        # Layer 1: fu_early_complete CalleeIfcCL (ADR 0033 §12)
+        # Signature: fu_early_complete(producer_local_idx: int) -> None
+        # Reads producer's consumer_mask combinationally, captures the
+        # wakeup_mask, buffers (wakeup_mask, local_idx) for @update_once
+        # (broadcast decrement) and @update_ff (snapshot last_ack_mask +
+        # set acked_mask).
+        # Called by IQ parent for speculative wakeup (loads issue before
+        # their data is confirmed).
+        # -------------------------------------------------------------------
+        def _fu_early_complete_method(producer_local_idx):
+            if 0 <= producer_local_idx < s.cfg_iq_size:
+                entry = s.state_entries[producer_local_idx]
+                if entry["valid"]:
+                    # Capture ack mask = current consumer_mask (ADR 0033 §12)
+                    wakeup_mask = entry["consumer_mask"]
+                    s.pending_fu_early_completes.append((wakeup_mask, producer_local_idx))
+
+        def _fu_early_complete_rdy():
+            return True
+
+        s.fu_early_complete = CalleeIfcCL(
+            method=_fu_early_complete_method, rdy=_fu_early_complete_rdy,
+        )
+
+        # -------------------------------------------------------------------
+        # Layer 1: fu_nack CalleeIfcCL (ADR 0033 §12)
+        # Signature: fu_nack(producer_local_idx: int) -> None
+        # Reads producer's last_ack_mask combinationally (snapshot from
+        # previous fu_early_complete — NOT current consumer_mask), captures
+        # the nack_mask, buffers (nack_mask, local_idx) for @update_once
+        # (broadcast increment) and @update_ff (clear acked_mask).
+        # Called by IQ parent for speculative wakeup undo (e.g. load miss).
+        # -------------------------------------------------------------------
+        def _fu_nack_method(producer_local_idx):
+            if 0 <= producer_local_idx < s.cfg_iq_size:
+                entry = s.state_entries[producer_local_idx]
+                if entry["valid"]:
+                    # ADR 0033 §12: use last_ack_mask snapshot, NOT current consumer_mask
+                    nack_mask = entry["last_ack_mask"]
+                    s.pending_fu_nacks.append((nack_mask, producer_local_idx))
+
+        def _fu_nack_rdy():
+            return True
+
+        s.fu_nack = CalleeIfcCL(
+            method=_fu_nack_method, rdy=_fu_nack_rdy,
+        )
+
+        # -------------------------------------------------------------------
+        # Layer 1: wb_nack CalleeIfcCL (ADR 0033 §12)
+        # Signature: wb_nack(nack_mask: int) -> None
+        # Receives nack broadcast from IQ parent (which received
+        # broadcast_nack from producing cluster). Buffers mask for
+        # @update_ff to increment pending_src_count on matching entries
+        # (undo a previous speculative wakeup decrement).
+        # -------------------------------------------------------------------
+        def _wb_nack_method(nack_mask):
+            s.pending_nacks.append(nack_mask)
+
+        def _wb_nack_rdy():
+            return True
+
+        s.wb_nack = CalleeIfcCL(
+            method=_wb_nack_method, rdy=_wb_nack_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -199,6 +403,9 @@ class IntIQCL(Component):
         @update_once
         def up_process():
             # --- Select + Issue (N×N age matrix, read state_* only) ---
+            # ADR 0033 §9: Skip entries with issued=True (already issued,
+            # waiting for fu_real_complete). Issued entries do NOT
+            # participate in age ordering (don't block younger entries).
             # R24: pre-allocated claimed array instead of set()
             claimed = [False] * s.cfg_iq_size
             for _ in range(s.cfg_issue_width):
@@ -207,14 +414,15 @@ class IntIQCL(Component):
                     if claimed[i]:
                         continue
                     entry = s.state_entries[i]
-                    if not entry["valid"] or not entry["all_srcs_ready"]:
+                    if not entry["valid"] or entry["issued"] or not entry["all_srcs_ready"]:
                         continue
                     # Non-speculative entries: skip until released by Commit
                     if entry["is_non_spec"]:
                         continue
                     is_oldest = True
                     for j in range(s.cfg_iq_size):
-                        if j != i and s.state_entries[j]["valid"] and s.state_entries[j]["all_srcs_ready"]:
+                        # ADR 0033 §9: exclude issued entries from age ordering
+                        if j != i and s.state_entries[j]["valid"] and not s.state_entries[j]["issued"] and s.state_entries[j]["all_srcs_ready"]:
                             if not claimed[j] and s.state_age_matrix[j][i]:
                                 is_oldest = False
                                 break
@@ -244,7 +452,10 @@ class IntIQCL(Component):
                     fu_idx=0,  # FU allocation deferred
                     squashed=squashed,
                 ))
-                # Buffer deallocation op for @update_ff (R24: += instead of .append)
+                # ADR 0033 §9: Buffer "mark issued" op for @update_ff.
+                # Entry is NOT deallocated at issue — it survives to retain
+                # consumer_mask for wakeup broadcast at fu_real_complete.
+                # R24: += instead of .append
                 s.pending_issues += [{
                     "idx": best_idx,
                     "inst": entry["inst"],
@@ -253,175 +464,297 @@ class IntIQCL(Component):
         s.up_process = up_process
 
         # -------------------------------------------------------------------
+        # Layer 4: @update_once — fire _broadcast_wakeup for pending fu_real_completes
+        #
+        # ADR 0033 §10: After @update_ff deallocates the producer's entry
+        # (using the captured local_idx), this block fires the wakeup
+        # broadcast using the captured mask. The mask was captured
+        # combinationally in _fu_real_complete_method (Layer 1), so it's
+        # safe to use even after the entry is deallocated.
+        #
+        # This block CLEARS pending_fu_real_completes (last consumer).
+        # @update_ff reads pending_fu_real_completes for dealloc but does
+        # NOT clear it — clearing is deferred to this block to ensure
+        # the broadcast fires exactly once.
+        # -------------------------------------------------------------------
+        @update_once
+        def up_fu_complete():
+            for fci in range(len(s.pending_fu_real_completes)):
+                wakeup_mask, _local_idx = s.pending_fu_real_completes[fci]
+                if s.broadcast_wakeup.rdy():
+                    s.broadcast_wakeup(wakeup_mask)
+            s.pending_fu_real_completes.clear()
+
+        s.up_fu_complete = up_fu_complete
+
+        # -------------------------------------------------------------------
+        # Layer 4: @update_once — fire broadcast_wakeup for pending fu_early_completes
+        #
+        # ADR 0033 §12: Speculative wakeup. Broadcasts decrement (same
+        # CallerIfcCL as fu_real_complete) to consumers. The acked_mask
+        # and last_ack_mask mutations are committed by @update_ff (3e).
+        # This block CLEARS pending_fu_early_completes (last consumer).
+        # -------------------------------------------------------------------
+        @update_once
+        def up_fu_early_complete():
+            for eci in range(len(s.pending_fu_early_completes)):
+                wakeup_mask, _local_idx = s.pending_fu_early_completes[eci]
+                if s.broadcast_wakeup.rdy():
+                    s.broadcast_wakeup(wakeup_mask)
+            s.pending_fu_early_completes.clear()
+
+        s.up_fu_early_complete = up_fu_early_complete
+
+        # -------------------------------------------------------------------
+        # Layer 4: @update_once — fire broadcast_nack for pending fu_nacks
+        #
+        # ADR 0033 §12: Speculative wakeup undo. Broadcasts increment to
+        # consumers (mirrors broadcast_wakeup but for NACK). The acked_mask
+        # clear is committed by @update_ff (3f). This block CLEARS
+        # pending_fu_nacks (last consumer).
+        # -------------------------------------------------------------------
+        @update_once
+        def up_fu_nack():
+            for nci in range(len(s.pending_fu_nacks)):
+                nack_mask, _local_idx = s.pending_fu_nacks[nci]
+                if s.broadcast_nack.rdy():
+                    s.broadcast_nack(nack_mask)
+            s.pending_fu_nacks.clear()
+
+        s.up_fu_nack = up_fu_nack
+
+        # -------------------------------------------------------------------
         # Layer 5: @update_ff — apply all deferred state mutations
         #
-        # Order: dealloc issued entries → apply wakeups → apply insert →
-        #        apply squash. This ensures freed slots are reusable by
-        #        the insert in the same cycle.
+        # Order: dealloc issued entries → apply insert → apply add_consumer →
+        #        apply fu_real_complete dealloc → apply wb_wakeup →
+        #        apply non-spec release → apply squash.
         # -------------------------------------------------------------------
         @update_ff
         def up_commit():
             if s.reset:
                 s.state_entries = _make_state_entries()
-                s.state_depend_graph = _make_depend_graph()
                 s.state_age_matrix = _make_age_matrix()
                 s.state_squash_boundary = [0] * s.cfg_max_threads
                 s.pending_inserts = []
-                s.pending_wakeup_dests = []
                 s.pending_squash = [0] * s.cfg_max_threads
                 s.pending_issues = []
                 s.pending_free_indices = []  # R17
                 s.pending_non_spec_release = 0
+                s.pending_add_consumers = []  # ADR 0033 §3
+                s.pending_increment_src_counts = []  # ADR 0033 §4, §5
+                s.pending_fu_real_completes = []  # ADR 0033 §9, §10
+                s.pending_wakeups = []  # ADR 0033 §10
+                s.pending_fu_early_completes = []  # ADR 0033 §12
+                s.pending_fu_nacks = []  # ADR 0033 §12
+                s.pending_nacks = []  # ADR 0033 §12
             else:
-                print(f"DBG IQ-UPCOMMIT id={id(s)} pend_ins={len(s.pending_inserts)} pend_wake={len(s.pending_wakeup_dests)}")
-                # --- 1. Deallocate issued entries ---
+                # --- 1. Mark issued entries (ADR 0033 §9: don't dealloc at issue) ---
+                # Entry is marked issued=True (NOT deallocated). The entry
+                # survives to retain consumer_mask for wakeup broadcast at
+                # fu_real_complete time. Dealloc happens in section 3c when
+                # fu_real_complete fires. Age_matrix is NOT cleared — issued
+                # entries still participate in age ordering for younger
+                # entries (but are excluded from is_oldest check in select).
                 # R23: use range(N) instead of iterating list
                 for pi in range(s.cfg_iq_size):
                     if pi >= len(s.pending_issues):
                         break
                     issue_op = s.pending_issues[pi]
                     idx = issue_op["idx"]
-                    inst = issue_op["inst"]
-                    s.state_entries[idx]["valid"] = False
-                    s.state_entries[idx]["inst"] = None
-                    # INTIQ-2: Remove from depend_graph (R_FV08: direct access, no hasattr)
-                    if inst is not None:
-                        # R_FV02: use cfg_max_src_regs
-                        srcs = inst.phys_src_reg if inst.phys_src_reg else []
-                        n_srcs = len(srcs)
-                        for sri in range(s.cfg_max_src_regs):
-                            if sri >= n_srcs:
-                                break
-                            src_reg = srcs[sri]
-                            flat = src_reg.flat_index
-                            if 0 <= flat < s.cfg_num_phys_regs:
-                                dg = s.state_depend_graph[flat]
-                                if idx in dg:
-                                    dg.remove(idx)
-                    # INTIQ-3: Clear age_matrix row and col
-                    for j in range(s.cfg_iq_size):
-                        s.state_age_matrix[idx][j] = False
-                        s.state_age_matrix[j][idx] = False
+                    s.state_entries[idx]["issued"] = True
                 s.pending_issues.clear()
 
-                # --- 2. Apply wakeups ---
-                # R23: use range(N) instead of iterating list
-                for wi in range(s.cfg_iq_size):
-                    if wi >= len(s.pending_wakeup_dests):
-                        break
-                    dest_regs, _decr_wb = s.pending_wakeup_dests[wi]
-                    ndr = len(dest_regs)
-                    for dri in range(s.cfg_max_dest_regs):
-                        if dri >= ndr:
-                            break
-                        flat_idx = dest_regs[dri]
-                        if 0 <= flat_idx < s.cfg_num_phys_regs:
-                            dg = s.state_depend_graph[flat_idx]
-                            ndg = len(dg)
-                            print(f"DBG IQ-APPLY-WAKE flat_idx={flat_idx} dg_len={ndg} entries={[dg[i] for i in range(min(ndg, s.cfg_iq_size))]}")
-                            for dgi in range(s.cfg_iq_size):
-                                if dgi >= ndg:
-                                    break
-                                dep_idx = dg[dgi]
-                                if s.state_entries[dep_idx]["valid"]:
-                                    dep_inst = s.state_entries[dep_idx]["inst"]
-                                    if dep_inst:
-                                        srcs = dep_inst.phys_src_reg
-                                        ns = len(srcs)
-                                        for s_idx in range(s.cfg_max_src_regs):
-                                            if s_idx >= ns:
-                                                break
-                                            if srcs[s_idx].flat_index == flat_idx:
-                                                s.state_entries[dep_idx]["src_ready"][s_idx] = True
-                                                print(f"DBG IQ-WOKE entry={dep_idx} seqnum={dep_inst.seqnum} src_idx={s_idx} flat={flat_idx}")
-                                                break
-                                        # R_FV08: explicit loop instead of all()
-                                        # Bug fix: bound by ns (actual src reg count),
-                                        # not cfg_max_src_regs — unused slots default
-                                        # to False and would block wakeup forever.
-                                        _all_ready = True
-                                        for s_idx in range(s.cfg_max_src_regs):
-                                            if s_idx >= ns:
-                                                break
-                                            if not s.state_entries[dep_idx]["src_ready"][s_idx]:
-                                                _all_ready = False
-                                                break
-                                        s.state_entries[dep_idx]["all_srcs_ready"] = _all_ready
-                                        print(f"DBG IQ-READY entry={dep_idx} seqnum={dep_inst.seqnum} all_ready={_all_ready}")
-                s.pending_wakeup_dests.clear()
+                # --- 2. (REMOVED) Apply wakeups ---
+                # ADR 0033 §15: Legacy dependGraph-based wakeup application
+                # REMOVED. Wakeup is now counter-based via wb_wakeup
+                # (section 3d below) + pending_src_count decrement.
 
-                # --- 3. Apply dispatch inserts (multi-insert per cycle) ---
+                # --- 3. Apply dispatch inserts (ADR 0033: idx pre-allocated) ---
+                # pending_inserts is now list of (idx, req) tuples — the slot
+                # was determined combinationally in _dispatch_method.
                 for _ins_idx in range(len(s.pending_inserts)):
-                    req = s.pending_inserts[_ins_idx]
-                    for i in range(s.cfg_iq_size):
-                        if not s.state_entries[i]["valid"]:
-                            entry = s.state_entries[i]
-                            entry["valid"] = True
-                            entry["inst"] = req.inst
-                            entry["tid"] = req.inst.tid if req.inst else 0
-                            entry["seqnum"] = req.inst.seqnum if req.inst else 0
-                            # Non-speculative: set flag, mark all srcs ready
-                            # (no real data dependencies), block issue until
-                            # scheduleNonSpec from Commit.
-                            entry["is_non_spec"] = getattr(req, "is_non_speculative", False)
-                            # Lost-wakeup fix: check scoreboard at insert time.
-                            # ready_src_idx from rename may be stale (producer
-                            # completed between rename and dispatch). Query the
-                            # current scoreboard state to catch missed wakeups.
-                            # Requires constraint: Scoreboard.up_commit < up_commit.
-                            # _sb_ref is set by IEWCL via object.__setattr__.
-                            _sb = getattr(s, '_sb_ref', None)
-                            nps = len(req.phys_src_reg) if req.phys_src_reg else 0
-                            for s_idx in range(s.cfg_max_src_regs):
-                                if s_idx >= req.num_src_regs:
-                                    break
-                                src_ready = bool(req.ready_src_idx[s_idx]) if s_idx < len(req.ready_src_idx) else True
-                                if not src_ready and _sb is not None:
-                                    if s_idx < nps:
-                                        flat = req.phys_src_reg[s_idx].flat_index
-                                        if 0 <= flat < s.cfg_num_phys_regs:
-                                            # Check state_reg_scoreboard AND
-                                            # pending_unset bypass (same logic as
-                                            # Scoreboard.getReg). A phys reg is
-                                            # ready only if state=1 AND no
-                                            # pending_unset. Without the bypass
-                                            # check, the IQ would incorrectly
-                                            # mark a just-unset reg as ready.
-                                            sb_val = _sb.state_reg_scoreboard[flat]
-                                            if sb_val:
-                                                unset_pending = False
-                                                for pu in _sb.pending_unset:
-                                                    if pu.valid and pu.phys_reg.flat_index == flat:
-                                                        unset_pending = True
-                                                        break
-                                                if not unset_pending:
-                                                    src_ready = True
-                                entry["src_ready"][s_idx] = src_ready
-                            # R_FV08: explicit loop instead of all()
-                            _all_ready = True
-                            for s_idx in range(s.cfg_max_src_regs):
-                                if s_idx >= req.num_src_regs:
-                                    break
-                                if not entry["src_ready"][s_idx]:
-                                    _all_ready = False
-                                    break
-                            entry["all_srcs_ready"] = _all_ready
-                            # Non-spec: no dependGraph registration (no real deps)
-                            if not entry["is_non_spec"]:
-                                # Register as dependent of not-ready producers
-                                for s_idx in range(s.cfg_max_src_regs):
-                                    if s_idx >= nps:
-                                        break
-                                    if not entry["src_ready"][s_idx]:
-                                        src_reg = req.phys_src_reg[s_idx]
-                                        if 0 <= src_reg.flat_index < s.cfg_num_phys_regs:
-                                            s.state_depend_graph[src_reg.flat_index] += [i]
-                            # Update age matrix: new entry is youngest
-                            for j in range(s.cfg_iq_size):
-                                if s.state_entries[j]["valid"] and j != i:
-                                    s.state_age_matrix[j][i] = True
+                    idx, req = s.pending_inserts[_ins_idx]
+                    entry = s.state_entries[idx]
+                    entry["valid"] = True
+                    entry["inst"] = req.inst
+                    entry["tid"] = req.inst.tid if req.inst else 0
+                    entry["seqnum"] = req.inst.seqnum if req.inst else 0
+                    # Non-speculative: set flag, mark all srcs ready
+                    # (no real data dependencies), block issue until
+                    # scheduleNonSpec from Commit.
+                    entry["is_non_spec"] = getattr(req, "is_non_speculative", False)
+                    # Lost-wakeup fix: check scoreboard at insert time.
+                    # ready_src_idx from rename may be stale (producer
+                    # completed between rename and dispatch). Query the
+                    # current scoreboard state to catch missed wakeups.
+                    # _sb_ref is set by IEWCL via object.__setattr__.
+                    _sb = getattr(s, '_sb_ref', None)
+                    nps = len(req.phys_src_reg) if req.phys_src_reg else 0
+                    for s_idx in range(s.cfg_max_src_regs):
+                        if s_idx >= req.num_src_regs:
                             break
+                        src_ready = bool(req.ready_src_idx[s_idx]) if s_idx < len(req.ready_src_idx) else True
+                        if not src_ready and _sb is not None:
+                            if s_idx < nps:
+                                flat = req.phys_src_reg[s_idx].flat_index
+                                if 0 <= flat < s.cfg_num_phys_regs:
+                                    sb_val = _sb.state_reg_scoreboard[flat]
+                                    if sb_val:
+                                        unset_pending = False
+                                        for pu in _sb.pending_unset:
+                                            if pu.valid and pu.phys_reg.flat_index == flat:
+                                                unset_pending = True
+                                                break
+                                        if not unset_pending:
+                                            src_ready = True
+                        entry["src_ready"][s_idx] = src_ready
+                    # R_FV08: explicit loop instead of all()
+                    _all_ready = True
+                    for s_idx in range(s.cfg_max_src_regs):
+                        if s_idx >= req.num_src_regs:
+                            break
+                        if not entry["src_ready"][s_idx]:
+                            _all_ready = False
+                            break
+                    entry["all_srcs_ready"] = _all_ready
+                    # ADR 0033: dependGraph registration removed — consumer_mask
+                    # is set by Dispatch via add_consumer() after iq_dispatch
+                    # returns the local index. ADR 0033 fields re-initialized
+                    # at insert time (entry may have been recycled).
+                    entry["consumer_mask"] = 0
+                    entry["pending_src_count"] = 0  # set by Dispatch via add_consumer
+                    entry["issued"] = False
+                    entry["acked_mask"] = 0
+                    entry["last_ack_mask"] = 0
+                    # Update age matrix: new entry is youngest
+                    for j in range(s.cfg_iq_size):
+                        if s.state_entries[j]["valid"] and j != idx:
+                            s.state_age_matrix[j][idx] = True
                 s.pending_inserts.clear()
+
+                # --- 3b. Apply add_consumer ops (ADR 0033 §3) ---
+                # For each (producer_local_idx, consumer_global_id), set bit
+                # consumer_global_id in the producer's consumer_mask.
+                for aci in range(len(s.pending_add_consumers)):
+                    p_idx, c_g_id = s.pending_add_consumers[aci]
+                    if 0 <= p_idx < s.cfg_iq_size:
+                        entry = s.state_entries[p_idx]
+                        if entry["valid"]:
+                            entry["consumer_mask"] |= (1 << c_g_id)
+                s.pending_add_consumers.clear()
+
+                # --- 3b'. Apply increment_src_count ops (ADR 0033 §4, §5) ---
+                # For each consumer_local_idx, increment pending_src_count.
+                # Dispatch calls increment_src_count once per distinct
+                # producer of the consumer (after dedup). If count > 0,
+                # clear all_srcs_ready (the entry is not yet eligible).
+                # Order: applied AFTER add_consumer (3b) so producer mask
+                # is set, BEFORE wb_wakeup (3d) so count is accurate.
+                for ici in range(len(s.pending_increment_src_counts)):
+                    c_idx = s.pending_increment_src_counts[ici]
+                    if 0 <= c_idx < s.cfg_iq_size:
+                        entry = s.state_entries[c_idx]
+                        if entry["valid"]:
+                            entry["pending_src_count"] += 1
+                            if entry["pending_src_count"] > 0:
+                                entry["all_srcs_ready"] = False
+                s.pending_increment_src_counts.clear()
+
+                # --- 3c. Apply fu_real_complete deallocs (ADR 0033 §9, §10) ---
+                # Deallocate the producer's entry. The wakeup broadcast is
+                # fired by up_fu_complete (@update_once) using the captured
+                # mask. This block does NOT clear pending_fu_real_completes —
+                # up_fu_complete clears it after firing the broadcast.
+                for fci in range(len(s.pending_fu_real_completes)):
+                    _wakeup_mask, p_idx = s.pending_fu_real_completes[fci]
+                    if 0 <= p_idx < s.cfg_iq_size:
+                        entry = s.state_entries[p_idx]
+                        if entry["valid"]:
+                            entry["valid"] = False
+                            entry["inst"] = None
+                            entry["issued"] = False  # ADR 0033 §9: clear issued on dealloc
+                            entry["consumer_mask"] = 0
+                            entry["acked_mask"] = 0
+                            entry["last_ack_mask"] = 0
+                            # Clear age_matrix row and col
+                            for j in range(s.cfg_iq_size):
+                                s.state_age_matrix[p_idx][j] = False
+                                s.state_age_matrix[j][p_idx] = False
+
+                # --- 3d. Apply _wb_wakeup decrements (ADR 0033 §4, §10) ---
+                # For each pending wakeup_mask, iterate valid entries; if
+                # entry's global ID bit is set in the mask, decrement
+                # pending_src_count. If count reaches 0, set all_srcs_ready.
+                for wi in range(len(s.pending_wakeups)):
+                    wakeup_mask = s.pending_wakeups[wi]
+                    for i in range(s.cfg_iq_size):
+                        entry = s.state_entries[i]
+                        if not entry["valid"]:
+                            continue
+                        my_global_id = s.cfg_cluster_base + i
+                        if wakeup_mask & (1 << my_global_id):
+                            if entry["pending_src_count"] > 0:
+                                entry["pending_src_count"] -= 1
+                                if entry["pending_src_count"] == 0:
+                                    # All producers completed — entry is ready
+                                    # (only if not already issued)
+                                    if not entry["issued"]:
+                                        entry["all_srcs_ready"] = True
+                s.pending_wakeups.clear()
+
+                # --- 3e. Apply fu_early_complete (ADR 0033 §12) ---
+                # For each (wakeup_mask, local_idx): snapshot last_ack_mask
+                # = wakeup_mask and set acked_mask bits. The broadcast was
+                # already fired by up_fu_early_complete (@update_once) using
+                # the captured wakeup_mask. This block does NOT clear
+                # pending_fu_early_completes — up_fu_early_complete clears it
+                # after firing the broadcast.
+                for eci in range(len(s.pending_fu_early_completes)):
+                    wakeup_mask, p_idx = s.pending_fu_early_completes[eci]
+                    if 0 <= p_idx < s.cfg_iq_size:
+                        entry = s.state_entries[p_idx]
+                        if entry["valid"]:
+                            # Snapshot for future NACK (ADR 0033 §12)
+                            entry["last_ack_mask"] = wakeup_mask
+                            # Mark these consumers as acked (so fu_real_complete
+                            # skips them in consumer_mask & ~acked_mask)
+                            entry["acked_mask"] |= wakeup_mask
+
+                # --- 3f. Apply fu_nack (ADR 0033 §12) ---
+                # For each (nack_mask, local_idx): clear acked_mask bits.
+                # The broadcast was already fired by up_fu_nack (@update_once)
+                # using the captured nack_mask (= last_ack_mask snapshot, NOT
+                # current consumer_mask). Clearing acked_mask means a subsequent
+                # fu_real_complete will broadcast ALL consumers (including those
+                # previously acked but now NACKed). This block does NOT clear
+                # pending_fu_nacks — up_fu_nack clears it after firing.
+                for nci in range(len(s.pending_fu_nacks)):
+                    _nack_mask, p_idx = s.pending_fu_nacks[nci]
+                    if 0 <= p_idx < s.cfg_iq_size:
+                        entry = s.state_entries[p_idx]
+                        if entry["valid"]:
+                            # Clear all acked bits — undo the speculative ack
+                            entry["acked_mask"] = 0
+
+                # --- 3g. Apply wb_nack increments (ADR 0033 §12) ---
+                # For each pending nack_mask, iterate valid entries; if entry's
+                # global ID bit is set in the mask, increment pending_src_count
+                # (undo a previous speculative wakeup decrement). If entry was
+                # ready (count was 0), unready it.
+                for ni in range(len(s.pending_nacks)):
+                    nack_mask = s.pending_nacks[ni]
+                    for i in range(s.cfg_iq_size):
+                        entry = s.state_entries[i]
+                        if not entry["valid"]:
+                            continue
+                        my_global_id = s.cfg_cluster_base + i
+                        if nack_mask & (1 << my_global_id):
+                            entry["pending_src_count"] += 1
+                            # Entry is no longer ready — a producer was NACKed
+                            if entry["all_srcs_ready"] and not entry["issued"]:
+                                entry["all_srcs_ready"] = False
+                s.pending_nacks.clear()
 
                 # --- 4. Apply non-spec release (Commit → IQ) ---
                 if s.pending_non_spec_release > 0:
@@ -433,63 +766,35 @@ class IntIQCL(Component):
                             break
                     s.pending_non_spec_release = 0
 
-                # --- 5. Apply squash: set boundary AND invalidate squashed entries ---
-                # Squashed entries (seqnum > boundary) must be immediately
-                # invalidated, not just lazily marked at issue time. Otherwise
-                # not-ready squashed entries would stay in the IQ forever,
-                # blocking dispatch and wasting entries.
+                # --- 5. Apply squash: set boundary ONLY (ADR 0033 lazy squash) ---
+                # ADR 0033 §15 + Dependencies: Eager invalidation is REMOVED.
+                # Squashed entries stay in the IQ (valid=True) and issue as
+                # NOPs with squashed=True at issue time. This is required for
+                # §14 NACKed-entry-pinning: a squashed producer's consumer_mask
+                # must be readable for wakeup broadcast when it eventually
+                # issues and fires fu_real_complete.
                 _squash_this_cycle = [False] * s.cfg_max_threads
                 for tid in range(s.cfg_max_threads):
                     if s.pending_squash[tid] > 0:
                         s.state_squash_boundary[tid] = s.pending_squash[tid]
                         s.pending_squash[tid] = 0
                         _squash_this_cycle[tid] = True
-                        # Invalidate all entries with seqnum > boundary
-                        for i in range(s.cfg_iq_size):
-                            entry = s.state_entries[i]
-                            if (entry["valid"] and entry["inst"] is not None
-                                    and entry["tid"] == tid
-                                    and entry["inst"].seqnum > s.state_squash_boundary[tid]):
-                                # Clean up depend_graph: remove this entry from
-                                # all source registers' dependent lists
-                                inst = entry["inst"]
-                                if inst is not None:
-                                    srcs = inst.phys_src_reg if inst.phys_src_reg else []
-                                    n_srcs = len(srcs)
-                                    for sri in range(s.cfg_max_src_regs):
-                                        if sri >= n_srcs:
-                                            break
-                                        flat = srcs[sri].flat_index
-                                        if 0 <= flat < s.cfg_num_phys_regs:
-                                            dg = s.state_depend_graph[flat]
-                                            if i in dg:
-                                                dg.remove(i)
-                                # Clean up age_matrix
-                                for j in range(s.cfg_iq_size):
-                                    s.state_age_matrix[i][j] = False
-                                    s.state_age_matrix[j][i] = False
-                                # Invalidate entry
-                                entry["valid"] = False
-                                entry["inst"] = None
 
-                # --- 6. Auto-clear squash boundary when no squashed entries remain ---
-                # Once all entries with seqnum > boundary have been invalidated
-                # (above) or issued, clear the boundary so new instructions
-                # from the correct path (post-redirect) are not marked as squashed.
-                # Skip auto-clear in the same cycle as the squash to allow the
-                # boundary to persist for at least one cycle (correct behavior:
-                # new entries from the wrong path may still arrive this cycle).
+                # --- 6. Auto-clear squash boundary when IQ empty for tid ---
+                # ADR 0033 Dependencies: clear boundary ONLY when no valid
+                # entries remain for that tid (matching WriteBack pattern),
+                # NOT by scanning for squashed entries. Skip auto-clear in
+                # the same cycle as the squash to let the boundary persist
+                # for at least one cycle.
                 for tid in range(s.cfg_max_threads):
                     if s.state_squash_boundary[tid] > 0 and not _squash_this_cycle[tid]:
-                        has_squashed = False
+                        has_any = False
                         for i in range(s.cfg_iq_size):
                             entry_i = s.state_entries[i]
-                            if (entry_i["valid"] and entry_i["inst"] is not None
-                                    and entry_i["tid"] == tid
-                                    and entry_i["inst"].seqnum > s.state_squash_boundary[tid]):
-                                has_squashed = True
+                            if entry_i["valid"] and entry_i["tid"] == tid:
+                                has_any = True
                                 break
-                        if not has_squashed:
+                        if not has_any:
                             s.state_squash_boundary[tid] = 0
 
         s.up_commit = up_commit
@@ -500,8 +805,20 @@ class IntIQCL(Component):
         s.add_constraints(
             M(s.iq_dispatch) < U(up_process),
             M(s.iq_dispatch.rdy) < U(up_process),
-            M(s.wb_wake_destreg) < U(up_process),
-            M(s.wb_wake_destreg.rdy) < U(up_process),
+            M(s.add_consumer) < U(up_process),
+            M(s.add_consumer.rdy) < U(up_process),
+            M(s.increment_src_count) < U(up_process),
+            M(s.increment_src_count.rdy) < U(up_process),
+            M(s.fu_real_complete) < U(up_fu_complete),
+            M(s.fu_real_complete.rdy) < U(up_fu_complete),
+            M(s.fu_early_complete) < U(up_fu_early_complete),
+            M(s.fu_early_complete.rdy) < U(up_fu_early_complete),
+            M(s.fu_nack) < U(up_fu_nack),
+            M(s.fu_nack.rdy) < U(up_fu_nack),
+            M(s.wb_wakeup) < U(up_process),
+            M(s.wb_wakeup.rdy) < U(up_process),
+            M(s.wb_nack) < U(up_process),
+            M(s.wb_nack.rdy) < U(up_process),
             M(s.ic_squash) < U(up_process),
             M(s.ic_squash.rdy) < U(up_process),
             M(s.scheduleNonSpec) < U(up_process),

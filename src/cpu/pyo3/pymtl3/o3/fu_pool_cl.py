@@ -451,6 +451,14 @@ class FUPoolCL(Component):
                     bundle.uop_type = req.uop_type
                     bundle.lq_idx = req.lq_idx
                     bundle.sq_idx = req.sq_idx
+                    # ADR 0033 §9 Q12: squashed non-LDA fast path — fire
+                    # fu_real_complete IMMEDIATELY at issue (same cycle as
+                    # fu_operand), bypassing op_lat. Squashed LDA is owned
+                    # by LSQ (Q13), so do NOT fast-path it here.
+                    if req.uop_type != MemUopType.LDA:
+                        s.pending_fast_path_completes.append(
+                            (req.wbinfo.cluster_id, req.wbinfo.iq_local_id)
+                        )
                     return
 
                 # Normal path: call inst.compute(operands) + extract_results
@@ -529,6 +537,20 @@ class FUPoolCL(Component):
                     bundle.squashed = False
                     bundle.dest_count = req.dest_count
                     bundle.wbinfo = req.wbinfo
+                    # ADR 0030: copy mem uop routing info for LSQ firing
+                    bundle.uop_type = req.uop_type
+                    bundle.lq_idx = req.lq_idx
+                    bundle.sq_idx = req.sq_idx
+
+                # ADR 0033 §9 STA/STD dealloc-at-issue: STA and STD have no
+                # phys-reg dest, so no consumer can depend on them (consumer_mask
+                # statically zero). Fire fu_real_complete at issue (same cycle as
+                # fu_operand), not at completion. STA still pipelines through to
+                # fire fu_complete_lsq_store at completion (eff_addr handoff).
+                if req.uop_type == MemUopType.STA or req.uop_type == MemUopType.STD:
+                    s.pending_fast_path_completes.append(
+                        (req.wbinfo.cluster_id, req.wbinfo.iq_local_id)
+                    )
             return method
 
         def _build_operands(inst, operands_data):
@@ -777,10 +799,24 @@ class FUPoolCL(Component):
         # CallerIfcCL outputs: fu_complete, fu_drained
         # ADR 0030: fu_complete_lsq_load/store - direct FUPool->LSQ eff_addr
         # ADR 0028: fu_or_lsq_done_idx removed (IQ entry freed at issue time)
+        # ADR 0033 §10: fu_real_complete — FUPool fires (cluster_id, iq_local_id)
+        #               to IQ parent for IQ entry dealloc + consumer wakeup.
+        #               LSQ also fires this for LDA completion (Layer 4d).
         # -------------------------------------------------------------------
         s.fu_complete = CallerIfcCL(Type=FUCompleteBundle)
         s.fu_complete_lsq_load = CallerIfcCL(Type=None)   # ADR 0030: LDA -> LSQ.execute_load
         s.fu_complete_lsq_store = CallerIfcCL(Type=None)  # ADR 0030: STA -> LSQ.execute_store_addr
+        s.fu_real_complete = CallerIfcCL(Type=None)       # ADR 0033 §10: (cluster_id, iq_local_id)
+
+        # -------------------------------------------------------------------
+        # ADR 0033 §9 Q12 + STA/STD dealloc-at-issue fast path buffer.
+        # Layer 1 (fu_operand_method) appends (cluster_id, iq_local_id) when:
+        #   - squashed==True AND uop_type != LDA  (Q12: skip op_lat)
+        #   - uop_type in (STA, STD)              (no consumers can depend)
+        # @update_once (up_fire_completions) fires fu_real_complete for each
+        # entry and clears the buffer.
+        # -------------------------------------------------------------------
+        s.pending_fast_path_completes = []
 
         # -------------------------------------------------------------------
         # Layer 4: @update_once — fire fu_complete for all pending_complete
@@ -792,6 +828,13 @@ class FUPoolCL(Component):
             # R15: Don't clear state_complete_* here — set pending_complete_fired_
             # flag instead. The slot is recycled by @update_ff (up_shift) at the
             # start of next tick, before shifting new completions in.
+            #
+            # ADR 0033 §10: also fire fu_real_complete(cluster_id, iq_local_id)
+            # for normal (non-squashed, non-LDA, non-STA, non-STD) completions.
+            # - Squashed: already fired at issue via Q12 fast path
+            # - LDA: LSQ owns fu_real_complete (Layer 4d)
+            # - STA/STD: already fired at issue (dealloc-at-issue)
+            _mem_skip = (MemUopType.LDA, MemUopType.STA, MemUopType.STD)
             # Int cluster
             for fu in range(s.cfg_num_fus_int):
                 if s.state_complete_int[fu].valid:
@@ -799,24 +842,40 @@ class FUPoolCL(Component):
                     s.pending_complete_fired_int[fu] = True
                     print(f"DBG FU-COMPLETE seqnum={bundle.seqnum} fu={fu} squashed={bundle.squashed}")
                     s.fu_complete(bundle)
+                    if not bundle.squashed and bundle.uop_type not in _mem_skip:
+                        s.fu_real_complete(
+                            bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
+                        )
             # Float cluster
             for fu in range(s.cfg_num_fus_float):
                 if s.state_complete_float[fu].valid:
                     bundle = s.state_complete_float[fu]
                     s.pending_complete_fired_float[fu] = True
                     s.fu_complete(bundle)
+                    if not bundle.squashed and bundle.uop_type not in _mem_skip:
+                        s.fu_real_complete(
+                            bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
+                        )
             # Branch cluster
             for fu in range(s.cfg_num_fus_branch):
                 if s.state_complete_branch[fu].valid:
                     bundle = s.state_complete_branch[fu]
                     s.pending_complete_fired_branch[fu] = True
                     s.fu_complete(bundle)
+                    if not bundle.squashed and bundle.uop_type not in _mem_skip:
+                        s.fu_real_complete(
+                            bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
+                        )
             # Vector cluster
             for fu in range(s.cfg_num_fus_vector):
                 if s.state_complete_vector[fu].valid:
                     bundle = s.state_complete_vector[fu]
                     s.pending_complete_fired_vector[fu] = True
                     s.fu_complete(bundle)
+                    if not bundle.squashed and bundle.uop_type not in _mem_skip:
+                        s.fu_real_complete(
+                            bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
+                        )
             # Mem cluster
             for fu in range(s.cfg_num_fus_mem):
                 if s.state_complete_mem[fu].valid:
@@ -829,19 +888,40 @@ class FUPoolCL(Component):
                     # needed (store address). Only fire fu_complete for
                     # non-LDA/STA uops (e.g. Zcmp push/pop that update sp).
                     if bundle.uop_type == MemUopType.LDA:
+                        # ADR 0033 §10: forward cluster_id/iq_local_id so
+                        # LSQ can fire fu_real_complete at LDA completion.
+                        # These come from the bundle's wbinfo (set by
+                        # fu_operand_method when the LDA was issued).
                         s.fu_complete_lsq_load(
                             bundle.lq_idx, bundle.eff_addr, bundle.tid,
                             bundle.inst_list_idx, bundle.squashed, False,
+                            bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id,
                         )
+                        # ADR 0033 §9: LSQ owns fu_real_complete for LDA
                     elif bundle.uop_type == MemUopType.STA:
                         s.fu_complete_lsq_store(
                             bundle.sq_idx, bundle.eff_addr, bundle.tid,
                             bundle.inst_list_idx, bundle.squashed,
                         )
+                        # ADR 0033 §9: STA fired fu_real_complete at issue
                     else:
                         # Non-LDA/STA mem uops (e.g. Zcmp push/pop with
-                        # sp update): fire normal fu_complete for reg write.
+                        # sp update, or STD): fire normal fu_complete for
+                        # reg write. ADR 0033 §9: STD fired fu_real_complete
+                        # at issue; for other non-squashed uops, fire it now.
                         s.fu_complete(bundle)
+                        if not bundle.squashed and bundle.uop_type != MemUopType.STD:
+                            s.fu_real_complete(
+                                bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
+                            )
+
+            # ADR 0033 §9 Q12 + STA/STD dealloc-at-issue fast path.
+            # Fire fu_real_complete for entries buffered by fu_operand_method
+            # (squashed non-LDA, STA, STD) at issue cycle, then clear.
+            for i in range(len(s.pending_fast_path_completes)):
+                entry = s.pending_fast_path_completes[i]
+                s.fu_real_complete(entry[0], entry[1])
+            s.pending_fast_path_completes = []
 
         s.up_fire_completions = up_fire_completions
 
@@ -889,6 +969,8 @@ class FUPoolCL(Component):
                 s.pending_complete_fired_branch = _make_fired_flags()
                 s.pending_complete_fired_vector = _make_fired_flags()
                 s.pending_complete_fired_mem = _make_fired_flags()
+                # ADR 0033 §9: clear fast-path buffer on reset
+                s.pending_fast_path_completes = []
                 s.state_rr_ptr_int = 0
                 s.state_rr_ptr_float = 0
                 s.state_rr_ptr_branch = 0

@@ -216,6 +216,186 @@ class TestWBInfoExtraction:
         assert captured[0].wbinfo.dest_phys_reg[0] == 0
 
 
+class TestWBInfoADR0033ClusterRouting:
+    """ADR 0033 §10: WBInfo must carry cluster_id + iq_local_id so
+    FU/LSQ can fire fu_real_complete(cluster_id, iq_local_id) to the IQ
+    parent for deallocate + wakeup broadcast.
+
+    Populated by ReadOperand at dispatch time from the inst object
+    (inst.cluster_id and inst.iq_local_id, set at Dispatch per ADR 0033 §1).
+    """
+
+    def test_wbinfo_has_cluster_id_field(self):
+        """WBInfo dataclass has a cluster_id field (default 0)."""
+        from o3.interfaces.fu_complete_ifc import WBInfo
+        w = WBInfo()
+        assert hasattr(w, "cluster_id"), "WBInfo must have cluster_id field (ADR 0033 §10)"
+        assert w.cluster_id == 0, "cluster_id default should be 0"
+
+    def test_wbinfo_has_iq_local_id_field(self):
+        """WBInfo dataclass has an iq_local_id field (default 0)."""
+        from o3.interfaces.fu_complete_ifc import WBInfo
+        w = WBInfo()
+        assert hasattr(w, "iq_local_id"), "WBInfo must have iq_local_id field (ADR 0033 §10)"
+        assert w.iq_local_id == 0, "iq_local_id default should be 0"
+
+    def test_read_operand_populates_cluster_id_from_inst(self):
+        """ReadOperand.up_process copies inst.cluster_id → wbinfo.cluster_id."""
+        dut = make_read_operand()
+        captured = []
+        dut.fu_operand.method = lambda req: captured.append(req)
+
+        inst = MockInstruction(seqnum=42, tid=0, num_dest_regs=1)
+        inst.cluster_id = 2  # Branch cluster
+        inst.iq_local_id = 5
+        req = make_iq_issue_req(inst, fu_idx=0)
+        dut.fromIQ(req)
+        dut.sim_tick()
+
+        assert len(captured) == 1
+        assert captured[0].wbinfo.cluster_id == 2, (
+            "ReadOperand must copy inst.cluster_id → wbinfo.cluster_id (ADR 0033 §10)"
+        )
+
+    def test_read_operand_populates_iq_local_id_from_inst(self):
+        """ReadOperand.up_process copies inst.iq_local_id → wbinfo.iq_local_id."""
+        dut = make_read_operand()
+        captured = []
+        dut.fu_operand.method = lambda req: captured.append(req)
+
+        inst = MockInstruction(seqnum=42, tid=0, num_dest_regs=1)
+        inst.cluster_id = 1  # Float cluster
+        inst.iq_local_id = 11
+        req = make_iq_issue_req(inst, fu_idx=0)
+        dut.fromIQ(req)
+        dut.sim_tick()
+
+        assert len(captured) == 1
+        assert captured[0].wbinfo.iq_local_id == 11, (
+            "ReadOperand must copy inst.iq_local_id → wbinfo.iq_local_id (ADR 0033 §10)"
+        )
+
+    def test_read_operand_populates_cluster_id_default_when_absent(self):
+        """When inst has no cluster_id attribute, wbinfo.cluster_id defaults to 0.
+
+        ADR 0033 §1: cluster_id is set at Dispatch. Older test instructions
+        that don't carry cluster_id should default to 0 (Int cluster base),
+        not crash with AttributeError.
+        """
+        dut = make_read_operand()
+        captured = []
+        dut.fu_operand.method = lambda req: captured.append(req)
+
+        inst = MockInstruction(seqnum=42, tid=0, num_dest_regs=1)
+        # NOTE: deliberately NOT setting inst.cluster_id / inst.iq_local_id
+        req = make_iq_issue_req(inst, fu_idx=0)
+        dut.fromIQ(req)
+        dut.sim_tick()
+
+        assert len(captured) == 1
+        assert captured[0].wbinfo.cluster_id == 0
+        assert captured[0].wbinfo.iq_local_id == 0
+
+    def test_direct_complete_bundle_carries_cluster_id_iq_local_id(self):
+        """direct_complete path (NoNeedFU/fault/predicate-false) must also
+        populate wbinfo.cluster_id + iq_local_id on the FUCompleteBundle,
+        so WriteBack's narrowed role can still route fu_real_complete
+        via the bundle if needed (per ADR 0033 §10)."""
+        from o3.params import O3Params as P
+        dut = make_read_operand()
+        captured = []
+        dut.direct_complete.method = lambda bundle: captured.append(bundle)
+
+        inst = MockInstruction(seqnum=42, tid=0, num_dest_regs=1)
+        inst.cluster_id = 3  # Vector cluster
+        inst.iq_local_id = 7
+        # NoNeedFU triggers direct_complete short-circuit
+        req = make_iq_issue_req(inst, fu_idx=P.NoNeedFU)
+        dut.fromIQ(req)
+        dut.sim_tick()
+
+        assert len(captured) == 1
+        assert captured[0].wbinfo.cluster_id == 3, (
+            "direct_complete path must populate wbinfo.cluster_id (ADR 0033 §10)"
+        )
+        assert captured[0].wbinfo.iq_local_id == 7, (
+            "direct_complete path must populate wbinfo.iq_local_id (ADR 0033 §10)"
+        )
+
+
+class TestLSQExecuteRespBundleADR0033:
+    """ADR 0033 §10: LSQExecuteRespBundle must carry cluster_id + iq_local_id
+    so the LSQ can fire fu_real_complete for LDA entries (per §9 Memory-Op
+    Entry Lifecycle — LDA's IQ entry survives until LSQ fires fu_real_complete).
+    """
+
+    def test_lsq_execute_resp_has_cluster_id_field(self):
+        from o3.interfaces.fu_complete_ifc import LSQExecuteRespBundle
+        b = LSQExecuteRespBundle()
+        assert hasattr(b, "cluster_id"), (
+            "LSQExecuteRespBundle must have cluster_id field (ADR 0033 §10)"
+        )
+        assert b.cluster_id == 0
+
+    def test_lsq_execute_resp_has_iq_local_id_field(self):
+        from o3.interfaces.fu_complete_ifc import LSQExecuteRespBundle
+        b = LSQExecuteRespBundle()
+        assert hasattr(b, "iq_local_id"), (
+            "LSQExecuteRespBundle must have iq_local_id field (ADR 0033 §10)"
+        )
+        assert b.iq_local_id == 0
+
+    def test_lsq_execute_resp_to_fu_complete_bundle_forwards_cluster_id(self):
+        """to_fu_complete_bundle() must forward top-level cluster_id to the
+        resulting FUCompleteBundle.wbinfo.cluster_id so WriteBack can route
+        fu_real_complete if needed.
+
+        ADR 0033 §10: the authoritative source is the top-level field
+        (stamped by the LSQ from the LQ entry).
+        """
+        from o3.interfaces.fu_complete_ifc import LSQExecuteRespBundle
+        b = LSQExecuteRespBundle(
+            valid=True, seqnum=10, tid=0, result=0xDEAD, dest_count=1,
+            cluster_id=4,  # Mem cluster (top-level — authoritative)
+            iq_local_id=9,
+        )
+        fc = b.to_fu_complete_bundle()
+        assert fc.wbinfo.cluster_id == 4, (
+            "to_fu_complete_bundle must forward top-level cluster_id (ADR 0033 §10)"
+        )
+
+    def test_lsq_execute_resp_to_fu_complete_bundle_forwards_iq_local_id(self):
+        """to_fu_complete_bundle() must forward top-level iq_local_id to the
+        resulting FUCompleteBundle.wbinfo.iq_local_id.
+
+        ADR 0033 §10: the authoritative source for cluster_id + iq_local_id
+        on LSQExecuteRespBundle is the top-level fields (stamped by the LSQ
+        from the LQ entry). to_fu_complete_bundle forwards them to wbinfo
+        so WriteBack's narrowed role can route fu_real_complete if needed.
+        """
+        from o3.interfaces.fu_complete_ifc import LSQExecuteRespBundle
+        b = LSQExecuteRespBundle(
+            valid=True, seqnum=11, tid=0, result=0xBEEF, dest_count=1,
+            cluster_id=4, iq_local_id=6,
+        )
+        fc = b.to_fu_complete_bundle()
+        assert fc.wbinfo.iq_local_id == 6, (
+            "to_fu_complete_bundle must forward top-level iq_local_id (ADR 0033 §10)"
+        )
+
+    def test_create_load_factory_accepts_cluster_id_iq_local_id(self):
+        """LSQExecuteRespBundle.create_load must accept cluster_id +
+        iq_local_id so LSQ call sites can stamp them when firing
+        fu_real_complete for LDA entries."""
+        from o3.interfaces.fu_complete_ifc import LSQExecuteRespBundle
+        b = LSQExecuteRespBundle.create_load(
+            seqnum=20, tid=0, result=0xCAFE, fault=0,
+            dest_phys_reg=15, cluster_id=4, iq_local_id=3,
+        )
+        assert b.cluster_id == 4
+        assert b.iq_local_id == 3
+
+
 class TestSquashedBypass:
     """Squashed instruction bypass (Spec §1.1, §3.1)."""
 

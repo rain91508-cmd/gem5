@@ -39,6 +39,11 @@ class IQDispatchReq:
     is_non_speculative: bool = False  # Non-speculative: wait for commit head
     lq_idx: int = -1   # allocated LQ entry index (for LDA/STA load ops)
     sq_idx: int = -1   # allocated SQ entry index (for STA/STD store ops)
+    # ADR 0033 §4: counter of distinct not-ready producers for this entry.
+    # Initialized to 0 by Dispatch before iq_dispatch, incremented by each
+    # iq_set_dependency call (via IQ parent's increment_src_count on the
+    # consumer's entry). Entry becomes ready-eligible when count reaches 0.
+    pending_src_count: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {

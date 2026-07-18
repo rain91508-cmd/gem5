@@ -45,6 +45,7 @@ from pymtl3 import (
 
 from .interfaces.rename_scoreboard_ifc import (
     SBQueryResp,
+    SBSetProducerReq,
     SBSetSquashReq,
     SBUnsetReq,
 )
@@ -125,6 +126,9 @@ class ScoreboardCL(Component):
         s.cfg_pending_unset_size = cfg_max_rename_width * cfg_max_dest_regs
         s.cfg_pending_wb_set_size = cfg_wb_width * cfg_max_dest_regs
         s.cfg_pending_sq_set_size = cfg_squash_width * cfg_max_dest_regs
+        # ADR 0033 §2: pending_set_producer sized to match Dispatch's per-inst
+        # dest-reg fanout (MaxRenameWidth * MaxDestRegs), mirroring pending_unset.
+        s.cfg_pending_set_producer_size = cfg_max_rename_width * cfg_max_dest_regs
 
         # -------------------------------------------------------------------
         # Layer 5: state_reg_scoreboard (Spec §2.1, §3.5)
@@ -211,6 +215,38 @@ class ScoreboardCL(Component):
         s.pending_unset = _make_pending_unset()
         s.pending_wb_set = _make_pending_wb_set()
         s.pending_sq_set = _make_pending_sq_set()
+
+        # -------------------------------------------------------------------
+        # ADR 0033 §2: state_producer_id[NumPhysRegs] — per-phys-reg producer
+        # IQ global ID. Init all-0 (no producer). Cleared on setReg/setRegSquash,
+        # preserved on unsetReg, written by setProducer (Dispatch).
+        #
+        # R_FV12: const_func helper for init.
+        # R17: same const_func call in @update_ff reset branch.
+        # -------------------------------------------------------------------
+
+        # cl_check: const_func
+        def _make_state_all_zeros():
+            """Init state_producer_id to all-0 (ADR 0033 §2).
+
+            R_FV12: const_func — pure (no s.* writes, no ifc calls).
+            R_FV02: no range() here, only [0] * s.cfg_num_phys_regs.
+            """
+            return [0] * s.cfg_num_phys_regs
+
+        # cl_check: const_func
+        def _make_pending_set_producer():
+            """Init pending_set_producer (ADR 0033 §2).
+
+            R_FV12: const_func — pure.
+            """
+            result = [None] * s.cfg_pending_set_producer_size
+            for i in range(s.cfg_pending_set_producer_size):
+                result[i] = SBSetProducerReq()
+            return result
+
+        s.state_producer_id = _make_state_all_zeros()
+        s.pending_set_producer = _make_pending_set_producer()
 
         # -------------------------------------------------------------------
         # Explicit reset pulse sb_reset (Spec §1.3, §3.6)
@@ -585,6 +621,72 @@ class ScoreboardCL(Component):
             s.add_constraints(*constraints_list)
 
         # -------------------------------------------------------------------
+        # ADR 0033 §2, §11: set_producer / get_producer CalleeIfcCL methods.
+        #
+        # set_producer(flat_index, producer_global_id) — Dispatch → Scoreboard.
+        #   Buffers to pending_set_producer (Layer 1); @update_ff commits to
+        #   state_producer_id (Layer 5). Buffered — visible next cycle.
+        #
+        # get_producer(flat_index) -> int — combinational query.
+        #   Reads state_producer_id with same-cycle pending_set_producer bypass
+        #   (mirrors getReg's pending_unset bypass pattern, Spec §3.4, §4.4).
+        #
+        # Constraint: M(set_producer) < M(get_producer) — ensures bypass
+        # source is written before get_producer reads it.
+        # -------------------------------------------------------------------
+
+        def _set_producer_method(flat_index, producer_global_id):
+            # Find first free slot in pending_set_producer (positional).
+            for j in range(s.cfg_pending_set_producer_size):
+                if not s.pending_set_producer[j].valid:
+                    buf = s.pending_set_producer[j]
+                    buf.valid = True
+                    buf.flat_index = flat_index
+                    buf.producer_global_id = producer_global_id
+                    return
+            # No free slot — overflow. Shouldn't happen if Dispatch respects
+            # rdy(). Caller is responsible for honoring rdy()=False.
+
+        def _set_producer_rdy():
+            # True when at least one pending_set_producer slot is free.
+            for j in range(s.cfg_pending_set_producer_size):
+                if not s.pending_set_producer[j].valid:
+                    return True
+            return False
+
+        s.set_producer = CalleeIfcCL(
+            method=_set_producer_method, rdy=_set_producer_rdy,
+        )
+
+        def _get_producer_method(flat_index):
+            # ADR 0033 §2: same-cycle bypass of pending_set_producer.
+            # Last-writer-wins: iterate in reverse so the most recent
+            # setProducer in the same cycle takes precedence.
+            for j in range(s.cfg_pending_set_producer_size - 1, -1, -1):
+                slot = s.pending_set_producer[j]
+                if slot.valid and slot.flat_index == flat_index:
+                    return slot.producer_global_id
+            return s.state_producer_id[flat_index]
+
+        def _get_producer_rdy():
+            # Permanently asserted — Scoreboard is always queryable.
+            return True
+
+        s.get_producer = CalleeIfcCL(
+            method=_get_producer_method, rdy=_get_producer_rdy,
+        )
+
+        # -------------------------------------------------------------------
+        # ADR 0033 §2, §11: set_producer / get_producer constraint.
+        # M(set_producer) < M(get_producer) — same-cycle bypass visibility
+        # (mirrors Spec §4.4 M(unsetReg_*) < M(getReg_*) pattern).
+        # -------------------------------------------------------------------
+        s.add_constraints(
+            M(s.set_producer) < M(s.get_producer),
+            M(s.set_producer.rdy) < M(s.get_producer),
+        )
+
+        # -------------------------------------------------------------------
         # Layer 5: @update_ff up_commit (Spec §3.5, §3.6, §4.5)
         # Reset (s.reset OR pending_sb_reset): state all-1, clear all pending.
         # Normal: priority commit per entry (squash > unset > wb), clear pending.
@@ -605,18 +707,24 @@ class ScoreboardCL(Component):
                 # R17: reset values must match construct init — use the
                 # same const_func calls (_make_state_all_ones / _make_pending_*).
                 s.state_reg_scoreboard = _make_state_all_ones()
+                # ADR 0033 §2: clear producer_id on reset.
+                s.state_producer_id = _make_state_all_zeros()
                 s.pending_unset = _make_pending_unset()
                 s.pending_wb_set = _make_pending_wb_set()
                 s.pending_sq_set = _make_pending_sq_set()
+                s.pending_set_producer = _make_pending_set_producer()
                 # SB-1: also clear the sb_reset pending flag on power-on reset.
                 s.pending_sb_reset = False
             elif s.pending_sb_reset:
                 # Spec §1.3, §3.6: explicit reset pulse from CPU control.
                 # Same all-1 reset behavior as s.reset.
                 s.state_reg_scoreboard = _make_state_all_ones()
+                # ADR 0033 §2: clear producer_id on sb_reset.
+                s.state_producer_id = _make_state_all_zeros()
                 s.pending_unset = _make_pending_unset()
                 s.pending_wb_set = _make_pending_wb_set()
                 s.pending_sq_set = _make_pending_sq_set()
+                s.pending_set_producer = _make_pending_set_producer()
                 # SB-1, Layer 5: clear the pending flag after applying reset.
                 s.pending_sb_reset = False
             else:
@@ -626,11 +734,22 @@ class ScoreboardCL(Component):
                 # state_reg_scoreboard is a Python list (not a PyMTL3 Wire),
                 # so we use direct assignment (not <<=). This matches the
                 # PhysRegFile CL pattern (state_int[idx] = value).
+                #
+                # ADR 0033 §2: also commit pending_set_producer → state_producer_id
+                # BEFORE the priority loop, so that setReg/setRegSquash clears
+                # (tier 1 and tier 3) override setProducer in the same cycle
+                # (WriteBack wins — producer has completed, producer_id is stale).
+                # Tier 2 (unset) preserves producer_id per ADR 0033 §2.
+                for j in range(s.cfg_pending_set_producer_size):
+                    if s.pending_set_producer[j].valid:
+                        idx = s.pending_set_producer[j].flat_index
+                        s.state_producer_id[idx] = \
+                            s.pending_set_producer[j].producer_global_id
                 for e in range(s.cfg_num_phys_regs):
                     # Spec §2.3: serializing registers never updated
                     if s.cfg_is_always_ready[e]:
                         continue
-                    # Tier 1: squash-set (state=1)
+                    # Tier 1: squash-set (state=1, clear producer_id)
                     sq_hit = 0
                     for j in range(s.cfg_pending_sq_set_size):
                         if (
@@ -641,8 +760,10 @@ class ScoreboardCL(Component):
                             break
                     if sq_hit:
                         s.state_reg_scoreboard[e] = 1
+                        # ADR 0033 §2, §8: squash restore clears producer_id.
+                        s.state_producer_id[e] = 0
                         continue
-                    # Tier 2: unset (state=0)
+                    # Tier 2: unset (state=0, preserve producer_id per ADR 0033 §2)
                     unset_hit = 0
                     for j in range(s.cfg_pending_unset_size):
                         if (
@@ -653,8 +774,9 @@ class ScoreboardCL(Component):
                             break
                     if unset_hit:
                         s.state_reg_scoreboard[e] = 0
+                        # ADR 0033 §2: unset does NOT clear producer_id.
                         continue
-                    # Tier 3: wb-set (state=1)
+                    # Tier 3: wb-set (state=1, clear producer_id)
                     wb_hit = 0
                     for j in range(s.cfg_pending_wb_set_size):
                         if (
@@ -665,6 +787,8 @@ class ScoreboardCL(Component):
                             break
                     if wb_hit:
                         s.state_reg_scoreboard[e] = 1
+                        # ADR 0033 §2: WriteBack clears producer_id.
+                        s.state_producer_id[e] = 0
                         # else: retain current value (no assignment)
                 # Clear all consumed pending_* slots (Layer 5 clears)
                 for j in range(s.cfg_pending_unset_size):
@@ -673,6 +797,8 @@ class ScoreboardCL(Component):
                     s.pending_wb_set[j].valid = False
                 for j in range(s.cfg_pending_sq_set_size):
                     s.pending_sq_set[j].valid = False
+                for j in range(s.cfg_pending_set_producer_size):
+                    s.pending_set_producer[j].valid = False
 
         s.up_commit = up_commit
 

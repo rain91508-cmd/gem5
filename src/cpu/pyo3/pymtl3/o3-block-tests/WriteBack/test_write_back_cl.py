@@ -78,9 +78,15 @@ class TestProcessing:
 
 
 class TestSquashedBypass:
-    """Squashed completion bypass (Spec §1.1, §3.1)."""
+    """Squashed completion bypass (Spec §1.1, §3.1).
 
-    def test_squashed_skips_rf_write_but_wakes_iq(self):
+    ADR 0033 §10, §15: legacy wb_wake_destreg REMOVED. Squashed completions
+    no longer fire wakeup (IQ entry already deallocated at issue time via
+    fu_real_complete Q12 fast path). WriteBack just marks the slot
+    processed so @update_ff can clear it and decrement in-flight count.
+    """
+
+    def test_squashed_marks_slot_processed(self):
         dut = make_write_back()
         bundle = FUCompleteBundle(valid=True, seqnum=99, squashed=True, dest_count=0)
         dut.fu_complete(bundle)
@@ -96,7 +102,9 @@ class TestInterfaces:
         dut = make_write_back()
         assert hasattr(dut, "rf_write")
         assert hasattr(dut, "sb_setReg")
-        assert hasattr(dut, "wb_wake_destreg")
+        # ADR 0033 §15: wb_wake_destreg REMOVED — wakeup driven by
+        # FUPool/LSQ fu_real_complete (fired at issue, not at WB).
+        assert not hasattr(dut, "wb_wake_destreg")
 
     def test_fu_complete_callee_exists(self):
         dut = make_write_back()
@@ -316,12 +324,10 @@ class TestRfWriteSetReg:
         assert sb_calls == [5, 9]
 
     def test_squashed_completion_skips_rf_write(self):
-        """squashed=True → skip rf_write, still call wb_wake_destreg."""
+        """squashed=True → skip rf_write (no wakeup fired per ADR 0033 §10)."""
         dut = make_write_back()
         rf_calls = []
-        wake_calls = []
         rf_calls = capture_rf_write(dut)
-        dut.wb_wake_destreg.method = lambda *args: wake_calls.append(args)
 
         w = WBInfo(dest_phys_reg=[7, 0])
         bundle = FUCompleteBundle(
@@ -332,7 +338,6 @@ class TestRfWriteSetReg:
         dut.sim_tick()
 
         assert len(rf_calls) == 0
-        assert wake_calls == [([7], False)]
 
 
 class TestSquashAtCompletion:
@@ -343,12 +348,10 @@ class TestSquashAtCompletion:
     """
 
     def test_seqnum_above_boundary_skips_rf_write(self):
-        """Completion with seqnum > boundary → skip rf_write, still wake IQ."""
+        """Completion with seqnum > boundary → skip rf_write (no wakeup per ADR 0033)."""
         dut = make_write_back()
         rf_calls = []
-        wake_calls = []
         rf_calls = capture_rf_write(dut)
-        dut.wb_wake_destreg.method = lambda *args: wake_calls.append(args)
 
         # WB-NEW-4: issue instruction first so in_flight_count > 0,
         # preventing auto-clear from clearing the boundary.
@@ -367,7 +370,6 @@ class TestSquashAtCompletion:
         dut.sim_tick()
 
         assert len(rf_calls) == 0
-        assert wake_calls == [([7], False)]
 
 
 class TestLSQExecuteResp:
@@ -595,54 +597,63 @@ class TestPendingWBQueue:
         assert len(rf_calls) == 4
 
     def test_fifo_order_preserved(self):
-        """ADR 0014: completions drain in FIFO order."""
+        """ADR 0014: completions drain in FIFO order.
+
+        ADR 0033 §15: wb_wake_destreg removed — use rf_write to observe
+        completion order. Each completion has dest_count=1 so rf_write
+        fires once per processed slot.
+        """
         dut = make_write_back()
-        wake_calls = []
-        dut.wb_wake_destreg.method = lambda *args: wake_calls.append(args)
+        rf_calls = capture_rf_write(dut)
 
         # Push 3 completions (WritebackWidth=2)
         for sn in [10, 20, 30]:
-            b = FUCompleteBundle(valid=True, seqnum=sn, tid=0, dest_count=0)
+            w = WBInfo(dest_phys_reg=[sn, 0])
+            b = FUCompleteBundle(valid=True, seqnum=sn, tid=0,
+                                 dest_count=1, wbinfo=w)
+            b.result_data[0] = FUDestResult(valid=True, data=sn)
             dut.fu_complete(b)
 
         dut.sim_tick()
         # First 2 (FIFO order): seqnum 10, 20
-        assert len(wake_calls[:2]) == 2
+        assert len(rf_calls) == 2
+        assert rf_calls[0] == (10, 10)
+        assert rf_calls[1] == (20, 20)
 
         dut.sim_tick()
         # Third one in the next cycle
-        assert len(wake_calls) == 3
+        assert len(rf_calls) == 3
+        assert rf_calls[2] == (30, 30)
 
     def test_writeback_width_does_not_drop_completions(self):
         """ADR 0014: WritebackWidth limiting must not drop any completion."""
         dut = make_write_back()
-        wake_calls = []
-        dut.wb_wake_destreg.method = lambda *args: wake_calls.append(args)
+        rf_calls = capture_rf_write(dut)
 
         # Push 6 completions (3 cycles at WritebackWidth=2)
         for sn in range(1, 7):
-            b = FUCompleteBundle(valid=True, seqnum=sn, tid=0, dest_count=0)
+            w = WBInfo(dest_phys_reg=[sn, 0])
+            b = FUCompleteBundle(valid=True, seqnum=sn, tid=0,
+                                 dest_count=1, wbinfo=w)
+            b.result_data[0] = FUDestResult(valid=True, data=sn)
             dut.fu_complete(b)
 
         for _ in range(3):
             dut.sim_tick()
 
-        # All 6 must be woken (no drops)
-        assert len(wake_calls) == 6
-        assert len(wake_calls) == 6
+        # All 6 must be processed (no drops)
+        assert len(rf_calls) == 6
 
     def test_pop_time_squash_with_writeback_width(self):
         """ADR 0014 + ADR 0025: pop-time squash check works with bandwidth limiting.
 
         ic_squash does NOT walk the queue. Entries are checked at pop time
-        (when they reach the head of the queue). Squashed entries still
-        wake IQ but skip rf_write.
+        (when they reach the head of the queue). Squashed entries skip
+        rf_write (and no longer fire wakeup per ADR 0033 §10).
         """
         dut = make_write_back()
         rf_calls = []
-        wake_calls = []
         rf_calls = capture_rf_write(dut)
-        dut.wb_wake_destreg.method = lambda *args: wake_calls.append(args)
         # WB-NEW-4: issue instructions first so in_flight_count > 0,
         # preventing auto-clear from clearing the boundary.
         dut.ro_inst_issued(seqnum=10, tid=0)
@@ -663,16 +674,13 @@ class TestPendingWBQueue:
 
         # Cycle 1: process seqnum 10 (normal) and 20 (squashed)
         dut.sim_tick()
-        # Only seqnum=10 gets rf_write; both 10 and 20 wake IQ
-        rf_after_c1 = len(rf_calls)
-        wake_after_c1 = len(wake_calls)
-        assert rf_after_c1 == 1
-        assert wake_after_c1 == 2
+        # Only seqnum=10 gets rf_write; 20 is squashed (no wakeup per ADR 0033)
+        assert len(rf_calls) == 1
+        assert rf_calls[0] == (10, 10)
 
         # Cycle 2: process seqnum 30 (squashed)
         dut.sim_tick()
         assert len(rf_calls) == 1  # still only 1 rf_write (seqnum=10)
-        assert len(wake_calls) == 3  # all 3 woken
 
 
 class TestPerClassCrossbar:
@@ -805,18 +813,18 @@ class TestPerClassCrossbar:
 
 
 class TestDecrWbOutstanding:
-    """WB-G3: wb_wake_destreg carries decr_wb_outstanding bit (2026-07-09 grilling).
+    """WB-G3: decr_wb_outstanding bit (2026-07-09 grilling).
 
-    FUCompleteBundle.decr_wb_outstanding (computed by FUPool as op_latency > 1;
-    LSQ always 0) must be forwarded to IQ on wb_wake_destreg so the IQ can
-    decrement its wbOutstanding drain counter.
+    ADR 0033 §15: wb_wake_destreg REMOVED — the decr_wb_outstanding bit
+    is no longer forwarded to IQ by WriteBack. Wakeup + wbOutstanding
+    decrement are now handled by FUPool/LSQ fu_real_complete (fired at
+    issue time, not at WB). WriteBack ignores decr_wb_outstanding.
     """
 
-    def test_normal_completion_sends_decr_wb_outstanding_false(self):
-        """Normal completion with op_latency=1 → decr_wb_outstanding=False."""
+    def test_normal_completion_ignores_decr_wb_outstanding(self):
+        """Normal completion processes rf_write/sb_setReg regardless of decr."""
         dut = make_write_back()
-        wake_calls = []
-        dut.wb_wake_destreg.method = lambda *args: wake_calls.append(args)
+        rf_calls = capture_rf_write(dut)
 
         w = WBInfo(dest_phys_reg=[7, 0])
         bundle = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=1,
@@ -825,8 +833,8 @@ class TestDecrWbOutstanding:
         dut.fu_complete(bundle)
         dut.sim_tick()
 
-        assert len(wake_calls) == 1
-        assert wake_calls[0] == ([7], False)
+        assert len(rf_calls) == 1
+        assert rf_calls[0] == (7, 100)
 
 
 class TestDirectComplete:
@@ -870,19 +878,19 @@ class TestDirectComplete:
         assert len(rf_calls) == 1
         assert rf_calls[0] == (7, 100)
 
-    def test_direct_complete_wakes_iq(self):
-        """direct_complete → wb_wake_destreg called with (seqnum, False)."""
+    def test_direct_complete_marks_slot_processed(self):
+        """direct_complete with dest_count=0 → slot marked processed (no wakeup)."""
         dut = make_write_back()
-        wake_calls = []
-        dut.wb_wake_destreg.method = lambda *args: wake_calls.append(args)
 
         bundle = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=0,
                                   decr_wb_outstanding=False)
         dut.direct_complete(bundle)
         dut.sim_tick()
+        dut.sim_tick()
 
-        assert len(wake_calls) == 1
-        assert wake_calls[0] == ([], False)
+        # Slot 0 was processed (no rf_write/sb_setReg/wakeup fired)
+        assert dut.state_completion_processed[0] is True or \
+               not dut.state_completion_buf[0].valid  # cleared after commit
 
     def test_direct_complete_decrements_counter(self):
         """direct_complete decrements state_in_flight_count[tid]."""
@@ -900,11 +908,9 @@ class TestDirectComplete:
         assert dut.state_in_flight_count[0] == 0
 
     def test_direct_complete_squashed_skips_rf_write(self):
-        """direct_complete with squashed=True → skip rf_write, still wake IQ."""
+        """direct_complete with squashed=True → skip rf_write (no wakeup per ADR 0033)."""
         dut = make_write_back()
         rf_calls = capture_rf_write(dut)
-        wake_calls = []
-        dut.wb_wake_destreg.method = lambda *args: wake_calls.append(args)
 
         w = WBInfo(dest_phys_reg=[7, 0])
         bundle = FUCompleteBundle(valid=True, seqnum=99, tid=0, dest_count=1,
@@ -914,7 +920,6 @@ class TestDirectComplete:
         dut.sim_tick()
 
         assert len(rf_calls) == 0
-        assert wake_calls == [([7], False)]
 
 
 class TestLSQBackpressure:
@@ -1220,12 +1225,13 @@ class TestIndividualParams:
 
     Hard constraint (project_memory): "Method arguments must be passed as
     individual parameters, not wrapped in tuples." Currently all WriteBack
-    CallerIfcCL outputs (rf_write, wb_wake_destreg, wb_csr_write,
-    wb_fault, wb_rob_update) pass a single tuple/dict arg.
+    CallerIfcCL outputs (rf_write, wb_csr_write, wb_fault, wb_rob_update)
+    pass a single tuple/dict arg.
     This test verifies the spy receives N individual positional args.
     (R28+R29 2026-07-13: wb_mispredict was REMOVED — replaced by the G5
     cfg_wb_mispredict_handler callable; the mispredict-args test now
     verifies the handler receives 4 individual positional args.)
+    (ADR 0033 §15: wb_wake_destreg was REMOVED — its args test deleted.)
     """
 
     def test_rf_write_called_with_two_individual_args(self):
@@ -1244,22 +1250,6 @@ class TestIndividualParams:
 
         assert arg_counts == [2], (
             f"WB-NEW-2: rf_write should pass 2 individual args, got counts {arg_counts}"
-        )
-
-    def test_wb_wake_destreg_called_with_two_individual_args(self):
-        """wb_wake_destreg(dest_regs, decr) — 2 individual args, not 1 tuple."""
-        dut = make_write_back()
-        arg_counts = []
-        dut.wb_wake_destreg.method = lambda *args: arg_counts.append(len(args))
-
-        w = WBInfo(dest_phys_reg=[7, 0])
-        b = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=1, wbinfo=w)
-        b.result_data[0] = FUDestResult(valid=True, data=100)
-        dut.fu_complete(b)
-        dut.sim_tick()
-
-        assert arg_counts == [2], (
-            f"WB-NEW-2: wb_wake_destreg should pass 2 args, got {arg_counts}"
         )
 
     def test_wb_csr_write_called_with_three_individual_args(self):

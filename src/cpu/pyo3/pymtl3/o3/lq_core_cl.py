@@ -144,6 +144,13 @@ class LQCoreCL(Component):
                     "pending_producers": 0,
                     # ADR 0028: inst_list_idx removed (fu_or_lsq_done_idx eliminated;
                     # IQ entry freed at issue time, no instList release needed).
+                    # ADR 0033 §9 Q13 + §10: cluster_id and iq_local_id are
+                    # set by parent.up_process when execute_load is processed
+                    # (carried from pending_exec_load_slots dict).  LSQ owns
+                    # fu_real_complete for LDA; these fields are read by every
+                    # LDA completion site to fire fu_real_complete to IQ.
+                    "cluster_id": 0,
+                    "iq_local_id": 0,
                 }
             return result
 
@@ -277,6 +284,14 @@ class LQCoreCL(Component):
         s.violation_signal = CallerIfcCL()  # @export  (store_seqnum, load_seqnum)
         s.dcache_load_pa_req = CallerIfcCL()  # @export  LoadToDCacheReq(phys_addr, size, idx, is_frag1)
         s.reschedule_to_iq = CallerIfcCL()  # @export  (seqnum,) — Spec §3.10
+        # ADR 0033 §9 Q13 + §10: fu_real_complete — fires (cluster_id,
+        # iq_local_id) at every LDA completion site owned by LQCoreCL:
+        #   - D-Cache response (non-split, split frag0 merge, split frag1 merge)
+        #   - Forward hit (Stage B/C in up_once_load_translated)
+        # Parent owns the squashed LDA fast path and translation-fault paths
+        # (those fire fu_real_complete directly on the parent's port, which
+        # is //= wired to this CallerIfcCL via alias).
+        s.fu_real_complete = CallerIfcCL()  # @export  (cluster_id, iq_local_id)
         # GAP-4A: set_reservation CallerIfcCL — fires (addr, tid) when LR completes
         s.set_reservation = CallerIfcCL()  # @export (addr, tid)
         # ADR 0021 (C4): LL/SC reservation clear on snoop ReExec (Spec §3.7).
@@ -640,6 +655,11 @@ class LQCoreCL(Component):
                                 entry["seqnum"], entry["tid"], merged_data,
                                 merged_fault, entry["dest_phys_reg"],
                             ))
+                            # ADR 0033 §9: LDA completion — fire fu_real_complete
+                            # so IQ deallocates the entry + wakes dependents.
+                            s.fu_real_complete(
+                                entry["cluster_id"], entry["iq_local_id"]
+                            )
                             # GAP-4A: LR completion sets reservation
                             if entry.get("is_lr"):
                                 s.set_reservation(entry["phys_addr"], entry["tid"])
@@ -672,6 +692,11 @@ class LQCoreCL(Component):
                                 entry["seqnum"], entry["tid"], merged_data,
                                 merged_fault, entry["dest_phys_reg"],
                             ))
+                            # ADR 0033 §9: LDA completion — fire fu_real_complete
+                            # so IQ deallocates the entry + wakes dependents.
+                            s.fu_real_complete(
+                                entry["cluster_id"], entry["iq_local_id"]
+                            )
                             # GAP-4A: LR completion sets reservation
                             if entry.get("is_lr"):
                                 s.set_reservation(entry["phys_addr"], entry["tid"])
@@ -694,6 +719,11 @@ class LQCoreCL(Component):
                             s.pending_dcache_resp_fault,
                             entry["dest_phys_reg"],
                         ))
+                        # ADR 0033 §9: LDA completion — fire fu_real_complete
+                        # so IQ deallocates the entry + wakes dependents.
+                        s.fu_real_complete(
+                            entry["cluster_id"], entry["iq_local_id"]
+                        )
                         # GAP-4A: LR completion sets reservation
                         if entry.get("is_lr"):
                             s.set_reservation(entry["phys_addr"], entry["tid"])
@@ -1062,6 +1092,11 @@ class LQCoreCL(Component):
                         seqnum, entry["tid"], fwd_data, 0,
                         entry["dest_phys_reg"], is_async=False,
                     ))
+                    # ADR 0033 §9: LDA completion — fire fu_real_complete
+                    # so IQ deallocates the entry + wakes dependents.
+                    s.fu_real_complete(
+                        entry["cluster_id"], entry["iq_local_id"]
+                    )
                 elif fwd_partial:
                     # C1: Partial overlap from a younger store → stall internally
                     # (ADR 0020: LSQ-owns-re-execution).  Clear eff_addr_valid

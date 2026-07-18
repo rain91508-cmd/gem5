@@ -338,13 +338,13 @@ def _make_sw_inst(rs2=10, rs1=11, imm=0):
 def _capture_wb_outputs(dut):
     """Attach spies to WriteBack CallerIfcCL outputs.
 
-    Returns dict with lists: rf_writes, rob_updates, sb_setregs,
-    wake_calls.
+    Returns dict with lists: rf_writes, rob_updates, sb_setregs.
+    ADR 0033 §15: wake_calls (wb_wake_destreg) REMOVED — wakeup is now
+    driven by FU/LSQ → IQ fu_real_complete, not captured here.
     """
     rf_writes = []
     rob_updates = []
     sb_setregs = []
-    wake_calls = []
 
     # ADR 0010: wb_rf_write external port was dropped — PhysRegFile is now
     # a peer inside IEW, so WriteBack→PhysRegFile rf_write is internal //=
@@ -384,21 +384,10 @@ def _capture_wb_outputs(dut):
 
     dut.write_back.sb_setReg.method = _cap_sb
 
-    # wb_wake_destreg is internal (WriteBack→IQ), not exported at IEWCL level.
-    # Spy on the WriteBack sub-block's CallerIfcCL port.
-    _orig_wake = dut.write_back.wb_wake_destreg.method
-
-    def _cap_wake(*a, **kw):
-        wake_calls.append(a)
-        _orig_wake(*a, **kw)
-
-    dut.write_back.wb_wake_destreg.method = _cap_wake
-
     return {
         "rf_writes": rf_writes,
         "rob_updates": rob_updates,
         "sb_setregs": sb_setregs,
-        "wake_calls": wake_calls,
     }
 
 
@@ -652,42 +641,6 @@ class TestE2EWbRobUpdateFullSignals:
         assert (
             caps["sb_setregs"][0][0] == 20
         ), f"Expected sb_setReg(20), got {caps['sb_setregs'][0][0]}"
-
-    def test_wb_wake_destreg_decr_wb_outstanding_is_set(self):
-        """Same ADD instruction. wb_wake_destreg[1] must be a bool
-        (the decr_wb_outstanding signal)."""
-        dut = make_iew()
-        caps = _capture_wb_outputs(dut)
-
-        dut.phys_reg_file.state_int[10] = 100
-        dut.phys_reg_file.state_int[11] = 200
-
-        inst = _make_add_inst()
-        phys_src = [
-            PhysRegId(REG_CLASS_INT, 10, 10),
-            PhysRegId(REG_CLASS_INT, 11, 11),
-        ]
-        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
-        req = _make_rename_req(
-            [
-                _make_inst_dict(
-                    seqnum=1,
-                    tid=0,
-                    op_class="INT_ALU_RR",
-                    phys_src=phys_src,
-                    phys_dest=phys_dest,
-                    inst=inst,
-                )
-            ]
-        )
-        dut.rename_to_iew(req)
-
-        _run_until_rob_update(dut, caps)
-        assert caps["wake_calls"], "wb_wake_destreg never fired"
-        assert isinstance(caps["wake_calls"][0][1], bool), (
-            f"decr_wb_outstanding not a bool: "
-            f"{type(caps['wake_calls'][0][1])} = {caps['wake_calls'][0][1]}"
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -2159,13 +2112,13 @@ class TestE2EVectorCluster:
 
         # VectorIQ should have the entry (or pending insert)
         vector_iq_has_entry = (
-            dut.iq.vector_iq.pending_insert is not None
+            len(dut.iq.vector_iq.pending_inserts) > 0
             or any(
                 getattr(e, "valid", False)
                 for e in dut.iq.vector_iq.state_entries
             )
         )
-        int_iq_has_entry = dut.iq.int_iq.pending_insert is not None or any(
+        int_iq_has_entry = len(dut.iq.int_iq.pending_inserts) > 0 or any(
             getattr(e, "valid", False) for e in dut.iq.int_iq.state_entries
         )
         assert vector_iq_has_entry, "VEC_ op_class did not route to VectorIQ"
@@ -2225,7 +2178,7 @@ class TestE2EMemLoadPath:
         # MemIQ entry is consumed quickly (issued to ReadOperandMem as soon
         # as sources are ready). Verify routing by checking IntIQ has no
         # entry (LSU_ must not route to IntIQ).
-        int_iq_has_entry = dut.iq.int_iq.pending_insert is not None or any(
+        int_iq_has_entry = len(dut.iq.int_iq.pending_inserts) > 0 or any(
             getattr(e, "valid", False) for e in dut.iq.int_iq.state_entries
         )
         assert not int_iq_has_entry, "Load incorrectly routed to IntIQ"
@@ -2252,7 +2205,7 @@ class TestE2EMemLoadPath:
         dut.rename_to_iew(req)
         dut.sim_tick()
 
-        int_iq_has_entry = dut.iq.int_iq.pending_insert is not None or any(
+        int_iq_has_entry = len(dut.iq.int_iq.pending_inserts) > 0 or any(
             getattr(e, "valid", False) for e in dut.iq.int_iq.state_entries
         )
         assert (
@@ -2307,67 +2260,19 @@ class TestE2EStorePath:
 
         # MemIQ entry is consumed quickly. Verify routing by checking
         # IntIQ has no entry (LSU_ must not route to IntIQ).
-        int_iq_has_entry = dut.iq.int_iq.pending_insert is not None or any(
+        int_iq_has_entry = len(dut.iq.int_iq.pending_inserts) > 0 or any(
             getattr(e, "valid", False) for e in dut.iq.int_iq.state_entries
         )
         assert not int_iq_has_entry, "Store incorrectly routed to IntIQ"
 
 
 # ---------------------------------------------------------------------------
-# E2E tests: WriteBack → IQ wake (wb_wake_destreg)
-# ---------------------------------------------------------------------------
-
-
-class TestE2EWriteBackWake:
-    """E2E: WriteBack completion → wb_wake_destreg → IQ wakeup.
-
-    Covers inter-sub-block interface:
-      - write_back.wb_wake_destreg //= iq.wb_wake_destreg
-    """
-
-    def test_completion_fires_wb_wake_destreg(self):
-        """When an ADD completes, wb_wake_destreg must fire with the
-        dest_phys_reg list to wake dependent instructions in the IQ."""
-        dut = make_iew()
-        caps = _capture_wb_outputs(dut)
-
-        dut.phys_reg_file.state_int[10] = 100
-        dut.phys_reg_file.state_int[11] = 200
-
-        inst = _make_add_inst()
-        phys_src = [
-            PhysRegId(REG_CLASS_INT, 10, 10),
-            PhysRegId(REG_CLASS_INT, 11, 11),
-        ]
-        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
-        req = _make_rename_req(
-            [
-                _make_inst_dict(
-                    seqnum=1,
-                    tid=0,
-                    op_class="INT_ALU_RR",
-                    phys_src=phys_src,
-                    phys_dest=phys_dest,
-                    inst=inst,
-                )
-            ]
-        )
-        dut.rename_to_iew(req)
-
-        _run_until_rob_update(dut, caps)
-        assert caps["wake_calls"], "wb_wake_destreg never fired"
-
-        # wake_calls[0] = (dest_regs_list, decr_wb_outstanding)
-        wake_args = caps["wake_calls"][0]
-        dest_regs = wake_args[0]
-        assert (
-            20 in dest_regs
-        ), f"Expected dest_phys_reg 20 in wake call, got {dest_regs}"
-
-
-# ---------------------------------------------------------------------------
 # E2E tests: Inter-sub-block interface coverage
 # ---------------------------------------------------------------------------
+
+
+# ADR 0033 §15: TestE2EWriteBackWake class REMOVED — wb_wake_destreg is
+# removed. Wakeup is now driven by FU/LSQ → IQ fu_real_complete (Layer 4c/4d).
 
 
 class TestInterSubBlockInterfaces:
@@ -2400,8 +2305,8 @@ class TestInterSubBlockInterfaces:
         dut.rename_to_iew(req)
         dut.sim_tick()
 
-        # IntIQ should have pending_insert or a valid entry
-        assert dut.iq.int_iq.pending_insert is not None or any(
+        # IntIQ should have pending_inserts (batched, ADR 0033) or a valid entry
+        assert len(dut.iq.int_iq.pending_inserts) > 0 or any(
             getattr(e, "valid", False) for e in dut.iq.int_iq.state_entries
         ), "dispatch.iq_dispatch → iq.iq_dispatch wire broken"
 
@@ -2651,39 +2556,6 @@ class TestInterSubBlockInterfaces:
             len(dut.write_back.pending_completion_inserts) > 0
             or dut.write_back.state_completion_buf[0].valid
         ), "fu_pool.fu_complete → write_back.fu_complete wire broken"
-
-    def test_writeback_to_iq_wake_wire(self):
-        """write_back.wb_wake_destreg //= iq.wb_wake_destreg
-
-        Verified by wb_wake_destreg firing during completion.
-        """
-        dut = make_iew()
-        caps = _capture_wb_outputs(dut)
-        dut.phys_reg_file.state_int[10] = 100
-        dut.phys_reg_file.state_int[11] = 200
-        inst = _make_add_inst()
-        phys_src = [
-            PhysRegId(REG_CLASS_INT, 10, 10),
-            PhysRegId(REG_CLASS_INT, 11, 11),
-        ]
-        phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
-        req = _make_rename_req(
-            [
-                _make_inst_dict(
-                    seqnum=1,
-                    tid=0,
-                    op_class="INT_ALU_RR",
-                    phys_src=phys_src,
-                    phys_dest=phys_dest,
-                    inst=inst,
-                )
-            ]
-        )
-        dut.rename_to_iew(req)
-        _run_until_rob_update(dut, caps)
-        assert caps[
-            "wake_calls"
-        ], "write_back.wb_wake_destreg → iq.wb_wake_destreg wire broken"
 
     def test_lsq_to_writeback_execute_resp_wire(self):
         """lsq.lsq_execute_resp //= write_back.lsq_execute_resp
@@ -3204,6 +3076,15 @@ class TestE2EPureSquashEffect:
         """
         dut = make_iew()
         caps = _capture_wb_outputs(dut)
+
+        # ADR 0033 + lost-wakeup fix: ready_idx=[False, False] alone is
+        # insufficient — the IQ's insert-time readiness check queries the
+        # Scoreboard's state_reg_scoreboard to catch stale ready_idx. The
+        # Scoreboard defaults to all-ready (state_reg_scoreboard = all 1s).
+        # Mark source regs 10 and 11 as BUSY in the Scoreboard so the IQ
+        # entry stays not-ready (simulates an in-flight producer).
+        dut.scoreboard.state_reg_scoreboard[10] = False
+        dut.scoreboard.state_reg_scoreboard[11] = False
 
         # Do NOT pre-load phys_reg_file - sources are not ready
         inst = _make_add_inst()

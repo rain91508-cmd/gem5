@@ -204,6 +204,13 @@ class LSQParentCL(Component):
         # aliases it; LQCoreCL fires directly at lines 282-287 (store-on-load)
         # and 342-347 (load-on-load snoop). Parent no longer re-fires.
         s.violation_signal = s.lq_core.violation_signal
+        # ADR 0033 §9 Q13 + §10: fu_real_complete — LSQ owns LDA completion.
+        # C8 alias to sub-block: LQCoreCL fires at D-Cache response,
+        # split-merge, and forward-hit sites. Parent's up_process fires at
+        # Q13 squashed LDA fast path and translation-fault sites directly on
+        # this aliased port (works because alias makes s.fu_real_complete IS
+        # s.lq_core.fu_real_complete — same Python object).
+        s.fu_real_complete = s.lq_core.fu_real_complete
         # ADR 0028: fu_or_lsq_done_idx removed (IQ entry freed at issue time).
         # ADR 0025: ro_inst_executed removed (completion arrival IS the executed signal).
         s.squash_complete = CallerIfcCL(Type=int)  # @export (Spec §1.4, §3.8)
@@ -372,7 +379,8 @@ class LSQParentCL(Component):
         # free slot is guaranteed to exist when method() is invoked.
         def _exec_load_method():
             def method(lq_idx, vaddr, tid, inst_list_idx=0, squashed=False,
-                       predicated=False):  # GAP-R3-1: predicated-false fast path
+                       predicated=False,  # GAP-R3-1: predicated-false fast path
+                       cluster_id=0, iq_local_id=0):  # ADR 0033 §10
                 for p in range(s.cfg_load_ports):
                     if s.pending_exec_load_slots[p] is None:
                         s.pending_exec_load_slots[p] = {
@@ -382,6 +390,8 @@ class LSQParentCL(Component):
                             "inst_list_idx": inst_list_idx,  # C5
                             "squashed": squashed,  # C6
                             "predicated": predicated,  # GAP-R3-1
+                            "cluster_id": cluster_id,  # ADR 0033 §10
+                            "iq_local_id": iq_local_id,  # ADR 0033 §10
                             "processed": False,
                         }
                         return
@@ -972,6 +982,16 @@ class LSQParentCL(Component):
                         s.lq_core.state_lq[lq_idx]["dest_phys_reg"],
                         squashed=True, is_async=False,
                     ))
+                    # ADR 0033 §9 Q13: squashed LDA fast path — fire
+                    # fu_real_complete IMMEDIATELY at execute_load cycle
+                    # (same cycle as squashed-bypass lsq_execute_resp), NOT
+                    # at op_lat or D-Cache response.  The IQ entry must be
+                    # deallocated + dependents woken in this cycle so the
+                    # squashed load does not occupy IQ capacity.  LSQ owns
+                    # this fire (FUPool skips LDA in its Q12 fast path).
+                    s.fu_real_complete(
+                        slot["cluster_id"], slot["iq_local_id"]
+                    )
                     s.lq_core.state_lq[lq_idx]["completed"] = True
                     slot["processed"] = True
                 elif slot.get("predicated"):  # GAP-R3-1: predicated-false fast path
@@ -998,8 +1018,14 @@ class LSQParentCL(Component):
                     # N2 (ADR 0024 D6): size and is_lr are set at insert time -
                     # NOT here.  Only vaddr remains execute-time.
                     # ADR 0028: inst_list_idx removed (fu_or_lsq_done_idx eliminated).
+                    # ADR 0033 §10: cluster_id/iq_local_id carried from
+                    # execute_load (forwarded by FUPool's fu_complete_lsq_load
+                    # call).  Persisted here so LQCoreCL completion sites can
+                    # fire fu_real_complete(cluster_id, iq_local_id) for LDA.
                     entry = s.lq_core.state_lq[lq_idx]
                     entry["vaddr"] = vaddr  # C3: persist vaddr for re-translation
+                    entry["cluster_id"] = slot["cluster_id"]
+                    entry["iq_local_id"] = slot["iq_local_id"]
                     size = entry["size"]  # N2: read insert-time value for split detection
 
                     # ADR 0005: split detection — page boundary is 4KB (0x1000)
@@ -1210,6 +1236,11 @@ class LSQParentCL(Component):
                                         entry["seqnum"], entry["tid"], 0, fault_val,
                                         entry["dest_phys_reg"], is_async=False,
                                     ))
+                                    # ADR 0033 §9: Translation fault LDA
+                                    # completion — fire fu_real_complete.
+                                    s.fu_real_complete(
+                                        entry["cluster_id"], entry["iq_local_id"]
+                                    )
                                 else:
                                     entry["eff_addr_valid"] = True
                                     entry["phys_addr"] = entry["split"]["frag0_paddr"]
@@ -1236,6 +1267,11 @@ class LSQParentCL(Component):
                                         entry["seqnum"], entry["tid"], 0, fault_val,
                                         entry["dest_phys_reg"], is_async=False,
                                     ))
+                                    # ADR 0033 §9: Translation fault LDA
+                                    # completion — fire fu_real_complete.
+                                    s.fu_real_complete(
+                                        entry["cluster_id"], entry["iq_local_id"]
+                                    )
                                 else:
                                     entry["eff_addr_valid"] = True
                                     entry["phys_addr"] = paddr  # frag0_paddr
@@ -1254,6 +1290,11 @@ class LSQParentCL(Component):
                                     entry["seqnum"], entry["tid"], 0, fault,
                                     entry["dest_phys_reg"], is_async=False,
                                 ))
+                                # ADR 0033 §9: Translation fault LDA
+                                # completion — fire fu_real_complete.
+                                s.fu_real_complete(
+                                    entry["cluster_id"], entry["iq_local_id"]
+                                )
                             else:
                                 s.parent_lq_set_phys_addr(actual_idx, paddr)
                 s.pending_translate_result_processed = True

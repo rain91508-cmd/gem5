@@ -38,13 +38,20 @@ def make_dispatch(**kwargs):
     dut.bc_contribution.method = lambda *a, **kw: None
     dut.sim_reset()
     # Mock CallerIfcCL outputs.
-    # DISPATCH-5-6-7: iq_dispatch and lsq_insert_load/store are now
-    # CallerIfcCL ports (not cfg_ methods). Default rdy=True so existing
-    # tests that don't test backpressure still fire normally.
-    dut.iq_dispatch.method = lambda req: None
+    # ADR 0033 §2: iq_dispatch is batched (List[IQDispatchReq] -> List[int]).
+    # Default returns local_idx=0 for each req in the batch.
+    dut.iq_dispatch.method = lambda reqs: [0] * len(reqs)
     dut.iq_dispatch.rdy = lambda: True
     dut.lsq_insert_load.method = lambda *a, **k: 0   # returns lq_idx
     dut.lsq_insert_load.rdy = lambda: True
     dut.lsq_insert_store.method = lambda *a, **k: 0  # returns sq_idx
     dut.lsq_insert_store.rdy = lambda: True
+    # ADR 0033 §11: new CallerIfcCL outputs. Default mocks accept calls
+    # silently. sb_get_producer returns 0 (no producer recorded).
+    dut.sb_set_producer.method = lambda flat_index, producer_global_id: None
+    dut.sb_set_producer.rdy = lambda: True
+    dut.sb_get_producer.method = lambda flat_index: 0
+    dut.sb_get_producer.rdy = lambda: True
+    dut.iq_set_dependency.method = lambda producer_global_id, consumer_global_id: None
+    dut.iq_set_dependency.rdy = lambda: True
     return dut

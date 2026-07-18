@@ -50,7 +50,7 @@ class TestRenameReceive:
     def test_rename_buffers_into_fifo(self):
         dut = make_dispatch()
         iq_calls = []
-        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.method = lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
         req = _make_rename_req([_make_inst_dict(seqnum=42)])
         dut.rename_to_iew(req)
         dut.sim_tick()
@@ -66,7 +66,7 @@ class TestDispatchToIQ:
     def test_dispatch_sends_iq_dispatch_req(self):
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
-        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.method = lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
 
         req = _make_rename_req([_make_inst_dict(seqnum=42, tid=0)])
         dut.rename_to_iew(req)
@@ -78,7 +78,7 @@ class TestDispatchToIQ:
     def test_dispatch_round_robin_across_threads(self):
         dut = make_dispatch(cfg_dispatch_width=4, cfg_max_threads=2)
         iq_calls = []
-        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.method = lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
 
         # Thread 0
         req0 = _make_rename_req([_make_inst_dict(seqnum=10, tid=0)], thread_id=0)
@@ -129,7 +129,7 @@ class TestDispatchToLSQ:
         """G5: lq_idx/sq_idx from LSQ insert populated on IQDispatchReq."""
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
-        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.method = lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
         # Mock LSQ insert CallerIfcCL methods to return known indices
         dut.lsq_insert_load.method = lambda *a, **kw: 7
         dut.lsq_insert_store.method = lambda *a, **kw: 13
@@ -173,7 +173,7 @@ class TestBackpressure:
         """
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
-        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.method = lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
         dut.iq_dispatch.rdy = lambda: False
 
         req = _make_rename_req([_make_inst_dict(seqnum=42, tid=0)])
@@ -197,7 +197,7 @@ class TestBackpressure:
         """
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
-        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.method = lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
         dut.iq_dispatch.rdy = lambda: True
 
         req = _make_rename_req([_make_inst_dict(seqnum=42, tid=0)])
@@ -220,7 +220,7 @@ class TestBackpressure:
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
         load_calls = []
-        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.method = lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
         dut.lsq_insert_load.method = lambda *a, **k: load_calls.append(a) or 0
         dut.lsq_insert_load.rdy = lambda: False
 
@@ -247,7 +247,7 @@ class TestBackpressure:
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
         store_calls = []
-        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.method = lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
         dut.lsq_insert_store.method = lambda *a, **k: store_calls.append(a) or 0
         dut.lsq_insert_store.rdy = lambda: False
 
@@ -305,7 +305,7 @@ class TestBackpressure:
         the downstream port becomes ready. DISPATCH-2: pop deferred."""
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
-        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.method = lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
         dut.iq_dispatch.rdy = lambda: False
 
         req = _make_rename_req([_make_inst_dict(seqnum=42, tid=0)])
@@ -334,7 +334,7 @@ class TestSquash:
         # filter+pop are applied in the next up_commit.
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
-        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.method = lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
 
         # Fill FIFO with block active.
         save_rdy = dut.iq_dispatch.rdy
@@ -385,7 +385,7 @@ class TestFSMSquashTransitions:
         be dispatched — the squash prevents dispatch via pending_squashes."""
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
-        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.method = lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
 
         # Buffer an instruction and squash in the same pre-tick window.
         # rename_to_iew sets pending_rename_req; ic_squash sets pending_squashes.
@@ -418,7 +418,7 @@ class TestFSMSquashTransitions:
         """A squash on thread 0 must not prevent thread 1 from dispatching."""
         dut = make_dispatch(cfg_dispatch_width=4, cfg_max_threads=2)
         iq_calls = []
-        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.method = lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
 
         # Buffer thread 1 instruction
         req1 = _make_rename_req([_make_inst_dict(seqnum=20, tid=1)], thread_id=1)
@@ -437,7 +437,7 @@ class TestFSMSquashTransitions:
         """After squash recovery, the thread resumes normal dispatch."""
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
-        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.method = lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
 
         # Buffer + squash in same cycle
         req1 = _make_rename_req([_make_inst_dict(seqnum=60, tid=0)])
@@ -470,7 +470,7 @@ class TestDispatchInstField:
         """RED: iq_req.inst must be set, not None."""
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
-        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.method = lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
 
         req = _make_rename_req([_make_inst_dict(seqnum=42, tid=0)])
         dut.rename_to_iew(req)
@@ -485,7 +485,7 @@ class TestDispatchInstField:
         """RED: iq_req.inst.seqnum must match the inst_dict's seqnum."""
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
-        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.method = lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
 
         req = _make_rename_req([_make_inst_dict(seqnum=99, tid=0)])
         dut.rename_to_iew(req)
@@ -497,7 +497,7 @@ class TestDispatchInstField:
         """RED: iq_req.inst.tid must match."""
         dut = make_dispatch(cfg_dispatch_width=4, cfg_max_threads=4)
         iq_calls = []
-        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.method = lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
 
         req = _make_rename_req([_make_inst_dict(seqnum=1, tid=3)], thread_id=3)
         dut.rename_to_iew(req)
@@ -509,7 +509,7 @@ class TestDispatchInstField:
         """RED: iq_req.inst.op_class must match for IQ cluster routing."""
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
-        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.method = lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
 
         req = _make_rename_req([_make_inst_dict(
             seqnum=1, tid=0, op_class='LSU_INT_STORE'
@@ -525,7 +525,7 @@ class TestDispatchInstField:
         from o3.interfaces.types import PhysRegId, REG_CLASS_INT
         dut = make_dispatch(cfg_dispatch_width=4)
         iq_calls = []
-        dut.iq_dispatch.method = lambda req: iq_calls.append(req)
+        dut.iq_dispatch.method = lambda reqs: iq_calls.extend(reqs) or [0] * len(reqs)
 
         phys_src = [PhysRegId(reg_class=REG_CLASS_INT, index=5, flat_index=5)]
         req = _make_rename_req([_make_inst_dict(
