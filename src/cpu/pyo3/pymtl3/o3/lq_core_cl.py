@@ -194,6 +194,27 @@ class LQCoreCL(Component):
             return result
         s.state_l1_spec_shift_reg = _make_l1_shift_reg()
 
+        # -------------------------------------------------------------------
+        # ADR 0033 §12 Q15: L2 speculation shift register.
+        # Hardware-style latency pipeline that fires fu_early_complete at
+        # `T_tlb + L2_HIT_LAT - ISS_LAT` (speculative, after L1 NACK and
+        # PA read is issued to L2). Reuses fu_early_complete CallerIfcCL —
+        # IQ's acked_mask is idempotent (Q6.2).
+        # Depth = L2_HIT_LAT - ISS_LAT. Invariant: L2_HIT_LAT >= L1_HIT_LAT
+        # (enforced at construct time) — guarantees L2 ack arrives strictly
+        # after L1 NACK, so IQ sees (ack, nack, ack) sequence.
+        # Shift direction matches L1: [0]=pop-side, [-1]=push-side.
+        # -------------------------------------------------------------------
+        s.cfg_l2_shift_depth = max(0, s.cfg_L2_HIT_LAT - s.cfg_ISS_LAT)
+        def _make_l2_shift_slot():
+            return {"valid": False, "cluster_id": 0, "iq_local_id": 0}
+        def _make_l2_shift_reg():
+            result = [None] * s.cfg_l2_shift_depth
+            for i in range(s.cfg_l2_shift_depth):
+                result[i] = _make_l2_shift_slot()
+            return result
+        s.state_l2_spec_shift_reg = _make_l2_shift_reg()
+
         # Sticky violation state (Spec §3.7, ADR 0003) — per-thread
         s.state_violation_valid = [False] * s.cfg_max_threads
         # GAP-R3-3: ignored-responses stat counter (C++ stats.ignoredResponses)
@@ -268,6 +289,13 @@ class LQCoreCL(Component):
         # LSQP-2: squash entry operations — parent buffers squash indices,
         # @update_ff applies them (instead of parent directly mutating state).
         s.pending_squash_entries = []  # list of LQ indices to invalidate
+
+        # ADR 0033 §12 Q16: Force-early-complete on squash. CalleeIfcCL
+        # force_ack_squashed_speculation appends (cluster_id, iq_local_id)
+        # keys of squashed LQ entries here; @update_once
+        # up_once_force_ack_clear consumes the list and clears matching
+        # L1/L2 shift register slots so the natural pop is silent.
+        s.pending_force_ack_keys = []
 
         # Pending snoop invalidation (Spec §1.7, ADR 0016) — D-Cache snoop
         # marks in-flight loads with possible_load_violation flag.
@@ -522,6 +550,37 @@ class LQCoreCL(Component):
             return method
         s.squash_entry = CalleeIfcCL(
             method=_squash_entry_method(), rdy=lambda: True,
+        )
+
+        # ADR 0033 §12 Q16: Force-early-complete on squash. Called from
+        # LSQParent's ic_squash handler. Walks LQ entries for tid with
+        # seqnum > squashed_num; for each squashed entry, fires
+        # fu_early_complete IMMEDIATELY (bypass the L1/L2 shift register
+        # natural pop timing — lazy-squash principle requires the squashed
+        # producer to ack so dependents' pending_src_count decrements).
+        # The (cluster_id, iq_local_id) key is appended to
+        # pending_force_ack_keys; @update_once up_once_force_ack_clear
+        # consumes the list and clears the matching shift reg slots so
+        # the natural pop is silent (no redundant re-fire).
+        def _force_ack_squashed_speculation_method():
+            def method(tid, squashed_num):
+                for lq_idx in range(s.cfg_lq_size):
+                    e = s.state_lq[lq_idx]
+                    if (e["valid"] and e["tid"] == tid
+                            and e["seqnum"] > squashed_num):
+                        target_cluster = e["cluster_id"]
+                        target_iq_id = e["iq_local_id"]
+                        # Fire force-ack immediately (synchronous CallerIfcCL).
+                        s.fu_early_complete(target_cluster, target_iq_id)
+                        # Queue the key for shift reg clear (pending_*
+                        # write — R19 compliant).
+                        s.pending_force_ack_keys.append(
+                            (target_cluster, target_iq_id)
+                        )
+            return method
+        s.force_ack_squashed_speculation = CalleeIfcCL(
+            method=_force_ack_squashed_speculation_method(),
+            rdy=lambda: True,
         )
 
         # C3: has_stale(tid) — combinational read for sync barrier polling
@@ -1226,6 +1285,75 @@ class LQCoreCL(Component):
 
         s.up_once_l1_shift = up_once_l1_shift
 
+        # -------------------------------------------------------------------
+        # ADR 0033 §12 Q15: L2 speculation shift register — shift + pop + fire.
+        # Same algorithm as L1 (pop slot[0] → fire fu_early_complete → release
+        # → shift down → clear push-side). Reuses fu_early_complete CallerIfcCL
+        # — IQ's acked_mask is idempotent, so re-ack from L2 is a no-op if L1
+        # already acked. Depth = L2_HIT_LAT - ISS_LAT.
+        # -------------------------------------------------------------------
+        @update_once
+        def up_once_l2_shift():
+            if s.cfg_l2_shift_depth == 0:
+                return
+            # Step 1: Pop-side check + fire.
+            pop_slot = s.state_l2_spec_shift_reg[0]
+            if pop_slot["valid"]:
+                # ADR 0033 §12 Q15: fire fu_early_complete at
+                # T_tlb + L2_HIT_LAT - ISS_LAT (speculative, after L1 NACK).
+                s.fu_early_complete(
+                    pop_slot["cluster_id"], pop_slot["iq_local_id"]
+                )
+                # Fire-and-release: slot releases immediately on pop.
+                pop_slot["valid"] = False
+                pop_slot["cluster_id"] = 0
+                pop_slot["iq_local_id"] = 0
+            # Step 2: Shift entries down (slot[i] = slot[i+1]).
+            for i in range(s.cfg_l2_shift_depth - 1):
+                s.state_l2_spec_shift_reg[i] = s.state_l2_spec_shift_reg[i + 1]
+            # Step 3: Clear push-side slot for next push.
+            s.state_l2_spec_shift_reg[-1] = _make_l2_shift_slot()
+
+        s.up_once_l2_shift = up_once_l2_shift
+
+        # -------------------------------------------------------------------
+        # ADR 0033 §12 Q16: Force-ack clear — consumes pending_force_ack_keys
+        # populated by force_ack_squashed_speculation CalleeIfcCL, and clears
+        # matching L1/L2 shift register slots so the natural pop in
+        # up_once_l1_shift/up_once_l2_shift is silent (no redundant re-fire).
+        # IQ's acked_mask is idempotent, but the ADR §Q16 specifies "pop is
+        # silent (no second fire)" — avoids the wasteful redundant call.
+        # Must run BEFORE up_once_l1_shift/up_once_l2_shift (U constraints
+        # below) so the cleared slot is observed by the natural pop.
+        # -------------------------------------------------------------------
+        @update_once
+        def up_once_force_ack_clear():
+            if not s.pending_force_ack_keys:
+                return
+            for key in s.pending_force_ack_keys:
+                target_cluster, target_iq_id = key
+                # Scan L1 shift register for matching entry; clear if found.
+                for i in range(s.cfg_l1_shift_depth):
+                    slot = s.state_l1_spec_shift_reg[i]
+                    if (slot["valid"]
+                            and slot["cluster_id"] == target_cluster
+                            and slot["iq_local_id"] == target_iq_id):
+                        slot["valid"] = False
+                        slot["cluster_id"] = 0
+                        slot["iq_local_id"] = 0
+                # Scan L2 shift register for matching entry; clear if found.
+                for i in range(s.cfg_l2_shift_depth):
+                    slot = s.state_l2_spec_shift_reg[i]
+                    if (slot["valid"]
+                            and slot["cluster_id"] == target_cluster
+                            and slot["iq_local_id"] == target_iq_id):
+                        slot["valid"] = False
+                        slot["cluster_id"] = 0
+                        slot["iq_local_id"] = 0
+            s.pending_force_ack_keys = []
+
+        s.up_once_force_ack_clear = up_once_force_ack_clear
+
         s.add_constraints(
             U(up_process) < U(up_once_load_translated),
             M(s.commit_loads) < U(up_process),
@@ -1249,6 +1377,10 @@ class LQCoreCL(Component):
             # entries (set by set_phys_addr in a prior cycle) proceed without
             # being re-scanned.
             U(up_once_tlbi_stale_scan) < U(up_once_load_translated),
+            # ADR 0033 §12 Q16: force-ack clear runs BEFORE the natural
+            # L1/L2 shift so the cleared slot is observed by the pop.
+            U(up_once_force_ack_clear) < U(up_once_l1_shift),
+            U(up_once_force_ack_clear) < U(up_once_l2_shift),
         )
 
         # Layer 5: @update_ff
@@ -1261,6 +1393,8 @@ class LQCoreCL(Component):
                 s.state_lq_count = [0] * s.cfg_max_threads
                 # ADR 0033 §12 Q15: reset L1 speculation shift register.
                 s.state_l1_spec_shift_reg = _make_l1_shift_reg()
+                # ADR 0033 §12 Q15: reset L2 speculation shift register.
+                s.state_l2_spec_shift_reg = _make_l2_shift_reg()
                 s.pending_insert = False
                 s.pending_insert_lq_idx = 0  # ADR 0024 D1
                 s.pending_insert_seqnum = 0
@@ -1339,6 +1473,8 @@ class LQCoreCL(Component):
                 s.pending_squash_entries = []  # R17: reset squash entries
                 s.pending_violation_detected = False
                 s.pending_violation_seqnum = 0
+                # ADR 0033 §12 Q16: reset force-ack keys list.
+                s.pending_force_ack_keys = []
             else:
                 if s.pending_insert_processed:
                     tid = s.pending_insert_tid

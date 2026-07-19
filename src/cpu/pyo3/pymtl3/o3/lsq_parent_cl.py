@@ -49,10 +49,17 @@ class LSQParentCL(Component):
     def construct(s, cfg_lq_size=P.LQSize, cfg_sq_size=P.SQSize,
                   cfg_max_threads=P.MaxThreads,
                   cfg_load_ports=P.LoadPorts, cfg_store_ports=P.StorePorts,
-                  cfg_LSQDepCheckShift=0):  # GAP-R3-6
+                  cfg_LSQDepCheckShift=0,  # GAP-R3-6
+                  cfg_ISS_LAT=P.ISS_LAT,  # ADR 0033 §12 Q15
+                  cfg_L1_HIT_LAT=P.L1_HIT_LAT,  # ADR 0033 §12 Q15
+                  cfg_L2_HIT_LAT=P.L2_HIT_LAT):  # ADR 0033 §12 Q15
         s.cfg_lq_size = cfg_lq_size
         s.cfg_sq_size = cfg_sq_size
         s.cfg_max_threads = cfg_max_threads
+        # ADR 0033 §12 Q15: speculation timing params forwarded to LQCoreCL.
+        s.cfg_ISS_LAT = cfg_ISS_LAT
+        s.cfg_L1_HIT_LAT = cfg_L1_HIT_LAT
+        s.cfg_L2_HIT_LAT = cfg_L2_HIT_LAT
         # H2 (Spec §1.2): per-port execute pending arrays indexed
         # [0..LoadPorts-1] / [0..StorePorts-1] so the IQ may issue up to
         # LoadPorts/StorePorts memory ops per cycle.  Each slot is None (free)
@@ -78,7 +85,10 @@ class LSQParentCL(Component):
         # ADR 0028: cfg_done_notify_gate removed (C5 fu_or_lsq_done scan eliminated).
         s.sq_store = SQStoreCL(cfg_sq_size, cfg_max_threads)  # cl_check: allow=R30
         s.lq_core = LQCoreCL(cfg_lq_size, cfg_max_threads,  # cl_check: allow=R30
-                             cfg_LSQDepCheckShift=cfg_LSQDepCheckShift)
+                             cfg_LSQDepCheckShift=cfg_LSQDepCheckShift,
+                             cfg_ISS_LAT=cfg_ISS_LAT,
+                             cfg_L1_HIT_LAT=cfg_L1_HIT_LAT,
+                             cfg_L2_HIT_LAT=cfg_L2_HIT_LAT)
         # ADR 0024 Decision 2 (C2): StoreSetCL — 4th LSQ sub-block.
         # LSQ-private predictor (SSIT/LFST/storeList/clear-counter).
         # No CallerIfcCL outputs — purely reactive.  Trained by
@@ -384,6 +394,10 @@ class LSQParentCL(Component):
         s.pending_translate_result_paddr = 0
         s.pending_translate_result_fault = 0
         s.pending_translate_result_processed = False
+        # ADR 0033 §12 Q15: L1 hit/miss info propagated from DTLBProbeCL's
+        # VA probe response. l1_hit=False triggers fu_nack to undo the
+        # speculative fu_early_complete issued by L1 shift register.
+        s.pending_translate_result_l1_hit = False
 
         # --- Layer 1: execute_load CalleeIfcCL (ADR 0024 D1 refined) ---
         # Refined signature: takes lq_idx (dispatch-allocated by insert_load)
@@ -606,6 +620,15 @@ class LSQParentCL(Component):
                 s.pending_store_set_squash = True
                 s.pending_store_set_squash_num = squashed_num
                 s.pending_store_set_squash_tid = tid
+                # ADR 0033 §12 Q16: Force-early-complete on squash. Walk
+                # LQ entries for tid with seqnum > squashed_num; for each,
+                # fire fu_early_complete IMMEDIATELY (bypass L1/L2 shift
+                # register natural pop timing). Lazy-squash principle
+                # requires the squashed producer to ack so dependents'
+                # pending_src_count decrements. The matching shift reg
+                # slots are cleared by LQCoreCL.up_once_force_ack_clear
+                # so the natural pop is silent (no redundant re-fire).
+                s.lq_core.force_ack_squashed_speculation(tid, squashed_num)
             return method
         s.ic_squash = CalleeIfcCL(method=_ic_squash_method(), rdy=lambda: True)
 
@@ -698,6 +721,7 @@ class LSQParentCL(Component):
                 s.pending_translate_result_tag = tag
                 s.pending_translate_result_paddr = paddr
                 s.pending_translate_result_fault = fault
+                s.pending_translate_result_l1_hit = l1_hit
                 s.pending_translate_result_processed = False
             return method
         s.translate_result = CalleeIfcCL(
@@ -1084,6 +1108,20 @@ class LSQParentCL(Component):
                         s.parent_translate_req(tag, vaddr, tid, True)
                     # ADR 0024 D1: NO alloc increment — insert_load already did it
                     slot["processed"] = True
+                    # ADR 0033 §12 Q15: push (cluster_id, iq_local_id) to L1
+                    # speculation shift register at T_issue. The shift
+                    # register fires fu_early_complete at
+                    # T_issue + L1_HIT_LAT - ISS_LAT (speculative, before
+                    # L1 hit/miss known). Fire-and-release: slot releases
+                    # on pop; LQ entry lifecycle is owned by LQ state.
+                    # Depth=0 (default ISS_LAT=1, L1_HIT_LAT=1) is the
+                    # degenerate case — push is a no-op (early-ack would
+                    # fire same cycle, handled outside shift register).
+                    if s.lq_core.cfg_l1_shift_depth > 0:
+                        push_slot = s.lq_core.state_l1_spec_shift_reg[-1]
+                        push_slot["valid"] = True
+                        push_slot["cluster_id"] = slot["cluster_id"]
+                        push_slot["iq_local_id"] = slot["iq_local_id"]
 
             # Process execute_store: fill execute-time fields + DTLB translation
             # ADR 0024 D1: execute_store takes the dispatch-allocated sq_idx
@@ -1175,6 +1213,8 @@ class LSQParentCL(Component):
                 tag = s.pending_translate_result_tag
                 paddr = s.pending_translate_result_paddr
                 fault = s.pending_translate_result_fault
+                # ADR 0033 §12 Q15: L1 hit/miss from DTLBProbeCL's VA probe.
+                l1_hit = s.pending_translate_result_l1_hit
                 N = s.cfg_tag_n
                 idx_mask = (1 << N) - 1
                 actual_idx = tag & idx_mask
@@ -1330,6 +1370,42 @@ class LSQParentCL(Component):
                                 s.sb_setReg(entry["dest_phys_reg"])
                             else:
                                 s.parent_lq_set_phys_addr(actual_idx, paddr)
+                                # ADR 0033 §12 Q15/Q2: push (cluster_id,
+                                # iq_local_id) to L2 speculation shift
+                                # register at T_tlb (PA read channel to L2)
+                                # ONLY when L1 missed (l1_hit=False).
+                                # L1 hit cancels L2 speculation — load data
+                                # returns from L1, no L2 access needed (Q2).
+                                # The shift register fires fu_early_complete
+                                # at T_tlb + L2_HIT_LAT - ISS_LAT
+                                # (speculative, after L1 NACK). Reuses
+                                # fu_early_complete CallerIfcCL — IQ's
+                                # acked_mask is idempotent (Q6.2).
+                                # Fault path skips push (L2 speculation only
+                                # for non-faulted LDAs that may miss in L1
+                                # and need L2 refill).
+                                if (entry["valid"] and not l1_hit
+                                        and s.lq_core.cfg_l2_shift_depth > 0):
+                                    push_slot = s.lq_core.state_l2_spec_shift_reg[-1]
+                                    push_slot["valid"] = True
+                                    push_slot["cluster_id"] = entry["cluster_id"]
+                                    push_slot["iq_local_id"] = entry["iq_local_id"]
+                                # ADR 0033 §12 Q15: L1 miss → fire fu_nack.
+                                # Undoes the speculative fu_early_complete
+                                # issued by L1 shift register at
+                                # T_issue + L1_HIT_LAT - ISS_LAT. The IQ
+                                # clears acked_mask on NACK, allowing the
+                                # consumer to re-issue after L2 refill.
+                                # L1 hit → no NACK (speculation was correct).
+                                # L2 speculation shift register continues to
+                                # hold its entry (Q2: L1 NACK does NOT
+                                # cancel L2; L2 ack fires at its natural
+                                # timing to re-wake consumers).
+                                if entry["valid"] and not l1_hit:
+                                    s.fu_nack(
+                                        entry["cluster_id"],
+                                        entry["iq_local_id"],
+                                    )
                 s.pending_translate_result_processed = True
 
             # Fire squash_complete pulse (Spec §3.8)
@@ -1438,6 +1514,16 @@ class LSQParentCL(Component):
             M(s.ic_squash)          < U(up_process),
             M(s.ic_drain)           < U(up_process),
             M(s.tlbi_inv)           < U(up_process),
+            # ADR 0033 §12 Q15: LSQParent's up_process pushes to L1 shift
+            # register BEFORE LQCoreCL's up_once_l1_shift runs in the same
+            # cycle. This way push+shift happen in one tick: at T_issue the
+            # entry is pushed to slot[-1], then shifted to slot[0] (depth=2).
+            # At T_issue + 1 the shift register pops slot[0] and fires
+            # fu_early_complete. Total latency = L1_HIT_LAT - ISS_LAT.
+            U(up_process) < U(s.lq_core.up_once_l1_shift),
+            # ADR 0033 §12 Q15: same for L2 — up_process pushes to L2 shift
+            # register (in translate_result branch) before L2 shift+pop runs.
+            U(up_process) < U(s.lq_core.up_once_l2_shift),
             # C4: nonSpecInstReady buffers before up_process consumes it
             # (CAM search + clear non_spec).
             M(s.nonSpecInstReady)   < U(up_process),
