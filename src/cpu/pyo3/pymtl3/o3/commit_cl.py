@@ -698,7 +698,6 @@ class CommitCL(Component):
                     if (iew.ic_squash[tid] and
                             s._state_commit_status[tid] !=
                             CommitStatus.TrapPending):
-                        print(f"DBG COMMIT-SQUASH iew tid={tid} seqnum={iew.ic_squash_seqnum[tid]} next_pc={hex(iew.ic_next_pc[tid]) if iew.ic_next_pc[tid] else 0} mispredict={iew.ic_mispredict_inst is not None}")
                         # Validate age against ROB-owned youngest seqnum
                         # (ADR 0001)
                         rob_youngest = (

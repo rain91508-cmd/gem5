@@ -510,7 +510,6 @@ class O3ControlCL(Component):
                         or walk_resp.rob_free_walk_done
                         or walk_resp.rob_squash_walk_abort
                     )
-                    print(f"DBG BRIDGE tid={tid} squash={squash} rob_squashing={rob_squashing} has_data={has_data} has_done={has_done} replay_done={walk_resp.rob_replay_walk_done} free_done={walk_resp.rob_free_walk_done} rename_rdy={s.call_rename_squash_walk.rdy()}")
                     if (has_data or has_done) and s.call_rename_squash_walk.rdy():
                         s.call_rename_squash_walk(walk_resp)
 
