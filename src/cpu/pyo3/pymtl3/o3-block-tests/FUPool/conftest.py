@@ -97,9 +97,14 @@ def make_fupool(**kwargs):
     dut.fu_complete.method = lambda *a, **kw: None
     # ADR 0033 §10: fu_real_complete fired by FUPool for IQ dealloc + wakeup.
     dut.fu_real_complete.method = lambda *a, **kw: None
+    # ADR 0033 §12: fu_early_complete fired by FUPool for speculative wakeup.
+    dut.fu_early_complete.method = lambda *a, **kw: None
     # ADR 0030: fu_complete_lsq_load/store for STA/LDA eff_addr handoff.
     dut.fu_complete_lsq_load.method = lambda *a, **kw: None
     dut.fu_complete_lsq_store.method = lambda *a, **kw: None
+    # ADR 0033 §10 Primary path: sb_setReg fired by FUPool directly to
+    # Scoreboard at completion cycle N (replaces WriteBack→sb_setReg at N+1).
+    dut.sb_setReg.method = lambda phys_reg: None
 
     return dut
 

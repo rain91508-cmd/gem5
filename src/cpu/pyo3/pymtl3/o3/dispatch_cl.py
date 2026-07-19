@@ -51,21 +51,8 @@ _decoder_singleton = _RiscvDecoder()
 (FSM_IDLE, FSM_RUNNING, FSM_BLOCKED, FSM_SQUASHING) = range(4)
 
 
-# ADR 0033 §1: cluster_base lookup keyed by cluster_id.
-# Mirrors iq_cl.py's _CLUSTER_BASE_* constants. Used by Dispatch to compute
-# global_id = cluster_base + local_idx after iq_dispatch returns local indices.
-#   Cluster_Int=0    → base 0  (global IDs 0..23)
-#   Cluster_Float=1  → base 44 (global IDs 44..55)
-#   Cluster_Branch=2 → base 36 (global IDs 36..43)
-#   Cluster_Vector=3 → base 56 (global IDs 56..63)
-#   Cluster_Mem=4    → base 24 (global IDs 24..35)
-_CLUSTER_BASE_FOR_ID = {
-    0: 0,    # Int
-    1: 44,   # Float
-    2: 36,   # Branch
-    3: 56,   # Vector
-    4: 24,   # Mem
-}
+# ADR 0033 §1: cluster_base lookup is sourced from O3Params.cluster_base()
+# (single source of truth, shared with iq_cl.py). No local copy here.
 
 
 class DispatchCL(Component):
@@ -643,7 +630,7 @@ class DispatchCL(Component):
                     # for them — the global_id is only used for stamping
                     # inst fields (harmless for NOPs).
                     effective_cluster_id = cluster_id if cluster_id >= 0 else P.Cluster_Int
-                    cluster_base = _CLUSTER_BASE_FOR_ID[effective_cluster_id]
+                    cluster_base = P.cluster_base(effective_cluster_id)
                     my_global_id = cluster_base + local_idx
                     # ADR 0033 §9, §10: stamp inst with iq_local_id + cluster_id
                     # for fu_real_complete routing at Layer 4b/4c/4d.
@@ -671,19 +658,21 @@ class DispatchCL(Component):
                             continue
                         # ADR 0033 §7: shadow first (same-cycle producer),
                         # then sb_get_producer (stale-but-committed).
-                        # NOTE: global_id 0 IS a valid producer (Int cluster,
-                        # local_idx=0). The "no producer" sentinel is only
-                        # meaningful for sb_get_producer's fallback (which
-                        # returns 0 when no producer_id was set on the
-                        # Scoreboard). Shadow hits are always valid.
+                        # ADR 0033 §2 (2026-07-19 grill resolution):
+                        # sb_get_producer returns (ready, producer_id) tuple.
+                        # The `ready` bit is the guard — when ready=True,
+                        # producer_id is stale (no producer to wait for;
+                        # the value is in PhysRegFile or will be bypassed).
+                        # When ready=False, producer_id is meaningful
+                        # (0..63, all valid; no sentinel collision with
+                        # global_id=0 — Int cluster slot 0 is base+0=0).
                         if src_flat in s.intra_batch_shadow:
                             producer_gid = s.intra_batch_shadow[src_flat]
                             distinct_producers.add(producer_gid)
                         else:
-                            producer_gid = s.sb_get_producer(src_flat)
-                            if producer_gid == 0:
-                                # No producer recorded — src was unset by
-                                # Rename but Scoreboard has no producer_id.
+                            ready, producer_gid = s.sb_get_producer(src_flat)
+                            if ready:
+                                # Src is ready — no producer to wait for.
                                 # The producer committed+completed before
                                 # this dispatch (Scoreboard.setReg cleared
                                 # producer_id). Skip: src is actually ready

@@ -64,6 +64,13 @@ class ReadOperandBaseCL(Component):
         # cl_check: allow R28
         s.ro_inst_issued = CallerIfcCL(Type=tuple) # (seqnum, tid) → WriteBack
         s.direct_complete = CallerIfcCL(Type=object)  # FUCompleteBundle → WriteBack
+        # ADR 0033 §10 Primary path: bypass_query — queries WriteBack's
+        # state_completion_buf (pending-write buffer) for a phys_reg that
+        # has completed at cycle N but whose rf_write won't be visible in
+        # PhysRegFile until cycle N+2.  Returns (hit, data) tuple.
+        # Called BEFORE rf_read for each source reg so a hit suppresses
+        # the PhysRegFile port access entirely.
+        s.bypass_query = CallerIfcCL(Type=tuple)
         # ADR 0011 (2026-07-15): csr_read — CSR value combinational read at
         # Execute time for CSRRW/CSRRS/CSRRC and other CSR instructions.
         # //= wired to CSRFileCL.read inside IEWCL.
@@ -137,6 +144,11 @@ class ReadOperandBaseCL(Component):
             print(f"DBG RO-UP_PROCESS seqnum={inst.seqnum if inst else '?'} fu_idx={req.fu_idx}")
 
             # Read source operands from PhysRegFile.
+            # ADR 0033 §10 Primary path: query bypass_query BEFORE rf_read.
+            # bypass_query CAM-scans WriteBack's state_completion_buf for a
+            # pending write to this phys_reg (visible at N+2).  If hit, use
+            # the bypass value (avoids the 1-cycle stale PhysRegFile read).
+            # If miss, fall through to rf_read.
             # R_FV02: range bound must be a cfg_ constant; break early when
             # all actual source registers are processed.
             # R24: pre-allocate to max size (no dynamic append).
@@ -145,7 +157,13 @@ class ReadOperandBaseCL(Component):
             for s_idx in range(s.cfg_max_src_regs):
                 if s_idx >= num_src:
                     break
-                operands[s_idx] = s.rf_read(inst.phys_src_reg[s_idx])
+                src_phys_reg = inst.phys_src_reg[s_idx]
+                src_flat = src_phys_reg.flat_index
+                bq_hit, bq_data = s.bypass_query(src_flat)
+                if bq_hit:
+                    operands[s_idx] = bq_data
+                else:
+                    operands[s_idx] = s.rf_read(src_phys_reg)
 
             # Build WBInfo from Instruction object (D1)
             # R_FV04: no ListComp — use explicit loop with pre-allocated array.

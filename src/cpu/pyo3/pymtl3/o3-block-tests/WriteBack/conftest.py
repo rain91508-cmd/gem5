@@ -42,7 +42,8 @@ def make_write_back(**kwargs):
     for cls_ports in dut.rf_write:
         for port in cls_ports:
             port.method = lambda phys_reg, data: None
-    dut.sb_setReg.method = lambda phys_reg: None
+    # ADR 0033 §10 Primary path: sb_setReg CallerIfcCL REMOVED from
+    # WriteBack — FU/LSQ now fires sb_setReg directly. No mock needed.
     # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL was REMOVED from
     # WriteBackCL. IEWCL (merged IEWControl per ADR 0020/0024) consumes
     # mispredicts via the G5 cfg_wb_mispredict_handler callable. Unit tests

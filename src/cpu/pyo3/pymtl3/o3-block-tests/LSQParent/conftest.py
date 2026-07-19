@@ -62,6 +62,14 @@ def make_lsq_parent(**kwargs):
     # ADR 0033 §9 Q13 + §10: LSQ-owned fu_real_complete for LDA completion.
     # Default no-op mock; tests that verify LDA completion override this.
     dut.fu_real_complete.method = lambda *a, **k: None
+    # ADR 0033 §10 Primary path: LSQ-owned sb_setReg for LDA dest reg writes.
+    # Default no-op mock; tests that verify sb_setReg firing override this.
+    dut.sb_setReg.method = lambda phys_reg: None
+    # ADR 0033 §12 Speculative Wakeup: LSQ-owned fu_early_complete (L1 hit)
+    # and fu_nack (L1 miss) for LDA. Default no-op mocks; tests that verify
+    # speculation firing override these.
+    dut.fu_early_complete.method = lambda *a, **k: None
+    dut.fu_nack.method = lambda *a, **k: None
     # ADR 0028: fu_or_lsq_done_idx removed (IQ entry freed at issue time).
     # ADR 0025: ro_inst_executed removed (completion arrival IS executed signal).
     # G6: dcache_resp is now a parent-level CalleeIfcCL (ADR 0023).  Its

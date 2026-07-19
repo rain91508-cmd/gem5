@@ -101,7 +101,11 @@ class TestInterfaces:
     def test_caller_ports_exist(self):
         dut = make_write_back()
         assert hasattr(dut, "rf_write")
-        assert hasattr(dut, "sb_setReg")
+        # ADR 0033 §10 Primary path: sb_setReg moved to FU/LSQ;
+        # bypass_query added on WriteBack (pending-write CAM).
+        assert hasattr(dut, "bypass_query")
+        assert not hasattr(dut, "sb_setReg"), \
+            "ADR 0033 §10: sb_setReg REMOVED from WriteBack (moved to FU/LSQ)"
         # ADR 0033 §15: wb_wake_destreg REMOVED — wakeup driven by
         # FUPool/LSQ fu_real_complete (fired at issue, not at WB).
         assert not hasattr(dut, "wb_wake_destreg")
@@ -288,27 +292,19 @@ class TestRfWriteSetReg:
         assert len(rf_calls) == 1
         assert rf_calls[0] == (7, 100)
 
-    def test_normal_completion_calls_sb_setreg_with_dest_phys_reg(self):
-        """sb_setReg receives dest_phys_reg[d] per dest."""
+    def test_normal_completion_does_not_fire_sb_setreg(self):
+        """ADR 0033 §10: sb_setReg is now fired by FU/LSQ, not WriteBack.
+        Verify WriteBack does NOT have the sb_setReg port."""
         dut = make_write_back()
-        sb_calls = []
-        dut.sb_setReg.method = lambda idx: sb_calls.append(idx)
-
-        w = WBInfo(dest_phys_reg=[7, 0])
-        bundle = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=1, wbinfo=w)
-        dut.fu_complete(bundle)
-        dut.sim_tick()
-
-        assert len(sb_calls) == 1
-        assert sb_calls[0] == 7
+        # sb_setReg CallerIfcCL is REMOVED from WriteBack on the Primary path.
+        assert not hasattr(dut, "sb_setReg"), \
+            "ADR 0033 §10: sb_setReg moved to FU/LSQ (removed from WriteBack)"
 
     def test_multi_dest_completion_calls_rf_write_per_dest(self):
-        """dest_count=2 → two rf_write calls, two sb_setReg calls."""
+        """dest_count=2 → two rf_write calls (sb_setReg now FU/LSQ's job)."""
         dut = make_write_back()
         rf_calls = []
-        sb_calls = []
         rf_calls = capture_rf_write(dut)
-        dut.sb_setReg.method = lambda idx: sb_calls.append(idx)
 
         w = WBInfo(dest_phys_reg=[5, 9])
         bundle = FUCompleteBundle(valid=True, seqnum=42, tid=0, dest_count=2, wbinfo=w)
@@ -320,8 +316,6 @@ class TestRfWriteSetReg:
         assert len(rf_calls) == 2
         assert rf_calls[0] == (5, 200)
         assert rf_calls[1] == (9, 300)
-        assert len(sb_calls) == 2
-        assert sb_calls == [5, 9]
 
     def test_squashed_completion_skips_rf_write(self):
         """squashed=True → skip rf_write (no wakeup fired per ADR 0033 §10)."""
@@ -970,11 +964,10 @@ class TestLSQBackpressure:
         dut.sim_tick()
         assert dut.lsq_execute_resp.rdy() is True
 
-    def test_squashed_completion_skips_sb_setreg(self):
-        """squashed=True → skip sb_setReg."""
+    def test_squashed_completion_skips_rf_write(self):
+        """squashed=True → skip rf_write (sb_setReg is FU/LSQ's job now)."""
         dut = make_write_back()
-        sb_calls = []
-        dut.sb_setReg.method = lambda idx: sb_calls.append(idx)
+        rf_calls = capture_rf_write(dut)
 
         w = WBInfo(dest_phys_reg=[7, 0])
         bundle = FUCompleteBundle(
@@ -983,7 +976,7 @@ class TestLSQBackpressure:
         dut.fu_complete(bundle)
         dut.sim_tick()
 
-        assert len(sb_calls) == 0
+        assert len(rf_calls) == 0
 
 
 class TestCSRWrite:
@@ -1197,15 +1190,21 @@ class TestWritePortOverflowProtection:
             f"WB-NEW-3: expected 1 rf_write (port overflow), got {len(rf_calls)}"
         )
 
-    def test_overflow_still_calls_sb_setreg_for_both(self):
-        """RED: sb_setReg should still fire for both completions
-        (setReg is not port-limited)."""
+    def test_overflow_bypass_query_returns_hit_for_overflow_completion(self):
+        """ADR 0033 §10: overflow (dropped rf_write) is still in
+        state_completion_buf, so bypass_query can return its value.
+
+        Before ADR 0033, this test asserted sb_setReg fired for both
+        completions even when rf_write port overflowed. On the Primary
+        path, sb_setReg is FU/LSQ's job — but the overflow completion
+        is still in state_completion_buf (WriteBack processes both
+        slots, just skips rf_write for the overflow one). bypass_query
+        can find the overflowed value and return it to ReadOperand.
+        """
         dut = make_write_back(
             cfg_writeback_width=2,
             cfg_write_ports_per_class=[1, 1, 0, 0, 0, 0, 0],
         )
-        sb_calls = []
-        dut.sb_setReg.method = lambda idx: sb_calls.append(idx)
 
         for i, idx in enumerate([5, 10]):
             w = WBInfo(dest_phys_reg=[idx, 0])
@@ -1215,9 +1214,13 @@ class TestWritePortOverflowProtection:
             dut.fu_complete(b)
 
         dut.sim_tick()
-        assert len(sb_calls) == 2, (
-            f"WB-NEW-3: sb_setReg should fire for both, got {len(sb_calls)}"
-        )
+        # bypass_query should find BOTH values (both slots are in buf)
+        hit0, val0 = dut.bypass_query(5)
+        hit1, val1 = dut.bypass_query(10)
+        assert hit0 is True and val0 == 10, \
+            f"bypass_query(5) must return (True, 10); got ({hit0}, {val0})"
+        assert hit1 is True and val1 == 20, \
+            f"bypass_query(10) must return (True, 20); got ({hit1}, {val1})"
 
 
 class TestIndividualParams:

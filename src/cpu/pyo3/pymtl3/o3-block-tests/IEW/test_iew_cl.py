@@ -372,17 +372,24 @@ def _capture_wb_outputs(dut):
 
     dut.wb_rob_update.method = _cap_rob
 
-    # ADR 0010: wb_sb_setReg external port was dropped (Scoreboard now lives
-    # inside IEW). Spy on the CallerIfcCL side (write_back.sb_setReg.method)
-    # to capture WriteBack→Scoreboard calls. This is the same side the no-op
-    # mock in make_iew() targets, so _orig_sb is the no-op mock.
-    _orig_sb = dut.write_back.sb_setReg.method
+    # ADR 0033 §10 Primary path: sb_setReg is now owned by FU/LSQ (fired
+    # at cycle N, not WriteBack at N+1). WriteBack.sb_setReg CallerIfcCL
+    # is REMOVED. Spy on BOTH CallerIfcCL sides (fu_pool.sb_setReg +
+    # lsq.sb_setReg) and merge into a single sb_setregs list. The no-op
+    # mocks are set in make_iew() (conftest.py).
+    _orig_sb_fu = dut.fu_pool.sb_setReg.method
+    _orig_sb_lsq = dut.lsq.sb_setReg.method
 
-    def _cap_sb(*a, **kw):
+    def _cap_sb_fu(*a, **kw):
         sb_setregs.append(a)
-        _orig_sb(*a, **kw)
+        _orig_sb_fu(*a, **kw)
 
-    dut.write_back.sb_setReg.method = _cap_sb
+    def _cap_sb_lsq(*a, **kw):
+        sb_setregs.append(a)
+        _orig_sb_lsq(*a, **kw)
+
+    dut.fu_pool.sb_setReg.method = _cap_sb_fu
+    dut.lsq.sb_setReg.method = _cap_sb_lsq
 
     return {
         "rf_writes": rf_writes,

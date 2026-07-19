@@ -46,11 +46,16 @@ def make_dispatch(**kwargs):
     dut.lsq_insert_load.rdy = lambda: True
     dut.lsq_insert_store.method = lambda *a, **k: 0  # returns sq_idx
     dut.lsq_insert_store.rdy = lambda: True
-    # ADR 0033 §11: new CallerIfcCL outputs. Default mocks accept calls
-    # silently. sb_get_producer returns 0 (no producer recorded).
+    # ADR 0033 §2 (2026-07-19 grill resolution): sb_get_producer returns
+    # (ready, producer_id) tuple. ready=True means 'no producer to wait
+    # for' (Dispatch skips this src reg); ready=False means producer_id
+    # is meaningful (0..63, all valid — no sentinel collision with
+    # global_id=0 which is IntIQ slot 0).
+    # Default mock: ready=True (no producer recorded) preserves the
+    # original 'no producer' semantics.
     dut.sb_set_producer.method = lambda flat_index, producer_global_id: None
     dut.sb_set_producer.rdy = lambda: True
-    dut.sb_get_producer.method = lambda flat_index: 0
+    dut.sb_get_producer.method = lambda flat_index: (True, 0)
     dut.sb_get_producer.rdy = lambda: True
     dut.iq_set_dependency.method = lambda producer_global_id, consumer_global_id: None
     dut.iq_set_dependency.rdy = lambda: True

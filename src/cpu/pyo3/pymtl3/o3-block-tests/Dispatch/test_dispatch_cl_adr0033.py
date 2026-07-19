@@ -93,9 +93,16 @@ def _make_dispatch_adr0033(**kwargs):
     dut.sb_set_producer.rdy = lambda: True
 
     # Mock sb_get_producer (configurable return values)
+    # ADR 0033 §2 (2026-07-19 grill resolution): returns (ready, producer_id)
+    # tuple. ready=True means 'no producer to wait for' (Dispatch skips);
+    # ready=False means producer_id is meaningful and must be waited for.
+    # When the test map has an entry, that's a real producer to wait for
+    # (ready=False); when no entry, treat as ready (no producer).
     _sb_get_producer_map = {}
     def _sb_get_producer_method(flat_index):
-        return _sb_get_producer_map.get(flat_index, 0)
+        if flat_index in _sb_get_producer_map:
+            return (False, _sb_get_producer_map[flat_index])
+        return (True, 0)
     dut.sb_get_producer.method = _sb_get_producer_method
     dut.sb_get_producer.rdy = lambda: True
 

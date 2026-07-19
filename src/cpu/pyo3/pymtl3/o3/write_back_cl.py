@@ -123,7 +123,14 @@ class WriteBackCL(Component):
                 [CallerIfcCL() for _ in range(s.cfg_write_ports_per_class[cls])]
                 for cls in range(s.cfg_num_reg_classes)
             ]
-        s.sb_setReg = CallerIfcCL()
+        # ADR 0033 §10 Primary path: sb_setReg CallerIfcCL REMOVED from
+        # WriteBack. FU/LSQ now fires sb_setReg directly at cycle N (the
+        # completion cycle). WriteBack's role is narrowed to: rf_write,
+        # wb_rob_update, wb_fault, wb_csr_write. The value-bypass hazard
+        # (FU/LSQ fires sb_setReg at N, but WriteBack's rf_write commits
+        # at N+1, visible at N+2) is resolved by the bypass_query
+        # CalleeIfcCL below — ReadOperand queries it before reading
+        # PhysRegFile.
         s.wb_csr_write = CallerIfcCL()
         # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL REMOVED.
         # IEWCL (merged IEWControl per ADR 0020/0024) consumes mispredict
@@ -267,6 +274,64 @@ class WriteBackCL(Component):
         )
 
         # -------------------------------------------------------------------
+        # Layer 1: bypass_query CalleeIfcCL (ADR 0033 §10 Primary path)
+        #
+        # Combinational CAM over state_completion_buf (pending-write
+        # buffer). ReadOperand queries this BEFORE reading PhysRegFile:
+        # if the producing instruction's completion is in the pending
+        # buffer (rf_write fired at N+1's @update_once, but PhysRegFile
+        # value only visible at N+2), the consumer at N+1 reads the
+        # bypassed value instead of the stale PhysRegFile value.
+        #
+        # Bypass rules:
+        #   - Skip invalid slots (no completion)
+        #   - Skip squashed completions (don't write PhysRegFile —
+        #     consumer reads OLD value restored by setRegSquash)
+        #   - Match by dest_phys_reg[d] for d < dest_count
+        #   - Return (hit=True, result_data[d].data) on first match
+        #   - Return (hit=False, 0) if no match
+        #
+        # The CAM is a standard O3 design pattern. It is NOT the
+        # PhysRegFile SRAM value-bypass (rejected in CONTEXT.md) —
+        # the CAM is a separate small structure at WriteBack, queried
+        # via a method call (not a combinational path through the
+        # regfile macro).
+        # -------------------------------------------------------------------
+        def _bypass_query_method(phys_reg_flat):
+            for slot in range(s.cfg_max_width):
+                bundle = s.state_completion_buf[slot]
+                if not bundle.valid:
+                    continue
+                if bundle.squashed:
+                    continue
+                for d in range(bundle.dest_count):
+                    if bundle.wbinfo.dest_phys_reg[d] == phys_reg_flat:
+                        return (True, bundle.result_data[d].data)
+            return (False, 0)
+
+        def _bypass_query_rdy():
+            # Permanently asserted — queryable any cycle.
+            return True
+
+        s.bypass_query = CalleeIfcCL(
+            method=_bypass_query_method, rdy=_bypass_query_rdy,
+        )
+        # ADR 0033 §10 Primary path: bypass_query_<cluster> — five CalleeIfcCL
+        # ports all routing to the same _bypass_query_method. Required
+        # because pymtl3 //= is 1-to-1: each ReadOperand cluster needs its
+        # own //= target. Mirrors PhysRegFile's read_reg_* fan-out pattern.
+        # Each ReadOperand cluster queries BEFORE reading PhysRegFile to
+        # resolve the 1-cycle value-bypass hazard (sb_setReg at N,
+        # rf_write visible at N+2).
+        for _cluster in ("int", "float", "branch", "vector", "mem"):
+            setattr(
+                s, f"bypass_query_{_cluster}",
+                CalleeIfcCL(
+                    method=_bypass_query_method, rdy=_bypass_query_rdy,
+                ),
+            )
+
+        # -------------------------------------------------------------------
         # @update_once: read state_completion_buf, process completions
         # -------------------------------------------------------------------
         @update_once
@@ -318,15 +383,19 @@ class WriteBackCL(Component):
                     # can clear it and decrement in-flight count.
                     pass
                 else:
-                    # Normal: setReg → rf_write → CSR/branch/fault/ROB
-                    # ADR 0033 §10: wakeup is now driven by FUPool/LSQ
-                    # fu_real_complete (fired at issue, not at WB).
+                    # Normal: rf_write → CSR/branch/fault/ROB
+                    # ADR 0033 §10 Primary path: sb_setReg is NO LONGER
+                    # fired by WriteBack. FU/LSQ fires sb_setReg directly
+                    # at cycle N (the completion cycle). WriteBack only
+                    # fires rf_write (PhysRegFile write, committed at N+1).
+                    # The 1-cycle value-bypass hazard (sb_setReg ready at
+                    # N, rf_write visible at N+2) is resolved by the
+                    # bypass_query CalleeIfcCL (see construct).
                     # R_FV02: use cfg_max_dest_regs (compile-time constant)
                     for d in range(s.cfg_max_dest_regs):
                         if d >= bundle.dest_count:
                             break
                         phys_reg = bundle.wbinfo.dest_phys_reg[d]
-                        s.sb_setReg(phys_reg)
                         cls = s._class_of_phys_reg(phys_reg)
                         if cls >= 0 and s.cfg_write_ports_per_class[cls] > 0:
                             if port_alloc[cls] < s.cfg_write_ports_per_class[cls]:

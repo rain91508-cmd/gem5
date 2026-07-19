@@ -31,13 +31,25 @@ class LQCoreCL(Component):
                   cfg_cache_block_size=64, cfg_sq_size=P.SQSize,
                   cfg_LSQDepCheckShift=0,  # GAP-R3-6: address shift for violation CAM
                   cfg_ResponseBufferDepth=1,  # GAP-R3-4: dcache resp FIFO depth
-                  cfg_FORWARDING_LATENCY=0):  # GAP-R3-7: 0=combinational, 1=registered
+                  cfg_FORWARDING_LATENCY=0,  # GAP-R3-7: 0=combinational, 1=registered
+                  cfg_ISS_LAT=P.ISS_LAT,  # ADR 0033 §12 Q15
+                  cfg_L1_HIT_LAT=P.L1_HIT_LAT,  # ADR 0033 §12 Q15
+                  cfg_L2_HIT_LAT=P.L2_HIT_LAT):  # ADR 0033 §12 Q15
         s.cfg_lq_size = cfg_lq_size
         s.cfg_max_threads = cfg_max_threads
         s.cfg_cache_block_size = cfg_cache_block_size
         s.cfg_sq_size = cfg_sq_size
         s.cfg_LSQDepCheckShift = cfg_LSQDepCheckShift  # GAP-R3-6
         s.cfg_ResponseBufferDepth = cfg_ResponseBufferDepth  # GAP-R3-4
+        # ADR 0033 §12 Q15: Speculative wakeup timing parameters.
+        # Invariant: L2_HIT_LAT >= L1_HIT_LAT (enforced at construct time).
+        s.cfg_ISS_LAT = cfg_ISS_LAT
+        s.cfg_L1_HIT_LAT = cfg_L1_HIT_LAT
+        s.cfg_L2_HIT_LAT = cfg_L2_HIT_LAT
+        assert cfg_L2_HIT_LAT >= cfg_L1_HIT_LAT, (
+            f"ADR 0033 §12 Q15 invariant violated: L2_HIT_LAT "
+            f"({cfg_L2_HIT_LAT}) must be >= L1_HIT_LAT ({cfg_L1_HIT_LAT})"
+        )
         # ADR 0022: bit-field tag encoding [is_sq:1][is_frag1:1][idx:N].
         # N = ceil(log2(max(LQSize, SQSize))) — 5 for size=32.
         s.cfg_tag_n = max(1, (max(cfg_lq_size, cfg_sq_size) - 1).bit_length())
@@ -159,6 +171,28 @@ class LQCoreCL(Component):
         s.state_lq_head = [0] * s.cfg_max_threads
         s.state_lq_tail = [0] * s.cfg_max_threads
         s.state_lq_count = [0] * s.cfg_max_threads
+
+        # -------------------------------------------------------------------
+        # ADR 0033 §12 Q15: L1 speculation shift register.
+        # Hardware-style latency pipeline that fires fu_early_complete at
+        # `T_issue + L1_HIT_LAT - ISS_LAT` (speculative, before L1 hit/miss
+        # known). Each slot holds a pending (cluster_id, iq_local_id) entry;
+        # empty slots are marked valid=False.
+        # Depth = L1_HIT_LAT - ISS_LAT. With default ISS_LAT=1, L1_HIT_LAT=1,
+        # depth = 0 — degenerate (early-ack fires same cycle as issue, no
+        # speculation benefit). Set L1_HIT_LAT >= 2 to enable speculation.
+        # Shift direction: [0] = pop-side (fires this cycle), [-1] = push-side.
+        # -------------------------------------------------------------------
+        s.cfg_l1_shift_depth = max(0, s.cfg_L1_HIT_LAT - s.cfg_ISS_LAT)
+        # cl_check: const_func
+        def _make_l1_shift_slot():
+            return {"valid": False, "cluster_id": 0, "iq_local_id": 0}
+        def _make_l1_shift_reg():
+            result = [None] * s.cfg_l1_shift_depth
+            for i in range(s.cfg_l1_shift_depth):
+                result[i] = _make_l1_shift_slot()
+            return result
+        s.state_l1_spec_shift_reg = _make_l1_shift_reg()
 
         # Sticky violation state (Spec §3.7, ADR 0003) — per-thread
         s.state_violation_valid = [False] * s.cfg_max_threads
@@ -292,6 +326,28 @@ class LQCoreCL(Component):
         # (those fire fu_real_complete directly on the parent's port, which
         # is //= wired to this CallerIfcCL via alias).
         s.fu_real_complete = CallerIfcCL()  # @export  (cluster_id, iq_local_id)
+        # ADR 0033 §10 Primary path: sb_setReg — fires (dest_phys_reg,) at
+        # every LDA completion site owned by LQCoreCL, in lockstep with
+        # fu_real_complete (cycle N). WriteBack fires rf_write at N+1 and
+        # uses bypass_query to resolve the 1-cycle value bypass hazard.
+        # Parent owns the translation-fault path fires (parent up_process);
+        # Q13 squashed LDA fast path SUPPRESSES sb_setReg (no dest write).
+        s.sb_setReg = CallerIfcCL()  # @export  (dest_phys_reg,)
+        # ADR 0033 §12 Speculative Wakeup: fu_early_complete — fires
+        # (cluster_id, iq_local_id) at L1 hit (when load data returns).
+        # Allows consumers to speculatively issue 1 cycle before the load
+        # data is written back. The 1-cycle value-bypass hazard is resolved
+        # by WriteBack's bypass_query CAM (ADR 0033 §10 Primary path).
+        # LSQ only — LSQ owns early-ack for LDA (FUPool owns for non-LDA).
+        # pymtl3 //= is 1-to-1, so IQ exposes a SECOND
+        # fu_early_complete_from_lsq CalleeIfcCL for LSQ (mirrors
+        # fu_real_complete_from_lsq pattern).
+        s.fu_early_complete = CallerIfcCL()  # @export  (cluster_id, iq_local_id)
+        # ADR 0033 §12 Speculative Wakeup: fu_nack — fires (cluster_id,
+        # iq_local_id) at L1 miss. Undoes the speculative wakeup: consumers
+        # must re-issue after the cache line is refilled. LSQ only — FUPool
+        # never fires NACK (fixed-latency FUs always complete successfully).
+        s.fu_nack = CallerIfcCL()  # @export  (cluster_id, iq_local_id)
         # GAP-4A: set_reservation CallerIfcCL — fires (addr, tid) when LR completes
         s.set_reservation = CallerIfcCL()  # @export (addr, tid)
         # ADR 0021 (C4): LL/SC reservation clear on snoop ReExec (Spec §3.7).
@@ -660,6 +716,11 @@ class LQCoreCL(Component):
                             s.fu_real_complete(
                                 entry["cluster_id"], entry["iq_local_id"]
                             )
+                            # ADR 0033 §10 Primary path: fire sb_setReg at N
+                            # (same cycle as fu_real_complete). WriteBack fires
+                            # rf_write at N+1; bypass_query resolves the 1-cycle
+                            # value bypass hazard.
+                            s.sb_setReg(entry["dest_phys_reg"])
                             # GAP-4A: LR completion sets reservation
                             if entry.get("is_lr"):
                                 s.set_reservation(entry["phys_addr"], entry["tid"])
@@ -697,6 +758,9 @@ class LQCoreCL(Component):
                             s.fu_real_complete(
                                 entry["cluster_id"], entry["iq_local_id"]
                             )
+                            # ADR 0033 §10 Primary path: fire sb_setReg at N
+                            # (same cycle as fu_real_complete). See header comment.
+                            s.sb_setReg(entry["dest_phys_reg"])
                             # GAP-4A: LR completion sets reservation
                             if entry.get("is_lr"):
                                 s.set_reservation(entry["phys_addr"], entry["tid"])
@@ -724,6 +788,9 @@ class LQCoreCL(Component):
                         s.fu_real_complete(
                             entry["cluster_id"], entry["iq_local_id"]
                         )
+                        # ADR 0033 §10 Primary path: fire sb_setReg at N
+                        # (same cycle as fu_real_complete). See header comment.
+                        s.sb_setReg(entry["dest_phys_reg"])
                         # GAP-4A: LR completion sets reservation
                         if entry.get("is_lr"):
                             s.set_reservation(entry["phys_addr"], entry["tid"])
@@ -1097,6 +1164,9 @@ class LQCoreCL(Component):
                     s.fu_real_complete(
                         entry["cluster_id"], entry["iq_local_id"]
                     )
+                    # ADR 0033 §10 Primary path: fire sb_setReg at N
+                    # (same cycle as fu_real_complete). See header comment.
+                    s.sb_setReg(entry["dest_phys_reg"])
                 elif fwd_partial:
                     # C1: Partial overlap from a younger store → stall internally
                     # (ADR 0020: LSQ-owns-re-execution).  Clear eff_addr_valid
@@ -1115,6 +1185,46 @@ class LQCoreCL(Component):
                     entry["fsm"] = "waiting_resp"
 
         s.up_once_load_translated = up_once_load_translated
+
+        # -------------------------------------------------------------------
+        # ADR 0033 §12 Q15: L1 speculation shift register — shift + pop + fire.
+        # Each cycle:
+        #   1. Check pop-side (slot[0]): if valid, fire fu_early_complete and
+        #      release (Fire-and-release semantics — slot releases immediately
+        #      when its entry pops; lifecycle tracking is owned by LQ entry
+        #      state).
+        #   2. Shift all entries down by one position: slot[i] = slot[i+1].
+        #      Clear push-side slot[-1] (it's now moved to slot[-2]).
+        # Depth = L1_HIT_LAT - ISS_LAT. With depth=0 (default ISS_LAT=1,
+        # L1_HIT_LAT=1), the block is a no-op — early-ack must be fired by
+        # the parent at T_issue (degenerate case, not handled here).
+        # -------------------------------------------------------------------
+        @update_once
+        def up_once_l1_shift():
+            if s.cfg_l1_shift_depth == 0:
+                return
+            # Step 1: Pop-side check + fire.
+            pop_slot = s.state_l1_spec_shift_reg[0]
+            if pop_slot["valid"]:
+                # ADR 0033 §12 Q15: fire fu_early_complete at
+                # T_issue + L1_HIT_LAT - ISS_LAT (speculative, before L1
+                # hit/miss known). IQ's acked_mask is idempotent — re-ack
+                # on natural completion is a no-op (same bit set twice).
+                s.fu_early_complete(
+                    pop_slot["cluster_id"], pop_slot["iq_local_id"]
+                )
+                # Fire-and-release: slot releases immediately on pop.
+                pop_slot["valid"] = False
+                pop_slot["cluster_id"] = 0
+                pop_slot["iq_local_id"] = 0
+            # Step 2: Shift entries down (slot[i] = slot[i+1]).
+            for i in range(s.cfg_l1_shift_depth - 1):
+                s.state_l1_spec_shift_reg[i] = s.state_l1_spec_shift_reg[i + 1]
+            # Step 3: Clear push-side slot (now occupied by shifted-out
+            # reference; replace with fresh empty slot for next push).
+            s.state_l1_spec_shift_reg[-1] = _make_l1_shift_slot()
+
+        s.up_once_l1_shift = up_once_l1_shift
 
         s.add_constraints(
             U(up_process) < U(up_once_load_translated),
@@ -1149,6 +1259,8 @@ class LQCoreCL(Component):
                 s.state_lq_head = [0] * s.cfg_max_threads
                 s.state_lq_tail = [0] * s.cfg_max_threads
                 s.state_lq_count = [0] * s.cfg_max_threads
+                # ADR 0033 §12 Q15: reset L1 speculation shift register.
+                s.state_l1_spec_shift_reg = _make_l1_shift_reg()
                 s.pending_insert = False
                 s.pending_insert_lq_idx = 0  # ADR 0024 D1
                 s.pending_insert_seqnum = 0

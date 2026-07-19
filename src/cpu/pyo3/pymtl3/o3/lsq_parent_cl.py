@@ -211,6 +211,27 @@ class LSQParentCL(Component):
         # this aliased port (works because alias makes s.fu_real_complete IS
         # s.lq_core.fu_real_complete — same Python object).
         s.fu_real_complete = s.lq_core.fu_real_complete
+        # ADR 0033 §10 Primary path: sb_setReg — LSQ owns sb_setReg for LDA
+        # dest reg writes, fired at cycle N (same cycle as fu_real_complete).
+        # C8 alias to sub-block: LQCoreCL fires at D-Cache response,
+        # split-merge, and forward-hit sites. Parent's up_process fires at
+        # translation-fault sites directly on this aliased port.
+        # Q13 squashed LDA fast path SUPPRESSES sb_setReg (no dest write).
+        s.sb_setReg = s.lq_core.sb_setReg
+        # ADR 0033 §12 Speculative Wakeup: fu_early_complete — fires at L1
+        # hit (when load data returns). C8 alias to sub-block: LQCoreCL fires
+        # at L1 hit sites. Parent fires at squashed LDA fast path (no-op —
+        # squashed LDA suppresses early-ack since consumers were NACKed at
+        # squash time per ADR 0033 §10 squashed-completion special case).
+        # pymtl3 //= is 1-to-1, so IQ exposes a SECOND
+        # fu_early_complete_from_lsq CalleeIfcCL for LSQ (mirrors
+        # fu_real_complete_from_lsq pattern).
+        s.fu_early_complete = s.lq_core.fu_early_complete
+        # ADR 0033 §12 Speculative Wakeup: fu_nack — fires at L1 miss.
+        # C8 alias to sub-block: LQCoreCL fires when L1 miss is detected.
+        # Undoes the speculative wakeup: consumers must re-issue after the
+        # cache line is refilled. LSQ only — FUPool never fires NACK.
+        s.fu_nack = s.lq_core.fu_nack
         # ADR 0028: fu_or_lsq_done_idx removed (IQ entry freed at issue time).
         # ADR 0025: ro_inst_executed removed (completion arrival IS the executed signal).
         s.squash_complete = CallerIfcCL(Type=int)  # @export (Spec §1.4, §3.8)
@@ -1241,6 +1262,12 @@ class LSQParentCL(Component):
                                     s.fu_real_complete(
                                         entry["cluster_id"], entry["iq_local_id"]
                                     )
+                                    # ADR 0033 §10 Primary path: fire sb_setReg
+                                    # at N (same cycle as fu_real_complete).
+                                    # A fault completion is non-squashed — the
+                                    # dest gets the fault result for dependent
+                                    # wakeup (WriteBack routes fault to ROB).
+                                    s.sb_setReg(entry["dest_phys_reg"])
                                 else:
                                     entry["eff_addr_valid"] = True
                                     entry["phys_addr"] = entry["split"]["frag0_paddr"]
@@ -1272,6 +1299,9 @@ class LSQParentCL(Component):
                                     s.fu_real_complete(
                                         entry["cluster_id"], entry["iq_local_id"]
                                     )
+                                    # ADR 0033 §10 Primary path: fire sb_setReg
+                                    # at N (same cycle as fu_real_complete).
+                                    s.sb_setReg(entry["dest_phys_reg"])
                                 else:
                                     entry["eff_addr_valid"] = True
                                     entry["phys_addr"] = paddr  # frag0_paddr
@@ -1295,6 +1325,9 @@ class LSQParentCL(Component):
                                 s.fu_real_complete(
                                     entry["cluster_id"], entry["iq_local_id"]
                                 )
+                                # ADR 0033 §10 Primary path: fire sb_setReg
+                                # at N (same cycle as fu_real_complete).
+                                s.sb_setReg(entry["dest_phys_reg"])
                             else:
                                 s.parent_lq_set_phys_addr(actual_idx, paddr)
                 s.pending_translate_result_processed = True

@@ -108,10 +108,14 @@ class IEWCL(Component):
         s.ic_squash_iq = CallerIfcCL(Type=None)
         s.ic_squash_lsq = CallerIfcCL(Type=None)
         s.ic_squash_wb = CallerIfcCL(Type=None)
+        # ADR 0033 §12 Q16: FUPool receives ic_squash for force-early-complete
+        # on squash (bypasses normal speculation timing, unblocks dependents).
+        s.ic_squash_fu_pool = CallerIfcCL(Type=None)
         s.ic_squash_dispatch //= s.dispatch.ic_squash
         s.ic_squash_iq //= s.iq.ic_squash
         s.ic_squash_lsq //= s.lsq.ic_squash
         s.ic_squash_wb //= s.write_back.ic_squash
+        s.ic_squash_fu_pool //= s.fu_pool.ic_squash
 
         # --- Internal wiring: Dispatch → IQ + LSQ (ADR 0033 batched) ---
         # DISPATCH-5-6-7: LSQ insert now via CallerIfcCL //= connection
@@ -161,6 +165,21 @@ class IEWCL(Component):
         s.ro_vector.rf_read //= s.phys_reg_file.read_reg_vector
         s.ro_mem.rf_read //= s.phys_reg_file.read_reg_mem
 
+        # --- ReadOperand → WriteBack: bypass_query (ADR 0033 §10 Primary) ---
+        # Each ReadOperand cluster queries WriteBack.bypass_query_<cluster>
+        # BEFORE reading PhysRegFile to resolve the 1-cycle value-bypass
+        # hazard (FU/LSQ sb_setReg at N → Scoreboard ready at N; consumer
+        # issues at N+1, reads PhysRegFile at N+1, but WriteBack's rf_write
+        # commits at N+1 and is visible only at N+2). pymtl3 //= is 1-to-1,
+        # so WriteBack exposes 5 CalleeIfcCL ports (bypass_query_<cluster>)
+        # all routing to the same _bypass_query_method — mirrors
+        # PhysRegFile's read_reg_* fan-out pattern.
+        s.ro_int.bypass_query //= s.write_back.bypass_query_int
+        s.ro_float.bypass_query //= s.write_back.bypass_query_float
+        s.ro_branch.bypass_query //= s.write_back.bypass_query_branch
+        s.ro_vector.bypass_query //= s.write_back.bypass_query_vector
+        s.ro_mem.bypass_query //= s.write_back.bypass_query_mem
+
         # --- WriteBack → PhysRegFile: rf_write (per-class per-port) ---
         # ADR 0010: PhysRegFile is a peer of WriteBack inside IEW. Wire each
         # WriteBack.rf_write[cls][w] CallerIfcCL to the matching PhysRegFile
@@ -181,13 +200,20 @@ class IEWCL(Component):
                     _wb_port //= _rf_port
 
         # --- ScoreboardCL (ADR 0010): peer of PhysRegFile ---
-        # IEW owns register-busy state. WriteBack is the only writer (via
-        # sb_setReg → wb_set_req, internal IEW wiring). Rename queries via
-        # 3 CalleeIfcCL bundle ports aliased to IEW's boundary (sb_unset,
-        # sb_set, sb_query). The prior wb_sb_setReg external CallerIfcCL
-        # is dropped — internal wiring replaces it.
+        # IEW owns register-busy state. Per ADR 0033 §10 Primary path,
+        # sb_setReg is fired by FU/LSQ directly at cycle N (not WriteBack
+        # at N+1). FUPool fires for non-LDA completions; LSQ fires for
+        # LDA completions (D-Cache resp, split-merge, forward-hit,
+        # translation fault). pymtl3 //= is 1-to-1, so Scoreboard exposes
+        # TWO CalleeIfcCL ports (wb_set_req + wb_set_req_from_lsq) both
+        # routing to the same internal _wb_set_req_method — mirrors IQ's
+        # fu_real_complete + fu_real_complete_from_lsq pattern.
+        # Rename queries via 3 CalleeIfcCL bundle ports aliased to IEW's
+        # boundary (sb_unset, sb_set, sb_query). The prior wb_sb_setReg
+        # external CallerIfcCL is dropped — internal wiring replaces it.
         # (Scoreboard component created earlier, sibling of IQ.)
-        s.write_back.sb_setReg //= s.scoreboard.wb_set_req
+        s.fu_pool.sb_setReg //= s.scoreboard.wb_set_req
+        s.lsq.sb_setReg //= s.scoreboard.wb_set_req_from_lsq
         s.sb_unset = s.scoreboard.unset_req
         s.sb_set = s.scoreboard.set_req
         s.sb_query = s.scoreboard.query_req
@@ -245,6 +271,30 @@ class IEWCL(Component):
         # route to the same internal _fu_real_complete_method.
         s.fu_pool.fu_real_complete //= s.iq.fu_real_complete
         s.lsq.fu_real_complete //= s.iq.fu_real_complete_from_lsq
+
+        # --- Internal wiring: FUPool/LSQ -> IQ (ADR 0033 §12: fu_early_complete) ---
+        # FUPool fires fu_early_complete(cluster_id, iq_local_id) for:
+        #   - Normal non-LDA completions (at completion cycle, speculative)
+        #   - SUPPRESSED for squashed (consumers NACKed at squash)
+        #   - SUPPRESSED for LDA (LSQ owns early-ack for LDA)
+        #   - SUPPRESSED for STA/STD (no dest reg, no consumers)
+        # LSQ fires fu_early_complete for LDA at L1 hit (when load data returns):
+        #   - D-Cache response (L1 hit)
+        #   - Forward hit (SQ forwarding hit, treated as L1 hit)
+        #   - Split merge (frag merge completes the load)
+        # pymtl3 //= is one-to-one, so IQ exposes two CalleeIfcCLs that
+        # route to the same internal _fu_early_complete_method (mirrors
+        # fu_real_complete + fu_real_complete_from_lsq pattern).
+        s.fu_pool.fu_early_complete //= s.iq.fu_early_complete
+        s.lsq.fu_early_complete //= s.iq.fu_early_complete_from_lsq
+
+        # --- Internal wiring: LSQ -> IQ (ADR 0033 §12: fu_nack) ---
+        # LSQ fires fu_nack(cluster_id, iq_local_id) for LDA at L1 miss:
+        #   - D-Cache response indicates miss (needs cache refill)
+        #   - Consumer must re-issue after the cache line is refilled
+        # LSQ ONLY — FUPool never fires NACK (fixed-latency FUs always
+        # complete successfully). IQ exposes a single CalleeIfcCL.
+        s.lsq.fu_nack //= s.iq.fu_nack
 
         # --- Internal wiring: LSQ → WriteBack ---
         s.lsq.lsq_execute_resp //= s.write_back.lsq_execute_resp
@@ -409,6 +459,11 @@ class IEWCL(Component):
                     # LSQ expects (squashed_num, tid) — same convention as IQ
                     s.ic_squash_lsq(seqnum, tid)
                     s.ic_squash_wb(tid, seqnum)
+                    # ADR 0033 §12 Q16: FUPool force-early-complete on squash.
+                    # FUPool iterates in-flight bundles matching (tid, seqnum)
+                    # and fires fu_early_complete immediately (bypasses normal
+                    # speculation timing, unblocks dependents for faster IQ drain).
+                    s.ic_squash_fu_pool(tid, seqnum)
                     s.pending_ic_squash_seqnum[tid] = 0
 
         s.up_control = up_control
@@ -419,6 +474,9 @@ class IEWCL(Component):
             M(s.backward_ctrl_in.rdy) < U(up_control),
             M(s.write_back.ic_squash) < U(up_control),
             M(s.write_back.ic_squash.rdy) < U(up_control),
+            # ADR 0033 §12 Q16: fu_pool.ic_squash called by up_control.
+            M(s.fu_pool.ic_squash) < U(up_control),
+            M(s.fu_pool.ic_squash.rdy) < U(up_control),
         )
 
         # ================================================================

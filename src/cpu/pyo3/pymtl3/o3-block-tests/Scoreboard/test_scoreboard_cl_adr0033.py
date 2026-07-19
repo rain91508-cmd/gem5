@@ -2,13 +2,17 @@
 
 ADR 0033 §2, §11: Scoreboard extends each entry to {ready, producer_id}.
 - setProducer(flat_index, producer_global_id) — CalleeIfcCL, buffered (Dispatch → Scoreboard)
-- getProducer(flat_index) -> int                — combinational query (Dispatch → Scoreboard)
+- getProducer(flat_index) -> (ready, producer_id) — combinational query (Dispatch → Scoreboard)
 
 Write path (ADR 0033 §2):
 - Rename (unsetReg): marks ready=False; does NOT set producer_id
 - Dispatch (setProducer): writes producer_id via pending buffer
 - WriteBack (setReg): marks ready=True; clears producer_id
 
+getProducer returns (ready, producer_id) tuple (2026-07-19 grill resolution).
+The `ready` bit is the guard for `producer_id` validity — when ready=True,
+producer_id is stale and MUST NOT be used; when ready=False, producer_id is
+meaningful (0..63, all valid; no sentinel collision with global_id=0).
 getProducer bypass: same-cycle setProducer visibility (reads pending_set_producer),
 mirroring getReg's pending_unset bypass pattern.
 """
@@ -107,22 +111,37 @@ class TestSetProducer:
 # ---------------------------------------------------------------------------
 
 class TestGetProducer:
-    """ADR 0033 §11: getProducer(flat_index) -> int is a combinational query.
-    Reads state_producer_id + pending_set_producer bypass (same-cycle visibility).
+    """ADR 0033 §11: getProducer(flat_index) -> (ready, producer_id) is a
+    combinational query. Reads state_producer_id + pending_set_producer bypass
+    (same-cycle visibility). The `ready` bit guards producer_id validity —
+    when ready=True, producer_id is stale (no producer to wait for).
     """
 
-    def test_get_producer_returns_zero_after_reset(self):
-        """getProducer returns 0 for all regs after reset."""
+    def test_get_producer_returns_ready_after_reset(self):
+        """getProducer returns (ready=True, _) for all regs after reset.
+
+        After reset all phys regs are ready; producer_id is irrelevant (0
+        by init, but masked by ready=True).
+        """
         dut = make_scoreboard()
         for e in range(0, dut.cfg_num_phys_regs, 37):  # sample every 37th
-            assert dut.get_producer(e) == 0
+            ready, pid = dut.get_producer(e)
+            assert ready is True or ready == 1, \
+                f"get_producer({e}) ready bit must be True/1 after reset, got {ready!r}"
 
-    def test_get_producer_returns_committed_value(self):
-        """After setProducer + tick, getProducer returns the committed value."""
+    def test_get_producer_returns_committed_value_when_not_ready(self):
+        """After setProducer + tick, getProducer returns (ready=False, pid)."""
         dut = make_scoreboard()
+        # Mark reg 10 as not-ready via unsetReg (Rename path)
+        dut.unsetReg_0_0(_mk_phys(10))
+        dut.sim_tick()
+        # Now set producer_id=7 (Dispatch path)
         dut.set_producer(10, 7)
         dut.sim_tick()
-        assert dut.get_producer(10) == 7
+        ready, pid = dut.get_producer(10)
+        assert ready is False or ready == 0, \
+            f"ready must be False/0 after unset+setProducer, got {ready!r}"
+        assert pid == 7
 
     def test_get_producer_same_cycle_bypass(self):
         """getProducer sees pending_set_producer in the SAME cycle (bypass).
@@ -131,22 +150,63 @@ class TestGetProducer:
         Without bypass, Dispatch couldn't resolve intra-batch producers.
         """
         dut = make_scoreboard()
+        # Mark reg 10 as not-ready first so producer_id is meaningful
+        dut.unsetReg_0_0(_mk_phys(10))
+        dut.sim_tick()
         # Cycle N: setProducer(10, 7) — pending, not yet committed
         dut.set_producer(10, 7)
-        # Same cycle: getProducer should see 7 via pending bypass
-        assert dut.get_producer(10) == 7, \
-            "getProducer must bypass pending_set_producer (same-cycle visibility)"
+        # Same cycle: getProducer should see (not-ready, 7) via pending bypass
+        ready, pid = dut.get_producer(10)
+        assert ready is False or ready == 0, "ready must be False/0 (unset+pending setProducer)"
+        assert pid == 7, \
+            f"getProducer must bypass pending_set_producer (same-cycle visibility), got pid={pid}"
 
     def test_get_producer_bypass_overrides_stale_state(self):
         """Same-cycle setProducer bypass overrides stale state_producer_id."""
         dut = make_scoreboard()
+        # Mark reg 10 as not-ready
+        dut.unsetReg_0_0(_mk_phys(10))
+        dut.sim_tick()
         # Commit producer_id=5
         dut.set_producer(10, 5)
         dut.sim_tick()
         assert dut.state_producer_id[10] == 5
         # Same cycle: setProducer(10, 99) — pending overrides committed
         dut.set_producer(10, 99)
-        assert dut.get_producer(10) == 99
+        ready, pid = dut.get_producer(10)
+        assert pid == 99
+        assert ready is False or ready == 0
+
+    # -------------------------------------------------------------------
+    # ADR 0033 §2 sentinel rationale (2026-07-19 grill resolution):
+    # global IQ ID 0 IS a valid producer (Int cluster, local_idx=0, base=0).
+    # The `ready` bit eliminates the previous `producer_gid == 0` sentinel.
+    # -------------------------------------------------------------------
+
+    def test_get_producer_global_id_zero_is_valid_when_not_ready(self):
+        """RED→GREEN: producer_id=0 (IntIQ slot 0) is valid when ready=False.
+
+        Bug scenario before fix: Dispatch's `if producer_gid == 0: continue`
+        treated global_id=0 as 'no producer', so IntIQ slot 0's consumers
+        never got iq_set_dependency → never decremented pending_src_count →
+        issued immediately reading stale PhysRegFile value.
+
+        After fix: Dispatch uses `ready` as the guard; producer_id=0 is a
+        real producer (IntIQ slot 0). The consumer's pending_src_count gets
+        the iq_set_dependency increment.
+        """
+        dut = make_scoreboard()
+        # Mark reg 10 as not-ready
+        dut.unsetReg_0_0(_mk_phys(10))
+        dut.sim_tick()
+        # Set producer_id=0 (a valid producer — IntIQ slot 0)
+        dut.set_producer(10, 0)
+        dut.sim_tick()
+        # getProducer must return (not-ready, 0) — NOT (ready, 0)
+        ready, pid = dut.get_producer(10)
+        assert ready is False or ready == 0, \
+            f"ready must be False/0 (reg is unset); producer_id=0 is a valid producer. got ready={ready!r}"
+        assert pid == 0, f"producer_id must be 0 (IntIQ slot 0), got {pid}"
 
 
 # ---------------------------------------------------------------------------

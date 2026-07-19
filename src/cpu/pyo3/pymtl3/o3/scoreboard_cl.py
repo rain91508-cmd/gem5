@@ -570,6 +570,17 @@ class ScoreboardCL(Component):
         s.wb_set_req = CalleeIfcCL(
             method=_wb_set_req_method, rdy=_wb_set_req_rdy,
         )
+        # ADR 0033 §10 Primary path: wb_set_req_from_lsq — second CalleeIfcCL
+        # port routing to the same internal _wb_set_req_method. Required
+        # because pymtl3 //= is 1-to-1: FUPool.sb_setReg → wb_set_req and
+        # LSQ.sb_setReg → wb_set_req_from_lsq (mirrors IQ's
+        # fu_real_complete + fu_real_complete_from_lsq pattern). The LSQ
+        # fires sb_setReg for LDA completions at cycle N (D-Cache response,
+        # split-merge, forward-hit, translation-fault sites); FUPool fires
+        # sb_setReg for non-LDA completions at cycle N (FU completion).
+        s.wb_set_req_from_lsq = CalleeIfcCL(
+            method=_wb_set_req_method, rdy=_wb_set_req_rdy,
+        )
 
         # --- Constraints for bundle ports (mirror per-slot constraints) ---
         # M(unset_req) < M(getReg_*) — intra-group RAW bypass visibility
@@ -627,9 +638,18 @@ class ScoreboardCL(Component):
         #   Buffers to pending_set_producer (Layer 1); @update_ff commits to
         #   state_producer_id (Layer 5). Buffered — visible next cycle.
         #
-        # get_producer(flat_index) -> int — combinational query.
-        #   Reads state_producer_id with same-cycle pending_set_producer bypass
-        #   (mirrors getReg's pending_unset bypass pattern, Spec §3.4, §4.4).
+        # get_producer(flat_index) -> (ready, producer_id) — combinational query.
+        #   Returns the (ready, producer_id) tuple (2026-07-19 grill resolution).
+        #   The `ready` bit is the SAME combinational value returned by query_req
+        #   (state | sq_bypass) & ~unset_bypass — so a same-cycle setReg/unsetReg
+        #   is reflected. The `producer_id` reads state_producer_id with
+        #   same-cycle pending_set_producer bypass (mirrors getReg's pending_unset
+        #   bypass pattern, Spec §3.4, §4.4).
+        #
+        #   Sentinel rationale: global IQ ID 0 IS a valid producer (Int
+        #   cluster, local_idx=0, base=0). Using `ready` as the guard eliminates
+        #   the previous `producer_gid == 0` sentinel collision — Dispatch
+        #   checks `if ready: continue` instead of `if producer_gid == 0`.
         #
         # Constraint: M(set_producer) < M(get_producer) — ensures bypass
         # source is written before get_producer reads it.
@@ -665,8 +685,32 @@ class ScoreboardCL(Component):
             for j in range(s.cfg_pending_set_producer_size - 1, -1, -1):
                 slot = s.pending_set_producer[j]
                 if slot.valid and slot.flat_index == flat_index:
-                    return slot.producer_global_id
-            return s.state_producer_id[flat_index]
+                    pid = slot.producer_global_id
+                    break
+            else:
+                pid = s.state_producer_id[flat_index]
+            # Compute ready bit (same logic as query_req/getReg):
+            #   ready = (state_reg_scoreboard[flat] | sq_bypass) & ~unset_bypass
+            # When ready=True, producer_id is stale (no producer); when
+            # ready=False, producer_id is meaningful (0..63, all valid).
+            sq_bypass = 0
+            for j in range(s.cfg_pending_sq_set_size):
+                if (
+                    s.pending_sq_set[j].valid
+                    and s.pending_sq_set[j].phys_reg.flat_index == flat_index
+                ):
+                    sq_bypass = 1
+                    break
+            unset_bypass = 0
+            for j in range(s.cfg_pending_unset_size):
+                if (
+                    s.pending_unset[j].valid
+                    and s.pending_unset[j].phys_reg.flat_index == flat_index
+                ):
+                    unset_bypass = 1
+                    break
+            ready = (s.state_reg_scoreboard[flat_index] | sq_bypass) & ~unset_bypass
+            return (ready, pid)
 
         def _get_producer_rdy():
             # Permanently asserted — Scoreboard is always queryable.

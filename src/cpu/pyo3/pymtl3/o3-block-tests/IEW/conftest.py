@@ -71,14 +71,13 @@ def make_iew(**kwargs):
     for cls_ports in dut.write_back.rf_write:
         for port in cls_ports:
             port.method = lambda *a, **kw: None
-    # ADR 0010: Scoreboard now lives inside IEW (s.write_back.sb_setReg //=
-    # s.scoreboard.wb_set_req). Mock the CallerIfcCL side to no-op so tests
-    # don't need real PhysRegId objects in WBInfo.dest_phys_reg — the IEW
-    # tests are testing the IEW pipeline, not the scoreboard (which has its
-    # own 33 standalone tests). The spy in _capture_wb_outputs wraps this
-    # mock to capture calls.
-    dut.write_back.sb_setReg.method = lambda *a, **kw: None
-    dut.write_back.sb_setReg.rdy = lambda: True
+    # ADR 0033 §10 Primary path: sb_setReg is now owned by FU/LSQ (fired
+    # at cycle N, not WriteBack at N+1). WriteBack.sb_setReg CallerIfcCL
+    # is REMOVED. FUPool.sb_setReg //= s.scoreboard.wb_set_req and
+    # LSQ.sb_setReg //= s.scoreboard.wb_set_req_from_lsq are internal //=
+    # wiring. DO NOT mock these — let //= propagate to Scoreboard so
+    # tests that check Scoreboard state work correctly. The spy in
+    # _capture_wb_outputs wraps the //= connected method to capture calls.
     dut.wb_rob_update.method = lambda *a, **kw: None
     # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL was REMOVED from
     # WriteBackCL - IEWCL intercepts mispredicts via the G5

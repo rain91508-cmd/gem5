@@ -37,12 +37,8 @@ from .params import O3Params as P
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 
 
-# ADR 0033 §1: cluster bases (Int=0, Mem=24, Branch=36, Float=44, Vector=56)
-_CLUSTER_BASE_INT = 0
-_CLUSTER_BASE_MEM = 24
-_CLUSTER_BASE_BRANCH = 36
-_CLUSTER_BASE_FLOAT = 44
-_CLUSTER_BASE_VECTOR = 56
+# ADR 0033 §1: cluster bases are sourced from O3Params.Cluster_Base_*
+# (single source of truth, shared with dispatch_cl.py).
 
 
 class IQCL(Component):
@@ -71,31 +67,31 @@ class IQCL(Component):
             cfg_iq_size=cfg_iq_size_int,
             cfg_max_threads=cfg_max_threads,
             cfg_issue_width=P.IssueWidth_Int,
-            cfg_cluster_base=_CLUSTER_BASE_INT,
+            cfg_cluster_base=P.Cluster_Base_Int,
         )
         s.float_iq = FloatIQCL(
             cfg_iq_size=cfg_iq_size_float,
             cfg_max_threads=cfg_max_threads,
             cfg_issue_width=P.IssueWidth_Float,
-            cfg_cluster_base=_CLUSTER_BASE_FLOAT,
+            cfg_cluster_base=P.Cluster_Base_Float,
         )
         s.branch_iq = BranchIQCL(
             cfg_iq_size=cfg_iq_size_branch,
             cfg_max_threads=cfg_max_threads,
             cfg_issue_width=P.IssueWidth_Branch,
-            cfg_cluster_base=_CLUSTER_BASE_BRANCH,
+            cfg_cluster_base=P.Cluster_Base_Branch,
         )
         s.vector_iq = VectorIQCL(
             cfg_iq_size=cfg_iq_size_vector,
             cfg_max_threads=cfg_max_threads,
             cfg_issue_width=P.IssueWidth_Vector,
-            cfg_cluster_base=_CLUSTER_BASE_VECTOR,
+            cfg_cluster_base=P.Cluster_Base_Vector,
         )
         s.mem_iq = MemIQCL(  # cl_check: allow=R30
             cfg_iq_size=cfg_iq_size_mem,
             cfg_max_threads=cfg_max_threads,
             cfg_issue_width=P.IssueWidth_Mem,
-            cfg_cluster_base=_CLUSTER_BASE_MEM,
+            cfg_cluster_base=P.Cluster_Base_Mem,
         )
 
         # -------------------------------------------------------------------
@@ -125,16 +121,16 @@ class IQCL(Component):
               Float  44..55  (base 44)
               Vector 56..63  (base 56)
             """
-            if _CLUSTER_BASE_INT <= global_id < _CLUSTER_BASE_MEM:
-                return s.int_iq, global_id - _CLUSTER_BASE_INT
-            elif _CLUSTER_BASE_MEM <= global_id < _CLUSTER_BASE_BRANCH:
-                return s.mem_iq, global_id - _CLUSTER_BASE_MEM
-            elif _CLUSTER_BASE_BRANCH <= global_id < _CLUSTER_BASE_FLOAT:
-                return s.branch_iq, global_id - _CLUSTER_BASE_BRANCH
-            elif _CLUSTER_BASE_FLOAT <= global_id < _CLUSTER_BASE_VECTOR:
-                return s.float_iq, global_id - _CLUSTER_BASE_FLOAT
-            elif _CLUSTER_BASE_VECTOR <= global_id < 64:
-                return s.vector_iq, global_id - _CLUSTER_BASE_VECTOR
+            if P.Cluster_Base_Int <= global_id < P.Cluster_Base_Mem:
+                return s.int_iq, global_id - P.Cluster_Base_Int
+            elif P.Cluster_Base_Mem <= global_id < P.Cluster_Base_Branch:
+                return s.mem_iq, global_id - P.Cluster_Base_Mem
+            elif P.Cluster_Base_Branch <= global_id < P.Cluster_Base_Float:
+                return s.branch_iq, global_id - P.Cluster_Base_Branch
+            elif P.Cluster_Base_Float <= global_id < P.Cluster_Base_Vector:
+                return s.float_iq, global_id - P.Cluster_Base_Float
+            elif P.Cluster_Base_Vector <= global_id < 64:
+                return s.vector_iq, global_id - P.Cluster_Base_Vector
             else:
                 return None, -1  # out of range
 
@@ -220,6 +216,14 @@ class IQCL(Component):
         # Layer 1: fu_early_complete CalleeIfcCL (ADR 0033 §12)
         # Signature: fu_early_complete(cluster_id, iq_local_id) -> None
         # Routes to producing cluster's fu_early_complete(iq_local_id).
+        #
+        # ADR 0033 §12 (mirrors §9 Q12/Q13 fu_real_complete split): TWO
+        # CalleeIfcCLs are exposed because pymtl3 //= is one-to-one and
+        # BOTH FUPool AND LSQ must call this:
+        #   - s.fu_early_complete          ← wired to FUPool (non-LDA uops)
+        #   - s.fu_early_complete_from_lsq ← wired to LSQ (LDA uops only)
+        # Both route to the same internal _fu_early_complete_method; the
+        # split is purely a wiring convenience for the one-to-one //= limit.
         # -------------------------------------------------------------------
         def _fu_early_complete_method(cluster_id, iq_local_id):
             target_iq = _get_cluster_iq(cluster_id)
@@ -229,6 +233,11 @@ class IQCL(Component):
             return True
 
         s.fu_early_complete = CalleeIfcCL(
+            method=_fu_early_complete_method, rdy=_fu_early_complete_rdy,
+        )
+        # ADR 0033 §12: second CalleeIfcCL for LSQ-owned LDA early-ack.
+        # Same routing logic as above; the split is for //= one-to-one wiring.
+        s.fu_early_complete_from_lsq = CalleeIfcCL(
             method=_fu_early_complete_method, rdy=_fu_early_complete_rdy,
         )
 

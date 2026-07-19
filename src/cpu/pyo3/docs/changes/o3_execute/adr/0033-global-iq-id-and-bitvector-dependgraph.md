@@ -51,6 +51,19 @@ The centralized ScoreboardCL currently tracks per-register readiness as a boolea
 - `ready=True`: register value is available; no producer needed
 - `ready=False`: register is busy; `producer_id` identifies which global IQ entry will produce the value
 
+**Read path (Dispatch → Scoreboard):**
+
+```
+get_producer(flat_index) -> (ready: bool, producer_id: int)   # CalleeIfcCL, combinational
+```
+
+Returns the `(ready, producer_id)` tuple. The `ready` bit is computed combinationally from `state_reg_scoreboard[flat]` with the same `sq_bypass`/`unset_bypass`/`pending_wb_set`/`pending_set_producer` bypass logic used by `query_req` (so a same-cycle `set_producer`/`setReg` is visible). Dispatch uses `ready` as the **guard** for `producer_id`:
+
+- `ready=True` → skip `iq_set_dependency` (register is ready, no producer to wait for; the value is in PhysRegFile or will be bypassed via §10's `bypass_query`)
+- `ready=False` → `producer_id` is meaningful (0..63, all valid; no sentinel collision — see "Sentinel rationale" below)
+
+**Sentinel rationale (2026-07-19 grill session):** Global IQ ID 0 IS a valid producer (Int cluster, local_idx=0, base=0). Treating `producer_id == 0` as a "no producer" sentinel (the original code's approach in `dispatch_cl.py:684`) collides with this valid producer. Using `ready` as the guard eliminates the collision: any `producer_id` value 0..63 is valid when `ready=False`. The `state_producer_id` array is still initialized to 0 (cheap default), but Dispatch never consults `producer_id` when `ready=True`, so the initial 0 is never read as a "valid producer with global_id=0" — by the time Dispatch reads it, either `set_producer` has overwritten it with the actual producer's global_id (or 0 if the producer genuinely is IntIQ slot 0), or `ready=True` masks the stale value.
+
 **Write path:**
 
 - **Rename** (unsetReg): marks `ready=False`; does NOT set `producer_id`
@@ -190,11 +203,11 @@ Under pyisa ADR 0002's lazy squash, squashed instructions still issue from the I
 
 **Wakeup broadcast is NOT suppressed.** The squashed producer's `consumer_mask & ~acked_mask` is still broadcast (dependents still need their decrement). Squashed consumers (also squashed by the same squash event — squash is all-younger-in-thread) decrement their counters, eventually issue as NOPs, fire their own `fu_real_complete` immediately, and propagate the wakeup chain. This is critical for IQ capacity recovery under heavy squash: the chain of squashed producers + consumers drains through the IQ in `issue_rate` cycles per layer, not `issue_rate × op_latency`.
 
-**WriteBack still receives `wb_rob_update`** (with `squashed=True` set on the bundle) for ROB state transition. WriteBack's `rf_write`, `wb_fault`, `wb_csr_write` are all skipped for squashed instructions (no value to write, no fault to forward — squashed instructions don't actually execute). The `bypass_query` CAM is not populated for squashed completions (no value to bypass).
+**WriteBack does NOT fire `wb_rob_update` for squashed completions.** Investigation (2026-07-19 grill session) confirmed the ROB learns squash from its own `rob_squash` walk (`rob_cl.py:1069-1070` sets `is_squashed=True` AND `can_commit=True` for entries younger than the squash seqnum), NOT from WriteBack. The ROB's WB-update consumer (`rob_cl.py:1102`) already guards with `if not entry.is_squashed:` — `wb_rob_update` is silently dropped for entries already marked squashed. The `WBToROBUpdate` bundle (`wb_rob_ifc.py`) carries no `wb_rob_update_squashed` field per-slot. WriteBack's correct behavior for squashed completions is to mark the WB slot processed (so `@update_ff` can clear it and decrement the in-flight count) and skip everything else: `rf_write`, `sb_setReg`, `wb_fault`, `wb_csr_write`, AND `wb_rob_update` are all skipped. WriteBack's `bypass_query` CAM is not populated for squashed completions (no value to bypass).
 
 **NACKed + squashed interaction:** A consumer C that was NACKed (counter > 0, pinned in IQ, see §14) and then squashed stays pinned until the producer re-acks or real-completes. When C's counter reaches 0 again, C is selected for issue, marked `issued=True`, and since squashed, fires `fu_real_complete` immediately (skipping op_latency) — `sb_setReg` suppressed, wakeup-broadcast fired. The Q12 fast-deallocation path applies to NACKed + squashed consumers just as it does to non-NACKed squashed consumers.
 
-**LDA-specific squashed path (Q13):** The Q12 fast path is owned by FUPool for non-mem instructions. For squashed LDAs (load-address uops), the fast path is owned by the **LSQ** instead — because per §9 "Memory-Op Entry Lifecycle" the LSQ owns `fu_real_complete` for all LDAs (squashed or not). The flow: FUPool receives the squashed LDA's `IQIssueReq`, skips `compute()` (no eff_addr calculation), but STILL calls `fu_complete_lsq_load(squashed=True)` to hand off to the LSQ (per LSQ spec §3.11 — `execute_load` accepts a `squashed` flag). The LSQ receives the call, sets `squashed=True` on the LQ entry, skips D-Cache/DTLB access, skips `execute_resp`'s PhysRegFile writeback path (no value to write), and fires `fu_real_complete` **immediately** (same cycle as `execute_load` receipt, parallel to FUPool's fast path for non-mem squashed). `sb_setReg` is SUPPRESSED (squashed → no dest phys reg write). `wb_rob_update(squashed=True)` is still sent for ROB state transition. Net: squashed LDA's IQ entry deallocates 1 cycle after issue (LSQ processing latency), vs. 0 cycles for non-mem squashed (FUPool fast path). This 1-cycle cost is unavoidable because LDA's `fu_real_complete` ownership is at the LSQ (per §9 Memory-Op Entry Lifecycle); the alternative (FUPool fires `fu_real_complete` for squashed LDAs, bypassing the LSQ) would break the "LSQ owns LDA deallocate" invariant.
+**LDA-specific squashed path (Q13):** The Q12 fast path is owned by FUPool for non-mem instructions. For squashed LDAs (load-address uops), the fast path is owned by the **LSQ** instead — because per §9 "Memory-Op Entry Lifecycle" the LSQ owns `fu_real_complete` for all LDAs (squashed or not). The flow: FUPool receives the squashed LDA's `IQIssueReq`, skips `compute()` (no eff_addr calculation), but STILL calls `fu_complete_lsq_load(squashed=True)` to hand off to the LSQ (per LSQ spec §3.11 — `execute_load` accepts a `squashed` flag). The LSQ receives the call, sets `squashed=True` on the LQ entry, skips D-Cache/DTLB access, skips `execute_resp`'s PhysRegFile writeback path (no value to write), and fires `fu_real_complete` **immediately** (same cycle as `execute_load` receipt, parallel to FUPool's fast path for non-mem squashed). `sb_setReg` is SUPPRESSED (squashed → no dest phys reg write). `wb_rob_update` is NOT sent (ROB learns squash from its own `rob_squash` walk — see §9 squashed-completion note). Net: squashed LDA's IQ entry deallocates 1 cycle after issue (LSQ processing latency), vs. 0 cycles for non-mem squashed (FUPool fast path). This 1-cycle cost is unavoidable because LDA's `fu_real_complete` ownership is at the LSQ (per §9 Memory-Op Entry Lifecycle); the alternative (FUPool fires `fu_real_complete` for squashed LDAs, bypassing the LSQ) would break the "LSQ owns LDA deallocate" invariant.
 
 ### 10. WriteBack Interface (Architecture B: completion signal, IQ owns the read)
 
@@ -224,7 +237,7 @@ Both fire at cycle N (the cycle FU/LSQ completes). WriteBack does NOT fire `wb_c
 - Fault forwarding (`wb_fault`).
 - CSR write (`wb_csr_write`).
 
-**Squashed completion special case (Q12 + Q13):** For squashed instructions, FUPool skips `compute()` and fires `fu_real_complete` at issue (cycle `issue`, not `issue + op_latency`) — see §9 "Squashed Instruction Completion." `sb_setReg` is SUPPRESSED for squashed completions (squashed instructions don't write their dest phys reg; the OLD phys reg was already restored by `setRegSquash` from the Scoreboard's squash path at squash time). FUPool must check the `squashed` flag on the `IQIssueReq` and gate `sb_setReg` on `not squashed`. WriteBack still receives `wb_rob_update` (with `squashed=True` set on the bundle) for ROB state transition; `rf_write`, `wb_fault`, `wb_csr_write` are all skipped. **LDA exception (Q13):** For squashed LDAs, the fast path is owned by the **LSQ**, not the FUPool (because per §9 Memory-Op Entry Lifecycle the LSQ owns `fu_real_complete` for all LDAs). FUPool still calls `fu_complete_lsq_load(squashed=True)` to hand off to the LSQ; the LSQ fires `fu_real_complete` immediately on receipt (same cycle), suppressing `sb_setReg` and `execute_resp`'s PhysRegFile path. See §9 "LDA-specific squashed path."
+**Squashed completion special case (Q12 + Q13):** For squashed instructions, FUPool skips `compute()` and fires `fu_real_complete` at issue (cycle `issue`, not `issue + op_latency`) — see §9 "Squashed Instruction Completion." `sb_setReg` is SUPPRESSED for squashed completions (squashed instructions don't write their dest phys reg; the OLD phys reg was already restored by `setRegSquash` from the Scoreboard's squash path at squash time). FUPool must check the `squashed` flag on the `IQIssueReq` and gate `sb_setReg` on `not squashed`. WriteBack does NOT fire `wb_rob_update` for squashed completions (ROB learns squash from its own `rob_squash` walk — see §9 squashed-completion note); `rf_write`, `wb_fault`, `wb_csr_write` are all skipped. **LDA exception (Q13):** For squashed LDAs, the fast path is owned by the **LSQ**, not the FUPool (because per §9 Memory-Op Entry Lifecycle the LSQ owns `fu_real_complete` for all LDAs). FUPool still calls `fu_complete_lsq_load(squashed=True)` to hand off to the LSQ; the LSQ fires `fu_real_complete` immediately on receipt (same cycle), suppressing `sb_setReg` and `execute_resp`'s PhysRegFile path. See §9 "LDA-specific squashed path."
 
 **Value-bypass hazard + resolution:** FU/LSQ fires `sb_setReg` at cycle N, so the Scoreboard ready bit is visible at N. The consumer issues at N+1 and reads the PhysRegFile at N+1. But WriteBack's `rf_write` (PhysRegFile write) fires at N+1 and is visible only at N+2. Without a bypass, the consumer at N+1 reads STALE PhysRegFile data. This is resolved by a **WriteBack→ReadOperand value-bypass path**: WriteBack exposes a bypass query interface (CAM by phys reg flat index over its `state_completion_buf` — the pending-write buffer); ReadOperand queries this interface before reading the PhysRegFile. If the producing instruction's completion is in WriteBack's pending buffer (processed at N+1, value available), ReadOperand uses the bypassed value. This is the standard hardware design pattern for O3 cores (pending-write bypass buffer at WriteBack, queried by ReadOperand). It is NOT the same as the "PhysRegFile SRAM value-bypass" rejected in CONTEXT.md — the bypass buffer is a small CAM at WriteBack, not a combinational path through the PhysRegFile SRAM macro. This bypass path is a prerequisite for ADR 0033's FU/LSQ-owned `sb_setReg` timing; if it is not implemented, `sb_setReg` must be delayed to N+1 (fired by WriteBack alongside `rf_write`, synchronized) — see "Alternatives" below.
 
@@ -355,6 +368,58 @@ state_entries[local_idx].last_ack_mask: int # 64-bit; snapshot of the mask used 
 - For L2 load: same pattern with `L2_LAT` instead of `L1_LAT`
 - For fixed-latency FUs (Q14): early-ack fires at `issue + op_latency - ISS_LAT`. No NACK possible (result is always correct). For `op_latency=1` ALU and `ISS_LAT=1`: early-ack at `issue`, real-complete at `issue + 1` — consumer decrements at `issue + 1` (buffered), issues at `issue + 1`, reaches ReadOperand at `issue + 1 + ISS_LAT = issue + 2`. Real-complete at `issue + 1` is before consumer's ReadOperand at `issue + 2` — no value-bypass hazard from the early-ack itself (the hazard is resolved by the WriteBack→ReadOperand bypass_query per §10, independent of early-ack timing).
 
+#### Two-stage speculation (L1 + L2) with shift register (Q15)
+
+Loads perform **two sequential speculation stages**:
+
+1. **L1 speculation** — early-ack fires at `issue + L1_LAT - ISS_LAT` (before L1 hit/miss known). NACK fires if VA probe returns L1 miss.
+2. **L2 speculation** — only entered after L1 NACK. The L2 PA read is issued at `T_tlb` (when TLB returns PA). Early-ack fires at `T_tlb + L2_LAT - ISS_LAT` (before L2 hit/miss known). NACK fires if L2 miss detected.
+
+Two-stage speculation is sound because `L2_LAT >= L1_LAT` (parameterized invariant — see params). L2 speculation's early-ack naturally arrives after L1's NACK resolves.
+
+**Cancel logic:**
+- **L1 hit (no NACK):** L2 access is cancelled (not issued to L2 PA read path), L2 shift register entry is invalidated. No L2 speculation stage.
+- **L1 NACK (miss):** L2 access stays in flight, L2 shift register entry stays valid, L2 speculation fires as designed.
+- **L2 hit (no NACK):** Real-complete fires normally.
+- **L2 miss (NACK):** L2 NACK fires, undoing the L2 early-ack. Load waits for memory refill; real-complete fires when refill lands.
+
+**Shift register implementation (latency-info pipeline):**
+
+The early-ack timing is enforced by a **shift register** (one per speculation stage) — NOT a global cycle counter. This mirrors hardware implementation (no centralized cycle counter distributed to all entries).
+
+- **L1 shift register** — depth = `L1_LAT - ISS_LAT`. Pushed at `T_issue` with `(cluster_id, iq_local_id)`. Pops at `T_issue + L1_LAT - ISS_LAT` → fires `fu_early_complete`.
+- **L2 shift register** — depth = `L2_LAT - ISS_LAT`. Pushed at `T_tlb` (TLB-returns-PA cycle, when L2 PA read is issued). Pops at `T_tlb + L2_LAT - ISS_LAT` → fires `fu_early_complete`.
+- **Shift register entry payload:** Only `(cluster_id, iq_local_id)` — NO mask. The IQ owns `consumer_mask` exclusively (single source of truth). Mask snapshot (`last_ack_mask`) is captured at IQ side on ack arrival, NOT at LSQ side.
+- **Fire-and-release semantics:** A shift register slot releases immediately when its entry pops (it has fired its early-ack). Lifecycle tracking of the LQ entry (still speculative? NACKed? real-completed?) is owned by LQ entry state, NOT by the shift register.
+
+This deviates from a "global cycle counter + per-entry `issue_cycle`" design (rejected — not HW-realistic). The shift register is the standard hardware latency-line pattern.
+
+#### Force-early-complete on squash (Q16, lazy-squash interaction)
+
+When a load is **squashed** mid-speculation, the lazy-squash principle (pyisa ADR 0002) requires the squashed instruction to **still complete** so its dependents' `pending_src_count` can be decremented — otherwise younger non-squashed dependents deadlock waiting for a producer that will never write back.
+
+**Squash event triggers a force-early-complete** (bypass shift register — fires immediately):
+
+```
+T_squash arrives:
+  If L1 ack already fired (shift reg already popped):
+    - Do NOT fire NACK, even if VA probe later returns miss
+    - Mark LQ entry "force_success" — VA probe / L2 miss results are ignored
+  If L1 ack NOT yet fired (shift reg still has pending entry):
+    - Fire fu_early_complete IMMEDIATELY (bypass shift register timing)
+    - Mark the pending shift register entry "force_success" — pop is silent (no second fire)
+    - VA probe / L2 access results are ignored (force_success flag)
+  If L1 ack fired + L1 NACK fired (in L2 speculation):
+    - Fire fu_early_complete IMMEDIATELY for the L2 stage (re-ack the squashed entry)
+    - Cancel pending L2 shift register entry (silent pop)
+```
+
+**Re-ack semantics ("again" pattern):** Squash is an independent source of early-complete, distinct from L1/L2 speculation. It may fire **even if a previous ack+NACK pair has already occurred** — the IQ's `acked_mask` state machine is idempotent (setting an already-set bit is a no-op; `last_ack_mask` is re-snapshotted at the squash force-ack time for any future NACK, which will not arrive because force_success suppresses NACKs).
+
+**Cascading lazy-squash completion:** Per lazy squash, a squashed instruction still needs its dependents to complete before it can issue (as a NOP) + fire its own `fu_real_complete`. The force-early-complete unblocks dependents so they can issue; dependents detect their own squash at ReadOperand (or pass through if not squashed) and cascade their own completions. This forms a producer→consumer completion wave that drains the squashed region of the IQ.
+
+**FUPool side (no NACK, no speculation stages):** Squashed FU instructions also fire force-early-complete on squash (bypass the normal `issue + op_latency - ISS_LAT` timing). Rationale: the sooner dependents unblock, the sooner the squashed-region IQ drain completes. FUPool's `pending_completion` queue tracks speculative-ack timing; squash iterates the queue and force-fires all squashed entries' early-acks immediately. FU computation is NOT cancelled (CL model simplification — let FU complete, discard result; `fu_real_complete` still fires for IQ dealloc per ADR §9 fast path).
+
 #### When does an instruction send its own early-complete-ack?
 
 **Only after it reaches FU/LSQ (i.e., after passing ReadOperand).** An instruction that is dropped at ReadOperand (due to NACK) never reaches FU/LSQ and never sends its own ack. This prevents multi-level chain deadlocks:
@@ -389,7 +454,9 @@ State B: issued=True, speculation pending (in ReadOperand)
     -> If squashed: FUPool skips compute, fires fu_real_complete IMMEDIATELY at
        issue (cycle N = issue, not issue + op_latency); sb_setReg SUPPRESSED;
        consumer_mask & ~acked_mask still broadcast; IQ entry deallocated.
-       WriteBack still receives wb_rob_update(squashed=True); rf_write skipped.
+       WriteBack marks slot processed but does NOT fire wb_rob_update, rf_write,
+       sb_setReg, wb_fault, wb_csr_write (ROB learns squash from its own
+       rob_squash walk — see §9 squashed-completion note).
        (See §9 "Squashed Instruction Completion" and §10 "Squashed completion
        special case.")
 
@@ -468,7 +535,7 @@ Considered for tracking which source slot is satisfied by which producer. Reject
 
 1. **~~Mem IQ dual-uop (STA/STD)~~ (RESOLVED)**: STA/STD uops get separate global IDs and separate `consumer_mask` fields. As producers, stores have `consumer_mask = 0` (no phys-reg consumers - stores write to memory, not phys regs). As consumers, STA and STD each have their own `pending_src_count` tracking their respective source dependencies (STA: base+offset regs; STD: data reg). Memory dependencies (store-to-load forwarding) are handled by MemDepUnit/StoreSetCL, NOT by `consumer_mask`. No special handling needed for the dual-uop split.
 
-2. **~~Deallocation timing for squashed instructions~~ (RESOLVED, refined by Q12)**: Squashed instructions are treated as NOPs per pyisa ADR 0002's lazy squash — they still issue from the IQ, still broadcast `consumer_mask & ~acked_mask`, still deallocate. They only skip: FU compute, LSQ activation, and phys reg writeback. Case A (squashed producer P, valid consumer C) is impossible because squash is all-younger-in-thread: if P is squashed, C (younger, same thread) is squashed too. Cases B and C work correctly: squashed producers broadcast their `consumer_mask` (dependents decrement), squashed consumers issue as NOPs and propagate wakeup to their own dependents. **Q12 refinement:** With FU/LSQ-owned completion (§10), squashed instructions take the fast deallocation path — FUPool skips `compute()` and fires `fu_real_complete` immediately at issue (cycle `issue`, not `issue + op_latency`), speeding up IQ capacity recovery under heavy squash. `sb_setReg` is SUPPRESSED for squashed completions (squashed instructions don't write their dest phys reg). WriteBack still receives `wb_rob_update(squashed=True)` for ROB state; `rf_write` is skipped. See §9 "Squashed Instruction Completion" and §10 "Squashed completion special case."
+2. **~~Deallocation timing for squashed instructions~~ (RESOLVED, refined by Q12)**: Squashed instructions are treated as NOPs per pyisa ADR 0002's lazy squash — they still issue from the IQ, still broadcast `consumer_mask & ~acked_mask`, still deallocate. They only skip: FU compute, LSQ activation, and phys reg writeback. Case A (squashed producer P, valid consumer C) is impossible because squash is all-younger-in-thread: if P is squashed, C (younger, same thread) is squashed too. Cases B and C work correctly: squashed producers broadcast their `consumer_mask` (dependents decrement), squashed consumers issue as NOPs and propagate wakeup to their own dependents. **Q12 refinement:** With FU/LSQ-owned completion (§10), squashed instructions take the fast deallocation path — FUPool skips `compute()` and fires `fu_real_complete` immediately at issue (cycle `issue`, not `issue + op_latency`), speeding up IQ capacity recovery under heavy squash. `sb_setReg` is SUPPRESSED for squashed completions (squashed instructions don't write their dest phys reg). WriteBack does NOT fire `wb_rob_update` for squashed completions (ROB learns squash from its own `rob_squash` walk — see §9 squashed-completion note); `rf_write` is skipped. See §9 "Squashed Instruction Completion" and §10 "Squashed completion special case."
 
 3. **~~`pending_dependency_sets` capacity~~ (RESOLVED)**: Bounded by `dispatchWidth × MaxSrcRegs` per cycle. Buffer sized to this bound. Each dispatch inserts at most `MaxSrcRegs` dependency-set operations (one per distinct producer after dedup).
 

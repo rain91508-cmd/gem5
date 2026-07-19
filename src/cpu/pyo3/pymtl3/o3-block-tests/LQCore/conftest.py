@@ -45,4 +45,15 @@ def make_lq_core(**kwargs):
     # D-Cache response, split-merge, and forward-hit LDA completion sites.
     if hasattr(dut, "fu_real_complete"):
         dut.fu_real_complete.method = lambda *a, **k: None
+    # ADR 0033 §10 Primary path: sb_setReg CallerIfcCL mock — fired at
+    # every LDA completion site (lockstep with fu_real_complete at cycle N).
+    if hasattr(dut, "sb_setReg"):
+        dut.sb_setReg.method = lambda *a, **k: None
+    # ADR 0033 §12 Q15: fu_early_complete CallerIfcCL mock — fired by L1
+    # speculation shift register pop (T_issue + L1_HIT_LAT - ISS_LAT).
+    if hasattr(dut, "fu_early_complete"):
+        dut.fu_early_complete.method = lambda *a, **k: None
+    # ADR 0033 §12: fu_nack CallerIfcCL mock — fired at L1 miss.
+    if hasattr(dut, "fu_nack"):
+        dut.fu_nack.method = lambda *a, **k: None
     return dut

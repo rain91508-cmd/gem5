@@ -46,6 +46,19 @@ class O3Params:
     FetchQueueDepth = 16
     DCACHE_HIT_CYCLES = 1
     IQ_WAKE_SELECT_CYCLES = 1
+    # ADR 0033 §12 Q15: Speculative wakeup timing parameters.
+    # ISS_LAT — issue→ReadOperand latency (consumer-side lead, in cycles).
+    #   Early-ack fires at `issue + L?_LAT - ISS_LAT` to align the consumer's
+    #   counter-decrement arrival with its ReadOperand phase.
+    ISS_LAT = 1
+    # L1_HIT_LAT — L1 cache hit latency (cycles from PA req / VA probe issue
+    #   to L1 hit/miss known). Reuses DCACHE_HIT_CYCLES as the default; if the
+    #   D-Cache model returns L1 results later (e.g., 2 cycles), override.
+    L1_HIT_LAT = DCACHE_HIT_CYCLES
+    # L2_HIT_LAT — L2 cache hit latency (cycles from L1 miss detection to L2
+    #   resolve). Invariant: L2_HIT_LAT >= L1_HIT_LAT (enforced at construct
+    #   time). Default 10 cycles (typical L2 hit).
+    L2_HIT_LAT = 10
     # Spec §6: RF_READ_LATENCY — PhysRegFile read latency: 0 (combinational)
     # or 1 (registered). 0 = rf_read_data and handoff both in Execute cycle;
     # 1 = rf_read_data at Execute+1, handoff at Execute+1 (operand_buf latches
@@ -276,6 +289,37 @@ class O3Params:
     Cluster_Vector = 3
     Cluster_Mem = 4
     NumClusters = 5
+
+    # ADR 0033 §1: per-cluster global IQ ID base offsets.
+    # Single source of truth for global_id = cluster_base + local_idx.
+    # Layout: Int=0..23, Mem=24..35, Branch=36..43, Float=44..55, Vector=56..63.
+    # If IQSize_* changes, only these constants need updating (no duplication
+    # in iq_cl.py or dispatch_cl.py).
+    Cluster_Base_Int = 0
+    Cluster_Base_Mem = 24
+    Cluster_Base_Branch = 36
+    Cluster_Base_Float = 44
+    Cluster_Base_Vector = 56
+
+    @classmethod
+    def cluster_base(cls, cluster_id):
+        """ADR 0033 §1: return the global IQ ID base for a given cluster_id.
+
+        Returns the Cluster_Base_* constant matching the cluster_id enum
+        (Cluster_Int=0, Cluster_Float=1, Cluster_Branch=2, Cluster_Vector=3,
+        Cluster_Mem=4). Raises ValueError for unknown cluster_id.
+        """
+        if cluster_id == cls.Cluster_Int:
+            return cls.Cluster_Base_Int
+        if cluster_id == cls.Cluster_Float:
+            return cls.Cluster_Base_Float
+        if cluster_id == cls.Cluster_Branch:
+            return cls.Cluster_Base_Branch
+        if cluster_id == cls.Cluster_Vector:
+            return cls.Cluster_Base_Vector
+        if cluster_id == cls.Cluster_Mem:
+            return cls.Cluster_Base_Mem
+        raise ValueError(f"unknown cluster_id: {cluster_id}")
 
     # Spec §3.7: NoNeedFU sentinel — IQ allocates fu_idx = NoNeedFU (-1) for
     # instructions that need no FU (No_OpClass / NOPs). ReadOperand

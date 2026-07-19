@@ -802,11 +802,59 @@ class FUPoolCL(Component):
         # ADR 0033 §10: fu_real_complete — FUPool fires (cluster_id, iq_local_id)
         #               to IQ parent for IQ entry dealloc + consumer wakeup.
         #               LSQ also fires this for LDA completion (Layer 4d).
+        # ADR 0033 §10 Primary path: sb_setReg — FUPool fires
+        #               dest_phys_reg directly to Scoreboard at completion
+        #               cycle N (replaces legacy WriteBack→sb_setReg at N+1).
+        #               Gated on `not squashed` (squashed completions suppress
+        #               sb_setReg per §10 squashed-completion special case).
+        #               Skipped for LDA (LSQ owns sb_setReg for LDA) and
+        #               STA/STD (no dest reg, fu_real_complete fired at issue).
         # -------------------------------------------------------------------
         s.fu_complete = CallerIfcCL(Type=FUCompleteBundle)
         s.fu_complete_lsq_load = CallerIfcCL(Type=None)   # ADR 0030: LDA -> LSQ.execute_load
         s.fu_complete_lsq_store = CallerIfcCL(Type=None)  # ADR 0030: STA -> LSQ.execute_store_addr
         s.fu_real_complete = CallerIfcCL(Type=None)       # ADR 0033 §10: (cluster_id, iq_local_id)
+        s.fu_early_complete = CallerIfcCL(Type=None)     # ADR 0033 §12: speculative early-ack (cluster_id, iq_local_id)
+        s.sb_setReg = CallerIfcCL()                       # ADR 0033 §10 Primary: dest_phys_reg
+
+        # -------------------------------------------------------------------
+        # ADR 0033 §12 Q16: ic_squash CalleeIfcCL — force-early-complete
+        # on squash. When a squash event arrives for an in-flight FU
+        # instruction, FUPool fires fu_early_complete IMMEDIATELY (bypasses
+        # normal issue + op_lat - ISS_LAT timing). This unblocks dependents
+        # sooner, speeding up squashed-region IQ drain under lazy squash.
+        # FU computation is NOT cancelled (CL model simplification);
+        # fu_real_complete still fires at natural completion for IQ dealloc.
+        # -------------------------------------------------------------------
+        def _ic_squash_method(tid, seqnum):
+            # Iterate all in-flight (pending_compute_*) and completed-but-
+            # not-yet-fired (state_complete_*) bundles for matching (tid,
+            # seqnum). Fire fu_early_complete immediately for matches.
+            # The IQ's acked_mask state machine is idempotent — re-ack on
+            # natural completion is a no-op (same bit set twice).
+            for bundle_arr in (s.pending_compute_int, s.pending_compute_float,
+                               s.pending_compute_branch,
+                               s.pending_compute_vector,
+                               s.pending_compute_mem,
+                               s.state_complete_int, s.state_complete_float,
+                               s.state_complete_branch,
+                               s.state_complete_vector,
+                               s.state_complete_mem):
+                for fu in range(s.cfg_max_num_fus):
+                    b = bundle_arr[fu]
+                    if b.valid and b.tid == tid and b.seqnum == seqnum:
+                        # ADR 0033 §12 Q16: force-early-complete fires
+                        # immediately, bypassing normal speculation timing.
+                        s.fu_early_complete(
+                            b.wbinfo.cluster_id, b.wbinfo.iq_local_id
+                        )
+
+        def _ic_squash_rdy():
+            return True
+
+        s.ic_squash = CalleeIfcCL(
+            method=_ic_squash_method, rdy=_ic_squash_rdy,
+        )
 
         # -------------------------------------------------------------------
         # ADR 0033 §9 Q12 + STA/STD dealloc-at-issue fast path buffer.
@@ -846,6 +894,18 @@ class FUPoolCL(Component):
                         s.fu_real_complete(
                             bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
                         )
+                        # ADR 0033 §12 Speculative Wakeup: fire early-ack at
+                        # completion cycle (same gating as fu_real_complete).
+                        # For op_lat=1, fires at N+1 alongside real-complete.
+                        # Stricter timing (issue + op_lat - 1) deferred.
+                        s.fu_early_complete(
+                            bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
+                        )
+                        # ADR 0033 §10 Primary path: fire sb_setReg for each
+                        # dest reg at the same cycle as fu_real_complete (N).
+                        # Gated on `not squashed` (suppressed for squashed).
+                        for d in range(bundle.dest_count):
+                            s.sb_setReg(bundle.wbinfo.dest_phys_reg[d])
             # Float cluster
             for fu in range(s.cfg_num_fus_float):
                 if s.state_complete_float[fu].valid:
@@ -856,6 +916,13 @@ class FUPoolCL(Component):
                         s.fu_real_complete(
                             bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
                         )
+                        # ADR 0033 §12: speculative early-ack (same gating).
+                        s.fu_early_complete(
+                            bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
+                        )
+                        # ADR 0033 §10 Primary path: sb_setReg per dest
+                        for d in range(bundle.dest_count):
+                            s.sb_setReg(bundle.wbinfo.dest_phys_reg[d])
             # Branch cluster
             for fu in range(s.cfg_num_fus_branch):
                 if s.state_complete_branch[fu].valid:
@@ -866,6 +933,13 @@ class FUPoolCL(Component):
                         s.fu_real_complete(
                             bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
                         )
+                        # ADR 0033 §12: speculative early-ack (same gating).
+                        s.fu_early_complete(
+                            bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
+                        )
+                        # ADR 0033 §10 Primary path: sb_setReg per dest
+                        for d in range(bundle.dest_count):
+                            s.sb_setReg(bundle.wbinfo.dest_phys_reg[d])
             # Vector cluster
             for fu in range(s.cfg_num_fus_vector):
                 if s.state_complete_vector[fu].valid:
@@ -876,6 +950,13 @@ class FUPoolCL(Component):
                         s.fu_real_complete(
                             bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
                         )
+                        # ADR 0033 §12: speculative early-ack (same gating).
+                        s.fu_early_complete(
+                            bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
+                        )
+                        # ADR 0033 §10 Primary path: sb_setReg per dest
+                        for d in range(bundle.dest_count):
+                            s.sb_setReg(bundle.wbinfo.dest_phys_reg[d])
             # Mem cluster
             for fu in range(s.cfg_num_fus_mem):
                 if s.state_complete_mem[fu].valid:
@@ -898,12 +979,15 @@ class FUPoolCL(Component):
                             bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id,
                         )
                         # ADR 0033 §9: LSQ owns fu_real_complete for LDA
+                        # ADR 0033 §10: LSQ also owns sb_setReg for LDA
+                        # (fired at LDA completion, not here)
                     elif bundle.uop_type == MemUopType.STA:
                         s.fu_complete_lsq_store(
                             bundle.sq_idx, bundle.eff_addr, bundle.tid,
                             bundle.inst_list_idx, bundle.squashed,
                         )
                         # ADR 0033 §9: STA fired fu_real_complete at issue
+                        # ADR 0033 §10: STA has no dest reg → no sb_setReg
                     else:
                         # Non-LDA/STA mem uops (e.g. Zcmp push/pop with
                         # sp update, or STD): fire normal fu_complete for
@@ -914,6 +998,13 @@ class FUPoolCL(Component):
                             s.fu_real_complete(
                                 bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
                             )
+                            # ADR 0033 §12: speculative early-ack (same gating).
+                            s.fu_early_complete(
+                                bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
+                            )
+                            # ADR 0033 §10 Primary path: sb_setReg per dest
+                            for d in range(bundle.dest_count):
+                                s.sb_setReg(bundle.wbinfo.dest_phys_reg[d])
 
             # ADR 0033 §9 Q12 + STA/STD dealloc-at-issue fast path.
             # Fire fu_real_complete for entries buffered by fu_operand_method
