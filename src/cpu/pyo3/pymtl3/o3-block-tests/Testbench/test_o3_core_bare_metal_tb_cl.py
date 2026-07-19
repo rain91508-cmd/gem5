@@ -8,6 +8,13 @@ D-Cache load/store responder with VIPT VA probe, magic store exit.
 """
 
 import pytest
+
+import os
+import sys
+
+# Ensure conftest is loaded for real pymtl3 setup
+sys.path.insert(0, os.path.dirname(__file__))
+
 from conftest import make_testbench
 
 

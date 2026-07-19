@@ -163,7 +163,7 @@ class TestStallsDrain:
         fetch = make_fetch()
         bc = make_backward_ctrl_bus()
         bc.stalls_drain[0] = True
-        fetch._state_bc_snapshot[0] = bc
+        fetch.backward_ctrl(bc)
         fetch.sim_tick()
         assert fetch._next_stalls_drain[0] is True
 
@@ -173,13 +173,13 @@ class TestStallsDrain:
         # Set drain stall via backward bus
         bc = make_backward_ctrl_bus()
         bc.stalls_drain[0] = True
-        fetch._state_bc_snapshot[0] = bc
+        fetch.backward_ctrl(bc)
         fetch.sim_tick()
         assert fetch._next_stalls_drain[0] is True
         # Deassert stalls_drain
         bc2 = make_backward_ctrl_bus()
         bc2.stalls_drain[0] = False
-        fetch._state_bc_snapshot[0] = bc2
+        fetch.backward_ctrl(bc2)
         fetch.sim_tick()
         assert fetch._next_stalls_drain[0] is False
 
@@ -470,7 +470,7 @@ class TestBuildPerThreadTickReq:
     def test_f90_builds_request(self):
         """F-90: Builds a valid PerThreadFetchTickReq."""
         fetch = make_fetch()
-        fetch._state_bc_snapshot[0] = None
+        fetch._pending_bc = None; fetch._pending_bc_valid = False
         req = fetch._build_tick_req(0)
         assert req is not None
 
@@ -479,7 +479,7 @@ class TestBuildPerThreadTickReq:
         fetch = make_fetch()
         fetch._next_stalls_decode[0] = True
         fetch._next_stalls_drain[0] = True
-        fetch._state_bc_snapshot[0] = None
+        fetch._pending_bc = None; fetch._pending_bc_valid = False
         req = fetch._build_tick_req(0)
         assert req.pt_stalls_decode is True
         assert req.pt_stalls_drain is True
@@ -489,7 +489,7 @@ class TestBuildPerThreadTickReq:
         fetch = make_fetch()
         bc = make_backward_ctrl_bus()
         bc.commit_info[0].interruptPending = True
-        fetch._state_bc_snapshot[0] = bc
+        fetch.backward_ctrl(bc)
         req = fetch._build_tick_req(0)
         assert req.pt_interrupt_pending is True
 
@@ -511,7 +511,7 @@ class TestSquashAtFetchCL:
         bc = make_backward_ctrl_bus()
         bc.commit_info[0].squash = True
         bc.commit_info[0].pc = 0x2000
-        fetch._state_bc_snapshot[0] = bc
+        fetch.backward_ctrl(bc)
         fetch.sim_tick()
         assert pt.get_pc() == 0x2000
         # do_squash() sets _next_status=Squashing immediately (combinational).
@@ -526,7 +526,7 @@ class TestSquashAtFetchCL:
         # so we must manually commit Squashing to _status to simulate the
         # next @update_ff cycle.
         pt._state_status = FetchStatus.Squashing
-        fetch._state_bc_snapshot[0] = None
+        fetch._pending_bc = None; fetch._pending_bc_valid = False
         req = fetch._build_tick_req(0)
         pt._tick_dispatch(req)
         assert pt.get_status() == FetchStatus.FtqWait
@@ -549,7 +549,7 @@ class TestSquashAtFetchCL:
         # Squashing -> FtqWait transition via _tick_dispatch (see f100).
         # Must manually commit Squashing to _status to simulate @update_ff.
         pt._state_status = FetchStatus.Squashing
-        fetch._state_bc_snapshot[0] = None
+        fetch._pending_bc = None; fetch._pending_bc_valid = False
         req = fetch._build_tick_req(0)
         pt._tick_dispatch(req)
         assert pt.get_status() == FetchStatus.FtqWait
@@ -562,7 +562,7 @@ class TestSquashAtFetchCL:
         pt._state_pc = 0x1000
         bc = make_backward_ctrl_bus()
         bc.commit_info[0].trapPending = True
-        fetch._state_bc_snapshot[0] = bc
+        fetch.backward_ctrl(bc)
         fetch.sim_tick()
         # set_trap_pending(True) is called, which causes the per-thread
         # status to transition to TrapPending (processed and cleared in tick)
@@ -587,7 +587,7 @@ class TestSquashAtFetchCL:
         bc = make_backward_ctrl_bus()
         bc.commit_info[0].squash = True
         bc.commit_info[0].pc = 0x2000
-        fetch._state_bc_snapshot[0] = bc
+        fetch.backward_ctrl(bc)
         ds_req = DecodeSquashToFetchReq(
             dec_squash_valid=True,
             dec_squash_next_pc=0x3000,
@@ -603,7 +603,7 @@ class TestSquashAtFetchCL:
         # Squashing -> FtqWait transition via _tick_dispatch (see f100).
         # Must manually commit Squashing to _status to simulate @update_ff.
         pt._state_status = FetchStatus.Squashing
-        fetch._state_bc_snapshot[0] = None
+        fetch._pending_bc = None; fetch._pending_bc_valid = False
         req = fetch._build_tick_req(0)
         pt._tick_dispatch(req)
         assert pt.get_status() == FetchStatus.FtqWait
@@ -617,7 +617,7 @@ class TestSquashAtFetchCL:
         bc = make_backward_ctrl_bus()
         bc.commit_info[0].squash = True
         bc.commit_info[0].pc = 0x5000
-        fetch._state_bc_snapshot[0] = bc
+        fetch.backward_ctrl(bc)
         fetch.sim_tick()
         assert pt.get_pc() == 0x5000
 
@@ -635,7 +635,7 @@ class TestSquashAtFetchCL:
         bc = make_backward_ctrl_bus()
         bc.commit_info[0].squash = True
         bc.commit_info[0].pc = 0x2000
-        fetch._state_bc_snapshot[0] = bc
+        fetch.backward_ctrl(bc)
         fetch.sim_tick()
         assert pt.get_fetch_queue_size() == 0
 
@@ -649,7 +649,7 @@ class TestSquashAtFetchCL:
         bc = make_backward_ctrl_bus()
         bc.commit_info[0].squash = True
         bc.commit_info[0].pc = 0x2000
-        fetch._state_bc_snapshot[0] = bc
+        fetch.backward_ctrl(bc)
         fetch.sim_tick()
         # do_squash() sets delayed_commit=True
         assert pt.get_delayed_commit() is True
@@ -659,7 +659,7 @@ class TestSquashAtFetchCL:
         # Must manually commit Squashing to _status to simulate @update_ff
         # (see f100 for explanation).
         pt._state_status = FetchStatus.Squashing
-        fetch._state_bc_snapshot[0] = None
+        fetch._pending_bc = None; fetch._pending_bc_valid = False
         req = fetch._build_tick_req(0)
         pt._tick_dispatch(req)
         assert pt.get_delayed_commit() is False
@@ -1096,7 +1096,7 @@ class TestBackwardCtrlBusRestructure:
         pt._state_pc = 0x1000
         bc = make_backward_ctrl_bus()
         bc.commit_info[0] = CommitInfo(squash=True, pc=0xABCD)
-        fetch._state_bc_snapshot[0] = bc
+        fetch.backward_ctrl(bc)
         fetch.sim_tick()
         assert pt.get_pc() == 0xABCD
 
@@ -1130,7 +1130,7 @@ class TestBackwardCtrlBusRestructure:
         # Set stalls_drain via backward bus
         bc = make_backward_ctrl_bus()
         bc.stalls_drain[0] = True
-        fetch._state_bc_snapshot[0] = bc
+        fetch.backward_ctrl(bc)
         fetch.sim_tick()
         # After tick, _next_stalls_drain should be True
         assert fetch._next_stalls_drain[0] is True
@@ -1143,7 +1143,7 @@ class TestBackwardCtrlBusRestructure:
         pt._state_pc = 0x1000
         bc = make_backward_ctrl_bus()
         bc.commit_info[0] = CommitInfo(interruptPending=True)
-        fetch._state_bc_snapshot[0] = bc
+        fetch.backward_ctrl(bc)
         fetch.sim_tick()
         assert pt._state_interrupt_pending is True
 
@@ -1156,7 +1156,7 @@ class TestBackwardCtrlBusRestructure:
         pt._state_interrupt_pending = True
         bc = make_backward_ctrl_bus()
         bc.commit_info[0] = CommitInfo(clearInterrupt=True)
-        fetch._state_bc_snapshot[0] = bc
+        fetch.backward_ctrl(bc)
         fetch.sim_tick()
         assert pt._state_interrupt_pending is False
 

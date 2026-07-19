@@ -15,6 +15,13 @@ Expected bugs from first integration run:
 """
 
 import pytest
+
+import os
+import sys
+
+# Ensure conftest is loaded for real pymtl3 setup
+sys.path.insert(0, os.path.dirname(__file__))
+
 from conftest import make_testbench
 
 from o3_testbench.o3_core_bare_metal_tb_cl import O3CoreBareMetalTbCL, run_elf

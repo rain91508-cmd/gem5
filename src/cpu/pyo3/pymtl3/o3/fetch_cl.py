@@ -722,6 +722,13 @@ class FetchCL(Component):
             # Step 8: Update global fetch status (Fetch Block Spec Section 5.3)
             update_fetch_status()
 
+            # Step 9: Consume _pending_bc (clear after all steps that read it,
+            # including _build_tick_req in Step 4, have completed). This replaces
+            # the previous clear in up_fetch (@update_ff) which ran before
+            # up_dispatch could read _pending_bc.
+            s._pending_bc_valid = False
+            s._pending_bc = None
+
             # Trace: log key events (handled in line_trace())
 
         # --- get_fetching_thread() --- Fetch Block Spec Section 2.10 ---
@@ -1377,11 +1384,15 @@ class FetchCL(Component):
                         s._pending_icache_resp[tid] = None  # Clear stale ref so rdy() can accept next response
 
                 # Backward control bus (Fetch Block Spec Section 3.3)
+                # Copy to _state_bc_snapshot for legacy consumers, but do NOT
+                # clear _pending_bc here — up_dispatch (@update_once) reads
+                # _pending_bc for same-cycle visibility and clears it after
+                # processing. Previously up_fetch cleared _pending_bc before
+                # up_dispatch could read it, causing all bc signals (squash,
+                # stalls_drain, interrupt, trap) to be silently dropped.
                 if s._pending_bc_valid:
                     for tid in range(s._cfg_max_threads):
                         s._state_bc_snapshot[tid] = s._pending_bc
-                    s._pending_bc_valid = False
-                    s._pending_bc = None
 
                 # BAC resteer ack (Fetch Block Spec Section 3.6)
                 for tid in range(s._cfg_max_threads):

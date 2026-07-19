@@ -257,9 +257,26 @@ class TestBackwardBusPropagation:
         """Commit squash signal propagates to rename via backward bus bridge.
 
         After an IEW squash, rename should enter Squashing state.
+        Insert >SquashWidth ROB entries so the walk takes multiple cycles,
+        keeping Rename in Squashing state (empty ROB walks complete in one
+        cycle, causing same-cycle Idle→Squashing→Running transition).
         """
         dut = make_o3_control()
-        req = make_iew_squash_req(tid=0, squash_seqnum=0)
+        # Insert 10 ROB entries (>SquashWidth=8) so the walk takes 2+ cycles
+        for batch_start in (0, 8):
+            insts = [
+                make_rob_inst(seqnum=batch_start + i + 1, tid=0)
+                for i in range(min(8, 10 - batch_start))
+            ]
+            req = make_rob_insert_req(
+                [True] * len(insts), thread=0, inst_list=insts,
+                set_can_commit=[True] * len(insts),
+                set_executed=[True] * len(insts),
+            )
+            dut.rename.rob_insert(req)
+            dut.sim_tick()
+        # Squash with seqnum=5 (mid-ROB) so walk processes surviving entries
+        req = make_iew_squash_req(tid=0, squash_seqnum=5)
         dut.iew_from(req)
         dut.sim_tick()
         # Rename should have received the squash signal via backward bus
@@ -268,15 +285,30 @@ class TestBackwardBusPropagation:
     def test_squash_seqnum_reaches_rename(self):
         """Squash seqnum propagates to rename via backward bus.
 
-        With an empty ROB, youngest_seqnum is 0.  A squash with
-        seqnum=0 passes the validation check (0 <= 0).
+        With ROB entries inserted, a squash with seqnum=5 passes the
+        validation check and the walk takes multiple cycles (ROB has
+        >SquashWidth entries), keeping Rename in Squashing state.
         """
         dut = make_o3_control()
-        req = make_iew_squash_req(tid=0, squash_seqnum=0)
+        # Insert 10 ROB entries (>SquashWidth=8) so the walk takes 2+ cycles
+        for batch_start in (0, 8):
+            insts = [
+                make_rob_inst(seqnum=batch_start + i + 1, tid=0)
+                for i in range(min(8, 10 - batch_start))
+            ]
+            req = make_rob_insert_req(
+                [True] * len(insts), thread=0, inst_list=insts,
+                set_can_commit=[True] * len(insts),
+                set_executed=[True] * len(insts),
+            )
+            dut.rename.rob_insert(req)
+            dut.sim_tick()
+        # Squash with seqnum=5
+        req = make_iew_squash_req(tid=0, squash_seqnum=5)
         dut.iew_from(req)
         dut.sim_tick()
         # Commit set the squash seqnum on the backward bus
-        assert dut.commit.get_bc_rename_squash_seqnum(0) == 0
+        assert dut.commit.get_bc_rename_squash_seqnum(0) == 5
         # Rename received the squash and entered Squashing state
         assert dut.rename.get_status(0) == 5  # Squashing
 

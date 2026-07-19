@@ -85,6 +85,17 @@ class MemIQCL(Component):
                 "issued": False,          # True once issued to ReadOperand
                 "acked_mask": 0,          # 64-bit: consumers already acked
                 "last_ack_mask": 0,       # 64-bit: snapshot of most recent ack
+                # STA/STD pairing (ADR 0020 narrowed + ADR 0033 §4 fix):
+                # For STA entries, paired_idx = paired STD's local_idx.
+                # For STD entries, paired_idx = paired STA's local_idx.
+                # For other entries, paired_idx = -1.
+                # Used to propagate increment_src_count, wb_wakeup, and
+                # wb_nack from STA to its paired STD, since Dispatch only
+                # registers STA as the consumer (iq_dispatch returns only
+                # STA's local_idx for stores). Without this propagation,
+                # STD's pending_src_count stays 0 and all_srcs_ready stays
+                # False forever — store hangs (integration timeout).
+                "paired_idx": -1,
             }
 
         # cl_check: const_func
@@ -638,6 +649,12 @@ class MemIQCL(Component):
                         # Update age matrix for STD (STA is already valid;
                         # STA marked older than STD — preserves store ordering).
                         _update_age_matrix(s, secondary_idx)
+                        # Set STA/STD pairing so STA can propagate
+                        # increment_src_count, wb_wakeup, and wb_nack to
+                        # its paired STD (Dispatch only registers STA as the
+                        # consumer; STD would otherwise never be woken up).
+                        s.state_entries[primary_idx]["paired_idx"] = secondary_idx
+                        s.state_entries[secondary_idx]["paired_idx"] = primary_idx
                     elif req.is_load:
                         # Insert LDA at primary_idx
                         _init_entry(s, primary_idx, req, "LDA", seqnum, tid,
@@ -667,6 +684,13 @@ class MemIQCL(Component):
                 # Dispatch calls increment_src_count once per distinct
                 # producer of the consumer (after dedup). If count > 0,
                 # clear all_srcs_ready (the entry is not yet eligible).
+                #
+                # STA/STD pairing fix: Dispatch only registers STA as the
+                # consumer (iq_dispatch returns only STA's local_idx for
+                # stores). When STA's count is incremented, also increment
+                # the paired STD's count so STD can be woken up when the
+                # producer completes. Without this, STD's pending_src_count
+                # stays 0 and all_srcs_ready stays False forever.
                 for ici in range(len(s.pending_increment_src_counts)):
                     c_idx = s.pending_increment_src_counts[ici]
                     if 0 <= c_idx < s.cfg_iq_size:
@@ -675,6 +699,15 @@ class MemIQCL(Component):
                             entry["pending_src_count"] += 1
                             if entry["pending_src_count"] > 0:
                                 entry["all_srcs_ready"] = False
+                            # STA→STD propagation: also increment paired STD
+                            if entry["uop_type"] == "STA":
+                                p_idx = entry["paired_idx"]
+                                if 0 <= p_idx < s.cfg_iq_size:
+                                    p_entry = s.state_entries[p_idx]
+                                    if p_entry["valid"]:
+                                        p_entry["pending_src_count"] += 1
+                                        if p_entry["pending_src_count"] > 0:
+                                            p_entry["all_srcs_ready"] = False
                 s.pending_increment_src_counts.clear()
 
                 # --- 3c. Apply fu_real_complete deallocs (ADR 0033 §9, §10) ---
@@ -702,6 +735,9 @@ class MemIQCL(Component):
                 # For each pending wakeup_mask, iterate valid entries; if
                 # entry's global ID bit is set in the mask, decrement
                 # pending_src_count. If count reaches 0, set all_srcs_ready.
+                #
+                # STA/STD pairing fix: when STA's count is decremented, also
+                # decrement the paired STD's count (mirrors section 3b').
                 for wi in range(len(s.pending_wakeups)):
                     wakeup_mask = s.pending_wakeups[wi]
                     for i in range(s.cfg_iq_size):
@@ -715,6 +751,17 @@ class MemIQCL(Component):
                                 if entry["pending_src_count"] == 0:
                                     if not entry["issued"]:
                                         entry["all_srcs_ready"] = True
+                            # STA→STD propagation: also decrement paired STD
+                            if entry["uop_type"] == "STA":
+                                p_idx = entry["paired_idx"]
+                                if 0 <= p_idx < s.cfg_iq_size:
+                                    p_entry = s.state_entries[p_idx]
+                                    if (p_entry["valid"]
+                                            and p_entry["pending_src_count"] > 0):
+                                        p_entry["pending_src_count"] -= 1
+                                        if p_entry["pending_src_count"] == 0:
+                                            if not p_entry["issued"]:
+                                                p_entry["all_srcs_ready"] = True
                 s.pending_wakeups.clear()
 
                 # --- 3e. Apply fu_early_complete (ADR 0033 §12) ---
@@ -740,6 +787,9 @@ class MemIQCL(Component):
                 # --- 3g. Apply wb_nack increments (ADR 0033 §12) ---
                 # For each pending nack_mask, iterate valid entries; if entry's
                 # global ID bit is set in the mask, increment pending_src_count.
+                #
+                # STA/STD pairing fix: when STA's count is incremented, also
+                # increment the paired STD's count (mirrors sections 3b'/3d).
                 for ni in range(len(s.pending_nacks)):
                     nack_mask = s.pending_nacks[ni]
                     for i in range(s.cfg_iq_size):
@@ -751,6 +801,16 @@ class MemIQCL(Component):
                             entry["pending_src_count"] += 1
                             if entry["all_srcs_ready"] and not entry["issued"]:
                                 entry["all_srcs_ready"] = False
+                            # STA→STD propagation: also increment paired STD
+                            if entry["uop_type"] == "STA":
+                                p_idx = entry["paired_idx"]
+                                if 0 <= p_idx < s.cfg_iq_size:
+                                    p_entry = s.state_entries[p_idx]
+                                    if p_entry["valid"]:
+                                        p_entry["pending_src_count"] += 1
+                                        if (p_entry["all_srcs_ready"]
+                                                and not p_entry["issued"]):
+                                            p_entry["all_srcs_ready"] = False
                 s.pending_nacks.clear()
 
                 # --- 4. Non-spec release (stub — MemIQ non-spec don't route) ---
@@ -871,6 +931,9 @@ def _init_entry(s, idx, req, uop_type, seqnum, tid, _sb, nps):
     entry["issued"] = False
     entry["acked_mask"] = 0
     entry["last_ack_mask"] = 0
+    # STA/STD pairing: reset; set by @update_ff section 3 after both
+    # STA and STD are initialized for the same store req.
+    entry["paired_idx"] = -1
 
 
 def _update_age_matrix(s, idx):

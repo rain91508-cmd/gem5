@@ -215,6 +215,15 @@ def _mock_lsq_externals(lsq):
     if hasattr(lsq.sq_store, "store_complete_notify"):
         lsq.sq_store.store_complete_notify.method = lambda *a, **k: None
     lsq.lq_core.lsq_execute_resp.method = lambda *a, **k: None
+    # ADR 0033 §9 Q13 + §10: LSQ-owned fu_real_complete for LDA completion
+    # and sb_setReg for LDA dest reg writes. Default no-op mocks.
+    lsq.fu_real_complete.method = lambda *a, **k: None
+    lsq.sb_setReg.method = lambda phys_reg: None
+    # ADR 0033 §12 Speculative Wakeup: LSQ-owned fu_early_complete (L1 hit)
+    # and fu_nack (L1 miss) for LDA. Default no-op mocks; tests that verify
+    # these signals explicitly override them.
+    lsq.fu_early_complete.method = lambda *a, **k: None
+    lsq.fu_nack.method = lambda *a, **k: None
 
 
 class TestIntegrationWithLSQ:

@@ -1227,11 +1227,13 @@ class TestConcurrentOperations:
     """Group 16: Concurrent operations in the same cycle."""
 
     def test_concurrent_insert_pop(self):
-        """Insert and pop in the same cycle: both are processed.
+        """Insert and pop in the same cycle: both are processed with
+        cumulative count updates.
 
-        Note: Due to implementation detail (both pop and insert use
-        _state_ftq_count as base), the count change from pop is overwritten
-        by insert. This results in size = 3 (was 2, +1 insert).
+        Note: The implementation uses cumulative count updates
+        (pop uses _next_ftq_count, insert uses _next_ftq_count), so
+        pop (-1) followed by insert (+1) in the same cycle results in
+        net zero change to the count. Size stays at 2.
         The pop still removes the head entry.
         """
         ftq = make_ftq()
@@ -1252,9 +1254,9 @@ class TestConcurrentOperations:
         # pop_head needs 4 ticks: 2 for commit + 2 for SRAM read bubble
         tick_commit(ftq, n=2)
 
-        # Due to implementation, insert overwrites pop's count change
-        # Expected: size = 3 (was 2, pop's -1 overwritten by insert's +1)
-        assert ftq.size(0) == 3
+        # Cumulative count updates: pop (-1) then insert (+1) = net 0
+        # Expected: size = 2 (was 2, net zero change)
+        assert ftq.size(0) == 2
         # Pop still removes the head entry (0x1000)
         resp = ftq.read_head(0)
         assert resp.head_valid is True

@@ -8,6 +8,12 @@ Covers: construction, read, write, defaults, rdy guards, reset.
 
 from pymtl3 import CalleeIfcCL
 
+import os
+import sys
+
+# Ensure conftest is loaded for real pymtl3 setup
+sys.path.insert(0, os.path.dirname(__file__))
+
 from conftest import make_csr_file
 
 

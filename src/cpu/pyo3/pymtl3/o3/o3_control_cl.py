@@ -207,11 +207,21 @@ class O3ControlCL(Component):
         s.call_rename_to_iew = CallerIfcCL(Type=None)
 
         def _rename_to_iew_method(req):
-            s.call_rename_to_iew(req)
+            # Defensive: drop request silently if not externally connected.
+            # Standalone O3ControlCL tests (make_o3_control without mocks)
+            # do not wire call_rename_to_iew to a receiver.
+            if s.call_rename_to_iew.method is not None:
+                s.call_rename_to_iew(req)
 
         s.rename_to_iew = CalleeIfcCL(
             method=_rename_to_iew_method,
-            rdy=lambda: s.call_rename_to_iew.rdy(),
+            # Defensive: return True (ready) when not externally connected,
+            # so Rename's dispatch pre-check does not crash on an unconnected
+            # CallerIfcCL. The request is then dropped by _rename_to_iew_method.
+            rdy=lambda: (
+                s.call_rename_to_iew.rdy.method is None
+                or s.call_rename_to_iew.rdy()
+            ),
         )
         # Wire Rename's CallerIfcCL → O3Control's intercept CalleeIfcCL
         s.rename.rename_to_iew //= s.rename_to_iew
