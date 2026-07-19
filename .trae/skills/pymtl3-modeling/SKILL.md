@@ -1060,6 +1060,9 @@ s.fl.out //= s.cl.in_
 ```
 
 ---
+## 测试pitfalls
+
+参考本skill目录下的CL_TEST_DEBUG_PITFALLS.md文件
 
 ## Verilog 生成
 
