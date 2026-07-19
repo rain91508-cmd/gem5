@@ -6546,6 +6546,17 @@ class TestE2EPureIqFullBackpressure:
         """Dispatch 24 not-ready ADDs → IntIQ full → rdy()=False."""
         dut = make_iew()
 
+        # Mark source physical registers (10, 11) as not-ready in the
+        # Scoreboard before dispatch. Without this, IQ's lost-wakeup fix
+        # (int_iq_cl.py:597-610) queries the scoreboard and finds all
+        # registers ready by default (state_reg_scoreboard init = all
+        # 1s), which overrides ready_idx=[False, False] and causes the
+        # entries to issue immediately, freeing IQ slots. unsetReg_0_0
+        # marks the register not-ready at the next sim_tick (Spec §3.1).
+        dut.scoreboard.unsetReg_0_0(PhysRegId(REG_CLASS_INT, 10, 10))
+        dut.scoreboard.unsetReg_0_1(PhysRegId(REG_CLASS_INT, 11, 11))
+        dut.sim_tick()  # commit unsetReg -> state_reg_scoreboard[10/11] = 0
+
         # Dispatch 24 ADDs with not-ready sources, 8 per batch.
         # IQ entry commit is 1-tick delayed (Dispatch @update_once calls
         # iq_dispatch → pending_insert; IQ @update_ff commits). So after
@@ -7256,24 +7267,33 @@ class TestE2EPureBackwardBusIewBlock:
                 "IsLoad": False, "IsStore": False,
             }
 
-        # Directly fill the Dispatch FIFO to 8 entries (cfg_rename_width=8).
+        # Mark source reg (10) as not-ready in Scoreboard to prevent IQ
+        # from issuing (lost-wakeup fix queries scoreboard; default is
+        # all-ready which overrides readySrcIdx=[False]).
+        dut.scoreboard.unsetReg_0_0(PhysRegId(REG_CLASS_INT, 10, 10))
+        dut.sim_tick()  # commit unsetReg
+
+        # Dispatch FIFO capacity = 2 * cfg_rename_width = 16.
+        # bc_iew_block fires when len + cfg_rename_width > capacity, i.e.
+        # len > 8. Fill FIFO with 9 entries so 9 + 8 = 17 > 16 = True.
         dut.dispatch.state_fifos[0] = [
-            _make_fifo_entry(i) for i in range(8)
+            _make_fifo_entry(i) for i in range(9)
         ]
 
-        # Tick 1: state_fifos[0] = 8 >= 8 -> bc_iew_block[0] = True.
+        # Tick 1: state_fifos[0] = 9 -> bc_iew_block[0] = True.
         # Dispatch dispatches 1 entry to IQ (IQ has space).
-        # @update_ff: state_was_blocked = (8 >= 8) = True (snapshot
-        #   BEFORE pop), then pops 1 -> state_fifos = 7.
+        # @update_ff: state_was_blocked = (9 + 8 > 16) = True (snapshot
+        #   BEFORE pop), then pops 1 -> state_fifos = 8.
         dut.sim_tick()
 
         block_seen = any(c.bc_iew_block[0] for c in bc_calls)
         assert block_seen, (
-            "Expected bc_iew_block[0]=True when FIFO has 8 entries"
+            "Expected bc_iew_block[0]=True when FIFO has 9 entries"
         )
 
-        # Tick 2: state_fifos[0] = 7 (from tick 1 pop), state_was_blocked = True.
-        # bc_iew_unblock[0] = True (was full last cycle, now has space).
+        # Tick 2: state_fifos[0] = 8 (from tick 1 pop), state_was_blocked = True.
+        # bc_iew_unblock[0] = True (was full last cycle, now has space:
+        #   8 + 8 = 16, not > 16, so not full).
         dut.sim_tick()
 
         unblock_seen = any(c.bc_iew_unblock[0] for c in bc_calls)
