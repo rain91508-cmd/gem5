@@ -110,7 +110,11 @@ class DynInstRename:
             "ri_inst_phys_dest_reg": [
                 r.to_dict() for r in self.ri_inst_phys_dest_reg
             ],
-            "ri_inst_op_class": self.ri_inst_op_class & 0xF,
+            # BUGFIX: mask must match OpClassWidth=5 (IprAccessOp=16 is 5 bits).
+            # & 0xF truncated IprAccessOp (16) → 0 (No_OpClass), causing
+            # CSR/ECALL/EBREAK/CSRRW/WFI to route to cluster_id=-1 (no FU),
+            # which leaves the ROB head stuck exec=False forever.
+            "ri_inst_op_class": self.ri_inst_op_class & 0x1F,
             "ri_inst_is_nop": bool(self.ri_inst_is_nop),
             "ri_inst_is_load": bool(self.ri_inst_is_load),
             "ri_inst_is_store": bool(self.ri_inst_is_store),

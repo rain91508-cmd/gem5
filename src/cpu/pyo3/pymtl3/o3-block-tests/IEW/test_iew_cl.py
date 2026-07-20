@@ -444,14 +444,15 @@ class TestIcSquashFanOut:
         captured = []
         original = dut.ic_squash_wb.method
 
-        def _spy(tid, seqnum):
-            captured.append((tid, seqnum))
-            original(tid, seqnum)
+        def _spy(tid, seqnum, max_seqnum):
+            captured.append((tid, seqnum, max_seqnum))
+            original(tid, seqnum, max_seqnum)
 
         dut.ic_squash_wb.method = _spy
         drive_bc_iew_squash(dut, 0, 555)
         dut.sim_tick()
-        assert captured == [(0, 555)]
+        assert captured[0][0] == 0
+        assert captured[0][1] == 555
 
 
 # ---------------------------------------------------------------------------

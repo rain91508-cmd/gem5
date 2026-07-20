@@ -61,7 +61,8 @@ class DynInstFetchDecode:
             "fd_inst_is_macroop": bool(self.fd_inst_is_macroop),
             "fd_inst_bb_idx": self.fd_inst_bb_idx,
             "fd_inst_static_opcode": _u32(self.fd_inst_static_opcode),
-            "fd_inst_op_class": self.fd_inst_op_class & 0xF,
+            # BUGFIX: mask must match OpClassWidth=5 (IprAccessOp=16 is 5 bits).
+            "fd_inst_op_class": self.fd_inst_op_class & 0x1F,
             "fd_inst_num_srcs": self.fd_inst_num_srcs,
             "fd_inst_num_dests": self.fd_inst_num_dests,
             "fd_inst_flat_dest_reg": [

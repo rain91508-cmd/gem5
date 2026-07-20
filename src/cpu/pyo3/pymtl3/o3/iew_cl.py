@@ -90,6 +90,14 @@ class IEWCL(Component):
         for _ciq in (s.iq.int_iq, s.iq.float_iq, s.iq.branch_iq,
                       s.iq.vector_iq, s.iq.mem_iq):
             object.__setattr__(_ciq, '_sb_ref', s.scoreboard)
+        # Pass IQ parent reference to dispatch so it can check per-cluster
+        # IQ rdy() before adding an instruction to the batch. This prevents
+        # the dispatch from popping instructions from the FIFO when the
+        # target cluster's IQ is full (which would lose the instruction —
+        # it would be in ROB but never reach IQ). Uses object.__setattr__
+        # to bypass PyMTL3's Component child detection, mirroring the
+        # _sb_ref pattern above.
+        object.__setattr__(s.dispatch, '_iq_parent_ref', s.iq)
         s.ro_int = ReadOperandIntCL()
         s.ro_float = ReadOperandFloatCL()
         s.ro_branch = ReadOperandBranchCL()
@@ -458,7 +466,29 @@ class IEWCL(Component):
                     s.ic_squash_iq(seqnum, tid)
                     # LSQ expects (squashed_num, tid) — same convention as IQ
                     s.ic_squash_lsq(seqnum, tid)
-                    s.ic_squash_wb(tid, seqnum)
+                    # BUGFIX: compute youngest pre-squash seqnum (max_seqnum)
+                    # from IQ clusters at ic_squash time. WB's safety net uses
+                    # `boundary < seqnum <= max_seqnum` to distinguish pre-squash
+                    # (drain as NOPs) from post-squash (from redirect, issue
+                    # normally). Without this, the old `seqnum > boundary`
+                    # check incorrectly squashes post-squash completions.
+                    # FUPool's ic_squash already marks ALL in-flight bundles
+                    # (they're all pre-squash at ic_squash time). The max_seqnum
+                    # is only needed by WB to catch the IQ timing-hole completions
+                    # (pre-squash entries issued by IQ in the same cycle as
+                    # ic_squash, after FUPool.ic_squash has already run — these
+                    # bypass FUPool's marking but their seqnums are <= IQ's max).
+                    max_sn = 0
+                    for _ciq in (s.iq.int_iq, s.iq.float_iq,
+                                 s.iq.branch_iq, s.iq.vector_iq,
+                                 s.iq.mem_iq):
+                        for _i in range(_ciq.cfg_iq_size):
+                            _e = _ciq.state_entries[_i]
+                            if (_e["valid"] and _e["tid"] == tid
+                                    and _e["seqnum"] > seqnum
+                                    and _e["seqnum"] > max_sn):
+                                max_sn = _e["seqnum"]
+                    s.ic_squash_wb(tid, seqnum, max_sn)
                     # ADR 0033 §12 Q16: FUPool force-early-complete on squash.
                     # FUPool iterates in-flight bundles matching (tid, seqnum)
                     # and fires fu_early_complete immediately (bypasses normal

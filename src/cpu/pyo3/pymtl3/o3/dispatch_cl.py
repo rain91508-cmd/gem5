@@ -508,6 +508,18 @@ class DispatchCL(Component):
             #   - call sb_set_producer for each dest reg, record in shadow
             s.intra_batch_shadow = {}  # ADR 0033 §7: cleared per batch
 
+            # Per-cluster slot accounting for the current batch. The per-cluster
+            # IQ's _dispatch_rdy() returns a permissive True/False that does NOT
+            # reflect slots already reserved earlier in this same batch (because
+            # pending_inserts is only filled when _dispatch_method is called in
+            # Phase B). Without tracking, dispatch could collect N>free insts
+            # for one cluster; Phase B's iq_dispatch would return -1 for the
+            # overflow, losing those insts (dispatch-loss variant: popped from
+            # FIFO + LSQ-inserted but never reaching IQ).
+            # Key: cluster_id -> total slots consumed by the current batch.
+            # MemIQ stores cost 2 slots (STA+STD); all other insts cost 1.
+            batch_cluster_slots = {}
+
             dispatched_count = 0
             start_tid = s.state_rr_tid
             # Phase A: collect dispatchable instructions into batch
@@ -544,7 +556,7 @@ class DispatchCL(Component):
                     # ADR 0033 §2: iq_dispatch.rdy() is batched-level —
                     # check ONCE before starting the batch (not per inst).
                     # If we've already started collecting, keep going; the
-                    # IQ parent returns -1 for reqs it can't allocate.
+                    # per-cluster rdy check below handles the per-inst case.
                     iq_blocked = (len(batch) == 0) and (not s.iq_dispatch.rdy())
 
                     if load_blocked or store_blocked or iq_blocked:
@@ -555,10 +567,62 @@ class DispatchCL(Component):
                     if cur_fsm == FSM_BLOCKED:
                         s.pending_fsm_next[tid] = FSM_RUNNING
 
-                    dispatched_count += 1
                     iq_req = _build_iq_req(head_inst)
                     head_seqnum = head_inst.get("ri_inst_seqnum", head_inst.get("seqnum", 0))
                     head_pc = head_inst.get("ri_inst_pc", head_inst.get("pc", 0))
+                    # ADR 0033 §1: route to cluster via op_class → cluster_id
+                    # Determine cluster_id EARLY (before LSQ insert) so we
+                    # can check per-cluster IQ rdy before committing side
+                    # effects (LSQ insert, FIFO pop). This prevents the
+                    # dispatch-loss bug where an instruction is popped from
+                    # the FIFO and gets a LSQ entry but iq_dispatch returns
+                    # -1 (target cluster full), leaving the instruction in
+                    # ROB but never reaching IQ.
+                    _op_class = (
+                        iq_req.inst.op_class
+                        if iq_req.inst is not None and hasattr(iq_req.inst, "op_class")
+                        else head_inst.get("op_class", "IntAluOp")
+                    )
+                    cluster_id = P.get_cluster_for_opclass(_op_class)
+                    # Per-cluster IQ rdy check (BUGFIX: dispatch-loss + batch
+                    # over-commit). The permissive iq_dispatch.rdy() only
+                    # returns True/False without reflecting slots already
+                    # reserved earlier in this same batch (pending_inserts
+                    # is filled in Phase B's _dispatch_method call). Use
+                    # _free_count() and subtract slots already consumed in
+                    # this batch to avoid collecting more insts than the
+                    # cluster can accept, which would cause Phase B's
+                    # iq_dispatch to return -1 and lose the inst (popped
+                    # from FIFO + LSQ-inserted but never reaching IQ).
+                    # MemIQ stores cost 2 slots (STA+STD); all others cost 1.
+                    _iq_parent = getattr(s, '_iq_parent_ref', None)
+                    if _iq_parent is not None:
+                        if cluster_id == P.Cluster_Float:
+                            _target_iq = _iq_parent.float_iq
+                        elif cluster_id == P.Cluster_Branch:
+                            _target_iq = _iq_parent.branch_iq
+                        elif cluster_id == P.Cluster_Vector:
+                            _target_iq = _iq_parent.vector_iq
+                        elif cluster_id == P.Cluster_Mem:
+                            _target_iq = _iq_parent.mem_iq
+                        else:  # P.Cluster_Int or -1 (NoOp default)
+                            _target_iq = _iq_parent.int_iq
+                        # Slot cost for this inst in the target cluster
+                        _slot_cost = 2 if (
+                            cluster_id == P.Cluster_Mem and is_store
+                        ) else 1
+                        _already_in_batch = batch_cluster_slots.get(cluster_id, 0)
+                        _free = _target_iq._free_count() - _already_in_batch
+                        if _free < _slot_cost:
+                            # Target cluster full — don't pop, don't LSQ
+                            # insert. Block this thread's dispatch.
+                            if cur_fsm == FSM_RUNNING:
+                                s.pending_fsm_next[tid] = FSM_BLOCKED
+                            break
+                        # Reserve the slots in the batch tracker so the
+                        # next inst targeting this same cluster sees the
+                        # updated count.
+                        batch_cluster_slots[cluster_id] = _already_in_batch + _slot_cost
                     # Decode mem_size from mach_inst if not explicitly provided
                     head_mem_size = head_inst.get("mem_size", 0)
                     if head_mem_size == 0:
@@ -597,16 +661,10 @@ class DispatchCL(Component):
                         )
                         iq_req.sq_idx = sq_idx
 
-                    # ADR 0033 §1: route to cluster via op_class → cluster_id
-                    _op_class = (
-                        iq_req.inst.op_class
-                        if iq_req.inst is not None and hasattr(iq_req.inst, "op_class")
-                        else head_inst.get("op_class", "IntAluOp")
-                    )
-                    cluster_id = P.get_cluster_for_opclass(_op_class)
                     batch.append((tid, head_inst, iq_req, cluster_id))
 
                     s.pending_fifo_pops[tid] += 1
+                    dispatched_count += 1
 
             # Phase B: batched iq_dispatch + ADR 0033 §5/§6/§7 post-processing
             if len(batch) > 0:
@@ -697,7 +755,10 @@ class DispatchCL(Component):
                     # distinct producer (deduped). The IQ parent sets the
                     # consumer_mask bit on the producer AND increments the
                     # consumer's pending_src_count.
-                    for producer_gid in distinct_producers:
+                    # Sort producers for deterministic iteration order
+                    # (Python set iteration is hash-randomized, which caused
+                    # non-deterministic simulation behavior).
+                    for producer_gid in sorted(distinct_producers):
                         s.iq_set_dependency(producer_gid, my_global_id)
 
                     # ADR 0033 §5 step 5: setProducer on Scoreboard for each

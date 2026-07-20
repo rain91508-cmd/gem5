@@ -103,8 +103,8 @@ class RenameMapCL(Component):
                      set_req -- squash-recovery batch setEntry
                      (updates spec_map only),
                      commit_set_req -- Commit-driven setEntry
-                     (updates both spec_map and arch_map when
-                     is_commit=True),
+                     (updates arch_map only when is_commit=True;
+                     updates spec_map only when is_commit=False),
                      checkpoint_save -- Rename -> RenameMap checkpoint
                      save,
                      checkpoint_restore -- Rename -> RenameMap
@@ -718,8 +718,11 @@ class RenameMapCL(Component):
 
         # ------------------------------------------------------------------
         # CalleeIfcCL -- commit_set_req (Spec Section 4.3)
-        # Commit-driven setEntry (updates both spec_map and arch_map
-        # when is_commit=True).
+        # Commit-driven setEntry.  When is_commit=True: updates arch_map
+        # unconditionally and spec_map conditionally (only when no younger
+        # speculative write exists, i.e., spec_map[x]==old_phys).  When
+        # is_commit=False (squash recovery via commit path): updates
+        # spec_map only.
         # ------------------------------------------------------------------
 
         def _commit_set_req_method(req, tid=0):
@@ -730,8 +733,17 @@ class RenameMapCL(Component):
 
             Buffers a single setEntry operation in pending_* for
             @update_ff to apply.  When cmt_map_is_commit is asserted,
-            both spec_map and arch_map are updated.  Otherwise (squash
-            recovery via commit path), only spec_map is updated.
+            arch_map is updated to commit_phys_reg, and spec_map is
+            conditionally updated: only if spec_map[x] still equals the
+            old phys reg being freed (i.e., no younger speculative write
+            to x exists).  This prevents stale spec_map references to
+            freed phys regs, which would otherwise cause src==dest
+            self-dependency deadlocks when the FreeList re-allocates the
+            just-freed phys reg to a new instruction reading the same
+            arch reg.  When is_commit=False (squash recovery via commit
+            path), only spec_map is updated.  When is_commit=True, stale
+            ckpt_map entries referencing the freed phys reg are also
+            updated to prevent use-after-free on squash restore.
 
             M6 Option B (write-with-acknowledgment): returns the OLD
             phys reg that was at ``arch_reg`` in ``arch_map`` via
@@ -1015,16 +1027,72 @@ class RenameMapCL(Component):
                             )
                     s._pending_set_apply = None
 
-                # 5. Apply pending commit setEntry to spec_map and
-                #    arch_map (Spec Section 4.3).  Tuple unpacking from
-                #    the composite pending var.
+                # 5. Apply pending commit setEntry (Spec Section 4.3).
+                #    is_commit=True: real commit.  Update arch_map
+                #    unconditionally, and conditionally update spec_map
+                #    when no younger speculative write exists (i.e.,
+                #    spec_map[x] still equals old_phys).  This prevents
+                #    stale spec_map references to freed phys regs.
+                #    is_commit=False: squash-recovery via commit path,
+                #    update spec_map only.
+                #
+                #    Bug fix #3 (revised): conditional spec_map update.
+                #    The original code unconditionally wrote spec_map on
+                #    commit, which clobbered younger speculative writes.
+                #    The first revision removed the spec_map write
+                #    entirely, which left spec_map stale when no younger
+                #    speculative write existed — causing src==dest
+                #    self-dependency deadlocks when FreeList re-allocated
+                #    the just-freed phys reg.  The correct fix is
+                #    conditional: only update spec_map when it still
+                #    points to old_phys (no younger spec write).
+                #
+                #    Bug fix #1: when is_commit=True, update stale
+                #    ckpt_map entries that reference the freed phys reg
+                #    (old arch_map value).  Without this, ckpt_map would
+                #    still reference the freed phys reg after commit,
+                #    and on squash restore, spec_map would be set to a
+                #    stale (freed) phys reg, causing circular
+                #    dependencies (src and dest resolve to the same
+                #    phys reg, deadlocking the IQ).
                 if s._pending_commit is not None:
                     c, a, commit_phys_reg, is_commit, commit_tid = (
                         s._pending_commit
                     )
-                    s._state_spec_map[commit_tid][c][a] = commit_phys_reg
                     if is_commit:
+                        old_phys = s._state_arch_map[commit_tid][c][a]
                         s._state_arch_map[commit_tid][c][a] = commit_phys_reg
+                        # Conditional spec_map update: when there is no
+                        # younger speculative write to (c, a), spec_map still
+                        # points to old_phys (the phys being freed).  In that
+                        # case, advance spec_map to the newly-committed phys
+                        # so a subsequent rename reading (c, a) does not pick
+                        # up a stale, freed phys reg (which the FreeList may
+                        # immediately re-allocate to the same instruction's
+                        # dest, causing a src==dest self-dependency deadlock).
+                        # If a younger speculative write exists (spec_map !=
+                        # old_phys), leave spec_map alone — the younger value
+                        # takes precedence.
+                        if (s._state_spec_map[commit_tid][c][a].flat_index
+                                == old_phys.flat_index):
+                            s._state_spec_map[commit_tid][c][a] = (
+                                commit_phys_reg
+                            )
+                        # Fix stale ckpt_map entries: replace references
+                        # to the freed phys reg (old_phys) with the new
+                        # committed value.  Only scan valid slots for the
+                        # same thread (ckpt_valid + ckpt_tid match).
+                        old_flat = old_phys.flat_index
+                        for slot in range(s._cfg_num_checkpoints):
+                            if not s._state_ckpt_valid[slot]:
+                                continue
+                            if s._state_ckpt_tid[slot] != commit_tid:
+                                continue
+                            ckpt_entry = s._state_ckpt_map[slot][c][a]
+                            if ckpt_entry.flat_index == old_flat:
+                                s._state_ckpt_map[slot][c][a] = commit_phys_reg
+                    else:
+                        s._state_spec_map[commit_tid][c][a] = commit_phys_reg
                     s._pending_commit = None
 
                 # 6. Apply pending checkpoint save (Spec Section 4.6, 4.8

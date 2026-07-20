@@ -105,6 +105,14 @@ class WriteBackCL(Component):
         # In-flight tracking + squash boundary (only @update_ff writes).
         s.state_in_flight_count = [0] * s.cfg_max_threads
         s.state_squash_boundary = [0] * s.cfg_max_threads
+        # BUGFIX: squash_max_seqnum snapshots the youngest pre-squash seqnum
+        # at ic_squash time. The safety net only squashes completions with
+        # `boundary < seqnum <= max_seqnum`. Post-squash completions
+        # (seqnum > max_seqnum, from the redirect path) are NOT squashed.
+        # Without this, the static `seqnum > boundary` check incorrectly
+        # squashes post-squash completions because fetch's seqnum counter
+        # is monotonic and never resets.
+        s.state_squash_max_seqnum = [0] * s.cfg_max_threads
 
         # -------------------------------------------------------------------
         # Pending — Layer 1 CalleeIfcCL → @update_ff
@@ -115,6 +123,7 @@ class WriteBackCL(Component):
         s.pending_issued = [0] * s.cfg_max_threads       # ro_inst_issued delta
         s.pending_complete = [0] * s.cfg_max_threads     # completion delta
         s.pending_squash_boundary = [0] * s.cfg_max_threads  # ic_squash delta
+        s.pending_squash_max_seqnum = [0] * s.cfg_max_threads  # ic_squash delta
 
         # -------------------------------------------------------------------
         # CallerIfcCL outputs
@@ -147,7 +156,6 @@ class WriteBackCL(Component):
         # -------------------------------------------------------------------
         def _fu_complete_method():
             def method(bundle):
-                print(f"DBG WB-FU_COMPLETE seqnum={bundle.seqnum} tid={bundle.tid} squashed={bundle.squashed}")
                 s.pending_completion_inserts.append(bundle)
                 s.pending_complete[bundle.tid] += 1
             return method
@@ -176,10 +184,15 @@ class WriteBackCL(Component):
 
         # -------------------------------------------------------------------
         # Layer 1: ic_squash CalleeIfcCL
+        # BUGFIX: now accepts max_seqnum (youngest pre-squash seqnum from IQ).
+        # The safety net uses `boundary < seqnum <= max_seqnum` to distinguish
+        # pre-squash completions (drain as NOPs) from post-squash completions
+        # (from redirect path, issue normally).
         # -------------------------------------------------------------------
         def _ic_squash_method():
-            def method(tid, seqnum):
+            def method(tid, seqnum, max_seqnum):
                 s.pending_squash_boundary[tid] = seqnum
+                s.pending_squash_max_seqnum[tid] = max_seqnum
             return method
 
         s.ic_squash = CalleeIfcCL(method=_ic_squash_method(), rdy=lambda: True)
@@ -364,14 +377,17 @@ class WriteBackCL(Component):
                     continue
 
                 # Squash check at completion (pop-time).
-                # WB-NEW-11: boundary==0 means no squash active (all seqnums
-                # pass). Theoretical edge: seqnum==0 could be treated as
-                # not-squashed even with an active squash, but seqnum 0 only
-                # exists at boot (no squash at boot). Boundary auto-clears
-                # when drained, so persistent squash is impossible.
+                # BUGFIX: Use `boundary < seqnum <= max_seqnum` to distinguish
+                # pre-squash completions (drain as NOPs) from post-squash
+                # completions (from redirect path, issue normally). The old
+                # `seqnum > boundary` check incorrectly squashed post-squash
+                # completions because fetch's seqnum counter is monotonic.
+                # max_seqnum is snapshotted from IQ at ic_squash time.
                 is_squashed = bundle.squashed
                 if not is_squashed and s.state_squash_boundary[bundle.tid] > 0:
-                    if bundle.seqnum > s.state_squash_boundary[bundle.tid]:
+                    bnd = s.state_squash_boundary[bundle.tid]
+                    max_sn = s.state_squash_max_seqnum[bundle.tid]
+                    if bnd < bundle.seqnum <= max_sn:
                         is_squashed = True
 
                 if is_squashed:
@@ -494,10 +510,12 @@ class WriteBackCL(Component):
                 s.state_next_slot = 0
                 s.state_in_flight_count = [0] * s.cfg_max_threads
                 s.state_squash_boundary = [0] * s.cfg_max_threads
+                s.state_squash_max_seqnum = [0] * s.cfg_max_threads
                 s.pending_completion_inserts = []
                 s.pending_issued = [0] * s.cfg_max_threads
                 s.pending_complete = [0] * s.cfg_max_threads
                 s.pending_squash_boundary = [0] * s.cfg_max_threads
+                s.pending_squash_max_seqnum = [0] * s.cfg_max_threads
                 s.pending_ic_drain_valid = [False] * s.cfg_max_threads
                 s.pending_ic_drain_flag = [False] * s.cfg_max_threads
                 s.state_ic_drain = [False] * s.cfg_max_threads
@@ -553,7 +571,10 @@ class WriteBackCL(Component):
                     if s.pending_squash_boundary[tid] > 0:
                         s.state_squash_boundary[tid] = (
                             s.pending_squash_boundary[tid])
+                        s.state_squash_max_seqnum[tid] = (
+                            s.pending_squash_max_seqnum[tid])
                         s.pending_squash_boundary[tid] = 0
+                        s.pending_squash_max_seqnum[tid] = 0
 
                 # ---- 5. Auto-clear squash boundary when drained ----
                 for tid in range(s.cfg_max_threads):
@@ -566,6 +587,7 @@ class WriteBackCL(Component):
                                 break
                         if not has_pending:
                             s.state_squash_boundary[tid] = 0
+                            s.state_squash_max_seqnum[tid] = 0
 
                 # ---- 6. Commit ic_drain -> state_ic_drain ----
                 for tid in range(s.cfg_max_threads):

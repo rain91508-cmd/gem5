@@ -66,7 +66,8 @@ class DynInstDecodeRename:
             "dr_inst_pred_pc": _u64(self.dr_inst_pred_pc),
             "dr_inst_is_macroop": bool(self.dr_inst_is_macroop),
             "dr_inst_static_opcode": _u32(self.dr_inst_static_opcode),
-            "dr_inst_op_class": self.dr_inst_op_class & 0xF,
+            # BUGFIX: mask must match OpClassWidth=5 (IprAccessOp=16 is 5 bits).
+            "dr_inst_op_class": self.dr_inst_op_class & 0x1F,
             "dr_inst_num_srcs": self.dr_inst_num_srcs,
             "dr_inst_num_dests": self.dr_inst_num_dests,
             "dr_inst_flat_dest_reg": [

@@ -224,7 +224,7 @@ class TestInFlightCounter:
         """
         dut = make_write_back()
         dut.ro_inst_issued(seqnum=10, tid=0)  # in-flight → prevents auto-clear
-        dut.ic_squash(tid=0, seqnum=100)
+        dut.ic_squash(tid=0, seqnum=100, max_seqnum=10000)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_squash_boundary[0] == 100
@@ -351,7 +351,7 @@ class TestSquashAtCompletion:
         # preventing auto-clear from clearing the boundary.
         dut.ro_inst_issued(seqnum=60, tid=0)
         # Set squash boundary to 50
-        dut.ic_squash(tid=0, seqnum=50)
+        dut.ic_squash(tid=0, seqnum=50, max_seqnum=10000)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_squash_boundary[0] == 50
@@ -653,7 +653,7 @@ class TestPendingWBQueue:
         dut.ro_inst_issued(seqnum=10, tid=0)
         dut.ro_inst_issued(seqnum=20, tid=0)
         dut.ro_inst_issued(seqnum=30, tid=0)
-        dut.ic_squash(tid=0, seqnum=15)
+        dut.ic_squash(tid=0, seqnum=15, max_seqnum=10000)
         dut.sim_tick()
         dut.sim_tick()
         assert dut.state_squash_boundary[0] == 15
@@ -1077,7 +1077,7 @@ class TestSquashBoundaryAutoClear:
         # Issue instruction (counter → 1)
         dut.ro_inst_issued(seqnum=10, tid=0)
         # Squash (boundary → 5)
-        dut.ic_squash(tid=0, seqnum=5)
+        dut.ic_squash(tid=0, seqnum=5, max_seqnum=10000)
         dut.sim_tick()  # commit issued + boundary
         assert dut.state_in_flight_count[0] == 1
         assert dut.state_squash_boundary[0] == 5
@@ -1106,7 +1106,7 @@ class TestSquashBoundaryAutoClear:
         # Issue 2 instructions (counter → 2)
         dut.ro_inst_issued(seqnum=10, tid=0)
         dut.ro_inst_issued(seqnum=11, tid=0)
-        dut.ic_squash(tid=0, seqnum=5)
+        dut.ic_squash(tid=0, seqnum=5, max_seqnum=10000)
         dut.sim_tick()
         assert dut.state_in_flight_count[0] == 2
 
@@ -1128,7 +1128,7 @@ class TestSquashBoundaryAutoClear:
         """
         dut = make_write_back()
         dut.ro_inst_issued(seqnum=10, tid=0)
-        dut.ic_squash(tid=0, seqnum=5)
+        dut.ic_squash(tid=0, seqnum=5, max_seqnum=10000)
         dut.sim_tick()
         # Complete (counter → 0) but don't tick to process yet
         bundle = FUCompleteBundle(valid=True, seqnum=10, tid=0, dest_count=0)

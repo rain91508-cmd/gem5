@@ -90,6 +90,14 @@ class IntIQCL(Component):
         s.state_entries = _make_state_entries()
         s.state_age_matrix = _make_age_matrix()
         s.state_squash_boundary = [0] * s.cfg_max_threads
+        # Youngest seqnum in IQ at squash time. Entries with seqnum > boundary
+        # AND seqnum <= squash_max_seqnum are pre-squash (should be drained as
+        # NOPs). Entries with seqnum > squash_max_seqnum are post-squash (from
+        # the redirect path, should NOT be squashed). Without this, the lazy
+        # squash's static seqnum threshold incorrectly squashes new (post-squash)
+        # entries because their seqnums are also > boundary (fetch's seqnum
+        # counter is monotonic and not reset on squash).
+        s.state_squash_max_seqnum = [0] * s.cfg_max_threads
 
         # -------------------------------------------------------------------
         # Layer 1 pending: dispatch insert, squash delta
@@ -152,6 +160,7 @@ class IntIQCL(Component):
         # slots combinationally, returns local indices. No state mutation
         # in method body — entries are marked valid in @update_ff.
         # -------------------------------------------------------------------
+
         def _dispatch_method(reqs):
             # Combinational free-slot scan (ADR 0033 §2).
             # Returns up to len(reqs) distinct local indices.
@@ -197,6 +206,26 @@ class IntIQCL(Component):
         s.iq_dispatch = CalleeIfcCL(
             method=_dispatch_method, rdy=_dispatch_rdy,
         )
+
+        # -------------------------------------------------------------------
+        # Query: free_count() -> int
+        # Returns the number of free slots considering both committed
+        # state_entries and pending_inserts (not yet committed). Used by
+        # Dispatch's per-cluster batch collection to avoid collecting more
+        # instructions than the cluster can accept in one cycle (the
+        # permissive _dispatch_rdy() only returns True/False, not the count,
+        # so batch-level over-commitment was possible — dispatch-loss bug
+        # variant where sn=N is popped from FIFO but iq_dispatch returns -1).
+        # Each instruction takes exactly 1 slot in IntIQ/Float/Branch/Vector.
+        # -------------------------------------------------------------------
+        def _free_count():
+            used = 0
+            for i in range(s.cfg_iq_size):
+                if s.state_entries[i]["valid"]:
+                    used += 1
+            return s.cfg_iq_size - used - len(s.pending_inserts)
+
+        s._free_count = _free_count
 
         # -------------------------------------------------------------------
         # Layer 1: add_consumer CalleeIfcCL (ADR 0033 §3)
@@ -407,6 +436,11 @@ class IntIQCL(Component):
             # waiting for fu_real_complete). Issued entries do NOT
             # participate in age ordering (don't block younger entries).
             # R24: pre-allocated claimed array instead of set()
+            #
+            # Squash fix: squashed entries (seqnum > boundary) are issued as
+            # NOPs regardless of all_srcs_ready, so they can be drained even
+            # if their producers were also squashed and never woke them up.
+            # This is required for the squash boundary to eventually clear.
             claimed = [False] * s.cfg_iq_size
             for _ in range(s.cfg_issue_width):
                 best_idx = -1
@@ -414,16 +448,37 @@ class IntIQCL(Component):
                     if claimed[i]:
                         continue
                     entry = s.state_entries[i]
-                    if not entry["valid"] or entry["issued"] or not entry["all_srcs_ready"]:
+                    if not entry["valid"] or entry["issued"]:
                         continue
-                    # Non-speculative entries: skip until released by Commit
                     if entry["is_non_spec"]:
+                        continue
+                    # Squash fix: squashed entries bypass all_srcs_ready check.
+                    # Only PRE-squash entries (boundary < seqnum <= max_seqnum)
+                    # are drained as NOPs. Post-squash entries (seqnum > max_seqnum)
+                    # are from the redirect path and must issue normally.
+                    entry_sq = False
+                    if entry["inst"] and s.state_squash_boundary[entry["tid"]] > 0:
+                        bnd = s.state_squash_boundary[entry["tid"]]
+                        max_sn = s.state_squash_max_seqnum[entry["tid"]]
+                        if bnd < entry["inst"].seqnum <= max_sn:
+                            entry_sq = True
+                    if not entry_sq and not entry["all_srcs_ready"]:
                         continue
                     is_oldest = True
                     for j in range(s.cfg_iq_size):
                         # ADR 0033 §9: exclude issued entries from age ordering
-                        if j != i and s.state_entries[j]["valid"] and not s.state_entries[j]["issued"] and s.state_entries[j]["all_srcs_ready"]:
-                            if not claimed[j] and s.state_age_matrix[j][i]:
+                        if j != i and s.state_entries[j]["valid"] and not s.state_entries[j]["issued"]:
+                            j_entry = s.state_entries[j]
+                            # Squash fix: squashed entries participate in age ordering.
+                            # Only PRE-squash entries (boundary < seqnum <= max_sn).
+                            j_sq = False
+                            if j_entry["inst"] and s.state_squash_boundary[j_entry["tid"]] > 0:
+                                bnd = s.state_squash_boundary[j_entry["tid"]]
+                                max_sn = s.state_squash_max_seqnum[j_entry["tid"]]
+                                if bnd < j_entry["inst"].seqnum <= max_sn:
+                                    j_sq = True
+                            j_eligible = j_sq or j_entry["all_srcs_ready"]
+                            if not claimed[j] and j_eligible and s.state_age_matrix[j][i]:
                                 is_oldest = False
                                 break
                     if is_oldest:
@@ -437,11 +492,14 @@ class IntIQCL(Component):
                     break
                 claimed[best_idx] = True
                 entry = s.state_entries[best_idx]
-                # Squash check at issue time (reads state_squash_boundary)
+                # Squash check at issue time (reads state_squash_boundary).
+                # Only PRE-squash entries (boundary < seqnum <= max_sn) are NOPs.
                 tid = entry["tid"]
                 squashed = False
                 if entry["inst"] and s.state_squash_boundary[tid] > 0:
-                    if entry["inst"].seqnum > s.state_squash_boundary[tid]:
+                    bnd = s.state_squash_boundary[tid]
+                    max_sn = s.state_squash_max_seqnum[tid]
+                    if bnd < entry["inst"].seqnum <= max_sn:
                         squashed = True
                 # Issue via CallerIfcCL (combinational — same cycle).
                 # ReadOperand buffers into pending_fromiq in fromIQ(),
@@ -466,16 +524,18 @@ class IntIQCL(Component):
         # -------------------------------------------------------------------
         # Layer 4: @update_once — fire _broadcast_wakeup for pending fu_real_completes
         #
-        # ADR 0033 §10: After @update_ff deallocates the producer's entry
-        # (using the captured local_idx), this block fires the wakeup
-        # broadcast using the captured mask. The mask was captured
-        # combinationally in _fu_real_complete_method (Layer 1), so it's
-        # safe to use even after the entry is deallocated.
+        # ADR 0033 §10: This block fires the wakeup broadcast using the
+        # captured mask (snapshotted combinationally in _fu_real_complete_method
+        # at Layer 1). The entry dealloc happens in @update_ff (section 3c)
+        # using the captured local_idx.
         #
-        # This block CLEARS pending_fu_real_completes (last consumer).
-        # @update_ff reads pending_fu_real_completes for dealloc but does
-        # NOT clear it — clearing is deferred to this block to ensure
-        # the broadcast fires exactly once.
+        # BUGFIX: This block must NOT clear pending_fu_real_completes.
+        # pymtl3 executes @update_once BEFORE @update_ff in each tick.
+        # If this block cleared the list, section 3c (@update_ff) would
+        # see an empty list and never deallocate entries — causing IQ
+        # entries to leak (issued=True forever) and eventually deadlock
+        # the pipeline when all slots fill up. Clearing is now done at
+        # the end of section 3c in @update_ff.
         # -------------------------------------------------------------------
         @update_once
         def up_fu_complete():
@@ -483,7 +543,6 @@ class IntIQCL(Component):
                 wakeup_mask, _local_idx = s.pending_fu_real_completes[fci]
                 if s.broadcast_wakeup.rdy():
                     s.broadcast_wakeup(wakeup_mask)
-            s.pending_fu_real_completes.clear()
 
         s.up_fu_complete = up_fu_complete
 
@@ -493,7 +552,8 @@ class IntIQCL(Component):
         # ADR 0033 §12: Speculative wakeup. Broadcasts decrement (same
         # CallerIfcCL as fu_real_complete) to consumers. The acked_mask
         # and last_ack_mask mutations are committed by @update_ff (3e).
-        # This block CLEARS pending_fu_early_completes (last consumer).
+        # BUGFIX: Do NOT clear pending_fu_early_completes here — same
+        # ordering bug as up_fu_complete. Clearing is done at end of 3e.
         # -------------------------------------------------------------------
         @update_once
         def up_fu_early_complete():
@@ -501,7 +561,6 @@ class IntIQCL(Component):
                 wakeup_mask, _local_idx = s.pending_fu_early_completes[eci]
                 if s.broadcast_wakeup.rdy():
                     s.broadcast_wakeup(wakeup_mask)
-            s.pending_fu_early_completes.clear()
 
         s.up_fu_early_complete = up_fu_early_complete
 
@@ -510,8 +569,9 @@ class IntIQCL(Component):
         #
         # ADR 0033 §12: Speculative wakeup undo. Broadcasts increment to
         # consumers (mirrors broadcast_wakeup but for NACK). The acked_mask
-        # clear is committed by @update_ff (3f). This block CLEARS
-        # pending_fu_nacks (last consumer).
+        # clear is committed by @update_ff (3f).
+        # BUGFIX: Do NOT clear pending_fu_nacks here — same ordering bug
+        # as up_fu_complete. Clearing is done at end of 3f.
         # -------------------------------------------------------------------
         @update_once
         def up_fu_nack():
@@ -519,7 +579,6 @@ class IntIQCL(Component):
                 nack_mask, _local_idx = s.pending_fu_nacks[nci]
                 if s.broadcast_nack.rdy():
                     s.broadcast_nack(nack_mask)
-            s.pending_fu_nacks.clear()
 
         s.up_fu_nack = up_fu_nack
 
@@ -536,6 +595,7 @@ class IntIQCL(Component):
                 s.state_entries = _make_state_entries()
                 s.state_age_matrix = _make_age_matrix()
                 s.state_squash_boundary = [0] * s.cfg_max_threads
+                s.state_squash_max_seqnum = [0] * s.cfg_max_threads
                 s.pending_inserts = []
                 s.pending_squash = [0] * s.cfg_max_threads
                 s.pending_issues = []
@@ -664,23 +724,27 @@ class IntIQCL(Component):
                 # --- 3c. Apply fu_real_complete deallocs (ADR 0033 §9, §10) ---
                 # Deallocate the producer's entry. The wakeup broadcast is
                 # fired by up_fu_complete (@update_once) using the captured
-                # mask. This block does NOT clear pending_fu_real_completes —
-                # up_fu_complete clears it after firing the broadcast.
-                for fci in range(len(s.pending_fu_real_completes)):
-                    _wakeup_mask, p_idx = s.pending_fu_real_completes[fci]
-                    if 0 <= p_idx < s.cfg_iq_size:
-                        entry = s.state_entries[p_idx]
-                        if entry["valid"]:
-                            entry["valid"] = False
-                            entry["inst"] = None
-                            entry["issued"] = False  # ADR 0033 §9: clear issued on dealloc
-                            entry["consumer_mask"] = 0
+                # mask. This block CLEARS pending_fu_real_completes after
+                # deallocating (BUGFIX: was previously cleared in
+                # up_fu_complete @update_once, but pymtl3 runs @update_once
+                # BEFORE @update_ff, so section 3c never saw any entries).
+                if s.pending_fu_real_completes:
+                    for fci in range(len(s.pending_fu_real_completes)):
+                        _wakeup_mask, p_idx = s.pending_fu_real_completes[fci]
+                        if 0 <= p_idx < s.cfg_iq_size:
+                            entry = s.state_entries[p_idx]
+                            if entry["valid"]:
+                                entry["valid"] = False
+                                entry["inst"] = None
+                                entry["issued"] = False  # ADR 0033 §9: clear issued on dealloc
+                                entry["consumer_mask"] = 0
                             entry["acked_mask"] = 0
                             entry["last_ack_mask"] = 0
                             # Clear age_matrix row and col
                             for j in range(s.cfg_iq_size):
                                 s.state_age_matrix[p_idx][j] = False
                                 s.state_age_matrix[j][p_idx] = False
+                s.pending_fu_real_completes.clear()
 
                 # --- 3d. Apply _wb_wakeup decrements (ADR 0033 §4, §10) ---
                 # For each pending wakeup_mask, iterate valid entries; if
@@ -707,9 +771,9 @@ class IntIQCL(Component):
                 # For each (wakeup_mask, local_idx): snapshot last_ack_mask
                 # = wakeup_mask and set acked_mask bits. The broadcast was
                 # already fired by up_fu_early_complete (@update_once) using
-                # the captured wakeup_mask. This block does NOT clear
-                # pending_fu_early_completes — up_fu_early_complete clears it
-                # after firing the broadcast.
+                # the captured wakeup_mask. This block CLEARS
+                # pending_fu_early_completes after applying (BUGFIX: was
+                # previously cleared in up_fu_early_complete @update_once).
                 for eci in range(len(s.pending_fu_early_completes)):
                     wakeup_mask, p_idx = s.pending_fu_early_completes[eci]
                     if 0 <= p_idx < s.cfg_iq_size:
@@ -720,6 +784,7 @@ class IntIQCL(Component):
                             # Mark these consumers as acked (so fu_real_complete
                             # skips them in consumer_mask & ~acked_mask)
                             entry["acked_mask"] |= wakeup_mask
+                s.pending_fu_early_completes.clear()
 
                 # --- 3f. Apply fu_nack (ADR 0033 §12) ---
                 # For each (nack_mask, local_idx): clear acked_mask bits.
@@ -727,8 +792,9 @@ class IntIQCL(Component):
                 # using the captured nack_mask (= last_ack_mask snapshot, NOT
                 # current consumer_mask). Clearing acked_mask means a subsequent
                 # fu_real_complete will broadcast ALL consumers (including those
-                # previously acked but now NACKed). This block does NOT clear
-                # pending_fu_nacks — up_fu_nack clears it after firing.
+                # previously acked but now NACKed). This block CLEARS
+                # pending_fu_nacks after applying (BUGFIX: was previously
+                # cleared in up_fu_nack @update_once).
                 for nci in range(len(s.pending_fu_nacks)):
                     _nack_mask, p_idx = s.pending_fu_nacks[nci]
                     if 0 <= p_idx < s.cfg_iq_size:
@@ -736,6 +802,7 @@ class IntIQCL(Component):
                         if entry["valid"]:
                             # Clear all acked bits — undo the speculative ack
                             entry["acked_mask"] = 0
+                s.pending_fu_nacks.clear()
 
                 # --- 3g. Apply wb_nack increments (ADR 0033 §12) ---
                 # For each pending nack_mask, iterate valid entries; if entry's
@@ -773,29 +840,48 @@ class IntIQCL(Component):
                 # §14 NACKed-entry-pinning: a squashed producer's consumer_mask
                 # must be readable for wakeup broadcast when it eventually
                 # issues and fires fu_real_complete.
+                #
+                # BUGFIX: Also snapshot the youngest seqnum currently in the IQ
+                # (state_squash_max_seqnum). Post-squash entries (from the
+                # redirect path) have seqnum > max_seqnum and must NOT be
+                # squashed. Without this, the static seqnum threshold
+                # (seqnum > boundary) incorrectly squashes new entries because
+                # fetch's seqnum counter is monotonic and never resets.
                 _squash_this_cycle = [False] * s.cfg_max_threads
                 for tid in range(s.cfg_max_threads):
                     if s.pending_squash[tid] > 0:
                         s.state_squash_boundary[tid] = s.pending_squash[tid]
+                        # Snapshot youngest seqnum of pre-squash entries
+                        max_sn = 0
+                        for i in range(s.cfg_iq_size):
+                            e = s.state_entries[i]
+                            if (e["valid"] and e["tid"] == tid
+                                    and e["seqnum"] > s.pending_squash[tid]
+                                    and e["seqnum"] > max_sn):
+                                max_sn = e["seqnum"]
+                        s.state_squash_max_seqnum[tid] = max_sn
                         s.pending_squash[tid] = 0
                         _squash_this_cycle[tid] = True
 
-                # --- 6. Auto-clear squash boundary when IQ empty for tid ---
-                # ADR 0033 Dependencies: clear boundary ONLY when no valid
-                # entries remain for that tid (matching WriteBack pattern),
-                # NOT by scanning for squashed entries. Skip auto-clear in
-                # the same cycle as the squash to let the boundary persist
-                # for at least one cycle.
+                # --- 6. Auto-clear squash boundary when all squashed entries drained ---
+                # Squash fix: clear boundary when no PRE-SQUASH entries remain
+                # (entries with boundary < seqnum <= squash_max_seqnum).
+                # Post-squash entries (seqnum > squash_max_seqnum) do NOT count —
+                # they're from the redirect path and should keep the boundary
+                # from clearing until all pre-squash entries are drained.
                 for tid in range(s.cfg_max_threads):
                     if s.state_squash_boundary[tid] > 0 and not _squash_this_cycle[tid]:
-                        has_any = False
+                        has_squashed = False
                         for i in range(s.cfg_iq_size):
                             entry_i = s.state_entries[i]
-                            if entry_i["valid"] and entry_i["tid"] == tid:
-                                has_any = True
+                            if (entry_i["valid"] and entry_i["tid"] == tid
+                                    and entry_i["seqnum"] > s.state_squash_boundary[tid]
+                                    and entry_i["seqnum"] <= s.state_squash_max_seqnum[tid]):
+                                has_squashed = True
                                 break
-                        if not has_any:
+                        if not has_squashed:
                             s.state_squash_boundary[tid] = 0
+                            s.state_squash_max_seqnum[tid] = 0
 
         s.up_commit = up_commit
 

@@ -468,17 +468,6 @@ class FUPoolCL(Component):
                     operands = _build_operands(req.inst, req.operands_data)
                     result = req.inst.compute(operands)
 
-                    # DBG: trace compute for test_6/test_7 instructions
-                    _pc = getattr(req.inst, 'pc', 0)
-                    _seqnum = req.seqnum
-                    if 60 <= _seqnum <= 500:
-                        _cat = getattr(req.inst, 'category', '?')
-                        _r0 = getattr(result, 'result_0', '?')
-                        _od = req.operands_data
-                        _od_str = [f"0x{x & 0xFFFFFFFFFFFFFFFF:x}" if isinstance(x, int) else str(x) for x in _od]
-                        _r0_str = f"0x{_r0 & 0xFFFFFFFFFFFFFFFF:x}" if isinstance(_r0, int) else str(_r0)
-                        print(f"DBG FU-COMPUTE seqnum={_seqnum} pc=0x{_pc:x} cat={_cat} opers={_od_str} result_0={_r0_str}")
-
                     # Extract results
                     if _extract_results is not None:
                         category = getattr(req.inst, 'category', None)
@@ -623,7 +612,6 @@ class FUPoolCL(Component):
             elif category == 'JUMP_JAL':
                 _pc = getattr(inst, 'pc', 0)
                 _imm = getattr(inst, 'imm', 0)
-                print(f"DBG FU-JAL pc={hex(_pc)} imm={hex(_imm)} target={hex(_pc + _imm)}")
                 return JumpJalOperands(
                     pc_val=_pc,
                     npc_val=getattr(inst, 'npc', 0),
@@ -832,6 +820,28 @@ class FUPoolCL(Component):
             # seqnum). Fire fu_early_complete immediately for matches.
             # The IQ's acked_mask state machine is idempotent — re-ack on
             # natural completion is a no-op (same bit set twice).
+            #
+            # BUGFIX 1: Also mark ALL in-flight bundles with seqnum > boundary
+            # as squashed=True. At ic_squash time, ALL in-flight instructions
+            # are pre-squash (post-squash instructions haven't been issued yet
+            # — the squash signal stops fetch/dispatch, and new instructions
+            # only arrive after the redirect). Without this mark, in-flight
+            # pre-squash completions arrive at WB with bundle.squashed=False,
+            # and WB's safety net (seqnum > boundary) incorrectly catches
+            # post-squash completions too (their seqnums are also > boundary
+            # due to fetch's monotonic seqnum counter).
+            #
+            # BUGFIX 2: Also queue (cluster_id, iq_local_id) for these bundles
+            # in pending_fast_path_completes so fu_real_complete fires to
+            # deallocate the IQ entry. Without this, the IQ entry stays
+            # valid (issued=True) forever because up_fire_completions skips
+            # fu_real_complete when bundle.squashed=True. This causes the IQ
+            # slot to leak, eventually stalling the pipeline when all slots
+            # are occupied by squashed-but-not-deallocated entries.
+            # LDA bundles are excluded (LSQ owns fu_real_complete for LDA).
+            # The IQ's fu_real_complete is idempotent — if the entry was
+            # already deallocated (e.g., squashed-at-issue fast-path), the
+            # second call is a no-op (entry["valid"] guard in up_commit 3c).
             for bundle_arr in (s.pending_compute_int, s.pending_compute_float,
                                s.pending_compute_branch,
                                s.pending_compute_vector,
@@ -842,12 +852,23 @@ class FUPoolCL(Component):
                                s.state_complete_mem):
                 for fu in range(s.cfg_max_num_fus):
                     b = bundle_arr[fu]
-                    if b.valid and b.tid == tid and b.seqnum == seqnum:
-                        # ADR 0033 §12 Q16: force-early-complete fires
-                        # immediately, bypassing normal speculation timing.
-                        s.fu_early_complete(
-                            b.wbinfo.cluster_id, b.wbinfo.iq_local_id
-                        )
+                    if b.valid and b.tid == tid:
+                        if b.seqnum == seqnum:
+                            # ADR 0033 §12 Q16: force-early-complete fires
+                            # immediately, bypassing normal speculation timing.
+                            s.fu_early_complete(
+                                b.wbinfo.cluster_id, b.wbinfo.iq_local_id
+                            )
+                        elif b.seqnum > seqnum:
+                            # Mark in-flight pre-squash bundles as squashed
+                            # so WB's safety net doesn't need to catch them.
+                            b.squashed = True
+                            # BUGFIX 2: Queue fu_real_complete to deallocate
+                            # the IQ entry. Skip LDA (LSQ owns it).
+                            if b.uop_type != MemUopType.LDA:
+                                s.pending_fast_path_completes.append(
+                                    (b.wbinfo.cluster_id, b.wbinfo.iq_local_id)
+                                )
 
         def _ic_squash_rdy():
             return True
@@ -888,7 +909,6 @@ class FUPoolCL(Component):
                 if s.state_complete_int[fu].valid:
                     bundle = s.state_complete_int[fu]
                     s.pending_complete_fired_int[fu] = True
-                    print(f"DBG FU-COMPLETE seqnum={bundle.seqnum} fu={fu} squashed={bundle.squashed}")
                     s.fu_complete(bundle)
                     if not bundle.squashed and bundle.uop_type not in _mem_skip:
                         s.fu_real_complete(
