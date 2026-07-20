@@ -127,7 +127,6 @@ class O3CoreBareMetalTbCL(Component):
         s._icache_resp_fifo = []  # list of [ICacheToFetchResp, countdown]
 
         def _icache_req_method(req):
-            print(f"DBG ICACHE-REQ vaddr=0x{req.icache_req_vaddr:x} txn={req.icache_req_txn_id}")
             s._icache_pending.append(req)
 
         s._icache_req_method = _icache_req_method
@@ -154,7 +153,6 @@ class O3CoreBareMetalTbCL(Component):
                     icache_resp_ready=True,
                 )
                 if s._cfg_mem_latency == 0:
-                    print(f"DBG ICACHE-RESP vaddr=0x{req.icache_req_vaddr:x} txn={req.icache_req_txn_id} fault={fault}")
                     s.core.icache_resp(resp)
                 else:
                     s._icache_resp_fifo.append([resp, s._cfg_mem_latency])

@@ -297,6 +297,26 @@ class IntIQCL(Component):
                 if entry["valid"]:
                     # Capture wakeup mask combinationally (ADR 0033 §10)
                     wakeup_mask = entry["consumer_mask"] & ~entry["acked_mask"]
+                    # ADR 0033 §10: Fire broadcast_wakeup IMMEDIATELY here.
+                    # This method is called synchronously from FUPool's
+                    # up_fire_completions (@update_once). The previous design
+                    # buffered the mask in pending_fu_real_completes and fired
+                    # broadcast_wakeup from up_fu_complete (@update_once). However,
+                    # the M(s.fu_real_complete) < U(up_fu_complete) constraint
+                    # is not respected for cross-component method calls, causing
+                    # up_fu_complete to run BEFORE this method appends to the list.
+                    # Firing here ensures the wakeup propagates in the same
+                    # @update_once phase (FUPool's up_fire_completions), so
+                    # IQCL parent's up_fanout_wakeup sees the mask either in
+                    # the same cycle (if scheduled after FUPool's block) or
+                    # the next cycle (worst case 1-cycle wakeup latency).
+                    _sn = entry["inst"].seqnum if entry["inst"] else -1
+                    _base = s.cfg_cluster_base
+                    if wakeup_mask and s.broadcast_wakeup.rdy():
+                        s.broadcast_wakeup(wakeup_mask)
+                    # Buffer (wakeup_mask, local_idx) for @update_ff section 3c
+                    # to deallocate the entry. The mask is redundant with the
+                    # broadcast above but kept for the dealloc path.
                     s.pending_fu_real_completes.append((wakeup_mask, producer_local_idx))
 
         def _fu_real_complete_rdy():
@@ -339,6 +359,11 @@ class IntIQCL(Component):
                 if entry["valid"]:
                     # Capture ack mask = current consumer_mask (ADR 0033 §12)
                     wakeup_mask = entry["consumer_mask"]
+                    # Fire broadcast_wakeup directly (see _fu_real_complete_method
+                    # for explanation of why this is done here instead of in
+                    # up_fu_early_complete @update_once).
+                    if wakeup_mask and s.broadcast_wakeup.rdy():
+                        s.broadcast_wakeup(wakeup_mask)
                     s.pending_fu_early_completes.append((wakeup_mask, producer_local_idx))
 
         def _fu_early_complete_rdy():
@@ -363,6 +388,11 @@ class IntIQCL(Component):
                 if entry["valid"]:
                     # ADR 0033 §12: use last_ack_mask snapshot, NOT current consumer_mask
                     nack_mask = entry["last_ack_mask"]
+                    # Fire broadcast_nack directly (see _fu_real_complete_method
+                    # for explanation of why this is done here instead of in
+                    # up_fu_nack @update_once).
+                    if nack_mask and s.broadcast_nack.rdy():
+                        s.broadcast_nack(nack_mask)
                     s.pending_fu_nacks.append((nack_mask, producer_local_idx))
 
         def _fu_nack_rdy():
@@ -522,63 +552,57 @@ class IntIQCL(Component):
         s.up_process = up_process
 
         # -------------------------------------------------------------------
-        # Layer 4: @update_once — fire _broadcast_wakeup for pending fu_real_completes
+        # Layer 4: @update_once — (REMOVED) fire _broadcast_wakeup for pending fu_real_completes
         #
-        # ADR 0033 §10: This block fires the wakeup broadcast using the
-        # captured mask (snapshotted combinationally in _fu_real_complete_method
-        # at Layer 1). The entry dealloc happens in @update_ff (section 3c)
-        # using the captured local_idx.
+        # ADR 0033 §10: The wakeup broadcast is now fired directly in
+        # _fu_real_complete_method (Layer 1, called synchronously from
+        # FUPool's up_fire_completions). The previous design buffered the
+        # mask in pending_fu_real_completes and fired broadcast_wakeup
+        # from this @update_once block. However, pymtl3's constraint
+        # M(s.fu_real_complete) < U(up_fu_complete) was not respected for
+        # cross-component method calls, causing up_fu_complete to run
+        # BEFORE _fu_real_complete_method appended to the list. This left
+        # pending_fu_real_completes always empty when up_fu_complete ran,
+        # so broadcast_wakeup was never fired. The fix is to fire
+        # broadcast_wakeup directly in _fu_real_complete_method, which is
+        # guaranteed to run during FUPool's up_fire_completions (@update_once).
         #
-        # BUGFIX: This block must NOT clear pending_fu_real_completes.
-        # pymtl3 executes @update_once BEFORE @update_ff in each tick.
-        # If this block cleared the list, section 3c (@update_ff) would
-        # see an empty list and never deallocate entries — causing IQ
-        # entries to leak (issued=True forever) and eventually deadlock
-        # the pipeline when all slots fill up. Clearing is now done at
-        # the end of section 3c in @update_ff.
+        # This block is kept as a no-op to preserve the @update_once
+        # registration (and the M<U constraint which is now vacuous).
+        # The entry dealloc still happens in @update_ff section 3c.
         # -------------------------------------------------------------------
         @update_once
         def up_fu_complete():
-            for fci in range(len(s.pending_fu_real_completes)):
-                wakeup_mask, _local_idx = s.pending_fu_real_completes[fci]
-                if s.broadcast_wakeup.rdy():
-                    s.broadcast_wakeup(wakeup_mask)
+            pass
 
         s.up_fu_complete = up_fu_complete
 
         # -------------------------------------------------------------------
-        # Layer 4: @update_once — fire broadcast_wakeup for pending fu_early_completes
+        # Layer 4: @update_once — (REMOVED) fire broadcast_wakeup for pending fu_early_completes
         #
-        # ADR 0033 §12: Speculative wakeup. Broadcasts decrement (same
-        # CallerIfcCL as fu_real_complete) to consumers. The acked_mask
-        # and last_ack_mask mutations are committed by @update_ff (3e).
-        # BUGFIX: Do NOT clear pending_fu_early_completes here — same
-        # ordering bug as up_fu_complete. Clearing is done at end of 3e.
+        # ADR 0033 §12: The wakeup broadcast is now fired directly in
+        # _fu_early_complete_method (see _fu_real_complete_method for
+        # explanation). This block is kept as a no-op to preserve the
+        # @update_once registration. The acked_mask/last_ack_mask mutations
+        # are committed by @update_ff section 3e.
         # -------------------------------------------------------------------
         @update_once
         def up_fu_early_complete():
-            for eci in range(len(s.pending_fu_early_completes)):
-                wakeup_mask, _local_idx = s.pending_fu_early_completes[eci]
-                if s.broadcast_wakeup.rdy():
-                    s.broadcast_wakeup(wakeup_mask)
+            pass
 
         s.up_fu_early_complete = up_fu_early_complete
 
         # -------------------------------------------------------------------
-        # Layer 4: @update_once — fire broadcast_nack for pending fu_nacks
+        # Layer 4: @update_once — (REMOVED) fire broadcast_nack for pending fu_nacks
         #
-        # ADR 0033 §12: Speculative wakeup undo. Broadcasts increment to
-        # consumers (mirrors broadcast_wakeup but for NACK). The acked_mask
-        # clear is committed by @update_ff (3f).
-        # BUGFIX: Do NOT clear pending_fu_nacks here — same ordering bug
-        # as up_fu_complete. Clearing is done at end of 3f.
+        # ADR 0033 §12: The nack broadcast is now fired directly in
+        # _fu_nack_method (see _fu_real_complete_method for explanation).
+        # This block is kept as a no-op to preserve the @update_once
+        # registration. The acked_mask clear is committed by @update_ff 3f.
         # -------------------------------------------------------------------
         @update_once
         def up_fu_nack():
-            for nci in range(len(s.pending_fu_nacks)):
-                nack_mask, _local_idx = s.pending_fu_nacks[nci]
-                if s.broadcast_nack.rdy():
-                    s.broadcast_nack(nack_mask)
+            pass
 
         s.up_fu_nack = up_fu_nack
 

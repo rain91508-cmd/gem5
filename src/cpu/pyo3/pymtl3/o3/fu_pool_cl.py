@@ -512,6 +512,8 @@ class FUPoolCL(Component):
                                 extracted.branch_taken != pred_taken or
                                 extracted.actual_target != pred_target
                             )
+                        else:
+                            pass
                     else:
                         # No extractor available — just store raw result
                         for d in range(req.dest_count):

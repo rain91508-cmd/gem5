@@ -616,7 +616,6 @@ class CommitCL(Component):
 
                 # trapSquash (Spec Section 3.6)
                 if s._state_trap_squash[tid]:
-                    print(f"DBG COMMIT-SQUASH trap tid={tid}")
                     s._next_trap_squash[tid] = False
                     s._next_trap_pending[tid] = False
                     # Bug Fix M4 (ADR 0005 §1): clear all trap-related state
@@ -661,7 +660,6 @@ class CommitCL(Component):
                 # squashAfter Phase 2 (Spec Section 3.8)
                 if (s._state_commit_status[tid] ==
                         CommitStatus.SquashAfterPending):
-                    print(f"DBG COMMIT-SQUASH squashAfter tid={tid} seqnum={s._state_squash_after_seqnum[tid]}")
                     sq_seqnum = s._state_squash_after_seqnum[tid]
                     commit_squash_seqnum[tid] = sq_seqnum
                     commit_new_status[tid] = CommitStatus.ROBSquashing
@@ -875,8 +873,6 @@ class CommitCL(Component):
 
                         # Update PC to head instruction's PC
                         commit_new_pc[selected_tid] = head.robhi_pc
-                        if head.robhi_seqnum <= 130:
-                            print(f"DBG COMMIT-PC tid={selected_tid} seqnum={head.robhi_seqnum} pc=0x{head.robhi_pc:x} status={head.robhi_status}")
 
                         # Step 6: If head is squashed, silently retire
                         if head.robhi_status == 2:

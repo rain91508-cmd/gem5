@@ -338,6 +338,7 @@ class IQCL(Component):
         # -------------------------------------------------------------------
         @update_once
         def up_fanout_wakeup():
+            _n = len(s.pending_broadcasts)
             for bi in range(len(s.pending_broadcasts)):
                 mask = s.pending_broadcasts[bi]
                 s.int_iq.wb_wakeup(mask)

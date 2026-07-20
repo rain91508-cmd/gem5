@@ -919,11 +919,15 @@ class SQStoreCL(Component):
                 idx = base + local_wb_it
                 entry = s.state_sq[idx]
                 # Skip invalid or already-committed entries (e.g., committed
-                # via direct store_writeback path).  Advance WBIt + decrement
-                # storesToWB without firing a D-Cache write.
+                # via direct store_writeback path).  Advance WBIt without
+                # firing a D-Cache write.  Only decrement storesToWB if the
+                # entry had canWB=True (otherwise storesToWB was never
+                # incremented for this entry — e.g., a squashed entry that
+                # was invalidated before commit_stores ran).
                 if not entry["valid"] or entry["committed"]:
                     s.next_storeWBIt[tid] = (local_wb_it + 1) % s.cfg_sq_per_thread
-                    s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
+                    if entry["canWB"]:
+                        s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
                     continue
                 if not entry["canWB"]:
                     continue  # wait for commit_stores to grant canWB
