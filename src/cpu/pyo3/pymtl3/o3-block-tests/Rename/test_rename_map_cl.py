@@ -260,10 +260,24 @@ class TestSetEntry:
 
 
 class TestCommitSetEntry:
-    """Spec Section 4.3: commit setEntry updates both maps."""
+    """Spec Section 4.3: commit setEntry updates arch_map only.
 
-    def test_commit_updates_both_maps(self):
-        """Commit setEntry with is_commit=True updates both spec and arch maps (Spec 4.3)."""
+    Note: Spec §4.3 setEntry() pseudo-code writes spec_map
+    unconditionally, but that models a shared-port RTL design where
+    commit and squash-recovery share a single SRAM write port and
+    rename's write is discarded on conflict.  In the PyMTL3 CL model,
+    rename_bundle writes spec_map directly (no discard mechanism), so
+    a commit-time spec_map write would clobber younger speculative
+    writes.  Commit therefore writes arch_map only; spec_map is owned
+    by rename.
+    """
+
+    def test_commit_updates_arch_map_only(self):
+        """Commit setEntry with is_commit=True updates arch_map only.
+
+        spec_map is NOT updated by commit — rename is the sole writer
+        of speculative state during normal operation.
+        """
         rmap = make_rename_map()
         from o3.interfaces.types import RegId, PhysRegId
 
@@ -274,9 +288,10 @@ class TestCommitSetEntry:
         rmap.commit_set_req(req, 0)
         rmap.sim_tick()
 
-        # Both spec and arch maps should be updated
-        assert rmap.get_spec_map_entry(0, 0, 0).index == 50
+        # arch_map should be updated; spec_map should be unchanged
+        # (spec_map is owned by rename, not commit).
         assert rmap.get_arch_map_entry(0, 0, 0).index == 50
+        assert rmap.get_spec_map_entry(0, 0, 0).index == 0
 
     def test_non_commit_updates_spec_only(self):
         """Commit setEntry with is_commit=False updates spec_map only (Spec 4.3)."""

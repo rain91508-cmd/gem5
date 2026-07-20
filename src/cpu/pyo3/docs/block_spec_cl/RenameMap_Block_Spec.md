@@ -90,7 +90,7 @@ Notation:
 | `cmt_map_set_req_valid[N_commit]` | `N_commit` | Commit → RenameMap | Combinational | Per-destination committed mapping valid |
 | `cmt_map_arch_reg[N_commit]` | `RegIdWidth × N_commit` | Commit → RenameMap | Combinational | Architectural destination register |
 | `cmt_map_phys_reg[N_commit]` | `PhysRegIdWidth × N_commit` | Commit → RenameMap | Combinational | Committed physical register |
-| `cmt_map_is_commit` | 1 | Commit → RenameMap | Combinational | Asserted for Commit-driven updates; when set, both speculative and architectural maps are written. Deasserted for squash recovery (which uses `rmap_set_*` instead). |
+| `cmt_map_is_commit` | 1 | Commit → RenameMap | Combinational | Asserted for Commit-driven updates; when set, both speculative and architectural maps are written (shared-port RTL design — see §4.3 for the PyMTL3 CL model deviation). Deasserted for squash recovery (which uses `rmap_set_*` instead). |
 
 #### RenameMap → Commit (response)
 
@@ -273,6 +273,28 @@ if is_commit:
 - Commit-driven calls assert `is_commit` and update both maps.
 - Squash-recovery calls use `rmap_set_*` and update only the speculative map.
 - Commit and squash recovery are mutually exclusive (see §8 Constraint 2).
+
+> **Shared-port RTL design note:** the unconditional `spec_map` write in
+> the pseudo-code above models an RTL implementation where commit
+> (`cmt_map_*`) and squash-recovery (`rmap_set_*`) share a single SRAM
+> write port.  In that design, when commit and rename both target the
+> same `arch_reg` in the same cycle, commit's write wins and rename's
+> write is discarded (rename stalls and retries — see §3.3 SRAM write
+> priority).  The unconditional `spec_map` write is how commit
+> communicates "I won, discard the rename" — it is not a redundant
+> write in the shared-port model.
+>
+> **PyMTL3 CL model deviation:** the CL model's `rename_bundle()` writes
+> `spec_map` directly via the bypass path (no discard mechanism), so a
+> commit-time `spec_map` write would clobber younger speculative
+> writes.  The CL implementation therefore deviates from the
+> pseudo-code: `commit_set_req` with `is_commit=True` updates
+> `arch_map` only and does NOT write `spec_map`.  `spec_map` is owned
+> by `rename_bundle()` (and by squash-recovery `setEntry(is_commit=False)`).
+> This is a modeling-level deviation only — the architectural state
+> observable at cycle boundaries is identical to the RTL design because
+> the discard-and-retry path in the RTL produces the same final
+> `spec_map` value as the CL model's "rename wins" path.
 
 ### 4.4 Misc Register Handling
 
