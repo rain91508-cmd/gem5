@@ -877,9 +877,6 @@ class PerThreadFetchCL(Component):
                 s._next_pc = tick_req.pt_ftq_start_pc
             # Upper-bound check: PC has exceeded FTQ entry
             if s._next_pc >= tick_req.pt_ftq_end_pc:
-                print(f"DBG UB-RESTEER tid={s._cfg_tid} pc={hex(s._next_pc)} "
-                      f"ftq=[{hex(tick_req.pt_ftq_start_pc)},{hex(tick_req.pt_ftq_end_pc)}) "
-                      f"status={s._next_status}")
                 s._pending_resp.pt_bac_resteer_req_valid = True
                 s._pending_resp.pt_bac_resteer_req_pc = s._next_pc
                 s._pending_resp.pt_ftq_pop_req = True
@@ -977,11 +974,6 @@ class PerThreadFetchCL(Component):
             # taken → control miss.  Resteer BAC with fallthrough PC, clear the
             # stale FTQ head, and stop the fetch loop.
             if not inst.fd_inst_is_branch and s._pending_ftq_predicted_taken:
-                print(f"DBG CTRL-MISS tid={s._cfg_tid} pc={hex(current_pc)} "
-                      f"next_pc={hex(next_pc)} ftq=[{hex(tick_req.pt_ftq_start_pc)},"
-                      f"{hex(tick_req.pt_ftq_end_pc)}) is_branch={inst.fd_inst_is_branch} "
-                      f"ftq_pred_taken={s._pending_ftq_predicted_taken} "
-                      f"ftq_is_branch={tick_req.pt_ftq_is_branch}")
                 s._pending_resp.pt_bac_resteer_req_valid = True
                 s._pending_resp.pt_bac_resteer_req_pc = next_pc
                 s._pending_resp.pt_ftq_pop_req = True
@@ -1150,11 +1142,29 @@ class PerThreadFetchCL(Component):
                     ftq_predicted_taken=s._pending_ftq_predicted_taken,
                 )
 
-            # Discard the linked buffer entry
+            # Discard the linked buffer entry.
+            # Note: _icache_buf_pop_head only handles DataValid state, but
+            # a fault response arrives while the entry is still Allocated
+            # (no data was written). Inline the head/tail/count management
+            # here to release the entry regardless of its state.
             if s._state_icache_buf_head == idx:
-                s._icache_buf_pop_head()
+                next_idx = s._state_icache_buf_next[idx]
+                s._state_icache_buf_head = next_idx if next_idx != 0 else 0
+                if next_idx == 0:
+                    s._state_icache_buf_tail = 0
+                s._state_icache_buf_count -= 1
+                s._icache_free_entry(idx)
             else:
-                s._state_icache_buf_state[idx] = _ICacheBufState.Discarded
+                # Non-head entry: find predecessor and unlink it.
+                pred = s._state_icache_buf_head
+                while pred != 0 and s._state_icache_buf_next[pred] != idx:
+                    pred = s._state_icache_buf_next[pred]
+                if pred != 0:
+                    next_idx = s._state_icache_buf_next[idx]
+                    s._state_icache_buf_next[pred] = next_idx
+                    if next_idx == 0:
+                        s._state_icache_buf_tail = pred
+                    s._state_icache_buf_count -= 1
                 s._icache_free_entry(idx)
             return
 

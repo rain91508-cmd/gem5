@@ -603,8 +603,6 @@ class ROBCL(Component):
             ckpt_seqnum = req.rob_squash_walk_ckpt_seqnum
             abort = False
 
-            print(f"DBG WALK tid={tid} new_req={req.rob_squash_walk_req} SQ={SQ} ckpt={ckpt_seqnum} replay_in_prog={s._state_replay_walk_in_progress[tid]} free_in_prog={s._state_free_walk_in_progress[tid]} saved_sq={s._state_walk_sq[tid]} saved_ckpt={s._state_walk_ckpt_seqnum[tid]} count={s._state_count[tid]}")
-
             if req.rob_squash_walk_req:
                 # New walk request — SQ and ckpt_seqnum are saved in the
                 # pending entry (not _next_*) because up_rob's state→next
@@ -728,8 +726,6 @@ class ROBCL(Component):
                 resp.rob_replay_walk_done = replay_done
                 resp.rob_free_walk_done = free_done
 
-                print(f"DBG WALK-NEW tid={tid} replay_done={replay_done} free_done={free_done} replay_ptr={replay_ptr} free_ptr={free_ptr} SQ={SQ} ckpt={ckpt_seqnum} abort={abort}")
-
                 s._pending_replay_walk = [req, replay_ptr, not replay_done, replay_done, abort, SQ, ckpt_seqnum, s._state_tail_ptr[tid]]
                 s._pending_free_walk = [req, free_ptr, not free_done, free_done, abort, SQ, ckpt_seqnum, s._state_tail_ptr[tid]]
                 return resp
@@ -807,8 +803,6 @@ class ROBCL(Component):
 
                 resp.rob_replay_walk_done = replay_done
                 resp.rob_free_walk_done = free_done
-
-                print(f"DBG WALK-CONT tid={tid} replay_done={replay_done} free_done={free_done} replay_ptr={replay_ptr} free_ptr={free_ptr} SQ={SQ} ckpt={ckpt_seqnum}")
 
                 s._pending_replay_walk = [req, replay_ptr, not replay_done, replay_done, False, s._state_walk_sq[tid], s._state_walk_ckpt_seqnum[tid], s._state_walk_tail[tid]]
                 s._pending_free_walk = [req, free_ptr, not free_done, free_done, False, s._state_walk_sq[tid], s._state_walk_ckpt_seqnum[tid], s._state_walk_tail[tid]]
@@ -1142,6 +1136,7 @@ class ROBCL(Component):
                                 ireq.rob_insert_set_executed[i],
                                 ireq.rob_insert_allocated_new[i],
                             )
+                            _ins_seq = inst.get("ri_inst_seqnum", inst.get("seqnum", 0))
                             vcounts[itid] += 1
                             if max_e > 0:
                                 vtail = (vtail + 1) % max_e

@@ -288,13 +288,6 @@ class FTQCL(Component):
                 ftq_entry_count=s._next_ftq_count[tid],
                 ftq_tid=tid,
             )
-            # Debug: trace what's being pushed
-            if s._next_head_valid[tid] and s._next_head_reg[tid] is not None:
-                sp = s._next_head_reg[tid].start_pc if hasattr(s._next_head_reg[tid], 'start_pc') else '?'
-                ep = s._next_head_reg[tid].end_pc if hasattr(s._next_head_reg[tid], 'end_pc') else '?'
-                print(f"DBG FTQ-PUSH tid={tid} head=[{hex(sp)},{hex(ep)}) ready={head_ready} cnt={s._next_ftq_count[tid]}")
-            else:
-                print(f"DBG FTQ-PUSH tid={tid} head_valid={s._next_head_valid[tid]} ready={head_ready} cnt={s._next_ftq_count[tid]}")
             # Only push if ftq_to_fetch CallerIfcCL is wired (standalone
             # tests may not wire it).  Check the resolved method net via
             # the CallerPort's method reference rather than .rdy.method.
@@ -302,8 +295,6 @@ class FTQCL(Component):
                 rdy = s.ftq_to_fetch.rdy()
                 if rdy:
                     s.ftq_to_fetch(req)
-                else:
-                    print(f"DBG FTQ-PUSH tid={tid} -> BLOCKED (rdy=False)")
 
         s._push_ftq_to_fetch = _push_ftq_to_fetch
 
@@ -424,7 +415,6 @@ class FTQCL(Component):
             s._pending_pop_tid = tid
             # Use FTQ's own head registers (updated immediately by up_ftq_sm)
             if not s._state_head_valid[tid] or s._state_head_reg[tid] is None:
-                print(f"DBG FTQ-POP-REQ tid={tid} head_valid={s._state_head_valid[tid]} -> FAIL(no_head)")
                 return PopHeadResp(valid=True, success=False, fail_reason=0)  # cl_check: allow R32
             # Failure Case 1: bpu_history_valid=1 -> set INVALID, entry NOT removed
             # Check _pending_clear_head_history: if clear_head_history was called
@@ -432,13 +422,9 @@ class FTQCL(Component):
             # Scheduling constraint: M(s.clear_head_history) < M(s.pop_head).
             hv = s._state_head_reg[tid].bpu_history_valid
             ch = s._pending_clear_head_history[tid]
-            sp = s._state_head_reg[tid].start_pc if hasattr(s._state_head_reg[tid], 'start_pc') else '?'
-            ep = s._state_head_reg[tid].end_pc if hasattr(s._state_head_reg[tid], 'end_pc') else '?'
             if hv and not ch:
-                print(f"DBG FTQ-POP-REQ tid={tid} head=[{hex(sp)},{hex(ep)}) bpu_hist={hv} clr_hist={ch} -> FAIL(bpu)")
                 return PopHeadResp(valid=True, success=False, fail_reason=0)  # cl_check: allow R32
             # Success
-            print(f"DBG FTQ-POP-REQ tid={tid} head=[{hex(sp)},{hex(ep)}) bpu_hist={hv} clr_hist={ch} -> SUCCESS")
             return PopHeadResp(valid=True, success=True, fail_reason=0)  # cl_check: allow R32
 
         def pop_head_rdy():
@@ -687,9 +673,6 @@ class FTQCL(Component):
                 if bpu_valid and tid in _cleared_tids:
                     bpu_valid = False
                 if head_entry is not None and not bpu_valid:
-                    sp = head_entry.start_pc if hasattr(head_entry, 'start_pc') else '?'
-                    ep = head_entry.end_pc if hasattr(head_entry, 'end_pc') else '?'
-                    print(f"DBG FTQ-POP-PROC tid={tid} sm_head=[{hex(sp)},{hex(ep)}) -> POPPED")
                     s.sm_pop_front(tid)
                     # Cumulative count update: use _next (not _state)
                     # so pop+insert in the same cycle are both counted.
@@ -701,15 +684,10 @@ class FTQCL(Component):
                     if s._next_entries_by_bb_idx[tid] is not None and head_entry.bb_idx in s._next_entries_by_bb_idx[tid]:
                         s._next_entries_by_bb_idx[tid][head_entry.bb_idx] = None
                 elif head_entry is not None and bpu_valid:
-                    sp = head_entry.start_pc if hasattr(head_entry, 'start_pc') else '?'
-                    ep = head_entry.end_pc if hasattr(head_entry, 'end_pc') else '?'
-                    print(f"DBG FTQ-POP-PROC tid={tid} sm_head=[{hex(sp)},{hex(ep)}) -> INVALID(bpu)")
                     s._next_ftq_status[tid] = FTQCL.INVALID
                     s._next_head_valid[tid] = False
                     s._next_sram_read_pending[tid] = False
                     s._pending_push_to_fetch[tid] = True
-                else:
-                    print(f"DBG FTQ-POP-PROC tid={tid} head_entry=None -> NOOP")
             # Process insert: push_back(tid, req) — SM operation + data write.
             # Only insert if FTQ is VALID for this tid (not INVALID).
             # SM's push_back uses _pa_data[slot]=None, so _process_pending()

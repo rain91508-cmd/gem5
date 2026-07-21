@@ -524,7 +524,16 @@ class LSQParentCL(Component):
                 s.pending_insert_load_processed = False
                 return lq_idx
             return method
-        s.insert_load = CalleeIfcCL(method=_insert_load_method(), rdy=lambda: True)
+        # BUGFIX: rdy() must return False when a pending insert exists.
+        # The pending_insert_load_* fields are a SINGLE-slot buffer (only 1
+        # insert processed per cycle).  Without this guard, if dispatch
+        # dispatches multiple loads in the same cycle (dispatch_width>1),
+        # the second insert_load call OVERWRITES the first's pending state,
+        # causing the first load to get an lq_idx but never actually be
+        # inserted into the LQ — the load is "lost" (in ROB but not in LQ).
+        # Returning False after the first call serializes loads to 1/cycle,
+        # matching the single-slot pending buffer capacity.
+        s.insert_load = CalleeIfcCL(method=_insert_load_method(), rdy=lambda: not s.pending_insert_load)
 
         # --- Layer 1: insert_store CalleeIfcCL (ADR 0024 Decision 1) ---
         # Dispatch-time SQ allocation with COMBINATIONAL return of sq_idx.
@@ -565,7 +574,17 @@ class LSQParentCL(Component):
                 s.pending_insert_store_cbo_type = cbo_type
                 return sq_idx
             return method
-        s.insert_store = CalleeIfcCL(method=_insert_store_method(), rdy=lambda: True)
+        # BUGFIX: rdy() must return False when a pending insert exists.
+        # Same single-slot buffer issue as insert_load.  Without this guard,
+        # if dispatch dispatches multiple stores in the same cycle
+        # (dispatch_width>1), the second insert_store call OVERWRITES the
+        # first's pending state — the first store gets an sq_idx but is never
+        # inserted into the SQ.  This was the root cause of stores at pc=0x40
+        # (seq=455/471/487) being in ROB but NOT in SQ: they were dispatched
+        # in the same cycle as another store (pc=0x48) and their pending
+        # state was overwritten.  Serializing to 1 store/cycle matches the
+        # single-slot pending buffer and sq_store's 1-insert/cycle capacity.
+        s.insert_store = CalleeIfcCL(method=_insert_store_method(), rdy=lambda: not s.pending_insert_store)
 
         # --- Layer 1: commit_stores CalleeIfcCL (Spec §1.6, §3.6, ADR 0021 C6) ---
         # Direct-forward to SQStoreCL.commit_stores (matching commit_loads
@@ -799,6 +818,12 @@ class LSQParentCL(Component):
         def up_process():
             # LSQP-2: Squash walk — runs first so squashed entries are invalid
             # before other processing (insert, execute, completion).
+            # Squashed entries become "holes" (valid=False).  The alloc/tail
+            # pointers are NOT rolled back — this wastes some slots but
+            # avoids overwriting valid entries between the squash point and
+            # the tail (correct-path entries dispatched after the squash).
+            # Count IS decremented (in sub-block @update_ff) so free_entries
+            # stays correct.
             if s.pending_squash:
                 squashed_num = s.pending_squash_num
                 stid = s.pending_squash_tid
@@ -1264,16 +1289,22 @@ class LSQParentCL(Component):
                                     if sq_entry["fsm"] == "idle":
                                         sq_entry["fsm"] = "translated"
                         else:
-                            # Non-split SQ entry
-                            if fault != 0:
-                                # C5: Translation fault — complete the store,
-                                # skip D-Cache writeback. Set committed so
-                                # the writeback engine skips this entry.
-                                sq_entry["completed"] = True
-                                sq_entry["committed"] = True
-                                sq_entry["fsm"] = "complete"
-                            else:
-                                s.parent_sq_set_phys_addr(actual_idx, paddr)
+                            # Non-split SQ entry — or invalid (squashed
+                            # after the DTLB request was issued but before
+                            # the result arrived).  Guard with valid check
+                            # to avoid writing state to a dead entry (the
+                            # squash path in up_clear sets valid=False before
+                            # this @update_once block runs).
+                            if sq_entry["valid"]:
+                                if fault != 0:
+                                    # C5: Translation fault — complete the store,
+                                    # skip D-Cache writeback. Set committed so
+                                    # the writeback engine skips this entry.
+                                    sq_entry["completed"] = True
+                                    sq_entry["committed"] = True
+                                    sq_entry["fsm"] = "complete"
+                                else:
+                                    s.parent_sq_set_phys_addr(actual_idx, paddr)
                 else:
                     # LQ entry (is_sq=0)
                     entry = s.lq_core.state_lq[actual_idx]

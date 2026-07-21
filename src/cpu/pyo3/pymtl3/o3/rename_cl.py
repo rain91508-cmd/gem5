@@ -1058,7 +1058,6 @@ class RenameCL(Component):
             s._pending_decode_req = None
             s._pending_decode_valid = False
 
-            _dbg_dec_count = 0
             if decode_req is not None:
                 for i in range(s._cfg_rename_width):
                     if i >= decode_req.dr_size:
@@ -1067,6 +1066,17 @@ class RenameCL(Component):
                         inst = decode_req.dr_insts[i]
                         tid = inst.dr_inst_tid
                         if tid < s._cfg_max_threads:
+                            # RACE-FIX: If a squash is happening THIS cycle
+                            # (bc_rename_squash[tid] is True), the decode_req
+                            # contains wrong-path instructions that were in
+                            # decode's DR/pipeline when the squash hit. They
+                            # have seqnum > SQ and must be DISCARDED, not
+                            # pushed to skid/insts. Otherwise they survive the
+                            # flush (buffered flush + immediate push in same
+                            # cycle) and get renamed post-squash, causing
+                            # non-monotonic seqnums in the ROB.
+                            if bc is not None and bc.bc_rename_squash[tid]:
+                                continue
                             # Capture to skid if Blocked, Unblocking, or
                             # SerializeStall (Spec Section 3.10, Q11 fix)
                             if s._state_rename_status[tid] in (
@@ -1075,12 +1085,8 @@ class RenameCL(Component):
                                 RenameStatus.SerializeStall,
                             ):
                                 _skid_push(tid, inst)
-                                print(f"DBG RENAME-DEC tid={tid} skid_push pc={hex(inst.dr_inst_pc)} status={s._state_rename_status[tid]}")
                             else:
                                 _insts_push(tid, inst)
-                                _dbg_dec_count += 1
-            if decode_req is not None and _dbg_dec_count > 0:
-                print(f"DBG RENAME-DEC insts_push count={_dbg_dec_count} status[0]={s._state_rename_status[0]}")
 
             # --------------------------------------------------------------
             # Phase 4: FSM state transitions and rename loop
@@ -1091,7 +1097,6 @@ class RenameCL(Component):
             for i in range(s._cfg_max_threads):
                 tid = (s._next_rr_ptr + i) % s._cfg_max_threads
                 status = s._next_rename_status[tid]
-                print(f"DBG RENAME-LOOP-ENTRY tid={tid} status={status} insts_cnt={_insts_count(tid)} skid_cnt={_skid_count(tid)} free_rob={free_rob[tid]} free_iq={free_iq[tid]} rob_squash={s._next_rob_squashing[tid]}")
 
                 # Skip if no rename bandwidth left
                 if to_iew_index >= s._cfg_rename_width:
@@ -1197,13 +1202,24 @@ class RenameCL(Component):
 
                 # --- Unblocking (Spec Section 3.10) ---
                 if status == RenameStatus.Unblocking:
-                    if _skid_count(tid) == 0:
-                        # Skid drained → transition to Running
+                    # SEQNUM-FIX: Drain insts FIRST (older seqnums) to
+                    # preserve monotonic seqnum order in the ROB.
+                    # Skid contains newer instructions (arrived while
+                    # Blocked/Unblocking); insts contains older instructions
+                    # that were waiting when the block happened. Processing
+                    # skid first would insert newer seqnums into earlier ROB
+                    # physical slots, breaking the squash walk's monotonicity
+                    # assumption (walk stops at seqnum <= SQ).
+                    if _insts_count(tid) > 0:
+                        source = "insts"
+                    elif _skid_count(tid) == 0:
+                        # Both drained → transition to Running
                         s._next_bc_rename_unblock[tid] = True
                         s._next_rename_status[tid] = RenameStatus.Running
                         continue
-                    # else: drain skid buffer this cycle
-                    source = "skid"
+                    else:
+                        # Skid has newer instructions, drain after insts
+                        source = "skid"
                 elif status == RenameStatus.Running:
                     source = "insts"
                 elif status == RenameStatus.Idle:
@@ -1241,7 +1257,6 @@ class RenameCL(Component):
                     s._next_bc_rename_block[tid] = True
                     if status in (RenameStatus.Running, RenameStatus.Idle):
                         s._next_rename_status[tid] = RenameStatus.Blocked
-                    print(f"DBG RENAME-M1-STALL tid={tid} rmap_bypass not rdy")
                     continue
 
                 # ADR 0005: Checkpoint save pending stall (Spec §3.9).
@@ -1409,7 +1424,6 @@ class RenameCL(Component):
                     continue
 
                 num_renamed = len(collected)
-                print(f"DBG RENAME-LOOP tid={tid} status={status} qcnt={queue_count} num_renamed={num_renamed} free_rob={free_rob[tid]} free_iq={free_iq[tid]}")
                 # --------------------------------------------------
                 # Build lookup_req and rename_req (Spec Section 3.3, 3.4)
                 # --------------------------------------------------
@@ -1658,7 +1672,6 @@ class RenameCL(Component):
                         num_accepted += 1
                     else:
                         break
-                print(f"DBG RENAME-ROB-INS tid={tid} num_accepted={num_accepted}/{num_renamed}")
 
                 if num_accepted == 0:
                     # No inserts accepted — block
@@ -1685,7 +1698,6 @@ class RenameCL(Component):
                 # guarantees rdy() is True, so this always succeeds.
                 if s.rename_to_iew.rdy.method is not None:
                     s.rename_to_iew(s._pre_rename_to_iew_req)
-                    print(f"DBG RENAME-TO-IEW size={s._pre_rename_to_iew_req.ri_size}")
 
                 # Pop accepted instructions from queue (safe now: both
                 # ROB insert and rename_to_iew dispatch succeeded).

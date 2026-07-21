@@ -1370,6 +1370,19 @@ class FetchCL(Component):
                         s._pending_ftq_head_valid[tid] = False
 
                 # I-Cache responses (Fetch Block Spec Section 3.3.17)
+                # IMPORTANT: Apply consumed flag BEFORE committing new pending
+                # response. When Step 3b consumes the OLD response (setting
+                # _pending_icache_resp_consumed) AND Step 7 dispatches a new
+                # icache request whose response comes back in the same cycle
+                # (setting _pending_icache_resp_valid), both flags are True.
+                # If we commit pending first then apply consumed, the NEW
+                # response is committed then immediately cleared by the stale
+                # consumed flag from the OLD response, causing the new icache_buf
+                # entry to stay Allocated forever (stale icache_buf bug).
+                for tid in range(s._cfg_max_threads):
+                    if s._pending_icache_resp_consumed[tid]:
+                        s._state_icache_resp_buf[tid] = None
+                        s._pending_icache_resp_consumed[tid] = False
                 for tid in range(s._cfg_max_threads):
                     if s._pending_icache_resp_valid[tid]:
                         s._state_icache_resp_buf[tid] = s._pending_icache_resp[tid]
@@ -1396,11 +1409,9 @@ class FetchCL(Component):
                         s._pending_bac_resteer_ack_valid[tid] = False
                         s._pending_bac_resteer_ack[tid] = None  # Clear stale ref so rdy() can accept next ack
 
-                # Apply pending icache resp consumed flags (R15: clear state buffer)
-                for tid in range(s._cfg_max_threads):
-                    if s._pending_icache_resp_consumed[tid]:
-                        s._state_icache_resp_buf[tid] = None
-                        s._pending_icache_resp_consumed[tid] = False
+                # NOTE: _pending_icache_resp_consumed is applied above (before
+                # _pending_icache_resp_valid commit) to prevent the stale
+                # consumed flag from clearing a newly-committed response.
 
                 # --- Latch next-state into current state ---
 

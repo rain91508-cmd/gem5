@@ -874,11 +874,18 @@ class CommitCL(Component):
                         # Update PC to head instruction's PC
                         commit_new_pc[selected_tid] = head.robhi_pc
 
-                        # Step 6: If head is squashed, silently retire
+                        # Step 6: If head is squashed, silently retire.
+                        # Retire up to commitWidth squashed heads per cycle
+                        # (ROB stops at the first non-can_commit entry, so
+                        # only contiguous squashed heads at the ROB head
+                        # are retired in bulk). Without this, a long run
+                        # of squashed entries (e.g., after a branch
+                        # mispredict) is retired one per cycle, causing
+                        # long stalls that manifest as test timeouts.
                         if head.robhi_status == 2:
                             rob_req.rob_retire_req = True
                             rob_req.rob_retire_thread = selected_tid
-                            rob_req.rob_retire_count = 1
+                            rob_req.rob_retire_count = s._cfg_commit_width
                         # Step 7: noCapableFU MCE path (Spec Section 3.2
                         # step 7, Bug Fix M3).  CL-model convention:
                         # robhi_status == 3 indicates the head requires an

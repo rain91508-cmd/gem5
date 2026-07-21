@@ -3479,12 +3479,24 @@ class TestEndToEndIntegration:
         dut.sim_tick()  # process commit_stores
         dut.sim_tick()  # canWB + up_once_writeback_stores -> dcache_store_pa_req
         dut.dcache_store_resp(StoreDCacheResp(idx=sq_idx, is_frag1=False, fault=0))  # D-Cache ack (store_complete)
-        dut.sim_tick()  # completed=True
-        dut.sim_tick()  # scan fires
-        assert dut.sq_store.state_sq[4]["valid"] is True
-        assert dut.sq_store.state_sq[4]["tid"] == 1
+        # Check completed=True immediately (store_complete sets it directly,
+        # before the next sim_tick's batch-pop resets it on pop).
         assert dut.sq_store.state_sq[4]["completed"] is True, (
-            "Thread 1 store should complete"
+            "Thread 1 store should complete (store_complete sets completed=True)"
+        )
+        assert dut.sq_store.state_sq[4]["tid"] == 1
+        dut.sim_tick()  # up_clear batch-pop: valid=False, completed=False, head advances
+        dut.sim_tick()  # scan fires
+        # After batch-pop, entry is freed and head advanced past the popped store.
+        # This verifies the LOCAL vs GLOBAL index fix in the batch-pop code —
+        # before the fix, tid=1's head (local idx 0) was incorrectly used as a
+        # global index, accessing tid=0's partition and never finding/popping
+        # the completed store at sq[4].
+        assert dut.sq_store.state_sq[4]["valid"] is False, (
+            "Entry should be popped (valid=False) after batch-pop"
+        )
+        assert dut.sq_store.state_store_count[1] == 0, (
+            "Thread 1 count should be 0 after pop"
         )
         # Verify per-thread partitioning
         assert dut.state_lq_alloc[0] == 1, "Thread 0 should have 1 LQ entry"

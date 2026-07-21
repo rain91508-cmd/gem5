@@ -1536,7 +1536,17 @@ class LQCoreCL(Component):
                 # LSQP-2: process squash entries — parent queues indices,
                 # @update_ff invalidates + cleans up stale state.
                 # R23/R_FV02: use range(cfg_lq_size) with break guard
+                # BUGFIX: decrement state_lq_count.  Without this,
+                # free_lq_entries underflows (count stays high while entries
+                # are invalid), blocking new load allocations and deadlocking
+                # the pipeline.  Tail is NOT rolled back — squashed entries
+                # become "holes" that are skipped by the alloc pointer.  This
+                # wastes some LQ slots but avoids overwriting valid entries
+                # that may exist between the squash point and the tail
+                # (correct-path loads dispatched after the squash).
                 n_squash = len(s.pending_squash_entries)
+                squash_tid = None
+                squash_count = 0
                 for si in range(s.cfg_lq_size):
                     if si >= n_squash:
                         break
@@ -1547,6 +1557,10 @@ class LQCoreCL(Component):
                         e["pending_producers"] = 0
                         e["stalled"] = False
                         e["stalling_store_seq"] = 0
+                        squash_tid = e["tid"]
+                        squash_count += 1
+                if squash_count > 0 and squash_tid is not None:
+                    s.state_lq_count[squash_tid] -= squash_count
                 s.pending_squash_entries.clear()
                 # R15: commit pending_ignored_responses → state
                 for i in range(s.cfg_max_threads):

@@ -549,8 +549,18 @@ class SQStoreCL(Component):
                     # pop it next cycle; up_once_store_complete_notify fires
                     # the notify THIS cycle (before the pop).
                     if s.state_store_count[tid] > 0:
-                        head_idx = s.state_store_head[tid]
-                        s.pending_store_complete_notify_seqnum = s.state_sq[head_idx]["seqnum"]
+                        # BUGFIX: state_store_head[tid] is a LOCAL index
+                        # (range 0..cfg_sq_per_thread-1).  state_sq is GLOBAL,
+                        # so we must add the per-thread base offset to access
+                        # the correct partition.  Without this, for tid>0 the
+                        # read fetches seqnum from tid=0's partition, causing
+                        # wrong store_complete_notify events to LQ.  Mirrors
+                        # the writeback engine's pattern: idx = base + local.
+                        head_local = s.state_store_head[tid]
+                        base = tid * s.cfg_sq_per_thread
+                        s.pending_store_complete_notify_seqnum = (
+                            s.state_sq[base + head_local]["seqnum"]
+                        )
                         s.pending_store_complete_notify = True
             return method
         s.store_complete = CalleeIfcCL(method=_store_complete_method(), rdy=lambda: True)
@@ -849,7 +859,13 @@ class SQStoreCL(Component):
         def up_once_waiting_data_to_executed():
             for idx in range(s.cfg_sq_size):
                 entry = s.state_sq[idx]
-                if entry["fsm"] == "waiting_data" and entry["data_valid"]:
+                # Valid guard: squash sets valid=False but does NOT reset fsm.
+                # If data_valid is later set to True by the parent's STD path
+                # (line ~1199 in lsq_parent_cl.py) on an already-squashed entry,
+                # without this guard the fsm would transition to 'executed' on
+                # a dead entry, causing downstream side effects
+                # (store_executed, dependents_broadcast) on a squashed store.
+                if entry["valid"] and entry["fsm"] == "waiting_data" and entry["data_valid"]:
                     entry["fsm"] = "executed"
 
         s.up_once_waiting_data_to_executed = up_once_waiting_data_to_executed
@@ -866,7 +882,9 @@ class SQStoreCL(Component):
         def up_once_dependents_broadcast():
             for idx in range(s.cfg_sq_size):
                 entry = s.state_sq[idx]
-                if (entry["fsm"] == "executed"
+                # Valid guard: defense-in-depth against squashed entries
+                # that may have fsm='executed' from a pre-squash transition.
+                if (entry["valid"] and entry["fsm"] == "executed"
                         and not entry["dependents_broadcast"]
                         and any(entry["dependents"])):
                     s.dependents_broadcast(idx, entry["dependents"])
@@ -884,7 +902,9 @@ class SQStoreCL(Component):
         def up_once_store_executed():
             for idx in range(s.cfg_sq_size):
                 entry = s.state_sq[idx]
-                if (entry["fsm"] == "executed"
+                # Valid guard: defense-in-depth — prevents firing store_executed
+                # on a squashed entry that may have fsm='executed'.
+                if (entry["valid"] and entry["fsm"] == "executed"
                         and not entry["issue_store_called"]
                         and entry["ssid"] != 0):
                     s.store_executed(entry["seqnum"], entry["ssid"])
@@ -1307,7 +1327,17 @@ class SQStoreCL(Component):
                 # LSQP-2: process squash entries — parent queues indices,
                 # @update_ff invalidates + cleans up stale state.
                 # R23/R_FV02: use range(cfg_sq_size) with break guard
+                # BUGFIX: decrement state_store_count.  Without this,
+                # free_sq_entries underflows (count stays high while entries
+                # are invalid), blocking new store allocations and deadlocking
+                # the pipeline.  Tail is NOT rolled back — squashed entries
+                # become "holes" that are skipped by the alloc pointer.  This
+                # wastes some SQ slots but avoids overwriting valid entries
+                # that may exist between the squash point and the tail
+                # (correct-path stores dispatched after the squash).
                 n_squash = len(s.pending_squash_entries)
+                squash_tid = None
+                squash_count = 0
                 for si in range(s.cfg_sq_size):
                     if si >= n_squash:
                         break
@@ -1318,6 +1348,10 @@ class SQStoreCL(Component):
                         e["data_valid"] = False  # ADR 0027: reset on free
                         e["dependents"] = [False] * s.cfg_lq_size
                         e["dependents_broadcast"] = False
+                        squash_tid = e["tid"]
+                        squash_count += 1
+                if squash_count > 0 and squash_tid is not None:
+                    s.state_store_count[squash_tid] -= squash_count
                 s.pending_squash_entries.clear()
 
                 # G4: Process clear_reservation (Spec §3.7, ADR 0021 C4)
@@ -1325,22 +1359,69 @@ class SQStoreCL(Component):
                     s.state_reservation_valid[s.pending_clear_reservation_tid] = False
                     s.pending_clear_reservation = False
 
+                # LSQP-2 holes strategy: advance head past any holes (valid=False)
+                # created by squash.  Holes are NOT counted (squash decremented
+                # count), so just advance the head WITHOUT decrementing count.
+                # This runs every cycle (independent of pending_store_complete)
+                # to prevent holes from blocking the head indefinitely —
+                # otherwise completed entries behind a hole can never be
+                # batch-popped, deadlocking the SQ and stalling all stores.
+                # Also advance storeWBIt in lockstep so the writeback engine
+                # does not re-scan holes it already skipped.
+                #
+                # BUGFIX: state_store_head/tail/WBIt are LOCAL indices
+                # (range 0..cfg_sq_per_thread-1).  state_sq is GLOBAL, so we
+                # must add the per-thread base offset (= tid * cfg_sq_per_thread)
+                # to access the correct partition.  Without this, for tid>0
+                # the loop scans tid=0's partition and never finds the holes
+                # in tid>0's partition — causing an infinite loop and block
+                # test hang.  Mirrors the writeback engine pattern at line 924.
+                for tid_h in range(s.cfg_max_threads):
+                    base_h = tid_h * s.cfg_sq_per_thread
+                    while (s.state_store_count[tid_h] > 0
+                           and not s.state_sq[base_h + s.state_store_head[tid_h]]["valid"]):
+                        head_idx_h = s.state_store_head[tid_h]
+                        # Advance WBIt past the hole if it was pointing at it
+                        if s.state_storeWBIt[tid_h] == head_idx_h:
+                            s.state_storeWBIt[tid_h] = (
+                                (head_idx_h + 1) % s.cfg_sq_per_thread
+                            )
+                        s.state_store_head[tid_h] = (
+                            (head_idx_h + 1) % s.cfg_sq_per_thread
+                        )
+                    # If count reached 0 after skipping holes, reset WBIt to tail
+                    if s.state_store_count[tid_h] == 0:
+                        s.state_storeWBIt[tid_h] = s.state_store_tail[tid_h]
+
                 # R14 merge: store-complete batch-pop (was up_ff_store_complete)
                 if s.pending_store_complete:
                     tid = s.pending_store_complete_tid
+                    base_pop = tid * s.cfg_sq_per_thread
                     popped = 0
                     for _ in range(s.cfg_writeback_width):
                         if s.state_store_count[tid] == 0:
                             break
-                        if not s.state_sq[s.state_store_head[tid]]["completed"]:
+                        head_idx = s.state_store_head[tid]
+                        head_entry = s.state_sq[base_pop + head_idx]
+                        # LSQP-2 holes strategy: squash creates "holes" (valid=False)
+                        # between head and tail.  Holes are NOT counted (squash
+                        # decremented count), so skip them WITHOUT decrementing —
+                        # just advance the head.  This prevents holes from
+                        # blocking batch-pop of completed entries behind them.
+                        if not head_entry["valid"]:
+                            s.state_store_head[tid] = (head_idx + 1) % s.cfg_sq_per_thread
+                            continue
+                        if not head_entry["completed"]:
                             break
                         # ADR 0028: done_notified gate removed (C5 fu_or_lsq_done scan eliminated).
-                        head_idx = s.state_store_head[tid]
-                        s.state_sq[head_idx]["valid"] = False
-                        s.state_sq[head_idx]["data_valid"] = False  # ADR 0027: reset on free
-                        s.state_sq[head_idx]["completed"] = False
-                        s.state_sq[head_idx]["has_stale_translation"] = False
-                        s.state_sq[head_idx]["stale_retranslate_in_flight"] = False
+                        # BUGFIX: state_sq access must use base_pop + head_idx
+                        # (head_idx is LOCAL, state_sq is GLOBAL).  See note
+                        # above on the hole-skipping loop.
+                        s.state_sq[base_pop + head_idx]["valid"] = False
+                        s.state_sq[base_pop + head_idx]["data_valid"] = False  # ADR 0027: reset on free
+                        s.state_sq[base_pop + head_idx]["completed"] = False
+                        s.state_sq[base_pop + head_idx]["has_stale_translation"] = False
+                        s.state_sq[base_pop + head_idx]["stale_retranslate_in_flight"] = False
                         s.state_store_head[tid] = (head_idx + 1) % s.cfg_sq_per_thread
                         s.state_store_count[tid] -= 1
                         popped += 1
@@ -1348,7 +1429,7 @@ class SQStoreCL(Component):
                             s.state_storeWBIt[tid] = s.state_store_tail[tid]
                     if (popped > 0
                             or s.state_store_count[tid] == 0
-                            or not s.state_sq[s.state_store_head[tid]]["completed"]):
+                            or not s.state_sq[base_pop + s.state_store_head[tid]]["completed"]):
                         s.pending_store_complete = False
 
         s.up_clear = up_clear

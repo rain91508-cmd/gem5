@@ -1416,8 +1416,6 @@ class DecodeCL(Component):
                 count = 0
                 decoded_insts = [None] * s._cfg_decode_width
                 decoded_valid = [False] * s._cfg_decode_width
-                _dbg_pb_cnt_before = sum(1 for i in range(s._cfg_decode_width) if s._pending_pb_push_buf_valid[i] and s._pending_pb_push_buf_tid[i] == selected_tid) + (1 if _pb_not_empty(selected_tid) else 0)
-                print(f"DBG DECODE-LOOP tid={selected_tid} pb_cnt={_dbg_pb_cnt_before} stall={s._next_stalls_rename[selected_tid]} dr_full={not _dr_not_full(selected_tid)}")
 
                 for _ in range(s._cfg_decode_width):
                     if count >= s._cfg_decode_width or not _pb_not_empty(selected_tid):
@@ -1428,7 +1426,6 @@ class DecodeCL(Component):
 
                     # Skip squashed instructions (Spec Section 3.2)
                     if inst.fd_inst_squashed:
-                        print(f"DBG DECODE-SKIP pc={hex(inst.fd_inst_pc)} squashed=True")
                         continue
 
                     # Save raw machInst for branch target computation.
@@ -1482,12 +1479,10 @@ class DecodeCL(Component):
                         decoded_valid[count] = True
                         count += 1
                         s._next_wrote_to_time_buffer = True
-                        print(f"DBG DECODE-PUSH-DR pc={hex(inst.fd_inst_pc)} count={count}")
                     else:
                         # decode-to-rename buffer full — stop decoding
                         # Push inst back to preload buffer head
                         _pb_push_tail(selected_tid, inst)
-                        print(f"DBG DECODE-DR-FULL pc={hex(inst.fd_inst_pc)}")
                         break
 
                 # Buffer decode_to_rename request (Spec Section 1.2)
@@ -1499,7 +1494,6 @@ class DecodeCL(Component):
                     s._pre_decode_to_rename_req.dr_size = count
                     s._next_caller_decode_to_rename_req = s._pre_decode_to_rename_req
                     s._next_caller_decode_to_rename_valid = True
-                    print(f"DBG DECODE-TO-RENAME tid={selected_tid} count={count}")
 
             # -----------------------------------------------------------------
             # Decode -> Fetch: drain thread selection (Spec Change 7: pull model)
