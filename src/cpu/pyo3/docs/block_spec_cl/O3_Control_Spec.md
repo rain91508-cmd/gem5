@@ -77,10 +77,12 @@ The control stages form a linear pipeline (Rename → Commit) that processes ins
 | Block | Role | Key Data Structures |
 |-------|------|---------------------|
 | **Rename** | Register renaming (arch→phys), structural hazard checking, serialization handling, squash recovery | Per-thread inst queue, skid buffer, history buffer (gem5) / ROB walk (HW) |
-| **Commit** | In-order retirement, architectural state update, trap/fault handling, squash initiation, interrupt handling | Per-thread PC, youngestSeqNum, trap state |
+| **Commit** | In-order retirement, architectural state update, trap/fault handling, squash initiation, interrupt handling | Per-thread PC, ~~youngestSeqNum~~, trap state |
 | **RenameMap** | Arch→phys register mapping table. Speculative map updated by Rename; architectural map updated by Commit | Per-class per-thread SRAM lookup tables |
 | **FreeList** | Pool of available physical registers. Allocates on Rename; reclaims on Commit | Per-class FIFO queues |
 | **ROB** | Reorder Buffer: in-order tracking of all in-flight instructions. Drives squash recovery and commit ordering | Per-thread circular SRAM ring buffer with head/tail pointers |
+
+> **Update (ADR o3_control 0001, 2026-07-23):** `youngestSeqNum` is struck through in the Commit row above. Per ADR 0001, the ROB owns `rob_youngest_seqnum`; Commit consumes it as an input (see §2.4 ROB → Commit outputs and Commit §1.2). Commit no longer maintains `youngestSeqNum` as its own data structure.
 
 ---
 
@@ -108,6 +110,8 @@ State added by Rename:
   ├── prevDestIdx[]    (previous physical mapping for commit reclamation)
   ├── readySrcIdx[]    (source readiness from Scoreboard query — Scoreboard is in Execution)
   └── ROB walk record  (seqNum, archReg, newPhysReg, prevPhysReg; gem5 keeps these in a RenameHistory buffer, but this spec stores them in ROB entries)
+
+> **Update (ADR o3_control 0005, 2026-07-23):** Per ADR 0005, `prev_phys_reg` was removed from the ROB entry and replaced by a 1-bit `allocated_new` flag per destination. The `prevPhysReg` shown in the walk record above is stale — Commit now derives `prevPhysReg` from `arch_map[arch]` via write-with-acknowledgment (M6 Option B). The ROB walk record is now `(seqNum, archReg, newPhysReg, allocated_new)`.
 
 State consumed by Commit:
   ├── isSquashed()     (set by ROB during squash)
@@ -157,6 +161,8 @@ Each queue is a simple circular buffer with head/tail pointers. Allocation (`get
 
 The ROB is a **per-thread circular SRAM ring buffer** that holds every in-flight instruction in strict program order. Key fields per entry:
 
+> **Update (ADR o3_control 0005, 2026-07-23):** The `prevPhysReg` row in the table below is stale. Per ADR 0005, `prev_phys_reg` was removed from the ROB entry; a 1-bit `allocated_new` flag (set at rename as `allocated_new[d] = (phys_dest_reg[d] != prev_phys_reg[d]) ? 1 : 0`) was added in its place. Commit now derives `prevPhysReg` from `arch_map[arch]` via write-with-acknowledgment (M6 Option B) rather than reading it from the ROB entry. The `prevPhysReg` row is preserved below for change-history traceability; do NOT add it back.
+
 | Field | Set By | Purpose |
 |-------|--------|---------|
 | `seqNum` | Fetch | Unique instruction identifier |
@@ -189,6 +195,9 @@ The ROB supports these operations:
 | `rob_free_entries[MaxThreads]` | log2(ROBSize+1) × MaxThreads | Per-thread free entries |
 | `rob_is_empty[MaxThreads]` | MaxThreads | Per-thread structural empty |
 | `rob_entries_changed[MaxThreads]` | MaxThreads | Drives `bc_used_rob` on the backward bus |
+| `rob_youngest_seqnum[MaxThreads]` | SeqNumWidth × MaxThreads | Per-thread youngest in-flight sequence number. Consumed by Commit for the squash-validation invariant (`squashedSeqNum <= rob_youngest_seqnum`). |
+
+> **Update (ADR o3_control 0001, 2026-07-23):** The `rob_youngest_seqnum[MaxThreads]` row above was missing from this parent table. Per ADR 0001, the ROB owns `rob_youngest_seqnum` (updated at insert and on Commit-driven squash); Commit consumes it as an input. Commit §1.2 and ROB §1.7 already document this signal — this parent table row was added to close the gap.
 
 ---
 
@@ -271,6 +280,8 @@ Commit is the central squash coordinator. It processes squashes from:
 - TC writes (external ThreadContext modifications)
 - SquashAfter (serializing instructions, drain)
 
+> **Update (2026-06-25-o3c-review-resolutions.md §1.1, 2026-07-23):** Per the review resolutions, TC squash is out of scope (no HW equivalent) and was removed from the §3.7 priority chain in Commit_Block_Spec.md. The "TC writes (external ThreadContext modifications)" bullet above is retained only for documentation; `tcSquash[tid]` is reset to 0 and never set. IEW/trap/SquashAfter remain the live squash sources.
+
 For each squash, Commit validates the squash sequence number (must be older than the youngest valid ROB instruction), calls `rob->squash()`, and broadcasts the squash to all earlier stages via the backward bus.
 
 ### 3.4 Squash and Speculative Restore Workflow
@@ -283,7 +294,7 @@ When a squash occurs, the control subsystem must restore the RenameMap to the co
 
 Stage 1 implements 3-phase forward replay per ADR 0005. `SQ` denotes the squash sequence number (`squashedSeqNum`); `tid` denotes the squashing thread.
 
-**Phase 1 — Checkpoint Restore (1 cycle, atomic with FreeList, same slot ID, per ADR 0003):**
+**Phase 1 — Checkpoint Restore (1 cycle, RenameMap only; FreeList reconstructed by Phase 3 addReg per ADR 0006):**
 1. CAM lookup: parallel search across all `NumCheckpoints` slots for the largest `ckpt_seqNum` where `ckpt_valid[slot]==1` AND `ckpt_tid[slot]==tid` AND `ckpt_seqNum[slot]<=SQ`. The interval-counter safety net guarantees a match (`SquashCheckpointInterval <= ROBSize`).
 2. Restore `spec_map` from `ckpt_map[slot]` (RenameMap only; FreeList reconstructed by Phase 3 addReg per ADR 0006).
 3. Invalidate bypass write buffer.
@@ -396,6 +407,8 @@ This is how the FreeList is replenished during normal operation — each committ
 | **Pre-condition** | Squash sequence number is valid (older than youngest valid ROB instruction) |
 | **Actions** | Commit validates and broadcasts squash; ROB marks instructions as squashed; Rename restores RenameMap and updates Scoreboard; IEW invalidates IQ/LSQ entries; Frontend redirects Fetch to new PC |
 | **Post-condition** | Pipeline flushed of all instructions younger than squash point; RenameMap restored to pre-squash state; physical registers queued for reclamation |
+
+> **Update (2026-06-25-o3c-review-resolutions.md §1.1, 2026-07-23):** "TC write (external)" in the Trigger row above is out of scope (no HW equivalent) per the review resolutions and was removed from the §3.7 priority chain in Commit_Block_Spec.md. Retained here for documentation only; `tcSquash[tid]` is reset 0 and never set.
 
 > **Note:** Early PC-relative mispredict detection is now handled internally by the Frontend's Decode stage. It does not broadcast to the backward control bus because the mispredicted branch has not left the Frontend yet. See [Decode_Block_Spec.md](Decode_Block_Spec.md) Section 3.2.
 

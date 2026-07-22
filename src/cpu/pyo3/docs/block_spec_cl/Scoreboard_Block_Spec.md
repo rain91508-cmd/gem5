@@ -20,6 +20,8 @@ All interfaces are **`CalleeIfcCL` methods** (method-based, not valid/ready wire
 | `setReg(phys_reg)` | Writeback / IEW | `phys_reg: PhysRegIdWidth` | `wbWidth × MaxDestRegs` | No | Mark a destination register ready when its producer's result is written back. Gated by pinned-writes + writeback preconditions at the caller (non-squashed, executed, no-fault); the Scoreboard only sees the gated valid. |
 | `setRegSquash(phys_reg)` | Rename (squash recovery) | `phys_reg: PhysRegIdWidth` | `SquashWidth × MaxDestRegs` | **Yes** | Restore readiness for a rolled-back speculative mapping. `phys_reg` is the squashed instruction's `newPhysReg` (the mapping being undone). Caller **MUST** filter out renameable registers (the `setRegSquash` is redundant for them — Rename's `unsetReg` already marked the new dest busy, and the rolled-back `prev_dest` will be freed by the FreeList at commit). The caller **MUST** assert `setRegSquash` only for non-serializing fixed-mapping registers (where `unsetReg` was a no-op due to `isAlwaysReady`). Scoreboard behavior is **undefined** if this requirement is violated. |
 
+> **Update (ADR o3_execute 0033, 2026-07-23):** Per [ADR 0033](../changes/o3_execute/adr/0033-global-iq-id-and-bitvector-dependgraph.md) §10 + §15 (Draft, all questions resolved), the caller of `setReg` (a.k.a. `sb_setReg` — the Scoreboard ready-bit write) is **MOVED from WriteBack to FU/LSQ**. FU/LSQ fires `sb_setReg` directly at the completion cycle N (not through WriteBack at N+1). **CRITICAL: only `sb_setReg` moves — `rf_write` (the PhysRegFile value write) STAYS with WriteBack** (ADR 0033 §10: "WriteBack's role is narrowed to: PhysRegFile write (`rf_write`) ... committed at cycle N+1"). The Scoreboard's `setReg` `CalleeIfcCL` interface itself is **unchanged** — only the caller changes. The `Writeback / IEW` caller label in the `setReg` row above is therefore stale for the ready-bit write; the producer is now FU/LSQ. (Because `sb_setReg` now fires at N while `rf_write` commits at N+1, a value-bypass hazard arises — resolved by a WriteBack→ReadOperand `bypass_query` interface; see PhysRegFile_Block_Spec.md and WriteBack_Block_Spec.md.)
+
 > All three write methods short-circuit (no-op) when `isAlwaysReady(phys_reg)` is true (Section 2.3) — no `pending_*` entry is created.
 
 ### 1.2 Read Interface — query readiness (CalleeIfcCL, combinational)
@@ -108,6 +110,8 @@ def unsetReg(phys_reg):
 ```
 
 ### 3.2 `setReg(phys_reg)` — Mark Ready (Writeback)
+
+> **Update (ADR o3_execute 0033, 2026-07-23):** The "Mark Ready (Writeback)" title and the caller below are stale for the ready-bit write. Per [ADR 0033](../changes/o3_execute/adr/0033-global-iq-id-and-bitvector-dependgraph.md) §10 + §15, `sb_setReg` is now fired by **FU/LSQ** at completion cycle N (not WriteBack at N+1). The `setReg` `CalleeIfcCL` body is unchanged — only the caller changes. `rf_write` (PhysRegFile value) stays with WriteBack. See the §1.1 notice for the full ownership split.
 
 ```
 # Layer 1 — CalleeIfcCL method
@@ -217,6 +221,8 @@ Per entry, per cycle: **squash-set (1) > unset (2) > wb-set (3)**. The winning v
 
 ### 4.6 End-to-End Lifecycle Example
 
+> **Update (ADR o3_execute 0033, 2026-07-23):** The example below shows `Writeback calls setReg(p12)` at cycle N+4. Per [ADR 0033](../changes/o3_execute/adr/0033-global-iq-id-and-bitvector-dependgraph.md) §10 + §15, the `sb_setReg` ready-bit write is now fired by **FU/LSQ** at the completion cycle (N, not N+4-via-WriteBack). `rf_write` (PhysRegFile value) still commits at N+1 via WriteBack — so the ready-bit (Scoreboard) now leads the value (PhysRegFile) by one cycle, which is why the WriteBack→ReadOperand `bypass_query` interface was introduced (see PhysRegFile_Block_Spec.md). The cycle diagram and bullets below are retained as the pre-0033 model.
+
 ```
 Cycle:   N        N         N+1       N+2       N+4       N+5
          │        │         │         │         │         │
@@ -269,6 +275,8 @@ Free (ready=1)   ← old mapping freed at commit; returns to FreeList
 **Squash-recovery reversal:** a `Busy` entry rolled back by squash returns directly to `Ready` via `setRegSquash` (the allocation is undone; the register's prior data is still valid). This is the only `Busy → Ready` transition not caused by a writeback.
 
 ### 5.2 Normal Rename → Writeback Flow
+
+> **Update (ADR o3_execute 0033, 2026-07-23):** The `Writeback.setReg(dest)` step in the flow below is stale for the ready-bit write. Per [ADR 0033](../changes/o3_execute/adr/0033-global-iq-id-and-bitvector-dependgraph.md) §10 + §15, `sb_setReg` is now fired by **FU/LSQ** at completion cycle N (not WriteBack at N+5). `rf_write` (PhysRegFile value) stays with WriteBack (commits at N+1). See the §1.1 notice for the full ownership split. The flow diagram below is retained as the pre-0033 model.
 
 ```
 Rename.unsetReg(dest)  ──pending_unset──► @update_ff ──state=0 (N+1)──►

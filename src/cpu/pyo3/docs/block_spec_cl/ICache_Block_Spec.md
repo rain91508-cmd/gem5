@@ -1,6 +1,6 @@
 # I-Cache Block — Block Specification
 
-> **Parent spec:** [Frontend_Block_Spec.md](Frontend_Block_Spec.md)
+> **Parent spec:** none (standalone component spec per ADR o3_core 0003; was previously a child of [Frontend_Block_Spec.md](Frontend_Block_Spec.md))
 > **Sibling specs:** [Fetch_Block_Spec.md](Fetch_Block_Spec.md)
 > **gem5 reference:** `src/mem/cache/`, `src/cpu/o3/inst_queue.hh`
 

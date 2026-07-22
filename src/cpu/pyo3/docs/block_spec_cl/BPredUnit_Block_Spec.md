@@ -369,6 +369,8 @@ predict(tid, pc):
 
 **Output:** None (internal state update).
 
+> **Update (ADR cl_model_checklist_review 0002, 2026-07-23):** `_do_update()` was restructured into a **per-thread multi-cycle FSM** that processes **ONE history entry per cycle** (not `commitWidth` per cycle as stated in the Multi-cycle note below). The pending-update buffer is now fixed-size: **one slot per thread** instead of a dynamic list bounded by `max_hist_depth`. The pseudo-code's `while`-loop is replaced by the registered FSM state `_state_update_fsm_active` / `_state_update_fsm_target` (committed by `@update_ff`) plus next-state wires `_next_update_fsm_active` / `_next_update_fsm_target` (computed by `@update_once`), with `_pending_update_req` / `_pending_update_valid` holding one pending update per thread. `bpu_update_bb_idx` is the walk boundary. Sub-component calls (`cpred.train_req`, `ras.commit_req`, `btb.update_req`, `hist_release_head`) are buffered through CallerIfcCL interfaces in combinational context (satisfying ADR 0004). The pseudo-code below is retained for its *logical* description of per-entry training; the *timing/structure* is superseded by the FSM. See `../changes/cl_model_checklist_review/adr/0002-multi-cycle-history-walk-fsm.md`.
+
 **Pseudo code:**
 
 ```

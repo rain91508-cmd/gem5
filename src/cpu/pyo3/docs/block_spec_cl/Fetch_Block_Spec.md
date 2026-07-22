@@ -78,6 +78,8 @@ Per-instruction field bundle. Fields marked with (D) are populated by Decode, no
 
 Fetch issues requests with virtual PC addresses. The I-cache handles ITLB translation internally and returns cache line data or fault information in the response. Supports multiple outstanding requests per thread with transaction IDs; responses may arrive out-of-order.
 
+> **Update (ADR o3_core 0003, 2026-07-23):** The claim that "the I-cache handles ITLB translation internally" is stale. FrontendCL does NOT instantiate ICacheCL; ITLB translation is handled by the **external memory system** (pyo3_cpu_cl.py). Fetch's `icache_req` carries the VA directly to the external MMU/cache model, which translates and returns data. The interface signal names (`icache_req`, `icache_resp`) and the VA-carrying request semantics remain correct per ADR o3_core 0002 and are unchanged — only the *who handles translation* claim is corrected. See `../changes/o3_core/adr/0003-skip-icache.md` and `../changes/o3_core/CONTEXT.md`.
+
 **Fetch → I-Cache (request):**
 
 | Signal | Width | Description |
@@ -112,6 +114,8 @@ Valid/Ready handshake:
 | 0 | X | No response |
 
 > **Note:** ITLB translation is handled internally by the I-cache. Fetch never sees physical addresses or ITLB states. Translation faults are reported in the I-cache response via `icache_resp_fault`.
+>
+> **Update (ADR o3_core 0003, 2026-07-23):** The "handled internally by the I-cache" wording above is stale. ITLB translation is now handled by the **external memory system** (pyo3_cpu_cl.py), not an I-Cache sub-component — FrontendCL does not instantiate ICacheCL. Fetch's `icache_req` (carrying the VA) is aliased directly to O3CoreCL's external I-side interface. The signal names (`icache_req`, `icache_resp`) and `icache_resp_fault` fault-reporting mechanism remain correct per ADR o3_core 0002 and are unchanged; only the *who handles translation* claim is corrected. See `../changes/o3_core/adr/0003-skip-icache.md` and `../changes/o3_core/CONTEXT.md`.
 
 ### 1.7 Fetch → BAC: `bac_resteer` (Registered, 1-cycle)
 
@@ -452,6 +456,8 @@ if curFT.hasExceeded(pc[tid].instAddr()):
 ### 3.2 I-Cache Access
 
 **Description:** Issue I-cache requests for missing cache lines. Uses virtual PC addresses; ITLB translation is handled by the I-cache. Supports multiple outstanding requests with transaction IDs. Double-buffered: I-cache responses fill the shadow buffer while pre-decode consumes the active buffer.
+
+> **Update (ADR o3_core 0003, 2026-07-23):** The "ITLB translation is handled by the I-cache" claim is stale. ITLB translation is handled by the **external memory system** (pyo3_cpu_cl.py), not an I-Cache sub-component — FrontendCL does not instantiate ICacheCL. Fetch's `icache_req` carries the VA to the external MMU/cache model. The interface signal names (`icache_req`, `icache_resp`) and VA-carrying request semantics remain correct per ADR o3_core 0002 and are unchanged; only the *who handles translation* claim is corrected. See `../changes/o3_core/adr/0003-skip-icache.md` and `../changes/o3_core/CONTEXT.md`.
 
 **Trigger:** Active buffer invalid or PC doesn't match, and no pending request for this cache line. Also triggered by `prepareMerge()` when shadow buffer needs the next cache line.
 
@@ -992,6 +998,8 @@ Fetch: Drain fetchQueue → fetch_to_decode → Decode
 ### 5.2 I-Cache Miss Flow
 
 > **Note:** ITLB translation and I-cache miss handling are performed entirely by the external I-cache. Fetch only issues virtual PC requests and consumes responses. Fetch does not track ITLB states or page table walks.
+>
+> **Update (ADR o3_core 0003, 2026-07-23):** The wording "performed entirely by the external I-cache" is stale. ITLB translation and I-cache miss handling are performed by the **external memory system** (pyo3_cpu_cl.py), not an I-Cache sub-component inside FrontendCL — FrontendCL does not instantiate ICacheCL. Fetch's `icache_req`/`icache_resp` are aliased directly to O3CoreCL's external I-side interface. The signal names and the VA-only request / response semantics remain correct per ADR o3_core 0002 and are unchanged; only the *who handles translation* claim is corrected. See `../changes/o3_core/adr/0003-skip-icache.md` and `../changes/o3_core/CONTEXT.md`.
 
 ```
 Fetch detects buffer miss (active fetchBuf invalid or PC mismatch)
@@ -1027,6 +1035,8 @@ Fetch extracts instruction -> pre-decode (is_branch, is_call, is_return, is_unco
 ### 5.5 Fault Flow
 
 > **Note:** Translation faults are reported by the I-cache in `icache_resp_fault`. Fetch never interfaces directly with the ITLB.
+>
+> **Update (ADR o3_core 0003, 2026-07-23):** The "reported by the I-cache" wording is stale. Translation faults are reported by the **external memory system** (pyo3_cpu_cl.py) — FrontendCL does not instantiate ICacheCL. Fetch's `icache_req` (carrying the VA) is aliased directly to O3CoreCL's external I-side interface, and the external MMU/cache model returns faults via `icache_resp_fault`. The signal name `icache_resp_fault` and the fault-reporting mechanism remain correct per ADR o3_core 0002 and are unchanged; only the *who reports the fault* claim is corrected. See `../changes/o3_core/adr/0003-skip-icache.md` and `../changes/o3_core/CONTEXT.md`.
 
 ```
 I-cache response with fault != 0

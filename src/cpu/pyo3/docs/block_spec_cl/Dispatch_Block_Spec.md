@@ -155,6 +155,8 @@ Routes each renamed instruction to IQ and/or LSQ based on its type. The first ma
 | **Non-speculative non-mem** (`IsNonSpeculative`) | `iq_insert` (non-spec) | — | `01` | Yes |
 | **NOP** (`IsNop`) | bypass | bypass | — | Yes (mark issued+executed+can_commit at Rename; `recordProducer` is called by Dispatch — L1, matching gem5 `iew.cc:1058` — but is a no-op inside the IQ for canonical RISC-V NOPs with `numDestRegs == 0`) |
 
+> **Update (ADR o3_core 0006, 2026-07-23):** Dispatch owns only the **INSERT** side of non-speculative instructions (`insertNonSpec` with `iq_insert_qualifier = 01`, rows 4 and 6 above). The **READINESS** side — releasing a non-speculative instruction for issue once it reaches the ROB head at Commit — is owned by Commit→IEW, NOT by Dispatch. Per [ADR 0006](../changes/o3_core/adr/0006-iew-nonspec-internal-fanout.md) (Accepted), IEW's `scheduleNonSpec` CalleeIfcCL is **removed**; it is replaced by `nonSpecInstReady` which internally fans out to all 5 IQ clusters AND the LSQ in one shot (was previously aliased to LSQ only). Commit exposes a single `nonSpecInstReady` CallerIfcCL; O3ControlCL aliases it; O3CoreCL wires `s.control.nonSpecInstReady //= s.iew.nonSpecInstReady` (single `//=`). This does NOT change Dispatch's interfaces — Dispatch still calls `insertNonSpec` to insert; the release path is separate. The `iq_insert_qualifier = 01` (non-spec) rows above are unchanged. See [IQ_Block_Spec.md](IQ_Block_Spec.md) §5.7 (`scheduleNonSpec`) and [IEW_Block_Spec.md](IEW_Block_Spec.md) for the release-path details.
+
 **Pseudo-code (per-instruction dispatch routing, combinational `@update_once`):**
 ```
 # Status enum returned by dispatchOne so the caller (§3.2) controls pop + FSM transitions (C1).

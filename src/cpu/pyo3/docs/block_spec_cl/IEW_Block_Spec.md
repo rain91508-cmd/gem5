@@ -44,6 +44,10 @@ O3 Execution Block (parent)
 └── PhysRegFile (sibling, shared) — register storage
 ```
 
+> **Update (ADR o3_execute 0032, 2026-07-23):** The `IEWControl (child)` block in the hierarchy above is **merged into IEWCL** — it is no longer a separate child block. Per [ADR 0032](../changes/o3_execute/adr/0032-iewcontrol-merged-into-iewcl.md) (Accepted), IEWControl's control logic (squash, drain, retry, SC control, backward bus aggregation) is absorbed into the IEWCL parent as internal `@update_once`/`@update_ff` logic. The [IEWControl_Block_Spec.md](IEWControl_Block_Spec.md) child spec is deprecated (see its DEPRECATED banner). All references to "IEWControl" as a separate child block and "IEWControl_Block_Spec.md" as a child spec throughout this document are retained as the pre-0032 model.
+
+> **Update (ADR o3_execute 0020, 2026-07-23):** The `MemDepUnit (grandchild)` block in the hierarchy above (under IQ) is **eliminated**. Per [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) (Accepted), the LSQ owns memory-instruction re-execution; the 5 LSQ→IQ feedback paths (`reschedule`/`replay`/`retry`/`block`/`defer`) and the `mdu_wakeup_valid` signal are removed. The MemDepUnit (StoreSet) memory dependence prediction is eliminated. The hierarchy tree above is retained as the pre-0020 model.
+
 ### 1.3 Pipeline Position
 
 IEW sits between **Rename** and **Commit** in the O3 back-end. It receives renamed instructions from Rename (via Dispatch), dispatches them into the IQ/LSQ, issues ready ones through ReadOperand → FUPool/LSQ → WriteBack, and forwards squash/redirect signals to Commit. Completion status and results are written directly to the ROB by WriteBack; the bundle to Commit carries squash/redirect only.
@@ -62,6 +66,10 @@ IEW sits between **Rename** and **Commit** in the O3 back-end. It receives renam
 | **WriteBack** (sibling) | Phase C writeback, in-flight tracking, FUPool completion consumer | in-flight table (seqnum CAM), pending WB queue, pinned-writes counter |
 | **Scoreboard** (sibling) | Register readiness | flat ready-bit vector |
 | **PhysRegFile** (sibling) | Register storage | per-class SRAM arrays |
+
+> **Update (ADR o3_execute 0032, 2026-07-23):** The `IEWControl` row in the table above is **merged into IEWCL** — see [ADR 0032](../changes/o3_execute/adr/0032-iewcontrol-merged-into-iewcl.md) (Accepted). Its role (squash, drain, retry, SC control, backward bus) and data structures (`fetchRedirect[tid]`, unified retry state, squash-signal buffers) are absorbed into the IEWCL parent.
+
+> **Update (ADR o3_execute 0020, 2026-07-23):** The `MemDepUnit` row in the table above is **eliminated** — see [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) (Accepted). The LSQ owns memory-instruction re-execution; the SSIT/LFST StoreSet structures are removed. The `IQ` row's "memory replay lists" data structure is also removed (5 LSQ→IQ feedback paths eliminated).
 
 ---
 
@@ -156,6 +164,8 @@ Priority for simultaneous same-cycle squashes: memory violation > branch mispred
 
 ### 2.6 Memory Retry Flow
 
+> **Update (ADR o3_execute 0020, 2026-07-23):** The "unified retry mechanism (ADR 0004)" described in this section — with its 5 `failure_type` paths (`reschedule`/`replay`/`retry`/`block`/`defer`) routing retry control between LSQ, IQ, and FUPool via IEWControl — is **superseded**. Per [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) (Accepted), the LSQ owns memory-instruction re-execution; the 5 LSQ→IQ feedback paths and the `mdu_wakeup_valid` signal are removed. The MemDepUnit (StoreSet) memory dependence prediction that fed `reschedule`/`replay` is eliminated. D-cache NAK (`retry`) and D-cache blocked (`block`) retry are handled internally by the LSQ (per [ADR 0024](../changes/o3_execute/adr/0024-lsq-gap-report-resolution-decisions.md), `rdy()` pattern). The `defer` (TLB miss) path is handled by the LSQ datapath directly. The `IEWControl owns the unified retry mechanism` attribution below is also stale per [ADR 0032](../changes/o3_execute/adr/0032-iewcontrol-merged-into-iewcl.md) (IEWControl merged into IEWCL). The retry table and references below are retained as the pre-0020/pre-0032 model.
+
 IEWControl owns the unified retry mechanism (ADR 0004): gem5's 5 distinct replay/retry paths collapse into one mechanism with a `failure_type` field that selects the re-entry point.
 
 | `failure_type` | Trigger | Re-entry point |
@@ -174,6 +184,8 @@ IEWControl owns the unified retry mechanism (ADR 0004): gem5's 5 distinct replay
 
 All control logic is delegated to the IEWControl child. This section gives the high-level picture; see [IEWControl_Block_Spec.md](IEWControl_Block_Spec.md) for interface tables and pseudo-code.
 
+> **Update (ADR o3_execute 0032, 2026-07-23):** "All control logic is delegated to the IEWControl child" is **superseded** — per [ADR 0032](../changes/o3_execute/adr/0032-iewcontrol-merged-into-iewcl.md) (Accepted), IEWControl is merged into IEWCL; the control logic (squash, drain, retry, SC control, backward bus) is now internal to the IEWCL parent, not delegated to a separate child. All "IEWControl" attributions and [IEWControl_Block_Spec.md](IEWControl_Block_Spec.md) references in §3.1–§3.4 below are retained as the pre-0032 model.
+
 ### 3.1 Squash Propagation
 
 IEWControl originates squashes from WriteBack (branch mispredict) and LSQ (memory ordering violation), and consumes squashes from Commit via the backward bus (`bc_iew_squash`, `bc_iew_rob_squashing`). On consumption, it broadcasts `ic_squash` to the datapath sub-blocks (IQ, LSQ, FUPool, ReadOperand, WriteBack) so each can invalidate younger entries / eager-free resources. Dispatch consumes `bc_iew_squash` **directly** for skid clear + FSM Squashing (preserves gem5 dispatch timing — see §2.5, Dispatch §1.5); it is NOT on the `ic_squash` broadcast fan-out.
@@ -191,6 +203,8 @@ IEWControl broadcasts `ic_drain` on the CPU drain trigger (`stalls_drain[tid]`, 
 **Reference:** [IEWControl_Block_Spec.md §3.4](IEWControl_Block_Spec.md), [WriteBack_Block_Spec.md §3.8](WriteBack_Block_Spec.md) (drain status query).
 
 ### 3.3 Retry
+
+> **Update (ADR o3_execute 0020, 2026-07-23):** The "Unified retry mechanism (ADR 0004)" described here is **superseded** — per [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) (Accepted), the LSQ owns memory-instruction re-execution; the 5 LSQ→IQ feedback paths (`reschedule`/`replay`/`retry`/`block`/`defer`) are removed and retry is handled internally by the LSQ (see §2.6 update notice above for details, including [ADR 0024](../changes/o3_execute/adr/0024-lsq-gap-report-resolution-decisions.md) for the `rdy()` pattern). The "IEWControl routes retry control" attribution is also stale per [ADR 0032](../changes/o3_execute/adr/0032-iewcontrol-merged-into-iewcl.md) (IEWControl merged into IEWCL). The description below is retained as the pre-0020/pre-0032 model.
 
 Unified retry mechanism (ADR 0004) — see §2.6. IEWControl routes retry control between LSQ, IQ, and FUPool; no datapath crosses IEWControl.
 
@@ -284,6 +298,8 @@ High-level pipeline timing. Per-block cycle-by-cycle detail is in the child/sibl
 The O3 `tick()` runs `@update_ff` before `@update_once`. The IEW-side per-cycle ordering (carried over from the monolithic spec; details in child specs):
 
 > **Traceability note:** The phase names below (`processFreeUnits`, `checkSignalsAndUpdate`, `dispatchInsts`, `writebackStores`, `scheduleNonSpec`) are gem5 C++ method names retained for traceability with `iew.cc`. In the CL split (ADR 0007), each phase represents **coordinated action across the relevant child/sibling blocks** (Dispatch, IQ, IEWControl, FUPool, LSQ, WriteBack), not a function call from IEW. IEW itself owns no `@update_once`/`@update_ff` logic — it is a parent overview.
+
+> **Update (ADR o3_core 0006, 2026-07-23):** The `scheduleNonSpec` phase name in the traceability note above and in Phase 5 of the cycle listing below is **superseded**. Per [ADR 0006](../changes/o3_core/adr/0006-iew-nonspec-internal-fanout.md) (Accepted), IEW's `scheduleNonSpec` CalleeIfcCL is removed; it is replaced by `nonSpecInstReady` which internally fans out to all 5 IQ clusters AND the LSQ (was previously aliased to LSQ only). Commit exposes a single `nonSpecInstReady` CallerIfcCL. The gem5 method name `scheduleNonSpec` is retained above for `iew.cc` traceability only; the CL method is `nonSpecInstReady`. The "IEWControl" mention in the traceability note is also stale per [ADR 0032](../changes/o3_execute/adr/0032-iewcontrol-merged-into-iewcl.md) (merged into IEWCL).
 
 ```
 Cycle N (tick):

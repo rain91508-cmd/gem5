@@ -537,6 +537,9 @@ Checkpoints are **mandatory for all ROB sizes** (ADR 0005). Forward replay is th
 **Invalidation after restore:** After restoring checkpoint N, clear `ckpt_valid[slot]` for all slots with `ckpt_seqNum > N.seqNum` and `ckpt_tid == tid` (LIFO for nested mispredict recovery).
 
 **Save triggers (4 conditions, per ADR 0005):**
+
+> **Update (ADR o3_control 0005 review 2026-07-05, 2026-07-23):** The `fe_branch_confidence_high[tid]` reference in trigger 1 below is an internal contradiction with §1.10 of this same file. Per §1.10 (review 2026-07-05), the per-thread signal was replaced by a per-instruction field `dr_inst_branch_confidence_high` carried in the `decode_to_rename` bundle, because the per-thread signal was ambiguous when a bundle contained multiple conditional branches.
+
 1. Conditional branch — SKIP if `fe_branch_confidence_high[tid]` asserted.
 2. Indirect branch — ALWAYS save.
 3. Interval counter reaches `SquashCheckpointInterval` — ALWAYS save (overrides confidence; safety net).
@@ -618,12 +621,14 @@ Decode → decode_to_rename → Rename
 
 ### 5.2 Squash Recovery Flow
 
+> **Update (ADR o3_control 0006, 2026-07-23):** `fl_ckpt_restore` was removed per ADR 0006. In the Phase 1 line of the diagram below, ~~`fl_ckpt_restore`~~ (and the "atomic, same slot" pairing) is struck, and ~~"RenameMap/FreeList restored"~~ is replaced with "RenameMap restored (FreeList reconstructed by Phase 3 addReg)". Phase 1 restores ONLY the RenameMap.
+
 ```
 Commit → bc_rename_squash + bc_rename_squash_seqnum
     ↓
 Rename → Squashing; clear insts/skid; CAM-lookup checkpoint (§3.9)
     ↓
-Phase 1: rmap_ckpt_restore + fl_ckpt_restore (atomic, same slot) → RenameMap/FreeList restored
+Phase 1: rmap_ckpt_restore + ~~fl_ckpt_restore (atomic, same slot)~~ → ~~RenameMap/FreeList restored~~ RenameMap restored (FreeList reconstructed by Phase 3 addReg)
     ↓
 ROB → rob_squash_walk_* (Phase 2: ckpt_seqNum+1 → SQ; Phase 3: SQ+1 → tail; simultaneous)
     ↓
@@ -756,3 +761,5 @@ Re-queue serializeInst[tid] at front; renameStatus = Running
 | `SquashCheckpointInterval` | 32 | Instructions between interval checkpoints (safety net; §3.9) |
 | `decodeToRenameDelay` | 1 | Decode→Rename pipeline delay |
 | `skidBufferMax` | (decodeToRenameDelay + 1) × decodeWidth | Max skid buffer entries per thread |
+
+> **Update (ADR o3_control 0006, 2026-07-23):** The "Must equal FreeList `NumCheckpoints` for atomic save/restore" constraint in the `NumCheckpoints` row above is moot. Per ADR 0006, FreeList has no checkpoints; there is no atomic save/restore pairing between RenameMap and FreeList. `NumCheckpoints` now parameterizes RenameMap checkpoint storage only.

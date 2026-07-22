@@ -190,7 +190,9 @@ for c in 0..NumRenameableRegClasses-1:
 On reset:
 1. Each per-class FIFO is loaded with all physical registers of that class in ascending index order using the same write-then-advance convention as §4.2 (register `i` → FIFO storage index `i` for `i = 0..NumPhysRegs[c]-1`).
 2. `head[c] = 0`, `tail[c] = NumPhysRegs[c]` (i.e. `NumPhysRegs[c] % depth[c]`; `tail` points at the next free slot, consistent with §4.2 push + §4.1 read-then-advance pop), `count[c] = NumPhysRegs[c]`.
-3. `ckpt_valid[slot] = 0` for all slots (all checkpoint storage invalidated); `ckpt_head/tail/count` are zeroed.
+3. ~~`ckpt_valid[slot] = 0` for all slots (all checkpoint storage invalidated); `ckpt_head/tail/count` are zeroed.~~
+
+> **Update (ADR o3_control 0006, 2026-07-23):** Reset step 3 (struck through above) is obsolete. Per ADR 0006, FreeList §3.2 was updated to remove `ckpt_head`/`ckpt_tail`/`ckpt_count`/`ckpt_valid` storage — the FreeList no longer has any checkpoint storage to invalidate or zero. This reset step should be deleted; only steps 1 and 2 remain in force.
 
 All classes are loaded **in parallel** during reset (each class has its own independent write port/bank); the reset duration is therefore `max_c(ceil(NumPhysRegs[c] / write_ports_per_class))` cycles — the largest class determines the duration, not the sum. The pipeline must remain stalled until reset completes (no allocation or reclamation may occur during reset).
 

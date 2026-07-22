@@ -376,6 +376,35 @@ Cycle N+1: dependent instructions can issue and readReg returns the new value
 
 CSR-reading instructions (e.g., `CSRRS`) do **not** read from the PhysRegFile. They read from the CSR file via `ThreadContext::readMiscReg()` at execute time. CSR writes occur only at Commit via `ThreadContext::setMiscReg()`. The PhysRegFile is not involved. See gem5 spec §2.4 and §6.3.
 
+### 6.4 Value-Bypass Query (WriteBack → ReadOperand) — ADR 0033
+
+> **Update (ADR o3_execute 0033, 2026-07-23):** Per [ADR 0033](../changes/o3_execute/adr/0033-global-iq-id-and-bitvector-dependgraph.md) §10 ("Value-bypass hazard + resolution") (Draft, all questions resolved), a new **WriteBack → ReadOperand `bypass_query`** interface is introduced to resolve a value-bypass hazard created by the ADR 0033 ownership split. The PhysRegFile itself is **unchanged** — WriteBack remains the sole writer of PhysRegFile (`rf_write`), and the PhysRegFile still has no same-cycle write→read value bypass (§5.3). The bypass is a small CAM at WriteBack, NOT a combinational path through PhysRegFile SRAM.
+
+**Hazard:** ADR 0033 §10 moves `sb_setReg` (Scoreboard ready-bit) to FU/LSQ, fired at the completion cycle N. But WriteBack's `rf_write` (PhysRegFile value write) **stays with WriteBack** and commits at N+1 (buffered through WriteBack's pending-WB queue). So the Scoreboard marks the dest ready at N, a consumer can be woken and issue at N+1, but `readReg` from the PhysRegFile at N+1 would return the **stale** pre-write value (the `rf_write` commits at the N+1→N+2 edge, visible at N+2).
+
+**Resolution — `bypass_query` CalleeIfcCL (ReadOperand → WriteBack):**
+
+```
+bypass_query(phys_reg_flat: int) -> (hit: bool, value: int)
+```
+
+WriteBack exposes a combinational query interface over its `state_completion_buf` (the pending-write buffer holding completed-but-not-yet-committed `rf_write` values). ReadOperand queries this interface **before** reading the PhysRegFile:
+
+```
+def read_operand_value(src_phys_reg):
+    (hit, value) = writeback.bypass_query(src_phys_reg.flatIndex())
+    if hit:
+        return value                       # bypassed value from WriteBack's pending buffer
+    else:
+        return physRegFile.readReg(src_phys_reg)   # normal PhysRegFile read
+```
+
+If `hit` (the producing instruction's completion is in WriteBack's pending buffer), ReadOperand uses the bypassed value; otherwise it reads PhysRegFile normally.
+
+**This is NOT the PhysRegFile SRAM value-bypass rejected in `CONTEXT.md` (Bypass Decomposition).** The rejected bypass was a combinational forwarding MUX *inside* the PhysRegFile SRAM (`pending_*` compare against `readReg` arguments — the `(MaxWidth × MaxSrcRegs) × WritebackWidth` comparator network, §5.3 "Optional bypass (not modeled)"). The `bypass_query` interface is instead a small CAM lookup at WriteBack over its own `state_completion_buf`; the PhysRegFile read path is untouched and remains no-bypass. The Scoreboard's readiness-bypass (§5.3 "Value-bypass vs readiness-bypass decomposition") is also unchanged.
+
+**Ownership note (ADR 0033 §10, do not misread):** only `sb_setReg` moves to FU/LSQ. `rf_write` (PhysRegFile value write) **stays with WriteBack** (committed at N+1). The `bypass_query` interface lives on WriteBack (the owner of `state_completion_buf`), queried by ReadOperand. See also Scoreboard_Block_Spec.md §1.1 and WriteBack_Block_Spec.md for the matching notices.
+
 ---
 
 ## 7. Design Parameters

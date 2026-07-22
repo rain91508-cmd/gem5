@@ -199,6 +199,8 @@ Full TLBI controller integration in the baseline CL model (ADR 0013). The LSQ ma
 
 ### 1.10 LSQ → IQ: `fu_or_lsq_done_idx` (NEW CallerIfcCL, completion-cycle — pyisa ADR 0002)
 
+> **Update (ADR o3_execute 0028, 2026-07-23):** This entire interface is **eliminated**. Per [ADR 0028](../changes/o3_execute/adr/0028-combined-iq-entry-wakeup-interface.md) (Accepted), the separate `instList` structure is eliminated — the IQ entry IS the instruction object holder, deallocated at issue time (object reference moves to IQIssueReq bundle → ReadOperand → FUPool/LSQ). The `fu_or_lsq_done_idx` callback is no longer needed: the IQ entry is freed at issue, not at FU/LSQ completion. Per [ADR 0033 §10](../changes/o3_execute/adr/0033-global-iq-id-and-bitvector-dependgraph.md) (Draft, all questions resolved), IQ deallocation is **further** owned by FU/LSQ via `fu_real_complete(cluster_id, iq_local_id)` fired directly to the IQ parent at cycle N (intra-cluster wiring, no WriteBack intermediary). **CRITICAL (ADR 0033 §10): only `sb_setReg` (Scoreboard ready-bit) moves to FU/LSQ — `rf_write` (PhysRegFile value write) STAYS with WriteBack at N+1.** The interface description below is retained as the pre-0028/0033 model.
+
 **NEW interface** (per [pyisa ADR 0002](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md)). The LSQ calls the IQ's `fu_or_lsq_done_idx` method to signal that a memory instruction has finished the execute path (memory access complete for the normal path, or bypass done for the squashed path — §3.11). The IQ uses this to release the unified instList entry — the Instruction object reference is dropped and Python GC frees it. This is the **LSQ-side caller** of the IQ's CalleeIfcCL `fu_or_lsq_done_idx` (the FUPool-side caller is defined in [FUPool_Block_Spec.md](FUPool_Block_Spec.md) §1.9; the IQ-side CalleeIfcCL is defined in [IQ_Block_Spec.md](IQ_Block_Spec.md) §3.7).
 
 Sent AFTER the memory access completes (load, store, AMO, LR/SC): combinational same-cycle for forwarded loads / store execute / AMO execute / predicated-false / squashed-bypass; the D-Cache response cycle for async load / AMO-old-value completions. This signal is for **instList lifecycle management** — it is NOT for `wakeDependents` (that's still via WriteBack → IQ `wb_wake_seqnum`, ADR 0009). The two signals are distinct: `fu_or_lsq_done_idx` carries an `instList_idx` (direct indexed clear, no seqnum lookup); `wb_wake_seqnum` carries a seqnum (CAM key into the IQ's dependency graph).
@@ -867,6 +869,8 @@ def up_once_store_translated():
 
 ### 3.5 Store Commit and Writeback (D-Cache, in program order)
 
+> **Update (ADR o3_execute 0020, 2026-07-23):** The store commit/writeback flow described in this subsection is owned entirely by the LSQ (no MemDepUnit involvement). Per [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) (Accepted), MemDepUnit is eliminated; the LSQ owns memory-instruction re-execution. The 5 LSQ→IQ feedback paths (reschedule/replay/retry/block/defer) and the `mdu_wakeup_valid` signal are removed. Store-to-load dependent wakeup is handled by the LSQ-internal `dependents` bit vector (§1.12) and StoreSetCL sub-block (§1.11). The description below is retained as the pre-0020 model (the core store writeback mechanics are unchanged; only the MemDepUnit-driven dependent-load wakeup path is eliminated).
+
 **Description:** `commit_stores` marks SQ entries `canWB=1`. The `writeback_stores` `@update_once` block then sends `canWB` stores to the D-Cache in strict SQ program order, serialized by `storeInFlight` under TSO. Stores are freed (head pop) only after the D-Cache acknowledges completion.
 
 **Pseudo-code:**
@@ -1063,6 +1067,8 @@ A second violation detected on the same thread before `violation_ack` is **dropp
 
 ### 3.11 Squashed Bypass (pyisa ADR 0002, lazy squash at issue time)
 
+> **Update (ADR o3_execute 0020, 2026-07-23):** This squashed-bypass path is the **primary** squash mechanism for memory instructions in the post-0020 model. Per [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) (Accepted), MemDepUnit is eliminated; the LSQ owns memory-instruction re-execution. The 5 LSQ→IQ feedback paths (reschedule/replay/retry/block/defer) and the `mdu_wakeup_valid` signal are removed. The IQ's role for memory instructions narrows to source-operand readiness + first-issue trigger. `MemDepUnit_Block_Spec.md` is properly marked DEPRECATED. The squashed-bypass description below (already referencing pyisa ADR 0002 lazy squash) is consistent with the post-0020 model — no content changes needed; this notice confirms ADR 0020 alignment.
+
 **Description:** When the IQ issues a memory instruction with the `squashed=true` flag (lazy squash detection at issue time — the IQ compared `inst.seqNum` against the per-thread `squash_boundary[tid]` control signal and found the instruction younger than the boundary), the LSQ **skips the actual memory access entirely** and short-circuits to completion signaling. This mirrors the FUPool squashed-bypass path ([FUPool_Block_Spec.md](FUPool_Block_Spec.md) §3.2): squashed instructions never perform their side effect, but they still propagate completion so the wakeup chain does not deadlock and the instList entry is released.
 
 **Trigger:** `execute_load` / `execute_store` CalleeIfcCL with `squashed=true` in the request flags (§1.2 squashed-issue flag note). Entry FSM == `Idle`.
@@ -1113,6 +1119,8 @@ def up_once_store():
 > **ADR 0024 update (2026-07-07) — Squashed-bypass path (refined, gap C6):** the squashed-bypass path is confirmed as a mandatory LSQ behavior. When the IQ issues a memory instruction with `squashed=True` (detected at issue time per lazy squash — the `squashed` arg on the refined `execute_load`/`execute_store` signatures in §1.2), the LSQ skips ALL memory access (DTLB, CAM, D-Cache, AMO RMW, LR/SC) and short-circuits to completion: sends `execute_resp(squashed=True)` to WriteBack AND `fu_or_lsq_done_idx(inst_list_idx)` to IQ immediately. The `squashed` flag is carried on the execute-time interface (§1.2). This keeps the wakeup chain alive (WriteBack still calls `wakeDependents`) and prevents instList leaks (pyisa ADR 0002). The pseudo-code above is the authoritative implementation. See "Squashed-bypass path" in CONTEXT.md (LSQ Round 10).
 
 ### 3.12 FENCE Ordering (pyisa ADR 0002)
+
+> **Update (ADR o3_execute 0020, 2026-07-23):** The "or MemDepUnit" wording in the description below is **eliminated**. Per [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) (Accepted), MemDepUnit is eliminated; the LSQ owns memory-instruction re-execution and FENCE ordering. The 5 LSQ→IQ feedback paths (reschedule/replay/retry/block/defer) and the `mdu_wakeup_valid` signal are removed. `MemDepUnit_Block_Spec.md` is properly marked DEPRECATED. The detailed ADR 0024 notice further below (line 1124) refines this: FENCE ordering is owned entirely by the LSQ via `loadBarrierSNs`/`storeBarrierSNs` CAMs. The description below is retained as the pre-0020 model.
 
 **Description:** FENCE (and FENCE.I) instructions enforce memory ordering. Per [pyisa ADR 0002](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md), the FENCE predecessor/successor sets are encoding-derivable (decode-scope) fields on the pyisa Instruction object — `compute()` does not produce them. The LSQ (or MemDepUnit, depending on where ordering is enforced — see [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md)) reads them directly from the Instruction object.
 
@@ -1208,6 +1216,8 @@ Commit ──commit_loads(seqnum)──> [pending_commit_load] ─@update_ff─>
 
 ### 5.2 Store: Dispatch → Issue → Commit → D-Cache Writeback
 
+> **Update (ADR o3_execute 0032, 2026-07-23):** The "IEW Control" peer referenced in the data-flow diagram below (`violation──> IEW Control`) is **merged into IEWCL** per [ADR 0032](../changes/o3_execute/adr/0032-iewcontrol-merged-into-iewcl.md) (Accepted). The `violation`, `load_retry`/`load_block`, `cache_unblocked`, and `squash_complete` signals now terminate at IEWCL (the merged IEWControl), not at a separate IEWControl block. The signal contracts (direction, payload, timing) are unchanged — only the consumer block identity changes. See [CONTEXT.md](../changes/o3_execute/CONTEXT.md) for the IEWCL-as-merged-IEWControl consolidation. The data-flow diagram below is retained as the pre-0032 model.
+
 ```
 IEW dispatch ──insert_store──> [pending_ins_store] ─@update_ff─> state_sq[tail]=Idle (canWB=0)
 IQ issue ──execute_store(vaddr,data)──> [pending_exec_store]
@@ -1225,6 +1235,8 @@ D-Cache ──dcache_resp(store complete)──> [pending_store_complete]
 ```
 
 ### 5.3 Violation → Squash
+
+> **Update (ADR o3_execute 0020 + 0032, 2026-07-23):** The data-flow diagram below references both "IEW Control" and "MemDepUnit". Per [ADR 0032](../changes/o3_execute/adr/0032-iewcontrol-merged-into-iewcl.md) (Accepted), IEW Control is **merged into IEWCL** — the `violation`/`violation_ack`/`squash` signals now terminate at IEWCL (the merged IEWControl), not at a separate IEWControl block. Per [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) (Accepted), MemDepUnit is **eliminated** — the "IEW Control→IQ→MemDepUnit (StoreSet training)" path is removed; StoreSet training is now owned by the LSQ-internal StoreSetCL sub-block (§1.11) directly (the LSQ queries StoreSetCL at dispatch and trains it on violation). The 5 LSQ→IQ feedback paths (reschedule/replay/retry/block/defer) and the `mdu_wakeup_valid` signal are removed. `MemDepUnit_Block_Spec.md` is properly marked DEPRECATED. The data-flow diagram below is retained as the pre-0020/0032 model.
 
 ```
 Store execute @update_once detects younger overlapping load

@@ -64,6 +64,8 @@ This spec describes the **O3 execution subsystem**: the pipeline stages and shar
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
+> **Update (ADR o3_execute 0020, 2026-07-23):** The `MemDepUnit (per-thread)` block shown inside the IQ in the diagram above is **eliminated**. Per [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) (Accepted), the LSQ owns memory-instruction re-execution; the 5 LSQ→IQ feedback paths (reschedule/replay/retry/block/defer) and the `mdu_wakeup_valid` signal are removed. The IQ's role for memory instructions narrows to source-operand readiness + first-issue trigger. `MemDepUnit_Block_Spec.md` is properly marked DEPRECATED. The diagram is retained as the pre-0020 model.
+
 ### 1.3 Pipeline Position
 
 ```
@@ -91,6 +93,8 @@ The IEW stage receives renamed instructions from Rename, dispatches them to the 
 | **LSQ** | Memory access back-end: load/store queue, address computation, D-Cache/DTLB interface | Per-thread LQ (Load Queue) and SQ (Store Queue), store forwarding |
 | **PhysRegFile** | Physical register storage: holds actual data values for all renameable register classes | Per-class RegFile SRAM arrays (int, float, vec, vecElem, vecPred, mat, cc) |
 | **Scoreboard** | Physical register readiness tracker: enables out-of-order issue by telling the IQ which operands are available | Flat bit-vector indexed by `flatIndex()`; IQ maintains internal shadow copy for critical-path scheduling |
+
+> **Update (ADR o3_execute 0020, 2026-07-23):** The **MemDepUnit** row above is **eliminated**. Per [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) (Accepted), the LSQ owns memory-instruction re-execution; the 5 LSQ→IQ feedback paths (reschedule/replay/retry/block/defer) and the `mdu_wakeup_valid` signal are removed. The IQ's role for memory instructions narrows to source-operand readiness + first-issue trigger. `MemDepUnit_Block_Spec.md` is properly marked DEPRECATED. The row is retained as the pre-0020 model.
 
 ---
 
@@ -131,6 +135,8 @@ The IQ is the scheduling engine. Its key internal structures are:
 | **Per-entry state** | `mem_deps_ready` bit (set by MemDepUnit wakeup), `can_issue` flag, op-class, source ready bits. |
 
 ### 2.3 MemDepUnit Internal Data Structures
+
+> **Update (ADR o3_execute 0020, 2026-07-23):** This entire subsection is **eliminated**. Per [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) (Accepted), MemDepUnit is removed; the LSQ owns memory-instruction re-execution. The 5 LSQ→IQ feedback paths (reschedule/replay/retry/block/defer) and the `mdu_wakeup_valid` signal are removed. The IQ's role for memory instructions narrows to source-operand readiness + first-issue trigger. `MemDepUnit_Block_Spec.md` is properly marked DEPRECATED. The structures below are retained as the pre-0020 model.
 
 The MemDepUnit uses a StoreSet predictor (Chrysos & Emer, 1998):
 
@@ -234,6 +240,8 @@ The IQ insertion qualifier (2-bit) encodes the scheduling mode:
 - `01` Non-speculative: skip dependency registration, wait for Commit `nonSpecSeqNum`
 - `10` Barrier: same as non-speculative + MemDepUnit.insertBarrier()
 
+> **Update (ADR o3_execute 0020, 2026-07-23):** The `MemDepUnit` references in the qualifier descriptions above are **eliminated**. Per [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) (Accepted), MemDepUnit is removed; the LSQ owns memory-instruction re-execution. The 5 LSQ→IQ feedback paths (reschedule/replay/retry/block/defer) and the `mdu_wakeup_valid` signal are removed. The IQ's role for memory instructions narrows to source-operand readiness + first-issue trigger. `MemDepUnit_Block_Spec.md` is properly marked DEPRECATED. The qualifier descriptions are retained as the pre-0020 model.
+
 ### 3.2 Issue Flow (IQ Scheduling)
 
 The IQ schedules instructions through a **wakeup → select → issue** pipeline:
@@ -251,6 +259,8 @@ The IQ schedules instructions through a **wakeup → select → issue** pipeline
 ### 3.3 Execute Flow
 
 The O3 execution subsystem supports **two execution models**: phased execution (preferred) and monolithic execution (fallback).
+
+> **Update (ADR o3_execute 0012, 2026-07-23):** The "two execution models" framing above is **eliminated**. Per [ADR 0012](../changes/o3_execute/adr/0012-pure-compute-trap-at-commit.md) (Accepted), all FU ops use pure `compute()` with no DynInst/ExecContext on `fu_operand`. Trap detection moves to Commit. The "monolithic execution" fallback is eliminated — there is no second execution model. The two-model description is retained as the pre-0012 model.
 
 #### 3.3.1 Phased Execution Model (Primary)
 
@@ -303,6 +313,8 @@ Phased execution decomposes instruction execution into three distinct phases tha
 - Triggers IQ wakeup for dependent instructions
 
 #### 3.3.2 Monolithic Execution Model (Fallback)
+
+> **Update (ADR o3_execute 0012, 2026-07-23):** This entire subsection is **eliminated**. Per [ADR 0012](../changes/o3_execute/adr/0012-pure-compute-trap-at-commit.md) (Accepted), all FU ops use pure `compute()` with no DynInst/ExecContext on `fu_operand`. Trap detection moves to Commit. The "monolithic execution" fallback is eliminated — there is no second execution model. The fallback description below is retained as the pre-0012 model.
 
 For instructions that cannot use phased execution (incompatible categories), the system falls back to the traditional `inst.execute(xc, trace_data)` method:
 
@@ -410,6 +422,8 @@ These categories use the full three-phase execution path:
 
 ### 4.2 Incompatible Categories (Fallback to Monolithic)
 
+> **Update (ADR o3_execute 0012, 2026-07-23):** This entire subsection is **eliminated**. Per [ADR 0012](../changes/o3_execute/adr/0012-pure-compute-trap-at-commit.md) (Accepted), all FU ops use pure `compute()` with no DynInst/ExecContext on `fu_operand`. Trap detection moves to Commit. The "monolithic execution" fallback is eliminated — there is no second execution model. The "incompatible categories" table below is retained as the pre-0012 model.
+
 These categories fall back to `inst.execute(xc)` because they have impure `compute()` methods:
 
 | Category | Description | Why Incompatible |
@@ -485,6 +499,8 @@ These categories fall back to `inst.execute(xc)` because they have impure `compu
 
 ### 5.5 Memory Dependence Resolution
 
+> **Update (ADR o3_execute 0020, 2026-07-23):** This entire event description is **eliminated**. Per [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) (Accepted), MemDepUnit is removed; the LSQ owns memory-instruction re-execution. The 5 LSQ→IQ feedback paths (reschedule/replay/retry/block/defer) and the `mdu_wakeup_valid` signal are removed. The IQ's role for memory instructions narrows to source-operand readiness + first-issue trigger. `MemDepUnit_Block_Spec.md` is properly marked DEPRECATED. The table below is retained as the pre-0020 model.
+
 | Aspect | Description |
 |--------|-------------|
 | **Trigger** | Store completes writeback; barrier resolves |
@@ -493,6 +509,8 @@ These categories fall back to `inst.execute(xc)` because they have impure `compu
 | **Post-condition** | Dependent loads become ready for issue (if register operands also ready) |
 
 ### 5.6 FU Completion
+
+> **Update (ADR o3_execute 0012, 2026-07-23):** The `fu_complete_valid`/seqNum completion-event description in this table reflects the pre-0012 model. Per [ADR 0012](../changes/o3_execute/adr/0012-pure-compute-trap-at-commit.md) (Accepted), all FU ops use pure `compute()` with no DynInst/ExecContext on `fu_operand`. Trap detection moves to Commit. The "monolithic execution" fallback is eliminated — there is no second execution model. The completion-event table below is retained as the pre-0012 model.
 
 | Aspect | Description |
 |--------|-------------|

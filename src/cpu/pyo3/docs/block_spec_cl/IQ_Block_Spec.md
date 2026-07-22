@@ -5,9 +5,9 @@
 > **Sibling specs (control plane):** [IEW_Block_Spec.md](IEW_Block_Spec.md), [Dispatch_Block_Spec.md](Dispatch_Block_Spec.md), [IEWControl_Block_Spec.md](IEWControl_Block_Spec.md)
 > **Sibling specs (datapath):** [ReadOperand_Block_Spec.md](ReadOperand_Block_Spec.md), [FUPool_Block_Spec.md](FUPool_Block_Spec.md), [LSQ_Block_Spec.md](LSQ_Block_Spec.md), [WriteBack_Block_Spec.md](WriteBack_Block_Spec.md)
 > **Sibling specs (shared resources):** [PhysRegFile_Block_Spec.md](PhysRegFile_Block_Spec.md), [Scoreboard_Block_Spec.md](Scoreboard_Block_Spec.md)
-> **Child specs:** [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md)
+> **Child specs:** [MemDepUnit_Block_Spec.md](MemDepUnit_Block_Spec.md) (DEPRECATED per ADR 0020 — see banner in that file)
 > **gem5 reference:** `src/cpu/o3/inst_queue.hh`, `src/cpu/o3/inst_queue.cc`, `src/cpu/o3/dep_graph.hh`
-> **ADRs:** [0002](../changes/o3_execute/adr/0002-fupool-registered-completion.md) (N+opLatency), [0007](../changes/o3_execute/adr/0007-iew-control-datapath-split.md) (IEW control/datapath split), [0008](../changes/o3_execute/adr/0008-separated-iq-fu-clusters.md) (separated IQ+FU clusters), [0009](../changes/o3_execute/adr/0009-fupool-completion-via-writeback.md) (FUPool completion via WriteBack), [pyisa 0002](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md) (pyisa scope boundary — unified instList, lazy squash, no CAM, FU/LSQ done signal), [0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) (LSQ owns re-execution)
+> **ADRs:** [0002](../changes/o3_execute/adr/0002-fupool-registered-completion.md) (N+opLatency), [0007](../changes/o3_execute/adr/0007-iew-control-datapath-split.md) (IEW control/datapath split), [0008](../changes/o3_execute/adr/0008-separated-iq-fu-clusters.md) (separated IQ+FU clusters), [0009](../changes/o3_execute/adr/0009-fupool-completion-via-writeback.md) (FUPool completion via WriteBack), [pyisa 0002](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md) (pyisa scope boundary — unified instList, lazy squash, no CAM, FU/LSQ done signal), [0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) (LSQ owns re-execution), [0025](../changes/o3_execute/adr/0025-writeback-no-cam-interface-enrichment.md) (WriteBack no-CAM), [0028](../changes/o3_execute/adr/0028-combined-iq-entry-wakeup-interface.md) (Combined IQ entry + wb_wake_destreg), [0033](../changes/o3_execute/adr/0033-global-iq-id-and-bitvector-dependgraph.md) (Global IQ ID + bitvector dependGraph)
 
 ---
 
@@ -64,6 +64,8 @@ The cross-queue age arbiter is a sub-block of the IQ parent. It **replaces gem5'
 
 ### 2.3 FUPool Completion Routing via WriteBack (ADR 0009)
 
+> **Update (ADR o3_execute 0028 + 0033, 2026-07-23):** The WriteBack-routed `wb_wake_seqnum` completion path described below is superseded. Per [ADR 0028](../changes/o3_execute/adr/0028-combined-iq-entry-wakeup-interface.md) (Accepted), `wb_wake_seqnum` is superseded by `wb_wake_destreg` and `fu_or_lsq_done_idx`/`instList` are eliminated (Combined IQ Entry). Per [ADR 0033](../changes/o3_execute/adr/0033-global-iq-id-and-bitvector-dependgraph.md) (Draft, all questions resolved), `wb_wake_destreg` is further superseded by `fu_real_complete(cluster_id, iq_local_id)` fired DIRECTLY by FU/LSQ into the IQ — no WriteBack intermediary for wakeup. The 5 LSQ→IQ feedback paths (reschedule/replay/retry/block/defer) are eliminated per [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md). The FUPool→WriteBack→IQ routing diagram and seqnum-CAM routing below are retained as historical reference for the pre-0028/0033 model.
+
 ```
 FUPool ──(fu_complete_valid + seqnum + result_data[MaxDestRegs])──→ WriteBack
                                                                       │
@@ -103,6 +105,8 @@ The pyisa FU integration grilling (pyisa ADR 0002, "Scope Boundary") refines the
 
 **2.5.6 No CAM (direct-indexed dependency graph).** The per-cluster `dependGraph[phys_reg_flatIndex]` is a **direct-indexed forwarding network**, NOT a traditional CAM. Writeback (via `wb_wake_seqnum` → seqnum CAM → cluster routing → `wakeDependents`) directly looks up `dependGraph[dest_reg.flatIndex()]` to wake dependents — O(1) lookup, no associative search. The existing `regScoreboard[phys_reg_flatIndex]` is the per-reg ready bit. (The shared seqnum CAM in §4.8 is for routing `wb_wake_seqnum` to the producing cluster — a different concern from the dependency-graph lookup, which is direct-indexed by phys reg.)
 
+> **Update (ADR o3_execute 0033, 2026-07-23):** The phys-reg-indexed `dependGraph[phys_reg_flatIndex]` described above is superseded — it is not synthesizable (variable-length consumer lists) and indexes by the wrong dimension (phys reg instead of producer IQ entry). Replaced by: (a) a **global IQ ID** assigned at dispatch (§1 of ADR 0033), (b) a per-entry **`consumer_mask` 64-bit bitvector** forming a producer→consumers wake bus, and (c) **counter-based wakeup** via per-source `pending_src_count` decremented by `fu_real_complete` from FU/LSQ. The shared seqnum CAM (§4.8) is also superseded (routing now uses the global IQ ID pair `(cluster_id, iq_local_id)` carried on `fu_real_complete`). See [ADR 0033](../changes/o3_execute/adr/0033-global-iq-id-and-bitvector-dependgraph.md) §3–§4.
+
 > **seqnum usage in IQ (minimal, per pyisa ADR 0002):** seqnum is read from the Instruction object (NOT a separate seqnum field in the IQ entry). It is used ONLY for: (1) the issue-time squash check (compare `inst.seqNum` against `squash_boundary[inst.tid]`), and (2) the `nonSpecInsts` key. **No commit walk through instList** — Commit operates on the ROB.
 
 > **dispatch_to_iq bundle (per pyisa ADR 0002):** the dispatch bundle carries ONLY the Instruction object reference (no `tid`/`seqnum`/`op_class` Bits wires — the IQ reads these from the object at insert time). The `src_ready[]` snapshot from Rename is still carried alongside (it is a control-plane signal, not instruction metadata). In CL simulation, the Instruction object is a Python reference. In RTL, these decoded fields would be micro-op bits.
@@ -135,6 +139,8 @@ Dispatch calls these methods to insert renamed instructions. Up to `MaxWidth` in
 
 ### 3.2 WriteBack → IQ: `wb_wake_seqnum` (CalleeIfcCL, writeback-cycle) — ADR 0009
 
+> **Update (ADR o3_execute 0028 + 0033, 2026-07-23):** The `wb_wake_seqnum` interface described below is superseded. Per [ADR 0028](../changes/o3_execute/adr/0028-combined-iq-entry-wakeup-interface.md) (Accepted), `wb_wake_seqnum` is superseded by `wb_wake_destreg`. Per [ADR 0033](../changes/o3_execute/adr/0033-global-iq-id-and-bitvector-dependgraph.md) (Draft, all questions resolved), `wb_wake_destreg` is further superseded — FU/LSQ fires `fu_real_complete(cluster_id, iq_local_id)` DIRECTLY into the IQ (no WriteBack→IQ wakeup hop, no seqnum CAM lookup). WriteBack no longer signals the IQ for wakeup. The `wakeDependents(seqnum, decr_wb_outstanding)` callee + seqnum CAM routing below are retained as historical reference for the pre-0028/0033 model.
+
 Replaces the round-1 `fu_complete_*` interface from the FUPool. Per ADR 0009, FU completion routes FUPool→WriteBack→IQ. WriteBack processes the completion (PhysRegFile write, Scoreboard set, ROB update) and signals the IQ with the completing producer's seqnum. The IQ uses the seqnum to find the producer's entry (via the shared seqnum CAM, §4.8), then walks that cluster's dependency graph for `wakeDependents`.
 
 | Method (CalleeIfcCL) | Args | Description |
@@ -153,6 +159,8 @@ Replaces the round-1 `fu_complete_*` interface from the FUPool. Per ADR 0009, FU
 ### 3.3 MemDepUnit → IQ: `mdu_wakeup` (CalleeIfcCL, next-cycle after MDU event)
 
 The MemDepUnit (a child of the IQ, one per thread) pushes memory-dependency-resolved wakeups. Up to `MDU_WakeupWidth` per cycle.
+
+> **Update (ADR o3_execute 0033, 2026-07-23):** In addition to the ADR 0020 elimination noted below, the wakeup mechanism itself is redesigned by [ADR 0033](../changes/o3_execute/adr/0033-global-iq-id-and-bitvector-dependgraph.md) (Draft, all questions resolved): register-dependency wakeup is now counter-based via per-source `pending_src_count` decremented by `fu_real_complete` from FU/LSQ, broadcast over the per-entry `consumer_mask` bitvector — there is no separate `mdu_wakeup`/`wb_wake_*` callee path into the IQ. The `mdu_wakeup` interface below is doubly superseded (ADR 0020 eliminated the MDU; ADR 0033 replaced the wakeup transport).
 
 > **ADR 0020 update (2026-07-06):** The `mdu_wakeup` interface (and the underlying MDU→IQ `iq_wakeup` CallerIfcCL output) is ELIMINATED for memory-instruction dependencies. The IQ no longer receives memory-dependency wakeups — the `mem_deps_ready` scoreboard bit for memory instructions is always 1 (see §4.6), so memory instructions become select-eligible as soon as their source registers are ready (via the standard `wb_wake_seqnum`/`addIfReady` path). The LSQ's `StoreSetCL` sub-block performs StoreSet prediction at dispatch-time `insert_load`/`insert_store` and stalls the LQ entry directly (via the `dependents` bit vector + `pending_producers` counter) — no IQ involvement. The `mdu_wakeup` CalleeIfcCL method and `pending_mdu_wake[]` buffer are removed. See [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md).
 
@@ -184,6 +192,8 @@ FU allocation is **combinational and same-cycle**, and **per-cluster** (ADR 0008
 
 > **`fuSquash` positive description (Issue 26):** `fuSquash` is called by IEW Control **only on a full-CPU flush** (all threads). Per-thread SMT squash does **not** call `fuSquash`; instead, in-flight FU completions fire normally (FUPool→WriteBack) and the IQ discards completions for squashed instructions via the `inst.squashed` check in `up_apply_completions` (§5.6) — matching gem5 C++ `isSquashedInIQ()` behavior.
 
+> **Update (pyisa ADR 0002, 2026-07-23):** The eager-free `fuSquash` model above is outdated for the per-thread SMT squash path. Per [pyisa ADR 0002](../changes/pyisa_Execute_Adaptation/adr/0002-pyisa-scope-boundary.md) (Accepted), squash is **lazy** — the IQ stores `squash_boundary[tid]` and detects squashed instructions at issue time (§5.5, §5.10), marking the issue bundle `squashed=true` so the FUPool bypasses `compute()`. There is no eager pipeline-flush walk for per-thread squash; `fuSquash` remains only for the full-CPU-flush (all-threads) case.
+
 > **Timing closure (Issue 17 / round-2 C17):** the combinational path `cluster.readyQueue.peek → cross-queue.arbitrate → cluster.fu_pool.getUnit → issue.decide → readoperand.issue_req` may be too long for high-frequency targets. If timing closure fails, FU allocation can be pipelined (request in cycle N, response in N+1) by setting a future design parameter `IQ_FU_ALLOC_PIPELINED = true` (not yet defined); this adds 1 cycle to the Select→ReadOperand latency (§6.3). The default model assumes combinational allocation.
 
 ### 3.6 Commit → IQ (CalleeIfcCL, commit-cycle, delayed by `commitToIEWDelay`)
@@ -196,6 +206,8 @@ FU allocation is **combinational and same-cycle**, and **per-cluster** (ADR 0008
 | `violation` | `store: DynInst, load: DynInst` | Extract `(store.seqNum, store.pc, load.seqNum, load.pc)` and forward to `memDepUnit[tid].violation(store.seqNum, store.pc, load.seqNum, load.pc)` to train StoreSet predictor. (H1/L9: explicit field bundle per MDU spec §1.1 — no `DynInst` pass-through to MDU.) |
 
 ### 3.7 FU/LSQ → IQ: `fu_or_lsq_done_idx` (CalleeIfcCL, completion-cycle) — pyisa ADR 0002
+
+> **Update (ADR o3_execute 0028 + 0033, 2026-07-23):** The `fu_or_lsq_done_idx` interface and the separate `instList` structure it releases are superseded. Per [ADR 0028](../changes/o3_execute/adr/0028-combined-iq-entry-wakeup-interface.md) (Accepted), the `instList` is merged into the IQ entry (Combined IQ Entry) and `fu_or_lsq_done_idx` is eliminated — the IQ entry is deallocated at `fu_real_complete` (per ADR 0033's revised lifecycle). Per [ADR 0033](../changes/o3_execute/adr/0033-global-iq-id-and-bitvector-dependgraph.md) (Draft, all questions resolved), IQ entry deallocation + wakeup broadcast are owned by FU/LSQ via `fu_real_complete(cluster_id, iq_local_id)`, fired directly into the IQ (no WriteBack intermediary). The `fu_or_lsq_done_idx` callee below is retained as historical reference for the pre-0028/0033 model.
 
 NEW interface (pyisa ADR 0002). Replaces the instList cleanup previously done by the Commit→IQ `commit` walk (§3.6). FU or LSQ signals completion after compute/memory access → the IQ clears the corresponding instList entry → the Instruction object reference is dropped → Python GC frees the object. Sent for BOTH normal completions AND squashed-bypass completions (so squashed instructions' instList entries are also released).
 
@@ -213,6 +225,8 @@ NEW interface (pyisa ADR 0002). Replaces the instList cleanup previously done by
 ### 3.8 Execute/LSQ → IQ: Replay (CalleeIfcCL) — round-2 C5 fix
 
 These CalleeIfcCL methods (described behaviorally in §5.8) are invoked by Execute/LSQ for memory replay paths. They buffer into `pending_replay_*` (Layer 1) and are applied in `@update_ff` (Layer 5). `rdy()` is always `True` — the IQ always accepts replay requests, buffering them.
+
+> **Update (ADR o3_execute 0020 + 0028 + 0033, 2026-07-23):** The 5 LSQ→IQ feedback paths (`rescheduleMemInst`, `replayMemInst`, `retryMemInst`, `blockMemInst`, `deferMemInst`) and `cacheUnblocked`/`translationCompleted` are ELIMINATED per [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md) (Accepted) — the LSQ owns all re-execution (see the detailed ADR 0020 notice below). This elimination is part of the same supersession chain as `wb_wake_seqnum` (§3.2, ADR 0028/0033) and `fu_or_lsq_done_idx` (§3.7, ADR 0028/0033): the IQ's role for memory instructions narrows to source-operand readiness + first-issue trigger, after which the LSQ owns all subsequent state. The replay table below is retained as historical reference.
 
 > **ADR 0020 update (2026-07-06):** The 5 LSQ→IQ feedback paths (`rescheduleMemInst`, `replayMemInst`, `retryMemInst`, `blockMemInst`, `deferMemInst`) are ELIMINATED. The LSQ now owns all re-execution — it detects stall/retry/block/unblock conditions and re-triggers load execution directly within the LSQ (via the LQ entry's `stalled`/`stalling_store_seq`/`pending_resp`/`resp_data` fields and `eff_addr_valid` transitions). The IQ is NOT in the re-execution loop. The `cacheUnblocked` and `translationCompleted` methods are also eliminated (the LSQ handles cache-unblock and translation-completion internally). The `state_deferredMemInsts`/`state_blockedMemInsts`/`state_retryMemInsts` replay lists (§4.7) and the `addReadyMemInst` helper are removed. See [ADR 0020](../changes/o3_execute/adr/0020-lsq-owns-re-execution.md).
 
@@ -263,6 +277,8 @@ All `state_*` variables are committed by `@update_ff` and read by `@update_once`
 **Per-cluster scoping (ADR 0008):** unless noted, each data structure below is **replicated per cluster** (`state_*[cluster]`). The IQ parent holds the cross-cluster coordination structures (cross-queue arbiter state §4.4, shared seqnum CAM §4.8, global counters §4.9).
 
 ### 4.1 Per-Cluster Dependency Graph (direct-indexed forwarding network, pyisa ADR 0002)
+
+> **Update (ADR o3_execute 0033, 2026-07-23):** The phys-reg-indexed `dependGraph[phys_reg_flatIndex]` (head array + variable-length consumer pool) described below is superseded — it is not synthesizable (variable-length consumer lists) and indexes by the wrong dimension. Replaced by: (a) a **global IQ ID** assigned at dispatch, (b) a per-entry **`consumer_mask` 64-bit bitvector** forming a producer→consumers wake bus, and (c) **counter-based wakeup** via per-source `pending_src_count` decremented by `fu_real_complete` from FU/LSQ. The `state_dependGraph`/`state_consumerPool`/`state_consumerFreeList` structures and the `addToProducers`/`addToDependents`/`wakeDependents` chain-walk below are retained as historical reference for the pre-0033 model. See [ADR 0033](../changes/o3_execute/adr/0033-global-iq-id-and-bitvector-dependgraph.md) §3–§4.
 
 Each cluster has its own dependency graph. The head array is **direct-indexed by physical register flat index** — this is a **direct-indexed forwarding network, NOT a traditional CAM** (pyisa ADR 0002, §2.5.6). Writeback (via `wb_wake_seqnum` → seqnum CAM → cluster routing → `wakeDependents`) directly looks up `state_dependGraph[c][dest_reg.flatIndex()]` to wake dependents — **O(1) lookup, no associative search**. Only entries for regs touched by that cluster's instructions are populated.
 
@@ -442,6 +458,8 @@ state_instsToExecute                   : deque<DynInstPtr>     # IQ-internal dra
 > **`state_instList` HW realization (Issue 11, updated for pyisa ADR 0002):** with lazy squash (§5.10) and FU/LSQ-done release (§3.7), the instList is now a **simple insertion-order list** — no commit walk (head→tail popleft) and no squash walk (tail→head erase). Entries are appended at insert (Dispatch) and removed at `fu_or_lsq_done_idx` (FU/LSQ completion, including squashed-bypass completions). O(1) append + O(1) indexed clear (the FU/LSQ carries the `instList_idx`). A circular buffer with direct-indexed clear is the natural HW realization. The replay lists (`deferred`/`blocked`/`retry`) are FIFO and remain deques.
 
 ### 4.8 Shared Seqnum CAM (IQ parent) — ADR 0009
+
+> **Update (ADR o3_execute 0033, 2026-07-23):** The shared seqnum CAM described below is superseded. Per [ADR 0033](../changes/o3_execute/adr/0033-global-iq-id-and-bitvector-dependgraph.md) (Draft, all questions resolved), wakeup routing uses the **global IQ ID pair `(cluster_id, iq_local_id)`** carried directly on `fu_real_complete` (fired by FU/LSQ into the IQ) — no seqnum→entry CAM lookup is needed. The seqnum CAM existed only to route `wb_wake_seqnum`/`mdu_wakeup` (both superseded — §3.2, §3.3) to the producing cluster. The `state_seqnum_cam` structure below is retained as historical reference for the pre-0033 model.
 
 The IQ parent maintains a single shared seqnum CAM (not per-cluster) because `wb_wake_seqnum` (§3.2) and `mdu_wakeup` (§3.3) carry only a seqnum — they do not identify the cluster. The CAM routes the wakeup to the correct cluster.
 

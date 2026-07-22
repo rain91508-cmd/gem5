@@ -9,6 +9,12 @@
 > **gem5 reference:** `src/cpu/o3/iew.hh`, `src/cpu/o3/iew.cc` (control logic extracted from the former monolithic IEW); `src/cpu/o3/lsq_unit.hh`, `lsq_unit.cc`, `lsq.cc`, `inst_queue.cc` (violation/cacheUnblocked/squash sources)
 > **Round-3 review resolutions:** [IEWControl_Review_Response.md](../reviews/o3e3_response/IEWControl_Review_Response.md), [0003-o3-execute-round3-resolutions.md](../changes/o3_execute/0003-o3-execute-round3-resolutions.md)
 
+---
+
+> **DEPRECATED by ADR o3_execute 0032 (2026-07-23).** IEWControl is merged into IEWCL. This spec is retained only for historical reference. Do NOT use as a design reference for new code — see IEW_Block_Spec.md and ADR 0032 instead.
+
+---
+
 IEW Control is the **control-plane** block inside IEW (sibling of Dispatch and IQ, per ADR 0007). It owns the pipeline-control logic that was previously scattered across the monolithic IEW: squash origination and propagation, drain coordination, the unified memory retry mechanism (ADR 0004), store-conditional (SC) completion/fault control, strictly-ordered replay, non-speculative scheduling forwarding, and the backward control-bus aggregation to Rename/Fetch.
 
 IEW Control is a **control-only** block. It performs **no datapath operations**: it does not write the PhysRegFile, does not set Scoreboard bits, does not allocate FUs, and does not compute results. All datapath activity lives in the sibling datapath blocks (ReadOperand, FUPool, LSQ, WriteBack). IEW Control reads status from those siblings, resolves control decisions (priority, retry re-entry point, drain readiness), and broadcasts control signals (`ic_squash`, `ic_drain`, `ic_retry`) plus the aggregated backward bus.

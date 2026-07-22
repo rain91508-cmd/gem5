@@ -1,7 +1,9 @@
 # Frontend — High-Level Block Specification
 
-> **Child specs:** [BAC_Block_Spec.md](BAC_Block_Spec.md), [BPredUnit_Block_Spec.md](BPredUnit_Block_Spec.md), [FTQ_Block_Spec.md](FTQ_Block_Spec.md), [Fetch_Block_Spec.md](Fetch_Block_Spec.md), [Decode_Block_Spec.md](Decode_Block_Spec.md), [ICache_Block_Spec.md](ICache_Block_Spec.md)
+> **Child specs:** [BAC_Block_Spec.md](BAC_Block_Spec.md), [BPredUnit_Block_Spec.md](BPredUnit_Block_Spec.md), [FTQ_Block_Spec.md](FTQ_Block_Spec.md), [Fetch_Block_Spec.md](Fetch_Block_Spec.md), [Decode_Block_Spec.md](Decode_Block_Spec.md)
 > **Parent spec:** [HW_Friendly_O3_Architecture_Spec.md](../top_spec/HW_Friendly_O3_Architecture_Spec.md)
+>
+> **Update (ADR o3_core 0003, 2026-07-23):** `ICache_Block_Spec.md` removed from the child specs list above. ICacheCL is NOT instantiated in FrontendCL — Fetch's `icache_req`/`icache_resp` are aliased directly to O3CoreCL's external I-side interface, and ITLB translation is handled by the external memory system (pyo3_cpu_cl.py). The ICache spec remains valid as a standalone component spec; only the parent-child relationship is removed. See `../changes/o3_core/adr/0003-skip-icache.md`.
 > **gem5 reference:** `src/cpu/o3/bac.hh`, `src/cpu/o3/bac.cc`, `src/cpu/o3/ftq.hh`, `src/cpu/o3/ftq.cc`, `src/cpu/o3/fetch.hh`, `src/cpu/o3/fetch.cc`, `src/cpu/o3/decode.hh`, `src/cpu/o3/decode.cc`, `src/cpu/pred/bpred_unit.hh`, `src/cpu/pred/bpred_unit.cc`
 
 ---
@@ -188,6 +190,8 @@ Per thread (T = num_threads, power of 2):
 - `free_head == INVALID` iff all entries are allocated (free list empty)
 
 #### 2.2.2 Operations
+
+> **Update (ADR cl_model_checklist_review 0004, 2026-07-23):** All CalleeIfcCL StorageManager methods (`squash_to`, `release_head`, `pop_front`, `clear`, `reset`, `alloc`) now use the **pending buffer pattern** — operations are buffered in the CalleeIfcCL method body and committed by StorageManager's own `@update_ff`. All mutation operations gain **1 cycle of latency** (buffered this cycle, executed next cycle). StorageManager's `@update_ff` processes pending operations in a fixed order (cancel allocs for squashed threads → commit remaining allocs → execute squashes → releases → pops → clears → resets). The **logical effect** of each operation (described by the pseudo-code below) is unchanged — only the *timing* and *commit locus* change. No same-cycle read-after-write: all reads (`get_by_index`, `peek_front`) access data committed in previous cycles. See `../changes/cl_model_checklist_review/adr/0004-storage-manager-pending-buffer-all.md`.
 
 **`alloc(tid)` → index**
 
@@ -926,4 +930,5 @@ linked-list StorageManager, makes the middle insertion O(1).
 - **Fetch detailed spec:** [Fetch_Block_Spec.md](Fetch_Block_Spec.md) — I-cache access, pre-decode, instruction extraction, fetch queue, state machine.
 - **Decode detailed spec:** [Decode_Block_Spec.md](Decode_Block_Spec.md) — Full instruction decode, early PC-relative mispredict detection, preload buffer, backpressure management.
 - **ICache detailed spec:** [ICache_Block_Spec.md](ICache_Block_Spec.md) — Instruction cache access, ITLB translation, cache line management.
+  > **Update (ADR o3_core 0003, 2026-07-23):** ICache_Block_Spec.md is a **standalone component spec**, no longer a child of Frontend. FrontendCL does not compose ICacheCL; Fetch's `icache_req`/`icache_resp` are aliased directly to O3CoreCL's external I-side interface, and ITLB translation is handled by the external memory system (pyo3_cpu_cl.py). The spec is retained as a reference for the standalone ICacheCL component (still exercised by tests). See `../changes/o3_core/adr/0003-skip-icache.md`.
 - **Top-level spec:** [HW_Friendly_O3_Architecture_Spec.md](../top_spec/HW_Friendly_O3_Architecture_Spec.md) — Pipeline overview, interface signal definitions, global parameters.

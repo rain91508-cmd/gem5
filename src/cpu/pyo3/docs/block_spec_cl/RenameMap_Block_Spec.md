@@ -107,6 +107,8 @@ These signals mirror `renamemap_checkpoint_ifc.py`. Checkpoint-based squash reco
 
 > **[REVIEW 2026-07-05]** FreeList checkpoint signals (`fl_ckpt_save_valid` / `fl_ckpt_restore_valid`) are removed per ADR 0006. RenameMap checkpoint save/restore is no longer atomic with FreeList; Rename asserts only `rmap_ckpt_save_valid` (to RenameMap). The historical atomic-capture design (gem5 ref §2.9) paired RenameMap and FreeList snapshots in the same cycle with the same slot ID.
 
+> **Update (ADR o3_control 0006, 2026-07-23):** FreeList no longer has checkpoints. ADR 0003's atomicity applies to RenameMap ONLY. The "atomic with FreeList" / "BOTH RenameMap and FreeList" claims below are superseded — Phase 1 restores RenameMap only; FreeList state is reconstructed by Phase 3 `addReg` (see FreeList_Block_Spec.md §3.2 which says "Removed per ADR 0006").
+
 > Per ADR 0003: checkpoint save is a 1-cycle registered operation in both RenameMap and FreeList; Rename is stalled during the save cycle so both snapshots observe identical state. Restore is 1-cycle registered (N+1); see §5.
 
 > Per ADR 0003, 1-cycle save/restore latency applies to BOTH RenameMap and FreeList, asserted together (same slot ID, same cycle) and completed together.
@@ -131,6 +133,8 @@ These signals mirror `renamemap_checkpoint_ifc.py`. Checkpoint-based squash reco
 ### 2.4 Frontend → Rename: Branch Confidence
 
 > **Note:** This signal is on the **Rename interface**, NOT the RenameMap interface. RenameMap does NOT directly consume it. It is documented here for cross-reference because §4.8's checkpoint save trigger logic consumes it at the Rename stage.
+
+> **Update (ADR o3_control 0005 review 2026-07-05, 2026-07-23):** The per-thread `fe_branch_confidence_high[MaxThreads]` signal in the table below is stale. Per Rename_Block_Spec.md §1.10 (review 2026-07-05), the per-thread signal was replaced by a per-instruction field `dr_inst_branch_confidence_high` carried in the `decode_to_rename` bundle, because the per-thread signal was ambiguous when a bundle contained multiple conditional branches. The checkpoint-save decision (skip when high-confidence) is now made per-branch.
 
 | Signal | Width | Direction | Timing | Description |
 |--------|-------|-----------|--------|-------------|
@@ -193,6 +197,8 @@ In the PyMTL3 CL model the map is modeled as updated immediately, so the bypass 
 | `ckpt_valid[slot]` | 1 | Slot is occupied |
 
 > Per the cross-block resolution (CONTEXT.md "Checkpoint Conventions"): each block owns its own checkpoint state. RenameMap stores `ckpt_map` + `ckpt_seqNum` + `ckpt_tid` + `ckpt_valid` (addressed by a common slot ID asserted atomically by Rename). FreeList stores its own `ckpt_head`/`ckpt_tail`/`ckpt_count` (see `FreeList_Block_Spec.md` §3.2).
+
+> **Update (ADR o3_control 0006, 2026-07-23):** FreeList no longer has checkpoints. ADR 0003's atomicity applies to RenameMap ONLY. The "FreeList stores its own `ckpt_head`/`ckpt_tail`/`ckpt_count`" claim above is a stale cross-reference — FreeList §3.2 was correctly updated to remove that storage (says "Removed per ADR 0006"). Phase 1 restores RenameMap only; FreeList state is reconstructed by Phase 3 `addReg`.
 
 > `ckpt_tid[slot]` is ESSENTIAL for SMT correctness: the CAM lookup on squash (§4.6 Phase 1) filters by `ckpt_tid[slot] == tid` to avoid restoring another thread's checkpoint. Slot IDs are globally unique across threads (no `[tid]` dimension on the slot), so `ckpt_tid` is the only thread-ownership record.
 
@@ -313,6 +319,9 @@ When Commit initiates a squash at sequence number `SQ`, RenameMap is restored us
 **Primary path — Checkpoint-based forward replay (per ADR 0005, MANDATORY for ALL ROB sizes):**
 
 **Phase 1 — Checkpoint restore (1 cycle, atomic with FreeList):**
+
+> **Update (ADR o3_control 0006, 2026-07-23):** FreeList no longer has checkpoints. ADR 0003's atomicity applies to RenameMap ONLY. The "atomic with FreeList" header text and "Restore FreeList state (head/tail/count) atomically" in step 2 below are superseded — Phase 1 restores RenameMap only; FreeList state is reconstructed by Phase 3 `addReg` (see FreeList_Block_Spec.md §3.2 which says "Removed per ADR 0006").
+
 1. CAM lookup: parallel comparison across all `NumCheckpoints` slots; find the largest `ckpt_seqNum` such that `ckpt_valid[slot] == 1 AND ckpt_tid[slot] == tid AND ckpt_seqNum[slot] <= SQ`. The interval-counter safety net guarantees a match (`SquashCheckpointInterval ≤ ROBSize`).
 2. Restore `spec_map` from `ckpt_map[slot]`. Restore FreeList state (head/tail/count) atomically.
 3. Invalidate bypass write buffer.
@@ -359,12 +368,16 @@ The FreeList must be initialized before the RenameMap because the initial archit
 
 A checkpoint save is triggered when any of the following conditions is met (per ADR 0005):
 
+> **Update (ADR o3_control 0005 review 2026-07-05, 2026-07-23):** The `fe_branch_confidence_high[tid]` references in trigger 1 and in the Pre-rename capture (C5) below are stale. Per Rename_Block_Spec.md §1.10, the per-thread signal was replaced by a per-instruction field `dr_inst_branch_confidence_high` carried in the `decode_to_rename` bundle, because the per-thread signal was ambiguous when a bundle contained multiple conditional branches.
+
 1. **Conditional branch** renamed — BUT skip save if `fe_branch_confidence_high[tid]` is asserted (high confidence = unlikely to mispredict). (C3)
 2. **Indirect branch** renamed — always save (no confidence gating).
 3. **Interval counter** reaches `SquashCheckpointInterval` — always save (overrides confidence; safety net guaranteeing CAM never misses).
 4. **Serialization point** — always save.
 
 **Pre-rename capture (C5):** In all cases, capture state BEFORE the trigger's destination registers are renamed. Sequence: (1) detect trigger; (2) for conditional branches, check `fe_branch_confidence_high[tid]` — if high AND no interval/serialization trigger this cycle, skip save; (3) stall Rename → save (spec_map + FreeList atomic, per ADR 0003) → resume → rename trigger; (4) `ckpt_seqNum = trigger.seqNum`.
+
+> **Update (ADR o3_control 0006, 2026-07-23):** FreeList no longer has checkpoints. ADR 0003's atomicity applies to RenameMap ONLY. The "save (spec_map + FreeList atomic, per ADR 0003)" claim in step (3) above is superseded — Phase 1 restores RenameMap only; FreeList state is reconstructed by Phase 3 `addReg` (see FreeList_Block_Spec.md §3.2 which says "Removed per ADR 0006").
 
 **Slot allocation (M8):** Circular next-free pointer. Slot pointer increments by 1 (modulo `NumCheckpoints`) after each save. On wrap-around past a still-valid slot, either stall or evict the oldest (implementation choice). `rmap_ckpt_overflow` pulses on wrap-around.
 
@@ -387,6 +400,8 @@ A checkpoint save is triggered when any of the following conditions is met (per 
 > **CL model:** In the PyMTL3 CL model the map is updated immediately (bypass is implicit), so the checkpoint snapshot captures the post-rename state atomically at end-of-cycle — no snapshot buffer or rename stall is needed. The multi-cycle save consistency analysis (snapshot-buffer vs. stall-rename vs. accept-inconsistency) in gem5 ref §2.9 applies to the RTL target.
 
 > **ADR 0003 atomicity (BOTH RenameMap and FreeList):** Per ADR 0003, the 1-cycle save/restore latency applies to BOTH RenameMap and FreeList, asserted together (same slot ID, same cycle) and completed together.
+
+> **Update (ADR o3_control 0006, 2026-07-23):** FreeList no longer has checkpoints. ADR 0003's atomicity applies to RenameMap ONLY. The "BOTH RenameMap and FreeList" claim above is superseded — Phase 1 restores RenameMap only; FreeList state is reconstructed by Phase 3 `addReg` (see FreeList_Block_Spec.md §3.2 which says "Removed per ADR 0006").
 
 ---
 
@@ -422,6 +437,8 @@ Commit reads ROB head
 ```
 
 ### 6.3 Squash Recovery Flow
+
+> **Update (ADR o3_control 0006, 2026-07-23):** FreeList no longer has checkpoints. ADR 0003's atomicity applies to RenameMap ONLY. The "atomic with FreeList" text and "restore spec_map + FreeList" in the Phase 1 box of the diagram below are superseded — Phase 1 restores RenameMap only; FreeList state is reconstructed by Phase 3 `addReg` (see FreeList_Block_Spec.md §3.2 which says "Removed per ADR 0006").
 
 ```
 Commit broadcasts squash at SQ
@@ -480,3 +497,5 @@ Commit broadcasts squash at SQ
 6. **Reset ordering:** FreeList initialization must complete before the RenameMap consumes initial architectural mappings.
 7. **Checkpoint invalidation after restore:** After restoring checkpoint N, all slots `m` with `ckpt_valid[m] == 1 AND ckpt_tid[m] == tid AND ckpt_seqNum[m] > N.ckpt_seqNum` must be invalidated (`ckpt_valid[m] = 0`).
 8. **Forward-replay direction:** Phase 2 walks OLDEST → YOUNGEST to ensure the youngest surviving rename wins per arch register. Phase 3 direction is irrelevant (each entry is independent).
+
+> **Update (ADR o3_control 0006, 2026-07-23):** FreeList no longer has checkpoints. ADR 0003's atomicity applies to RenameMap ONLY. The "speculative map and FreeList state" claim in Constraint 5 above is superseded — a checkpoint now captures a consistent snapshot of the speculative map ONLY; FreeList state is reconstructed by Phase 3 `addReg` (see FreeList_Block_Spec.md §3.2 which says "Removed per ADR 0006").

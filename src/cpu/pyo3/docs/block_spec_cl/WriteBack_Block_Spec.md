@@ -63,6 +63,8 @@ Carries load/store/AMO/SC execution results from the LSQ. Loads are async (D-Cac
 
 ### 1.3 ReadOperand → WriteBack: `ro_inst_issued` (CalleeIfcCL, combinational)
 
+> **Update (ADR o3_execute 0025, 2026-07-23):** The "WriteBack creates an in-flight table entry (§2.1)" statement below is **superseded**. Per [ADR 0025](../changes/o3_execute/adr/0025-writeback-no-cam-interface-enrichment.md) (Accepted), the in-flight tracking CAM (§2.1) is **eliminated**; metadata is carried by the WBInfo bundle on completion interfaces (`fu_complete`/`lsq_execute_resp`/`direct_complete`). `ro_inst_issued` now carries only `{seqnum, tid}` — its sole purpose is to increment a per-thread `state_in_flight_count[tid]` counter for drain detection (§3.8). All the dest_phys_reg/dest_count/flags/initial_pinned/op_latency fields below are stale — they now live in WBInfo, populated by ReadOperand at Phase A. The field list is retained as the pre-0025 model.
+
 Signals that an instruction has been issued (entered the pipeline from ReadOperand's Phase A hand-off). WriteBack creates an in-flight table entry (§2.1).
 
 | Signal | Width | Description |
@@ -132,6 +134,8 @@ Phase C Scoreboard `setReg` — marks destination registers ready. See [Scoreboa
 
 ### 1.7 WriteBack → IQ: `wb_wake_seqnum` (CallerIfcCL, combinational, writeback cycle)
 
+> **Update (ADR o3_execute 0028 + 0033 §10, 2026-07-23):** The `wb_wake_seqnum` interface described in this section is **superseded twice**. Per [ADR 0028](../changes/o3_execute/adr/0028-combined-iq-entry-wakeup-interface.md) (Accepted), `wb_wake_seqnum` is replaced by `wb_wake_destreg((dest_reg_flat_indices, decr_wb_outstanding))` — WriteBack already has `dest_phys_reg[]` in WBInfo, so it sends the destination register flat indices directly; the IQ does direct-indexed `dependGraph[flatIndex]` lookups with O(1) complexity (no seqnum CAM). Per [ADR 0033 §10](../changes/o3_execute/adr/0033-global-iq-id-and-bitvector-dependgraph.md) (Draft, all questions resolved), the wakeup is **further** superseded: FU/LSQ fires `fu_real_complete(cluster_id, iq_local_id)` directly to the IQ parent at cycle N (deallocate producing entry + broadcast `consumer_mask` to clusters for counter-based wakeup), and FU/LSQ fires `sb_setReg(dest_phys_reg)` directly to the Scoreboard at cycle N. WriteBack's role narrows to `rf_write` (PhysRegFile value) at N+1, plus `wb_rob_update`/`wb_fault`/`wb_csr_write`. **CRITICAL (ADR 0033 §10): only `sb_setReg` (Scoreboard ready-bit) moves to FU/LSQ — `rf_write` (PhysRegFile value write) STAYS with WriteBack at N+1.** The value-bypass hazard (ready-bit leads value by 1 cycle) is resolved by the WriteBack→ReadOperand `bypass_query` interface (see PhysRegFile_Block_Spec.md §6.4). The interface description below is retained as the pre-0028/0033 model.
+
 Per ADR 0009: WriteBack signals IQ that an instruction completed (seqnum), and IQ uses it for `wakeDependents`. Replaces the gem5 model where FUPool→IQ directly.
 
 | Signal | Width | Description |
@@ -180,6 +184,8 @@ Per ADR 0007, IEW Control owns the control plane (squash, drain, retry, SC contr
 
 **WriteBack → IEW Control (CallerIfcCL outputs):**
 
+> **Update (ADR o3_execute 0032, 2026-07-23):** The "IEW Control" peer named in this section is **merged into IEWCL** per [ADR 0032](../changes/o3_execute/adr/0032-iewcontrol-merged-into-iewcl.md) (Accepted). The `ic_sc_complete` / `ic_sc_fault` signals below (and the SC datapath coordination in §3.5) now terminate at IEWCL (the merged IEWControl), not at a separate IEWControl block. The `ic_` prefix is retained as a naming inconsistency (see IEWControl C3). The general IEWCL merger is also covered by the R28+R29 callout at the top of §1.9; this notice focuses on the SC coordination signals. The signal contracts (direction, payload, timing) are unchanged — only the consumer block identity changes. See [CONTEXT.md](../changes/o3_execute/CONTEXT.md) for the IEWCL-as-merged-IEWControl consolidation.
+
 | Signal | Width | Description |
 |--------|-------|-------------|
 | `wb_drain_done[MaxThreads]` | MaxThreads | Drain complete: pending WB queue empty, in-flight table empty, no pending completions, no scheduled `WritebackEvent`s (§3.8) |
@@ -216,6 +222,8 @@ Per ADR 0002, the CSR write is performed by WriteBack at Phase C (not at commit)
 ## 2. Internal Data Structures
 
 ### 2.1 In-Flight Tracking Table
+
+> **Update (ADR o3_execute 0025, 2026-07-23):** This entire subsection is **eliminated**. Per [ADR 0025](../changes/o3_execute/adr/0025-writeback-no-cam-interface-enrichment.md) (Accepted), the in-flight tracking CAM described here is **eliminated**; metadata is carried by the WBInfo bundle on completion interfaces (`fu_complete`/`lsq_execute_resp`/`direct_complete`), populated by ReadOperand at Phase A. Drain detection uses a per-thread `state_in_flight_count[tid]` counter (incremented at `ro_inst_issued`, decremented at every completion). Squash filtering compares `bundle.seqnum > state_squash_boundary[tid]` at completion time. `ro_inst_executed` (§1.4) is eliminated — completion arrival IS the executed signal. The full 9-purpose avoidability analysis is in ADR 0025 §"9-Purpose Avoidability Analysis". The CAM table description below is retained as the pre-0025 model.
 
 Small CAM-indexed table tracking every instruction from issue to writeback completion. Per ADR 0007 item 11 (in-flight tracking placed in WriteBack) and ADR 0009 (CAM by seqnum).
 
@@ -277,6 +285,8 @@ Bounded FIFO queue replacing gem5's `TimeBuffer<IEWStruct>` indexed by `wbCycle`
 | SC failure | `lsq_execute_resp` with `is_sc=1`, failure → 1-cycle deferred `WritebackEvent` (§3.4) | Next cycle after `WritebackEvent` fires |
 
 ### 2.3 pinnedWritesToComplete Counter (moved to in-flight table — M7 fix)
+
+> **Update (ADR o3_execute 0025, 2026-07-23):** This entire subsection is **eliminated**. Per [ADR 0025](../changes/o3_execute/adr/0025-writeback-no-cam-interface-enrichment.md) (Accepted), the in-flight tracking CAM (§2.1) is eliminated, so the `pinned_writes_remaining` field hosted in that CAM is also eliminated. Per ADR 0006 D6 (single-cycle multi-dest writeback — all dests of one instruction write in the same cycle), no multi-cycle pin tracking is needed; the `initial_pinned` field was removed from `ro_inst_issued` (§1.3). The counter description below is retained as the pre-0025 model.
 
 Per-instruction counter for multi-dest registers (was IEW §2.4). Gates `wb_sb_set_req_valid` — `setReg` is asserted only when all dests of an instruction are written back.
 
@@ -620,6 +630,8 @@ The in-flight table (§2.1) is updated by three producer signals and one interna
 > Per ADR 0007 item 11: "producers (ReadOperand, FUPool, LSQ) signal issued/executed; IEW Control queries for drain/squash." WriteBack is the sink/completion point — it owns the table and the lifecycle. The CAM by seqnum (ADR 0009) is the lookup mechanism for all three producers' completions.
 
 ### 3.7 Squash Handling
+
+> **Update (ADR o3_execute 0028 + 0033 §10, 2026-07-23):** The `wb_wake_seqnum` references in this section (table row, code comment, and ADR 0002 callout) reflect the pre-0028/0033 model. Per [ADR 0028](../changes/o3_execute/adr/0028-combined-iq-entry-wakeup-interface.md) (Accepted), `wb_wake_seqnum` is superseded by `wb_wake_destreg((dest_reg_flat_indices, decr_wb_outstanding))`. Per [ADR 0033 §10](../changes/o3_execute/adr/0033-global-iq-id-and-bitvector-dependgraph.md) (Draft, all questions resolved), the wakeup is **further** superseded: FU/LSQ fires `fu_real_complete(cluster_id, iq_local_id)` directly to the IQ parent at cycle N (deallocate + counter-based wakeup broadcast), and FU/LSQ fires `sb_setReg(dest_phys_reg)` directly to the Scoreboard at N. **CRITICAL (ADR 0033 §10): only `sb_setReg` moves to FU/LSQ — `rf_write` (PhysRegFile value write) STAYS with WriteBack at N+1.** WriteBack's squash role narrows to filtering its own `pending_wb_queue` (set `isSquashed=1`) and skipping `rf_write`/`wb_rob_update`/`wb_csr_write` for squashed entries; the wakeup-chain invariant ("STILL send wake to dependents") is now satisfied by FU/LSQ firing `fu_real_complete` directly. The pre-0028/0033 description below is retained as the historical model.
 
 WriteBack consumes `ic_squash` from IEW Control (§1.9) and performs two squash actions. WriteBack does NOT originate squashes (that is IEW Control's responsibility) — it only consumes them.
 
