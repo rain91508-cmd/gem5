@@ -143,9 +143,6 @@ class IntIQCL(Component):
         s.broadcast_wakeup = CallerIfcCL(Type=int)  # 64-bit wakeup mask
         # ADR 0033 §12: broadcast nack mask to IQ parent (parent broadcasts to all 5 clusters)
         s.broadcast_nack = CallerIfcCL(Type=int)  # 64-bit nack mask
-        # Cross-IQ stale consumer_mask cleanup callback (set by IQCL parent).
-        # Default no-op; overridden by parent to clear gid bit from all clusters.
-        s.clear_consumer_cb = lambda gid: None
 
         # R32: Local helper wrapping external constructor.
         # cl_check: const_func
@@ -449,10 +446,17 @@ class IntIQCL(Component):
             # participate in age ordering (don't block younger entries).
             # R24: pre-allocated claimed array instead of set()
             #
-            # Squash fix: squashed entries (seqnum > boundary) are issued as
-            # NOPs regardless of all_srcs_ready, so they can be drained even
-            # if their producers were also squashed and never woke them up.
-            # This is required for the squash boundary to eventually clear.
+            # Squash + dependency-honoring drain: squashed entries (seqnum >
+            # boundary) issue as NOPs but STILL honor source dependencies
+            # (all_srcs_ready must be True). This reuses the existing
+            # dependency wakeup logic — when a squashed producer completes
+            # (as a NOP), it broadcasts its consumer_mask and wakes its
+            # consumers normally. The dependency chain is acyclic (producers
+            # have smaller seqnums), so every squashed entry eventually wakes
+            # when its oldest non-squashed ancestor completes. This avoids
+            # the need for a cross-IQ stale consumer_mask cleanup bus: by
+            # the time a consumer drains and frees its slot, its producer
+            # has already deallocated and cleared its own consumer_mask.
             claimed = [False] * s.cfg_iq_size
             for _ in range(s.cfg_issue_width):
                 best_idx = -1
@@ -477,22 +481,21 @@ class IntIQCL(Component):
                     # scheduleNonSpec from Commit to release them).
                     if not entry_sq and entry["is_non_spec"]:
                         continue
-                    if not entry_sq and not entry["all_srcs_ready"]:
+                    # Honor source dependencies for ALL entries (including
+                    # squashed). Squashed entries still wait for producers
+                    # so that producers deallocate (clearing their
+                    # consumer_mask) before the consumer's slot is recycled.
+                    if not entry["all_srcs_ready"]:
                         continue
                     is_oldest = True
                     for j in range(s.cfg_iq_size):
                         # ADR 0033 §9: exclude issued entries from age ordering
                         if j != i and s.state_entries[j]["valid"] and not s.state_entries[j]["issued"]:
                             j_entry = s.state_entries[j]
-                            # Squash fix: squashed entries participate in age ordering.
-                            # Only PRE-squash entries (boundary < seqnum <= max_sn).
-                            j_sq = False
-                            if j_entry["inst"] and s.state_squash_boundary[j_entry["tid"]] > 0:
-                                bnd = s.state_squash_boundary[j_entry["tid"]]
-                                max_sn = s.state_squash_max_seqnum[j_entry["tid"]]
-                                if bnd < j_entry["inst"].seqnum <= max_sn:
-                                    j_sq = True
-                            j_eligible = j_sq or j_entry["all_srcs_ready"]
+                            # Age ordering uses readiness only — squashed
+                            # entries participate only when ready (honoring
+                            # dependencies, same as non-squashed).
+                            j_eligible = j_entry["all_srcs_ready"]
                             if not claimed[j] and j_eligible and s.state_age_matrix[j][i]:
                                 is_oldest = False
                                 break
@@ -699,20 +702,6 @@ class IntIQCL(Component):
                     entry["issued"] = False
                     entry["acked_mask"] = 0
                     entry["last_ack_mask"] = 0
-                    # FIX: Clear stale consumer_mask/acked_mask/last_ack_mask bits
-                    # for this slot in all other entries. When a slot is recycled
-                    # (new instruction inserted), other entries may still have
-                    # this slot's global_id bit set from the PREVIOUS occupant.
-                    # Without this cleanup, stale bits cause spurious wakeups when
-                    # those other entries complete (fu_real_complete broadcasts
-                    # consumer_mask, waking up the wrong instruction).
-                    _gid = s.cfg_cluster_base + idx
-                    _stale_mask = ~(1 << _gid)
-                    for j in range(s.cfg_iq_size):
-                        if j != idx:
-                            s.state_entries[j]["consumer_mask"] &= _stale_mask
-                            s.state_entries[j]["acked_mask"] &= _stale_mask
-                            s.state_entries[j]["last_ack_mask"] &= _stale_mask
                     # Update age matrix: new entry is youngest
                     for j in range(s.cfg_iq_size):
                         if s.state_entries[j]["valid"] and j != idx:
@@ -766,15 +755,6 @@ class IntIQCL(Component):
                                 entry["consumer_mask"] = 0
                             entry["acked_mask"] = 0
                             entry["last_ack_mask"] = 0
-                            # Cross-IQ stale consumer_mask cleanup:
-                            # Clear this entry's gid bit from ALL entries
-                            # in ALL clusters (via parent callback). This
-                            # prevents stale consumer_mask bits from
-                            # causing spurious wakeups after the slot is
-                            # recycled (new instruction inserted).
-                            _gid = s.cfg_cluster_base + p_idx
-                            if hasattr(s, 'clear_consumer_cb'):
-                                s.clear_consumer_cb(_gid)
                             # Clear age_matrix row and col
                             for j in range(s.cfg_iq_size):
                                 s.state_age_matrix[p_idx][j] = False
