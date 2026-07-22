@@ -1,0 +1,321 @@
+---
+name: pyo3-debug
+description: Debug and fix the PyO3 CL model. Invoke when a pyo3 test fails, hangs, returns wrong tohost/exit_code, or when modifying any file under src/cpu/pyo3/pymtl3/o3/.
+---
+
+# PyO3 CL Model Debugging Guide
+
+Debugging the PyO3 out-of-order CPU CL model. Captures hard-won pitfalls,
+the spec-first methodology, and the project-specific traps that waste hours
+when ignored.
+
+## Iron Rule: Spec First, Code Second
+
+**NEVER base your understanding solely on reading the `.py` CL code.**
+The CL code is an *implementation* of a written spec. When the code and
+the spec disagree, the spec is the source of truth — the code has a bug.
+
+The previous session burned hours implementing
+`bundle.branch_mispredict = extracted.branch_taken` by reading only the
+FUPool code. The Decode Block Spec §3.3 Case 2 uses
+`inst.readPredTarg` (BPU predicted target), NOT `fd_inst_pred_pc` (PC+4).
+The spec would have revealed this in 2 minutes.
+
+### Mandatory cross-reference order
+
+Before proposing ANY fix to a pyo3 block, read in this order:
+
+1. **CL Block Spec** for the block you're touching
+   (`src/cpu/pyo3/docs/block_spec_cl/<Block>_Block_Spec.md`)
+2. **Grilling ADRs and CONTEXT.md** for that block's review session
+   (`src/cpu/pyo3/docs/changes/<area>/adr/*.md` + `CONTEXT.md`).
+   **ADRs can be superseded or overturned** — always check the `## Status:`
+   line at the top of each ADR before trusting it. Read ALL ADRs on a
+   given topic (not just the first), prefer the highest-numbered, and
+   treat any ADR marked `Superseded by ADR XXXX` or `Deferred` as
+   historical context only. See "ADR supersession" below.
+3. **Project memory** for previously-hit pitfalls
+   (`c:\Users\chenpeng\.trae-cn\memory\projects\-z-home-cp-gem5\project_memory.md`)
+4. **Only then** the `.py` implementation
+   (`src/cpu/pyo3/pymtl3/o3/<block>_cl.py`)
+
+The ADR/CONTEXT files record *why* the spec says what it says. Skipping
+them means re-litigating decisions already made in grilling.
+
+### ADR supersession
+
+ADRs are numbered chronologically per area. Later ADRs can overturn or
+supersede earlier ones. Known status markers (check the top of each file):
+
+- `## Status: Implemented` — live, trusted
+- `## Status: Superseded by ADR XXXX` — **overturned**, read the newer one
+- `## Status: Deferred` — not yet applied, do NOT assume it's in the code
+- `> **Status:** Implemented (date)` — live
+- `**Status:** Accepted` — design agreed, may not be implemented yet
+
+**Example trap:** `cl_model_checklist_review/adr/0001-pop-on-reserve-cancel-on-squash.md`
+is `Superseded by ADR 0004`. Following ADR 0001's "pop-on-reserve" approach
+would violate CL discipline — ADR 0004's "pending-buffer-all" pattern is
+the correct one. Reading only ADR 0001 would lead you to reintroduce a
+known-bad pattern.
+
+**When multiple ADRs touch the same topic:** read them in numerical order
+(low→high) to follow the reasoning evolution, but IMPLEMENT per the
+highest-numbered non-superseded ADR. If two ADRs seem to conflict and
+neither is marked superseded, check the block's review reports
+(`docs/reviews/`) for the resolution.
+
+### Block → spec/ADR map
+
+| Block | Spec | ADR/CONTEXT dir |
+|-------|------|-----------------|
+| Fetch, BAC, FTQ, Decode, Frontend | `block_spec_cl/` | `changes/o3_core/` |
+| Rename, Commit, ROB, RenameMap | `block_spec_cl/` | `changes/o3_control/` |
+| Dispatch, IQ, FUPool, LSQ, WriteBack, Scoreboard, PhysRegFile | `block_spec_cl/` | `changes/o3_execute/` |
+| O3CoreCL composition | `top_spec/` | `changes/o3_core/CONTEXT.md` |
+| Testbench | — | `changes/o3_testbench/` |
+| pyisa compute() adaptation | — | `changes/pyisa_Execute_Adaptation/` |
+
+## Known Project Traps (do not re-discover these)
+
+### 1. pyisa `out/` is GENERATED — fix the source, never the output
+
+The `pymtl3/pyisa/out/riscv/` and `util/pyisa/out/riscv/` directories
+contain **generated code** (isa_header.py, decoder.py, __init__.py).
+Hand-editing these files is wrong — changes will be lost on the next
+regen and the two copies will drift.
+
+**Correct fix flow:**
+1. Edit the SOURCE files:
+   - Instruction semantics / compute() → `pymtl3/pyisa/riscv/isa/*.isa`
+     (e.g. `standard.isa` for MRET/SRET/MNRET)
+   - Runtime behavior → `pymtl3/pyisa/riscv/runtime.py`,
+     `riscv_isa.py`, `fp.py`, `rvk.py`
+2. Regenerate: `python pymtl3/pyisa/gen_riscv.py`
+   (reads `riscv/isa/main.isa`, writes to `pymtl3/pyisa/out/riscv/`)
+3. Sync to the runtime copy: copy `pymtl3/pyisa/out/riscv/` →
+   `util/pyisa/out/riscv/` (Python path resolution loads `util/pyisa`
+   at runtime, NOT `pymtl3/pyisa`)
+4. Verify which file is loaded at runtime:
+   ```python
+   type(req.inst).compute.__code__.co_filename
+   ```
+
+The `util/pyisa/out/riscv/` directory exists only because the runtime
+path setup adds `util/pyisa` to `sys.path` before `pymtl3/pyisa`. It is
+a deploy copy of generated output, not a second source.
+
+### 2. PYTHONHASHSEED nondeterminism
+
+Set-based and dict-iteration order affects dispatch routing. Use
+`sorted(distinct_producers)` whenever iterating producers. Some bugs
+only manifest with specific hash seeds — if a test passes once but
+hangs on re-run, suspect this.
+
+### 3. M<U violation for cross-component CalleeIfcCL calls
+
+`M(s.fu_real_complete) < U(up_fu_complete)` is NOT respected for
+cross-component method calls. FUPool's `up_fire_completions` calls
+`fu_real_complete`, so the `@update_once` block runs BEFORE the method
+appends to the pending list. Fix: fire `broadcast_wakeup`/`broadcast_nack`
+DIRECTLY inside the CalleeIfcCL method body, and keep the `@update_once`
+block as `pass` to preserve M<U registration. Applies to BOTH
+`int_iq_cl.py` AND `mem_iq_cl.py`.
+
+### 4. Spec_map ownership
+
+Rename is the SOLE writer of `spec_map`. Commit does not update it.
+Checkpoint save/restore must capture spec_map snapshots with CAM
+lookup for largest `ckpt_seqnum <= SQ` and LIFO invalidation of
+younger slots. `test_double_beq_lifo_invalidation` has a PRE-EXISTING
+deadlock here (LIFO invalidation broken for two consecutive squashes).
+
+### 5. Squashed IQ entry bypass
+
+Squashed IQ entries must wait for `all_srcs_ready` before issuing as
+NOPs. Do NOT add an `entry_sq` bypass in select logic — producers must
+deallocate first so they clear their own `consumer_mask` naturally.
+Removed in commit 992f5956fe.
+
+### 6. SQ storesToWB underflow
+
+`sq_store_cl.py` `up_once_writeback_stores` must only decrement
+`storesToWB` when skipping entries with `canWB=True`. Unconditional
+decrement on squashed stores causes underflow → valid store never
+reaches DCache → BEQ timeout after squash recovery.
+
+### 7. O3Control squash status
+
+Verify backward bus `bc_rename_squash[0]` signal, NOT transient rename
+status. Same-tick status transitions cause assertion failures.
+
+### 8. op_class mask width
+
+Use `& 0x1F` (5 bits), not `& 0xF` (4 bits), in rename and decode
+interfaces. The op_class field is 5 bits.
+
+### 9. Pre-existing rv64ui-p-add/jal failures
+
+`tohost=1341` (jal) and `tohost=1343` (add) are PRE-EXISTING — they
+fail identically with the fix stashed. This is the known MRET/trap
+issue, NOT a regression. Always confirm with a `git stash` baseline
+before treating a failure as caused by your change.
+
+### 10. Cluster base consolidation
+
+`Cluster_Base_Int`, `Cluster_Base_Mem`, etc. must live on `O3Params`
+as class attributes. Local copies cause duplication drift.
+
+### 11. Test platform parity
+
+Test results are IDENTICAL between Windows and WSL/Linux. A failure
+is never "a Windows issue" — it's a CL model bug.
+
+## Debugging Workflow for pyo3 Failures
+
+### A. Symptom → failing test
+
+```
+rv64ui-p-<test> exits with tohost != 1
+  PASS = 1, FAIL = (test_num << 1) | 1
+  e.g. 1341 = test_num 670, 1343 = test_num 671
+```
+
+`tohost` is written to `0x80001000`. The testbench's magic-store
+detector returns the stored value as `exit_code`. `exit_code == 1`
+means PASS, anything else is the failing TESTNUM.
+
+### B. Isolate the failing test_num
+
+The riscv-tests `isa/rv64ui-p-*.S` files contain many
+`TEST_BR2_OP_TAKEN(n, ...)` / `TEST_CASE(n, ...)` blocks. The
+TESTNUM is the `n` argument. Find it in the disassembly dump
+(`<test>.dump`) to see exactly which instruction class is failing.
+
+### C. Confirm pre-existing vs. introduced
+
+```
+git stash push -- <files you modified>
+# re-run the test
+git stash pop
+```
+
+If the failure is identical with your changes stashed, it's
+pre-existing — document it and move on. Do NOT fix unrelated
+pre-existing bugs in the same change.
+
+### D. Add narrow tracing, do NOT guess
+
+Before proposing a fix, instrument the specific pipeline stage. For
+branch mispredict debugging, print at the FUPool boundary:
+
+```python
+if extracted.branch_taken or extracted.actual_target:
+    pred_target = getattr(req.inst, 'pred_target', 0)
+    _pt = pred_target if pred_target is not None else 0
+    print(f"seq={req.seqnum} pc=0x{req.inst.pc:x} "
+          f"actual=0x{extracted.actual_target:x} "
+          f"pred=0x{_pt:x} taken={extracted.branch_taken}")
+```
+
+Look for:
+- Non-branch instructions spuriously flagged (missing guard)
+- `pred_target=0` (propagation chain broken — check FTQ → fetch →
+  decode → rename → dispatch)
+- `actual_target=0` for taken branches (compute() not setting `new_npc`)
+
+### E. Trace the full propagation chain
+
+When a field is wrong at the consumer, walk the producer chain
+backwards. Example for `pred_target`:
+
+```
+FUPool reads inst.pred_target
+  ← dispatch_cl.py sets inst.pred_target = inst_dict["ri_inst_pred_pc"]
+    ← rename copies dr_inst_pred_pc → ri_inst_pred_pc (rename_types.py)
+      ← decode copies fd_inst_pred_pc → dr_inst_pred_pc
+        ← per_thread_fetch_cl.py sets fd_inst_pred_pc
+          ← fetch_cl.py extracts pt_ftq_pred_target from FTQHeadEntry
+            ← bac_cl.py writes pred_target into FTQ
+              ← BPU produces bpu_predict_target
+```
+
+A break anywhere in this chain silently produces `pred_target=0` or
+`pred_target=PC+4`. The CL code will not error — it will just misbehave.
+
+### F. Guard non-applicable cases
+
+Branch-only logic must be guarded against non-branch instructions.
+Non-branches have `branch_taken=False` and `actual_target=0` (no
+`new_npc` in result). Without a guard:
+
+```python
+# WRONG — flags every non-branch as mispredict
+bundle.branch_mispredict = (extracted.actual_target != pred_target)
+# 0 != PC+4 → True → infinite squash → deadlock
+```
+
+```python
+# RIGHT — only check branches
+if extracted.branch_taken or extracted.actual_target:
+    bundle.branch_mispredict = (extracted.actual_target != pred_target)
+```
+
+## Running Tests
+
+### Single ELF test
+
+```
+C:\Users\chenpeng\AppData\Local\Programs\Python\Python312\python.exe -m pytest ^
+  "src\cpu\pyo3\pymtl3\o3-block-tests\Testbench\test_riscv_tests_isa.py::test_rv64ui_p[rv64ui-p-bne:branch not equal]" ^
+  -v --no-header
+```
+
+Python 3.12 has pymtl3 installed at
+`C:\Users\chenpeng\Documents\PyMTL3\pymtl3`. The default `python`
+(Python 3.10) does NOT have it — always use the full Python 3.12 path.
+
+### Smoke test (fast)
+
+```
+test_riscv_tests_smoke_add  # rv64ui-p-add only
+```
+
+### Stability check (5x runs)
+
+Run sequentially, NOT in parallel. Two heavy pymtl3 simulations in
+parallel cause extreme CPU contention and apparent hangs.
+
+### Cycle budget
+
+`DEFAULT_MAX_CYCLES = 200_000` in `test_riscv_tests_isa.py`. Most
+passing tests finish in ~30s / a few thousand cycles. A test still
+running after 5 minutes is almost certainly deadlocked.
+
+## Pre-existing Known Failures (do not fix in passing)
+
+- `rv64ui-p-add`: `tohost=1343` (MRET/trap issue)
+- `rv64ui-p-jal`: `tohost=1341` (MRET/trap issue)
+- `test_double_beq_lifo_invalidation`: LIFO invalidation deadlock in
+  `rename_map_cl.py` for two consecutive squashes
+
+## CL Discipline Reminders
+
+- `_*` state is written ONLY in `@update_ff`
+- `_next_*` is written by methods, committed by `@update_ff`
+- `_pending_*` is written by CalleeIfcCL methods, applied in `@update_ff`
+- Public accessors read from `_next_*` for same-cycle visibility
+- `do_squash()` writes only to `_next_*`; `@update_ff` commits to `_*`
+- IQ `pending_fu_real_completes` clearing belongs in `@update_ff`
+  section 3c, NOT in `@update_once`
+
+## References
+
+- CL Block Specs: `src/cpu/pyo3/docs/block_spec_cl/`
+- ADRs: `src/cpu/pyo3/docs/changes/<area>/adr/`
+- CONTEXT glossaries: `src/cpu/pyo3/docs/changes/<area>/CONTEXT.md`
+- Review reports: `src/cpu/pyo3/docs/reviews/`
+- Project memory: `c:\Users\chenpeng\.trae-cn\memory\projects\-z-home-cp-gem5\project_memory.md`
+- Built ELF binaries: `src/cpu/pyo3/riscv-tests/isa/rv64ui-p-*`
+- Test runner: `src/cpu/pyo3/pymtl3/o3-block-tests/Testbench/test_riscv_tests_isa.py`
+- Testbench conftest: `src/cpu/pyo3/pymtl3/o3-block-tests/Testbench/conftest.py`
