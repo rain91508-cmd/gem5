@@ -1018,15 +1018,30 @@ def _extract_csr(result):
 def _extract_system_priv(result):
     """Extract SYSTEM_PRIV result.
 
-    ADR 0002 (2026-07-05) intended unconditional traps (ECALL/MRET/SRET/WFI)
-    to be detected by Commit from op_class on the Instruction object, NOT
-    via a Bits wire.  However, the ROB head struct (robhi) does not carry
-    op_class and CommitCL only checks robhi_fault.fault_valid.  Until that
-    gap is closed, unconditional traps propagate via fault_detect/fault_type
-    (set by SystemOp format alongside the deprecated trap_* fields).
-
+    Two categories of SYSTEM_PRIV instructions:
+    1. Real traps (ECALL/EBREAK/WFI): fault_detect=True, redirect to mtvec
+       via Commit's trap path.
+    2. Return-from-trap (MRET/SRET/MNRET): compute() sets new_npc=mepc/sepc
+       (pre-read by ReadOperandBaseCL) and trap_detect=True (deprecated but
+       signals return-from-trap). Propagate fault_detect=True with
+       fault_type=0 so Commit's trap path calls cpu_trap for privilege
+       switching (PRV = MPP, mstatus update). Also set branch_taken=True
+       + actual_target=new_npc so FUPool's mispredict logic redirects the
+       frontend to mepc/sepc immediately.
     Operand-dependent faults (illegal SRET from U-mode) are also forwarded.
     """
+    # Return-from-trap: new_npc set by compute(), no operand-dependent fault.
+    # fault_detect=True so Commit calls cpu_trap (privilege switch).
+    # fault_type=0 signals "return-from-trap" to Commit (redirect to mepc,
+    # not mtvec). branch_taken=True + actual_target for frontend redirect.
+    if (not result.fault_detect) and result.new_npc != 0:
+        return ExtractedResult(
+            actual_target=result.new_npc,
+            branch_taken=True,
+            fault_detect=True,
+            fault_type=0,
+        )
+    # Real trap or fault: propagate via fault_detect
     return ExtractedResult(
         actual_target=result.new_npc,
         fault_detect=result.fault_detect or result.trap_detect,

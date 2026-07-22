@@ -51547,7 +51547,9 @@ class Sret(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        # Trap-at-Commit: detect return from supervisor trap
+        # Return-from-trap: redirect to sepc.
+        # operands.sepc is pre-read by ReadOperandBaseCL.
+        new_npc = operands.sepc
         trap_detect = True
         trap_type = 4  # SRET
         trap_cause = 0
@@ -51557,8 +51559,7 @@ class Sret(Instruction):
         _result.trap_detect = trap_detect
         _result.trap_type = trap_type
         _result.trap_cause = trap_cause
-        _result.fault_detect = True
-        _result.fault_type = trap_cause
+        _result.new_npc = new_npc
         if operands.priv_mode == 0:
             _result.fault_detect = True
             _result.fault_type = 1  # FAULT_ILLEGAL_SRET
@@ -51923,7 +51924,9 @@ class Mret(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        # Trap-at-Commit: detect return from machine trap
+        # Return-from-trap: redirect to mepc.
+        # operands.mepc is pre-read by ReadOperandBaseCL.
+        new_npc = operands.mepc
         trap_detect = True
         trap_type = 3  # MRET
         trap_cause = 0
@@ -51933,8 +51936,7 @@ class Mret(Instruction):
         _result.trap_detect = trap_detect
         _result.trap_type = trap_type
         _result.trap_cause = trap_cause
-        _result.fault_detect = True
-        _result.fault_type = trap_cause
+        _result.new_npc = new_npc
 
         return _result
 
@@ -51977,7 +51979,9 @@ class Mnret(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        # Trap-at-Commit: detect return from NMI
+        # Return-from-trap: redirect to mepc.
+        # operands.mepc is pre-read by ReadOperandBaseCL.
+        new_npc = operands.mepc
         trap_detect = True
         trap_type = 7  # MNRET
         trap_cause = 0
@@ -51987,8 +51991,7 @@ class Mnret(Instruction):
         _result.trap_detect = trap_detect
         _result.trap_type = trap_type
         _result.trap_cause = trap_cause
-        _result.fault_detect = True
-        _result.fault_type = trap_cause
+        _result.new_npc = new_npc
 
         return _result
 

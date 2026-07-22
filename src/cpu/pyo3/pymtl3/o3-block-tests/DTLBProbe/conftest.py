@@ -23,7 +23,8 @@ from pymtl3 import DefaultPassGroup
 @pytest.fixture(autouse=True)
 def reset_pymtl3_test_state():
     from pymtl3.dsl.Component import Component
-    Component.reset_test_state()
+    if hasattr(Component, 'reset_test_state'):
+        Component.reset_test_state()
 
 def make_dtlb_probe(**kwargs):
     from o3.dtlb_probe_cl import DTLBProbeCL

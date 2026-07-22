@@ -868,7 +868,15 @@ class CommitCL(Component):
                     # TODO: multi-threaded needs a re-fetch when they differ.
                     head_valid = rob_resp.rob_head_valid_per_thread[selected_tid]
                     head_ready = rob_resp.rob_head_ready_per_thread[selected_tid]
-                    if head_valid and head_ready:
+                    # Fix 11: Allow non-speculative handling when head is
+                    # valid but not ready (can_commit=False). Non-spec
+                    # instructions (CSR, system, fence) wait at the ROB head
+                    # until commit releases them via nonSpecInstReady. The
+                    # prior guard (head_valid and head_ready) made the
+                    # non-spec branch unreachable because can_commit is only
+                    # set True by WriteBack AFTER execution, but non-spec
+                    # instructions need to be released BEFORE they can execute.
+                    if head_valid:
                         head = rob_resp.rob_head_inst
 
                         # Update PC to head instruction's PC
@@ -913,7 +921,7 @@ class CommitCL(Component):
                                 )
                                 if (s.cpu_trap.rdy.method is not None and
                                         s.cpu_trap.rdy()):
-                                    s.cpu_trap(mce_fault)
+                                    s.cpu_trap(mce_fault, head.robhi_pc)
                                 # Retire the faulting head so it doesn't
                                 # re-trigger after the squash (same fix as
                                 # the fault/trap path below).
@@ -946,15 +954,17 @@ class CommitCL(Component):
                         elif (not head.robhi_executed and
                               head.robhi_status == 0):
                             # Non-speculative handling (Spec Section 3.5)
+                            # Fix 11: rob_clear_can_commit removed — it
+                            # cleared can_commit for the head, which is
+                            # already False (not executed). After the
+                            # instruction is released and executes,
+                            # WriteBack sets can_commit=True; clearing it
+                            # would prevent normal commit, causing deadlock.
                             if (rob_req.rob_retire_count == 0 and
                                     not iew_has_stores[selected_tid]):
                                 s._next_bc_non_spec_seqnum[
                                     selected_tid
                                 ] = head.robhi_seqnum
-                                rob_req.rob_clear_can_commit_req = True
-                                rob_req.rob_clear_can_commit_thread = (
-                                    selected_tid
-                                )
                                 # ADR 0008/0006: fire nonSpecInstReady
                                 # directly to IEW (fans out to IQ + LSQ).
                                 if (s.nonSpecInstReady.rdy.method
@@ -992,20 +1002,33 @@ class CommitCL(Component):
                                 s._next_no_squash_from_tc[selected_tid] = (
                                     True
                                 )
-                                # Set trap redirect PC to mtvec (the RISC-V
-                                # machine trap vector).  For bare-metal, the
-                                # reset vector code sets mtvec = 0x80000004.
-                                # cpu_trap() CallerIfcCL (if connected to an
-                                # external CPU model) can override this.
-                                # The trap handler address is the same for
-                                # all exception types in M-mode.
-                                s._next_trap_pc[selected_tid] = 0x80000004
+                                # Set trap redirect PC. For return-from-trap
+                                # instructions (mret/sret/mnret), fault_code
+                                # is 0 and fault_addr holds the return target
+                                # (mepc/sepc). For exceptions (ecall/ebreak/
+                                # illegal), fault_code > 0 and fault_addr is
+                                # 0 — redirect to mtvec (hardcoded for
+                                # bare-metal: the reset vector code sets
+                                # mtvec = 0x80000004).
+                                if head.robhi_fault.fault_code == 0 and \
+                                        head.robhi_fault.fault_addr != 0:
+                                    # Return-from-trap: redirect to mepc/sepc
+                                    s._next_trap_pc[selected_tid] = (
+                                        head.robhi_fault.fault_addr
+                                    )
+                                else:
+                                    # Exception: redirect to mtvec
+                                    s._next_trap_pc[selected_tid] = (
+                                        0x80000004
+                                    )
                                 # Call cpu_trap (updates ISA state: CSRs, PC).
-                                # This is an external interface; may be
-                                # unconnected in bare-metal tests.
+                                # Pass faulting PC as second arg so the
+                                # handler can set mepc correctly.
                                 if (s.cpu_trap.rdy.method is not None and
                                         s.cpu_trap.rdy()):
-                                    s.cpu_trap(head.robhi_fault)
+                                    s.cpu_trap(
+                                        head.robhi_fault, head.robhi_pc
+                                    )
                                 # Bug Fix: retire the faulting head from ROB
                                 # so it doesn't re-trigger the trap after the
                                 # squash redirect completes.  The squash
@@ -1046,6 +1069,11 @@ class CommitCL(Component):
                                     )
                         else:
                             # Normal commit (Spec Section 3.4)
+                            # Fix 11: After removing rob_clear_can_commit
+                            # from the non-spec branch, can_commit is only
+                            # set by WriteBack (never cleared). So the else
+                            # branch (executed, no fault, status=1) always
+                            # has head_ready=True — no guard needed.
                             # M6 Option B (ADR 0005): write-with-acknowledgment.
                             # For each dest where allocated_new[d] is True,
                             # send cmt_map_set_req with arch_reg + new_phys_reg;

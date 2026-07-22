@@ -157,18 +157,20 @@ class ReadOperandBaseCL(Component):
                     operands[s_idx] = s.rf_read(src_phys_reg)
 
             # MRET/SRET/MNRET return-from-trap handling: read mepc/sepc
-            # from CSRFile at Execute time so the FU pool can compute the
-            # return target. These instructions have numSrcRegs=0, so the
-            # values are attached to the instruction object (consumed by
-            # _build_operands in fu_pool_cl.py via getattr(inst, 'mepc')).
-            # NOTE: priv_mode is NOT overwritten here — tests may set it
-            # explicitly (e.g. SRET U-mode fault test sets priv_mode=0).
+            # and priv_mode from CSRFile at Execute time so the FU pool
+            # can compute the return target and trap cause.
+            # Uses standard RISC-V CSR numbers (0x341=mepc, 0x140=sepc)
+            # which match what CSR instructions write via wb_csr_write.
+            # MISCREG_PRV=1 is a gem5-internal misc reg with no standard
+            # CSR number — stored at key 1 in CSRFileCL.
             if inst is not None and getattr(inst, 'category', '') == 'SYSTEM_PRIV':
                 if s.csr_read.method is not None:
                     _tid = getattr(inst, 'tid', 0)
-                    # MISCREG_MEPC=3, MISCREG_SEPC=4
-                    inst.mepc = s.csr_read(_tid, 3)
-                    inst.sepc = s.csr_read(_tid, 4)
+                    # Standard CSR numbers for mepc/sepc
+                    inst.mepc = s.csr_read(_tid, 0x341)
+                    inst.sepc = s.csr_read(_tid, 0x140)
+                    # Read privilege mode (MISCREG_PRV=1)
+                    inst.priv_mode = s.csr_read(_tid, 1)
 
             # Build WBInfo from Instruction object (D1)
             # R_FV04: no ListComp — use explicit loop with pre-allocated array.
@@ -185,12 +187,17 @@ class ReadOperandBaseCL(Component):
                 wbinfo.csr_num = getattr(inst, 'csr_num', 0)
                 wbinfo.csr_write_valid = getattr(inst, 'csr_write_valid', False)
                 wbinfo.flags = getattr(inst, 'flags', 0)
-                # CSR instructions: decode csr_num and write_valid from
-                # machInst if not already set on the instruction object.
+                # CSR instructions: decode csr_num from machInst if not
+                # already set, and always set csr_write_valid=True.
                 # CSRRW/CSRRS/CSRRC/CSRRWI/CSRRSI/CSRRCI have category='CSR'.
-                if getattr(inst, 'category', '') == 'CSR' and not wbinfo.csr_num:
-                    raw_mach = int(inst.machInst._value) if hasattr(inst.machInst, '_value') else int(inst.machInst)
-                    wbinfo.csr_num = (raw_mach >> 20) & 0xFFF
+                # BUGFIX: previously csr_write_valid was only set when
+                # csr_num was 0 (not yet decoded). If the decoder already
+                # set csr_num but not csr_write_valid, the CSR write was
+                # silently skipped.
+                if getattr(inst, 'category', '') == 'CSR':
+                    if not wbinfo.csr_num:
+                        raw_mach = int(inst.machInst._value) if hasattr(inst.machInst, '_value') else int(inst.machInst)
+                        wbinfo.csr_num = (raw_mach >> 20) & 0xFFF
                     wbinfo.csr_write_valid = True
                 # ADR 0033 §10: stamp cluster_id + iq_local_id from inst
                 # (set at Dispatch per ADR 0033 §1). Use getattr for default

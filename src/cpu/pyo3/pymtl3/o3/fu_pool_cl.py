@@ -582,8 +582,9 @@ class FUPoolCL(Component):
 
             # --- CSR/System (Int cluster per IQ spec §2.1) ---
             elif category == 'CSR' or category.startswith('CSR_'):
+                _csr_src = od[0] if len(od) > 0 else 0
                 return CsrOperands(
-                    src_val_0=od[0] if len(od) > 0 else 0,
+                    src_val_0=_csr_src,
                     csr_val=od[1] if len(od) > 1 else 0,
                 )
             elif category == 'SYSTEM_VSETVL':

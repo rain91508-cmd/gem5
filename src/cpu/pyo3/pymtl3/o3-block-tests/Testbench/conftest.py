@@ -60,7 +60,8 @@ def reset_pymtl3_test_state():
     """Reset PyMTL3 global state between tests."""
     from pymtl3.dsl.Component import Component
 
-    Component.reset_test_state()
+    if hasattr(Component, 'reset_test_state'):
+        Component.reset_test_state()
 
 
 # ---------------------------------------------------------------------------
@@ -86,10 +87,59 @@ def make_testbench(**kwargs):
     dut.apply(DefaultPassGroup())
     dut.sim_reset()
 
-    # Mock trap/fault CallerIfcCL outputs (no-op - bare-metal, no trap
-    # handling). Must be set after apply() because CallerIfcCL.method is
-    # only available after elaboration.
-    dut.core.cpu_trap.method = lambda *a, **kw: None
+    # Trap/fault CallerIfcCL outputs. cpu_trap is called from Commit when a
+    # trap/fault is processed (ecall, ebreak, mret, illegal instruction, etc.).
+    # The handler updates CSRFileCL state (mcause, mepc, PRV, mstatus) so the
+    # ISA state is consistent for subsequent instruction execution.
+    # wb_fault is still a no-op (not used in bare-metal testing).
+    def _cpu_trap_handler(fault_info, fault_pc=0):
+        """Handle trap at commit time: update CSRFileCL ISA state.
+
+        - fault_info: FaultInfo (fault_valid, fault_code, fault_addr)
+        - fault_pc: PC of the faulting instruction (for mepc)
+
+        For exceptions (fault_code > 0, e.g. ecall):
+          - Write mcause = fault_code to CSR 0x342
+          - Write mepc = fault_pc to CSR 0x341
+          - Set PRV = M-mode (trap enters M-mode)
+          - Update mstatus: MPP=current PRV, MPIE=MIE, MIE=0
+
+        For return-from-trap (fault_code == 0, e.g. mret):
+          - Restore PRV from mstatus.MPP
+          - Update mstatus: MIE=MPIE, MPIE=1, MPP=0
+        """
+        csr = dut.core.iew.csr_file
+        tid = 0
+        fc = fault_info.fault_code
+        mstatus_csr = 0x300  # standard RISC-V mstatus
+        mepc_csr = 0x341     # standard RISC-V mepc
+        mcause_csr = 0x342   # standard RISC-V mcause
+        prv_key = 1          # MISCREG_PRV
+
+        if fc > 0:
+            # Exception (ecall, ebreak, illegal instruction, etc.)
+            current_prv = csr._state_csr[tid].get(prv_key, 3)
+            csr._state_csr[tid][mcause_csr] = fc
+            csr._state_csr[tid][mepc_csr] = fault_pc
+            csr._state_csr[tid][prv_key] = 3  # Enter M-mode
+            mstatus = csr._state_csr[tid].get(mstatus_csr, 0)
+            mstatus = (mstatus & ~(0x3 << 11)) | (current_prv << 11)
+            mpie = (mstatus >> 3) & 0x1
+            mstatus = (mstatus & ~(1 << 7)) | (mpie << 7)
+            mstatus &= ~(1 << 3)  # MIE = 0
+            csr._state_csr[tid][mstatus_csr] = mstatus
+        elif fc == 0:
+            # Return-from-trap (mret, sret, mnret)
+            mstatus = csr._state_csr[tid].get(mstatus_csr, 0)
+            mpp = (mstatus >> 11) & 0x3
+            mpie = (mstatus >> 7) & 0x1
+            csr._state_csr[tid][prv_key] = mpp
+            mstatus = (mstatus & ~(1 << 3)) | (mpie << 3)  # MIE = MPIE
+            mstatus |= (1 << 7)   # MPIE = 1
+            mstatus &= ~(0x3 << 11)  # MPP = 0
+            csr._state_csr[tid][mstatus_csr] = mstatus
+
+    dut.core.cpu_trap.method = _cpu_trap_handler
     dut.core.wb_fault.method = lambda *a, **kw: None
 
     # Mock invalidation CalleeIfcCL inputs (no-op - single hart, no coherence).

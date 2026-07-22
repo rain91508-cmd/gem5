@@ -457,10 +457,14 @@ class WriteBackCL(Component):
                     _non_squashed_count += 1
                     if bundle.fault_detect:
                         # cl_check: allow R32
+                        # Store actual_target in fault_addr so Commit can
+                        # use it as redirect PC for return-from-trap
+                        # instructions (mret/sret/mnret). For ecall/ebreak,
+                        # actual_target is 0 (redirect uses mtvec instead).
                         _rob_update.wb_rob_update_fault[_wb_slot] = FaultInfo(
                             fault_valid=True,
                             fault_code=bundle.fault_type,
-                            fault_addr=0,
+                            fault_addr=bundle.actual_target,
                         )
                     _rob_update.wb_rob_update_branch_taken[_wb_slot] = (
                         bundle.branch_taken

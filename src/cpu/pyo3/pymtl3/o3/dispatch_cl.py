@@ -393,6 +393,15 @@ class DispatchCL(Component):
                 real_inst.pc = pc
                 real_inst.npc = npc
                 inst = real_inst
+                # Check IsNonSpeculative from the re-decoded Instruction
+                # class attribute. The decode stage uses per-field decoders
+                # and doesn't create a full Instruction object, so it can't
+                # read this class-level flag. The re-decode here recovers it.
+                # CSR instructions (CSRRW/CSRRS/CSRRC/CSRRWI/CSRRSI/CSRRCI),
+                # system instructions (ECALL/EBREAK/MRET/SRET/WFI), and
+                # FENCE/SFENCE_VMA all have IsNonSpeculative=True.
+                if getattr(real_inst, 'IsNonSpeculative', False):
+                    is_non_spec = True
             else:
                 inst = types.SimpleNamespace(
                     seqnum=seqnum,
@@ -733,9 +742,13 @@ class DispatchCL(Component):
                                 # Src is ready — no producer to wait for.
                                 # The producer committed+completed before
                                 # this dispatch (Scoreboard.setReg cleared
-                                # producer_id). Skip: src is actually ready
-                                # (lost-wakeup case handled by IQ's
-                                # insert-time readiness check).
+                                # producer_id). Override ready_src_idx so
+                                # the IQ marks this source as ready at insert
+                                # time. Without this, the IQ sees rsi=False
+                                # and sb_val=0, computes all_srcs_ready=False
+                                # with pending_src_count=0 — a deadlock
+                                # since no wakeup will ever set it True.
+                                iq_req.ready_src_idx[s_idx] = 1
                                 continue
                             distinct_producers.add(producer_gid)
 

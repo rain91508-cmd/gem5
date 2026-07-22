@@ -143,6 +143,9 @@ class IntIQCL(Component):
         s.broadcast_wakeup = CallerIfcCL(Type=int)  # 64-bit wakeup mask
         # ADR 0033 §12: broadcast nack mask to IQ parent (parent broadcasts to all 5 clusters)
         s.broadcast_nack = CallerIfcCL(Type=int)  # 64-bit nack mask
+        # Cross-IQ stale consumer_mask cleanup callback (set by IQCL parent).
+        # Default no-op; overridden by parent to clear gid bit from all clusters.
+        s.clear_consumer_cb = lambda gid: None
 
         # R32: Local helper wrapping external constructor.
         # cl_check: const_func
@@ -297,26 +300,8 @@ class IntIQCL(Component):
                 if entry["valid"]:
                     # Capture wakeup mask combinationally (ADR 0033 §10)
                     wakeup_mask = entry["consumer_mask"] & ~entry["acked_mask"]
-                    # ADR 0033 §10: Fire broadcast_wakeup IMMEDIATELY here.
-                    # This method is called synchronously from FUPool's
-                    # up_fire_completions (@update_once). The previous design
-                    # buffered the mask in pending_fu_real_completes and fired
-                    # broadcast_wakeup from up_fu_complete (@update_once). However,
-                    # the M(s.fu_real_complete) < U(up_fu_complete) constraint
-                    # is not respected for cross-component method calls, causing
-                    # up_fu_complete to run BEFORE this method appends to the list.
-                    # Firing here ensures the wakeup propagates in the same
-                    # @update_once phase (FUPool's up_fire_completions), so
-                    # IQCL parent's up_fanout_wakeup sees the mask either in
-                    # the same cycle (if scheduled after FUPool's block) or
-                    # the next cycle (worst case 1-cycle wakeup latency).
-                    _sn = entry["inst"].seqnum if entry["inst"] else -1
-                    _base = s.cfg_cluster_base
                     if wakeup_mask and s.broadcast_wakeup.rdy():
                         s.broadcast_wakeup(wakeup_mask)
-                    # Buffer (wakeup_mask, local_idx) for @update_ff section 3c
-                    # to deallocate the entry. The mask is redundant with the
-                    # broadcast above but kept for the dealloc path.
                     s.pending_fu_real_completes.append((wakeup_mask, producer_local_idx))
 
         def _fu_real_complete_rdy():
@@ -359,9 +344,6 @@ class IntIQCL(Component):
                 if entry["valid"]:
                     # Capture ack mask = current consumer_mask (ADR 0033 §12)
                     wakeup_mask = entry["consumer_mask"]
-                    # Fire broadcast_wakeup directly (see _fu_real_complete_method
-                    # for explanation of why this is done here instead of in
-                    # up_fu_early_complete @update_once).
                     if wakeup_mask and s.broadcast_wakeup.rdy():
                         s.broadcast_wakeup(wakeup_mask)
                     s.pending_fu_early_completes.append((wakeup_mask, producer_local_idx))
@@ -480,18 +462,21 @@ class IntIQCL(Component):
                     entry = s.state_entries[i]
                     if not entry["valid"] or entry["issued"]:
                         continue
-                    if entry["is_non_spec"]:
-                        continue
-                    # Squash fix: squashed entries bypass all_srcs_ready check.
-                    # Only PRE-squash entries (boundary < seqnum <= max_seqnum)
-                    # are drained as NOPs. Post-squash entries (seqnum > max_seqnum)
-                    # are from the redirect path and must issue normally.
+                    # Fix 13: Check squash FIRST. Squashed entries (including
+                    # non-spec) must be drained as NOPs. The previous code
+                    # checked is_non_spec BEFORE squash, causing squashed
+                    # non-spec entries (e.g., CSR instructions) to be skipped
+                    # forever — the IQ fills up and blocks dispatch.
                     entry_sq = False
                     if entry["inst"] and s.state_squash_boundary[entry["tid"]] > 0:
                         bnd = s.state_squash_boundary[entry["tid"]]
                         max_sn = s.state_squash_max_seqnum[entry["tid"]]
                         if bnd < entry["inst"].seqnum <= max_sn:
                             entry_sq = True
+                    # Skip non-spec entries ONLY if NOT squashed (they need
+                    # scheduleNonSpec from Commit to release them).
+                    if not entry_sq and entry["is_non_spec"]:
+                        continue
                     if not entry_sq and not entry["all_srcs_ready"]:
                         continue
                     is_oldest = True
@@ -678,16 +663,19 @@ class IntIQCL(Component):
                     for s_idx in range(s.cfg_max_src_regs):
                         if s_idx >= req.num_src_regs:
                             break
-                        src_ready = bool(req.ready_src_idx[s_idx]) if s_idx < len(req.ready_src_idx) else True
+                        _rsi_val = bool(req.ready_src_idx[s_idx]) if s_idx < len(req.ready_src_idx) else True
+                        src_ready = _rsi_val
+                        _sb_val_dbg = -1
+                        _flat_dbg = -1
                         if not src_ready and _sb is not None:
                             if s_idx < nps:
-                                flat = req.phys_src_reg[s_idx].flat_index
-                                if 0 <= flat < s.cfg_num_phys_regs:
-                                    sb_val = _sb.state_reg_scoreboard[flat]
-                                    if sb_val:
+                                _flat_dbg = req.phys_src_reg[s_idx].flat_index
+                                if 0 <= _flat_dbg < s.cfg_num_phys_regs:
+                                    _sb_val_dbg = _sb.state_reg_scoreboard[_flat_dbg]
+                                    if _sb_val_dbg:
                                         unset_pending = False
                                         for pu in _sb.pending_unset:
-                                            if pu.valid and pu.phys_reg.flat_index == flat:
+                                            if pu.valid and pu.phys_reg.flat_index == _flat_dbg:
                                                 unset_pending = True
                                                 break
                                         if not unset_pending:
@@ -711,6 +699,20 @@ class IntIQCL(Component):
                     entry["issued"] = False
                     entry["acked_mask"] = 0
                     entry["last_ack_mask"] = 0
+                    # FIX: Clear stale consumer_mask/acked_mask/last_ack_mask bits
+                    # for this slot in all other entries. When a slot is recycled
+                    # (new instruction inserted), other entries may still have
+                    # this slot's global_id bit set from the PREVIOUS occupant.
+                    # Without this cleanup, stale bits cause spurious wakeups when
+                    # those other entries complete (fu_real_complete broadcasts
+                    # consumer_mask, waking up the wrong instruction).
+                    _gid = s.cfg_cluster_base + idx
+                    _stale_mask = ~(1 << _gid)
+                    for j in range(s.cfg_iq_size):
+                        if j != idx:
+                            s.state_entries[j]["consumer_mask"] &= _stale_mask
+                            s.state_entries[j]["acked_mask"] &= _stale_mask
+                            s.state_entries[j]["last_ack_mask"] &= _stale_mask
                     # Update age matrix: new entry is youngest
                     for j in range(s.cfg_iq_size):
                         if s.state_entries[j]["valid"] and j != idx:
@@ -764,6 +766,15 @@ class IntIQCL(Component):
                                 entry["consumer_mask"] = 0
                             entry["acked_mask"] = 0
                             entry["last_ack_mask"] = 0
+                            # Cross-IQ stale consumer_mask cleanup:
+                            # Clear this entry's gid bit from ALL entries
+                            # in ALL clusters (via parent callback). This
+                            # prevents stale consumer_mask bits from
+                            # causing spurious wakeups after the slot is
+                            # recycled (new instruction inserted).
+                            _gid = s.cfg_cluster_base + p_idx
+                            if hasattr(s, 'clear_consumer_cb'):
+                                s.clear_consumer_cb(_gid)
                             # Clear age_matrix row and col
                             for j in range(s.cfg_iq_size):
                                 s.state_age_matrix[p_idx][j] = False

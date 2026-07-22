@@ -455,12 +455,42 @@ class O3CoreBareMetalTbCL(Component):
         The .method handles the request, and .rdy.method must return True
         (always ready) for the O3 pipeline's rdy() checks to pass.
         """
-        # cpu_trap: external trap handler hook (optional).
-        # In gem5 C++, cpu->trap() writes CSRs and redirects PC to mtvec.
-        # CommitCL handles the trap PC internally (mtvec = 0x80000004 for
-        # bare-metal RISC-V), so no mock is required for basic functionality.
-        # This hook is kept for future full-system integration.
-        s.core.cpu_trap.method = lambda *a, **kw: None
+        # cpu_trap: handle trap/fault at commit time by updating CSRFileCL
+        # ISA state (mcause, mepc, PRV, mstatus). Without this, exceptions
+        # like ecall leave mcause=0 and the trap handler misclassifies them.
+        def _cpu_trap_handler(fault_info, fault_pc=0):
+            csr = s.core.iew.csr_file
+            tid = 0
+            fc = fault_info.fault_code
+            mstatus_csr = 0x300  # standard RISC-V mstatus
+            mepc_csr = 0x341     # standard RISC-V mepc
+            mcause_csr = 0x342   # standard RISC-V mcause
+            prv_key = 1          # MISCREG_PRV
+
+            if fc > 0:
+                # Exception (ecall, ebreak, illegal instruction, etc.)
+                current_prv = csr._state_csr[tid].get(prv_key, 3)
+                csr._state_csr[tid][mcause_csr] = fc
+                csr._state_csr[tid][mepc_csr] = fault_pc
+                csr._state_csr[tid][prv_key] = 3  # Enter M-mode
+                mstatus = csr._state_csr[tid].get(mstatus_csr, 0)
+                mstatus = (mstatus & ~(0x3 << 11)) | (current_prv << 11)
+                mpie = (mstatus >> 3) & 0x1
+                mstatus = (mstatus & ~(1 << 7)) | (mpie << 7)
+                mstatus &= ~(1 << 3)  # MIE = 0
+                csr._state_csr[tid][mstatus_csr] = mstatus
+            elif fc == 0:
+                # Return-from-trap (mret, sret, mnret)
+                mstatus = csr._state_csr[tid].get(mstatus_csr, 0)
+                mpp = (mstatus >> 11) & 0x3
+                mpie = (mstatus >> 7) & 0x1
+                csr._state_csr[tid][prv_key] = mpp
+                mstatus = (mstatus & ~(1 << 3)) | (mpie << 3)  # MIE = MPIE
+                mstatus |= (1 << 7)   # MPIE = 1
+                mstatus &= ~(0x3 << 11)  # MPP = 0
+                csr._state_csr[tid][mstatus_csr] = mstatus
+
+        s.core.cpu_trap.method = _cpu_trap_handler
         s.core.cpu_trap.rdy.method = lambda: True
         s.core.wb_fault.method = lambda *a, **kw: None
         s.core.wb_fault.rdy.method = lambda: True

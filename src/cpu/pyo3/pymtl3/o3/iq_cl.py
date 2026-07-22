@@ -367,6 +367,39 @@ class IQCL(Component):
         s.up_fanout_nack = up_fanout_nack
 
         # -------------------------------------------------------------------
+        # Cross-IQ stale consumer_mask cleanup callback (ADR 0033 §9 fix).
+        #
+        # When an IQ entry is deallocated (fu_real_complete, section 3c of
+        # each cluster's @update_ff), its global ID bit must be cleared from
+        # ALL entries in ALL clusters. Otherwise, when the slot is later
+        # recycled (new instruction inserted), producers that still have the
+        # OLD occupant's bit in their consumer_mask will fire spurious
+        # wakeups on the NEW occupant when they complete.
+        #
+        # This callback is stored on each cluster and called from the
+        # cluster's @update_ff section 3c (deallocate path). It directly
+        # modifies all clusters' state_entries — no delay, no race with
+        # add_consumer (section 3b) because no add_consumer for the
+        # deallocated gid can be pending (the slot is still valid=True
+        # when iq_dispatch ran in M phase, so no new instruction was
+        # dispatched into this slot yet).
+        # -------------------------------------------------------------------
+        def _clear_consumer_bit(gid):
+            _clr_mask = ~(1 << gid)
+            for ciq in (s.int_iq, s.float_iq, s.branch_iq,
+                        s.vector_iq, s.mem_iq):
+                for j in range(ciq.cfg_iq_size):
+                    ciq.state_entries[j]["consumer_mask"] &= _clr_mask
+                    ciq.state_entries[j]["acked_mask"] &= _clr_mask
+                    ciq.state_entries[j]["last_ack_mask"] &= _clr_mask
+
+        s.int_iq.clear_consumer_cb = _clear_consumer_bit
+        s.float_iq.clear_consumer_cb = _clear_consumer_bit
+        s.branch_iq.clear_consumer_cb = _clear_consumer_bit
+        s.vector_iq.clear_consumer_cb = _clear_consumer_bit
+        s.mem_iq.clear_consumer_cb = _clear_consumer_bit
+
+        # -------------------------------------------------------------------
         # Layer 1: ic_squash CalleeIfcCL (broadcast to ALL clusters)
         # -------------------------------------------------------------------
         def _squash_method(seqnum, tid):

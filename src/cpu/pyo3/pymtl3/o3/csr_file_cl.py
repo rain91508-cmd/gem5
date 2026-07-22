@@ -74,8 +74,12 @@ class CSRFileCL(Component):
 
         s._state_csr = _make_csr_storage()
 
-        # Pending write (buffered by write() CalleeIfcCL, committed by @update_ff)
-        s._pending_write = None  # cl_check: allow=R17
+        # Pending write FIFO (buffered by write() CalleeIfcCL, committed
+        # one-per-cycle by @update_ff). Using a FIFO instead of a single
+        # slot prevents CSR write loss when multiple CSR instructions
+        # complete in consecutive cycles (WriteBack calls wb_csr_write
+        # without checking rdy()).
+        s._pending_writes = []  # cl_check: allow=R17
 
         # ------------------------------------------------------------------
         # CalleeIfcCL: read(tid, csr_num) -> int
@@ -83,6 +87,15 @@ class CSRFileCL(Component):
         # ------------------------------------------------------------------
 
         def _read_method(tid=0, csr_num=0):
+            # Write forwarding: scan _pending_writes FIFO in reverse
+            # (newest first) for a matching (tid, csr_num). This prevents
+            # stale reads when a CSR write is queued but not yet committed
+            # by @update_ff (e.g., MRET reading mepc right after csrw mepc's
+            # WriteBack appended to the FIFO but before @update_ff drains it).
+            for i in range(len(s._pending_writes) - 1, -1, -1):
+                w_tid, w_csr, w_val = s._pending_writes[i]
+                if w_tid == tid and w_csr == csr_num:
+                    return w_val
             return s._state_csr[tid].get(csr_num, 0)
 
         s.read = CalleeIfcCL(
@@ -92,19 +105,20 @@ class CSRFileCL(Component):
 
         # ------------------------------------------------------------------
         # CalleeIfcCL: write(tid, csr_num, value)
-        # Registered — buffers to _pending_write, commits on next cycle.
+        # Registered — appends to _pending_writes FIFO, committed one
+        # per cycle by @update_ff.
         # ------------------------------------------------------------------
 
         def _write_method(tid=0, csr_num=0, value=0):
-            s._pending_write = (tid, csr_num, value)
+            s._pending_writes.append((tid, csr_num, value))
 
         s.write = CalleeIfcCL(
             method=_write_method,
-            rdy=lambda: s._pending_write is None,
+            rdy=lambda: len(s._pending_writes) < 16,
         )
 
         # ------------------------------------------------------------------
-        # @update_ff: commit pending write, handle reset
+        # @update_ff: commit one pending write per cycle, handle reset
         # ------------------------------------------------------------------
 
         @update_ff
@@ -112,10 +126,25 @@ class CSRFileCL(Component):
             if s.reset:
                 # R17: whole-array reset matches construct init.
                 s._state_csr = _make_csr_storage()
+                s._pending_writes = []
                 for tid in range(s._cfg_max_threads):
-                    s._state_csr[tid] = {0x301: MISA_DEFAULT}  # misa
+                    s._state_csr[tid] = {
+                        0x301: MISA_DEFAULT,  # misa
+                        # MISCREG indices (used by ReadOperandBaseCL):
+                        1: 3,   # MISCREG_PRV = M-mode
+                        2: 0x1800,  # MISCREG_STATUS: MPP=M
+                        3: 0,   # MISCREG_MEPC
+                        4: 0,   # MISCREG_SEPC
+                        5: 0,   # MISCREG_MCAUSE
+                        16: 0,  # MISCREG_MTVEC
+                        # Standard RISC-V CSR numbers (used by CSR
+                        # instructions via wb_csr_write):
+                        0x300: 0x1800,  # mstatus: MPP=M
+                        0x341: 0,       # mepc
+                        0x342: 0,       # mcause
+                        0x305: 0,       # mtvec
+                    }
             else:
-                if s._pending_write is not None:
-                    tid, csr_num, value = s._pending_write
+                if s._pending_writes:
+                    tid, csr_num, value = s._pending_writes.pop(0)
                     s._state_csr[tid][csr_num] = value
-                    s._pending_write = None

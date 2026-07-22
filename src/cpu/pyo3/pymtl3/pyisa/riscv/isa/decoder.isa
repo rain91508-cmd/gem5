@@ -8981,7 +8981,9 @@ decode QUADRANT default Unknown::unknown() {
                     }
                     0x8: decode RS2 {
                         0x2: sret({{
-                            # Trap-at-Commit: detect return from supervisor trap
+                            # Return-from-trap: redirect to sepc.
+                            # operands.sepc is pre-read by ReadOperandBaseCL.
+                            new_npc = operands.sepc
                             trap_detect = True
                             trap_type = 4  # SRET
                             trap_cause = 0
@@ -9028,13 +9030,16 @@ decode QUADRANT default Unknown::unknown() {
 
 
                     0x18: mret({{
-                            # Trap-at-Commit: detect return from machine trap
+                            # Return-from-trap: redirect to mepc.
+                            # operands.mepc is pre-read by ReadOperandBaseCL.
+                            new_npc = operands.mepc
                             trap_detect = True
                             trap_type = 3  # MRET
                             trap_cause = 0
                         }}, IsSerializeAfter, IsNonSpeculative, IsReturn);
                     0x38: mnret({{
-                            # Trap-at-Commit: detect return from NMI
+                            # Return-from-trap: redirect to mepc (NMI uses mepc).
+                            new_npc = operands.mepc
                             trap_detect = True
                             trap_type = 7  # MNRET
                             trap_cause = 0

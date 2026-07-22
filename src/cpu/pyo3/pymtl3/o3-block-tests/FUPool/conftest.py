@@ -68,7 +68,8 @@ def reset_pymtl3_test_state():
     """
     from pymtl3.dsl.Component import Component
 
-    Component.reset_test_state()
+    if hasattr(Component, 'reset_test_state'):
+        Component.reset_test_state()
 
 
 # ---------------------------------------------------------------------------

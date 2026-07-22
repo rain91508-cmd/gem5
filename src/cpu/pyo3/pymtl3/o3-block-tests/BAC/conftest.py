@@ -67,7 +67,8 @@ def reset_pymtl3_test_state():
     See Pitfall 5 in CL_TEST_DEBUG_PITFALLS.md.
     """
     from pymtl3.dsl.Component import Component
-    Component.reset_test_state()
+    if hasattr(Component, 'reset_test_state'):
+        Component.reset_test_state()
 
 # ---------------------------------------------------------------------------
 # Test helpers

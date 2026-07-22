@@ -170,6 +170,9 @@ class MemIQCL(Component):
         s.broadcast_wakeup = CallerIfcCL(Type=int)  # 64-bit wakeup mask
         # ADR 0033 §12: broadcast nack mask to IQ parent
         s.broadcast_nack = CallerIfcCL(Type=int)  # 64-bit nack mask
+        # Cross-IQ stale consumer_mask cleanup callback (set by IQCL parent).
+        # Default no-op; overridden by parent to clear gid bit from all clusters.
+        s.clear_consumer_cb = lambda gid: None
 
         # R32: Local helper wrapping external constructor.
         # cl_check: const_func
@@ -709,6 +712,10 @@ class MemIQCL(Component):
                         entry["consumer_mask"] = 0
                         entry["acked_mask"] = 0
                         entry["last_ack_mask"] = 0
+                        # Cross-IQ stale consumer_mask cleanup
+                        _gid = s.cfg_cluster_base + idx
+                        if hasattr(s, 'clear_consumer_cb'):
+                            s.clear_consumer_cb(_gid)
                         # Clear age_matrix row and col
                         for j in range(s.cfg_iq_size):
                             s.state_age_matrix[idx][j] = False
@@ -827,6 +834,11 @@ class MemIQCL(Component):
                             entry["consumer_mask"] = 0
                             entry["acked_mask"] = 0
                             entry["last_ack_mask"] = 0
+                            # Cross-IQ stale consumer_mask cleanup
+                            # (see iq_cl.py _clear_consumer_bit).
+                            _gid = s.cfg_cluster_base + p_idx
+                            if hasattr(s, 'clear_consumer_cb'):
+                                s.clear_consumer_cb(_gid)
                             for j in range(s.cfg_iq_size):
                                 s.state_age_matrix[p_idx][j] = False
                                 s.state_age_matrix[j][p_idx] = False
@@ -1058,6 +1070,17 @@ def _init_entry(s, idx, req, uop_type, seqnum, tid, _sb, nps):
     entry["issued"] = False
     entry["acked_mask"] = 0
     entry["last_ack_mask"] = 0
+    # FIX: Clear stale consumer_mask/acked_mask/last_ack_mask bits for this
+    # slot in all other entries (same fix as int_iq_cl.py). When a slot is
+    # recycled, other entries may still have this slot's global_id bit set
+    # from the PREVIOUS occupant, causing spurious wakeups.
+    _gid = s.cfg_cluster_base + idx
+    _stale_mask = ~(1 << _gid)
+    for j in range(s.cfg_iq_size):
+        if j != idx:
+            s.state_entries[j]["consumer_mask"] &= _stale_mask
+            s.state_entries[j]["acked_mask"] &= _stale_mask
+            s.state_entries[j]["last_ack_mask"] &= _stale_mask
     # STA/STD pairing: reset; set by @update_ff section 3 after both
     # STA and STD are initialized for the same store req.
     entry["paired_idx"] = -1
