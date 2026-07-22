@@ -43,6 +43,7 @@ class IntIQCL(Component):
         cfg_num_phys_regs=P.NumPhysIntRegs,
         cfg_issue_width=1,
         cfg_cluster_base=0,  # ADR 0033 §1: global ID = cluster_base + local_index
+        cfg_serialize_branches=False,  # Branch IQ: serialize branch issue
     ):
         s.cfg_iq_size = cfg_iq_size
         s.cfg_max_threads = cfg_max_threads
@@ -51,6 +52,7 @@ class IntIQCL(Component):
         s.cfg_num_phys_regs = cfg_num_phys_regs
         s.cfg_issue_width = cfg_issue_width
         s.cfg_cluster_base = cfg_cluster_base
+        s.cfg_serialize_branches = cfg_serialize_branches
 
         # -------------------------------------------------------------------
         # Persistent state (INTIQ-1 fix: only @update_ff writes these).
@@ -497,6 +499,48 @@ class IntIQCL(Component):
                             # dependencies, same as non-squashed).
                             j_eligible = j_entry["all_srcs_ready"]
                             if not claimed[j] and j_eligible and s.state_age_matrix[j][i]:
+                                is_oldest = False
+                                break
+                    # Branch serialization: don't issue a younger non-squashed
+                    # CondBranch if there's an older NON-SQUASHED, NOT-YET-ISSUED
+                    # CondBranch still in the IQ. Prevents wrong-path conditional
+                    # branches from completing before older conditional branches
+                    # resolve, which would redirect the pipeline incorrectly.
+                    # Only CondBranch (BNE/BEQ/BLT/...) is serialized — these
+                    # don't write registers, so no circular dependency is
+                    # possible. DirectBranch (JAL/JALR) is exempt because it
+                    # writes rd and blocking it could deadlock if a younger
+                    # CondBranch depends on its result.
+                    # Exemptions (to avoid deadlock):
+                    #  - entry i is squashed (entry_sq): drain as NOP
+                    #  - older branch j is squashed: it won't resolve normally
+                    #  - older branch j has already issued: it's in the FU
+                    #    pipeline and will complete before the younger's redirect
+                    if s.cfg_serialize_branches and is_oldest and not entry_sq:
+                        _inst_i = entry["inst"]
+                        if _inst_i and getattr(_inst_i, 'op_class', None) == P.OpClass_CondBranch:
+                            for j in range(s.cfg_iq_size):
+                                if j == i:
+                                    continue
+                                j_entry = s.state_entries[j]
+                                if not j_entry["valid"]:
+                                    continue
+                                _inst_j = j_entry["inst"]
+                                if not (_inst_j and
+                                        getattr(_inst_j, 'op_class', None) == P.OpClass_CondBranch):
+                                    continue
+                                if not s.state_age_matrix[j][i]:
+                                    continue
+                                if j_entry["issued"]:
+                                    continue
+                                j_sq = False
+                                if _inst_j and s.state_squash_boundary[j_entry["tid"]] > 0:
+                                    jbnd = s.state_squash_boundary[j_entry["tid"]]
+                                    jmax_sn = s.state_squash_max_seqnum[j_entry["tid"]]
+                                    if jbnd < _inst_j.seqnum <= jmax_sn:
+                                        j_sq = True
+                                if j_sq:
+                                    continue
                                 is_oldest = False
                                 break
                     if is_oldest:

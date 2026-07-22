@@ -38,6 +38,7 @@ class PerThreadFetchTickReq:
     pt_ftq_predicted_taken: bool = False
     pt_ftq_is_branch: bool = False
     pt_ftq_bb_idx: int = 0
+    pt_ftq_pred_target: int = 0
     pt_issue_pipelined_ifetch: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
@@ -52,6 +53,7 @@ class PerThreadFetchTickReq:
             "pt_ftq_predicted_taken": bool(self.pt_ftq_predicted_taken),
             "pt_ftq_is_branch": bool(self.pt_ftq_is_branch),
             "pt_ftq_bb_idx": _u8(self.pt_ftq_bb_idx),
+            "pt_ftq_pred_target": _u64(self.pt_ftq_pred_target),
             "pt_issue_pipelined_ifetch": bool(self.pt_issue_pipelined_ifetch),
         }
 
@@ -68,6 +70,7 @@ class PerThreadFetchTickReq:
             pt_ftq_predicted_taken=d.get("pt_ftq_predicted_taken", False),
             pt_ftq_is_branch=d.get("pt_ftq_is_branch", False),
             pt_ftq_bb_idx=d.get("pt_ftq_bb_idx", 0),
+            pt_ftq_pred_target=d.get("pt_ftq_pred_target", 0),
             pt_issue_pipelined_ifetch=d.get(
                 "pt_issue_pipelined_ifetch", False
             ),

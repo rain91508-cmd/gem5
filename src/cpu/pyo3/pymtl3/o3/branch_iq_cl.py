@@ -8,6 +8,6 @@ class BranchIQCL(IntIQCL):
     """Branch cluster IQ — same architecture as IntIQCL, branch-specific params."""
 
     def construct(s, **kwargs):
-        defaults = dict(cfg_iq_size=8)
+        defaults = dict(cfg_iq_size=8, cfg_serialize_branches=False)
         defaults.update(kwargs)
         super().construct(**defaults)

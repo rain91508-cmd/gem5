@@ -969,6 +969,11 @@ class FetchCL(Component):
                     if s._state_ftq_head[tid] is not None
                     else 0
                 ),
+                pt_ftq_pred_target=(
+                    s._state_ftq_head[tid].pred_target
+                    if s._state_ftq_head[tid] is not None
+                    else 0
+                ),
                 pt_issue_pipelined_ifetch=s._next_issue_pipelined_ifetch[tid],
             )
 

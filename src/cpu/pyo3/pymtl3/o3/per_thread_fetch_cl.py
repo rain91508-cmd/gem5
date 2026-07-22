@@ -384,6 +384,7 @@ class PerThreadFetchCL(Component):
         # Spec change 5: fd_inst_is_branch is set by Fetch based on FTQ head
         s._pending_ftq_is_branch = False
         s._pending_ftq_predicted_taken = False
+        s._pending_ftq_pred_target = 0
 
         # ===================================================================
         # @update_ff --- Next-state commit (replaces latch_state)
@@ -469,6 +470,7 @@ class PerThreadFetchCL(Component):
                 s._pending_resp = None
                 s._pending_ftq_is_branch = False
                 s._pending_ftq_predicted_taken = False
+                s._pending_ftq_pred_target = 0
             else:
                 # Commit: copy _next_* to _*
                 s._state_status = s._next_status
@@ -832,6 +834,7 @@ class PerThreadFetchCL(Component):
         # Spec change 5: Set is_branch from FTQ head entry for build_inst()
         s._pending_ftq_is_branch = tick_req.pt_ftq_is_branch
         s._pending_ftq_predicted_taken = tick_req.pt_ftq_predicted_taken
+        s._pending_ftq_pred_target = tick_req.pt_ftq_pred_target
         if s._next_status == FetchStatus.IcacheAccessComplete:
             s._next_status = FetchStatus.Running
             # Fall through to instruction extraction
@@ -850,6 +853,7 @@ class PerThreadFetchCL(Component):
                 fault=s._next_fault_pending_data,
                 ftq_is_branch=s._pending_ftq_is_branch,
                 ftq_predicted_taken=s._pending_ftq_predicted_taken,
+                ftq_pred_target=s._pending_ftq_pred_target,
             )
             s._next_fault_pending_valid = False
             s._pending_resp.pt_activity = True
@@ -937,7 +941,7 @@ class PerThreadFetchCL(Component):
                     # Use merge register data as machInst
                     next_pc = current_pc + s._cfg_inst_size
                     merge_machInst = (s._next_fetch_buf_merge >> (fetch_offset * 8)) & 0xFFFFFFFF
-                    inst = s.build_inst(pc=current_pc, next_pc=next_pc, ftq_is_branch=s._pending_ftq_is_branch, ftq_predicted_taken=s._pending_ftq_predicted_taken, machInst=merge_machInst)
+                    inst = s.build_inst(pc=current_pc, next_pc=next_pc, ftq_is_branch=s._pending_ftq_is_branch, ftq_predicted_taken=s._pending_ftq_predicted_taken, ftq_pred_target=s._pending_ftq_pred_target, machInst=merge_machInst)
                     insts_fetched += 1
                     s._pending_resp.pt_activity = True
                     s._next_fetch_buf_merge_valid = False
@@ -964,7 +968,7 @@ class PerThreadFetchCL(Component):
 
             # Create DynInst via build_inst()
             # Spec reference: Section 2.5 DynInst Creation
-            inst = s.build_inst(pc=current_pc, next_pc=next_pc, ftq_is_branch=s._pending_ftq_is_branch, ftq_predicted_taken=s._pending_ftq_predicted_taken, machInst=s._extract_inst(current_pc))
+            inst = s.build_inst(pc=current_pc, next_pc=next_pc, ftq_is_branch=s._pending_ftq_is_branch, ftq_predicted_taken=s._pending_ftq_predicted_taken, ftq_pred_target=s._pending_ftq_pred_target, machInst=s._extract_inst(current_pc))
 
             insts_fetched += 1
             s._pending_resp.pt_activity = True
@@ -1023,6 +1027,7 @@ class PerThreadFetchCL(Component):
         # Clear per-cycle temporaries
         s._pending_ftq_is_branch = False
         s._pending_ftq_predicted_taken = False
+        s._pending_ftq_pred_target = 0
 
     # ==================================================================
     # _fetch_cache_line() --- Section 2.2
@@ -1140,6 +1145,7 @@ class PerThreadFetchCL(Component):
                     fault=resp_fault,
                     ftq_is_branch=s._pending_ftq_is_branch,
                     ftq_predicted_taken=s._pending_ftq_predicted_taken,
+                    ftq_pred_target=s._pending_ftq_pred_target,
                 )
 
             # Discard the linked buffer entry.
@@ -1226,7 +1232,7 @@ class PerThreadFetchCL(Component):
     # Writes to _next_fetch_queue_* (combinational within tick).
     # ==================================================================
 
-    def build_inst(s, pc, next_pc, fault=None, ftq_is_branch=False, ftq_predicted_taken=False, machInst=None):
+    def build_inst(s, pc, next_pc, fault=None, ftq_is_branch=False, ftq_predicted_taken=False, ftq_pred_target=0, machInst=None):
         """Create a DynInst and push it to the fetch queue.
 
         Spec reference: Section 2.5 DynInst Creation.
@@ -1235,10 +1241,13 @@ class PerThreadFetchCL(Component):
 
         Args:
             pc: Current instruction PC.
-            next_pc: Predicted next PC.
+            next_pc: Fetch pointer for next instruction (PC + inst_size).
             fault: Fault code (0 if no fault).
             ftq_is_branch: FTQ head's is_branch flag (for BTB miss detection).
             ftq_predicted_taken: FTQ head's branch_taken flag.
+            ftq_pred_target: BPU predicted target for the FTQ entry
+                (branch target if predicted taken, PC+4 if not-taken,
+                0 if no branch). Used as fd_inst_pred_pc.
             machInst: Raw 32-bit instruction encoding from fetch buffer.
 
         Returns:
@@ -1301,11 +1310,20 @@ class PerThreadFetchCL(Component):
                 # argument types) and must propagate per project hard constraint.
                 pass  # pyisa decode failed; leave fields at defaults
 
+        # fd_inst_pred_pc = predicted next PC (Decode Block Spec §1.3).
+        # For branch instructions, use the BPU predicted target from the
+        # FTQ entry (branch target if predicted taken, PC+4 if not-taken).
+        # For non-branches, use PC+4 (sequential).
+        if is_branch and ftq_pred_target != 0:
+            pred_pc = ftq_pred_target
+        else:
+            pred_pc = next_pc
+
         inst = DynInstFetchDecode(
             fd_inst_seqnum=0,  # Assigned later by FetchCL
             fd_inst_tid=s._cfg_tid,
             fd_inst_pc=pc,
-            fd_inst_pred_pc=next_pc,
+            fd_inst_pred_pc=pred_pc,
             fd_inst_is_macroop=False,  # RISC-V: no macro-ops
             fd_inst_static_opcode=machInst if machInst is not None else 0,
             fd_inst_op_class=op_class,

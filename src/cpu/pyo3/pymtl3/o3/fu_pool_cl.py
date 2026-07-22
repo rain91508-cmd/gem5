@@ -503,17 +503,27 @@ class FUPoolCL(Component):
                         # value (rs1), NOT the OLD CSR value (result_data[0]).
                         bundle.wbinfo.new_csr_val = extracted.new_csr_val
 
-                        # Compute branch_mispredict (grilling decision)
-                        # FUPool compares actual vs. predicted target
+                        # Compute branch_mispredict (FUPool_Block_Spec §3.4).
+                        # Compare actual_target (Result.new_npc) against the
+                        # predicted target carried in the instruction
+                        # metadata (inst.pred_target). pred_target is set by
+                        # dispatch from ri_inst_pred_pc, which is propagated
+                        # from the BPU via FTQ → fetch → decode → rename.
+                        # For predicted-not-taken: pred_target = PC+4.
+                        # For predicted-taken:     pred_target = BPU target.
+                        # Mispredict iff actual != predicted.
+                        #
+                        # Guard: only check for branch/jump instructions.
+                        # Non-branch instructions have branch_taken=False
+                        # and actual_target=0 (no new_npc in result), so
+                        # 0 != PC+4 would spuriously flag them as mispredict.
                         if extracted.branch_taken or extracted.actual_target:
                             pred_target = getattr(req.inst, 'pred_target', 0)
-                            pred_taken = getattr(req.inst, 'pred_taken', False)
                             bundle.branch_mispredict = (
-                                extracted.branch_taken != pred_taken or
-                                extracted.actual_target != pred_target
+                                extracted.actual_target
+                                != (pred_target & ((1 << 64) - 1))
                             )
-                        else:
-                            pass
+                        # else: non-branch → branch_mispredict stays False
                     else:
                         # No extractor available — just store raw result
                         for d in range(req.dest_count):

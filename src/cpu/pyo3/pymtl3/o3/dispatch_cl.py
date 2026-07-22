@@ -365,6 +365,11 @@ class DispatchCL(Component):
             pc = inst_dict.get("ri_inst_pc", inst_dict.get("pc", 0))
             inst_size = inst_dict.get("ri_inst_size", inst_dict.get("size", 4))
             npc = pc + inst_size
+            # Predicted target from BPU (propagated via FTQ → fetch →
+            # decode → rename as ri_inst_pred_pc). Used by FUPool to
+            # detect branch mispredict (actual_target != pred_target).
+            # Defaults to npc (PC+4) when not propagated.
+            pred_target = inst_dict.get("ri_inst_pred_pc", npc)
 
             real_inst = inst_dict.get("inst")
             if real_inst is None and mach_inst != 0:
@@ -392,6 +397,7 @@ class DispatchCL(Component):
                 real_inst.numDestRegs = num_dests
                 real_inst.pc = pc
                 real_inst.npc = npc
+                real_inst.pred_target = pred_target
                 inst = real_inst
                 # Check IsNonSpeculative from the re-decoded Instruction
                 # class attribute. The decode stage uses per-field decoders
@@ -413,6 +419,7 @@ class DispatchCL(Component):
                     numDestRegs=num_dests,
                     pc=pc,
                     npc=npc,
+                    pred_target=pred_target,
                 )
 
             return IQDispatchReq(
