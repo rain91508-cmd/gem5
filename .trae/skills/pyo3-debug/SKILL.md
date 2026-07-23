@@ -1,6 +1,6 @@
 ---
 name: pyo3-debug
-description: Debug and fix the PyO3 CL model. Invoke when a pyo3 test fails, hangs, returns wrong tohost/exit_code, or when modifying any file under src/cpu/pyo3/pymtl3/o3/.
+description: Debug and fix the PyO3 CL model. Invoke when a pyo3 test fails, hangs, returns wrong tohost/exit_code, or when modifying files under src/cpu/pyo3/pymtl3/o3/. Maintains status.md, stops on spec gaps, cross-refs Spike gold traces.
 ---
 
 # PyO3 CL Model Debugging Guide
@@ -9,7 +9,20 @@ Debugging the PyO3 out-of-order CPU CL model. Captures hard-won pitfalls,
 the spec-first methodology, and the project-specific traps that waste hours
 when ignored.
 
-## Iron Rule: Spec First, Code Second
+Three operating rules apply to every session:
+
+1. **Status tracking** — Maintain `src/cpu/pyo3/docs/status.md`; update it
+   after every debug/implementation run (see "Project Status Tracking"
+   below).
+2. **Stop on spec gaps** — If debugging reveals a situation the block spec
+   does not consider or cannot handle, STOP and ask the user for design
+   direction before coding (see "STOP when a spec gap / design change is
+   needed" below).
+3. **Gold trace first** — For tests runnable on riscv-isa-sim, generate a
+   Spike gold trace and cross-reference the CL trace to find the first
+   mismatch; debug from there (see "D. Get a gold trace" below).
+
+## Iron Rule: Spec First, Code Second (and when to STOP)
 
 **NEVER base your understanding solely on reading the `.py` CL code.**
 The CL code is an *implementation* of a written spec. When the code and
@@ -64,6 +77,34 @@ known-bad pattern.
 highest-numbered non-superseded ADR. If two ADRs seem to conflict and
 neither is marked superseded, check the block's review reports
 (`docs/reviews/`) for the resolution.
+
+### STOP when a spec gap / design change is needed
+
+While debugging, you may discover that the **block spec itself does not
+consider the situation** you've found, or that the current spec's
+functionality **cannot handle it** without a design change. Examples:
+
+- The spec assumes single-thread, but the bug is a cross-thread
+  interaction with no defined behavior.
+- The spec's squash model has no concept of "trap squash vs mispredict
+  squash" but the bug requires distinguishing them.
+- The spec says component A owns state X, but the bug proves ownership
+  must move to component B (an architectural change).
+- The spec's interface has no field for the value you need to propagate.
+
+**When this happens: STOP coding immediately.** Do NOT patch the code
+around the spec gap — that creates an implementation that disagrees with
+the documented design and will mislead the next debugger.
+
+Instead:
+1. Clearly state the spec gap in your own words (what situation, what
+   the spec says or omits, why a code-only patch is insufficient).
+2. Use `AskUserQuestion` to ask the user for direction. Offer concrete
+   options (e.g., "extend the spec with a new field", "add a new ADR",
+   "treat as out-of-scope and document as known limitation").
+3. Only resume implementation once the user confirms the design
+   direction. If the user directs a spec/ADR change, make that change
+   FIRST, then implement to match.
 
 ### Block → spec/ADR map
 
@@ -204,7 +245,64 @@ If the failure is identical with your changes stashed, it's
 pre-existing — document it and move on. Do NOT fix unrelated
 pre-existing bugs in the same change.
 
-### D. Add narrow tracing, do NOT guess
+### D. Get a gold trace from riscv-isa-sim (Spike) FIRST
+
+For any test program that can run on riscv-isa-sim (this includes all
+`rv64ui-p-*`, `rv64um-p-*`, `rv64mi-p-*` riscv-tests ELFs), obtain a
+golden reference trace from Spike **before** debugging the CL model.
+Cross-referencing the gold trace against the CL python trace is the
+fastest way to pinpoint the first divergence — and you should always
+debug from the **first mismatch**, not a later symptom.
+
+**Why:** The CL model is an out-of-order pipeline with many in-flight
+instructions. A wrong register value observed at commit is often a
+*symptom* of a much earlier bug (wrong fetch, wrong prediction, wrong
+operand read). Without a gold trace you will chase symptoms; with one
+you find the root cause immediately.
+
+**Setup:** Spike is already built as a submodule at
+`src/cpu/pyo3/riscv-isa-sim/` with install at
+`src/cpu/pyo3/spike-install/bin/spike`. Full build instructions are in
+`src/cpu/pyo3/docs/changes/o3_testbench/spike-trace-generation.md`.
+`dtc` must be on PATH (built at `src/cpu/pyo3/spike-deps/dtc-src/dtc`).
+
+**Generate the gold trace:**
+```bash
+cd src/cpu/pyo3
+export PATH="$PWD/spike-deps/dtc-src:$PATH"
+mkdir -p spike-traces
+spike-install/bin/spike --isa=rv64gc -l --log-commits \
+  --log=spike-traces/<test-name>.trace \
+  riscv-tests/isa/<test-name>
+```
+
+**Trace format** (one line per retired instruction):
+```
+core   0: 0x0000000080000040 (0xfc3f2223) sw   gp, -60(t5)
+core   0: 3 0x0000000080000040 (0xfc3f2223) mem 0x0000000080001000 0x00000001
+```
+- First line: `pc (encoding) mnemonic operands`
+- `3` line (when present): register writeback `xN value` or
+  `mem addr value`
+
+**Cross-reference procedure:**
+1. Run the CL model with commit-stage tracing enabled (print pc, seqnum,
+   and any destination register writes at commit). Match the commit
+   log format Spike uses so they're directly comparable.
+2. Diff the two traces from the top. The **first instruction where
+   they diverge** — whether in PC, register value, or memory write —
+   is the bug's root cause. Everything after that first divergence is
+   a downstream symptom; ignore it until the first divergence is fixed.
+3. Walk backwards from the first divergent instruction to find which
+   pipeline stage produced the wrong value (use step E below).
+
+**Spike pass/fail encoding** differs from the testbench:
+- Spike: `tohost == 1` → pass, `tohost == (failnum << 1) | 1` → fail
+- Testbench: `exit_code == 1` → pass, else fail
+Both should agree on pass; if Spike passes but the CL model fails, the
+bug is definitively in the CL model (not the test program).
+
+### E. Add narrow tracing, do NOT guess
 
 Before proposing a fix, instrument the specific pipeline stage. For
 branch mispredict debugging, print at the FUPool boundary:
@@ -224,7 +322,7 @@ Look for:
   decode → rename → dispatch)
 - `actual_target=0` for taken branches (compute() not setting `new_npc`)
 
-### E. Trace the full propagation chain
+### F. Trace the full propagation chain
 
 When a field is wrong at the consumer, walk the producer chain
 backwards. Example for `pred_target`:
@@ -243,7 +341,7 @@ FUPool reads inst.pred_target
 A break anywhere in this chain silently produces `pred_target=0` or
 `pred_target=PC+4`. The CL code will not error — it will just misbehave.
 
-### F. Guard non-applicable cases
+### G. Guard non-applicable cases
 
 Branch-only logic must be guarded against non-branch instructions.
 Non-branches have `branch_taken=False` and `actual_target=0` (no
@@ -260,6 +358,65 @@ bundle.branch_mispredict = (extracted.actual_target != pred_target)
 if extracted.branch_taken or extracted.actual_target:
     bundle.branch_mispredict = (extracted.actual_target != pred_target)
 ```
+
+## Project Status Tracking
+
+**Maintain `src/cpu/pyo3/docs/status.md` as the single source of truth
+for current project state.** This file lives OUTSIDE the skill — it is
+project documentation, not skill metadata.
+
+### When to update `status.md`
+
+Update it **after every debug or implementation run** (i.e., at the end
+of a work session, before reporting results to the user). Specifically:
+
+1. **After a debug session** (whether the bug was fixed or not):
+   - What test was failing, what the root cause was, what was changed
+     (or why no fix was applied)
+   - New known pitfalls discovered (also add to "Known Project Traps"
+     above if reusable)
+   - Current test status (pass/fail/timeout per test)
+
+2. **After an implementation session** (new feature, refactor, spec
+   change applied to code):
+   - What was implemented, which spec/ADR it tracks
+   - Which tests were verified passing afterward
+   - Outstanding follow-up work (TODOs)
+
+3. **When a session ends with an unresolved question** (e.g., a spec
+   gap you escalated per the STOP rule above):
+   - Record the open question and the user's pending decision
+   - So the next session can resume without re-deriving context
+
+### `status.md` format
+
+```markdown
+# PyO3 CL Model — Project Status
+
+Last updated: <YYYY-MM-DD HH:MM> (session: <brief id>)
+
+## Current Focus
+<one-paragraph summary of what's being worked on>
+
+## Test Status
+| Test | Status | Notes |
+|------|--------|-------|
+| rv64ui-p-add | PASS | tohost=1 |
+| rv64ui-p-addi | PASS | needs PYTHONHASHSEED=1 |
+| ... | ... | ... |
+
+## Recent Changes
+- <commit or change description>
+
+## Open Issues / TODOs
+- <unresolved items, spec gaps escalated to user, etc.>
+
+## Session Log
+- <date>: <what was done, what was found>
+```
+
+Keep entries concise — this is a status board, not a narrative. Append
+to the Session Log rather than overwriting history.
 
 ## Running Tests
 
@@ -294,10 +451,12 @@ running after 5 minutes is almost certainly deadlocked.
 
 ## Pre-existing Known Failures (do not fix in passing)
 
-- `rv64ui-p-add`: `tohost=1343` (MRET/trap issue)
-- `rv64ui-p-jal`: `tohost=1341` (MRET/trap issue)
 - `test_double_beq_lifo_invalidation`: LIFO invalidation deadlock in
   `rename_map_cl.py` for two consecutive squashes
+
+Note: rv64ui-p-add and rv64ui-p-jal were previously listed here as
+pre-existing MRET/trap failures but are now FIXED (commit 3273a617fc).
+See `src/cpu/pyo3/docs/status.md` for the current test status.
 
 ## CL Discipline Reminders
 
@@ -315,6 +474,10 @@ running after 5 minutes is almost certainly deadlocked.
 - ADRs: `src/cpu/pyo3/docs/changes/<area>/adr/`
 - CONTEXT glossaries: `src/cpu/pyo3/docs/changes/<area>/CONTEXT.md`
 - Review reports: `src/cpu/pyo3/docs/reviews/`
+- Project status: `src/cpu/pyo3/docs/status.md` (update after every session)
+- Spike trace generation: `src/cpu/pyo3/docs/changes/o3_testbench/spike-trace-generation.md`
+- Gold traces: `src/cpu/pyo3/spike-traces/<test-name>.trace`
+- Spike install: `src/cpu/pyo3/spike-install/bin/spike`
 - Project memory: `c:\Users\chenpeng\.trae-cn\memory\projects\-z-home-cp-gem5\project_memory.md`
 - Built ELF binaries: `src/cpu/pyo3/riscv-tests/isa/rv64ui-p-*`
 - Test runner: `src/cpu/pyo3/pymtl3/o3-block-tests/Testbench/test_riscv_tests_isa.py`
