@@ -266,9 +266,17 @@ you find the root cause immediately.
 `src/cpu/pyo3/docs/changes/o3_testbench/spike-trace-generation.md`.
 `dtc` must be on PATH (built at `src/cpu/pyo3/spike-deps/dtc-src/dtc`).
 
-**Generate the gold trace:**
+**Windows environment note:** On Windows, Spike and the toolchain
+(`dtc`, `g++`, `make`) run in **WSL**, not native Windows. The repo is
+shared between the two via the filesystem: it is `z:\home\cp\gem5` from
+Windows and `/home/cp/gem5` from WSL — same files, two views. Run all
+Spike commands in a WSL shell using the Linux path. The generated trace
+(`spike-traces/<test-name>.trace`) is then readable from both sides
+without copying.
+
+**Generate the gold trace** (run in WSL):
 ```bash
-cd src/cpu/pyo3
+cd /home/cp/gem5/src/cpu/pyo3
 export PATH="$PWD/spike-deps/dtc-src:$PATH"
 mkdir -p spike-traces
 spike-install/bin/spike --isa=rv64gc -l --log-commits \

@@ -135,10 +135,26 @@ When comparing a Spike trace to a `run_elf()` run, translate:
 
 ---
 
-## Quick reference
+## Windows / WSL note
+
+On a Windows host, Spike and its toolchain (`dtc`, `g++`, `make`) run in
+**WSL**, not native Windows. The repo is shared between the two via the
+filesystem: it is `z:\home\cp\gem5` from Windows and `/home/cp/gem5` from
+WSL — same files, two views.
+
+- Run all Spike build and trace commands in a **WSL shell** using the
+  Linux path (`/home/cp/gem5/...`).
+- The generated trace (`spike-traces/<name>.trace`) is then readable
+  from both Windows and WSL without copying.
+- The CL model itself runs in native Windows Python — no WSL needed for
+  that side of the cross-reference.
+
+---
+
+## Quick reference (run in WSL on Windows)
 
 ```bash
-cd src/cpu/pyo3
+cd /home/cp/gem5/src/cpu/pyo3
 export PATH="$PWD/spike-deps/dtc-src:$PATH"
 
 # build (one-time)
