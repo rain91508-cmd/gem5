@@ -153,3 +153,32 @@ class RenameMapCheckpointRestoreResp:
             rmap_ckpt_restore_done=d.get("rmap_ckpt_restore_done", False),
             rmap_ckpt_restore_id=d.get("rmap_ckpt_restore_id", 0),
         )
+
+
+@dataclass
+class RenameMapArchRestoreReq:
+    """Rename -> RenameMap arch_map restore request (spec Commit_Block_Spec.md §3.6).
+
+    Used by trap squash recovery to restore spec_map from the
+    architectural (commit) map instead of from a checkpoint.  This is
+    necessary because trap squashes occur after instructions have
+    committed; their register mappings are architectural state and
+    must be preserved.  A checkpoint restore would revert these
+    committed mappings.
+
+    Only ``rmap_arch_restore_tid`` is needed — the restore copies
+    arch_map[tid] → spec_map[tid] wholesale.
+    """
+
+    rmap_arch_restore_tid: int = 0  # ThreadIdWidth - Thread ID
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "rmap_arch_restore_tid": int(self.rmap_arch_restore_tid) & 0xF,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "RenameMapArchRestoreReq":
+        return cls(
+            rmap_arch_restore_tid=d.get("rmap_arch_restore_tid", 0),
+        )

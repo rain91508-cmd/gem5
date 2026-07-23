@@ -283,6 +283,7 @@ class O3ControlCL(Component):
                 bus.bc_rename_block = [False] * nt
                 bus.bc_rename_unblock = [False] * nt
                 bus.bc_rename_squash = [False] * nt
+                bus.bc_trap_squash = [False] * nt
                 bus.bc_rename_commit_seqnum = [0] * nt
                 bus.bc_rename_squash_seqnum = [0] * nt
                 bus.bc_rename_rob_squashing = [False] * nt
@@ -354,6 +355,9 @@ class O3ControlCL(Component):
                 # Rename-targeted signals
                 bus.bc_rename_squash[tid] = (
                     s.commit._next_bc_rename_squash[tid]
+                )
+                bus.bc_trap_squash[tid] = (
+                    s.commit._next_bc_trap_squash[tid]
                 )
                 bus.bc_rename_commit_seqnum[tid] = (
                     s.commit._next_bc_rename_commit_seqnum[tid]

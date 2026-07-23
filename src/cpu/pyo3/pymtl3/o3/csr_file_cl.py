@@ -92,11 +92,17 @@ class CSRFileCL(Component):
             # stale reads when a CSR write is queued but not yet committed
             # by @update_ff (e.g., MRET reading mepc right after csrw mepc's
             # WriteBack appended to the FIFO but before @update_ff drains it).
+            _fwd_val = None
             for i in range(len(s._pending_writes) - 1, -1, -1):
                 w_tid, w_csr, w_val = s._pending_writes[i]
                 if w_tid == tid and w_csr == csr_num:
-                    return w_val
-            return s._state_csr[tid].get(csr_num, 0)
+                    _fwd_val = w_val
+                    break
+            if _fwd_val is not None:
+                _result = _fwd_val
+            else:
+                _result = s._state_csr[tid].get(csr_num, 0)
+            return _result
 
         s.read = CalleeIfcCL(
             method=_read_method,

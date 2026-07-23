@@ -174,6 +174,14 @@ class BackwardCtrlBus:
     bc_rename_squash: List[bool] = field(
         default_factory=lambda: [False] * P.MaxThreads
     )
+    # Distinguishes a trap/fault squash from a branch-mispredict squash.
+    # When True, rename restores spec_map from arch_map (precise
+    # architectural state) instead of from a checkpoint, because
+    # instructions after the checkpoint may have committed and their
+    # mappings must be preserved.
+    bc_trap_squash: List[bool] = field(
+        default_factory=lambda: [False] * P.MaxThreads
+    )
     bc_rename_commit_seqnum: List[int] = field(
         default_factory=lambda: [0] * P.MaxThreads
     )
@@ -264,6 +272,7 @@ class BackwardCtrlBus:
             "bc_rename_block": list(self.bc_rename_block),
             "bc_rename_unblock": list(self.bc_rename_unblock),
             "bc_rename_squash": list(self.bc_rename_squash),
+            "bc_trap_squash": list(self.bc_trap_squash),
             "bc_rename_commit_seqnum": [
                 _u48(v) for v in self.bc_rename_commit_seqnum
             ],
@@ -316,6 +325,7 @@ class BackwardCtrlBus:
                 "bc_rename_unblock", [False] * P.MaxThreads
             ),
             bc_rename_squash=d.get("bc_rename_squash", [False] * P.MaxThreads),
+            bc_trap_squash=d.get("bc_trap_squash", [False] * P.MaxThreads),
             bc_rename_commit_seqnum=d.get(
                 "bc_rename_commit_seqnum", [0] * P.MaxThreads
             ),

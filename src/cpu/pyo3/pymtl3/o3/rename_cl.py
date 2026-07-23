@@ -73,6 +73,7 @@ from .interfaces.renamemap_checkpoint_ifc import (
     RenameMapCheckpointSaveResp,
     RenameMapCheckpointRestoreReq,
     RenameMapCheckpointRestoreResp,
+    RenameMapArchRestoreReq,
 )
 from .interfaces.rename_iew_ifc import RenameToIEWReq
 from .interfaces.types import PhysRegId, RegId, REG_CLASS_MISC
@@ -370,8 +371,12 @@ class RenameCL(Component):
         # (written by @update_once, consumed by @update_ff).
         # _pending_ckpt_meta_save: (slot, tid, seqnum) when save initiated.
         # _pending_ckpt_meta_inval: (tid, restored_seqnum) when restore initiated.
+        # _pending_ckpt_meta_inval_all: tid when trap-squash arch_map_restore
+        #   initiated (invalidates ALL checkpoints for this tid, matching
+        #   rename_map_cl's arch_map_restore behavior).
         s._pending_ckpt_meta_save = None
         s._pending_ckpt_meta_inval = None
+        s._pending_ckpt_meta_inval_all = None
 
         # ------------------------------------------------------------------
         # Next-state wires (s._next_* — written by @update_once,
@@ -436,6 +441,8 @@ class RenameCL(Component):
         s._pre_ckpt_save_resp = RenameMapCheckpointSaveResp()
         s._pre_ckpt_restore_req = RenameMapCheckpointRestoreReq()
         s._pre_ckpt_restore_resp = RenameMapCheckpointRestoreResp()
+        # Pre-allocated arch_map_restore request object (trap squash recovery).
+        s._pre_arch_restore_req = RenameMapArchRestoreReq()
 
         # ==================================================================
         # Layer 1: CalleeIfcCL methods
@@ -571,6 +578,15 @@ class RenameCL(Component):
             Type=RenameMapCheckpointRestoreResp
         )
         s.call_rename_map_ckpt_restore //= s.rename_map.checkpoint_restore
+
+        # rename_map_arch_restore -> rename_map.arch_map_restore
+        # Used by trap squash recovery (Spec Commit_Block_Spec.md §3.6):
+        # restores spec_map from arch_map (precise architectural state)
+        # instead of from a stale checkpoint.
+        s.call_rename_map_arch_restore = CallerIfcCL(
+            Type=RenameMapCheckpointRestoreResp
+        )
+        s.call_rename_map_arch_restore //= s.rename_map.arch_map_restore
 
         # ==================================================================
         # Queue operation helpers (insts and skidBuffer)
@@ -981,51 +997,94 @@ class RenameCL(Component):
                         # metadata mirror to avoid R26 direct sub-component
                         # calls (mirror is kept in sync via
                         # _pending_ckpt_meta_save/_inval in @update_ff).
-                        found_slot = -1
-                        best_seqnum = -1
-                        for slot in range(s._cfg_num_checkpoints):
-                            if (
-                                s._state_ckpt_meta_valid[slot]
-                                and s._state_ckpt_meta_tid[slot] == tid
-                                and s._state_ckpt_meta_seqnum[slot] <= squash_sq
-                            ):
-                                if s._state_ckpt_meta_seqnum[slot] > best_seqnum:
-                                    best_seqnum = s._state_ckpt_meta_seqnum[slot]
-                                    found_slot = slot
-
-                        if found_slot >= 0:
-                            # Call checkpoint_restore (RenameMap does its
-                            # own internal CAM lookup; we pre-compute the
-                            # ckpt_seqnum for Phase 2/3 classification).
-                            s._next_ckpt_seqnum[tid] = best_seqnum
+                        #
+                        # Trap squash (Spec Commit_Block_Spec.md §3.6):
+                        # when bc_trap_squash[tid] is True, restore spec_map
+                        # from arch_map (precise architectural state) instead
+                        # of from a checkpoint.  Trap squashes occur after
+                        # instructions have committed; their register mappings
+                        # are architectural state and must be preserved.
+                        # A checkpoint restore would revert these committed
+                        # mappings, causing the trap handler to see stale
+                        # register values (e.g., gp/x3 reverted to its
+                        # pre-commit value).
+                        if bc.bc_trap_squash[tid]:
+                            # Use squash_sq as the "ckpt_seqnum" for Phase 2/3
+                            # classification.  All instructions with seqnum >
+                            # squash_sq are squashed; survivors (seqnum <=
+                            # squash_sq) are the committed instructions whose
+                            # mappings are now in arch_map.
+                            s._next_ckpt_seqnum[tid] = squash_sq
                             s._next_restore_pending[tid] = True
-                            # Buffer metadata invalidation for local mirror
-                            # (younger checkpoints invalidated on restore).
-                            s._pending_ckpt_meta_inval = (tid, best_seqnum)
-                            if s.call_rename_map_ckpt_restore.rdy.method is None or s.call_rename_map_ckpt_restore.rdy():
-                                ckpt_req = s._pre_ckpt_restore_req
-                                ckpt_req.rmap_ckpt_restore_valid = True
-                                ckpt_req.rmap_ckpt_restore_id = found_slot
-                                ckpt_req.rmap_ckpt_restore_tid = tid
-                                ckpt_req.rmap_ckpt_restore_seqnum = squash_sq
-                                s.call_rename_map_ckpt_restore(ckpt_req)
+                            # Invalidate ALL ckpt metadata for this tid in
+                            # the local mirror (matches rename_map_cl's
+                            # arch_map_restore behavior).
+                            s._pending_ckpt_meta_inval_all = tid
+                            # Call arch_map_restore on RenameMap.
+                            # Guarded so standalone Rename tests
+                            # (unconnected CallerIfcCL) do not crash.
+                            if (s.call_rename_map_arch_restore.rdy.method is None
+                                    or s.call_rename_map_arch_restore.rdy()):
+                                arch_req = s._pre_arch_restore_req
+                                arch_req.rmap_arch_restore_tid = tid
+                                s.call_rename_map_arch_restore(arch_req)
                             # ADR 0005: Notify ROB to update its
                             # ckpt_seqnum/ckpt_slot_index metadata
-                            # (spec §1.5).  Guarded so standalone
-                            # Rename tests (unconnected CallerIfcCL)
-                            # do not crash.
+                            # (spec §1.5).  Use squash_sq as the restored
+                            # seqnum (no checkpoint slot for trap squash).
                             if (s.rob_ckpt_restore.rdy.method is not None
                                     and s.rob_ckpt_restore.rdy()):
                                 s.rob_ckpt_restore(ROBCkptRestoreReq(
-                                    tid=tid, seqnum=best_seqnum,
+                                    tid=tid, seqnum=squash_sq,
                                 ))
                         else:
-                            # CAM miss (architectural impossibility per
-                            # ADR 0005 interval-counter safety net, but
-                            # handle gracefully): no restore, Phase 2
-                            # replays all survivors (ckpt_seqnum=0).
-                            s._next_ckpt_seqnum[tid] = 0
-                            s._next_restore_pending[tid] = False
+                            # Branch mispredict squash: checkpoint CAM lookup
+                            # and restore (original ADR 0005 path).
+                            found_slot = -1
+                            best_seqnum = -1
+                            for slot in range(s._cfg_num_checkpoints):
+                                if (
+                                    s._state_ckpt_meta_valid[slot]
+                                    and s._state_ckpt_meta_tid[slot] == tid
+                                    and s._state_ckpt_meta_seqnum[slot] <= squash_sq
+                                ):
+                                    if s._state_ckpt_meta_seqnum[slot] > best_seqnum:
+                                        best_seqnum = s._state_ckpt_meta_seqnum[slot]
+                                        found_slot = slot
+
+                            if found_slot >= 0:
+                                # Call checkpoint_restore (RenameMap does its
+                                # own internal CAM lookup; we pre-compute the
+                                # ckpt_seqnum for Phase 2/3 classification).
+                                s._next_ckpt_seqnum[tid] = best_seqnum
+                                s._next_restore_pending[tid] = True
+                                # Buffer metadata invalidation for local mirror
+                                # (younger checkpoints invalidated on restore).
+                                s._pending_ckpt_meta_inval = (tid, best_seqnum)
+                                if s.call_rename_map_ckpt_restore.rdy.method is None or s.call_rename_map_ckpt_restore.rdy():
+                                    ckpt_req = s._pre_ckpt_restore_req
+                                    ckpt_req.rmap_ckpt_restore_valid = True
+                                    ckpt_req.rmap_ckpt_restore_id = found_slot
+                                    ckpt_req.rmap_ckpt_restore_tid = tid
+                                    ckpt_req.rmap_ckpt_restore_seqnum = squash_sq
+                                    s.call_rename_map_ckpt_restore(ckpt_req)
+                                # ADR 0005: Notify ROB to update its
+                                # ckpt_seqnum/ckpt_slot_index metadata
+                                # (spec §1.5).  Guarded so standalone
+                                # Rename tests (unconnected CallerIfcCL)
+                                # do not crash.
+                                if (s.rob_ckpt_restore.rdy.method is not None
+                                        and s.rob_ckpt_restore.rdy()):
+                                    s.rob_ckpt_restore(ROBCkptRestoreReq(
+                                        tid=tid, seqnum=best_seqnum,
+                                    ))
+                            else:
+                                # CAM miss (architectural impossibility per
+                                # ADR 0005 interval-counter safety net, but
+                                # handle gracefully): no restore, Phase 2
+                                # replays all survivors (ckpt_seqnum=0).
+                                s._next_ckpt_seqnum[tid] = 0
+                                s._next_restore_pending[tid] = False
 
                         # Reset walk-done flags for new squash (ADR 0005).
                         s._next_replay_walk_done[tid] = False
@@ -1293,6 +1352,7 @@ class RenameCL(Component):
                 collected = []
                 ckpt_trigger_offset = -1  # ADR 0005: checkpoint trigger
                 ckpt_trigger_seqnum = 0
+                ckpt_save_pending_stall = False  # ADR 0005 §3.9
                 for offset in range(s._cfg_max_width):
                     if offset >= max_insts:
                         break
@@ -1334,17 +1394,31 @@ class RenameCL(Component):
                         or interval_reached
                         or is_serialization
                     )
-                    if needs_ckpt and ckpt_trigger_offset < 0 and not s._state_ckpt_save_pending[tid]:
-                        # Only trigger once per cycle. Don't collect the
-                        # trigger instruction — it will be renamed next
-                        # cycle after the save completes.
-                        # Skip trigger if save just completed this cycle
-                        # (_state_ckpt_save_pending is True means save was
-                        # committed by @update_ff this cycle, so the trigger
-                        # instruction can now be collected normally).
+                    if needs_ckpt and ckpt_trigger_offset < 0:
+                        if s._state_ckpt_save_pending[tid]:
+                            # ADR 0005 §3.9: A checkpoint save is still in
+                            # progress from a previous cycle. We cannot
+                            # trigger a new checkpoint this cycle. Per spec,
+                            # this is a within-Running stall (status stays
+                            # Running, blockThisCycle asserted). Hold the
+                            # trigger instruction — it will be renamed next
+                            # cycle when ckpt_save_pending clears, getting its
+                            # own checkpoint. Without this stall, the trigger
+                            # would be renamed WITHOUT a checkpoint; on
+                            # mispredict, the CAM lookup would find a stale
+                            # checkpoint with wrong reg mappings.
+                            ckpt_save_pending_stall = True
+                            break
+                        # Only trigger once per cycle. Collect the trigger
+                        # instruction in the SAME cycle as the checkpoint_save
+                        # so the checkpoint captures the spec_map AFTER the
+                        # trigger's dest regs are renamed. @update_ff applies
+                        # bypass (step 3) BEFORE checkpoint_save (step 6), so
+                        # the checkpoint will have the updated mapping.
                         ckpt_trigger_offset = offset
                         ckpt_trigger_seqnum = inst.dr_inst_seqnum
-                        break
+                        # Fall through: collect the trigger instruction
+                        # for rename in the same cycle as checkpoint_save.
 
                     # SerializeBefore handling (Spec Section 3.6)
                     if (
@@ -1416,9 +1490,15 @@ class RenameCL(Component):
                         # Blocked would bypass that check (Blocked →
                         # Unblocking → Running) and miss the is_save_done
                         # 1-cycle pulse.
+                        # Also don't transition to Blocked for a
+                        # ckpt_save_pending stall (Spec §3.9: within-Running
+                        # stall). The stall clears next cycle when
+                        # ckpt_save_pending is committed False, and the
+                        # trigger instruction gets its own checkpoint.
                         if (
                             status in (RenameStatus.Running, RenameStatus.Idle)
                             and ckpt_trigger_offset < 0
+                            and not ckpt_save_pending_stall
                         ):
                             s._next_rename_status[tid] = RenameStatus.Blocked
                     continue
@@ -1841,6 +1921,7 @@ class RenameCL(Component):
                 s._state_ckpt_next_free_local = 0
                 s._pending_ckpt_meta_save = None
                 s._pending_ckpt_meta_inval = None
+                s._pending_ckpt_meta_inval_all = None
 
                 # Reset CallerIfcCL buffer
                 s._next_caller_rename_to_iew_valid = False
@@ -1987,6 +2068,19 @@ class RenameCL(Component):
                         ):
                             s._state_ckpt_meta_valid[m] = False
                     s._pending_ckpt_meta_inval = None
+
+                # Trap squash arch_map_restore: invalidate ALL checkpoints
+                # for this tid in the local mirror (matches rename_map_cl's
+                # arch_map_restore behavior which invalidates all ckpts).
+                if s._pending_ckpt_meta_inval_all is not None:
+                    inval_all_tid = s._pending_ckpt_meta_inval_all
+                    for m in range(s._cfg_num_checkpoints):
+                        if (
+                            s._state_ckpt_meta_valid[m]
+                            and s._state_ckpt_meta_tid[m] == inval_all_tid
+                        ):
+                            s._state_ckpt_meta_valid[m] = False
+                    s._pending_ckpt_meta_inval_all = None
 
         s.up_rename = up_rename
         s.up_rename_ff = up_rename_ff

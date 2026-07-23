@@ -320,6 +320,22 @@ class WriteBackCL(Component):
                 for d in range(bundle.dest_count):
                     if bundle.wbinfo.dest_phys_reg[d] == phys_reg_flat:
                         return (True, bundle.result_data[d].data)
+            # Also scan pending_completion_inserts (current-cycle M-phase
+            # inserts not yet committed to state_completion_buf by
+            # @update_ff). ADR 0033 §10 assumes consumer reads at N+1, but
+            # in this CL model broadcast_wakeup (M phase) + IQ select
+            # (U phase) + ReadOperand (U phase) can all happen in cycle N,
+            # so the consumer CAN read in the same cycle as the producer's
+            # completion. Without this scan, the bypass misses and the
+            # consumer reads stale PhysRegFile data.
+            for bundle in s.pending_completion_inserts:
+                if not bundle.valid:
+                    continue
+                if bundle.squashed:
+                    continue
+                for d in range(bundle.dest_count):
+                    if bundle.wbinfo.dest_phys_reg[d] == phys_reg_flat:
+                        return (True, bundle.result_data[d].data)
             return (False, 0)
 
         def _bypass_query_rdy():

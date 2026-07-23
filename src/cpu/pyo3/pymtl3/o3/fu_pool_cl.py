@@ -591,11 +591,16 @@ class FUPoolCL(Component):
                 )
 
             # --- CSR/System (Int cluster per IQ spec §2.1) ---
+            # csr_val is the OLD CSR value read by ReadOperand at Execute time
+            # (ReadOperand_Block_Spec §1.7, ADR 0011). It is NOT in operands_data
+            # (which holds only source-register values from PhysRegFile). Read
+            # it from the inst attribute set by ReadOperandBaseCL — same pattern
+            # as SYSTEM_PRIV's inst.mepc/inst.priv_mode above.
             elif category == 'CSR' or category.startswith('CSR_'):
                 _csr_src = od[0] if len(od) > 0 else 0
                 return CsrOperands(
                     src_val_0=_csr_src,
-                    csr_val=od[1] if len(od) > 1 else 0,
+                    csr_val=getattr(inst, 'csr_val', 0),
                 )
             elif category == 'SYSTEM_VSETVL':
                 return SystemVsetvlOperands(
@@ -615,10 +620,13 @@ class FUPoolCL(Component):
 
             # --- Branch cluster ---
             elif category == 'BRANCH':
+                _bpc = getattr(inst, 'pc', 0)
+                _bv0 = od[0] if len(od) > 0 else 0
+                _bv1 = od[1] if len(od) > 1 else 0
                 return BranchOperands(
-                    src_val_0=od[0] if len(od) > 0 else 0,
-                    src_val_1=od[1] if len(od) > 1 else 0,
-                    pc_val=getattr(inst, 'pc', 0),
+                    src_val_0=_bv0,
+                    src_val_1=_bv1,
+                    pc_val=_bpc,
                     npc_val=getattr(inst, 'npc', 0),
                     imm=getattr(inst, 'imm', 0),
                 )
@@ -927,16 +935,20 @@ class FUPoolCL(Component):
                         s.fu_real_complete(
                             bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
                         )
-                        # ADR 0033 §12 Speculative Wakeup: fire early-ack at
-                        # completion cycle (same gating as fu_real_complete).
-                        # For op_lat=1, fires at N+1 alongside real-complete.
-                        # Stricter timing (issue + op_lat - 1) deferred.
-                        s.fu_early_complete(
-                            bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
-                        )
                         # ADR 0033 §10 Primary path: fire sb_setReg for each
                         # dest reg at the same cycle as fu_real_complete (N).
                         # Gated on `not squashed` (suppressed for squashed).
+                        # NOTE: fu_early_complete is NOT fired here. Per ADR
+                        # 0033 §12, speculative early-ack must fire EARLIER
+                        # (issue + op_lat - lead) to hide wakeup latency.
+                        # Firing it at completion cycle (same cycle as
+                        # fu_real_complete) causes double-decrement because
+                        # acked_mask is only committed in @update_ff §3e
+                        # (runs AFTER this @update_once). Both methods read
+                        # acked_mask=0 and broadcast the full consumer_mask.
+                        # Speculative early-ack for fixed-latency FUs is owned
+                        # by the Q16 ic_squash path; LDA early-ack is owned
+                        # by LSQ's L1/L2 shift registers.
                         for d in range(bundle.dest_count):
                             s.sb_setReg(bundle.wbinfo.dest_phys_reg[d])
             # Float cluster
@@ -947,10 +959,6 @@ class FUPoolCL(Component):
                     s.fu_complete(bundle)
                     if not bundle.squashed and bundle.uop_type not in _mem_skip:
                         s.fu_real_complete(
-                            bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
-                        )
-                        # ADR 0033 §12: speculative early-ack (same gating).
-                        s.fu_early_complete(
                             bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
                         )
                         # ADR 0033 §10 Primary path: sb_setReg per dest
@@ -966,10 +974,6 @@ class FUPoolCL(Component):
                         s.fu_real_complete(
                             bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
                         )
-                        # ADR 0033 §12: speculative early-ack (same gating).
-                        s.fu_early_complete(
-                            bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
-                        )
                         # ADR 0033 §10 Primary path: sb_setReg per dest
                         for d in range(bundle.dest_count):
                             s.sb_setReg(bundle.wbinfo.dest_phys_reg[d])
@@ -981,10 +985,6 @@ class FUPoolCL(Component):
                     s.fu_complete(bundle)
                     if not bundle.squashed and bundle.uop_type not in _mem_skip:
                         s.fu_real_complete(
-                            bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
-                        )
-                        # ADR 0033 §12: speculative early-ack (same gating).
-                        s.fu_early_complete(
                             bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
                         )
                         # ADR 0033 §10 Primary path: sb_setReg per dest
@@ -1029,10 +1029,6 @@ class FUPoolCL(Component):
                         s.fu_complete(bundle)
                         if not bundle.squashed and bundle.uop_type != MemUopType.STD:
                             s.fu_real_complete(
-                                bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
-                            )
-                            # ADR 0033 §12: speculative early-ack (same gating).
-                            s.fu_early_complete(
                                 bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
                             )
                             # ADR 0033 §10 Primary path: sb_setReg per dest

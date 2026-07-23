@@ -295,7 +295,7 @@ class PerThreadFetchCL(Component):
         # treated as a valid const initializer.
         # cl_check: allow R_VAR
         s._state_status = FetchStatus.Idle
-        s._state_pc = 0
+        s._state_pc = s._cfg_initial_pc
         s._state_fetch_offset = 0
         s._state_fetch_buf = [0, 0]  # Double-buffered cache line data
         s._state_fetch_buf_pc = [0, 0]  # Aligned PC of each buffer
@@ -330,7 +330,7 @@ class PerThreadFetchCL(Component):
         # cl_check: allow R_VAR
         s._next_status = FetchStatus.Idle
         # cl_check: allow R_VAR
-        s._next_pc = 0
+        s._next_pc = s._cfg_initial_pc
         # cl_check: allow R_VAR
         s._next_fetch_offset = 0
         # cl_check: allow R_VAR
@@ -396,7 +396,7 @@ class PerThreadFetchCL(Component):
                 # Reset all registered state. R17: must exactly match the
                 # initial value declared in construct.
                 s._state_status = FetchStatus.Idle  # matches construct
-                s._state_pc = 0
+                s._state_pc = s._cfg_initial_pc
                 s._state_fetch_offset = 0
                 s._state_fetch_buf = [0, 0]
                 s._state_fetch_buf_pc = [0, 0]
@@ -424,7 +424,7 @@ class PerThreadFetchCL(Component):
 
                 # Reset next-state wires
                 s._next_status = FetchStatus.Idle  # matches construct
-                s._next_pc = 0
+                s._next_pc = s._cfg_initial_pc
                 s._next_fetch_offset = 0
                 s._next_fetch_buf = [0, 0]
                 s._next_fetch_buf_pc = [0, 0]
@@ -870,15 +870,19 @@ class PerThreadFetchCL(Component):
         if tick_req.pt_ftq_head_valid:
             # Lower-bound check: PC must be within FTQ entry range
             if s._next_pc < tick_req.pt_ftq_start_pc:
-                # PC is below FTQ range -- sync to FTQ head's start_pc.
-                # This happens when the per-thread fetch transitions from
-                # Idle (PC=0) to Running after a BAC resteer: the FTQ
-                # head has new entries at the resteer PC, but the per-thread
-                # fetch's PC hasn't been synced yet.  Issuing a BAC resteer
-                # would create an infinite loop (BAC resteers to new PC,
-                # per-thread fetch resteers back to stale PC).
-                # Instead, advance _next_pc to the FTQ head's start_pc.
-                s._next_pc = tick_req.pt_ftq_start_pc
+                # PC is below FTQ range -- the FTQ head doesn't cover the
+                # current PC.  This happens when a squash redirect sets the
+                # PC to a value that the FTQ doesn't cover (e.g., after a
+                # trap squash recovery, the FTQ has stale entries from a
+                # different bacPC).  Request a BAC resteer to the current
+                # PC so BAC regenerates the FTQ from the correct address.
+                # The stale FTQ head is popped and BAC is redirected.
+                s._pending_resp.pt_bac_resteer_req_valid = True
+                s._pending_resp.pt_bac_resteer_req_pc = s._next_pc
+                s._pending_resp.pt_ftq_pop_req = True
+                s._pending_resp.pt_ftq_clear_head_history = True
+                s._next_status = FetchStatus.FtqWait
+                return
             # Upper-bound check: PC has exceeded FTQ entry
             if s._next_pc >= tick_req.pt_ftq_end_pc:
                 s._pending_resp.pt_bac_resteer_req_valid = True
@@ -1762,7 +1766,7 @@ class PerThreadFetchCL(Component):
         Writes to _next_*; @update_ff commits to _*.
         """
         s._next_status = FetchStatus.Idle
-        s._next_pc = 0
+        s._next_pc = s._cfg_initial_pc
         s._next_fetch_offset = 0
         s._next_fetch_buf = [0, 0]
         s._next_fetch_buf_pc = [0, 0]

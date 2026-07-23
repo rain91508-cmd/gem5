@@ -172,6 +172,23 @@ class ReadOperandBaseCL(Component):
                     # Read privilege mode (MISCREG_PRV=1)
                     inst.priv_mode = s.csr_read(_tid, 1)
 
+            # CSR instructions (CSRRW/CSRRS/CSRRC + imm variants): read the
+            # OLD CSR value from CSRFile at Execute time so the FU pool's
+            # compute() can both write the new value (per rs1/zimm) and
+            # return the old value to rd (ReadOperand_Block_Spec §1.7, §3.1;
+            # ADR 0011; pyisa ADR 0002). Without this, inst.compute() receives
+            # csr_val=0 from the operands dataclass, so e.g. `csrr t5, mcause`
+            # returns 0 instead of the actual mcause — breaking the riscv-tests
+            # trap_vector mcause check (mcause != 8 falls through to the
+            # other_exception path which ORs TESTNUM with 1337).
+            # The CSR number is encoded in machInst bits[31:20].
+            if inst is not None and getattr(inst, 'category', '') == 'CSR':
+                if s.csr_read.method is not None:
+                    _tid = getattr(inst, 'tid', 0)
+                    raw_mach = int(inst.machInst._value) if hasattr(inst.machInst, '_value') else int(inst.machInst)
+                    _csr_num = (raw_mach >> 20) & 0xFFF
+                    inst.csr_val = s.csr_read(_tid, _csr_num)
+
             # Build WBInfo from Instruction object (D1)
             # R_FV04: no ListComp — use explicit loop with pre-allocated array.
             num_dest = inst.numDestRegs if inst else 0

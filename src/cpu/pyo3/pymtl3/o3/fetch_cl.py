@@ -1361,16 +1361,12 @@ class FetchCL(Component):
                 # fetch targets overrides the cleared state).
                 for tid in range(s._cfg_max_threads):
                     if s._pending_clear_ftq_head[tid]:
-                        old = s._state_ftq_head[tid]
-                        old_str = "None" if old is None else f"[{hex(old.start_pc)},{hex(old.end_pc)})"
                         s._state_ftq_head[tid] = None
                         s._pending_clear_ftq_head[tid] = False
 
                 # FTQ head entries (Fetch Block Spec Section 3.2)
                 for tid in range(s._cfg_max_threads):
                     if s._pending_ftq_head_valid[tid]:
-                        new = s._pending_ftq_head[tid]
-                        new_str = "None" if new is None else f"[{hex(new.start_pc)},{hex(new.end_pc)})"
                         s._state_ftq_head[tid] = s._pending_ftq_head[tid]
                         s._pending_ftq_head_valid[tid] = False
 

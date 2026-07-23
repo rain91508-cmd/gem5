@@ -70,6 +70,7 @@ from .interfaces.renamemap_checkpoint_ifc import (
     RenameMapCheckpointSaveResp,
     RenameMapCheckpointRestoreReq,
     RenameMapCheckpointRestoreResp,
+    RenameMapArchRestoreReq,
 )
 from .interfaces.rename_freelist_ifc import RenameFreeListReq, RenameFreeListResp
 from .interfaces.types import PhysRegId, RegId, REG_CLASS_MISC
@@ -412,6 +413,15 @@ class RenameMapCL(Component):
         # method (Spec Section 4.6 Phase 1).  None when CAM lookup
         # found no match (architectural impossibility per ADR 0005).
         s._pending_ckpt_restore = None
+
+        # arch_map_restore: None = idle, int = restore_tid.
+        # Used by trap squash recovery (Spec Section 3.6 trapSquash): copies
+        # arch_map[tid] → spec_map[tid] so that committed register mappings
+        # are preserved.  A checkpoint restore would revert mappings for
+        # instructions that committed after the checkpoint was taken, which
+        # is wrong for trap squashes where instructions up to the faulting
+        # instruction have committed.
+        s._pending_arch_restore = None
 
         # ------------------------------------------------------------------
         # Pre-allocated response objects (reused across CalleeIfcCL calls,
@@ -874,6 +884,44 @@ class RenameMapCL(Component):
         )
 
         # ------------------------------------------------------------------
+        # CalleeIfcCL -- arch_map_restore (Spec Section 3.6 trapSquash)
+        # Restores speculative map from architectural (commit) map.
+        # Used by trap squash recovery to preserve committed register
+        # mappings.  A checkpoint restore would revert mappings for
+        # instructions committed after the checkpoint, which is wrong
+        # for trap squashes.
+        # ------------------------------------------------------------------
+
+        def _arch_map_restore_method(req):
+            """Buffer arch_map restore request.
+
+            Spec reference: Commit_Block_Spec.md Section 3.6 (trapSquash),
+            RenameMap_Block_Spec.md Section 4.6 Phase 1.
+
+            For trap squashes, instructions up to the faulting instruction
+            have committed, so their register mappings are architectural
+            state.  Restoring from a checkpoint would revert these
+            committed mappings.  Instead, copy arch_map[tid] → spec_map[tid]
+            so the post-squash rename sees the precise architectural state.
+
+            rdy(): returns s._pending_arch_restore is None (can't
+            restore if already pending) AND no checkpoint restore is
+            pending (arch restore supersedes checkpoint restore for
+            trap squashes; they are mutually exclusive in practice
+            because commit drives only one path).
+            """
+            restore_tid = req.rmap_arch_restore_tid
+            s._pending_arch_restore = restore_tid
+
+        s.arch_map_restore = CalleeIfcCL(
+            method=_arch_map_restore_method,
+            rdy=lambda: (
+                s._pending_arch_restore is None
+                and s._pending_ckpt_restore is None
+            ),
+        )
+
+        # ------------------------------------------------------------------
         # CalleeIfcCL -- clear_bypass (Spec Section 3.8)
         # Clears the speculative rename-map write buffer (bypass entries)
         # when a squash walk is aborted.
@@ -956,12 +1004,46 @@ class RenameMapCL(Component):
                 s._pending_commit = None
                 s._pending_ckpt_save = None
                 s._pending_ckpt_restore = None
+                s._pending_arch_restore = None
             else:
-                # 1. Apply pending checkpoint restore (highest priority,
-                #    supersedes all, Spec Section 4.6 Phase 1 per ADR 0005).
-                #    The found_slot_id was determined by CAM lookup in the
-                #    CalleeIfcCL method.  Discards any in-flight bypass apply.
-                if s._pending_ckpt_restore is not None:
+                # 1a. Apply pending arch_map restore (trap squash recovery,
+                #     Spec Section 3.6 trapSquash).  Highest priority —
+                #     supersedes checkpoint restore and all bypass/setEntry.
+                #     Copies arch_map[tid] → spec_map[tid] so that
+                #     committed register mappings are preserved.
+                #     Discards any in-flight bypass apply.
+                if s._pending_arch_restore is not None:
+                    restore_tid = s._pending_arch_restore
+                    # Copy arch_map[restore_tid] → spec_map[restore_tid]
+                    for c in range(s._cfg_num_renameable_classes):
+                        for a in range(s._cfg_max_arch_regs):
+                            if a < s._cfg_num_arch_regs_per_class[c]:
+                                s._state_spec_map[restore_tid][c][a] = (
+                                    s._state_arch_map[restore_tid][c][a]
+                                )
+                    # Invalidate ALL checkpoints for this tid.  After a
+                    # trap squash, fetch is redirected to the trap vector;
+                    # any in-flight branch predictions (and their checkpoints)
+                    # are now stale.  Older checkpoints (seqnum < committed)
+                    # are also unsafe to restore from because their physical
+                    # registers may have been freed by commit.
+                    for m in range(s._cfg_num_checkpoints):
+                        if (
+                            s._state_ckpt_valid[m]
+                            and s._state_ckpt_tid[m] == restore_tid
+                        ):
+                            s._state_ckpt_valid[m] = False
+                    s._state_restore_done = True
+                    s._pending_arch_restore = None
+                    # Discard any pending bypass/setEntry (stale after restore)
+                    s._pending_bypass_apply = None
+                    s._pending_clear_bypass = False
+                    s._pending_set_apply = None
+                # 1b. Apply pending checkpoint restore (branch mispredict
+                #     recovery, Spec Section 4.6 Phase 1 per ADR 0005).
+                #     The found_slot_id was determined by CAM lookup in the
+                #     CalleeIfcCL method.  Discards any in-flight bypass apply.
+                elif s._pending_ckpt_restore is not None:
                     found_slot, restore_tid, restore_sq = (
                         s._pending_ckpt_restore
                     )

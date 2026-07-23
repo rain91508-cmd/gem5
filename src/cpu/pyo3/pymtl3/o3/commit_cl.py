@@ -259,6 +259,9 @@ class CommitCL(Component):
         s._next_bc_mispredict_inst = [None] * s._cfg_max_threads
         s._next_bc_squash_inst = [None] * s._cfg_max_threads
         s._next_bc_rename_squash = [False] * s._cfg_max_threads
+        # Distinguishes trap/fault squash from branch-mispredict squash.
+        # Read by o3_control_cl to forward bc_trap_squash on the BackwardCtrlBus.
+        s._next_bc_trap_squash = [False] * s._cfg_max_threads
         s._next_bc_rename_commit_seqnum = [0] * s._cfg_max_threads
         s._next_bc_rename_squash_seqnum = [0] * s._cfg_max_threads
         s._next_bc_rename_rob_squashing = [False] * s._cfg_max_threads
@@ -483,6 +486,7 @@ class CommitCL(Component):
                 s._next_bc_mispredict_inst[tid] = None
                 s._next_bc_squash_inst[tid] = None
                 s._next_bc_rename_squash[tid] = False
+                s._next_bc_trap_squash[tid] = False
                 s._next_bc_rename_commit_seqnum[tid] = 0
                 s._next_bc_rename_squash_seqnum[tid] = 0
                 s._next_bc_rename_rob_squashing[tid] = False
@@ -644,6 +648,12 @@ class CommitCL(Component):
                     s._next_fip_count[tid] = 0
                     s._next_bc_squash[tid] = True
                     s._next_bc_rename_squash[tid] = True
+                    # Mark this as a trap squash so rename restores spec_map
+                    # from arch_map (precise architectural state) instead of
+                    # from a stale checkpoint.  Instructions after the most
+                    # recent checkpoint may have committed, and their
+                    # register mappings must be preserved.
+                    s._next_bc_trap_squash[tid] = True
                     s._next_bc_iew_squash[tid] = True
                     s._next_bc_decode_squash[tid] = True
                     s._next_bc_rename_rob_squashing[tid] = True
@@ -1454,6 +1464,7 @@ class CommitCL(Component):
                 s._next_bc_mispredict_inst = [None] * s._cfg_max_threads
                 s._next_bc_squash_inst = [None] * s._cfg_max_threads
                 s._next_bc_rename_squash = [False] * s._cfg_max_threads
+                s._next_bc_trap_squash = [False] * s._cfg_max_threads
                 s._next_bc_rename_commit_seqnum = [0] * s._cfg_max_threads
                 s._next_bc_rename_squash_seqnum = [0] * s._cfg_max_threads
                 s._next_bc_rename_rob_squashing = [False] * s._cfg_max_threads
