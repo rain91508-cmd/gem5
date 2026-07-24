@@ -14,11 +14,12 @@ import os
 import sys
 import types
 
+import pymtl3
+
 # ---------------------------------------------------------------------------
 # Step 1: Import real pymtl3 FIRST
 # ---------------------------------------------------------------------------
 
-import pymtl3
 
 # ---------------------------------------------------------------------------
 # Step 2: Add local pymtl3/ directory to sys.path for o3.* imports
@@ -53,7 +54,10 @@ if "o3.interfaces" in sys.modules:
     _existing_path = getattr(_existing, "__path__", None)
     if _existing_path is None or _existing_path != [_o3_interfaces_path]:
         _existing.__path__ = [_o3_interfaces_path]
-    if not hasattr(_existing, "__package__") or _existing.__package__ != "o3.interfaces":
+    if (
+        not hasattr(_existing, "__package__")
+        or _existing.__package__ != "o3.interfaces"
+    ):
         _existing.__package__ = "o3.interfaces"
 else:
     _o3_interfaces = types.ModuleType("o3.interfaces")
@@ -62,24 +66,40 @@ else:
     sys.modules["o3.interfaces"] = _o3_interfaces
 
 import pytest
-
 from pymtl3 import DefaultPassGroup
-
 
 # ---------------------------------------------------------------------------
 # Prevent global state leakage between tests (Pitfall 5)
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture(autouse=True)
 def reset_pymtl3_test_state():
+    """Reset PyMTL3 global state between tests.
+
+    Uses PYMTL3_SEED env var for random seed control:
+    - PYMTL3_SEED=N: random.seed(N) for deterministic schedule
+    - PYMTL3_SEED not set: random.seed() for truly random schedule (default)
+    """
+    import os
+    import random
+
     from pymtl3.dsl.Component import Component
-    if hasattr(Component, 'reset_test_state'):
-        Component.reset_test_state()
+
+    if hasattr(Component, "reset_test_state"):
+        Component.reset_test_state()  # linecache + GC + random.seed(42)
+
+    seed = os.environ.get("PYMTL3_SEED")
+    if seed is not None and seed != "":
+        random.seed(int(seed))
+    else:
+        random.seed()  # reseed from system entropy (truly random)
 
 
 # ---------------------------------------------------------------------------
 # Factory functions
 # ---------------------------------------------------------------------------
+
 
 def make_o3_control(**kwargs):
     """Create an O3ControlCL DUT with real pymtl3 simulation setup.
@@ -120,7 +140,10 @@ def make_o3_control(**kwargs):
 # Mock receiver component and factory
 # ---------------------------------------------------------------------------
 
-from pymtl3 import Component, CalleeIfcCL
+from pymtl3 import (
+    CalleeIfcCL,
+    Component,
+)
 
 
 class MockCapture(Component):
@@ -162,6 +185,7 @@ class O3ControlWithMocks(Component):
 
     def construct(s, **kwargs):
         from o3.o3_control_cl import O3ControlCL
+
         s.dut = O3ControlCL(**kwargs)
 
         s.rename_to_iew_mock = MockCapture()

@@ -14,11 +14,12 @@ import os
 import sys
 import types
 
+import pymtl3
+
 # ---------------------------------------------------------------------------
 # Step 1: Import real pymtl3 FIRST
 # ---------------------------------------------------------------------------
 
-import pymtl3
 
 # ---------------------------------------------------------------------------
 # Step 2: Add local pymtl3/ directory to sys.path for o3.* imports
@@ -53,7 +54,10 @@ if "o3.interfaces" in sys.modules:
     _existing_path = getattr(_existing, "__path__", None)
     if _existing_path is None or _existing_path != [_o3_interfaces_path]:
         _existing.__path__ = [_o3_interfaces_path]
-    if not hasattr(_existing, "__package__") or _existing.__package__ != "o3.interfaces":
+    if (
+        not hasattr(_existing, "__package__")
+        or _existing.__package__ != "o3.interfaces"
+    ):
         _existing.__package__ = "o3.interfaces"
 else:
     _o3_interfaces = types.ModuleType("o3.interfaces")
@@ -62,24 +66,44 @@ else:
     sys.modules["o3.interfaces"] = _o3_interfaces
 
 import pytest
-
-from pymtl3 import DefaultPassGroup, Component, CalleeIfcCL
-
+from pymtl3 import (
+    CalleeIfcCL,
+    Component,
+    DefaultPassGroup,
+)
 
 # ---------------------------------------------------------------------------
 # Prevent global state leakage between tests (Pitfall 5)
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture(autouse=True)
 def reset_pymtl3_test_state():
+    """Reset PyMTL3 global state between tests.
+
+    Uses PYMTL3_SEED env var for random seed control:
+    - PYMTL3_SEED=N: random.seed(N) for deterministic schedule
+    - PYMTL3_SEED not set: random.seed() for truly random schedule (default)
+    """
+    import os
+    import random
+
     from pymtl3.dsl.Component import Component
-    if hasattr(Component, 'reset_test_state'):
-        Component.reset_test_state()
+
+    if hasattr(Component, "reset_test_state"):
+        Component.reset_test_state()  # linecache + GC + random.seed(42)
+
+    seed = os.environ.get("PYMTL3_SEED")
+    if seed is not None and seed != "":
+        random.seed(int(seed))
+    else:
+        random.seed()  # reseed from system entropy (truly random)
 
 
 # ---------------------------------------------------------------------------
 # Mock callee components for Commit's CallerIfcCL ports
 # ---------------------------------------------------------------------------
+
 
 class MockROB(Component):
     """Mock ROB callee that captures CommitToROBReq calls.
@@ -92,15 +116,17 @@ class MockROB(Component):
 
     def construct(s, max_threads=1):
         from o3.interfaces.commit_rob_ifc import (
-            ROBToCommitResp,
+            ROBClearCanCommitResp,
             ROBReadHeadResp,
             ROBRetireResp,
             ROBSquashResp,
-            ROBClearCanCommitResp,
+            ROBToCommitResp,
         )
 
-        s.captured_reqs = []       # Legacy CommitToROBReq captures (for test assertions)
-        s.next_resp = None         # Pre-canned ROBToCommitResp for rob_read_head
+        s.captured_reqs = (
+            []
+        )  # Legacy CommitToROBReq captures (for test assertions)
+        s.next_resp = None  # Pre-canned ROBToCommitResp for rob_read_head
         s._max_threads = max_threads
 
         # --- rob_read_head: read-only, always ready ---
@@ -112,13 +138,16 @@ class MockROB(Component):
                 resp_val = _make_default_resp()
             # Build a ROBReadHeadResp from the legacy ROBToCommitResp fields
             from o3.interfaces.commit_rob_ifc import ROBReadHeadResp
+
             return ROBReadHeadResp(
                 head_inst=resp_val.rob_head_inst,
                 head_valid=resp_val.rob_head_valid,
                 head_ready=resp_val.rob_head_ready,
                 head_valid_per_thread=list(resp_val.rob_head_valid_per_thread),
                 head_ready_per_thread=list(resp_val.rob_head_ready_per_thread),
-                free_entries_per_thread=list(resp_val.rob_free_entries_per_thread),
+                free_entries_per_thread=list(
+                    resp_val.rob_free_entries_per_thread
+                ),
                 is_empty_per_thread=list(resp_val.rob_is_empty_per_thread),
                 entries_changed=list(resp_val.rob_entries_changed),
                 youngest_seqnum=list(resp_val.rob_youngest_seqnum),
@@ -136,6 +165,7 @@ class MockROB(Component):
         def _rob_retire_method(req):
             """Capture retire request as a legacy CommitToROBReq for test assertions."""
             from o3.interfaces.commit_rob_ifc import CommitToROBReq
+
             creq = CommitToROBReq()
             creq.rob_retire_req = True
             creq.rob_retire_thread = req.tid
@@ -152,6 +182,7 @@ class MockROB(Component):
         def _rob_squash_method(req):
             """Capture squash request as a legacy CommitToROBReq for test assertions."""
             from o3.interfaces.commit_rob_ifc import CommitToROBReq
+
             creq = CommitToROBReq()
             creq.rob_squash_req = True
             creq.rob_squash_thread = req.tid
@@ -168,6 +199,7 @@ class MockROB(Component):
         def _rob_clear_can_commit_method(req):
             """Capture clear_can_commit request as a legacy CommitToROBReq for test assertions."""
             from o3.interfaces.commit_rob_ifc import CommitToROBReq
+
             creq = CommitToROBReq()
             creq.rob_clear_can_commit_req = True
             creq.rob_clear_can_commit_thread = req.tid
@@ -230,13 +262,12 @@ class MockRenameMap(Component):
         def _commit_set_req_method(req):
             s.captured_reqs.append(req)
             from o3.interfaces.commit_renamemap_ifc import CommitRenameMapResp
+
             resp = CommitRenameMapResp()
             resp.cmt_map_set_ack = True
             if s.next_old_phys_reg is not None:
                 for d in range(len(s.next_old_phys_reg)):
-                    resp.cmt_map_old_phys_reg[d] = (
-                        s.next_old_phys_reg[d]
-                    )
+                    resp.cmt_map_old_phys_reg[d] = s.next_old_phys_reg[d]
             return resp
 
         def _commit_set_req_rdy():
@@ -297,6 +328,7 @@ class MockCpuTrap(Component):
 # Test Harness: parent component containing Commit + mocks
 # ---------------------------------------------------------------------------
 
+
 class CommitTestHarness(Component):
     """Test harness that connects CommitCL to mock callees.
 
@@ -332,6 +364,7 @@ class CommitTestHarness(Component):
 # ---------------------------------------------------------------------------
 # Factory function
 # ---------------------------------------------------------------------------
+
 
 def make_commit(**kwargs):
     """Create a CommitTestHarness with real pymtl3 simulation setup.
@@ -384,9 +417,16 @@ def make_commit(**kwargs):
 # Request builder helpers
 # ---------------------------------------------------------------------------
 
-def make_iew_req(squash=False, tid=0, seqnum=0, next_pc=0,
-                 include_squash_inst=False, branch_taken=False,
-                 mispredict_inst=None):
+
+def make_iew_req(
+    squash=False,
+    tid=0,
+    seqnum=0,
+    next_pc=0,
+    include_squash_inst=False,
+    branch_taken=False,
+    mispredict_inst=None,
+):
     """Create an IEWToCommitReq for squash injection."""
     from o3.interfaces.iew_commit_ifc import IEWToCommitReq
 
@@ -401,10 +441,18 @@ def make_iew_req(squash=False, tid=0, seqnum=0, next_pc=0,
     return req
 
 
-def make_rob_resp(head_valid=False, head_ready=False, head_inst=None,
-                  squash_done=None, free_entries=None, is_empty=None,
-                  entries_changed=None, youngest_seqnum=None,
-                  tid=0, max_threads=1):
+def make_rob_resp(
+    head_valid=False,
+    head_ready=False,
+    head_inst=None,
+    squash_done=None,
+    free_entries=None,
+    is_empty=None,
+    entries_changed=None,
+    youngest_seqnum=None,
+    tid=0,
+    max_threads=1,
+):
     """Create a ROBToCommitResp for injection via rob_resp."""
     from o3.interfaces.commit_rob_ifc import ROBToCommitResp
 
@@ -424,27 +472,49 @@ def make_rob_resp(head_valid=False, head_ready=False, head_inst=None,
         resp.rob_head_inst = head_inst
     if squash_done is not None:
         for t in range(max_threads):
-            resp.rob_squash_done[t] = squash_done[t] if t < len(squash_done) else False
+            resp.rob_squash_done[t] = (
+                squash_done[t] if t < len(squash_done) else False
+            )
     if free_entries is not None:
         for t in range(max_threads):
-            resp.rob_free_entries_per_thread[t] = free_entries[t] if t < len(free_entries) else 0
+            resp.rob_free_entries_per_thread[t] = (
+                free_entries[t] if t < len(free_entries) else 0
+            )
     if is_empty is not None:
         for t in range(max_threads):
-            resp.rob_is_empty_per_thread[t] = is_empty[t] if t < len(is_empty) else False
+            resp.rob_is_empty_per_thread[t] = (
+                is_empty[t] if t < len(is_empty) else False
+            )
     if entries_changed is not None:
         for t in range(max_threads):
-            resp.rob_entries_changed[t] = entries_changed[t] if t < len(entries_changed) else False
+            resp.rob_entries_changed[t] = (
+                entries_changed[t] if t < len(entries_changed) else False
+            )
     if youngest_seqnum is not None:
         for t in range(max_threads):
-            resp.rob_youngest_seqnum[t] = youngest_seqnum[t] if t < len(youngest_seqnum) else 0
+            resp.rob_youngest_seqnum[t] = (
+                youngest_seqnum[t] if t < len(youngest_seqnum) else 0
+            )
     return resp
 
 
-def make_head_inst(seqnum=0, tid=0, pc=0, can_commit=True, executed=True,
-                   squashed=False, num_dests=0, flat_dest_reg=None,
-                   phys_dest_reg=None, allocated_new=None,
-                   is_store=False, fault=None, status=None,
-                   strictly_ordered=False, serialize_after=False):
+def make_head_inst(
+    seqnum=0,
+    tid=0,
+    pc=0,
+    can_commit=True,
+    executed=True,
+    squashed=False,
+    num_dests=0,
+    flat_dest_reg=None,
+    phys_dest_reg=None,
+    allocated_new=None,
+    is_store=False,
+    fault=None,
+    status=None,
+    strictly_ordered=False,
+    serialize_after=False,
+):
     """Create an ROBHeadInst for test setup.
 
     allocated_new: List[bool] indexed by dest slot d (M6 Option B,
@@ -457,7 +527,11 @@ def make_head_inst(seqnum=0, tid=0, pc=0, can_commit=True, executed=True,
     flags on ROBHeadInst (not is_store proxies). Set them directly.
     """
     from o3.interfaces.commit_rob_ifc import ROBHeadInst
-    from o3.interfaces.types import PhysRegId, RegId, FaultInfo
+    from o3.interfaces.types import (
+        FaultInfo,
+        PhysRegId,
+        RegId,
+    )
 
     if status is None:
         status = 2 if squashed else (1 if can_commit else 0)
@@ -510,23 +584,32 @@ def make_bc_in(iew_has_stores_to_wb=None, max_threads=1):
     bc = BackwardCtrlBus()
     if iew_has_stores_to_wb is not None:
         for t in range(max_threads):
-            bc.bc_iew_has_stores_to_wb[t] = iew_has_stores_to_wb[t] if t < len(iew_has_stores_to_wb) else False
+            bc.bc_iew_has_stores_to_wb[t] = (
+                iew_has_stores_to_wb[t]
+                if t < len(iew_has_stores_to_wb)
+                else False
+            )
     return bc
 
 
 def make_phys_reg(reg_class=0, index=0, flat_index=0):
     """Create a PhysRegId."""
     from o3.interfaces.types import PhysRegId
+
     return PhysRegId(reg_class=reg_class, index=index, flat_index=flat_index)
 
 
 def make_reg_id(reg_class=0, index=0):
     """Create a RegId."""
     from o3.interfaces.types import RegId
+
     return RegId(reg_class=reg_class, index=index)
 
 
 def make_fault(fault_valid=False, fault_code=0, fault_addr=0):
     """Create a FaultInfo."""
     from o3.interfaces.types import FaultInfo
-    return FaultInfo(fault_valid=fault_valid, fault_code=fault_code, fault_addr=fault_addr)
+
+    return FaultInfo(
+        fault_valid=fault_valid, fault_code=fault_code, fault_addr=fault_addr
+    )

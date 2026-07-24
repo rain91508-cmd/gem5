@@ -62,14 +62,23 @@ from pymtl3 import DefaultPassGroup
 def reset_pymtl3_test_state():
     """Reset PyMTL3 global state between tests.
 
-    Prevents global state leakage (linecache, random seed, greenlet refs)
-    from causing non-deterministic failures when tests run in a suite.
-    See Pitfall 5 in CL_TEST_DEBUG_PITFALLS.md.
+    Uses PYMTL3_SEED env var for random seed control:
+    - PYMTL3_SEED=N: random.seed(N) for deterministic schedule
+    - PYMTL3_SEED not set: random.seed() for truly random schedule (default)
     """
+    import os
+    import random
+
     from pymtl3.dsl.Component import Component
 
-    if hasattr(Component, 'reset_test_state'):
-        Component.reset_test_state()
+    if hasattr(Component, "reset_test_state"):
+        Component.reset_test_state()  # linecache + GC + random.seed(42)
+
+    seed = os.environ.get("PYMTL3_SEED")
+    if seed is not None and seed != "":
+        random.seed(int(seed))
+    else:
+        random.seed()  # reseed from system entropy (truly random)
 
 
 # ---------------------------------------------------------------------------
@@ -124,7 +133,9 @@ def make_add_instruction(rs1_val=100, rs2_val=200):
 
     # ADD x10, x10, x11
     # Encoding: funct7=0, rs2=11, rs1=10, funct3=0, rd=10, opcode=0x33
-    encoding = (0 << 25) | (11 << 20) | (10 << 15) | (0 << 12) | (10 << 7) | 0x33
+    encoding = (
+        (0 << 25) | (11 << 20) | (10 << 15) | (0 << 12) | (10 << 7) | 0x33
+    )
     decoder = Decoder()
     inst = decoder.decode_inst(encoding, 1)  # rv_type=1 for RV64
     return inst
@@ -143,7 +154,9 @@ def make_float_add_instruction(rd=10, rs1=8, rs2=9):
     from riscv.decoder import Decoder
 
     # FADD.S: funct7=0x00, rs2, rs1, rm=0, rd, opcode=0x53
-    encoding = (0x00 << 25) | (rs2 << 20) | (rs1 << 15) | (0 << 12) | (rd << 7) | 0x53
+    encoding = (
+        (0x00 << 25) | (rs2 << 20) | (rs1 << 15) | (0 << 12) | (rd << 7) | 0x53
+    )
     decoder = Decoder()
     inst = decoder.decode_inst(encoding, 1)
     return inst

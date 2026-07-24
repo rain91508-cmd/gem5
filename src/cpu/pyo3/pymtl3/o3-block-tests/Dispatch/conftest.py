@@ -1,6 +1,9 @@
 """Shared test infrastructure for DispatchCL tests (2026-07-09)."""
 
-import os, sys, types
+import os
+import sys
+import types
+
 import pymtl3
 
 _o3_dir = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -24,13 +27,30 @@ from pymtl3 import DefaultPassGroup
 
 @pytest.fixture(autouse=True)
 def reset_pymtl3_test_state():
+    """Reset PyMTL3 global state between tests.
+
+    Uses PYMTL3_SEED env var for random seed control:
+    - PYMTL3_SEED=N: random.seed(N) for deterministic schedule
+    - PYMTL3_SEED not set: random.seed() for truly random schedule (default)
+    """
+    import os
+    import random
+
     from pymtl3.dsl.Component import Component
-    if hasattr(Component, 'reset_test_state'):
-        Component.reset_test_state()
+
+    if hasattr(Component, "reset_test_state"):
+        Component.reset_test_state()  # linecache + GC + random.seed(42)
+
+    seed = os.environ.get("PYMTL3_SEED")
+    if seed is not None and seed != "":
+        random.seed(int(seed))
+    else:
+        random.seed()  # reseed from system entropy (truly random)
 
 
 def make_dispatch(**kwargs):
     from o3.dispatch_cl import DispatchCL
+
     defaults = {}
     defaults.update(kwargs)
     dut = DispatchCL(**defaults)
@@ -43,7 +63,7 @@ def make_dispatch(**kwargs):
     # Default returns local_idx=0 for each req in the batch.
     dut.iq_dispatch.method = lambda reqs: [0] * len(reqs)
     dut.iq_dispatch.rdy = lambda: True
-    dut.lsq_insert_load.method = lambda *a, **k: 0   # returns lq_idx
+    dut.lsq_insert_load.method = lambda *a, **k: 0  # returns lq_idx
     dut.lsq_insert_load.rdy = lambda: True
     dut.lsq_insert_store.method = lambda *a, **k: 0  # returns sq_idx
     dut.lsq_insert_store.rdy = lambda: True
@@ -58,6 +78,8 @@ def make_dispatch(**kwargs):
     dut.sb_set_producer.rdy = lambda: True
     dut.sb_get_producer.method = lambda flat_index: (True, 0)
     dut.sb_get_producer.rdy = lambda: True
-    dut.iq_set_dependency.method = lambda producer_global_id, consumer_global_id: None
+    dut.iq_set_dependency.method = (
+        lambda producer_global_id, consumer_global_id: None
+    )
     dut.iq_set_dependency.rdy = lambda: True
     return dut

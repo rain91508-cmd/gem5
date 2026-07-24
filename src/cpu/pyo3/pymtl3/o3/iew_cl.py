@@ -21,29 +21,41 @@ External ports (exported to O3_Execution):
   - lsq_execute_resp (external LSQ interface)
 """
 
-import os, sys
+import os
+import sys
+
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import (
-    CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
+    CalleeIfcCL,
+    CallerIfcCL,
+    Component,
+    M,
+    U,
+    update_ff,
+    update_once,
 )
-from .params import O3Params as P
-from .dispatch_cl import DispatchCL
-from .iq_cl import IQCL
-from .read_operand_int_cl import ReadOperandIntCL
-from .read_operand_float_cl import ReadOperandFloatCL
-from .read_operand_branch_cl import ReadOperandBranchCL
-from .read_operand_vector_cl import ReadOperandVectorCL
-from .read_operand_mem_cl import ReadOperandMemCL
-from .fu_pool_cl import FUPoolCL
-from .write_back_cl import WriteBackCL
-from .lsq_parent_cl import LSQParentCL
-from .scoreboard_cl import ScoreboardCL
+
 from .csr_file_cl import CSRFileCL
-from .interfaces.iew_commit_ifc import IEWToCommitReq, IEWCommitMispredictInst
+from .dispatch_cl import DispatchCL
+from .fu_pool_cl import FUPoolCL
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
+from .interfaces.iew_commit_ifc import (
+    IEWCommitMispredictInst,
+    IEWToCommitReq,
+)
+from .iq_cl import IQCL
+from .lsq_parent_cl import LSQParentCL
+from .params import O3Params as P
+from .read_operand_branch_cl import ReadOperandBranchCL
+from .read_operand_float_cl import ReadOperandFloatCL
+from .read_operand_int_cl import ReadOperandIntCL
+from .read_operand_mem_cl import ReadOperandMemCL
+from .read_operand_vector_cl import ReadOperandVectorCL
+from .scoreboard_cl import ScoreboardCL
+from .write_back_cl import WriteBackCL
 
 
 class IEWCL(Component):
@@ -61,7 +73,9 @@ class IEWCL(Component):
         # The handler is passed to WriteBack via G5 pattern (plain callable
         # config param, same as cfg_lsq_execute_store_data). IEW's up_control
         # @update_once reads this to build IEWToCommitReq and call iew_to_commit.
-        s.pending_mispredict = None  # (seqnum, tid, actual_target, branch_taken)
+        s.pending_mispredict = (
+            None  # (seqnum, tid, actual_target, branch_taken)
+        )
 
         # ADR 0028 (2026-07-13): pending_mem_violation buffers memory-ordering
         # violation info from LSQ. up_violation (@update_once) reads
@@ -75,7 +89,9 @@ class IEWCL(Component):
         def _wb_mispredict_handler(seqnum, tid, actual_target, branch_taken):
             s.pending_mispredict = (seqnum, tid, actual_target, branch_taken)
 
-        s.lsq = LSQParentCL(cfg_max_threads=cfg_max_threads)  # cl_check: allow=R30
+        s.lsq = LSQParentCL(
+            cfg_max_threads=cfg_max_threads
+        )  # cl_check: allow=R30
         s.dispatch = DispatchCL(  # cl_check: allow=R30
             cfg_max_threads=cfg_max_threads,
             cfg_dispatch_width=cfg_dispatch_width,
@@ -87,9 +103,14 @@ class IEWCL(Component):
         # Lost-wakeup fix: pass scoreboard reference to each cluster IQ for
         # insert-time readiness check. Use object.__setattr__ to avoid
         # PyMTL3 treating the scoreboard as a child of the IQ.
-        for _ciq in (s.iq.int_iq, s.iq.float_iq, s.iq.branch_iq,
-                      s.iq.vector_iq, s.iq.mem_iq):
-            object.__setattr__(_ciq, '_sb_ref', s.scoreboard)
+        for _ciq in (
+            s.iq.int_iq,
+            s.iq.float_iq,
+            s.iq.branch_iq,
+            s.iq.vector_iq,
+            s.iq.mem_iq,
+        ):
+            object.__setattr__(_ciq, "_sb_ref", s.scoreboard)
         # Pass IQ parent reference to dispatch so it can check per-cluster
         # IQ rdy() before adding an instruction to the batch. This prevents
         # the dispatch from popping instructions from the FIFO when the
@@ -97,7 +118,7 @@ class IEWCL(Component):
         # it would be in ROB but never reach IQ). Uses object.__setattr__
         # to bypass PyMTL3's Component child detection, mirroring the
         # _sb_ref pattern above.
-        object.__setattr__(s.dispatch, '_iq_parent_ref', s.iq)
+        object.__setattr__(s.dispatch, "_iq_parent_ref", s.iq)
         s.ro_int = ReadOperandIntCL()
         s.ro_float = ReadOperandFloatCL()
         s.ro_branch = ReadOperandBranchCL()
@@ -166,6 +187,7 @@ class IEWCL(Component):
 
         # --- ReadOperand → PhysRegFile: rf_read (G4 fixed: 5 ports) ---
         from .phys_reg_file_cl import PhysRegFileCL
+
         s.phys_reg_file = PhysRegFileCL()  # cl_check: allow=R30
         s.ro_int.rf_read //= s.phys_reg_file.read_reg_int
         s.ro_float.rf_read //= s.phys_reg_file.read_reg_float
@@ -194,7 +216,13 @@ class IEWCL(Component):
         # writeReg_<cls>_<w> CalleeIfcCL. Class name ordering matches
         # WriteBackCL._WRITE_PORTS_PER_CLASS and PhysRegFile construct.
         _wb_cls_names = [
-            "int", "float", "vec", "vecelem", "vecpred", "mat", "cc",
+            "int",
+            "float",
+            "vec",
+            "vecelem",
+            "vecpred",
+            "mat",
+            "cc",
         ]
         for _cls_idx, _cls_name in enumerate(_wb_cls_names):
             _has_attr = f"cfg_has_{_cls_name}"
@@ -203,7 +231,8 @@ class IEWCL(Component):
                 for _w in range(_n_ports):
                     _wb_port = s.write_back.rf_write[_cls_idx][_w]
                     _rf_port = getattr(
-                        s.phys_reg_file, f"writeReg_{_cls_name}_{_w}",
+                        s.phys_reg_file,
+                        f"writeReg_{_cls_name}_{_w}",
                     )
                     _wb_port //= _rf_port
 
@@ -242,7 +271,9 @@ class IEWCL(Component):
         # 5 ReadOperand clusters at Execute time. Registered write
         # (wb_csr_write) wired from WriteBack at commit time (internal —
         # was external CallerIfcCL before ADR 0011).
-        s.csr_file = CSRFileCL(cfg_max_threads=cfg_max_threads)  # cl_check: allow=R30
+        s.csr_file = CSRFileCL(
+            cfg_max_threads=cfg_max_threads
+        )  # cl_check: allow=R30
         s.write_back.wb_csr_write //= s.csr_file.write
         # ADR 0011: wire all 5 ReadOperand clusters' csr_read to csr_file.read.
         # Combinational read — CSR value returned same cycle as Execute.
@@ -318,12 +349,22 @@ class IEWCL(Component):
 
         # --- LSQP-1: VIPT speculative L1 ports ---
         s.lsq_dtlb_req = s.lsq.dtlb_req  # → external DTLB
-        s.lsq_dcache_va_probe_req = s.lsq.dcache_va_probe_req  # → external L1 D-Cache VA probe
-        s.lsq_dcache_va_probe_pa = s.lsq.dcache_va_probe_pa  # → external L1 D-Cache PA tag compare
+        s.lsq_dcache_va_probe_req = (
+            s.lsq.dcache_va_probe_req
+        )  # → external L1 D-Cache VA probe
+        s.lsq_dcache_va_probe_pa = (
+            s.lsq.dcache_va_probe_pa
+        )  # → external L1 D-Cache PA tag compare
         s.dtlb_resp = s.lsq.dtlb_resp  # ← from external DTLB
-        s.dcache_va_probe_resp = s.lsq.dcache_va_probe_resp  # ← from external L1 D-Cache
-        s.lsq_dcache_load_resp = s.lsq.dcache_load_resp  # ← from external D-Cache (load data)
-        s.lsq_dcache_store_resp = s.lsq.dcache_store_resp  # ← from external D-Cache (store ack)
+        s.dcache_va_probe_resp = (
+            s.lsq.dcache_va_probe_resp
+        )  # ← from external L1 D-Cache
+        s.lsq_dcache_load_resp = (
+            s.lsq.dcache_load_resp
+        )  # ← from external D-Cache (load data)
+        s.lsq_dcache_store_resp = (
+            s.lsq.dcache_store_resp
+        )  # ← from external D-Cache (store ack)
         s.lsq_dcache_load_pa_req = s.lsq.dcache_load_pa_req
         s.lsq_dcache_store_pa_req = s.lsq.dcache_store_pa_req
 
@@ -389,7 +430,8 @@ class IEWCL(Component):
         # backward control is mutually exclusive with normal dispatch.
         # cl_check: allow=R20
         s.backward_ctrl_in = CalleeIfcCL(
-            method=_backward_ctrl_in_method, rdy=_backward_ctrl_in_rdy,
+            method=_backward_ctrl_in_method,
+            rdy=_backward_ctrl_in_rdy,
         )
 
         # --- Exported CallerIfcCL ports (outputs to external blocks) ---
@@ -418,6 +460,7 @@ class IEWCL(Component):
         # Direct alias pattern: sub-block's CalleeIfcCL exposed at parent level.
         s.commit_stores = s.lsq.commit_stores
         s.commit_loads = s.lsq.commit_loads
+
         # ADR 0006: nonSpecInstReady is now a new CalleeIfcCL that fans out
         # to IQ clusters (scheduleNonSpec) + LSQ (nonSpecInstReady) in one
         # shot. Replaces the prior pattern of separate scheduleNonSpec +
@@ -436,12 +479,12 @@ class IEWCL(Component):
 
         def _non_spec_inst_ready_rdy():
             return (
-                s.iq.int_iq.scheduleNonSpec.rdy() and
-                s.iq.branch_iq.scheduleNonSpec.rdy() and
-                s.iq.float_iq.scheduleNonSpec.rdy() and
-                s.iq.vector_iq.scheduleNonSpec.rdy() and
-                s.iq.mem_iq.scheduleNonSpec.rdy() and
-                s.lsq.nonSpecInstReady.rdy()
+                s.iq.int_iq.scheduleNonSpec.rdy()
+                and s.iq.branch_iq.scheduleNonSpec.rdy()
+                and s.iq.float_iq.scheduleNonSpec.rdy()
+                and s.iq.vector_iq.scheduleNonSpec.rdy()
+                and s.iq.mem_iq.scheduleNonSpec.rdy()
+                and s.lsq.nonSpecInstReady.rdy()
             )
 
         s.nonSpecInstReady = CalleeIfcCL(
@@ -479,14 +522,21 @@ class IEWCL(Component):
                     # ic_squash, after FUPool.ic_squash has already run — these
                     # bypass FUPool's marking but their seqnums are <= IQ's max).
                     max_sn = 0
-                    for _ciq in (s.iq.int_iq, s.iq.float_iq,
-                                 s.iq.branch_iq, s.iq.vector_iq,
-                                 s.iq.mem_iq):
+                    for _ciq in (
+                        s.iq.int_iq,
+                        s.iq.float_iq,
+                        s.iq.branch_iq,
+                        s.iq.vector_iq,
+                        s.iq.mem_iq,
+                    ):
                         for _i in range(_ciq.cfg_iq_size):
                             _e = _ciq.state_entries[_i]
-                            if (_e["valid"] and _e["tid"] == tid
-                                    and _e["seqnum"] > seqnum
-                                    and _e["seqnum"] > max_sn):
+                            if (
+                                _e["valid"]
+                                and _e["tid"] == tid
+                                and _e["seqnum"] > seqnum
+                                and _e["seqnum"] > max_sn
+                            ):
                                 max_sn = _e["seqnum"]
                     s.ic_squash_wb(tid, seqnum, max_sn)
                     # ADR 0033 §12 Q16: FUPool force-early-complete on squash.
@@ -507,6 +557,15 @@ class IEWCL(Component):
             # ADR 0033 §12 Q16: fu_pool.ic_squash called by up_control.
             M(s.fu_pool.ic_squash) < U(up_control),
             M(s.fu_pool.ic_squash.rdy) < U(up_control),
+            # Cross-component constraint (Trap #3 pattern): up_control calls
+            # fu_pool.ic_squash which modifies state_complete_* and
+            # pending_fast_path_completes. FUPool.up_fire_completions reads
+            # both. The local M(ic_squash) < U(up_fire_completions) in FUPool
+            # may not enforce ordering when the caller (up_control) is in a
+            # different component. This U<U constraint ensures up_control
+            # runs before up_fire_completions, preventing sb_setReg from
+            # firing for squashed instructions (scoreboard corruption).
+            U(up_control) < U(s.fu_pool.up_fire_completions),
         )
 
         # ================================================================
@@ -591,9 +650,14 @@ class IEWCL(Component):
                 req.ic_next_pc[tid] = actual_target
                 req.ic_branch_taken[tid] = branch_taken
                 req.ic_include_squash_inst[tid] = False
-                req.ic_mispredict_inst = [_make_iew_commit_mispredict_inst(
-                    seqnum, tid, 0, 0,
-                )]
+                req.ic_mispredict_inst = [
+                    _make_iew_commit_mispredict_inst(
+                        seqnum,
+                        tid,
+                        0,
+                        0,
+                    )
+                ]
                 s.iew_to_commit(req)
                 s.pending_mispredict = None
 
@@ -740,7 +804,8 @@ class IEWCL(Component):
             )
 
         s.drain_complete = CalleeIfcCL(
-            method=_drain_complete_method, rdy=lambda: True,
+            method=_drain_complete_method,
+            rdy=lambda: True,
         )
 
         s.add_constraints(
@@ -789,10 +854,15 @@ class IEWCL(Component):
         def _dispatch_bc_method(bus):
             s.pending_dispatch_bc = bus
 
-        s.iq_bc_in = CalleeIfcCL(method=_iq_bc_method, rdy=lambda: s.pending_iq_bc is None)
-        s.lsq_bc_in = CalleeIfcCL(method=_lsq_bc_method, rdy=lambda: s.pending_lsq_bc is None)
+        s.iq_bc_in = CalleeIfcCL(
+            method=_iq_bc_method, rdy=lambda: s.pending_iq_bc is None
+        )
+        s.lsq_bc_in = CalleeIfcCL(
+            method=_lsq_bc_method, rdy=lambda: s.pending_lsq_bc is None
+        )
         s.dispatch_bc_in = CalleeIfcCL(
-            method=_dispatch_bc_method, rdy=lambda: s.pending_dispatch_bc is None,
+            method=_dispatch_bc_method,
+            rdy=lambda: s.pending_dispatch_bc is None,
         )
 
         # --- Wire sub-block bc_contribution outputs to IEWCL inputs ---
@@ -837,14 +907,20 @@ class IEWCL(Component):
                     if tid < len(s.pending_lsq_bc.bc_free_sq_entries):
                         free_sq[tid] = s.pending_lsq_bc.bc_free_sq_entries[tid]
                     if tid < len(s.pending_lsq_bc.bc_iew_has_stores_to_wb):
-                        has_stores[tid] = s.pending_lsq_bc.bc_iew_has_stores_to_wb[tid]
+                        has_stores[tid] = (
+                            s.pending_lsq_bc.bc_iew_has_stores_to_wb[tid]
+                        )
             # Dispatch contribution: bc_iew_block, bc_iew_unblock
             if s.pending_dispatch_bc is not None:
                 for tid in range(s.cfg_max_threads):
                     if tid < len(s.pending_dispatch_bc.bc_iew_block):
-                        iew_block[tid] = s.pending_dispatch_bc.bc_iew_block[tid]
+                        iew_block[tid] = s.pending_dispatch_bc.bc_iew_block[
+                            tid
+                        ]
                     if tid < len(s.pending_dispatch_bc.bc_iew_unblock):
-                        iew_unblock[tid] = s.pending_dispatch_bc.bc_iew_unblock[tid]
+                        iew_unblock[tid] = (
+                            s.pending_dispatch_bc.bc_iew_unblock[tid]
+                        )
             bus.bc_free_iq_entries = free_iq
             bus.bc_used_iq = used_iq
             bus.bc_free_lq_entries = free_lq
@@ -877,6 +953,7 @@ class IEWCL(Component):
         # because not all sub-components define line_trace.
         def _lt(comp):
             return getattr(comp, "line_trace", lambda: "")()
+
         return (
             f"IEW[D:{_lt(s.dispatch)} "
             f"IQ:{_lt(s.iq)} "

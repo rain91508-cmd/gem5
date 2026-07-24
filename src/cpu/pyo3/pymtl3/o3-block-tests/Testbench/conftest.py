@@ -57,11 +57,28 @@ from pymtl3 import DefaultPassGroup
 
 @pytest.fixture(autouse=True)
 def reset_pymtl3_test_state():
-    """Reset PyMTL3 global state between tests."""
+    """Reset PyMTL3 global state between tests.
+
+    Uses PYMTL3_SEED env var for random seed control:
+    - PYMTL3_SEED=N: random.seed(N) for deterministic schedule
+    - PYMTL3_SEED not set: random.seed() for truly random schedule (default)
+
+    The default (no PYMTL3_SEED) is random to expose missing M<U constraints.
+    Use PYMTL3_SEED=42 for deterministic runs (legacy behavior).
+    """
+    import os
+    import random
+
     from pymtl3.dsl.Component import Component
 
-    if hasattr(Component, 'reset_test_state'):
-        Component.reset_test_state()
+    if hasattr(Component, "reset_test_state"):
+        Component.reset_test_state()  # linecache + GC + random.seed(42)
+
+    seed = os.environ.get("PYMTL3_SEED")
+    if seed is not None and seed != "":
+        random.seed(int(seed))
+    else:
+        random.seed()  # reseed from system entropy (truly random)
 
 
 # ---------------------------------------------------------------------------
@@ -112,9 +129,9 @@ def make_testbench(**kwargs):
         tid = 0
         fc = fault_info.fault_code
         mstatus_csr = 0x300  # standard RISC-V mstatus
-        mepc_csr = 0x341     # standard RISC-V mepc
-        mcause_csr = 0x342   # standard RISC-V mcause
-        prv_key = 1          # MISCREG_PRV
+        mepc_csr = 0x341  # standard RISC-V mepc
+        mcause_csr = 0x342  # standard RISC-V mcause
+        prv_key = 1  # MISCREG_PRV
 
         if fc > 0:
             # Exception (ecall, ebreak, illegal instruction, etc.)
@@ -135,7 +152,7 @@ def make_testbench(**kwargs):
             mpie = (mstatus >> 7) & 0x1
             csr._state_csr[tid][prv_key] = mpp
             mstatus = (mstatus & ~(1 << 3)) | (mpie << 3)  # MIE = MPIE
-            mstatus |= (1 << 7)   # MPIE = 1
+            mstatus |= 1 << 7  # MPIE = 1
             mstatus &= ~(0x3 << 11)  # MPP = 0
             csr._state_csr[tid][mstatus_csr] = mstatus
 

@@ -1,5 +1,9 @@
 """Shared test infrastructure for TlbiControllerCL tests (ADR 0013)."""
-import os, sys, types
+
+import os
+import sys
+import types
+
 import pymtl3
 
 _o3_dir = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -23,13 +27,30 @@ from pymtl3 import DefaultPassGroup
 
 @pytest.fixture(autouse=True)
 def reset_pymtl3_test_state():
+    """Reset PyMTL3 global state between tests.
+
+    Uses PYMTL3_SEED env var for random seed control:
+    - PYMTL3_SEED=N: random.seed(N) for deterministic schedule
+    - PYMTL3_SEED not set: random.seed() for truly random schedule (default)
+    """
+    import os
+    import random
+
     from pymtl3.dsl.Component import Component
-    if hasattr(Component, 'reset_test_state'):
-        Component.reset_test_state()
+
+    if hasattr(Component, "reset_test_state"):
+        Component.reset_test_state()  # linecache + GC + random.seed(42)
+
+    seed = os.environ.get("PYMTL3_SEED")
+    if seed is not None and seed != "":
+        random.seed(int(seed))
+    else:
+        random.seed()  # reseed from system entropy (truly random)
 
 
 def make_tlbi_controller(**kwargs):
     from o3.tlbi_controller_cl import TlbiControllerCL
+
     defaults = {}
     defaults.update(kwargs)
     dut = TlbiControllerCL(**defaults)

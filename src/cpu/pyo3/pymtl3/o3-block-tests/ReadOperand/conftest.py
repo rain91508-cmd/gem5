@@ -33,9 +33,25 @@ from pymtl3 import DefaultPassGroup
 
 @pytest.fixture(autouse=True)
 def reset_pymtl3_test_state():
+    """Reset PyMTL3 global state between tests.
+
+    Uses PYMTL3_SEED env var for random seed control:
+    - PYMTL3_SEED=N: random.seed(N) for deterministic schedule
+    - PYMTL3_SEED not set: random.seed() for truly random schedule (default)
+    """
+    import os
+    import random
+
     from pymtl3.dsl.Component import Component
-    if hasattr(Component, 'reset_test_state'):
-        Component.reset_test_state()
+
+    if hasattr(Component, "reset_test_state"):
+        Component.reset_test_state()  # linecache + GC + random.seed(42)
+
+    seed = os.environ.get("PYMTL3_SEED")
+    if seed is not None and seed != "":
+        random.seed(int(seed))
+    else:
+        random.seed()  # reseed from system entropy (truly random)
 
 
 def make_read_operand(**kwargs):
@@ -68,15 +84,18 @@ def make_read_operand(**kwargs):
     dut.bypass_query.method = lambda phys_reg: (False, 0)
     # Capture rf_read calls for testing
     dut._rf_read_calls = []
+
     def _capturing_rf_read(phys_reg):
         dut._rf_read_calls.append(phys_reg)
         return 0x42  # return known value
+
     dut.rf_read.method = _capturing_rf_read
     return dut
 
 
 class MockPhysRegId:
     """Mock PhysRegId for testing rf_read invocations."""
+
     def __init__(self, flat_index=0, class_value=0, index=0):
         self.flat_index = flat_index
         self.class_value = class_value
@@ -90,11 +109,24 @@ class MockInstruction:
     numSrcRegs) and the new ReadOperandBaseCL interface (seqnum, op_class,
     numSrcRegs via attribute, phys_src_reg/phys_dest_reg arrays).
     """
-    def __init__(self, seqnum=1, op_class="IntAluOp", num_src_regs=2,
-                 num_dest_regs=1, tid=0,
-                 dest_phys_reg=None, flags=0, csr_num=0, csr_write_valid=False,
-                 predicate=True, fault=None, is_memref=False,
-                 phys_src_regs=None, phys_dest_regs=None):
+
+    def __init__(
+        self,
+        seqnum=1,
+        op_class="IntAluOp",
+        num_src_regs=2,
+        num_dest_regs=1,
+        tid=0,
+        dest_phys_reg=None,
+        flags=0,
+        csr_num=0,
+        csr_write_valid=False,
+        predicate=True,
+        fault=None,
+        is_memref=False,
+        phys_src_regs=None,
+        phys_dest_regs=None,
+    ):
         self.seqnum = seqnum
         self.seqNum = seqnum  # backward compat
         self.op_class = op_class
@@ -102,7 +134,9 @@ class MockInstruction:
         self.numSrcRegs = num_src_regs
         self.numDestRegs = num_dest_regs
         self.tid = tid
-        self._dest_phys_reg = dest_phys_reg if dest_phys_reg is not None else [0] * num_dest_regs
+        self._dest_phys_reg = (
+            dest_phys_reg if dest_phys_reg is not None else [0] * num_dest_regs
+        )
         self.flags = flags
         self.csr_num = csr_num
         self.csr_write_valid = csr_write_valid
@@ -110,13 +144,17 @@ class MockInstruction:
         self.fault = fault
         self._is_memref = is_memref
         # Physical register arrays (set by Rename at dispatch)
-        self.phys_src_reg = phys_src_regs if phys_src_regs is not None else [
-            MockPhysRegId(i) for i in range(num_src_regs)
-        ]
+        self.phys_src_reg = (
+            phys_src_regs
+            if phys_src_regs is not None
+            else [MockPhysRegId(i) for i in range(num_src_regs)]
+        )
         if phys_dest_regs is not None:
             self.phys_dest_reg = phys_dest_regs
         else:
-            self.phys_dest_reg = [MockPhysRegId(flat_index=v) for v in self._dest_phys_reg]
+            self.phys_dest_reg = [
+                MockPhysRegId(flat_index=v) for v in self._dest_phys_reg
+            ]
 
     def readPredicate(self):
         return self._predicate
@@ -132,4 +170,5 @@ def make_iq_issue_req(inst, fu_idx=0, squashed=False):
     The new ReadOperandBaseCL uses a single fromIQ(IQIssueReq) port.
     """
     from o3.interfaces.iq_issue_ifc import IQIssueReq
+
     return IQIssueReq(inst=inst, fu_idx=fu_idx, squashed=squashed)

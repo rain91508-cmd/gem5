@@ -51,13 +51,23 @@ from pymtl3 import DefaultPassGroup
 def reset_pymtl3_test_state():
     """Reset PyMTL3 global state between tests.
 
-    Prevents global state leakage (linecache, random seed, greenlet refs)
-    from causing non-deterministic failures when tests run in a suite.
+    Uses PYMTL3_SEED env var for random seed control:
+    - PYMTL3_SEED=N: random.seed(N) for deterministic schedule
+    - PYMTL3_SEED not set: random.seed() for truly random schedule (default)
     """
+    import os
+    import random
+
     from pymtl3.dsl.Component import Component
 
-    if hasattr(Component, 'reset_test_state'):
-        Component.reset_test_state()
+    if hasattr(Component, "reset_test_state"):
+        Component.reset_test_state()  # linecache + GC + random.seed(42)
+
+    seed = os.environ.get("PYMTL3_SEED")
+    if seed is not None and seed != "":
+        random.seed(int(seed))
+    else:
+        random.seed()  # reseed from system entropy (truly random)
 
 
 # ---------------------------------------------------------------------------

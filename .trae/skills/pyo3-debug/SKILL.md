@@ -243,6 +243,59 @@ NOT by setting `inst.pred_target` directly. The `_make_inst_dict` helper
 in `test_iew_cl.py` has a `pred_pc` param (added 2026-07-23) that does
 this. Same applies to `pc`/`inst_size` (use `ri_inst_pc`/`ri_inst_size`).
 
+### 13. Missing M<U constraints cause nondeterministic results
+
+`SimpleSchedulePass` uses `random.shuffle(Q)` to order unconstrained
+`@update_once` blocks. If a `CalleeIfcCL` method writes state that an
+`@update_once` block reads, a `M(callee) < U(update_once)` constraint
+is REQUIRED. Without it, the scheduler may order them differently each
+run, producing different results with the same PYTHONHASHSEED.
+
+`Component.reset_test_state()` sets `random.seed(42)`, making the
+schedule deterministic for pytest. But this only masks the bug - the
+constraint is still missing. Direct scripts without `reset_test_state()`
+are truly random (different every run).
+
+Symptom: test passes sometimes, fails sometimes, with the same
+PYTHONHASHSEED. Or: test passes with `random.seed(42)` but fails with
+`random.seed(0)`. Or: test passes when run through pytest but times out
+when run directly.
+
+Root cause: FUPool had NO `add_constraints` at all. The `ic_squash`
+CalleeIfcCL modifies `state_complete_*` bundles read by
+`up_fire_completions` (@update_once). Without `M<U`, `sb_setReg` can
+fire for squashed instructions, corrupting the scoreboard.
+
+Fix: `s.add_constraints(M(s.ic_squash) < U(up_fire_completions))`.
+Also audit ALL CalleeIfcCL -> @update_once data dependencies in ALL
+CL components. See ADR 0005 (split @update_once to break cycles).
+
+Testing: run block tests with `--seed` flag (default: random). If a
+test produces different results across 50 runs, it has a missing
+constraint. Use `--seed=N` to reproduce a specific failing seed.
+
+### 14. Constraint cycles: split @update_once, don't accept delays
+
+When adding M<U constraints creates a cycle (A < B < A), do NOT accept
+a 1-cycle delay or use @update_ff as a cycle breaker. Instead, SPLIT
+the @update_once block into phases with `U(phase1) < U(phase2)`.
+
+A cycle occurs when a single @update_once block both:
+1. Calls CalleeIfcCL-A (writes a pending buffer read by another
+   component's @update_once), AND
+2. Calls CalleeIfcCL-B (reads a pending buffer written by that same
+   component's @update_once)
+
+Example: ReadOperand.up_process calls fu_operand (FUPool) AND
+bypass_query (WriteBack). FUPool.up_fire_completions reads
+pending_fast_path_completes (written by fu_operand) and fires
+fu_complete (WriteBack). Adding M(fu_operand) < U(up_fire_completions)
+AND M(fu_complete) < M(bypass_query) creates:
+up_process < up_fire_completions < up_process = CYCLE.
+
+Fix: split ReadOperand.up_process into phase1 (fu_operand) and phase2
+(bypass_query), with U(phase1) < U(phase2). See ADR 0005.
+
 ## Debugging Workflow for pyo3 Failures
 
 ### A. Symptom → failing test

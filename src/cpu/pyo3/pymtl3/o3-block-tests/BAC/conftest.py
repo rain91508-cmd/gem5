@@ -39,36 +39,55 @@ _o3_interfaces.__package__ = "o3.interfaces"
 sys.modules["o3.interfaces"] = _o3_interfaces
 
 import pytest
-from pymtl3 import DefaultPassGroup
-
-from o3.bac_cl import BACCL, BACStatus, BranchType, SquashType
+from o3.bac_cl import (
+    BACCL,
+    BACStatus,
+    BranchType,
+    SquashType,
+)
 from o3.ftq_cl import FTQCL
 from o3.interfaces.bac_ctrl_ifc import BACBackwardCtrlBus
+from o3.interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from o3.interfaces.bpu_predict_ifc import BPUPredictReq
-from o3.interfaces.bpu_squash_ifc import BPUSquashReq, BPUSquashToReq
+from o3.interfaces.bpu_squash_ifc import (
+    BPUSquashReq,
+    BPUSquashToReq,
+)
 from o3.interfaces.bpu_update_ifc import BPUUpdateReq
 from o3.interfaces.fetch_bac_ifc import FetchToBACResteerReq
 from o3.interfaces.ftq_ctrl_ifc import FTQInsertReq
 from o3.interfaces.ftq_pop_head_ifc import PopHeadReq
 from o3.interfaces.ftq_read_head_ifc import ReadHeadReq
-from o3.interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from o3.interfaces.per_thread_fetch_ifc import PerThreadFetchTickReq
+from pymtl3 import DefaultPassGroup
 
 # ---------------------------------------------------------------------------
 # Inter-test state cleanup
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture(autouse=True)
 def reset_pymtl3_test_state():
     """Reset PyMTL3 global state between tests.
 
-    Prevents global state leakage (linecache, random seed, greenlet refs)
-    from causing non-deterministic failures when tests run in a suite.
-    See Pitfall 5 in CL_TEST_DEBUG_PITFALLS.md.
+    Uses PYMTL3_SEED env var for random seed control:
+    - PYMTL3_SEED=N: random.seed(N) for deterministic schedule
+    - PYMTL3_SEED not set: random.seed() for truly random schedule (default)
     """
+    import os
+    import random
+
     from pymtl3.dsl.Component import Component
-    if hasattr(Component, 'reset_test_state'):
-        Component.reset_test_state()
+
+    if hasattr(Component, "reset_test_state"):
+        Component.reset_test_state()  # linecache + GC + random.seed(42)
+
+    seed = os.environ.get("PYMTL3_SEED")
+    if seed is not None and seed != "":
+        random.seed(int(seed))
+    else:
+        random.seed()  # reseed from system entropy (truly random)
+
 
 # ---------------------------------------------------------------------------
 # Test helpers
@@ -133,12 +152,12 @@ def tick_ftq(ftq):
       - FTQ commits _next_* → _state_* (up_ftq), making changes visible
     """
     # Phase 1: @update_once — process pending ops, compute _next_*
-    ftq.up_ftq_sm()                 # FTQ processing — may call SM push_back
-    ftq.sm.up_process()             # SM processing — processes pending allocs
+    ftq.up_ftq_sm()  # FTQ processing — may call SM push_back
+    ftq.sm.up_process()  # SM processing — processes pending allocs
 
     # Phase 2: @update_ff — commit _next_* → _state_*
-    ftq.sm.up_storage_manager()     # SM commit
-    ftq.up_ftq()                    # FTQ commit
+    ftq.sm.up_storage_manager()  # SM commit
+    ftq.up_ftq()  # FTQ commit
 
 
 def make_resteer_req(**kwargs):

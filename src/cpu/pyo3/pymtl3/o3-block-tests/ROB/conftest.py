@@ -14,11 +14,12 @@ import os
 import sys
 import types
 
+import pymtl3
+
 # ---------------------------------------------------------------------------
 # Step 1: Import real pymtl3 FIRST
 # ---------------------------------------------------------------------------
 
-import pymtl3
 
 # ---------------------------------------------------------------------------
 # Step 2: Add local pymtl3/ directory to sys.path for o3.* imports
@@ -53,7 +54,10 @@ if "o3.interfaces" in sys.modules:
     _existing_path = getattr(_existing, "__path__", None)
     if _existing_path is None or _existing_path != [_o3_interfaces_path]:
         _existing.__path__ = [_o3_interfaces_path]
-    if not hasattr(_existing, "__package__") or _existing.__package__ != "o3.interfaces":
+    if (
+        not hasattr(_existing, "__package__")
+        or _existing.__package__ != "o3.interfaces"
+    ):
         _existing.__package__ = "o3.interfaces"
 else:
     _o3_interfaces = types.ModuleType("o3.interfaces")
@@ -62,24 +66,40 @@ else:
     sys.modules["o3.interfaces"] = _o3_interfaces
 
 import pytest
-
 from pymtl3 import DefaultPassGroup
-
 
 # ---------------------------------------------------------------------------
 # Prevent global state leakage between tests (Pitfall 5)
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture(autouse=True)
 def reset_pymtl3_test_state():
+    """Reset PyMTL3 global state between tests.
+
+    Uses PYMTL3_SEED env var for random seed control:
+    - PYMTL3_SEED=N: random.seed(N) for deterministic schedule
+    - PYMTL3_SEED not set: random.seed() for truly random schedule (default)
+    """
+    import os
+    import random
+
     from pymtl3.dsl.Component import Component
-    if hasattr(Component, 'reset_test_state'):
-        Component.reset_test_state()
+
+    if hasattr(Component, "reset_test_state"):
+        Component.reset_test_state()  # linecache + GC + random.seed(42)
+
+    seed = os.environ.get("PYMTL3_SEED")
+    if seed is not None and seed != "":
+        random.seed(int(seed))
+    else:
+        random.seed()  # reseed from system entropy (truly random)
 
 
 # ---------------------------------------------------------------------------
 # Factory functions
 # ---------------------------------------------------------------------------
+
 
 def make_rob(**kwargs):
     """Create a ROBCL DUT with real pymtl3 simulation setup.
@@ -121,9 +141,15 @@ def make_rob(**kwargs):
 # Helper: create insert request
 # ---------------------------------------------------------------------------
 
-def make_insert_req(valid_list, thread=0, inst_list=None,
-                    set_can_commit=None, set_executed=None,
-                    allocated_new=None):
+
+def make_insert_req(
+    valid_list,
+    thread=0,
+    inst_list=None,
+    set_can_commit=None,
+    set_executed=None,
+    allocated_new=None,
+):
     """Create a RenameROBInsertReq for insertion.
 
     Args:
@@ -162,9 +188,7 @@ def make_insert_req(valid_list, thread=0, inst_list=None,
     if allocated_new is not None:
         for i in range(min(len(allocated_new), N)):
             for d in range(P.MaxDestRegs):
-                req.rob_insert_allocated_new[i][d] = bool(
-                    allocated_new[i][d]
-                )
+                req.rob_insert_allocated_new[i][d] = bool(allocated_new[i][d])
     else:
         # Default: pull from inst dicts if present, else all False
         if inst_list is not None:
@@ -178,10 +202,19 @@ def make_insert_req(valid_list, thread=0, inst_list=None,
     return req
 
 
-def make_inst(seqnum, tid=0, pc=0, num_dests=0,
-              flat_dest_reg=None, phys_dest_reg=None, allocated_new=None,
-              is_store=False, serialize_after=False,
-              num_misc_dests=0, dest_misc_reg_idx=None):
+def make_inst(
+    seqnum,
+    tid=0,
+    pc=0,
+    num_dests=0,
+    flat_dest_reg=None,
+    phys_dest_reg=None,
+    allocated_new=None,
+    is_store=False,
+    serialize_after=False,
+    num_misc_dests=0,
+    dest_misc_reg_idx=None,
+):
     """Create an instruction dict for insertion into the ROB.
 
     Returns a dict with the fields needed by ROBEntry (spec Section 2.2).
@@ -192,7 +225,10 @@ def make_inst(seqnum, tid=0, pc=0, num_dests=0,
     symmetry and is consumed by tests that build ``make_insert_req`` with
     explicit ``allocated_new`` slots.
     """
-    from o3.interfaces.types import RegId, PhysRegId
+    from o3.interfaces.types import (
+        PhysRegId,
+        RegId,
+    )
     from o3.params import O3Params as P
 
     return {
@@ -200,8 +236,10 @@ def make_inst(seqnum, tid=0, pc=0, num_dests=0,
         "tid": tid,
         "pc": pc,
         "num_dests": num_dests,
-        "flat_dest_reg": flat_dest_reg or [RegId() for _ in range(P.MaxDestRegs)],
-        "phys_dest_reg": phys_dest_reg or [PhysRegId() for _ in range(P.MaxDestRegs)],
+        "flat_dest_reg": flat_dest_reg
+        or [RegId() for _ in range(P.MaxDestRegs)],
+        "phys_dest_reg": phys_dest_reg
+        or [PhysRegId() for _ in range(P.MaxDestRegs)],
         "allocated_new": allocated_new or [False] * P.MaxDestRegs,
         "is_store": is_store,
         "serialize_after": serialize_after,
@@ -214,10 +252,20 @@ def make_inst(seqnum, tid=0, pc=0, num_dests=0,
 # Helper: create commit request
 # ---------------------------------------------------------------------------
 
-def make_commit_req(read_head=False, retire=False, squash=False, find=False,
-                    thread=0, retire_count=0, squash_seqnum=0, find_seqnum=0,
-                    clear_can_commit=False, clear_seqnum=0,
-                    bc_thread_exiting=None):
+
+def make_commit_req(
+    read_head=False,
+    retire=False,
+    squash=False,
+    find=False,
+    thread=0,
+    retire_count=0,
+    squash_seqnum=0,
+    find_seqnum=0,
+    clear_can_commit=False,
+    clear_seqnum=0,
+    bc_thread_exiting=None,
+):
     """Create a CommitToROBReq.
 
     Args:
@@ -274,30 +322,41 @@ def make_commit_req(read_head=False, retire=False, squash=False, find=False,
 # New split request helpers (post rob_commit split)
 # ---------------------------------------------------------------------------
 
+
 def rob_read_head(rob, tid=0):
     """Read ROB head entry via rob_read_head CalleeIfcCL."""
     from o3.interfaces.commit_rob_ifc import ROBReadHeadReq
+
     return rob.rob_read_head(ROBReadHeadReq(tid=tid))
 
 
 def rob_retire(rob, tid=0, count=1):
     """Retire from ROB head via rob_retire CalleeIfcCL."""
     from o3.interfaces.commit_rob_ifc import ROBRetireReq
+
     return rob.rob_retire(ROBRetireReq(tid=tid, count=count))
 
 
 def rob_squash(rob, tid=0, seqnum=0, bc_thread_exiting=False):
     """Squash ROB via rob_squash CalleeIfcCL."""
     from o3.interfaces.commit_rob_ifc import ROBSquashReq
-    return rob.rob_squash(ROBSquashReq(
-        tid=tid, seqnum=seqnum, bc_thread_exiting=bc_thread_exiting,
-    ))
+
+    return rob.rob_squash(
+        ROBSquashReq(
+            tid=tid,
+            seqnum=seqnum,
+            bc_thread_exiting=bc_thread_exiting,
+        )
+    )
 
 
 def rob_clear_can_commit(rob, tid=0, seqnum=0):
     """Clear can_commit via rob_clear_can_commit CalleeIfcCL."""
     from o3.interfaces.commit_rob_ifc import ROBClearCanCommitReq
-    return rob.rob_clear_can_commit(ROBClearCanCommitReq(tid=tid, seqnum=seqnum))
+
+    return rob.rob_clear_can_commit(
+        ROBClearCanCommitReq(tid=tid, seqnum=seqnum)
+    )
 
 
 def rob_ckpt_save(rob, tid=0, seqnum=0):
@@ -308,6 +367,7 @@ def rob_ckpt_save(rob, tid=0, seqnum=0):
     will be inserted; pre-rename capture per ADR 0005 §8).
     """
     from o3.interfaces.commit_rob_ifc import ROBCkptSaveReq
+
     return rob.rob_ckpt_save(ROBCkptSaveReq(tid=tid, seqnum=seqnum))
 
 
@@ -319,6 +379,7 @@ def rob_ckpt_restore(rob, tid=0, seqnum=0):
     first entry with ``seqnum > seqnum`` (oldest surviving entry).
     """
     from o3.interfaces.commit_rob_ifc import ROBCkptRestoreReq
+
     return rob.rob_ckpt_restore(ROBCkptRestoreReq(tid=tid, seqnum=seqnum))
 
 
@@ -326,8 +387,14 @@ def rob_ckpt_restore(rob, tid=0, seqnum=0):
 # Helper: create WB update
 # ---------------------------------------------------------------------------
 
-def make_wb_update(valid_list, seqnum_list, set_completed=None,
-                    set_can_commit=None, fault_list=None):
+
+def make_wb_update(
+    valid_list,
+    seqnum_list,
+    set_completed=None,
+    set_can_commit=None,
+    fault_list=None,
+):
     """Create a WBToROBUpdate.
 
     Args:
@@ -337,8 +404,8 @@ def make_wb_update(valid_list, seqnum_list, set_completed=None,
         set_can_commit: list of bools to set can_commit
         fault_list: list of FaultInfo for each update
     """
-    from o3.interfaces.wb_rob_ifc import WBToROBUpdate
     from o3.interfaces.types import FaultInfo
+    from o3.interfaces.wb_rob_ifc import WBToROBUpdate
     from o3.params import O3Params as P
 
     N = P.MaxWidth
@@ -370,8 +437,10 @@ def make_wb_update(valid_list, seqnum_list, set_completed=None,
 # Helper: create squash walk request
 # ---------------------------------------------------------------------------
 
-def make_walk_req(req=False, thread=0, start_seqnum=0, cmt_fip_full=False,
-                  ckpt_seqnum=0):
+
+def make_walk_req(
+    req=False, thread=0, start_seqnum=0, cmt_fip_full=False, ckpt_seqnum=0
+):
     """Create a RenameROBSquashWalkReq.
 
     Args:
@@ -399,8 +468,10 @@ def make_walk_req(req=False, thread=0, start_seqnum=0, cmt_fip_full=False,
 # Helper: create an ROBHeadInst for test assertions
 # ---------------------------------------------------------------------------
 
-def make_rob_entry(seqnum, tid=0, pc=0, can_commit=False, executed=False,
-                   squashed=False):
+
+def make_rob_entry(
+    seqnum, tid=0, pc=0, can_commit=False, executed=False, squashed=False
+):
     """Create an ROBHeadInst for test comparison.
 
     Args:

@@ -1,6 +1,9 @@
 """Shared test infrastructure for IQCL component tests (2026-07-09 grilling)."""
 
-import os, sys, types
+import os
+import sys
+import types
+
 import pymtl3
 
 _o3_dir = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -24,14 +27,31 @@ from pymtl3 import DefaultPassGroup
 
 @pytest.fixture(autouse=True)
 def reset_pymtl3_test_state():
+    """Reset PyMTL3 global state between tests.
+
+    Uses PYMTL3_SEED env var for random seed control:
+    - PYMTL3_SEED=N: random.seed(N) for deterministic schedule
+    - PYMTL3_SEED not set: random.seed() for truly random schedule (default)
+    """
+    import os
+    import random
+
     from pymtl3.dsl.Component import Component
-    if hasattr(Component, 'reset_test_state'):
-        Component.reset_test_state()
+
+    if hasattr(Component, "reset_test_state"):
+        Component.reset_test_state()  # linecache + GC + random.seed(42)
+
+    seed = os.environ.get("PYMTL3_SEED")
+    if seed is not None and seed != "":
+        random.seed(int(seed))
+    else:
+        random.seed()  # reseed from system entropy (truly random)
 
 
 def make_int_iq(**kwargs):
     """Create a standalone IntIQCL with mocked outputs for unit testing."""
     from o3.int_iq_cl import IntIQCL
+
     defaults = {}
     defaults.update(kwargs)
     dut = IntIQCL(**defaults)
@@ -59,6 +79,7 @@ def make_mem_iq(**kwargs):
     Used by ADR 0033 tests (test_mem_iq_cl_adr0033.py).
     """
     from o3.mem_iq_cl import MemIQCL
+
     defaults = {}
     defaults.update(kwargs)
     dut = MemIQCL(**defaults)
@@ -85,6 +106,7 @@ def make_iq(**kwargs):
     without a downstream ReadOperand connection.
     """
     from o3.iq_cl import IQCL
+
     defaults = {}
     defaults.update(kwargs)
     dut = IQCL(**defaults)
@@ -93,8 +115,13 @@ def make_iq(**kwargs):
     dut.bc_contribution.method = lambda *a, **kw: None
     dut.sim_reset()
     # Mock all 5 cluster iq_issue CallerIfcCL outputs.
-    for name in ("iq_issue_int", "iq_issue_float", "iq_issue_branch",
-                 "iq_issue_vector", "iq_issue_mem"):
+    for name in (
+        "iq_issue_int",
+        "iq_issue_float",
+        "iq_issue_branch",
+        "iq_issue_vector",
+        "iq_issue_mem",
+    ):
         port = getattr(dut, name)
         port.method = lambda req: None
         port.rdy.method = lambda: True

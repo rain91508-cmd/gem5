@@ -1,21 +1,24 @@
-# PyO3 CL Model — Project Status
+# PyO3 CL Model - Project Status
 
-Last updated: 2026-07-23 22:49 (session: CSR test fixes — all 6 pre-existing failures resolved)
+Last updated: 2026-07-24 12:00 (session: rv64ui-p-andi FUPool constraint debugging)
 
 ## Current Focus
 
 All 6 pre-existing CSR-wiring IEW failures are FIXED. IEW tests: 111/111 PASS.
 The ecall exit-path hang and checkpoint save bug were resolved earlier.
 The remaining work is widening rv64ui-p-* coverage.
+rv64ui-p-andi debugging in progress: root cause identified (FUPool missing
+M<U constraint), partial fix applied, more constraints needed.
 
 ## Test Status
 
 | Test | Status | Notes |
 |------|--------|-------|
-| rv64ui-p-add | PASS | Individual run: PASS (PYTHONHASHSEED=1, 2026-07-23). Suite run: FAIL (state leakage across tests — known issue; see Note below). |
-| rv64ui-p-addi | PASS | Individual run: PASS. Suite run: PASS (lucky — no state leak in that slot). |
+| rv64ui-p-add | PASS | Individual run: PASS (PYTHONHASHSEED=1, 2026-07-23). Suite run: FAIL (state leakage across tests - known issue; see Note below). |
+| rv64ui-p-addi | PASS | Individual run: PASS. Suite run: PASS (lucky - no state leak in that slot). |
 | rv64ui-p-jal | PASS | Individual run: PASS. |
 | rv64ui-p-bne | PASS | (BPU target propagation fix) |
+| rv64ui-p-andi | FAIL (tohost=14/nondeterministic) | Root cause: FUPool has NO add_constraints. ic_squash modifies state_complete_* read by up_fire_completions without M<U ordering. Fix: added M(ic_squash)<U(up_fire_completions) (partial - more missing constraints remain). See Open Issues. |
 | test_riscv_tests_smoke_add | PASS | (2026-07-23 verified) |
 | test_double_beq_lifo_invalidation | PASS | Verified across PYTHONHASHSEED 0/1/42/1337/99999 |
 | test_jal_then_beq_uses_correct_checkpoint | PASS | Individual run: PASS. Suite run: FAIL (state leakage). |
@@ -26,25 +29,25 @@ Block-level unit tests (verified 2026-07-23 against HEAD):
 
 | Block | Tests | Notes |
 |-------|-------|-------|
-| FUPool | 29/29 PASS | Verified 2026-07-23 |
+| FUPool | 29/29 PASS | Verified 2026-07-23 (51/51 with ADR0033 squash tests) |
 | FTQ | 82/82 PASS | Verified 2026-07-23 |
 | Rename | 34/34 PASS | Verified 2026-07-23 |
 | Dispatch | 26/26 PASS | Verified 2026-07-23 |
 | IQ | 136/136 PASS | incl. adr0033; verified 2026-07-23 |
-| IEW | 111/111 PASS | All 6 CSR-wiring failures FIXED 2026-07-23. Root causes: (1) tests used op_class="IntAluOp" for CSR/SRET which dispatch marked as non-spec but never released via nonSpecInstReady(); (2) SRET tests set inst.priv_mode=0 but ReadOperand overwrites it from CSR file — fix: pre-set CSR PRV=0; (3) CSR file uses write-forwarding + FIFO rdy — tests had wrong expectations. |
+| IEW | 111/111 PASS | All 6 CSR-wiring failures FIXED 2026-07-23. Root causes: (1) tests used op_class="IntAluOp" for CSR/SRET which dispatch marked as non-spec but never released via nonSpecInstReady(); (2) SRET tests set inst.priv_mode=0 but ReadOperand overwrites it from CSR file - fix: pre-set CSR PRV=0; (3) CSR file uses write-forwarding + FIFO rdy - tests had wrong expectations. |
 | RenameMap | 27/27 PASS | Verified 2026-07-23 |
 | TestIntegrationCheckpointRestore | 5/5 PASS | (when run as group; 1 flaky failure from state leakage when run with other test classes) |
 
 Note: Tests must be run in SEPARATE Python processes (or via pytest with
-the reset_pymtl3_test_state fixture) — running multiple tests in one
+the reset_pymtl3_test_state fixture) - running multiple tests in one
 process causes state leakage and spurious failures.
 
 ## Recent Changes
 
-- **3273a617fc** — o3: fix FTQ/BAC squash timing + trap squash arch_map
+- **3273a617fc** - o3: fix FTQ/BAC squash timing + trap squash arch_map
   restore + CSR read forwarding (15 files, +434/-155)
   - BAC/FTQ: process bac_resteer directly in CalleeIfcCL; gate FTQ
-    pop/insert with _squash_or_reset_tids; move Squashing→Running to
+    pop/insert with _squash_or_reset_tids; move Squashing->Running to
     up_tick.
   - Fetch: use cfg_initial_pc; request BAC resteer for lower-bound PC.
   - Trap squash: add _next_bc_trap_squash flag; restore spec_map from
@@ -53,58 +56,140 @@ process causes state leakage and spurious failures.
   - FUPool: remove fu_early_complete at completion cycle (double-decrement).
   - WriteBack: scan pending_completion_inserts for same-cycle bypass.
 
-- **853b746bd1** — tools: add pyo3-debug skill
-- **25ef5744a0** — docs: add ADR update notices to 17 CL block specs
-- **6bacaea40d** — o3: propagate BPU predicted target + serialize
-  conditional branch issue
+- **Uncommitted** - FUPool: add M(ic_squash) < U(up_fire_completions) constraint.
+  Fixes the primary source of run-to-run nondeterminism (ic_squash modifying
+  state_complete_* bundles read by up_fire_completions without ordering).
+  Partial fix - more missing constraints remain (see Open Issues).
 
 ADR 0033 implementation (global IQ ID + per-entry consumer mask +
 counter-based wakeup; replaces legacy `wb_wake_destreg`):
 
-- **93d05a5597** — o3: ADR 0033 §12 Q16 LSQ squash force-ack + L1/L2
+- **93d05a5597** - o3: ADR 0033 §12 Q16 LSQ squash force-ack + L1/L2
   speculation infra
-- **dcc09e9214** — o3: ADR 0033 §12 speculative wakeup + force-ack on
-  squash (adds `fu_real_complete` FUPool→IQ wiring in iew_cl)
-- **00bab0816e** — update o3 dependency and wakeup (LSQ→IQ
-  `fu_real_complete_from_lsq` wiring; Layer 4d/4e — LSQ owns LDA
+- **dcc09e9214** - o3: ADR 0033 §12 speculative wakeup + force-ack on
+  squash (adds `fu_real_complete` FUPool->IQ wiring in iew_cl)
+- **00bab0816e** - update o3 dependency and wakeup (LSQ->IQ
+  `fu_real_complete_from_lsq` wiring; Layer 4d/4e - LSQ owns LDA
   completion, Q13 squashed path + 3 translation-fault sites)
 
 ## Open Issues / TODOs
 
-- **rv64ui-p-* coverage expansion** [MEDIUM]: Only 4 tests verified
-  (add/addi/bne/jal). The full parametrized suite of ~45 tests has not
-  been run individually. Blocked on test time (each ~3-5s) and state
-  leakage across tests when run as a parametrized suite.
-- **HW-friendly data structures (checklist compliance)** [DONE
-  2026-07-24]: All 3 scratch sites refactored.
-- **6 CSR-wiring IEW failures** [FIXED 2026-07-23]: All 6 tests now PASS.
-  Root causes: test infra (non-spec release, CSR priv_mode override,
-  write-forwarding expectations). No CL model code changes needed.
+- **rv64ui-p-andi scheduling nondeterminism** [HIGH, PARTIAL FIX]:
+  Root cause: FUPool had NO `add_constraints` at all. The `ic_squash`
+  CalleeIfcCL method modifies `state_complete_*` bundles (sets
+  `squashed=True`) and appends to `pending_fast_path_completes`, both
+  read by `up_fire_completions` (@update_once). Without `M<U`, the
+  `SimpleSchedulePass` (which uses `random.shuffle` for unconstrained
+  blocks) can order them differently each run, causing `sb_setReg` to
+  fire for squashed instructions -> corrupted scoreboard -> wrong results
+  or deadlocks.
+
+  **Fix applied:** `M(s.ic_squash) < U(up_fire_completions)` in FUPool.
+  This is correct but NOT sufficient - the test still fails with the
+  deterministic schedule (`random.seed(42)` set by `reset_test_state`).
+
+  **Remaining issues:**
+  1. The test fails with `tohost=14` (test_7) when run through pytest
+     (which uses `random.seed(42)` via conftest). With 200K cycles, the
+     test completes with wrong result. With 5K-50K cycles, it deadlocks
+     (long pipeline stall, not true deadlock).
+  2. The `andi` instruction itself produces the CORRECT result (0x700).
+     The failure is after a branch mispredict in the test_7 loop, which
+     corrupts some downstream state.
+  3. Attempted to add `M(fu_complete) < M(bypass_query)` in WriteBack,
+     but this creates a CYCLE: ReadOperand.up_process calls both
+     fu_operand (FUPool) and bypass_query (WriteBack). fu_complete is
+     fired by FUPool.up_fire_completions. So: up_process <
+     up_fire_completions (for fu_operand) AND up_fire_completions <
+     up_process (for fu_complete < bypass_query) = cycle. Reverted.
+  4. The bypass_query reads `state_completion_buf` (committed by
+     @update_ff), NOT `pending_completion_inserts`. So the M<M constraint
+     was unnecessary - the bypass already has 1-cycle delay by design.
+  5. **Debugging is extremely difficult**: ANY code change (even a print
+     statement) changes the @update_once block count/IDs, which changes
+     the `random.shuffle` ordering, which changes the behavior. Runtime
+     instrumentation is impossible without changing the bug.
+
+  **Next steps:**
+  - Systematically audit ALL CalleeIfcCL -> @update_once data
+    dependencies across ALL CL components (not just FUPool).
+  - Consider using `DAG_MAMBA` env var to dump the constraint DAG and
+    find all unconstrained pairs with data dependencies.
+  - Consider making the schedule deterministic by patching
+    SimpleSchedulePass to use a fixed iteration order instead of
+    `random.shuffle` (e.g., sorted by block name).
+
+- **rv64ui-p-* coverage expansion** [MEDIUM]: Only 5 tests verified individually. Blocked on rv64ui-p-andi scheduling fix.
+
+- **FENCE/No_OpClass spec violations** [LOW]: FENCE has `IsNonSpeculative=False`
+  (ISA definition missing the flag). FUPool spec says IQ should detect
+  `No_OpClass` and skip FU allocation, but current code routes to Int IQ.
+  These don't cause test failures (FENCE works through the Int IQ path)
+  but violate the spec. Fix when spec compliance is needed.
 
 ## Session Log
 
-- 2026-07-23 22:49: **Fixed all 6 CSR-wiring IEW failures (111/111 PASS).**
-  No CL model code changes — all fixes were in test_iew_cl.py.
+- 2026-07-24 12:00: **Debugged rv64ui-p-andi failure (tohost=14/test_7).**
+  Key findings:
+  1. The previous session's analysis ("FENCE deadlock") was WRONG. The
+     FENCE at 0x800003a4 commits correctly and the test reaches the PASS
+     path. The actual failure is at test_7 (before the FENCE), which
+     involves a loop with `bne` mispredict.
+  2. Root cause: FUPool had NO `add_constraints`. The `ic_squash`
+     CalleeIfcCL modifies `state_complete_*` bundles read by
+     `up_fire_completions` (@update_once). Without `M<U`, the
+     `SimpleSchedulePass` (`random.shuffle`) can order them differently,
+     causing `sb_setReg` to fire for squashed instructions -> corrupted
+     scoreboard -> wrong results or deadlocks.
+  3. The nondeterminism is run-to-run (same PYTHONHASHSEED, different
+     outcomes) because `SimpleSchedulePass` uses `random.shuffle(Q)` and
+     `Component.reset_test_state()` sets `random.seed(42)`. Without
+     `reset_test_state()` (e.g., direct scripts), the seed is system
+     entropy -> truly random.
+  4. Fix applied: `M(s.ic_squash) < U(up_fire_completions)` in FUPool.
+     This is correct but NOT sufficient - more missing constraints remain.
+  5. The `andi` instruction produces the CORRECT result (0x700). The
+     failure is caused by corrupted state after a branch mispredict.
+  6. Debugging is extremely difficult: any code change (even print
+     statements) changes the @update_once block count/IDs, which changes
+     the `random.shuffle` ordering, which changes the behavior.
+  7. FUPool unit tests: 51/51 PASS with the constraint added. No regressions.
 
-  **Group 1 (4 tests — CSR/SRET E2E pipeline):** Tests used op_class="IntAluOp"
+- 2026-07-24 05:30: **Analyzed rv64ui-p-andi failure (tohost=14, test_7).**
+  Gold trace diff: first divergence at instr #248 - CL skips FENCE@0x800003a4,
+  commits li gp,1@0x800003a8 instead. Traced through pipeline: bne@0x80000384
+  and FENCE@0x800003a4 are speculatively fetched, squashed by seq=1245
+  mispredict, re-fetched 3 times. bne eventually executes correctly (seq=1485,
+  branch_taken=True, target=0x800003a4). FENCE (seq=1561, No_OpClass) completes
+  in FUPool non-squashed but never reaches WB/Commit. Pipeline deadlocks:
+  Commit stuck at seq=1560, int_iq empty, branch_iq has 2 stuck entries.
+  Spec gap: No_OpClass instructions have no defined IEW pipeline path.
+  NOTE: This analysis was from a nondeterministic run (without
+  reset_test_state). The FENCE deadlock was a symptom of the scheduling
+  nondeterminism, NOT the root cause. See 2026-07-24 12:00 entry.
+
+- 2026-07-23 22:49: **Fixed all 6 CSR-wiring IEW failures (111/111 PASS).**
+  No CL model code changes - all fixes were in test_iew_cl.py.
+
+  **Group 1 (4 tests - CSR/SRET E2E pipeline):** Tests used op_class="IntAluOp"
   but dispatch re-decoded instructions and discovered IsNonSpeculative=True,
   causing IQ to block them forever (non-spec entries skipped unless squashed
   or released via nonSpecInstReady()). Fix: changed to op_class="IprAccessOp"
   + IsNonSpeculative=True + call nonSpecInstReady(seqnum) to release.
 
-  **Group 2 (2 SRET tests — fault_type=0):** Tests set inst.priv_mode=0 but
+  **Group 2 (2 SRET tests - fault_type=0):** Tests set inst.priv_mode=0 but
   ReadOperandBaseCL unconditionally overwrites inst.priv_mode with CSR value
   (MISCREG_PRV at key 1, default=3=M-mode). Fix: pre-set CSR priv_mode to 0
   via dut.csr_file._state_csr[0][1] = 0 before dispatching.
 
-  **Group 3 (2 CSR wiring tests — wrong expectations):** Tests expected
+  **Group 3 (2 CSR wiring tests - wrong expectations):** Tests expected
   (a) registered CSR write (value invisible before sim_tick) and (b) rdy=False
   while write pending. CSRFileCL implements write-forwarding in read() and
   FIFO-based rdy (len < 16). Fix: updated assertions to match actual behavior.
 
 - 2026-07-23 22:17: **Status audit against HEAD (66b8caacd0).** Verified all
   claims in status.md by running tests at PYTHONHASHSEED=1. Key findings:
-  1. **ecall hang is RESOLVED** — `smoke_add`, `rv64ui-p-add`, `addi`,
+  1. **ecall hang is RESOLVED** - `smoke_add`, `rv64ui-p-add`, `addi`,
      `bne`, `jal` all PASS individually. The ecall exit path now correctly
      traps, writes tohost, and triggers the magic-store halt detector.
      The previous "HANG" status was stale (recorded before the BAC resteer
@@ -119,7 +204,7 @@ counter-based wakeup; replaces legacy `wb_wake_destreg`):
   4. **State leakage across tests**: Running multiple test classes in one
      pytest process causes spurious failures (documented in conftest note).
      Individual runs are reliable.
-  5. **Updated status.md**: Corrected ecall hang → PASS, updated unit test
+  5. **Updated status.md**: Corrected ecall hang -> PASS, updated unit test
      counts to verified numbers, marked ecall issue as RESOLVED, added
      rv64ui-p coverage expansion as new TODO.
 
@@ -153,22 +238,22 @@ counter-based wakeup; replaces legacy `wb_wake_destreg`):
   mispredict tests (BEQ/BNE/JAL) set `inst.pred_target` directly on the
   pyisa Instruction object, but dispatch_cl.py L400 unconditionally
   OVERWRITES `real_inst.pred_target` from `inst_dict["ri_inst_pred_pc"]`
-  (defaulting to PC+4 when absent). This matches the spec — the predicted
-  target flows FTQ→fetch→decode→rename as `ri_inst_pred_pc`, and dispatch
+  (defaulting to PC+4 when absent). This matches the spec - the predicted
+  target flows FTQ->fetch->decode->rename as `ri_inst_pred_pc`, and dispatch
   is the sole writer of `inst.pred_target`. The BEQ/JAL tests passed by
   accident (their "wrong" prediction was "not taken" = PC+4 = the default);
   the BNE test failed because its "wrong" prediction was "taken to 0x1100"
-  — silently overwritten to 0x1004 (PC+4), so no mispredict was detected.
+  - silently overwritten to 0x1004 (PC+4), so no mispredict was detected.
   Fix: extended `_make_inst_dict` with a `pred_pc` param that sets
   `ri_inst_pred_pc` in the inst_dict (the real data-flow path); updated
   all 3 tests to pass `pred_pc=` instead of setting `inst.pred_target`.
   Verified: TestE2EPureMispredictToCommit 3/3 PASS; no regressions
   (FTQ 130/130, Dispatch 47/47, IQ 136/136, FUPool 51/51, ADR0033 IEW
   10/10). The 6 remaining IEW failures are CSR-wiring (separate category,
-  pre-existing, NOT FTQ-related) — left untouched per "do not fix
+  pre-existing, NOT FTQ-related) - left untouched per "do not fix
   unrelated pre-existing bugs in the same change" rule.
 - 2026-07-24: Fixed infinite BAC resteer loop in rv64ui-p-add. Root
-  cause: M<U cross-component timing — BAC generated stale FTQ entries
+  cause: M<U cross-component timing - BAC generated stale FTQ entries
   before bac_resteer was processed, and FTQ inserted them despite squash.
   Fix: process bac_resteer directly in CalleeIfcCL; gate FTQ pop/insert
   with squash checks. Also removed all debug prints from 15 CL model
@@ -178,31 +263,31 @@ counter-based wakeup; replaces legacy `wb_wake_destreg`):
   o3/*.py: only ONE iterated set (`dispatch_cl.py` `distinct_producers`)
   and it is ALREADY `sorted()` (fix landed in 12933a5c64). Other sites
   (`iq_cl.py` `cluster_to_req_indices`, `ftq_cl.py` `_squash_or_reset_
-  tids`/`_cleared_tids`) are membership-only or insertion-ordered →
+  tids`/`_cleared_tids`) are membership-only or insertion-ordered ->
   functionally hash-seed-safe. So the prior Open Issue's "set/dict
   iteration = flakiness root cause" was FALSE; removed it. While
   reproducing, found rv64ui-p-add/addi/jal + smoke_add now HANG in
   `o3_core_bare_metal_tb_cl.run_elf` at seed 1 (timeout-124, only
-  collection banner prints) — NOT hash-seed-caused; tracked as new
+  collection banner prints) - NOT hash-seed-caused; tracked as new
   HIGH open issue. CL model at HEAD == at 3273a617fc, so the prior
   "PASS @ seed 1" record is stale or env-dependent. Did NOT chase the
   hang (separate task). Then performed HW-friendly refactor (R24
-  checklist compliance) on the 3 scratch sites — see following entry.
+  checklist compliance) on the 3 scratch sites - see following entry.
 - 2026-07-24: HW-friendly refactor (CL_MODELING_CHECKLIST R24 + "Iteration
   order is intentional"). Removed Python `set`/`dict` from 2 of 3 scratch
-  sites: (1) `dispatch_cl.py` `distinct_producers` — set → ordered list +
+  sites: (1) `dispatch_cl.py` `distinct_producers` - set -> ordered list +
   small-CAM scan, dropped `sorted()` (sorter not RTL-convertible); tests
   check membership not order so behavior preserved. (2) `iq_cl.py`
-  `_dispatch_method` — dict → two parallel ordered lists + small-CAM
+  `_dispatch_method` - dict -> two parallel ordered lists + small-CAM
   scan; matches Python 3.7+ dict insertion order so behavior identical
-  incl. No_OpClass(-1)→int_iq routing. (3) `ftq_cl.py` squash/reset/clear
-  membership sets — bool-array refactor ATTEMPTED but REVERTED: broke 10
-  FTQ tests at the insert→head_valid setup assert (line 598), cause not
+  incl. No_OpClass(-1)->int_iq routing. (3) `ftq_cl.py` squash/reset/clear
+  membership sets - bool-array refactor ATTEMPTED but REVERTED: broke 10
+  FTQ tests at the insert->head_valid setup assert (line 598), cause not
   fully diagnosed (likely a scheduler read/write-DAG reordering from
   `arr[tid]` vs `set`); the ftq sets are membership-only and were never a
   hash-seed risk, so left as-is. Verification: Dispatch 47/47, IQ 136/136,
   FTQ 130/130 (after revert), IEW 104 pass + 7 PRE-EXISTING CSR-wiring
-  failures (confirmed identical with refactors stashed — not a regression).
+  failures (confirmed identical with refactors stashed - not a regression).
   Combined-dir collection errors (Dispatch+IQ `make_dispatch` conftest
   conflict) are pre-existing test-infra state leakage, unrelated.
 - 2026-07-23: Investigated Fetch FtqWait state transitions and FTQ head
@@ -215,14 +300,14 @@ counter-based wakeup; replaces legacy `wb_wake_destreg`):
 - 2026-07-24: Investigated reported `test_double_beq_lifo_invalidation`
   failure (claimed PRE-EXISTING deadlock in rename_map_cl.py LIFO
   invalidation for two consecutive squashes). VERIFICATION: the test
-  PASSES — individually (0.92s) and across PYTHONHASHSEED 0/1/42/1337/
+  PASSES - individually (0.92s) and across PYTHONHASHSEED 0/1/42/1337/
   99999 (not flaky). All 5 TestIntegrationCheckpointRestore tests pass
   (taken_beq, jal, double_beq, jal_then_beq, bne_not_taken). All 27
   rename_map unit tests pass incl. test_checkpoint_restore_invalidates_
   younger (single-restore LIFO invariant) and CAM-lookup tests. The
   LIFO invalidation loop (`ckpt_seqnum[m] > restored_seqnum`) landed in
   commit 70f092fd74 ("update o3 control spec & CL model for 2nd round
-  review"). No code change needed — the "failure" was a stale record.
+  review"). No code change needed - the "failure" was a stale record.
   Corrected status.md (this file) and pyo3-debug skill Known Trap #4 +
   Pre-existing Failures section to remove the false claim.
 - 2026-07-18: ADR 0033 grill resolved Q1–Q14 (squashed-instruction
@@ -231,8 +316,8 @@ counter-based wakeup; replaces legacy `wb_wake_destreg`):
   `fu_real_complete` interface to LSQ (lq_core_cl 4 LDA completion
   sites; lsq_parent_cl Q13 squashed path + 3 translation-fault sites),
   fu_pool_cl forwards cluster_id/iq_local_id, iq_cl added second
-  CalleeIfcCL, iew_cl wired LSQ→IQ. 11 new tests in
+  CalleeIfcCL, iew_cl wired LSQ->IQ. 11 new tests in
   test_lsq_parent_cl_adr0033.py. Layer 4e confirmed write_back_cl
   compliance (squashed path no wakeup; normal path sb_setReg +
   rf_write). All tests pass. (NOTE: status.md was not updated at
-  the time — backfilled in the 2026-07-24 audit.)
+  the time - backfilled in the 2026-07-24 audit.)

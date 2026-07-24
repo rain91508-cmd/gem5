@@ -14,11 +14,12 @@ import os
 import sys
 import types
 
+import pymtl3
+
 # ---------------------------------------------------------------------------
 # Step 1: Import real pymtl3 FIRST
 # ---------------------------------------------------------------------------
 
-import pymtl3
 
 # ---------------------------------------------------------------------------
 # Step 2: Add local pymtl3/ directory to sys.path for o3.* imports
@@ -53,7 +54,10 @@ if "o3.interfaces" in sys.modules:
     _existing_path = getattr(_existing, "__path__", None)
     if _existing_path is None or _existing_path != [_o3_interfaces_path]:
         _existing.__path__ = [_o3_interfaces_path]
-    if not hasattr(_existing, "__package__") or _existing.__package__ != "o3.interfaces":
+    if (
+        not hasattr(_existing, "__package__")
+        or _existing.__package__ != "o3.interfaces"
+    ):
         _existing.__package__ = "o3.interfaces"
 else:
     _o3_interfaces = types.ModuleType("o3.interfaces")
@@ -62,24 +66,40 @@ else:
     sys.modules["o3.interfaces"] = _o3_interfaces
 
 import pytest
-
 from pymtl3 import DefaultPassGroup
-
 
 # ---------------------------------------------------------------------------
 # Prevent global state leakage between tests (Pitfall 5)
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture(autouse=True)
 def reset_pymtl3_test_state():
+    """Reset PyMTL3 global state between tests.
+
+    Uses PYMTL3_SEED env var for random seed control:
+    - PYMTL3_SEED=N: random.seed(N) for deterministic schedule
+    - PYMTL3_SEED not set: random.seed() for truly random schedule (default)
+    """
+    import os
+    import random
+
     from pymtl3.dsl.Component import Component
-    if hasattr(Component, 'reset_test_state'):
-        Component.reset_test_state()
+
+    if hasattr(Component, "reset_test_state"):
+        Component.reset_test_state()  # linecache + GC + random.seed(42)
+
+    seed = os.environ.get("PYMTL3_SEED")
+    if seed is not None and seed != "":
+        random.seed(int(seed))
+    else:
+        random.seed()  # reseed from system entropy (truly random)
 
 
 # ---------------------------------------------------------------------------
 # Factory functions
 # ---------------------------------------------------------------------------
+
 
 def make_free_list(**kwargs):
     """Create a FreeListCL DUT with real pymtl3 simulation setup.
@@ -168,6 +188,7 @@ def make_rename(**kwargs):
 # Helper: create allocation request
 # ---------------------------------------------------------------------------
 
+
 def make_alloc_req(valid_list, class_list):
     """Create a RenameFreeListReq for allocation.
 
@@ -176,6 +197,7 @@ def make_alloc_req(valid_list, class_list):
         class_list: list of ints for each slot's register class
     """
     from o3.interfaces.rename_freelist_ifc import RenameFreeListReq
+
     N = 16  # MaxWidth * MaxDestRegs
     req = RenameFreeListReq()
     for i in range(min(len(valid_list), N)):
@@ -193,6 +215,7 @@ def make_free_req(valid_list, phys_reg_list):
     """
     from o3.interfaces.commit_freelist_ifc import CommitFreeListReq
     from o3.interfaces.types import PhysRegId
+
     N = 16
     req = CommitFreeListReq()
     for i in range(min(len(valid_list), N)):
@@ -204,6 +227,7 @@ def make_free_req(valid_list, phys_reg_list):
 def make_phys_reg(reg_class, index):
     """Create a PhysRegId with flat_index computed."""
     from o3.interfaces.types import PhysRegId
+
     # Compute flat_index based on default phys reg counts
     offsets = [0, 16, 32, 40, 48, 52, 54]
     flat = offsets[reg_class] + index if reg_class < 7 else index

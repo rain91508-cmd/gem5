@@ -740,7 +740,7 @@ def up_delay():
 # delay>=1: @update_once每周期推进管线
 #   U(up_delay) < M(peek/deq/enq) — 管线推进在所有方法之前
 
-# DelayPipeSendCL: 可配置延迟(send接口)  
+# DelayPipeSendCL: 可配置延迟(send接口)
 s.delay2 = DelayPipeSendCL(delay=3)
 s.delay2.enq //= s.recv                   # delay=0时: connect(enq, send) 纯组合
 # delay>=1: @update_once从管线尾转发到send
@@ -1041,6 +1041,8 @@ def test_comp(cmdline_opts):
 | 11 | `@update_ff` 多 phase 依赖 | 同一周期内 `@update_ff` 块之间不能读取 `<<=` 结果; 转为 `@update` 组合链 |
 | 12 | 信号索引数组 | `@update` 中不能用信号值索引数组; 用 MUX 树(≤16)或 SRAM(>16) |
 | 13 | 非2的幂次环形缓冲区 | `% N` 需要硬件除法器; 用2的幂次大小(位与操作)或比较器环绕 |
+| 14 | 缺少M<U约束导致随机结果 | CalleeIfcCL写state被@update_once读时,**必须**`M(callee)<U(update_once)` |
+| 15 | 约束环:拆分@update_once | 添加约束产生环(A<B<A)时,拆分为`U(phase1)<U(phase2)`,不要接受1周期延迟(见ADR 0005) |
 
 ### 错误详情
 
@@ -1059,7 +1061,58 @@ s.fl.out //= s.cl.in_
 # 正确 - 在@update_once中手动桥接
 ```
 
+**缺少M<U约束 (错误14)**:
+`SimpleSchedulePass` 使用 `random.shuffle(Q)` 对无约束的 `@update_once` 块随机排序。
+如果 `CalleeIfcCL` 方法写入了 `@update_once` 块读取的 state，**必须**添加 `M(callee) < U(update_once)` 约束。
+
+```python
+# 错误 - CalleeIfcCL写pending_buf，up_process读它，但无约束
+def _callee_method(msg):
+    s.pending_buf = msg  # CalleeIfcCL写入
+s.callee = CalleeIfcCL(method=_callee_method)
+
+@update_once
+def up_process():
+    if s.pending_buf is not None:  # @update_once读取
+        process(s.pending_buf)
+    s.pending_buf = None  # 清除
+
+# 正确 - 添加M<U约束
+s.add_constraints(M(s.callee) < U(up_process))
+```
+
+症状: 相同 PYTHONHASHSEED 下测试时好时坏。`Component.reset_test_state()` 设置 `random.seed(42)` 使pytest确定性运行，但掩盖了bug。直接脚本(无reset_test_state)每次结果不同。
+
+测试方法: 运行测试时不设固定seed(或用`--seed`参数控制)，运行50次。如果结果不一致，说明缺少约束。
+
+**约束环:拆分@update_once (错误15)**:
+添加 `M<U` 约束可能产生环(A<B<A)。当单个 `@update_once` 块同时调用两个 `CalleeIfcCL`：一个写入组件X的pending buffer，另一个读取组件X的另一个pending buffer（由X的@update_once填充）。
+
+```python
+# 错误 - up_process同时调用fu_operand和bypass_query，产生约束环
+@update_once
+def up_process():
+    s.fu_operand(req)        # 写FUPool.pending_fast_path_completes
+    val = s.bypass_query(pr) # 读WriteBack.state_completion_buf
+    # 需要: M(fu_operand) < U(FUPool.up_fire_completions) < M(bypass_query) < U(up_process) = 环
+
+# 正确 - 拆分为两个phase
+@update_once
+def up_process_phase1():
+    s.fu_operand(req)  # 只调用"写"方向的CalleeIfcCL
+
+@update_once
+def up_process_phase2():
+    val = s.bypass_query(pr)  # 只调用"读"方向的CalleeIfcCL
+
+s.add_constraints(U(up_process_phase1) < U(up_process_phase2))
+# FUPool.up_fire_completions自然排在phase1和phase2之间(通过M<U传递)
+```
+
+不要用"接受1周期延迟"来绕过环——pending buffer有list-clear语义(`= []`)时，reader先执行会丢失entries。见ADR 0005。
+
 ---
+
 ## 测试pitfalls
 
 参考本skill目录下的CL_TEST_DEBUG_PITFALLS.md文件

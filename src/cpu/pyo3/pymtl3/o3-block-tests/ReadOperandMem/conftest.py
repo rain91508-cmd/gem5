@@ -5,7 +5,10 @@ Tests the STA/STD/LDA routing override (ADR 0027):
   - STA/LDA → FUPool fu_operand
 """
 
-import os, sys, types
+import os
+import sys
+import types
+
 import pymtl3
 
 _o3_dir = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -29,9 +32,25 @@ from pymtl3 import DefaultPassGroup
 
 @pytest.fixture(autouse=True)
 def reset_pymtl3_test_state():
+    """Reset PyMTL3 global state between tests.
+
+    Uses PYMTL3_SEED env var for random seed control:
+    - PYMTL3_SEED=N: random.seed(N) for deterministic schedule
+    - PYMTL3_SEED not set: random.seed() for truly random schedule (default)
+    """
+    import os
+    import random
+
     from pymtl3.dsl.Component import Component
-    if hasattr(Component, 'reset_test_state'):
-        Component.reset_test_state()
+
+    if hasattr(Component, "reset_test_state"):
+        Component.reset_test_state()  # linecache + GC + random.seed(42)
+
+    seed = os.environ.get("PYMTL3_SEED")
+    if seed is not None and seed != "":
+        random.seed(int(seed))
+    else:
+        random.seed()  # reseed from system entropy (truly random)
 
 
 def make_read_operand_mem(**kwargs):
@@ -43,13 +62,16 @@ def make_read_operand_mem(**kwargs):
 
     # Default G5 callable: capture LSQ calls
     lsq_calls = []
+
     def _default_lsq_execute_store_data(sq_idx, data, tid, inst_list_idx=0):
-        lsq_calls.append({
-            "sq_idx": sq_idx,
-            "data": data,
-            "tid": tid,
-            "inst_list_idx": inst_list_idx,
-        })
+        lsq_calls.append(
+            {
+                "sq_idx": sq_idx,
+                "data": data,
+                "tid": tid,
+                "inst_list_idx": inst_list_idx,
+            }
+        )
 
     defaults = {
         "cfg_lsq_execute_store_data": _default_lsq_execute_store_data,
