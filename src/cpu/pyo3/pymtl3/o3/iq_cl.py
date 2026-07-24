@@ -20,22 +20,30 @@ ADR 0033 changes (supersedes ADR 0028):
   Int=0, Mem=24, Branch=36, Float=44, Vector=56
 """
 
-import os, sys
+import os
+import sys
+
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import (
-    CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
+    CalleeIfcCL,
+    CallerIfcCL,
+    Component,
+    M,
+    U,
+    update_ff,
+    update_once,
 )
-from .int_iq_cl import IntIQCL
-from .float_iq_cl import FloatIQCL
+
 from .branch_iq_cl import BranchIQCL
-from .vector_iq_cl import VectorIQCL
+from .float_iq_cl import FloatIQCL
+from .int_iq_cl import IntIQCL
+from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
 from .mem_iq_cl import MemIQCL
 from .params import O3Params as P
-from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
-
+from .vector_iq_cl import VectorIQCL
 
 # ADR 0033 §1: cluster bases are sourced from O3Params.Cluster_Base_*
 # (single source of truth, shared with dispatch_cl.py).
@@ -144,21 +152,41 @@ class IQCL(Component):
         # stores). Caller (Dispatch) computes global_id = cluster_base + idx.
         # -------------------------------------------------------------------
         def _dispatch_method(reqs):
-            # Group req indices by target cluster_id
-            cluster_to_req_indices = {}  # cluster_id -> list of (orig_idx, req)
+            # Group req indices by target cluster_id.
+            # HW-friendly bucketing (CL_MODELING_CHECKLIST R24 + "Iteration
+            # order is intentional"): replaces a Python dict with two
+            # parallel ordered lists + a small-CAM membership scan. The
+            # distinct-cluster list is in deterministic first-seen order,
+            # which matches Python 3.7+ dict insertion order, so behavior
+            # is identical to the prior dict-based version. (The results
+            # array is indexed by orig_idx, so cluster iteration order
+            # does not affect the output regardless.)
+            distinct_clusters = []  # first-seen cluster_ids (CAM keys)
+            buckets = []  # parallel: list of (orig_idx, req) per cluster
             for orig_idx in range(len(reqs)):
                 req = reqs[orig_idx]
-                op_class = req.inst.op_class if req.inst else ''
+                op_class = req.inst.op_class if req.inst else ""
                 cluster_id = P.get_cluster_for_opclass(op_class)
-                if cluster_id not in cluster_to_req_indices:
-                    cluster_to_req_indices[cluster_id] = []
-                cluster_to_req_indices[cluster_id].append((orig_idx, req))
+                # Small-CAM lookup (NumClusters is tiny, ≤5).
+                b_idx = -1
+                for k in range(len(distinct_clusters)):
+                    if distinct_clusters[k] == cluster_id:
+                        b_idx = k
+                        break
+                if b_idx >= 0:
+                    buckets[b_idx].append((orig_idx, req))
+                else:
+                    distinct_clusters.append(cluster_id)
+                    buckets.append([(orig_idx, req)])
 
             # Result array, one local index per req (default -1 = not allocated)
             results = [-1] * len(reqs)
 
-            # One batched iq_dispatch call per non-empty cluster
-            for cluster_id, items in cluster_to_req_indices.items():
+            # One batched iq_dispatch call per non-empty cluster, in
+            # deterministic first-seen order.
+            for b_idx in range(len(distinct_clusters)):
+                cluster_id = distinct_clusters[b_idx]
+                items = buckets[b_idx]
                 cluster_reqs = [req for _orig, req in items]
                 target_iq = _get_cluster_iq(cluster_id)
                 cluster_indices = target_iq.iq_dispatch(cluster_reqs)
@@ -172,15 +200,16 @@ class IQCL(Component):
             # ADR 0033 §2: rdy if at least one cluster has space.
             # Dispatch checks returned index count for partial fulfillment.
             return (
-                s.int_iq.iq_dispatch.rdy() or
-                s.float_iq.iq_dispatch.rdy() or
-                s.branch_iq.iq_dispatch.rdy() or
-                s.vector_iq.iq_dispatch.rdy() or
-                s.mem_iq.iq_dispatch.rdy()
+                s.int_iq.iq_dispatch.rdy()
+                or s.float_iq.iq_dispatch.rdy()
+                or s.branch_iq.iq_dispatch.rdy()
+                or s.vector_iq.iq_dispatch.rdy()
+                or s.mem_iq.iq_dispatch.rdy()
             )
 
         s.iq_dispatch = CalleeIfcCL(
-            method=_dispatch_method, rdy=_dispatch_rdy,
+            method=_dispatch_method,
+            rdy=_dispatch_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -203,13 +232,15 @@ class IQCL(Component):
             return True
 
         s.fu_real_complete = CalleeIfcCL(
-            method=_fu_real_complete_method, rdy=_fu_real_complete_rdy,
+            method=_fu_real_complete_method,
+            rdy=_fu_real_complete_rdy,
         )
 
         # ADR 0033 §9 Q13: second CalleeIfcCL for LSQ-owned LDA completion.
         # Same routing logic as above; the split is for //= one-to-one wiring.
         s.fu_real_complete_from_lsq = CalleeIfcCL(
-            method=_fu_real_complete_method, rdy=_fu_real_complete_rdy,
+            method=_fu_real_complete_method,
+            rdy=_fu_real_complete_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -233,12 +264,14 @@ class IQCL(Component):
             return True
 
         s.fu_early_complete = CalleeIfcCL(
-            method=_fu_early_complete_method, rdy=_fu_early_complete_rdy,
+            method=_fu_early_complete_method,
+            rdy=_fu_early_complete_rdy,
         )
         # ADR 0033 §12: second CalleeIfcCL for LSQ-owned LDA early-ack.
         # Same routing logic as above; the split is for //= one-to-one wiring.
         s.fu_early_complete_from_lsq = CalleeIfcCL(
-            method=_fu_early_complete_method, rdy=_fu_early_complete_rdy,
+            method=_fu_early_complete_method,
+            rdy=_fu_early_complete_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -254,7 +287,8 @@ class IQCL(Component):
             return True
 
         s.fu_nack = CalleeIfcCL(
-            method=_fu_nack_method, rdy=_fu_nack_rdy,
+            method=_fu_nack_method,
+            rdy=_fu_nack_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -271,19 +305,32 @@ class IQCL(Component):
         # -------------------------------------------------------------------
         def _iq_set_dependency_method(producer_global_id, consumer_global_id):
             # Producer: set bit in consumer_mask
-            producer_cluster, producer_local_idx = _resolve_producer_cluster(producer_global_id)
-            if producer_cluster is not None and 0 <= producer_local_idx < producer_cluster.cfg_iq_size:
-                producer_cluster.add_consumer(producer_local_idx, consumer_global_id)
+            producer_cluster, producer_local_idx = _resolve_producer_cluster(
+                producer_global_id
+            )
+            if (
+                producer_cluster is not None
+                and 0 <= producer_local_idx < producer_cluster.cfg_iq_size
+            ):
+                producer_cluster.add_consumer(
+                    producer_local_idx, consumer_global_id
+                )
             # Consumer: increment pending_src_count
-            consumer_cluster, consumer_local_idx = _resolve_producer_cluster(consumer_global_id)
-            if consumer_cluster is not None and 0 <= consumer_local_idx < consumer_cluster.cfg_iq_size:
+            consumer_cluster, consumer_local_idx = _resolve_producer_cluster(
+                consumer_global_id
+            )
+            if (
+                consumer_cluster is not None
+                and 0 <= consumer_local_idx < consumer_cluster.cfg_iq_size
+            ):
                 consumer_cluster.increment_src_count(consumer_local_idx)
 
         def _iq_set_dependency_rdy():
             return True
 
         s.iq_set_dependency = CalleeIfcCL(
-            method=_iq_set_dependency_method, rdy=_iq_set_dependency_rdy,
+            method=_iq_set_dependency_method,
+            rdy=_iq_set_dependency_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -318,16 +365,23 @@ class IQCL(Component):
 
         # Parent-level CalleeIfcCLs (no leading underscore — see NOTE above).
         s.wb_wakeup_agg = CalleeIfcCL(
-            method=_wakeup_agg_method, rdy=_wakeup_agg_rdy,
+            method=_wakeup_agg_method,
+            rdy=_wakeup_agg_rdy,
         )
         s.wb_nack_agg = CalleeIfcCL(
-            method=_nack_agg_method, rdy=_nack_agg_rdy,
+            method=_nack_agg_method,
+            rdy=_nack_agg_rdy,
         )
 
         # Wire each cluster's broadcast_wakeup/broadcast_nack CallerIfcCL
         # to the parent-level aggregator CalleeIfcCL via //=.
-        for cluster_iq in (s.int_iq, s.float_iq, s.branch_iq,
-                           s.vector_iq, s.mem_iq):
+        for cluster_iq in (
+            s.int_iq,
+            s.float_iq,
+            s.branch_iq,
+            s.vector_iq,
+            s.mem_iq,
+        ):
             cluster_iq.broadcast_wakeup //= s.wb_wakeup_agg
             cluster_iq.broadcast_nack //= s.wb_nack_agg
 
@@ -369,7 +423,13 @@ class IQCL(Component):
         # Layer 1: ic_squash CalleeIfcCL (broadcast to ALL clusters)
         # -------------------------------------------------------------------
         def _squash_method(seqnum, tid):
-            _clusters = (s.int_iq, s.float_iq, s.branch_iq, s.vector_iq, s.mem_iq)
+            _clusters = (
+                s.int_iq,
+                s.float_iq,
+                s.branch_iq,
+                s.vector_iq,
+                s.mem_iq,
+            )
             for ci in range(5):
                 _clusters[ci].ic_squash(seqnum, tid)
 
@@ -377,7 +437,8 @@ class IQCL(Component):
             return True
 
         s.ic_squash = CalleeIfcCL(
-            method=_squash_method, rdy=_squash_rdy,
+            method=_squash_method,
+            rdy=_squash_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -408,10 +469,12 @@ class IQCL(Component):
                 if 0 <= tid < s.cfg_max_threads:
                     s.pending_ic_drain_valid[tid] = True
                     s.pending_ic_drain_flag[tid] = bool(drain_flag)
+
             return method
 
         s.ic_drain = CalleeIfcCL(
-            method=_ic_drain_method(), rdy=lambda: True,
+            method=_ic_drain_method(),
+            rdy=lambda: True,
         )
 
         # -------------------------------------------------------------------
@@ -517,8 +580,8 @@ class IQCL(Component):
         # method → parent @update_once fanout) from these constraints plus
         # the //= net connections.
         s.add_constraints(
-            M(s.wb_wakeup_agg)     < U(s.up_fanout_wakeup),
+            M(s.wb_wakeup_agg) < U(s.up_fanout_wakeup),
             M(s.wb_wakeup_agg.rdy) < U(s.up_fanout_wakeup),
-            M(s.wb_nack_agg)       < U(s.up_fanout_nack),
-            M(s.wb_nack_agg.rdy)   < U(s.up_fanout_nack),
+            M(s.wb_nack_agg) < U(s.up_fanout_nack),
+            M(s.wb_nack_agg.rdy) < U(s.up_fanout_nack),
         )

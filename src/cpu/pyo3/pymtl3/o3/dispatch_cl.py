@@ -16,7 +16,10 @@ DISPATCH-3 fix: Full per-thread FSM (Running/Blocked/Squashing/Idle).
 No skid buffer — Rename backpressure via rdy().
 """
 
-import os, sys, types
+import os
+import sys
+import types
+
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
@@ -26,17 +29,21 @@ if _pymtl3_dir not in sys.path:
 # from the carried machInst word (ri_inst_static_opcode). Rename serializes
 # DynInstRename to a dict via to_dict(), losing any real object reference;
 # re-decoding here is the cleanest way to recover the executable inst.
-_pyisa_dir = os.path.join(os.path.dirname(__file__), "..", "..", "util", "pyisa", "out")
+_pyisa_dir = os.path.join(
+    os.path.dirname(__file__), "..", "..", "util", "pyisa", "out"
+)
 if _pyisa_dir not in sys.path:
     sys.path.insert(0, _pyisa_dir)
 
 from pymtl3 import (
-    CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
+    CalleeIfcCL,
+    CallerIfcCL,
+    Component,
+    M,
+    U,
+    update_ff,
+    update_once,
 )
-from .interfaces.dispatch_iq_ifc import IQDispatchReq
-from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
-from .interfaces.types import PhysRegId
-from .params import O3Params as P
 
 # Module-level decoder singleton. decode_inst(machInst) returns a real
 # pyisa Instruction subclass instance with class-level `category` attribute
@@ -44,6 +51,12 @@ from .params import O3Params as P
 # Lazy import: riscv.decoder triggers `from pyisa.riscv.runtime import ...`,
 # which relies on _pymtl3_dir being on sys.path (added above).
 from riscv.decoder import Decoder as _RiscvDecoder
+
+from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
+from .interfaces.dispatch_iq_ifc import IQDispatchReq
+from .interfaces.types import PhysRegId
+from .params import O3Params as P
+
 _decoder_singleton = _RiscvDecoder()
 
 
@@ -90,6 +103,7 @@ class DispatchCL(Component):
             for i in range(s.cfg_max_threads):
                 result[i] = []
             return result
+
         # cl_check: const_func
         def _make_state_fsm():
             return [FSM_RUNNING] * s.cfg_max_threads
@@ -161,7 +175,9 @@ class DispatchCL(Component):
         # Pending next_rr_tid (R15 fix)
         s.next_rr_tid = 0
         # Pre-allocated per-thread dispatch view array
-        s.next_dispatch_view = [None] * (s.cfg_max_threads * s.cfg_rename_width)
+        s.next_dispatch_view = [None] * (
+            s.cfg_max_threads * s.cfg_rename_width
+        )
         s.next_dispatch_view_counts = [0] * s.cfg_max_threads
 
         # -------------------------------------------------------------------
@@ -183,13 +199,16 @@ class DispatchCL(Component):
             # for the same thread.
             pending = s.pending_rename_entries_count
             for tid in range(s.cfg_max_threads):
-                if (len(s.state_fifos[tid]) + pending + s.cfg_rename_width
-                        > s.cfg_dispatch_fifo_capacity):
+                if (
+                    len(s.state_fifos[tid]) + pending + s.cfg_rename_width
+                    > s.cfg_dispatch_fifo_capacity
+                ):
                     return False
             return True
 
         s.rename_to_iew = CalleeIfcCL(
-            method=_rename_method, rdy=_rename_rdy,
+            method=_rename_method,
+            rdy=_rename_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -206,7 +225,8 @@ class DispatchCL(Component):
             return True
 
         s.ic_squash = CalleeIfcCL(
-            method=_squash_method, rdy=_squash_rdy,
+            method=_squash_method,
+            rdy=_squash_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -225,10 +245,12 @@ class DispatchCL(Component):
                 if 0 <= tid < s.cfg_max_threads:
                     s.pending_ic_drain_valid[tid] = True
                     s.pending_ic_drain_flag[tid] = bool(drain_flag)
+
             return method
 
         s.ic_drain = CalleeIfcCL(
-            method=_ic_drain_method(), rdy=lambda: True,
+            method=_ic_drain_method(),
+            rdy=lambda: True,
         )
 
         # -------------------------------------------------------------------
@@ -246,7 +268,8 @@ class DispatchCL(Component):
             )
 
         s.drain_complete = CalleeIfcCL(
-            method=_drain_complete_method, rdy=lambda: True,
+            method=_drain_complete_method,
+            rdy=lambda: True,
         )
 
         # R32: local helper (defined in construct, not module-level)
@@ -263,22 +286,42 @@ class DispatchCL(Component):
 
             # --- Physical register sources ---
             phys_src = []
-            src_key = "ri_inst_phys_src_reg" if "ri_inst_phys_src_reg" in inst_dict else "phys_src_reg"
+            src_key = (
+                "ri_inst_phys_src_reg"
+                if "ri_inst_phys_src_reg" in inst_dict
+                else "phys_src_reg"
+            )
             if src_key in inst_dict:
                 phys_src = [
-                    PhysRegId.from_dict(r) if isinstance(r, dict) else PhysRegId()
+                    (
+                        PhysRegId.from_dict(r)
+                        if isinstance(r, dict)
+                        else PhysRegId()
+                    )
                     for r in inst_dict[src_key]
                 ]
             # --- Physical register destinations ---
             phys_dest = []
-            dest_key = "ri_inst_phys_dest_reg" if "ri_inst_phys_dest_reg" in inst_dict else "phys_dest_reg"
+            dest_key = (
+                "ri_inst_phys_dest_reg"
+                if "ri_inst_phys_dest_reg" in inst_dict
+                else "phys_dest_reg"
+            )
             if dest_key in inst_dict:
                 phys_dest = [
-                    PhysRegId.from_dict(r) if isinstance(r, dict) else PhysRegId()
+                    (
+                        PhysRegId.from_dict(r)
+                        if isinstance(r, dict)
+                        else PhysRegId()
+                    )
                     for r in inst_dict[dest_key]
                 ]
             # --- Source ready flags ---
-            ready_key = "ri_inst_src_ready" if "ri_inst_src_ready" in inst_dict else "readySrcIdx"
+            ready_key = (
+                "ri_inst_src_ready"
+                if "ri_inst_src_ready" in inst_dict
+                else "readySrcIdx"
+            )
             ready_src = inst_dict.get(ready_key, [True] * s.cfg_max_src_regs)
             # Bool-to-int conversion: Rename emits booleans, downstream
             # expects ints (0/1) for bitwise operations.
@@ -317,7 +360,9 @@ class DispatchCL(Component):
             ready_src = ready_src[:num_srcs]
 
             # --- Sequence number & thread ID ---
-            seqnum = inst_dict.get("ri_inst_seqnum", inst_dict.get("seqnum", 0))
+            seqnum = inst_dict.get(
+                "ri_inst_seqnum", inst_dict.get("seqnum", 0)
+            )
             tid = inst_dict.get("ri_inst_tid", inst_dict.get("tid", 0))
 
             # --- opClass: convert int (Rename) to string for IQ routing ---
@@ -332,13 +377,17 @@ class DispatchCL(Component):
                 op_class_str = P.OpClass_NoOp
 
             # --- Load/store flags ---
-            is_load = inst_dict.get("ri_inst_is_load", inst_dict.get("IsLoad", False))
-            is_store = inst_dict.get("ri_inst_is_store", inst_dict.get("IsStore", False))
+            is_load = inst_dict.get(
+                "ri_inst_is_load", inst_dict.get("IsLoad", False)
+            )
+            is_store = inst_dict.get(
+                "ri_inst_is_store", inst_dict.get("IsStore", False)
+            )
 
             # --- Non-speculative flag ---
             is_non_spec = inst_dict.get(
                 "ri_inst_is_non_speculative",
-                inst_dict.get("IsNonSpeculative", False)
+                inst_dict.get("IsNonSpeculative", False),
             )
 
             # --- Machine instruction word (for re-decoding) ---
@@ -357,6 +406,7 @@ class DispatchCL(Component):
             # Decode from mach_inst if not explicitly provided.
             # RISC-V funct3 field determines access size for load/store ops.
             from .decode_cl import _extract_mem_size
+
             mem_size = inst_dict.get("mem_size", 0)
             if mem_size == 0 and mach_inst != 0:
                 mem_size = _extract_mem_size(mach_inst)
@@ -406,7 +456,7 @@ class DispatchCL(Component):
                 # CSR instructions (CSRRW/CSRRS/CSRRC/CSRRWI/CSRRSI/CSRRCI),
                 # system instructions (ECALL/EBREAK/MRET/SRET/WFI), and
                 # FENCE/SFENCE_VMA all have IsNonSpeculative=True.
-                if getattr(real_inst, 'IsNonSpeculative', False):
+                if getattr(real_inst, "IsNonSpeculative", False):
                     is_non_spec = True
             else:
                 inst = types.SimpleNamespace(
@@ -492,7 +542,9 @@ class DispatchCL(Component):
                     if ei >= len(s.state_fifos[tid]):
                         break
                     entry = s.state_fifos[tid][ei]
-                    entry_seqnum = entry.get("ri_inst_seqnum", entry.get("seqnum", 0))
+                    entry_seqnum = entry.get(
+                        "ri_inst_seqnum", entry.get("seqnum", 0)
+                    )
                     if boundary > 0 and entry_seqnum > boundary:
                         continue
                     s.next_dispatch_view[base + count] = entry
@@ -505,7 +557,9 @@ class DispatchCL(Component):
                         break
                     if s.pending_rename_entries_tid[pi] == tid:
                         entry = s.pending_rename_entries[pi]
-                        entry_seqnum = entry.get("ri_inst_seqnum", entry.get("seqnum", 0))
+                        entry_seqnum = entry.get(
+                            "ri_inst_seqnum", entry.get("seqnum", 0)
+                        )
                         if boundary > 0 and entry_seqnum > boundary:
                             continue
                         s.next_dispatch_view[base + count] = entry
@@ -564,8 +618,12 @@ class DispatchCL(Component):
                     head_inst = s.next_dispatch_view[base + view_idx]
                     if head_inst is None:
                         break
-                    is_load = head_inst.get("ri_inst_is_load", head_inst.get("IsLoad", False))
-                    is_store = head_inst.get("ri_inst_is_store", head_inst.get("IsStore", False))
+                    is_load = head_inst.get(
+                        "ri_inst_is_load", head_inst.get("IsLoad", False)
+                    )
+                    is_store = head_inst.get(
+                        "ri_inst_is_store", head_inst.get("IsStore", False)
+                    )
 
                     load_blocked = is_load and not s.lsq_insert_load.rdy()
                     store_blocked = is_store and not s.lsq_insert_store.rdy()
@@ -573,7 +631,9 @@ class DispatchCL(Component):
                     # check ONCE before starting the batch (not per inst).
                     # If we've already started collecting, keep going; the
                     # per-cluster rdy check below handles the per-inst case.
-                    iq_blocked = (len(batch) == 0) and (not s.iq_dispatch.rdy())
+                    iq_blocked = (len(batch) == 0) and (
+                        not s.iq_dispatch.rdy()
+                    )
 
                     if load_blocked or store_blocked or iq_blocked:
                         if cur_fsm == FSM_RUNNING:
@@ -584,8 +644,12 @@ class DispatchCL(Component):
                         s.pending_fsm_next[tid] = FSM_RUNNING
 
                     iq_req = _build_iq_req(head_inst)
-                    head_seqnum = head_inst.get("ri_inst_seqnum", head_inst.get("seqnum", 0))
-                    head_pc = head_inst.get("ri_inst_pc", head_inst.get("pc", 0))
+                    head_seqnum = head_inst.get(
+                        "ri_inst_seqnum", head_inst.get("seqnum", 0)
+                    )
+                    head_pc = head_inst.get(
+                        "ri_inst_pc", head_inst.get("pc", 0)
+                    )
                     # ADR 0033 §1: route to cluster via op_class → cluster_id
                     # Determine cluster_id EARLY (before LSQ insert) so we
                     # can check per-cluster IQ rdy before committing side
@@ -596,7 +660,8 @@ class DispatchCL(Component):
                     # ROB but never reaching IQ.
                     _op_class = (
                         iq_req.inst.op_class
-                        if iq_req.inst is not None and hasattr(iq_req.inst, "op_class")
+                        if iq_req.inst is not None
+                        and hasattr(iq_req.inst, "op_class")
                         else head_inst.get("op_class", "IntAluOp")
                     )
                     cluster_id = P.get_cluster_for_opclass(_op_class)
@@ -611,7 +676,7 @@ class DispatchCL(Component):
                     # iq_dispatch to return -1 and lose the inst (popped
                     # from FIFO + LSQ-inserted but never reaching IQ).
                     # MemIQ stores cost 2 slots (STA+STD); all others cost 1.
-                    _iq_parent = getattr(s, '_iq_parent_ref', None)
+                    _iq_parent = getattr(s, "_iq_parent_ref", None)
                     if _iq_parent is not None:
                         if cluster_id == P.Cluster_Float:
                             _target_iq = _iq_parent.float_iq
@@ -624,10 +689,14 @@ class DispatchCL(Component):
                         else:  # P.Cluster_Int or -1 (NoOp default)
                             _target_iq = _iq_parent.int_iq
                         # Slot cost for this inst in the target cluster
-                        _slot_cost = 2 if (
-                            cluster_id == P.Cluster_Mem and is_store
-                        ) else 1
-                        _already_in_batch = batch_cluster_slots.get(cluster_id, 0)
+                        _slot_cost = (
+                            2
+                            if (cluster_id == P.Cluster_Mem and is_store)
+                            else 1
+                        )
+                        _already_in_batch = batch_cluster_slots.get(
+                            cluster_id, 0
+                        )
                         _free = _target_iq._free_count() - _already_in_batch
                         if _free < _slot_cost:
                             # Target cluster full — don't pop, don't LSQ
@@ -638,7 +707,9 @@ class DispatchCL(Component):
                         # Reserve the slots in the batch tracker so the
                         # next inst targeting this same cluster sees the
                         # updated count.
-                        batch_cluster_slots[cluster_id] = _already_in_batch + _slot_cost
+                        batch_cluster_slots[cluster_id] = (
+                            _already_in_batch + _slot_cost
+                        )
                     # Decode mem_size from mach_inst if not explicitly provided
                     head_mem_size = head_inst.get("mem_size", 0)
                     if head_mem_size == 0:
@@ -648,6 +719,7 @@ class DispatchCL(Component):
                         )
                         if _mi != 0:
                             from .decode_cl import _extract_mem_size
+
                             # cl_check: allow R32
                             head_mem_size = _extract_mem_size(_mi)
                     if is_load:
@@ -657,10 +729,12 @@ class DispatchCL(Component):
                         # lw x0 maps to a phys reg); default 0 if list is empty.
                         dest_phys_reg = (
                             iq_req.phys_dest_reg[0].flat_index
-                            if iq_req.phys_dest_reg else 0
+                            if iq_req.phys_dest_reg
+                            else 0
                         )
                         lq_idx = s.lsq_insert_load(
-                            head_seqnum, tid,
+                            head_seqnum,
+                            tid,
                             head_pc,
                             mem_size=head_mem_size,
                             is_lr=head_inst.get("IsLR", False),
@@ -669,7 +743,8 @@ class DispatchCL(Component):
                         iq_req.lq_idx = lq_idx
                     elif is_store:
                         sq_idx = s.lsq_insert_store(
-                            head_seqnum, tid,
+                            head_seqnum,
+                            tid,
                             head_pc,
                             is_atomic=head_inst.get("IsAtomic", False),
                             mem_size=head_mem_size,
@@ -693,7 +768,9 @@ class DispatchCL(Component):
                 # caller's concern; for now we trust rdy()=True contract).
                 for bi in range(len(batch)):
                     tid, inst_dict, iq_req, cluster_id = batch[bi]
-                    local_idx = local_indices[bi] if bi < len(local_indices) else -1
+                    local_idx = (
+                        local_indices[bi] if bi < len(local_indices) else -1
+                    )
                     if local_idx < 0:
                         continue
                     # ADR 0033 §1: global_id = cluster_base + local_idx.
@@ -703,7 +780,9 @@ class DispatchCL(Component):
                     # dest phys reg so no producer/consumer tracking happens
                     # for them — the global_id is only used for stamping
                     # inst fields (harmless for NOPs).
-                    effective_cluster_id = cluster_id if cluster_id >= 0 else P.Cluster_Int
+                    effective_cluster_id = (
+                        cluster_id if cluster_id >= 0 else P.Cluster_Int
+                    )
                     cluster_base = P.cluster_base(effective_cluster_id)
                     my_global_id = cluster_base + local_idx
                     # ADR 0033 §9, §10: stamp inst with iq_local_id + cluster_id
@@ -714,7 +793,13 @@ class DispatchCL(Component):
 
                     # ADR 0033 §5 step 4: resolve producers for not-ready srcs.
                     # Build list of distinct producer_global_ids (§6 dedup).
-                    distinct_producers = set()
+                    # HW-friendly dedup (CL_MODELING_CHECKLIST R24 + "Iteration
+                    # order is intentional"): ordered list + small-CAM
+                    # membership scan instead of a Python set. Deterministic
+                    # first-seen order; no sort() (a sorter is not
+                    # RTL-convertible). Bounded by num_src_regs (≤ MaxSrcRegs)
+                    # so the CAM is tiny.
+                    distinct_producers = []
                     for s_idx in range(iq_req.num_src_regs):
                         is_ready = (
                             bool(iq_req.ready_src_idx[s_idx])
@@ -742,7 +827,8 @@ class DispatchCL(Component):
                         # global_id=0 — Int cluster slot 0 is base+0=0).
                         if src_flat in s.intra_batch_shadow:
                             producer_gid = s.intra_batch_shadow[src_flat]
-                            distinct_producers.add(producer_gid)
+                            if producer_gid not in distinct_producers:
+                                distinct_producers.append(producer_gid)
                         else:
                             ready, producer_gid = s.sb_get_producer(src_flat)
                             if ready:
@@ -757,7 +843,8 @@ class DispatchCL(Component):
                                 # since no wakeup will ever set it True.
                                 iq_req.ready_src_idx[s_idx] = 1
                                 continue
-                            distinct_producers.add(producer_gid)
+                            if producer_gid not in distinct_producers:
+                                distinct_producers.append(producer_gid)
 
                     # ADR 0033 §5 step 3: pending_src_count = len(distinct_producers).
                     # NOTE: the IQ parent's iq_set_dependency also increments
@@ -775,10 +862,12 @@ class DispatchCL(Component):
                     # distinct producer (deduped). The IQ parent sets the
                     # consumer_mask bit on the producer AND increments the
                     # consumer's pending_src_count.
-                    # Sort producers for deterministic iteration order
-                    # (Python set iteration is hash-randomized, which caused
-                    # non-deterministic simulation behavior).
-                    for producer_gid in sorted(distinct_producers):
+                    # Iterate in deterministic first-seen order. iq_set_
+                    # dependency is order-independent (sets a consumer_mask
+                    # bit + increments a counter), so first-seen order is
+                    # functionally equivalent to sorted() but avoids a
+                    # non-HW-friendly sort (CL_MODELING_CHECKLIST R24).
+                    for producer_gid in distinct_producers:
                         s.iq_set_dependency(producer_gid, my_global_id)
 
                     # ADR 0033 §5 step 5: setProducer on Scoreboard for each
@@ -790,7 +879,9 @@ class DispatchCL(Component):
                         s.sb_set_producer(dest_flat, my_global_id)
                         s.intra_batch_shadow[dest_flat] = my_global_id
 
-            s.next_rr_tid = (start_tid + 1) % s.cfg_max_threads  # R15: buffer via next_
+            s.next_rr_tid = (
+                start_tid + 1
+            ) % s.cfg_max_threads  # R15: buffer via next_
 
         s.up_process = up_process
 
@@ -815,7 +906,9 @@ class DispatchCL(Component):
                 s.pending_rename_entries = [None] * s.cfg_rename_width
                 s.pending_rename_entries_tid = [0] * s.cfg_rename_width
                 s.next_rr_tid = 0
-                s.next_dispatch_view = [None] * (s.cfg_max_threads * s.cfg_rename_width)
+                s.next_dispatch_view = [None] * (
+                    s.cfg_max_threads * s.cfg_rename_width
+                )
                 s.next_dispatch_view_counts = [0] * s.cfg_max_threads
                 s.pending_ic_drain_valid = [False] * s.cfg_max_threads
                 s.pending_ic_drain_flag = [False] * s.cfg_max_threads
@@ -937,9 +1030,7 @@ class DispatchCL(Component):
                     > s.cfg_dispatch_fifo_capacity
                 )
                 block_list[tid] = fifo_full
-                unblock_list[tid] = (
-                    s.state_was_blocked[tid] and not fifo_full
-                )
+                unblock_list[tid] = s.state_was_blocked[tid] and not fifo_full
             bus.bc_iew_block = block_list
             bus.bc_iew_unblock = unblock_list
             s.bc_contribution(bus)

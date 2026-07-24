@@ -168,8 +168,17 @@ block as `pass` to preserve M<U registration. Applies to BOTH
 Rename is the SOLE writer of `spec_map`. Commit does not update it.
 Checkpoint save/restore must capture spec_map snapshots with CAM
 lookup for largest `ckpt_seqnum <= SQ` and LIFO invalidation of
-younger slots. `test_double_beq_lifo_invalidation` has a PRE-EXISTING
-deadlock here (LIFO invalidation broken for two consecutive squashes).
+younger slots (Spec §4.6 Phase 1 step 4, Constraint 7). This LIFO
+path is IMPLEMENTED and passing: `test_double_beq_lifo_invalidation`
+(two consecutive mispredicts) and the unit test
+`test_checkpoint_restore_invalidates_younger` both PASS across
+PYTHONHASHSEED 0/1/42/1337/99999 (verified 2026-07-24). The LIFO
+invalidation loop lives in `rename_map_cl.py` `up_rename_map`:
+invalidate every slot `m` where `ckpt_valid[m] and ckpt_tid[m]==tid
+and ckpt_seqnum[m] > restored_seqnum`. Do NOT regress this — if a
+two-squash test ever deadlocks, suspect a missing invalidation branch
+(trap squash uses a separate "invalidate ALL for tid" path; mispredict
+restore uses the seqnum-gated LIFO path above).
 
 ### 5. Squashed IQ entry bypass
 
@@ -211,6 +220,28 @@ as class attributes. Local copies cause duplication drift.
 
 Test results are IDENTICAL between Windows and WSL/Linux. A failure
 is never "a Windows issue" — it's a CL model bug.
+
+### 12. Test-infra: dispatch overwrites inst.pred_target — set ri_inst_pred_pc instead
+
+When writing IEW/mispredict tests that drive `rename_to_iew`, do NOT
+set `inst.pred_target` (or `inst.pred_taken`) directly on the pyisa
+Instruction object and expect FUPool to read it. `dispatch_cl.py` is the
+SOLE writer of `inst.pred_target` — it reads `inst_dict["ri_inst_pred_pc"]`
+(defaulting to PC+4 when absent) and overwrites `real_inst.pred_target`
+(L400). This matches the spec: the BPU prediction flows
+FTQ→fetch→decode→rename as `ri_inst_pred_pc`, and dispatch propagates it.
+
+Symptom: a test sets `inst.pred_target = 0x1100` (predicted taken), but
+FUPool sees `pred_target=0x1004` (PC+4, the default) — no mispredict
+detected, `iew_to_commit` never fires, test times out. The BEQ/JAL
+variants of this bug PASS by accident: their "wrong" prediction was
+"not taken" = PC+4 = the default, so the overwrite happens to match.
+
+Fix: pass the predicted target through the inst_dict via
+`_make_inst_dict(..., pred_pc=0x1100)` (which sets `ri_inst_pred_pc`),
+NOT by setting `inst.pred_target` directly. The `_make_inst_dict` helper
+in `test_iew_cl.py` has a `pred_pc` param (added 2026-07-23) that does
+this. Same applies to `pc`/`inst_size` (use `ri_inst_pc`/`ri_inst_size`).
 
 ## Debugging Workflow for pyo3 Failures
 
@@ -294,15 +325,52 @@ core   0: 3 0x0000000080000040 (0xfc3f2223) mem 0x0000000080001000 0x00000001
   `mem addr value`
 
 **Cross-reference procedure:**
-1. Run the CL model with commit-stage tracing enabled (print pc, seqnum,
-   and any destination register writes at commit). Match the commit
-   log format Spike uses so they're directly comparable.
-2. Diff the two traces from the top. The **first instruction where
-   they diverge** — whether in PC, register value, or memory write —
-   is the bug's root cause. Everything after that first divergence is
-   a downstream symptom; ignore it until the first divergence is fixed.
-3. Walk backwards from the first divergent instruction to find which
-   pipeline stage produced the wrong value (use step E below).
+
+The repository provides two diagnostic tools under
+`src/cpu/pyo3/tools/diag/` to automate step 2 (finding the first
+divergence):
+
+**Step 1 — Generate the CL commit log:**
+```bash
+cd /home/cp/gem5
+PYTHONHASHSEED=1 python3 src/cpu/pyo3/tools/diag/commit_log.py \
+    --test rv64ui-p-add --max-cycles 960 \
+    > /tmp/cl_commit.log
+```
+This produces one line per committed instruction in Spike-compatible
+format.  Use `--test` to select any ELF under `riscv-tests/isa/`, or
+`--elf` to point at an arbitrary binary.
+
+**Step 2 — Diff against the Spike gold trace:**
+```bash
+python3 src/cpu/pyo3/tools/diag/diff_spike.py \
+    --spike src/cpu/pyo3/spike-traces/rv64ui-p-add.trace \
+    --cl /tmp/cl_commit.log
+```
+Output:
+```
+Spike instructions: 5506
+CL instructions:   287
+
+*** DIVERGENCE at instruction #210: PC=0x80000398 reg value mismatch ***
+  x4: spike=0x2  cl=0x1
+  --- context (Spike wb) ---
+    [207] 0x8000038c wb=[(2, 11)]
+    [208] 0x80000390 wb=[(14, 24)]
+    [209] 0x80000394 wb=[(6, 24)]
+    [210] 0x80000398 wb=[(4, 2)] >>
+    [211] 0x8000039c wb=[(5, 2)]
+    [212] 0x800003a0 wb=[]
+```
+The **first instruction where they diverge** — whether in PC, register
+value, or memory write — is the bug's root cause.  Everything after
+that first divergence is a downstream symptom; ignore it until the
+first divergence is fixed.  Walk backwards from the first divergent
+instruction to find which pipeline stage produced the wrong value (use
+step E below).
+
+**Step 3 — Narrow the pipeline stage** (use step E below or add custom
+instrumentation).
 
 **Spike pass/fail encoding** differs from the testbench:
 - Spike: `tohost == 1` → pass, `tohost == (failnum << 1) | 1` → fail
@@ -459,8 +527,12 @@ running after 5 minutes is almost certainly deadlocked.
 
 ## Pre-existing Known Failures (do not fix in passing)
 
-- `test_double_beq_lifo_invalidation`: LIFO invalidation deadlock in
-  `rename_map_cl.py` for two consecutive squashes
+None currently. (`test_double_beq_lifo_invalidation` was previously
+listed here as a LIFO-invalidation deadlock in `rename_map_cl.py`, but
+verification on 2026-07-24 showed it PASSES — both the integration test
+across PYTHONHASHSEED 0/1/42/1337/99999 and the LIFO unit test
+`test_checkpoint_restore_invalidates_younger`. The LIFO loop landed in
+commit `70f092fd74`. Removed from this list; see Known Trap #4.)
 
 Note: rv64ui-p-add and rv64ui-p-jal were previously listed here as
 pre-existing MRET/trap failures but are now FIXED (commit 3273a617fc).

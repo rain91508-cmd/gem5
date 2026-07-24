@@ -36,8 +36,21 @@ if _pymtl3_dir not in sys.path:
 from pymtl3 import *
 
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
-from .interfaces.decode_rename_ifc import DecodeToRenameReq, DynInstDecodeRename
-from .interfaces.rename_types import DynInstRename
+from .interfaces.commit_rob_ifc import (
+    ROBCkptRestoreReq,
+    ROBCkptRestoreResp,
+    ROBCkptSaveReq,
+    ROBCkptSaveResp,
+)
+from .interfaces.decode_rename_ifc import (
+    DecodeToRenameReq,
+    DynInstDecodeRename,
+)
+from .interfaces.rename_commit_fip_ifc import (
+    RenameCommitFIPWriteReq,
+    RenameCommitFIPWriteResp,
+)
+from .interfaces.rename_iew_ifc import RenameToIEWReq
 from .interfaces.rename_map_lookup_ifc import (
     RenameMapLookupReq,
     RenameMapLookupResp,
@@ -46,40 +59,36 @@ from .interfaces.rename_map_rename_ifc import (
     RenameMapRenameReq,
     RenameMapRenameResp,
 )
-from .interfaces.rename_map_set_ifc import RenameMapSetReq, RenameMapSetResp
-from .interfaces.rename_scoreboard_vec_ifc import (
-    RenameScoreboardQueryReq,
-    RenameScoreboardQueryResp,
-    RenameScoreboardUnsetReq,
-    RenameScoreboardSetReq,
+from .interfaces.rename_map_set_ifc import (
+    RenameMapSetReq,
+    RenameMapSetResp,
 )
 from .interfaces.rename_rob_ifc import (
     RenameROBInsertReq,
     RenameROBInsertResp,
     RenameROBSquashWalkResp,
 )
-from .interfaces.commit_rob_ifc import (
-    ROBCkptSaveReq,
-    ROBCkptSaveResp,
-    ROBCkptRestoreReq,
-    ROBCkptRestoreResp,
+from .interfaces.rename_scoreboard_vec_ifc import (
+    RenameScoreboardQueryReq,
+    RenameScoreboardQueryResp,
+    RenameScoreboardSetReq,
+    RenameScoreboardUnsetReq,
 )
-from .interfaces.rename_commit_fip_ifc import (
-    RenameCommitFIPWriteReq,
-    RenameCommitFIPWriteResp,
-)
+from .interfaces.rename_types import DynInstRename
 from .interfaces.renamemap_checkpoint_ifc import (
-    RenameMapCheckpointSaveReq,
-    RenameMapCheckpointSaveResp,
+    RenameMapArchRestoreReq,
     RenameMapCheckpointRestoreReq,
     RenameMapCheckpointRestoreResp,
-    RenameMapArchRestoreReq,
+    RenameMapCheckpointSaveReq,
+    RenameMapCheckpointSaveResp,
 )
-from .interfaces.rename_iew_ifc import RenameToIEWReq
-from .interfaces.types import PhysRegId, RegId, REG_CLASS_MISC
+from .interfaces.types import (
+    REG_CLASS_MISC,
+    PhysRegId,
+    RegId,
+)
 from .params import O3Params as P
 from .rename_map_cl import RenameMapCL
-
 
 # ---------------------------------------------------------------------------
 # Rename FSM states (Spec Section 6)
@@ -109,12 +118,12 @@ class RenameStatus(IntEnum):
 # OpClass constants for load/store detection
 # ---------------------------------------------------------------------------
 
-_MEM_READ_OPS = {10, 12}   # FloatMemReadOp, MemReadOp
+_MEM_READ_OPS = {10, 12}  # FloatMemReadOp, MemReadOp
 _MEM_WRITE_OPS = {11, 13}  # FloatMemWriteOp, MemWriteOp
 # ADR 0005 Spec §3.9: checkpoint save trigger op classes.
 # Conditional branch: SKIP checkpoint if ri_inst_branch_confidence_high.
 # Indirect branch: ALWAYS checkpoint.
-_COND_BRANCH_OPS = {14}     # ConditionalBranchOp
+_COND_BRANCH_OPS = {14}  # ConditionalBranchOp
 _INDIRECT_BRANCH_OPS = {15}  # IndirectBranchOp
 
 # Status name lookup for trace
@@ -221,7 +230,9 @@ class RenameCL(Component):
         s._cfg_num_arch_regs_per_class = list(cfg_num_arch_regs_per_class)
 
         if cfg_skid_buffer_max is None:
-            cfg_skid_buffer_max = (cfg_decode_to_rename_delay + 1) * cfg_decode_width
+            cfg_skid_buffer_max = (
+                cfg_decode_to_rename_delay + 1
+            ) * cfg_decode_width
         s._cfg_skid_buffer_max = cfg_skid_buffer_max
         s._cfg_insts_buf_size = cfg_insts_buf_size
 
@@ -754,7 +765,8 @@ class RenameCL(Component):
 
             # Derive has_misc_dest from dest_reg classes
             ri_inst.ri_inst_has_misc_dest = any(
-                d.reg_class == REG_CLASS_MISC for d in ri_inst.ri_inst_flat_dest_reg
+                d.reg_class == REG_CLASS_MISC
+                for d in ri_inst.ri_inst_flat_dest_reg
             )
 
             return ri_inst
@@ -900,7 +912,9 @@ class RenameCL(Component):
                 s._next_rename_status[tid] = s._state_rename_status[tid]
                 s._next_stalls_iew[tid] = s._state_stalls_iew[tid]
                 s._next_resume_serialize[tid] = s._state_resume_serialize[tid]
-                s._next_resume_unblocking[tid] = s._state_resume_unblocking[tid]
+                s._next_resume_unblocking[tid] = s._state_resume_unblocking[
+                    tid
+                ]
                 s._next_bc_rename_block[tid] = False
                 s._next_bc_rename_unblock[tid] = False
                 # Default: carry forward the FIP full flag; will be
@@ -918,7 +932,9 @@ class RenameCL(Component):
                 # ADR 0005 checkpoint next-state defaults (carry forward).
                 s._next_ckpt_seqnum[tid] = s._state_ckpt_seqnum[tid]
                 s._next_restore_pending[tid] = s._state_restore_pending[tid]
-                s._next_ckpt_save_pending[tid] = s._state_ckpt_save_pending[tid]
+                s._next_ckpt_save_pending[tid] = s._state_ckpt_save_pending[
+                    tid
+                ]
                 s._next_interval_counter[tid] = s._state_interval_counter[tid]
                 s._next_replay_walk_done[tid] = s._state_replay_walk_done[tid]
                 s._next_free_walk_done[tid] = s._state_free_walk_done[tid]
@@ -965,15 +981,24 @@ class RenameCL(Component):
                         # survives the squash (seqNum <= squash_seqnum).
                         # Otherwise clear serializeInst and assert unblock
                         # (Spec §3.8 step 2, gem5 rename.cc:387-399).
-                        if s._state_rename_status[tid] == RenameStatus.SerializeStall:
+                        if (
+                            s._state_rename_status[tid]
+                            == RenameStatus.SerializeStall
+                        ):
                             held_inst = s._state_serialize_inst[tid]
-                            if held_inst is not None and held_inst.dr_inst_seqnum <= squash_sq:
+                            if (
+                                held_inst is not None
+                                and held_inst.dr_inst_seqnum <= squash_sq
+                            ):
                                 s._next_resume_serialize[tid] = True
                             else:
                                 # SerializeInst squashed: clear via next-state
                                 s._pending_serialize_inst_clear[tid] = True
                                 s._next_bc_rename_unblock[tid] = True
-                        if s._state_rename_status[tid] == RenameStatus.Unblocking:
+                        if (
+                            s._state_rename_status[tid]
+                            == RenameStatus.Unblocking
+                        ):
                             s._next_resume_unblocking[tid] = True
 
                         # Set Squashing state
@@ -1023,8 +1048,11 @@ class RenameCL(Component):
                             # Call arch_map_restore on RenameMap.
                             # Guarded so standalone Rename tests
                             # (unconnected CallerIfcCL) do not crash.
-                            if (s.call_rename_map_arch_restore.rdy.method is None
-                                    or s.call_rename_map_arch_restore.rdy()):
+                            if (
+                                s.call_rename_map_arch_restore.rdy.method
+                                is None
+                                or s.call_rename_map_arch_restore.rdy()
+                            ):
                                 arch_req = s._pre_arch_restore_req
                                 arch_req.rmap_arch_restore_tid = tid
                                 s.call_rename_map_arch_restore(arch_req)
@@ -1032,11 +1060,16 @@ class RenameCL(Component):
                             # ckpt_seqnum/ckpt_slot_index metadata
                             # (spec §1.5).  Use squash_sq as the restored
                             # seqnum (no checkpoint slot for trap squash).
-                            if (s.rob_ckpt_restore.rdy.method is not None
-                                    and s.rob_ckpt_restore.rdy()):
-                                s.rob_ckpt_restore(ROBCkptRestoreReq(
-                                    tid=tid, seqnum=squash_sq,
-                                ))
+                            if (
+                                s.rob_ckpt_restore.rdy.method is not None
+                                and s.rob_ckpt_restore.rdy()
+                            ):
+                                s.rob_ckpt_restore(
+                                    ROBCkptRestoreReq(
+                                        tid=tid,
+                                        seqnum=squash_sq,
+                                    )
+                                )
                         else:
                             # Branch mispredict squash: checkpoint CAM lookup
                             # and restore (original ADR 0005 path).
@@ -1046,10 +1079,16 @@ class RenameCL(Component):
                                 if (
                                     s._state_ckpt_meta_valid[slot]
                                     and s._state_ckpt_meta_tid[slot] == tid
-                                    and s._state_ckpt_meta_seqnum[slot] <= squash_sq
+                                    and s._state_ckpt_meta_seqnum[slot]
+                                    <= squash_sq
                                 ):
-                                    if s._state_ckpt_meta_seqnum[slot] > best_seqnum:
-                                        best_seqnum = s._state_ckpt_meta_seqnum[slot]
+                                    if (
+                                        s._state_ckpt_meta_seqnum[slot]
+                                        > best_seqnum
+                                    ):
+                                        best_seqnum = (
+                                            s._state_ckpt_meta_seqnum[slot]
+                                        )
                                         found_slot = slot
 
                             if found_slot >= 0:
@@ -1061,23 +1100,34 @@ class RenameCL(Component):
                                 # Buffer metadata invalidation for local mirror
                                 # (younger checkpoints invalidated on restore).
                                 s._pending_ckpt_meta_inval = (tid, best_seqnum)
-                                if s.call_rename_map_ckpt_restore.rdy.method is None or s.call_rename_map_ckpt_restore.rdy():
+                                if (
+                                    s.call_rename_map_ckpt_restore.rdy.method
+                                    is None
+                                    or s.call_rename_map_ckpt_restore.rdy()
+                                ):
                                     ckpt_req = s._pre_ckpt_restore_req
                                     ckpt_req.rmap_ckpt_restore_valid = True
                                     ckpt_req.rmap_ckpt_restore_id = found_slot
                                     ckpt_req.rmap_ckpt_restore_tid = tid
-                                    ckpt_req.rmap_ckpt_restore_seqnum = squash_sq
+                                    ckpt_req.rmap_ckpt_restore_seqnum = (
+                                        squash_sq
+                                    )
                                     s.call_rename_map_ckpt_restore(ckpt_req)
                                 # ADR 0005: Notify ROB to update its
                                 # ckpt_seqnum/ckpt_slot_index metadata
                                 # (spec §1.5).  Guarded so standalone
                                 # Rename tests (unconnected CallerIfcCL)
                                 # do not crash.
-                                if (s.rob_ckpt_restore.rdy.method is not None
-                                        and s.rob_ckpt_restore.rdy()):
-                                    s.rob_ckpt_restore(ROBCkptRestoreReq(
-                                        tid=tid, seqnum=best_seqnum,
-                                    ))
+                                if (
+                                    s.rob_ckpt_restore.rdy.method is not None
+                                    and s.rob_ckpt_restore.rdy()
+                                ):
+                                    s.rob_ckpt_restore(
+                                        ROBCkptRestoreReq(
+                                            tid=tid,
+                                            seqnum=best_seqnum,
+                                        )
+                                    )
                             else:
                                 # CAM miss (architectural impossibility per
                                 # ADR 0005 interval-counter safety net, but
@@ -1099,7 +1149,9 @@ class RenameCL(Component):
                         s._next_stalls_iew[tid] = False
 
                     # R15 fix: Cache ROB squashing flag via next-state.
-                    s._next_rob_squashing[tid] = bc.bc_rename_rob_squashing[tid]
+                    s._next_rob_squashing[tid] = bc.bc_rename_rob_squashing[
+                        tid
+                    ]
 
                     # Cache occupancy signals (Spec Section 1.9)
                     free_rob[tid] = bc.bc_free_rob_entries[tid]
@@ -1113,7 +1165,9 @@ class RenameCL(Component):
             # Distribute instructions to insts[tid] or skidBuffer[tid]
             # based on committed status.
             # --------------------------------------------------------------
-            decode_req = s._pending_decode_req if s._pending_decode_valid else None
+            decode_req = (
+                s._pending_decode_req if s._pending_decode_valid else None
+            )
             s._pending_decode_req = None
             s._pending_decode_valid = False
 
@@ -1206,7 +1260,10 @@ class RenameCL(Component):
                         if walk.rob_free_walk_done:
                             s._next_free_walk_done[tid] = True
 
-                        if s._next_replay_walk_done[tid] and s._next_free_walk_done[tid]:
+                        if (
+                            s._next_replay_walk_done[tid]
+                            and s._next_free_walk_done[tid]
+                        ):
                             # Both walks complete — transition based on
                             # resume flags (Spec Section 3.8, 6.3).
                             if s._next_resume_serialize[tid]:
@@ -1220,7 +1277,9 @@ class RenameCL(Component):
                                     RenameStatus.Unblocking
                                 )
                             else:
-                                s._next_rename_status[tid] = RenameStatus.Running
+                                s._next_rename_status[tid] = (
+                                    RenameStatus.Running
+                                )
                         # If not both done, stay in Squashing
                     continue
 
@@ -1431,7 +1490,9 @@ class RenameCL(Component):
                         # R15 fix: set via next-state pattern.
                         s._pending_serialize_inst_set_valid[tid] = True
                         s._pending_serialize_inst_set_val[tid] = inst
-                        s._next_rename_status[tid] = RenameStatus.SerializeStall
+                        s._next_rename_status[tid] = (
+                            RenameStatus.SerializeStall
+                        )
                         s._next_bc_rename_block[tid] = True
                         # Pop this instruction from the queue
                         _queue_pop(source, tid)
@@ -1446,41 +1507,23 @@ class RenameCL(Component):
 
                     collected.append((inst, ri_inst))  # cl_check: allow=R24
 
-                # ADR 0005: Initiate checkpoint save if trigger detected
-                # and no save is already pending (Spec §3.9).  Uses local
-                # mirror for next-free slot (avoids R26 direct call).
-                if ckpt_trigger_offset >= 0 and not s._state_ckpt_save_pending[tid]:
-                    save_slot = s._state_ckpt_next_free_local
-                    if (
-                        s.call_rename_map_ckpt_save.rdy.method is None
-                        or s.call_rename_map_ckpt_save.rdy()
-                    ):
-                        ckpt_save_req = s._pre_ckpt_save_req
-                        ckpt_save_req.rmap_ckpt_save_valid = True
-                        ckpt_save_req.rmap_ckpt_id = save_slot
-                        ckpt_save_req.rmap_ckpt_tid = tid
-                        ckpt_save_req.rmap_ckpt_seqnum = ckpt_trigger_seqnum
-                        s.call_rename_map_ckpt_save(ckpt_save_req)
-                        s._next_ckpt_save_pending[tid] = True
-                        # Buffer metadata update for local mirror
-                        s._pending_ckpt_meta_save = (
-                            save_slot, tid, ckpt_trigger_seqnum
-                        )
-                        # ADR 0005: Notify ROB to update its
-                        # ckpt_seqnum/ckpt_slot_index metadata
-                        # (spec §1.5).  Guarded so standalone Rename
-                        # tests (unconnected CallerIfcCL) do not crash.
-                        if (s.rob_ckpt_save.rdy.method is not None
-                                and s.rob_ckpt_save.rdy()):
-                            s.rob_ckpt_save(ROBCkptSaveReq(
-                                tid=tid, seqnum=ckpt_trigger_seqnum,
-                            ))
+                    # C5 (Spec §4.8 Pre-rename capture): once a checkpoint
+                    # trigger is detected and collected, STOP collecting
+                    # younger instructions.  The checkpoint must capture
+                    # spec_map state up to (and including) the trigger -- NOT
+                    # younger instructions that would be renamed in the same
+                    # bundle and pollute the saved snapshot.  Without this
+                    # break, a younger instruction (e.g. li tp,0 from the next
+                    # test case, speculatively fetched past a branch) can
+                    # rename tp in the same @update_ff beat, and the checkpoint
+                    # saves the WRONG mapping.
+                    if ckpt_trigger_offset == offset:
+                        break
 
                 if len(collected) == 0:
                     # Could not collect any (LQ/SQ full or serialize stall)
-                    if (
-                        s._next_rename_status[tid]
-                        not in (RenameStatus.SerializeStall,)
+                    if s._next_rename_status[tid] not in (
+                        RenameStatus.SerializeStall,
                     ):
                         s._next_bc_rename_block[tid] = True
                         # ADR 0005: Don't transition to Blocked if a
@@ -1571,6 +1614,57 @@ class RenameCL(Component):
                         s._next_rename_status[tid] = RenameStatus.Blocked
                     continue
 
+                # ADR 0005: Initiate checkpoint save ONLY after rename_bundle
+                # succeeds (Spec §3.9, §4.8 C5).  Previously this call was
+                # placed BEFORE rename_bundle; if rename_bundle failed
+                # (FreeList empty), the checkpoint_save was orphaned --
+                # buffered but the trigger was NOT renamed.  The orphaned
+                # save was applied in a later cycle, by which time younger
+                # instructions had been renamed, polluting the saved
+                # spec_map snapshot (e.g. li tp,0 from the next test case
+                # overwriting the loop counter's mapping).  Moving it here
+                # guarantees the save is atomic with a successful rename.
+                # Guard ckpt_trigger_offset < num_renamed ensures the
+                # trigger was actually collected (SerializeBefore pops the
+                # trigger before append, so it is NOT in collected).
+                if (
+                    ckpt_trigger_offset >= 0
+                    and ckpt_trigger_offset < num_renamed
+                    and not s._state_ckpt_save_pending[tid]
+                ):
+                    save_slot = s._state_ckpt_next_free_local
+                    if (
+                        s.call_rename_map_ckpt_save.rdy.method is None
+                        or s.call_rename_map_ckpt_save.rdy()
+                    ):
+                        ckpt_save_req = s._pre_ckpt_save_req
+                        ckpt_save_req.rmap_ckpt_save_valid = True
+                        ckpt_save_req.rmap_ckpt_id = save_slot
+                        ckpt_save_req.rmap_ckpt_tid = tid
+                        ckpt_save_req.rmap_ckpt_seqnum = ckpt_trigger_seqnum
+                        s.call_rename_map_ckpt_save(ckpt_save_req)
+                        s._next_ckpt_save_pending[tid] = True
+                        # Buffer metadata update for local mirror
+                        s._pending_ckpt_meta_save = (
+                            save_slot,
+                            tid,
+                            ckpt_trigger_seqnum,
+                        )
+                        # ADR 0005: Notify ROB to update its
+                        # ckpt_seqnum/ckpt_slot_index metadata
+                        # (spec §1.5).  Guarded so standalone Rename
+                        # tests (unconnected CallerIfcCL) do not crash.
+                        if (
+                            s.rob_ckpt_save.rdy.method is not None
+                            and s.rob_ckpt_save.rdy()
+                        ):
+                            s.rob_ckpt_save(
+                                ROBCkptSaveReq(
+                                    tid=tid,
+                                    seqnum=ckpt_trigger_seqnum,
+                                )
+                            )
+
                 # --------------------------------------------------
                 # Build sb_unset request and call (Spec Section 3.4)
                 # MUST be called BEFORE sb_query so the query sees the
@@ -1584,7 +1678,9 @@ class RenameCL(Component):
                 sb_unset_req = s._pre_sb_unset_req
                 for slot in range(s._cfg_max_width * s._cfg_max_dest_regs):
                     sb_unset_req.sb_unset_valid[slot] = False
-                    sb_unset_req.sb_unset_phys_reg[slot] = s._make_phys_reg_id()
+                    sb_unset_req.sb_unset_phys_reg[slot] = (
+                        s._make_phys_reg_id()
+                    )
                 for inst_idx in range(s._cfg_max_width * s._cfg_max_dest_regs):
                     if inst_idx >= num_renamed:
                         break
@@ -1610,7 +1706,9 @@ class RenameCL(Component):
                 sb_query_req = s._pre_sb_query_req
                 for slot in range(s._cfg_max_width * s._cfg_max_src_regs):
                     sb_query_req.sb_query_valid[slot] = False
-                    sb_query_req.sb_query_phys_reg[slot] = s._make_phys_reg_id()
+                    sb_query_req.sb_query_phys_reg[slot] = (
+                        s._make_phys_reg_id()
+                    )
                 for inst_idx in range(s._cfg_max_width * s._cfg_max_dest_regs):
                     if inst_idx >= num_renamed:
                         break
@@ -1650,7 +1748,10 @@ class RenameCL(Component):
                         if s_idx >= ri_inst.ri_inst_num_srcs:
                             break
                         slot = src_base + s_idx
-                        if slot < P.MaxWidth * s._cfg_max_src_regs and lookup_resp.lookup_resp_valid[slot]:
+                        if (
+                            slot < P.MaxWidth * s._cfg_max_src_regs
+                            and lookup_resp.lookup_resp_valid[slot]
+                        ):
                             ri_inst.ri_inst_phys_src_reg[s_idx] = (
                                 lookup_resp.lookup_phys_reg[slot]
                             )
@@ -1676,8 +1777,7 @@ class RenameCL(Component):
                 # divergence where ROB has the entry but IQ doesn't.
                 # --------------------------------------------------
                 _iew_rdy = (
-                    s.rename_to_iew.rdy.method is None
-                    or s.rename_to_iew.rdy()
+                    s.rename_to_iew.rdy.method is None or s.rename_to_iew.rdy()
                 )
                 if not _iew_rdy:
                     s._next_bc_rename_block[tid] = True
@@ -1696,7 +1796,9 @@ class RenameCL(Component):
                     rob_insert_req.rob_insert_set_can_commit[j] = False
                     rob_insert_req.rob_insert_set_executed[j] = False
                     for d_idx in range(s._cfg_max_dest_regs):
-                        rob_insert_req.rob_insert_allocated_new[j][d_idx] = False
+                        rob_insert_req.rob_insert_allocated_new[j][
+                            d_idx
+                        ] = False
                 rob_insert_req.rob_insert_thread = tid
 
                 for inst_idx in range(s._cfg_max_width * s._cfg_max_dest_regs):
@@ -1704,7 +1806,9 @@ class RenameCL(Component):
                         break
                     _, ri_inst = collected[inst_idx]
                     rob_insert_req.rob_insert_req_valid[inst_idx] = True
-                    rob_insert_req.rob_insert_inst[inst_idx] = ri_inst.to_dict()
+                    rob_insert_req.rob_insert_inst[inst_idx] = (
+                        ri_inst.to_dict()
+                    )
                     rob_insert_req.rob_insert_set_can_commit[inst_idx] = (
                         ri_inst.ri_inst_is_nop
                         or ri_inst.ri_inst_is_store_conditional
@@ -1724,11 +1828,9 @@ class RenameCL(Component):
                         if slot < P.MaxWidth * s._cfg_max_dest_regs:
                             new_phys = rename_resp.rename_new_phys_reg[slot]
                             prev_phys = rename_resp.rename_prev_phys_reg[slot]
-                            rob_insert_req.rob_insert_allocated_new[
-                                inst_idx
-                            ][d_idx] = (
-                                new_phys.flat_index != prev_phys.flat_index
-                            )
+                            rob_insert_req.rob_insert_allocated_new[inst_idx][
+                                d_idx
+                            ] = (new_phys.flat_index != prev_phys.flat_index)
 
                 # Call rob_insert (external CallerIfcCL)
                 rob_insert_resp = None
@@ -1884,7 +1986,9 @@ class RenameCL(Component):
                 # R15 fix: reset next-state vars for formerly-waivered writes
                 s._next_squash_seqnum = [0] * s._cfg_max_threads
                 s._next_rob_squashing = [False] * s._cfg_max_threads
-                s._pending_serialize_inst_set_valid = [False] * s._cfg_max_threads
+                s._pending_serialize_inst_set_valid = [
+                    False
+                ] * s._cfg_max_threads
                 s._pending_serialize_inst_set_val = [None] * s._cfg_max_threads
                 s._pending_serialize_inst_clear = [False] * s._cfg_max_threads
                 # ADR 0005: reset checkpoint next-state
@@ -1909,15 +2013,9 @@ class RenameCL(Component):
                 s._pending_walk = None
                 s._pending_walk_valid = False
                 # ADR 0005: reset checkpoint metadata mirror
-                s._state_ckpt_meta_valid = (
-                    [False] * s._cfg_num_checkpoints
-                )
-                s._state_ckpt_meta_tid = (
-                    [0] * s._cfg_num_checkpoints
-                )
-                s._state_ckpt_meta_seqnum = (
-                    [0] * s._cfg_num_checkpoints
-                )
+                s._state_ckpt_meta_valid = [False] * s._cfg_num_checkpoints
+                s._state_ckpt_meta_tid = [0] * s._cfg_num_checkpoints
+                s._state_ckpt_meta_seqnum = [0] * s._cfg_num_checkpoints
                 s._state_ckpt_next_free_local = 0
                 s._pending_ckpt_meta_save = None
                 s._pending_ckpt_meta_inval = None
@@ -1931,9 +2029,9 @@ class RenameCL(Component):
                 for tid in range(s._cfg_max_threads):
                     s._state_rename_status[tid] = s._next_rename_status[tid]
                     s._state_stalls_iew[tid] = s._next_stalls_iew[tid]
-                    s._state_resume_serialize[tid] = (
-                        s._next_resume_serialize[tid]
-                    )
+                    s._state_resume_serialize[tid] = s._next_resume_serialize[
+                        tid
+                    ]
                     s._state_resume_unblocking[tid] = (
                         s._next_resume_unblocking[tid]
                     )
@@ -1961,18 +2059,18 @@ class RenameCL(Component):
 
                     # ADR 0005: commit checkpoint next-state (Spec §3.8, §3.9)
                     s._state_ckpt_seqnum[tid] = s._next_ckpt_seqnum[tid]
-                    s._state_restore_pending[tid] = (
-                        s._next_restore_pending[tid]
-                    )
+                    s._state_restore_pending[tid] = s._next_restore_pending[
+                        tid
+                    ]
                     s._state_ckpt_save_pending[tid] = (
                         s._next_ckpt_save_pending[tid]
                     )
-                    s._state_interval_counter[tid] = (
-                        s._next_interval_counter[tid]
-                    )
-                    s._state_replay_walk_done[tid] = (
-                        s._next_replay_walk_done[tid]
-                    )
+                    s._state_interval_counter[tid] = s._next_interval_counter[
+                        tid
+                    ]
+                    s._state_replay_walk_done[tid] = s._next_replay_walk_done[
+                        tid
+                    ]
                     s._state_free_walk_done[tid] = s._next_free_walk_done[tid]
 
                 s._state_rr_ptr = s._next_rr_ptr
@@ -2022,7 +2120,9 @@ class RenameCL(Component):
                     # 2. Push_front (m11: SerializeStall re-queue when
                     #    skid is non-empty, Spec §3.6 step 5, §6.3).
                     if s._pending_skid_push_front[tid] is not None:
-                        s._state_skid_buffer[tid].insert(  # cl_check: allow=R24
+                        s._state_skid_buffer[
+                            tid
+                        ].insert(  # cl_check: allow=R24
                             0, s._pending_skid_push_front[tid]
                         )
                         s._pending_skid_push_front[tid] = None
@@ -2030,7 +2130,9 @@ class RenameCL(Component):
                     # 3. Pushes (append before pops for same-cycle
                     #    push-then-pop visibility)
                     if s._pending_skid_push[tid]:
-                        s._state_skid_buffer[tid].extend(  # cl_check: allow=R24
+                        s._state_skid_buffer[
+                            tid
+                        ].extend(  # cl_check: allow=R24
                             s._pending_skid_push[tid]
                         )
                         s._pending_skid_push[tid] = []
@@ -2038,9 +2140,9 @@ class RenameCL(Component):
                     # 4. Pops
                     if s._pending_skid_pop_count[tid] > 0:
                         pc = s._pending_skid_pop_count[tid]
-                        s._state_skid_buffer[tid] = (
-                            s._state_skid_buffer[tid][pc:]
-                        )
+                        s._state_skid_buffer[tid] = s._state_skid_buffer[tid][
+                            pc:
+                        ]
                         s._pending_skid_pop_count[tid] = 0
 
                 # ADR 0005: Apply checkpoint metadata mirror updates
@@ -2052,14 +2154,12 @@ class RenameCL(Component):
                     s._state_ckpt_meta_tid[m_slot] = m_tid
                     s._state_ckpt_meta_seqnum[m_slot] = m_seqnum
                     s._state_ckpt_next_free_local = (
-                        (m_slot + 1) % s._cfg_num_checkpoints
-                    )
+                        m_slot + 1
+                    ) % s._cfg_num_checkpoints
                     s._pending_ckpt_meta_save = None
 
                 if s._pending_ckpt_meta_inval is not None:
-                    inval_tid, restored_seqnum = (
-                        s._pending_ckpt_meta_inval
-                    )
+                    inval_tid, restored_seqnum = s._pending_ckpt_meta_inval
                     for m in range(s._cfg_num_checkpoints):
                         if (
                             s._state_ckpt_meta_valid[m]

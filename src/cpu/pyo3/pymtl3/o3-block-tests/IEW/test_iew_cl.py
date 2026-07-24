@@ -13,13 +13,22 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
-from o3.interfaces.lsq_dcache_ifc import LoadDCacheResp, StoreDCacheResp, LoadToDCacheReq, StoreToDCacheReq, VAProbeResp
-
-from conftest import make_iew, drive_bc_iew_squash, drive_stalls_drain
+from conftest import (
+    drive_bc_iew_squash,
+    drive_stalls_drain,
+    make_iew,
+)
 from o3.interfaces.fu_complete_ifc import (
     FUCompleteBundle,
     FUDestResult,
     WBInfo,
+)
+from o3.interfaces.lsq_dcache_ifc import (
+    LoadDCacheResp,
+    LoadToDCacheReq,
+    StoreDCacheResp,
+    StoreToDCacheReq,
+    VAProbeResp,
 )
 from o3.interfaces.rename_iew_ifc import RenameToIEWReq
 from o3.interfaces.types import (
@@ -48,7 +57,21 @@ def _make_inst_dict(
     mem_size=0,
     IsNonSpeculative=False,
     IsAtomic=False,
+    pc=0x1000,
+    inst_size=4,
+    pred_pc=None,
 ):
+    """Build a RenameToIEWReq entry dict.
+
+    pred_pc: predicted next PC (BPU target). When None, defaults to
+    pc + inst_size (predicted not-taken). This is the value that the
+    real pipeline propagates as ri_inst_pred_pc (FTQ → fetch → decode →
+    rename). Dispatch reads ri_inst_pred_pc and writes it to
+    inst.pred_target, which FUPool compares against the actual branch
+    target to detect mispredicts. Setting pred_pc here (rather than
+    directly on inst.pred_target) matches the real data flow and avoids
+    being silently overwritten by dispatch's default (pc+4).
+    """
     d = {"seqnum": seqnum, "tid": tid, "op_class": op_class}
     if phys_src:
         d["phys_src_reg"] = [r.to_dict() for r in phys_src]
@@ -59,8 +82,16 @@ def _make_inst_dict(
     d["IsStore"] = is_store
     d["IsNonSpeculative"] = IsNonSpeculative
     d["IsAtomic"] = IsAtomic
-    d["pc"] = 0x1000
+    d["pc"] = pc
+    d["ri_inst_pc"] = pc
+    d["ri_inst_size"] = inst_size
     d["mem_size"] = mem_size
+    # Predicted next PC: BPU-predicted target propagated through the
+    # pipeline as ri_inst_pred_pc. Default = pc + inst_size (predicted
+    # not-taken). Dispatch reads this to set inst.pred_target.
+    if pred_pc is None:
+        pred_pc = pc + inst_size
+    d["ri_inst_pred_pc"] = pred_pc
     if inst is not None:
         d["inst"] = inst
     return d
@@ -160,7 +191,6 @@ def _make_fadd_s_inst(rd=10, rs1=8, rs2=9):
     )
     return Decoder().decode_inst(encoding, 1)
 
-
     imm = offset  # B-type: imm[12|10:5|4:1|11]
     encoding = (
         ((imm >> 12) & 1) << 31
@@ -174,13 +204,10 @@ def _make_fadd_s_inst(rd=10, rs1=8, rs2=9):
     )
     return Decoder().decode_inst(encoding, 1)
 
-
     encoding = (csr << 20) | (rs1 << 15) | (0x1 << 12) | (rd << 7) | 0x73
     return Decoder().decode_inst(encoding, 1)
 
-
     return Decoder().decode_inst(0x00000073, 1)
-
 
     imm = offset  # J-type: imm[20|10:1|11|19:12]
     encoding = (
@@ -201,7 +228,6 @@ def _make_addi_inst(rd=10, rs1=10, imm=5):
     encoding = (imm << 20) | (rs1 << 15) | (0 << 12) | (rd << 7) | 0x13
     return Decoder().decode_inst(encoding, 1)
 
-
     imm = offset  # B-type: imm[12|10:5|4:1|11]
     encoding = (
         ((imm >> 12) & 1) << 31
@@ -215,13 +241,10 @@ def _make_addi_inst(rd=10, rs1=10, imm=5):
     )
     return Decoder().decode_inst(encoding, 1)
 
-
     encoding = (csr << 20) | (rs1 << 15) | (0x1 << 12) | (rd << 7) | 0x73
     return Decoder().decode_inst(encoding, 1)
 
-
     return Decoder().decode_inst(0x00000073, 1)
-
 
     imm = offset  # J-type: imm[20|10:1|11|19:12]
     encoding = (
@@ -246,7 +269,6 @@ def _make_lw_inst(rd=10, rs1=11, imm=0):
     encoding = (imm << 20) | (rs1 << 15) | (0b010 << 12) | (rd << 7) | 0x03
     return Decoder().decode_inst(encoding, 1)
 
-
     imm = offset  # B-type: imm[12|10:5|4:1|11]
     encoding = (
         ((imm >> 12) & 1) << 31
@@ -260,13 +282,10 @@ def _make_lw_inst(rd=10, rs1=11, imm=0):
     )
     return Decoder().decode_inst(encoding, 1)
 
-
     encoding = (csr << 20) | (rs1 << 15) | (0x1 << 12) | (rd << 7) | 0x73
     return Decoder().decode_inst(encoding, 1)
 
-
     return Decoder().decode_inst(0x00000073, 1)
-
 
     imm = offset  # J-type: imm[20|10:1|11|19:12]
     encoding = (
@@ -301,7 +320,6 @@ def _make_sw_inst(rs2=10, rs1=11, imm=0):
     )
     return Decoder().decode_inst(encoding, 1)
 
-
     imm = offset  # B-type: imm[12|10:5|4:1|11]
     encoding = (
         ((imm >> 12) & 1) << 31
@@ -315,13 +333,10 @@ def _make_sw_inst(rs2=10, rs1=11, imm=0):
     )
     return Decoder().decode_inst(encoding, 1)
 
-
     encoding = (csr << 20) | (rs1 << 15) | (0x1 << 12) | (rd << 7) | 0x73
     return Decoder().decode_inst(encoding, 1)
 
-
     return Decoder().decode_inst(0x00000073, 1)
-
 
     imm = offset  # J-type: imm[20|10:1|11|19:12]
     encoding = (
@@ -513,7 +528,10 @@ class TestE2EIntCluster:
         assert (20, 300) in rf, f"Expected rf_write(20, 300), got {rf}"
 
         # Verify rob_update: seqnum=1
-        rob = [u.wb_rob_update_seqnum[0] for u in [a[0] for a in caps["rob_updates"]]]
+        rob = [
+            u.wb_rob_update_seqnum[0]
+            for u in [a[0] for a in caps["rob_updates"]]
+        ]
         assert 1 in rob, f"Expected rob_update with seqnum=1, got {rob}"
 
     def test_addi_imm_completes_through_int_cluster(self):
@@ -672,14 +690,17 @@ class TestE2EWbFaultPath:
         dut = make_iew()
 
         inst = _make_ecall_inst()
-        req = _make_rename_req([
-            _make_inst_dict(
-                seqnum=42, tid=0,
-                op_class="IprAccessOp",
-                IsNonSpeculative=True,
-                inst=inst,
-            )
-        ])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=42,
+                    tid=0,
+                    op_class="IprAccessOp",
+                    IsNonSpeculative=True,
+                    inst=inst,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
 
         # Tick: dispatch → BranchIQ (non-spec, blocked)
@@ -693,9 +714,9 @@ class TestE2EWbFaultPath:
                 break
             dut.sim_tick()
 
-        assert dut.write_back.pending_complete, (
-            "ECALL did not reach WriteBack — pipeline broken"
-        )
+        assert (
+            dut.write_back.pending_complete
+        ), "ECALL did not reach WriteBack — pipeline broken"
 
 
 class TestE2EWbCsrWritePath:
@@ -719,22 +740,26 @@ class TestE2EWbCsrWritePath:
         def _cap_csr(*a, **kw):
             csr_calls.append(a)
             _orig(*a, **kw)
+
         dut.write_back.wb_csr_write.method = _cap_csr
 
         # Pre-load CSR value for source register
         dut.phys_reg_file.state_int[10] = 0xDEAD
 
         inst = _make_csrrw_inst(csr=0x001, rs1=10, rd=11)
-        req = _make_rename_req([
-            _make_inst_dict(
-                seqnum=99, tid=0,
-                op_class="IprAccessOp",
-                IsNonSpeculative=True,
-                phys_src=[PhysRegId(REG_CLASS_INT, 10, 10)],
-                phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
-                inst=inst,
-            )
-        ])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=99,
+                    tid=0,
+                    op_class="IprAccessOp",
+                    IsNonSpeculative=True,
+                    phys_src=[PhysRegId(REG_CLASS_INT, 10, 10)],
+                    phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
+                    inst=inst,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
 
         # Tick: dispatch → BranchIQ (non-spec, blocked)
@@ -751,7 +776,9 @@ class TestE2EWbCsrWritePath:
                 break
             dut.sim_tick()
 
-        assert csr_calls, "wb_csr_write never fired — CSRRW did not propagate through pipeline"
+        assert (
+            csr_calls
+        ), "wb_csr_write never fired — CSRRW did not propagate through pipeline"
 
 
 class TestE2EMispredictToCommit:
@@ -780,10 +807,12 @@ class TestE2EMispredictToCommit:
 
         # Spy on iew_to_commit CallerIfcCL
         _orig = dut.iew_to_commit.method
+
         def _cap(req):
             commit_calls.append(req)
             if _orig is not None:
                 _orig(req)
+
         dut.iew_to_commit.method = _cap
 
         # Pre-load register values for BEQ comparison
@@ -801,12 +830,17 @@ class TestE2EMispredictToCommit:
             PhysRegId(REG_CLASS_INT, 10, 10),
             PhysRegId(REG_CLASS_INT, 11, 11),
         ]
-        req = _make_rename_req([
-            _make_inst_dict(
-                seqnum=77, tid=0, op_class="BRANCH",
-                phys_src=phys_src, inst=inst,
-            )
-        ])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=77,
+                    tid=0,
+                    op_class="BRANCH",
+                    phys_src=phys_src,
+                    inst=inst,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
 
         for _ in range(30):
@@ -814,7 +848,9 @@ class TestE2EMispredictToCommit:
                 break
             dut.sim_tick()
 
-        assert commit_calls, "iew_to_commit never fired — BEQ did not propagate through pipeline"
+        assert (
+            commit_calls
+        ), "iew_to_commit never fired — BEQ did not propagate through pipeline"
         req = commit_calls[0]
         assert req.ic_squash[0] is True
         assert req.ic_squash_seqnum[0] == 77
@@ -978,7 +1014,9 @@ class TestE2ELoadMemoryPath:
         # was fired alongside dtlb_req but stubbed to no-op in conftest, so
         # we must manually drive the response to complete the translation.
         # hit=False forces a D-Cache lookup (no L1 hit shortcut).
-        dut.dcache_va_probe_resp(VAProbeResp(tag=tag, hit=False, data=0))  # tag, hit, data
+        dut.dcache_va_probe_resp(
+            VAProbeResp(tag=tag, hit=False, data=0)
+        )  # tag, hit, data
 
         # Tick until D-Cache load request fires
         for _ in range(10):
@@ -1009,7 +1047,9 @@ class TestE2ELoadMemoryPath:
         ), f"dcache_load_pa_req is_frag1: expected False, got {load_req.is_frag1}"
 
         # Respond to D-Cache: return data=0xCAFE
-        dut.lsq_dcache_load_resp(LoadDCacheResp(idx=tag, is_frag1=False, data=0xCAFE, fault=0))  # tag, data, fault
+        dut.lsq_dcache_load_resp(
+            LoadDCacheResp(idx=tag, is_frag1=False, data=0xCAFE, fault=0)
+        )  # tag, data, fault
 
         # Tick until rf_write fires (D-Cache resp → lsq_execute_resp → WB → rf_write).
         # AddressCalcFU skips fu_complete for LDA uops — only lsq_execute_resp
@@ -1808,7 +1848,7 @@ class TestE2EIcSquashFunctional:
                     phys_dest=phys_dest,
                     inst=inst,
                     ready_idx=[True, True],  # sources ready
-                    IsNonSpeculative=True,   # block issue until released
+                    IsNonSpeculative=True,  # block issue until released
                 )
             ]
         )
@@ -2001,8 +2041,7 @@ class TestBranchClusterWiring:
         """
         # FU_Branch config: count=2 -> 2 BranchFU instances
         assert P.NumFUs_Branch == 2, (
-            f"Expected 2 branch FUs (ADR 0031), "
-            f"got {P.NumFUs_Branch}"
+            f"Expected 2 branch FUs (ADR 0031), " f"got {P.NumFUs_Branch}"
         )
 
         # Verify IEW's FUPool has 2 branch FUs configured
@@ -2119,12 +2158,8 @@ class TestE2EVectorCluster:
         dut.sim_tick()  # Dispatch → IQ
 
         # VectorIQ should have the entry (or pending insert)
-        vector_iq_has_entry = (
-            len(dut.iq.vector_iq.pending_inserts) > 0
-            or any(
-                getattr(e, "valid", False)
-                for e in dut.iq.vector_iq.state_entries
-            )
+        vector_iq_has_entry = len(dut.iq.vector_iq.pending_inserts) > 0 or any(
+            getattr(e, "valid", False) for e in dut.iq.vector_iq.state_entries
         )
         int_iq_has_entry = len(dut.iq.int_iq.pending_inserts) > 0 or any(
             getattr(e, "valid", False) for e in dut.iq.int_iq.state_entries
@@ -2816,9 +2851,10 @@ class TestE2EPureMispredictToCommit:
         dut.phys_reg_file.state_int[10] = 7
 
         inst = _make_beq_inst(rs1=10, rs2=10, imm=0x100)
-        # Set WRONG prediction: not taken
+        # Set WRONG prediction: not taken. Pass pred_pc=pc+4 (the default)
+        # through inst_dict (ri_inst_pred_pc) so dispatch propagates it to
+        # inst.pred_target — matches the real FTQ→fetch→decode→rename flow.
         inst.pred_taken = False
-        inst.pred_target = 0
         inst.pc = 0x1000
         inst.npc = 0x1004
 
@@ -2836,6 +2872,7 @@ class TestE2EPureMispredictToCommit:
                     phys_src=phys_src,
                     phys_dest=phys_dest,
                     inst=inst,
+                    pred_pc=0x1004,  # predicted not-taken (pc+4)
                 )
             ]
         )
@@ -2846,13 +2883,13 @@ class TestE2EPureMispredictToCommit:
 
         req_out = calls[0]
         # Field 1: ic_squash[tid] - must be True for tid=0
-        assert req_out.ic_squash[0] is True, (
-            f"ic_squash[0]: expected True, got {req_out.ic_squash[0]}"
-        )
+        assert (
+            req_out.ic_squash[0] is True
+        ), f"ic_squash[0]: expected True, got {req_out.ic_squash[0]}"
         # Field 2: ic_squash_seqnum[tid] - must be the mispredicted seqnum
-        assert req_out.ic_squash_seqnum[0] == 50, (
-            f"ic_squash_seqnum[0]: expected 50, got {req_out.ic_squash_seqnum[0]}"
-        )
+        assert (
+            req_out.ic_squash_seqnum[0] == 50
+        ), f"ic_squash_seqnum[0]: expected 50, got {req_out.ic_squash_seqnum[0]}"
         # Field 3: ic_next_pc[tid] - must be actual_target (pc + imm)
         expected_target = 0x1000 + 0x100
         assert req_out.ic_next_pc[0] == expected_target, (
@@ -2860,9 +2897,9 @@ class TestE2EPureMispredictToCommit:
             f"got {hex(req_out.ic_next_pc[0])}"
         )
         # Field 4: ic_branch_taken[tid] - must be True (branch was taken)
-        assert req_out.ic_branch_taken[0] is True, (
-            f"ic_branch_taken[0]: expected True, got {req_out.ic_branch_taken[0]}"
-        )
+        assert (
+            req_out.ic_branch_taken[0] is True
+        ), f"ic_branch_taken[0]: expected True, got {req_out.ic_branch_taken[0]}"
         # Field 5: ic_include_squash_inst[tid] - False (branch already executed)
         assert req_out.ic_include_squash_inst[0] is False, (
             f"ic_include_squash_inst[0]: expected False, "
@@ -2889,9 +2926,12 @@ class TestE2EPureMispredictToCommit:
         dut.phys_reg_file.state_int[10] = 7
 
         inst = _make_bne_inst(rs1=10, rs2=10, imm=0x100)
-        # Set WRONG prediction: taken
+        # Set WRONG prediction: taken. Pass pred_pc=pc+imm through the
+        # inst_dict (ri_inst_pred_pc) so dispatch propagates it to
+        # inst.pred_target — this matches the real FTQ→fetch→decode→rename
+        # data flow. Setting inst.pred_target directly is silently
+        # overwritten by dispatch's default (pc+4).
         inst.pred_taken = True
-        inst.pred_target = 0x1000 + 0x100
         inst.pc = 0x1000
         inst.npc = 0x1004
 
@@ -2909,6 +2949,7 @@ class TestE2EPureMispredictToCommit:
                     phys_src=phys_src,
                     phys_dest=phys_dest,
                     inst=inst,
+                    pred_pc=0x1000 + 0x100,  # predicted taken to 0x1100
                 )
             ]
         )
@@ -2921,9 +2962,9 @@ class TestE2EPureMispredictToCommit:
         assert req_out.ic_squash[0] is True
         assert req_out.ic_squash_seqnum[0] == 51
         # Not taken -> next_pc = pc + 4
-        assert req_out.ic_next_pc[0] == 0x1004, (
-            f"ic_next_pc[0]: expected 0x1004, got {hex(req_out.ic_next_pc[0])}"
-        )
+        assert (
+            req_out.ic_next_pc[0] == 0x1004
+        ), f"ic_next_pc[0]: expected 0x1004, got {hex(req_out.ic_next_pc[0])}"
         assert req_out.ic_branch_taken[0] is False, (
             f"ic_branch_taken[0]: expected False (not taken), "
             f"got {req_out.ic_branch_taken[0]}"
@@ -2942,9 +2983,10 @@ class TestE2EPureMispredictToCommit:
         calls = _capture_iew_to_commit(dut)
 
         inst = _make_jal_inst(rd=10, imm=0x100)
-        # Set WRONG prediction: not taken
+        # Set WRONG prediction: not taken. Pass pred_pc=pc+4 through
+        # inst_dict (ri_inst_pred_pc) so dispatch propagates it to
+        # inst.pred_target — matches the real FTQ→fetch→decode→rename flow.
         inst.pred_taken = False
-        inst.pred_target = 0
         inst.pc = 0x1000
         inst.npc = 0x1004
 
@@ -2960,6 +3002,7 @@ class TestE2EPureMispredictToCommit:
                     phys_src=phys_src,
                     phys_dest=phys_dest,
                     inst=inst,
+                    pred_pc=0x1004,  # predicted not-taken (pc+4)
                 )
             ]
         )
@@ -3062,9 +3105,9 @@ class TestE2EPureSquashEffect:
 
         # Assert wb_rf_write did NOT fire for dest reg 20
         rf_writes_flat = [a[0] for a in caps["rf_writes"]]
-        assert 20 not in rf_writes_flat, (
-            f"Squashed IntMult produced rf_write for dest 20: {caps['rf_writes']}"
-        )
+        assert (
+            20 not in rf_writes_flat
+        ), f"Squashed IntMult produced rf_write for dest 20: {caps['rf_writes']}"
         # Supplementary: verify rob_update fired (squashed completions still
         # signal rob_update for wbOutstanding decrement)
         # Note: rob_update may or may not fire depending on squash timing.
@@ -3137,9 +3180,9 @@ class TestE2EPureSquashEffect:
 
         # Assert wb_rf_write did NOT fire for dest reg 20
         rf_writes_flat = [a[0] for a in caps["rf_writes"]]
-        assert 20 not in rf_writes_flat, (
-            f"Squashed ADD produced rf_write for dest 20: {caps['rf_writes']}"
-        )
+        assert (
+            20 not in rf_writes_flat
+        ), f"Squashed ADD produced rf_write for dest 20: {caps['rf_writes']}"
 
 
 # ---------------------------------------------------------------------------
@@ -3212,22 +3255,18 @@ class TestE2EPureLSQLoadPath:
                 break
             dut.sim_tick()
 
-        assert dtlb_req_calls, (
-            "lsq_dtlb_req never fired - LW load did not reach LSQ execute"
-        )
+        assert (
+            dtlb_req_calls
+        ), "lsq_dtlb_req never fired - LW load did not reach LSQ execute"
         args = dtlb_req_calls[0]
-        assert args[0] == 0, (
-            f"dtlb_req tag: expected 0, got {args[0]}"
-        )
-        assert args[1] == 0x1000, (
-            f"dtlb_req vaddr: expected 0x1000, got {hex(args[1])}"
-        )
-        assert args[2] == 0, (
-            f"dtlb_req tid: expected 0, got {args[2]}"
-        )
-        assert args[3] is True, (
-            f"dtlb_req is_load: expected True, got {args[3]}"
-        )
+        assert args[0] == 0, f"dtlb_req tag: expected 0, got {args[0]}"
+        assert (
+            args[1] == 0x1000
+        ), f"dtlb_req vaddr: expected 0x1000, got {hex(args[1])}"
+        assert args[2] == 0, f"dtlb_req tid: expected 0, got {args[2]}"
+        assert (
+            args[3] is True
+        ), f"dtlb_req is_load: expected True, got {args[3]}"
 
 
 class TestE2EPureLSQStorePath:
@@ -3296,13 +3335,13 @@ class TestE2EPureLSQStorePath:
                 break
             dut.sim_tick()
 
-        assert dtlb_req_calls, (
-            "lsq_dtlb_req never fired - SW store did not reach LSQ execute"
-        )
+        assert (
+            dtlb_req_calls
+        ), "lsq_dtlb_req never fired - SW store did not reach LSQ execute"
         args = dtlb_req_calls[0]
-        assert args[1] == 0x2000, (
-            f"dtlb_req vaddr: expected 0x2000, got {hex(args[1])}"
-        )
+        assert (
+            args[1] == 0x2000
+        ), f"dtlb_req vaddr: expected 0x2000, got {hex(args[1])}"
 
 
 class TestE2EPureCSRWrite:
@@ -3346,7 +3385,9 @@ class TestE2EPureCSRWrite:
 
         # CSRRW x10, 0x300, x11: write x11 to mstatus, old value in x10
         csr_num = 0x300
-        encoding = (csr_num << 20) | (11 << 15) | (0b001 << 12) | (10 << 7) | 0x73
+        encoding = (
+            (csr_num << 20) | (11 << 15) | (0b001 << 12) | (10 << 7) | 0x73
+        )
         inst = Decoder().decode_inst(encoding, 1)
         inst.csr_num = csr_num
         inst.csr_write_valid = True
@@ -3376,14 +3417,14 @@ class TestE2EPureCSRWrite:
                 break
             dut.sim_tick()
 
-        assert csr_write_calls, (
-            "wb_csr_write never fired - CSRRW did not complete to WriteBack"
-        )
+        assert (
+            csr_write_calls
+        ), "wb_csr_write never fired - CSRRW did not complete to WriteBack"
         args = csr_write_calls[0]
         # ADR 0011: new signature (tid, csr_num, value) — args[1] is csr_num
-        assert args[1] == 0x300, (
-            f"wb_csr_write csr_num: expected 0x300, got {hex(args[1])}"
-        )
+        assert (
+            args[1] == 0x300
+        ), f"wb_csr_write csr_num: expected 0x300, got {hex(args[1])}"
 
 
 class TestE2EPureFencePassThrough:
@@ -3409,18 +3450,18 @@ class TestE2EPureFencePassThrough:
         )
 
         # Verify LSQ's pending buffer is clean before the call
-        assert not dut.lsq.pending_fence_complete, (
-            "pending_fence_complete should be False before fence_complete call"
-        )
+        assert (
+            not dut.lsq.pending_fence_complete
+        ), "pending_fence_complete should be False before fence_complete call"
 
         # Call the alias - should drive the LSQ directly.
         # fence_complete takes a single seqnum argument.
         dut.fence_complete(42)
 
         # Verify the LSQ received it
-        assert dut.lsq.pending_fence_complete, (
-            "pending_fence_complete not set after fence_complete(42) call"
-        )
+        assert (
+            dut.lsq.pending_fence_complete
+        ), "pending_fence_complete not set after fence_complete(42) call"
         assert dut.lsq.pending_fence_complete_seqnum == 42, (
             f"pending_fence_complete_seqnum: expected 42, "
             f"got {dut.lsq.pending_fence_complete_seqnum}"
@@ -3489,9 +3530,9 @@ class TestE2EPureSRETFault:
                 break
             dut.sim_tick()
 
-        assert fault_calls, (
-            "wb_fault never fired - SRET U-mode fault did not reach WriteBack"
-        )
+        assert (
+            fault_calls
+        ), "wb_fault never fired - SRET U-mode fault did not reach WriteBack"
         args = fault_calls[0]
         assert args[2] == 1, (
             f"wb_fault fault_type: expected 1 (FAULT_ILLEGAL_SRET), "
@@ -3587,7 +3628,9 @@ class TestE2EPureCommitLoadsPath:
         assert dcache_load_calls, "D-Cache load req never fired"
 
         # Respond to D-Cache: load completes
-        dut.lsq_dcache_load_resp(LoadDCacheResp(idx=tag, is_frag1=False, data=0xCAFE, fault=0))
+        dut.lsq_dcache_load_resp(
+            LoadDCacheResp(idx=tag, is_frag1=False, data=0xCAFE, fault=0)
+        )
 
         # Tick for completion
         for _ in range(5):
@@ -3600,7 +3643,9 @@ class TestE2EPureCommitLoadsPath:
             if e["valid"] and e["seqnum"] == 1:
                 lq_idx = i
                 break
-        assert lq_idx is not None, "LQ entry with seqnum=1 not found before commit_loads"
+        assert (
+            lq_idx is not None
+        ), "LQ entry with seqnum=1 not found before commit_loads"
 
         # Record head before commit_loads
         head_before = dut.lsq.lq_core.state_lq_head[0]
@@ -3616,7 +3661,9 @@ class TestE2EPureCommitLoadsPath:
             f"commit_loads, got valid={entry['valid']}"
         )
         head_after = dut.lsq.lq_core.state_lq_head[0]
-        assert head_after == (head_before + 1) % dut.lsq.lq_core.cfg_lq_per_thread, (
+        assert (
+            head_after == (head_before + 1) % dut.lsq.lq_core.cfg_lq_per_thread
+        ), (
             f"LQ head should advance by 1: before={head_before}, "
             f"after={head_after}"
         )
@@ -3680,7 +3727,9 @@ class TestE2EPureNonSpecInstReady:
             if e["valid"] and e["seqnum"] == 1:
                 sq_idx = i
                 break
-        assert sq_idx is not None, "SQ entry with seqnum=1 not found after insert"
+        assert (
+            sq_idx is not None
+        ), "SQ entry with seqnum=1 not found after insert"
         assert dut.lsq.sq_store.state_sq[sq_idx]["non_spec"], (
             f"SQ entry should have non_spec=True (IsAtomic=True maps to "
             f"non_spec via insert_store), got non_spec={dut.lsq.sq_store.state_sq[sq_idx]['non_spec']}"
@@ -3720,9 +3769,9 @@ class TestE2EPureViolationAck:
 
         # One-time initial state setup (allowed by strict bar)
         dut.lsq.lq_core.state_violation_valid[0] = True
-        assert dut.lsq.lq_core.state_violation_valid[0], (
-            "Pre-condition: state_violation_valid[0] should be True"
-        )
+        assert dut.lsq.lq_core.state_violation_valid[
+            0
+        ], "Pre-condition: state_violation_valid[0] should be True"
 
         # Call violation_ack (external interface)
         dut.violation_ack(tid=0)
@@ -3812,9 +3861,9 @@ class TestE2EPureTLBIInv:
                 lq_idx = i
                 break
         assert lq_idx is not None, "LQ entry with seqnum=1 not found"
-        assert dut.lsq.lq_core.state_lq[lq_idx]["eff_addr_valid"], (
-            "Pre-condition: LQ entry should have eff_addr_valid=True after DTLB translation"
-        )
+        assert dut.lsq.lq_core.state_lq[lq_idx][
+            "eff_addr_valid"
+        ], "Pre-condition: LQ entry should have eff_addr_valid=True after DTLB translation"
 
         # Call tlbi_inv (external interface)
         dut.tlbi_inv(tid=0, addr=0)
@@ -3915,9 +3964,9 @@ class TestE2EPureSnoopInv:
             dut.sim_tick()
 
         first_load_count = len(dcache_load_calls)
-        assert first_load_count >= 1, (
-            "First dcache_load_pa_req should have fired (load in-flight)"
-        )
+        assert (
+            first_load_count >= 1
+        ), "First dcache_load_pa_req should have fired (load in-flight)"
 
         # Call snoop_inv with matching address (external interface)
         dut.snoop_inv(addr=0x1000)
@@ -4005,21 +4054,19 @@ class TestE2EPureStoreDTLBFullSignals:
         sq_tag = (1 << (cfg_tag_n + 1)) | 0
 
         # Signal 1: tag
-        assert args[0] == sq_tag, (
-            f"dtlb_req tag: expected {sq_tag}, got {args[0]}"
-        )
+        assert (
+            args[0] == sq_tag
+        ), f"dtlb_req tag: expected {sq_tag}, got {args[0]}"
         # Signal 2: vaddr (base address)
-        assert args[1] == 0x2000, (
-            f"dtlb_req vaddr: expected 0x2000, got {hex(args[1])}"
-        )
+        assert (
+            args[1] == 0x2000
+        ), f"dtlb_req vaddr: expected 0x2000, got {hex(args[1])}"
         # Signal 3: tid
-        assert args[2] == 0, (
-            f"dtlb_req tid: expected 0, got {args[2]}"
-        )
+        assert args[2] == 0, f"dtlb_req tid: expected 0, got {args[2]}"
         # Signal 4: is_load (False for stores)
-        assert args[3] is False, (
-            f"dtlb_req is_load: expected False for store, got {args[3]}"
-        )
+        assert (
+            args[3] is False
+        ), f"dtlb_req is_load: expected False for store, got {args[3]}"
 
 
 class TestE2EPureWbFaultFullSignals:
@@ -4080,13 +4127,9 @@ class TestE2EPureWbFaultFullSignals:
         assert fault_calls, "wb_fault never fired"
         args = fault_calls[0]
         # Signal 1: seqnum
-        assert args[0] == 4, (
-            f"wb_fault seqnum: expected 4, got {args[0]}"
-        )
+        assert args[0] == 4, f"wb_fault seqnum: expected 4, got {args[0]}"
         # Signal 2: tid
-        assert args[1] == 0, (
-            f"wb_fault tid: expected 0, got {args[1]}"
-        )
+        assert args[1] == 0, f"wb_fault tid: expected 0, got {args[1]}"
         # Signal 3: fault_type
         assert args[2] == 1, (
             f"wb_fault fault_type: expected 1 (FAULT_ILLEGAL_SRET), "
@@ -4128,7 +4171,9 @@ class TestE2EPureCsrWriteFullSignals:
         dut.phys_reg_file.state_int[11] = 0x1234
 
         csr_num = 0x300
-        encoding = (csr_num << 20) | (11 << 15) | (0b001 << 12) | (10 << 7) | 0x73
+        encoding = (
+            (csr_num << 20) | (11 << 15) | (0b001 << 12) | (10 << 7) | 0x73
+        )
         inst = Decoder().decode_inst(encoding, 1)
         inst.csr_num = csr_num
         inst.csr_write_valid = True
@@ -4161,17 +4206,15 @@ class TestE2EPureCsrWriteFullSignals:
         args = csr_write_calls[0]
         # ADR 0011: new signature (tid, csr_num, value)
         # Signal 1: tid
-        assert args[0] == 0, (
-            f"wb_csr_write tid: expected 0, got {args[0]}"
-        )
+        assert args[0] == 0, f"wb_csr_write tid: expected 0, got {args[0]}"
         # Signal 2: csr_num
-        assert args[1] == 0x300, (
-            f"wb_csr_write csr_num: expected 0x300, got {hex(args[1])}"
-        )
+        assert (
+            args[1] == 0x300
+        ), f"wb_csr_write csr_num: expected 0x300, got {hex(args[1])}"
         # Signal 3: data (the value from rs1 = p11 = 0x1234)
-        assert args[2] == 0x1234, (
-            f"wb_csr_write data: expected 0x1234, got {hex(args[2])}"
-        )
+        assert (
+            args[2] == 0x1234
+        ), f"wb_csr_write data: expected 0x1234, got {hex(args[2])}"
 
 
 class TestE2EPureMemViolationToCommit:
@@ -4252,15 +4295,15 @@ class TestE2EPureMemViolationToCommit:
         dut.sim_tick()
 
         # --- Assertions ---
-        assert commit_calls, (
-            "iew_to_commit never fired — violation→commit wire is broken"
-        )
+        assert (
+            commit_calls
+        ), "iew_to_commit never fired — violation→commit wire is broken"
         req = commit_calls[0]
 
         # ic_squash[0] = True
-        assert req.ic_squash[0] is True, (
-            f"ic_squash[0]: expected True, got {req.ic_squash[0]}"
-        )
+        assert (
+            req.ic_squash[0] is True
+        ), f"ic_squash[0]: expected True, got {req.ic_squash[0]}"
 
         # ic_squash_seqnum[0] = 5 (load seqnum)
         assert req.ic_squash_seqnum[0] == 5, (
@@ -4281,9 +4324,9 @@ class TestE2EPureMemViolationToCommit:
         )
 
         # ic_mispredict_inst = [] (not a branch mispredict)
-        assert req.ic_mispredict_inst == [], (
-            f"ic_mispredict_inst: expected [], got {req.ic_mispredict_inst}"
-        )
+        assert (
+            req.ic_mispredict_inst == []
+        ), f"ic_mispredict_inst: expected [], got {req.ic_mispredict_inst}"
 
         # ic_branch_taken[0] = False
         assert req.ic_branch_taken[0] is False, (
@@ -4579,7 +4622,9 @@ class TestE2EPureLoadDataReturnPath:
         assert dcache_load_calls, "D-Cache load req never fired"
 
         # Respond to D-Cache with data=0xCAFE
-        dut.lsq_dcache_load_resp(LoadDCacheResp(idx=tag, is_frag1=False, data=0xCAFE, fault=0))
+        dut.lsq_dcache_load_resp(
+            LoadDCacheResp(idx=tag, is_frag1=False, data=0xCAFE, fault=0)
+        )
 
         # Tick until lsq_execute_resp fires
         for _ in range(10):
@@ -4588,17 +4633,17 @@ class TestE2EPureLoadDataReturnPath:
             dut.sim_tick()
 
         # Verify lsq_execute_resp fired
-        assert lsq_resp_calls, (
-            "lsq_execute_resp never fired — load data did not reach WriteBack"
-        )
+        assert (
+            lsq_resp_calls
+        ), "lsq_execute_resp never fired — load data did not reach WriteBack"
 
         # Verify the bundle carries load data
         bundle = lsq_resp_calls[0]
         # LSQExecuteRespBundle stores load data in .result field.
         load_data = getattr(bundle, "result", None)
-        assert load_data == 0xCAFE, (
-            f"lsq_execute_resp result: expected 0xCAFE, got {hex(load_data) if load_data is not None else 'None'}"
-        )
+        assert (
+            load_data == 0xCAFE
+        ), f"lsq_execute_resp result: expected 0xCAFE, got {hex(load_data) if load_data is not None else 'None'}"
 
         # Tick until rf_write fires
         for _ in range(10):
@@ -4607,13 +4652,11 @@ class TestE2EPureLoadDataReturnPath:
             dut.sim_tick()
 
         # Verify rf_write fires with load data
-        assert caps["rf_writes"], (
-            "rf_write never fired — WriteBack did not process load completion"
-        )
+        assert caps[
+            "rf_writes"
+        ], "rf_write never fired — WriteBack did not process load completion"
         rf = [(a[0], a[1]) for a in caps["rf_writes"]]
-        assert (20, 0xCAFE) in rf, (
-            f"Expected rf_write(20, 0xCAFE), got {rf}"
-        )
+        assert (20, 0xCAFE) in rf, f"Expected rf_write(20, 0xCAFE), got {rf}"
 
 
 class TestE2EPureDirectCompletePath:
@@ -4798,16 +4841,15 @@ class TestE2EPureIcSquashFunctional:
             dut.sim_tick()
 
         # Verify iq_issue_int fired
-        assert issue_calls, (
-            "iq_issue_int never fired — ADD was not selected for issue"
-        )
+        assert (
+            issue_calls
+        ), "iq_issue_int never fired — ADD was not selected for issue"
 
         # Verify the issue request has squashed=True
         issue_req = issue_calls[0]
         squashed = getattr(issue_req, "squashed", None)
         assert squashed is True, (
-            f"iq_issue_int squashed flag: expected True, "
-            f"got {squashed}"
+            f"iq_issue_int squashed flag: expected True, " f"got {squashed}"
         )
 
 
@@ -4864,9 +4906,9 @@ class TestE2EPureFenceExecution:
         dut.nonSpecInstReady(42)
         dut.sim_tick()
 
-        assert not dut.lsq.sq_store.state_sq[0]["non_spec"], (
-            "SQ[0] non_spec should be False after nonSpecInstReady(42)"
-        )
+        assert not dut.lsq.sq_store.state_sq[0][
+            "non_spec"
+        ], "SQ[0] non_spec should be False after nonSpecInstReady(42)"
 
         # Step 2: Call fence_complete to clear fence entries (completed=True)
         dut.fence_complete(42)
@@ -4952,9 +4994,9 @@ class TestE2EPureSplitLoadPath:
                 break
             dut.sim_tick()
 
-        assert len(dtlb_req_calls) >= 2, (
-            f"Expected 2 DTLB reqs for split load, got {len(dtlb_req_calls)}"
-        )
+        assert (
+            len(dtlb_req_calls) >= 2
+        ), f"Expected 2 DTLB reqs for split load, got {len(dtlb_req_calls)}"
 
         # Extract tags and respond to each DTLB req + VA probe
         # Note: must interleave with sim_tick() — single pending slot
@@ -4989,22 +5031,22 @@ class TestE2EPureSplitLoadPath:
 
         # frag0: PA=0xFFD, idx=0 (lq_idx), is_frag1=False
         # frag1: PA=0x1000, idx=0 (lq_idx), is_frag1=True
-        assert req0.phys_addr == 0xFFD, (
-            f"frag0 PA: expected 0xFFD, got {hex(req0.phys_addr)}"
-        )
-        assert req1.phys_addr == 0x1000, (
-            f"frag1 PA: expected 0x1000, got {hex(req1.phys_addr)}"
-        )
+        assert (
+            req0.phys_addr == 0xFFD
+        ), f"frag0 PA: expected 0xFFD, got {hex(req0.phys_addr)}"
+        assert (
+            req1.phys_addr == 0x1000
+        ), f"frag1 PA: expected 0x1000, got {hex(req1.phys_addr)}"
         assert req0.is_frag1 != req1.is_frag1, (
             f"frag0 and frag1 is_frag1 flags should differ: "
             f"frag0={req0.is_frag1}, frag1={req1.is_frag1}"
         )
-        assert req0.is_frag1 is False, (
-            f"frag0 is_frag1 should be False, got {req0.is_frag1}"
-        )
-        assert req1.is_frag1 is True, (
-            f"frag1 is_frag1 should be True, got {req1.is_frag1}"
-        )
+        assert (
+            req0.is_frag1 is False
+        ), f"frag0 is_frag1 should be False, got {req0.is_frag1}"
+        assert (
+            req1.is_frag1 is True
+        ), f"frag1 is_frag1 should be True, got {req1.is_frag1}"
         assert req0.idx == req1.idx, (
             f"frag0 and frag1 should share idx (same LQ entry): "
             f"frag0={req0.idx}, frag1={req1.idx}"
@@ -5111,7 +5153,9 @@ class TestE2EPureTLBMissDefer:
         )
 
         # --- Phase 2: DTLB re-translation completes (miss=False) ---
-        dut.dtlb_resp(tag, 0x1000, 0, False)  # tag, paddr=0x1000, fault=0, miss=False
+        dut.dtlb_resp(
+            tag, 0x1000, 0, False
+        )  # tag, paddr=0x1000, fault=0, miss=False
 
         # Tick until dcache_load_pa_req fires
         for _ in range(20):
@@ -5128,9 +5172,9 @@ class TestE2EPureTLBMissDefer:
         # dcache_load_pa_req signature: LoadToDCacheReq(phys_addr, size, idx, is_frag1)
         call = dcache_load_calls[0]
         req = call[0]
-        assert req.phys_addr == 0x1000, (
-            f"dcache_load_pa_req PA: expected 0x1000, got {hex(req.phys_addr)}"
-        )
+        assert (
+            req.phys_addr == 0x1000
+        ), f"dcache_load_pa_req PA: expected 0x1000, got {hex(req.phys_addr)}"
 
 
 class TestE2EPureSCPath:
@@ -5227,7 +5271,9 @@ class TestE2EPureSCPath:
         assert dcache_load_calls, "dcache_load_pa_req never fired for LR"
 
         # Respond to D-Cache with data=0xCAFE
-        dut.lsq_dcache_load_resp(LoadDCacheResp(idx=lr_tag, is_frag1=False, data=0xCAFE, fault=0))
+        dut.lsq_dcache_load_resp(
+            LoadDCacheResp(idx=lr_tag, is_frag1=False, data=0xCAFE, fault=0)
+        )
 
         # Tick until LR completes and sets reservation
         for _ in range(10):
@@ -5235,9 +5281,9 @@ class TestE2EPureSCPath:
             if dut.lsq.sq_store.state_reservation_valid[0]:
                 break
 
-        assert dut.lsq.sq_store.state_reservation_valid[0], (
-            "LR did not set reservation — state_reservation_valid[0] is False"
-        )
+        assert dut.lsq.sq_store.state_reservation_valid[
+            0
+        ], "LR did not set reservation — state_reservation_valid[0] is False"
 
         # --- Phase 2: Drive SC (Store-Conditional) ---
         # Pre-load store data: p10=0xDEAD
@@ -5274,9 +5320,9 @@ class TestE2EPureSCPath:
                 break
             dut.sim_tick()
         assert dtlb_req_calls, "DTLB req never fired for SC"
-        assert dtlb_req_calls[0][0] == sc_sq_tag, (
-            f"SC DTLB req tag: expected {sc_sq_tag}, got {dtlb_req_calls[0][0]}"
-        )
+        assert (
+            dtlb_req_calls[0][0] == sc_sq_tag
+        ), f"SC DTLB req tag: expected {sc_sq_tag}, got {dtlb_req_calls[0][0]}"
 
         # Complete DTLB + VA probe for SC
         dut.dtlb_resp(sc_sq_tag, 0x2000, 0, False)
@@ -5312,9 +5358,9 @@ class TestE2EPureSCPath:
         # dcache_store_pa_req signature: StoreToDCacheReq(phys_addr, size, data, cbo_type, idx, is_frag1)
         args = store_req_calls[0]
         store_req = args[0]
-        assert store_req.phys_addr == 0x2000, (
-            f"dcache_store_pa_req PA: expected 0x2000, got {hex(store_req.phys_addr)}"
-        )
+        assert (
+            store_req.phys_addr == 0x2000
+        ), f"dcache_store_pa_req PA: expected 0x2000, got {hex(store_req.phys_addr)}"
 
 
 # ---------------------------------------------------------------------------
@@ -5390,9 +5436,9 @@ class TestE2EPureTwoIndependentInstructions:
             if len(caps["rob_updates"]) >= 2:
                 break
 
-        assert len(caps["rob_updates"]) >= 2, (
-            f"Expected 2 rob_updates, got {len(caps['rob_updates'])}"
-        )
+        assert (
+            len(caps["rob_updates"]) >= 2
+        ), f"Expected 2 rob_updates, got {len(caps['rob_updates'])}"
 
         # Verify rf_write values: p20=300, p21=900
         rf_values = {}
@@ -5400,12 +5446,12 @@ class TestE2EPureTwoIndependentInstructions:
             # rf_write signature: (phys_reg, value)
             if len(call_args) >= 2:
                 rf_values[call_args[0]] = call_args[1]
-        assert rf_values.get(20) == 300, (
-            f"p20 writeback: expected 300, got {rf_values.get(20)}"
-        )
-        assert rf_values.get(21) == 900, (
-            f"p21 writeback: expected 900, got {rf_values.get(21)}"
-        )
+        assert (
+            rf_values.get(20) == 300
+        ), f"p20 writeback: expected 300, got {rf_values.get(20)}"
+        assert (
+            rf_values.get(21) == 900
+        ), f"p21 writeback: expected 900, got {rf_values.get(21)}"
 
 
 class TestE2EPureDependentInstructions:
@@ -5491,9 +5537,9 @@ class TestE2EPureDependentInstructions:
         for call_args in caps["rf_writes"]:
             if len(call_args) >= 2:
                 rf_values[call_args[0]] = call_args[1]
-        assert rf_values.get(20) == 300, (
-            f"p20 writeback: expected 300, got {rf_values.get(20)}"
-        )
+        assert (
+            rf_values.get(20) == 300
+        ), f"p20 writeback: expected 300, got {rf_values.get(20)}"
         assert rf_values.get(21) == 800, (
             f"p21 writeback (dependent): expected 800, got "
             f"{rf_values.get(21)}"
@@ -5553,20 +5599,20 @@ class TestE2EPureWawOrdering:
             if len(caps["rob_updates"]) >= 2:
                 break
 
-        assert len(caps["rob_updates"]) >= 2, (
-            f"Expected 2 rob_updates (WAW), got {len(caps['rob_updates'])}"
-        )
+        assert (
+            len(caps["rob_updates"]) >= 2
+        ), f"Expected 2 rob_updates (WAW), got {len(caps['rob_updates'])}"
 
         rf_values = {}
         for call_args in caps["rf_writes"]:
             if len(call_args) >= 2:
                 rf_values[call_args[0]] = call_args[1]
-        assert rf_values.get(20) == 300, (
-            f"p20 writeback: expected 300, got {rf_values.get(20)}"
-        )
-        assert rf_values.get(21) == 105, (
-            f"p21 writeback (WAW): expected 105, got {rf_values.get(21)}"
-        )
+        assert (
+            rf_values.get(20) == 300
+        ), f"p20 writeback: expected 300, got {rf_values.get(20)}"
+        assert (
+            rf_values.get(21) == 105
+        ), f"p21 writeback (WAW): expected 105, got {rf_values.get(21)}"
 
 
 # ---------------------------------------------------------------------------
@@ -5744,7 +5790,9 @@ class TestE2EPureSquashDuringLsqExecute:
         dut.sim_tick()
 
         # Now respond to D-Cache (response arrives after squash)
-        dut.lsq_dcache_load_resp(LoadDCacheResp(idx=tag, is_frag1=False, data=0xCAFE, fault=0))
+        dut.lsq_dcache_load_resp(
+            LoadDCacheResp(idx=tag, is_frag1=False, data=0xCAFE, fault=0)
+        )
 
         # Tick for completion to have happened
         for _ in range(8):
@@ -5790,16 +5838,24 @@ class TestE2EPureTwoThreadConcurrentDispatch:
         req = _make_rename_req(
             [
                 _make_inst_dict(
-                    seqnum=1, tid=0, op_class="INT_ALU_RR",
-                    phys_src=[PhysRegId(REG_CLASS_INT, 10, 10),
-                              PhysRegId(REG_CLASS_INT, 11, 11)],
+                    seqnum=1,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=[
+                        PhysRegId(REG_CLASS_INT, 10, 10),
+                        PhysRegId(REG_CLASS_INT, 11, 11),
+                    ],
                     phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
                     inst=inst1,
                 ),
                 _make_inst_dict(
-                    seqnum=2, tid=1, op_class="INT_ALU_RR",
-                    phys_src=[PhysRegId(REG_CLASS_INT, 12, 12),
-                              PhysRegId(REG_CLASS_INT, 13, 13)],
+                    seqnum=2,
+                    tid=1,
+                    op_class="INT_ALU_RR",
+                    phys_src=[
+                        PhysRegId(REG_CLASS_INT, 12, 12),
+                        PhysRegId(REG_CLASS_INT, 13, 13),
+                    ],
                     phys_dest=[PhysRegId(REG_CLASS_INT, 21, 21)],
                     inst=inst2,
                 ),
@@ -5820,25 +5876,28 @@ class TestE2EPureTwoThreadConcurrentDispatch:
         # Verify per-thread completion via seqnums in rob_updates
         # (WBToROBUpdate batch bundle has no tid field — ROB identifies
         # instructions by seqnum. Each rob_update call carries one slot.)
-        seqnums_seen = sorted([
-            u.wb_rob_update_seqnum[0]
-            for u in [a[0] for a in caps["rob_updates"]]
-        ])
-        assert seqnums_seen == [1, 2], (
-            f"Expected seqnums [1, 2] in rob_updates, got {seqnums_seen}"
+        seqnums_seen = sorted(
+            [
+                u.wb_rob_update_seqnum[0]
+                for u in [a[0] for a in caps["rob_updates"]]
+            ]
         )
+        assert seqnums_seen == [
+            1,
+            2,
+        ], f"Expected seqnums [1, 2] in rob_updates, got {seqnums_seen}"
 
         # Verify rf_write values
         rf_values = {}
         for call_args in caps["rf_writes"]:
             if len(call_args) >= 2:
                 rf_values[call_args[0]] = call_args[1]
-        assert rf_values.get(20) == 300, (
-            f"p20 writeback (tid=0): expected 300, got {rf_values.get(20)}"
-        )
-        assert rf_values.get(21) == 900, (
-            f"p21 writeback (tid=1): expected 900, got {rf_values.get(21)}"
-        )
+        assert (
+            rf_values.get(20) == 300
+        ), f"p20 writeback (tid=0): expected 300, got {rf_values.get(20)}"
+        assert (
+            rf_values.get(21) == 900
+        ), f"p21 writeback (tid=1): expected 900, got {rf_values.get(21)}"
 
 
 class TestE2EPureSquashThreadIsolation:
@@ -5870,16 +5929,24 @@ class TestE2EPureSquashThreadIsolation:
         req = _make_rename_req(
             [
                 _make_inst_dict(
-                    seqnum=90, tid=0, op_class="INT_ALU_RR",
-                    phys_src=[PhysRegId(REG_CLASS_INT, 10, 10),
-                              PhysRegId(REG_CLASS_INT, 11, 11)],
+                    seqnum=90,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=[
+                        PhysRegId(REG_CLASS_INT, 10, 10),
+                        PhysRegId(REG_CLASS_INT, 11, 11),
+                    ],
                     phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
                     inst=inst1,
                 ),
                 _make_inst_dict(
-                    seqnum=91, tid=1, op_class="INT_ALU_RR",
-                    phys_src=[PhysRegId(REG_CLASS_INT, 12, 12),
-                              PhysRegId(REG_CLASS_INT, 13, 13)],
+                    seqnum=91,
+                    tid=1,
+                    op_class="INT_ALU_RR",
+                    phys_src=[
+                        PhysRegId(REG_CLASS_INT, 12, 12),
+                        PhysRegId(REG_CLASS_INT, 13, 13),
+                    ],
                     phys_dest=[PhysRegId(REG_CLASS_INT, 21, 21)],
                     inst=inst2,
                 ),
@@ -6023,12 +6090,12 @@ class TestE2EPureBackToBackIntMultSingleFU:
         for call_args in caps["rf_writes"]:
             if len(call_args) >= 2:
                 rf_values[call_args[0]] = call_args[1]
-        assert rf_values.get(20) == 42, (
-            f"p20 writeback: expected 42 (7*6), got {rf_values.get(20)}"
-        )
-        assert rf_values.get(21) == 72, (
-            f"p21 writeback: expected 72 (8*9), got {rf_values.get(21)}"
-        )
+        assert (
+            rf_values.get(20) == 42
+        ), f"p20 writeback: expected 42 (7*6), got {rf_values.get(20)}"
+        assert (
+            rf_values.get(21) == 72
+        ), f"p21 writeback: expected 72 (8*9), got {rf_values.get(21)}"
 
 
 # ---------------------------------------------------------------------------
@@ -6125,16 +6192,12 @@ class TestE2EPureFaultTranslationPath:
                 break
             dut.sim_tick()
 
-        assert fault_calls, (
-            "wb_fault never fired — translation fault did not reach WriteBack"
-        )
+        assert (
+            fault_calls
+        ), "wb_fault never fired — translation fault did not reach WriteBack"
         args = fault_calls[0]
-        assert args[0] == 85, (
-            f"wb_fault seqnum: expected 85, got {args[0]}"
-        )
-        assert args[1] == 0, (
-            f"wb_fault tid: expected 0, got {args[1]}"
-        )
+        assert args[0] == 85, f"wb_fault seqnum: expected 85, got {args[0]}"
+        assert args[1] == 0, f"wb_fault tid: expected 0, got {args[1]}"
         assert args[2] == 2, (
             f"wb_fault fault_type: expected 2 (translation fault), "
             f"got {args[2]}"
@@ -6216,16 +6279,12 @@ class TestE2EPureFaultPreExecPath:
                 break
             dut.sim_tick()
 
-        assert fault_calls, (
-            "wb_fault never fired — pre-exec fault did not reach WriteBack"
-        )
+        assert (
+            fault_calls
+        ), "wb_fault never fired — pre-exec fault did not reach WriteBack"
         args = fault_calls[0]
-        assert args[0] == 86, (
-            f"wb_fault seqnum: expected 86, got {args[0]}"
-        )
-        assert args[1] == 0, (
-            f"wb_fault tid: expected 0, got {args[1]}"
-        )
+        assert args[0] == 86, f"wb_fault seqnum: expected 86, got {args[0]}"
+        assert args[1] == 0, f"wb_fault tid: expected 0, got {args[1]}"
         assert args[2] == 3, (
             f"wb_fault fault_type: expected 3 (pre-exec fault), "
             f"got {args[2]}"
@@ -6448,9 +6507,9 @@ class TestE2EPureSCFailurePath:
         assert dcache_load_calls, "D-Cache load req never fired for LR"
 
         # DO NOT respond to D-Cache — LR stays in-flight, reservation NEVER set
-        assert not dut.lsq.sq_store.state_reservation_valid[0], (
-            "Reservation should not be set (LR not completed)"
-        )
+        assert not dut.lsq.sq_store.state_reservation_valid[
+            0
+        ], "Reservation should not be set (LR not completed)"
 
         # --- Phase 2: Drive SC ---
         dut.phys_reg_file.state_int[10] = 0xDEAD
@@ -6568,15 +6627,24 @@ class TestE2EPureIqFullBackpressure:
             for i in range(8):
                 seq = batch * 8 + i + 1
                 inst = _make_add_inst()
-                insts.append(_make_inst_dict(
-                    seqnum=seq, tid=0, op_class="INT_ALU_RR",
-                    phys_src=[
-                        PhysRegId(REG_CLASS_INT, 10, 10),
-                        PhysRegId(REG_CLASS_INT, 11, 11),
-                    ],
-                    phys_dest=[PhysRegId(REG_CLASS_INT, 20 + seq - 1, 20 + seq - 1)],
-                    inst=inst, ready_idx=[False, False],
-                ))
+                insts.append(
+                    _make_inst_dict(
+                        seqnum=seq,
+                        tid=0,
+                        op_class="INT_ALU_RR",
+                        phys_src=[
+                            PhysRegId(REG_CLASS_INT, 10, 10),
+                            PhysRegId(REG_CLASS_INT, 11, 11),
+                        ],
+                        phys_dest=[
+                            PhysRegId(
+                                REG_CLASS_INT, 20 + seq - 1, 20 + seq - 1
+                            )
+                        ],
+                        inst=inst,
+                        ready_idx=[False, False],
+                    )
+                )
             dut.rename_to_iew(_make_rename_req(insts))
             # Tick 8 times to drain Dispatch FIFO → IQ (1 per cycle)
             for _ in range(8):
@@ -6586,15 +6654,15 @@ class TestE2EPureIqFullBackpressure:
         dut.sim_tick()
 
         # Verify IntIQ is full: rdy() returns False
-        assert not dut.iq.int_iq.iq_dispatch.rdy(), (
-            "IntIQ iq_dispatch.rdy() should be False when IQ is full (24 entries)"
-        )
+        assert (
+            not dut.iq.int_iq.iq_dispatch.rdy()
+        ), "IntIQ iq_dispatch.rdy() should be False when IQ is full (24 entries)"
 
         # Verify entry count
         valid_count = sum(1 for e in dut.iq.int_iq.state_entries if e["valid"])
-        assert valid_count == 24, (
-            f"IntIQ should have 24 valid entries, got {valid_count}"
-        )
+        assert (
+            valid_count == 24
+        ), f"IntIQ should have 24 valid entries, got {valid_count}"
 
 
 class TestE2EPureLsqInsertRdyGap:
@@ -6628,22 +6696,36 @@ class TestE2EPureLsqInsertRdyGap:
         dut = make_iew()
 
         # rdy is True when LQ is empty (correct)
-        assert dut.lsq.insert_load.rdy(), (
-            "insert_load.rdy() should be True when LQ is empty"
-        )
+        assert (
+            dut.lsq.insert_load.rdy()
+        ), "insert_load.rdy() should be True when LQ is empty"
 
         # Dispatch 4 LWs with not-ready sources, 1 per 2 ticks.
         dut.phys_reg_file.state_int[11] = 0x2000
         for i in range(4):
             seq = i + 1
             inst = _make_lw_inst(rd=10, rs1=11, imm=0)
-            dut.rename_to_iew(_make_rename_req([_make_inst_dict(
-                seqnum=seq, tid=0, op_class="LSU_INT_LOAD",
-                phys_src=[PhysRegId(REG_CLASS_INT, 11, 11)],
-                phys_dest=[PhysRegId(REG_CLASS_INT, 20 + seq - 1, 20 + seq - 1)],
-                inst=inst, is_load=True, mem_size=4,
-                ready_idx=[False, False],  # prevent issue
-            )]))
+            dut.rename_to_iew(
+                _make_rename_req(
+                    [
+                        _make_inst_dict(
+                            seqnum=seq,
+                            tid=0,
+                            op_class="LSU_INT_LOAD",
+                            phys_src=[PhysRegId(REG_CLASS_INT, 11, 11)],
+                            phys_dest=[
+                                PhysRegId(
+                                    REG_CLASS_INT, 20 + seq - 1, 20 + seq - 1
+                                )
+                            ],
+                            inst=inst,
+                            is_load=True,
+                            mem_size=4,
+                            ready_idx=[False, False],  # prevent issue
+                        )
+                    ]
+                )
+            )
             dut.sim_tick()  # dispatch + LSQ forward to LQCoreCL
             if i < 3:
                 dut.sim_tick()  # LQCoreCL.up_process (don't dispatch next)
@@ -6655,9 +6737,9 @@ class TestE2EPureLsqInsertRdyGap:
         dut.sim_tick()
 
         # LQ should have 4 entries
-        assert dut.lsq.lq_core.state_lq_count[0] == 4, (
-            f"LQ should have 4 entries, got {dut.lsq.lq_core.state_lq_count[0]}"
-        )
+        assert (
+            dut.lsq.lq_core.state_lq_count[0] == 4
+        ), f"LQ should have 4 entries, got {dut.lsq.lq_core.state_lq_count[0]}"
 
         # GAP: rdy is STILL True even though LQ has 4 entries
         assert dut.lsq.insert_load.rdy(), (
@@ -6697,26 +6779,34 @@ class TestE2EPureFuAllocNoContentionModel:
 
         inst1 = _make_mul_inst(rd=10, rs1=10, rs2=11)
         inst2 = _make_mul_inst(rd=12, rs1=12, rs2=13)
-        dut.rename_to_iew(_make_rename_req([
-            _make_inst_dict(
-                seqnum=1, tid=0, op_class="IntMult",
-                phys_src=[
-                    PhysRegId(REG_CLASS_INT, 10, 10),
-                    PhysRegId(REG_CLASS_INT, 11, 11),
-                ],
-                phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
-                inst=inst1,
-            ),
-            _make_inst_dict(
-                seqnum=2, tid=0, op_class="IntMult",
-                phys_src=[
-                    PhysRegId(REG_CLASS_INT, 12, 12),
-                    PhysRegId(REG_CLASS_INT, 13, 13),
-                ],
-                phys_dest=[PhysRegId(REG_CLASS_INT, 21, 21)],
-                inst=inst2,
-            ),
-        ]))
+        dut.rename_to_iew(
+            _make_rename_req(
+                [
+                    _make_inst_dict(
+                        seqnum=1,
+                        tid=0,
+                        op_class="IntMult",
+                        phys_src=[
+                            PhysRegId(REG_CLASS_INT, 10, 10),
+                            PhysRegId(REG_CLASS_INT, 11, 11),
+                        ],
+                        phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
+                        inst=inst1,
+                    ),
+                    _make_inst_dict(
+                        seqnum=2,
+                        tid=0,
+                        op_class="IntMult",
+                        phys_src=[
+                            PhysRegId(REG_CLASS_INT, 12, 12),
+                            PhysRegId(REG_CLASS_INT, 13, 13),
+                        ],
+                        phys_dest=[PhysRegId(REG_CLASS_INT, 21, 21)],
+                        inst=inst2,
+                    ),
+                ]
+            )
+        )
 
         for _ in range(20):
             dut.sim_tick()
@@ -6724,16 +6814,12 @@ class TestE2EPureFuAllocNoContentionModel:
                 break
 
         # Both complete — no FU contention modeled
-        assert len(caps["rob_updates"]) >= 2, (
-            f"Both MUL ops should complete, got {len(caps['rob_updates'])} rob_updates"
-        )
+        assert (
+            len(caps["rob_updates"]) >= 2
+        ), f"Both MUL ops should complete, got {len(caps['rob_updates'])} rob_updates"
         rf_values = {a[0]: a[1] for a in caps["rf_writes"] if len(a) >= 2}
-        assert rf_values.get(20) == 42, (
-            f"p20=7*6=42, got {rf_values.get(20)}"
-        )
-        assert rf_values.get(21) == 72, (
-            f"p21=8*9=72, got {rf_values.get(21)}"
-        )
+        assert rf_values.get(20) == 42, f"p20=7*6=42, got {rf_values.get(20)}"
+        assert rf_values.get(21) == 72, f"p21=8*9=72, got {rf_values.get(21)}"
 
 
 # ---------------------------------------------------------------------------
@@ -6782,18 +6868,24 @@ class TestE2EPureAmoAddWord:
         # AMOADD.W x10, 0(x11) — encoded as SW with IsAtomic=True
         # dest reg p20 receives the OLD memory value (load part)
         inst = _make_sw_inst(rs2=10, rs1=11, imm=0)
-        req = _make_rename_req([
-            _make_inst_dict(
-                seqnum=1, tid=0, op_class="LSU_INT_STORE",
-                phys_src=[
-                    PhysRegId(REG_CLASS_INT, 11, 11),
-                    PhysRegId(REG_CLASS_INT, 10, 10),
-                ],
-                phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
-                inst=inst, is_store=True, mem_size=4,
-                IsAtomic=True,
-            )
-        ])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="LSU_INT_STORE",
+                    phys_src=[
+                        PhysRegId(REG_CLASS_INT, 11, 11),
+                        PhysRegId(REG_CLASS_INT, 10, 10),
+                    ],
+                    phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
+                    inst=inst,
+                    is_store=True,
+                    mem_size=4,
+                    IsAtomic=True,
+                )
+            ]
+        )
         dut.rename_to_iew(req)
 
         # Tick to dispatch + LSQ insert (3 ticks for 3-stage pipeline)
@@ -6807,7 +6899,9 @@ class TestE2EPureAmoAddWord:
             if e["valid"] and e["seqnum"] == 1:
                 sq_idx = i
                 break
-        assert sq_idx is not None, "SQ entry with seqnum=1 not found after AMO dispatch"
+        assert (
+            sq_idx is not None
+        ), "SQ entry with seqnum=1 not found after AMO dispatch"
         assert dut.lsq.sq_store.state_sq[sq_idx]["is_atomic"], (
             f"SQ entry should have is_atomic=True for AMO, got "
             f"is_atomic={dut.lsq.sq_store.state_sq[sq_idx]['is_atomic']}"
@@ -6821,7 +6915,8 @@ class TestE2EPureAmoAddWord:
         # 2. GAP: NO LQ entry should exist for the AMO (ADR 0024 D3 says
         # both LQ+SQ should be created, but Dispatch only creates SQ)
         lq_entries_for_seq1 = [
-            i for i in range(len(dut.lsq.lq_core.state_lq))
+            i
+            for i in range(len(dut.lsq.lq_core.state_lq))
             if dut.lsq.lq_core.state_lq[i]["valid"]
             and dut.lsq.lq_core.state_lq[i]["seqnum"] == 1
         ]
@@ -6897,12 +6992,22 @@ class TestE2EPureStrictlyOrderedLoadReplay:
 
         # --- Step 1: Dispatch load 1 (seq=1, normal LW) ---
         inst1 = _make_lw_inst(rd=20, rs1=11, imm=0)
-        dut.rename_to_iew(_make_rename_req([_make_inst_dict(
-            seqnum=1, tid=0, op_class="LSU_INT_LOAD",
-            phys_src=[PhysRegId(REG_CLASS_INT, 11, 11)],
-            phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
-            inst=inst1, is_load=True, mem_size=4,
-        )]))
+        dut.rename_to_iew(
+            _make_rename_req(
+                [
+                    _make_inst_dict(
+                        seqnum=1,
+                        tid=0,
+                        op_class="LSU_INT_LOAD",
+                        phys_src=[PhysRegId(REG_CLASS_INT, 11, 11)],
+                        phys_dest=[PhysRegId(REG_CLASS_INT, 20, 20)],
+                        inst=inst1,
+                        is_load=True,
+                        mem_size=4,
+                    )
+                ]
+            )
+        )
 
         # Tick until DTLB req fires for load 1
         for _ in range(20):
@@ -6924,23 +7029,41 @@ class TestE2EPureStrictlyOrderedLoadReplay:
         assert dcache_load_calls, "D-Cache req for load 1 never fired"
 
         # Respond to D-Cache: load 1 completes
-        dut.lsq_dcache_load_resp(LoadDCacheResp(idx=tag1, is_frag1=False, data=0xCAFE, fault=0))
+        dut.lsq_dcache_load_resp(
+            LoadDCacheResp(idx=tag1, is_frag1=False, data=0xCAFE, fault=0)
+        )
         for _ in range(5):
             dut.sim_tick()
 
         # Verify load 1 is completed, head still 0 (not yet committed)
-        assert dut.lsq.lq_core.state_lq[0]["valid"], "Load 1 LQ entry should be valid"
-        assert dut.lsq.lq_core.state_lq[0]["completed"], "Load 1 should be completed"
-        assert dut.lsq.lq_core.state_lq_head[0] == 0, "Head should still be 0 before commit_loads"
+        assert dut.lsq.lq_core.state_lq[0][
+            "valid"
+        ], "Load 1 LQ entry should be valid"
+        assert dut.lsq.lq_core.state_lq[0][
+            "completed"
+        ], "Load 1 should be completed"
+        assert (
+            dut.lsq.lq_core.state_lq_head[0] == 0
+        ), "Head should still be 0 before commit_loads"
 
         # --- Step 2: Dispatch load 2 (seq=2, LW) → LQ idx=1 ---
         inst2 = _make_lw_inst(rd=21, rs1=11, imm=0)
-        dut.rename_to_iew(_make_rename_req([_make_inst_dict(
-            seqnum=2, tid=0, op_class="LSU_INT_LOAD",
-            phys_src=[PhysRegId(REG_CLASS_INT, 11, 11)],
-            phys_dest=[PhysRegId(REG_CLASS_INT, 21, 21)],
-            inst=inst2, is_load=True, mem_size=4,
-        )]))
+        dut.rename_to_iew(
+            _make_rename_req(
+                [
+                    _make_inst_dict(
+                        seqnum=2,
+                        tid=0,
+                        op_class="LSU_INT_LOAD",
+                        phys_src=[PhysRegId(REG_CLASS_INT, 11, 11)],
+                        phys_dest=[PhysRegId(REG_CLASS_INT, 21, 21)],
+                        inst=inst2,
+                        is_load=True,
+                        mem_size=4,
+                    )
+                ]
+            )
+        )
 
         # Tick until load 2's DTLB req fires
         dtlb_count_before = len(dtlb_req_calls)
@@ -6948,12 +7071,18 @@ class TestE2EPureStrictlyOrderedLoadReplay:
             if len(dtlb_req_calls) > dtlb_count_before:
                 break
             dut.sim_tick()
-        assert len(dtlb_req_calls) > dtlb_count_before, "DTLB req for load 2 never fired"
+        assert (
+            len(dtlb_req_calls) > dtlb_count_before
+        ), "DTLB req for load 2 never fired"
         tag2 = dtlb_req_calls[-1][0]
 
         # Verify load 2 is at LQ idx=1
-        assert dut.lsq.lq_core.state_lq[1]["valid"], "Load 2 LQ entry should be valid"
-        assert dut.lsq.lq_core.state_lq[1]["seqnum"] == 2, "Load 2 seqnum mismatch"
+        assert dut.lsq.lq_core.state_lq[1][
+            "valid"
+        ], "Load 2 LQ entry should be valid"
+        assert (
+            dut.lsq.lq_core.state_lq[1]["seqnum"] == 2
+        ), "Load 2 seqnum mismatch"
 
         # --- Step 3: Set strictly_ordered=True on load 2's entry (one-time setup) ---
         # GAP: Dispatch doesn't pass strictly_ordered to insert_load
@@ -6990,9 +7119,9 @@ class TestE2EPureStrictlyOrderedLoadReplay:
             f"Head should be 1 after commit_loads, got "
             f"{dut.lsq.lq_core.state_lq_head[0]}"
         )
-        assert not dut.lsq.lq_core.state_lq[0]["valid"], (
-            "Load 1 LQ entry should be freed after commit_loads"
-        )
+        assert not dut.lsq.lq_core.state_lq[0][
+            "valid"
+        ], "Load 1 LQ entry should be freed after commit_loads"
 
         # --- Step 6: Tick — load 2 now at head → D-Cache req fires ---
         for _ in range(5):
@@ -7000,18 +7129,18 @@ class TestE2EPureStrictlyOrderedLoadReplay:
                 break
             dut.sim_tick()
 
-        assert len(dcache_load_calls) > dcache_count_before, (
-            "D-Cache req for load 2 should fire after reaching commit head"
-        )
+        assert (
+            len(dcache_load_calls) > dcache_count_before
+        ), "D-Cache req for load 2 should fire after reaching commit head"
 
         # Verify the D-Cache req is for load 2 (LQ idx=1, since load 1 was committed and freed)
         # dcache_load_pa_req signature: LoadToDCacheReq(phys_addr, size, idx, is_frag1)
         # NOTE: seqnum is NOT carried by LoadToDCacheReq; we use idx (LQ entry index).
         last_call = dcache_load_calls[-1]
         last_req = last_call[0]
-        assert last_req.idx == 1, (
-            f"D-Cache req idx should be 1 (load 2's LQ idx), got {last_req.idx}"
-        )
+        assert (
+            last_req.idx == 1
+        ), f"D-Cache req idx should be 1 (load 2's LQ idx), got {last_req.idx}"
 
 
 # ---------------------------------------------------------------------------
@@ -7030,24 +7159,29 @@ class TestStructuralDrainWiring:
 
         # ADR 0005: stalls_drain is now decoded from backward_ctrl_in bus
         # (bus.stalls_drain[tid]); no dedicated stalls_drain CalleeIfcCL.
-        assert hasattr(dut, 'backward_ctrl_in'), (
-            "IEWCL must have backward_ctrl_in CalleeIfcCL input"
-        )
+        assert hasattr(
+            dut, "backward_ctrl_in"
+        ), "IEWCL must have backward_ctrl_in CalleeIfcCL input"
         # drain_complete query
-        assert hasattr(dut, 'drain_complete'), (
-            "IEWCL must have drain_complete CalleeIfcCL"
-        )
+        assert hasattr(
+            dut, "drain_complete"
+        ), "IEWCL must have drain_complete CalleeIfcCL"
         # 6 exported ic_drain outputs
-        for name in ['ic_drain_dispatch', 'ic_drain_iq', 'ic_drain_fu_pool',
-                     'ic_drain_lsq', 'ic_drain_read_operand',
-                     'ic_drain_write_back']:
-            assert hasattr(dut, name), (
-                f"IEWCL must have {name} CallerIfcCL output"
-            )
+        for name in [
+            "ic_drain_dispatch",
+            "ic_drain_iq",
+            "ic_drain_fu_pool",
+            "ic_drain_lsq",
+            "ic_drain_read_operand",
+            "ic_drain_write_back",
+        ]:
+            assert hasattr(
+                dut, name
+            ), f"IEWCL must have {name} CallerIfcCL output"
         # drain_complete returns True when all sub-blocks idle (empty IEW)
-        assert dut.drain_complete(0) is True, (
-            "drain_complete(0) should be True when IEW is empty"
-        )
+        assert (
+            dut.drain_complete(0) is True
+        ), "drain_complete(0) should be True when IEW is empty"
 
 
 class TestE2EPureDrainComplete:
@@ -7109,10 +7243,12 @@ class TestE2EPureDrainComplete:
                 drained = True
                 break
 
-        assert drained, "drain_complete(0) never returned True with all rob_updates"
-        assert len(caps["rob_updates"]) >= 2, (
-            f"Expected 2 rob_updates, got {len(caps['rob_updates'])}"
-        )
+        assert (
+            drained
+        ), "drain_complete(0) never returned True with all rob_updates"
+        assert (
+            len(caps["rob_updates"]) >= 2
+        ), f"Expected 2 rob_updates, got {len(caps['rob_updates'])}"
 
 
 class TestE2EPureDrainHoldsAfterStallsDrainDeasserts:
@@ -7133,9 +7269,9 @@ class TestE2EPureDrainHoldsAfterStallsDrainDeasserts:
         dut.sim_tick()
 
         # state_ic_drain[0] should be True (drain is active, held)
-        assert dut.state_ic_drain[0] is True, (
-            "state_ic_drain[0] should be True after stalls_drain + 1 tick"
-        )
+        assert (
+            dut.state_ic_drain[0] is True
+        ), "state_ic_drain[0] should be True after stalls_drain + 1 tick"
 
         # Do NOT fire stalls_drain again (deassert)
         # Tick 1 more cycle: state_ic_drain should now be cleared because
@@ -7145,12 +7281,12 @@ class TestE2EPureDrainHoldsAfterStallsDrainDeasserts:
         dut.sim_tick()
 
         # On empty IEW, drain_complete(0) returns True
-        assert dut.drain_complete(0) is True, (
-            "drain_complete(0) should be True on empty IEW"
-        )
-        assert dut.state_ic_drain[0] is False, (
-            "state_ic_drain[0] should be False after drain_complete returned True"
-        )
+        assert (
+            dut.drain_complete(0) is True
+        ), "drain_complete(0) should be True on empty IEW"
+        assert (
+            dut.state_ic_drain[0] is False
+        ), "state_ic_drain[0] should be False after drain_complete returned True"
 
 
 # ---------------------------------------------------------------------------
@@ -7164,28 +7300,26 @@ class TestStructuralBackwardBusWiring:
 
     def test_bc_ports_exist_and_wired(self):
         dut = make_iew()
-        assert hasattr(dut, 'backward_ctrl_out'), (
-            "IEWCL must have backward_ctrl_out CallerIfcCL"
-        )
-        assert hasattr(dut, 'iq_bc_in'), (
-            "IEWCL must have iq_bc_in CalleeIfcCL"
-        )
-        assert hasattr(dut, 'lsq_bc_in'), (
-            "IEWCL must have lsq_bc_in CalleeIfcCL"
-        )
-        assert hasattr(dut, 'dispatch_bc_in'), (
-            "IEWCL must have dispatch_bc_in CalleeIfcCL"
-        )
+        assert hasattr(
+            dut, "backward_ctrl_out"
+        ), "IEWCL must have backward_ctrl_out CallerIfcCL"
+        assert hasattr(dut, "iq_bc_in"), "IEWCL must have iq_bc_in CalleeIfcCL"
+        assert hasattr(
+            dut, "lsq_bc_in"
+        ), "IEWCL must have lsq_bc_in CalleeIfcCL"
+        assert hasattr(
+            dut, "dispatch_bc_in"
+        ), "IEWCL must have dispatch_bc_in CalleeIfcCL"
         # Sub-blocks have bc_contribution
-        assert hasattr(dut.iq, 'bc_contribution'), (
-            "IQCL must have bc_contribution CallerIfcCL"
-        )
-        assert hasattr(dut.lsq, 'bc_contribution'), (
-            "LSQParentCL must have bc_contribution CallerIfcCL"
-        )
-        assert hasattr(dut.dispatch, 'bc_contribution'), (
-            "DispatchCL must have bc_contribution CallerIfcCL"
-        )
+        assert hasattr(
+            dut.iq, "bc_contribution"
+        ), "IQCL must have bc_contribution CallerIfcCL"
+        assert hasattr(
+            dut.lsq, "bc_contribution"
+        ), "LSQParentCL must have bc_contribution CallerIfcCL"
+        assert hasattr(
+            dut.dispatch, "bc_contribution"
+        ), "DispatchCL must have bc_contribution CallerIfcCL"
 
 
 class TestE2EPureBackwardBusFreeEntries:
@@ -7203,9 +7337,9 @@ class TestE2EPureBackwardBusFreeEntries:
         dut.sim_tick()
         # 24+12+8+8+12 = 64 total IQ capacity
         baseline = bc_calls[-1].bc_free_iq_entries[0]
-        assert baseline == 64, (
-            f"Expected baseline bc_free_iq_entries=64, got {baseline}"
-        )
+        assert (
+            baseline == 64
+        ), f"Expected baseline bc_free_iq_entries=64, got {baseline}"
 
         # Issue 2 INT_ALU instructions
         inst = _make_add_inst()
@@ -7214,16 +7348,26 @@ class TestE2EPureBackwardBusFreeEntries:
             PhysRegId(REG_CLASS_INT, 11, 11),
         ]
         phys_dest = [PhysRegId(REG_CLASS_INT, 20, 20)]
-        req = _make_rename_req([
-            _make_inst_dict(
-                seqnum=1, tid=0, op_class="INT_ALU_RR",
-                phys_src=phys_src, phys_dest=phys_dest, inst=inst,
-            ),
-            _make_inst_dict(
-                seqnum=2, tid=0, op_class="INT_ALU_RR",
-                phys_src=phys_src, phys_dest=phys_dest, inst=inst,
-            ),
-        ])
+        req = _make_rename_req(
+            [
+                _make_inst_dict(
+                    seqnum=1,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                ),
+                _make_inst_dict(
+                    seqnum=2,
+                    tid=0,
+                    op_class="INT_ALU_RR",
+                    phys_src=phys_src,
+                    phys_dest=phys_dest,
+                    inst=inst,
+                ),
+            ]
+        )
         dut.rename_to_iew(req)
 
         # Tick until instructions reach IQ and are visible in backward bus
@@ -7232,9 +7376,7 @@ class TestE2EPureBackwardBusFreeEntries:
 
         # At some point after dispatch, bc_free_iq_entries should have
         # decreased (instructions entered IQ, consuming entries).
-        free_entries_history = [
-            c.bc_free_iq_entries[0] for c in bc_calls[1:]
-        ]
+        free_entries_history = [c.bc_free_iq_entries[0] for c in bc_calls[1:]]
         assert any(f < baseline for f in free_entries_history), (
             f"Expected bc_free_iq_entries to decrease at some point, "
             f"history: {free_entries_history}"
@@ -7261,11 +7403,18 @@ class TestE2EPureBackwardBusIewBlock:
         # avoiding FUPool involvement). Format matches _build_iq_req.
         def _make_fifo_entry(seq):
             return {
-                "seqnum": seq, "tid": 0, "op_class": "INT_ALU_RR",
-                "phys_src_reg": [{"reg_class": 0, "index": 10, "flat_index": 10}],
-                "phys_dest_reg": [{"reg_class": 0, "index": 20, "flat_index": 20}],
+                "seqnum": seq,
+                "tid": 0,
+                "op_class": "INT_ALU_RR",
+                "phys_src_reg": [
+                    {"reg_class": 0, "index": 10, "flat_index": 10}
+                ],
+                "phys_dest_reg": [
+                    {"reg_class": 0, "index": 20, "flat_index": 20}
+                ],
                 "readySrcIdx": [False],
-                "IsLoad": False, "IsStore": False,
+                "IsLoad": False,
+                "IsStore": False,
             }
 
         # Mark source reg (10) as not-ready in Scoreboard to prevent IQ
@@ -7277,9 +7426,7 @@ class TestE2EPureBackwardBusIewBlock:
         # Dispatch FIFO capacity = 2 * cfg_rename_width = 16.
         # bc_iew_block fires when len + cfg_rename_width > capacity, i.e.
         # len > 8. Fill FIFO with 9 entries so 9 + 8 = 17 > 16 = True.
-        dut.dispatch.state_fifos[0] = [
-            _make_fifo_entry(i) for i in range(9)
-        ]
+        dut.dispatch.state_fifos[0] = [_make_fifo_entry(i) for i in range(9)]
 
         # Tick 1: state_fifos[0] = 9 -> bc_iew_block[0] = True.
         # Dispatch dispatches 1 entry to IQ (IQ has space).
@@ -7288,9 +7435,9 @@ class TestE2EPureBackwardBusIewBlock:
         dut.sim_tick()
 
         block_seen = any(c.bc_iew_block[0] for c in bc_calls)
-        assert block_seen, (
-            "Expected bc_iew_block[0]=True when FIFO has 9 entries"
-        )
+        assert (
+            block_seen
+        ), "Expected bc_iew_block[0]=True when FIFO has 9 entries"
 
         # Tick 2: state_fifos[0] = 8 (from tick 1 pop), state_was_blocked = True.
         # bc_iew_unblock[0] = True (was full last cycle, now has space:
@@ -7298,9 +7445,9 @@ class TestE2EPureBackwardBusIewBlock:
         dut.sim_tick()
 
         unblock_seen = any(c.bc_iew_unblock[0] for c in bc_calls)
-        assert unblock_seen, (
-            "Expected bc_iew_unblock[0]=True after FIFO drained from full"
-        )
+        assert (
+            unblock_seen
+        ), "Expected bc_iew_unblock[0]=True after FIFO drained from full"
 
 
 # ===========================================================================
@@ -7322,24 +7469,25 @@ class TestCSRFileIntegration:
     def test_iew_exposes_csr_file_sub_component(self):
         """IEWCL exposes a `csr_file` attribute after construction."""
         dut = make_iew()
-        assert hasattr(dut, "csr_file"), (
-            "IEWCL must expose a `csr_file` sub-component per ADR 0011"
-        )
+        assert hasattr(
+            dut, "csr_file"
+        ), "IEWCL must expose a `csr_file` sub-component per ADR 0011"
 
     def test_csr_file_is_csr_file_cl_instance(self):
         """dut.csr_file is a CSRFileCL instance."""
         from o3.csr_file_cl import CSRFileCL
+
         dut = make_iew()
-        assert isinstance(dut.csr_file, CSRFileCL), (
-            f"Expected dut.csr_file to be CSRFileCL, got {type(dut.csr_file).__name__}"
-        )
+        assert isinstance(
+            dut.csr_file, CSRFileCL
+        ), f"Expected dut.csr_file to be CSRFileCL, got {type(dut.csr_file).__name__}"
 
     def test_csr_file_uses_iew_max_threads(self):
         """dut.csr_file inherits cfg_max_threads from IEWCL."""
         dut = make_iew(cfg_max_threads=2)
-        assert dut.csr_file._cfg_max_threads == 2, (
-            f"Expected _cfg_max_threads=2, got {dut.csr_file._cfg_max_threads}"
-        )
+        assert (
+            dut.csr_file._cfg_max_threads == 2
+        ), f"Expected _cfg_max_threads=2, got {dut.csr_file._cfg_max_threads}"
 
 
 class TestCSRWiringWriteBack:
@@ -7363,15 +7511,15 @@ class TestCSRWiringWriteBack:
         # to csr_file.write per ADR 0011).
         dut.write_back.wb_csr_write(tid=0, csr_num=0x340, value=0xABCD)
         # Before tick: not yet committed (registered write)
-        assert dut.csr_file.read(tid=0, csr_num=0x340) == 0, (
-            "CSR write should not be visible before sim_tick()"
-        )
+        assert (
+            dut.csr_file.read(tid=0, csr_num=0x340) == 0
+        ), "CSR write should not be visible before sim_tick()"
         # Tick to commit the pending write
         dut.sim_tick()
         # After tick: value readable via csr_file.read
-        assert dut.csr_file.read(tid=0, csr_num=0x340) == 0xABCD, (
-            "CSR write should be visible after sim_tick()"
-        )
+        assert (
+            dut.csr_file.read(tid=0, csr_num=0x340) == 0xABCD
+        ), "CSR write should be visible after sim_tick()"
 
     def test_wb_csr_write_rdy_follows_csr_file_write_rdy(self):
         """write_back.wb_csr_write.rdy() reflects csr_file.write.rdy().
@@ -7382,19 +7530,19 @@ class TestCSRWiringWriteBack:
         """
         dut = make_iew()
         # Initially ready (no pending write)
-        assert dut.write_back.wb_csr_write.rdy() is True, (
-            "wb_csr_write.rdy() should be True initially"
-        )
+        assert (
+            dut.write_back.wb_csr_write.rdy() is True
+        ), "wb_csr_write.rdy() should be True initially"
         # Issue a write — pending buffer now occupied
         dut.write_back.wb_csr_write(tid=0, csr_num=0x340, value=0x1234)
-        assert dut.write_back.wb_csr_write.rdy() is False, (
-            "wb_csr_write.rdy() should be False while write is pending"
-        )
+        assert (
+            dut.write_back.wb_csr_write.rdy() is False
+        ), "wb_csr_write.rdy() should be False while write is pending"
         # Tick to commit — pending cleared
         dut.sim_tick()
-        assert dut.write_back.wb_csr_write.rdy() is True, (
-            "wb_csr_write.rdy() should be True after pending write committed"
-        )
+        assert (
+            dut.write_back.wb_csr_write.rdy() is True
+        ), "wb_csr_write.rdy() should be True after pending write committed"
 
 
 class TestCSRWiringReadOperand:
@@ -7431,20 +7579,14 @@ class TestCSRWiringReadOperand:
         dut = make_iew()
         # CSR 0xC00 (cycle) was never written
         val = dut.ro_int.csr_read(tid=0, csr_num=0xC00)
-        assert val == 0, (
-            f"ro_int.csr_read(uninitialized) returned {val}, expected 0"
-        )
+        assert (
+            val == 0
+        ), f"ro_int.csr_read(uninitialized) returned {val}, expected 0"
 
     def test_csr_read_returns_misa_default(self):
         """Reading misa (0x301) returns the RV64G default after reset."""
         dut = make_iew()
         val = dut.ro_int.csr_read(tid=0, csr_num=0x301)
-        assert val == 0x8000000000141129, (
-            f"ro_int.csr_read(misa) returned {hex(val)}, expected 0x8000000000141129"
-        )
-
-
-
-
-
-
+        assert (
+            val == 0x8000000000141129
+        ), f"ro_int.csr_read(misa) returned {hex(val)}, expected 0x8000000000141129"
