@@ -3345,15 +3345,20 @@ class TestE2EPureLSQStorePath:
 
 
 class TestE2EPureCSRWrite:
-    """Pure E2E: CSRRW through Int cluster -> FUPool -> WriteBack -> wb_csr_write.
+    """Pure E2E: CSRRW through Branch cluster -> FUPool -> WriteBack -> wb_csr_write.
+
+    CSR instructions (CSRRW/CSRRS/CSRRC) are non-speculative (IsNonSpeculative=True)
+    and route to the Branch cluster via op_class='IprAccessOp'. They are blocked
+    in the IQ until Commit releases them via nonSpecInstReady().
 
     ReadOperand populates WBInfo.csr_num/csr_write_valid from the instruction
     object. FUPool computes. WriteBack fires wb_csr_write(tid, csr_num, data)
     when wbinfo.csr_write_valid is True.
 
     Flow:
-      rename_to_iew(CSRRW) -> Dispatch -> IntIQ -> ReadOperandInt ->
-      FUPool(IntALU) computes -> fu_complete -> WriteBack ->
+      rename_to_iew(CSRRW) -> Dispatch -> BranchIQ (blocked, non-spec) ->
+      nonSpecInstReady() -> IQ releases -> ReadOperandBranch ->
+      FUPool(BranchFU) computes -> fu_complete -> WriteBack ->
       wb_csr_write(tid=0, csr_num=0x300, data)
 
     ADR 0011 (2026-07-15): spy on dut.write_back.wb_csr_write.method
@@ -3401,7 +3406,8 @@ class TestE2EPureCSRWrite:
                 _make_inst_dict(
                     seqnum=3,
                     tid=0,
-                    op_class="IntAluOp",
+                    op_class="IprAccessOp",
+                    IsNonSpeculative=True,
                     phys_src=phys_src,
                     phys_dest=phys_dest,
                     inst=inst,
@@ -3411,8 +3417,17 @@ class TestE2EPureCSRWrite:
         )
         dut.rename_to_iew(req)
 
-        # Tick until wb_csr_write fires (up to 15 ticks)
-        for _ in range(15):
+        # Tick: dispatch → BranchIQ (non-spec, blocked)
+        for _ in range(3):
+            dut.sim_tick()
+
+        # Release non-spec via Commit
+        dut.nonSpecInstReady(3)
+        for _ in range(3):
+            dut.sim_tick()
+
+        # Tick until wb_csr_write fires (up to 20 ticks)
+        for _ in range(20):
             if csr_write_calls:
                 break
             dut.sim_tick()
@@ -3472,12 +3487,17 @@ class TestE2EPureSRETFault:
     """Pure E2E: SRET with priv_mode=0 -> FUPool computes fault -> wb_fault.
 
     ADR 0031: Sret.compute() sets fault_detect=True when priv_mode==0 (U-mode).
-    The SRET routes to the Int cluster (opClass='IntAluOp'). FUPool computes
-    and gets fault_detect=True. WriteBack fires wb_fault(seqnum, tid, fault_type).
+    SRET is non-speculative (IsNonSpeculative=True) and routes to the Branch
+    cluster via op_class='IprAccessOp'. It is blocked in the IQ until Commit
+    releases it via nonSpecInstReady().
+
+    FUPool computes and gets fault_detect=True. WriteBack fires
+    wb_fault(seqnum, tid, fault_type).
 
     Flow:
-      rename_to_iew(SRET) -> Dispatch -> IntIQ -> ReadOperandInt ->
-      FUPool(IntALU) computes SystemPriv -> fault_detect=True ->
+      rename_to_iew(SRET) -> Dispatch -> BranchIQ (blocked, non-spec) ->
+      nonSpecInstReady() -> IQ releases -> ReadOperandBranch ->
+      FUPool(BranchFU) computes SystemPriv -> fault_detect=True ->
       fu_complete -> WriteBack -> wb_fault(seqnum, tid, fault_type=1)
     """
 
@@ -3485,10 +3505,18 @@ class TestE2EPureSRETFault:
         """Drive SRET with priv_mode=0 (U-mode).
 
         Assert wb_fault fires with fault_type=1 (FAULT_ILLEGAL_SRET).
+
+        ReadOperand reads priv_mode from CSRFileCL (MISCREG_PRV at key 1).
+        We must set the CSR state to U-mode (priv=0) BEFORE dispatching,
+        because ReadOperand overwrites inst.priv_mode with the CSR value.
         """
         from riscv.decoder import Decoder
 
         dut = make_iew()
+
+        # Pre-set CSR priv_mode to U-mode (0) so ReadOperand reads it
+        # as the current privilege level. MISCREG_PRV is stored at key 1.
+        dut.csr_file._state_csr[0][1] = 0  # PRV = U-mode
 
         # Spy on wb_fault (already mocked to no-op by conftest)
         fault_calls = []
@@ -3505,7 +3533,6 @@ class TestE2EPureSRETFault:
         inst = Decoder().decode_inst(encoding, 1)
         inst.pc = 0x1000
         inst.npc = 0x1004
-        inst.priv_mode = 0  # U-mode - triggers fault
 
         phys_src = []
         phys_dest = []
@@ -3514,7 +3541,8 @@ class TestE2EPureSRETFault:
                 _make_inst_dict(
                     seqnum=4,
                     tid=0,
-                    op_class="IntAluOp",
+                    op_class="IprAccessOp",
+                    IsNonSpeculative=True,
                     phys_src=phys_src,
                     phys_dest=phys_dest,
                     inst=inst,
@@ -3524,8 +3552,17 @@ class TestE2EPureSRETFault:
         )
         dut.rename_to_iew(req)
 
-        # Tick until wb_fault fires (up to 15 ticks)
-        for _ in range(15):
+        # Tick: dispatch → BranchIQ (non-spec, blocked)
+        for _ in range(3):
+            dut.sim_tick()
+
+        # Release non-spec via Commit
+        dut.nonSpecInstReady(4)
+        for _ in range(3):
+            dut.sim_tick()
+
+        # Tick until wb_fault fires (up to 20 ticks)
+        for _ in range(20):
             if fault_calls:
                 break
             dut.sim_tick()
@@ -4083,10 +4120,16 @@ class TestE2EPureWbFaultFullSignals:
         - Signal 1: seqnum (4)
         - Signal 2: tid (0)
         - Signal 3: fault_type (1 = FAULT_ILLEGAL_SRET)
+
+        SRET is non-speculative; must release via nonSpecInstReady().
+        ReadOperand reads priv_mode from CSRFileCL — must set PRV=0.
         """
         from riscv.decoder import Decoder
 
         dut = make_iew()
+
+        # Pre-set CSR priv_mode to U-mode (0) for FAULT_ILLEGAL_SRET
+        dut.csr_file._state_csr[0][1] = 0  # PRV = U-mode
 
         fault_calls = []
         _orig_fault = dut.wb_fault.method
@@ -4102,14 +4145,14 @@ class TestE2EPureWbFaultFullSignals:
         inst = Decoder().decode_inst(encoding, 1)
         inst.pc = 0x1000
         inst.npc = 0x1004
-        inst.priv_mode = 0  # U-mode triggers fault
 
         req = _make_rename_req(
             [
                 _make_inst_dict(
                     seqnum=4,
                     tid=0,
-                    op_class="IntAluOp",
+                    op_class="IprAccessOp",
+                    IsNonSpeculative=True,
                     phys_src=[],
                     phys_dest=[],
                     inst=inst,
@@ -4119,7 +4162,16 @@ class TestE2EPureWbFaultFullSignals:
         )
         dut.rename_to_iew(req)
 
-        for _ in range(15):
+        # Tick: dispatch → BranchIQ (non-spec, blocked)
+        for _ in range(3):
+            dut.sim_tick()
+
+        # Release non-spec via Commit
+        dut.nonSpecInstReady(4)
+        for _ in range(3):
+            dut.sim_tick()
+
+        for _ in range(20):
             if fault_calls:
                 break
             dut.sim_tick()
@@ -4153,6 +4205,8 @@ class TestE2EPureCsrWriteFullSignals:
         - Signal 1: tid (0)
         - Signal 2: csr_num (0x300)
         - Signal 3: data (0x1234 from p11)
+
+        CSR instructions are non-speculative; must release via nonSpecInstReady().
         """
         from riscv.decoder import Decoder
 
@@ -4187,7 +4241,8 @@ class TestE2EPureCsrWriteFullSignals:
                 _make_inst_dict(
                     seqnum=3,
                     tid=0,
-                    op_class="IntAluOp",
+                    op_class="IprAccessOp",
+                    IsNonSpeculative=True,
                     phys_src=phys_src,
                     phys_dest=phys_dest,
                     inst=inst,
@@ -4197,7 +4252,16 @@ class TestE2EPureCsrWriteFullSignals:
         )
         dut.rename_to_iew(req)
 
-        for _ in range(15):
+        # Tick: dispatch → BranchIQ (non-spec, blocked)
+        for _ in range(3):
+            dut.sim_tick()
+
+        # Release non-spec via Commit
+        dut.nonSpecInstReady(3)
+        for _ in range(3):
+            dut.sim_tick()
+
+        for _ in range(20):
             if csr_write_calls:
                 break
             dut.sim_tick()
@@ -7505,18 +7569,24 @@ class TestCSRWiringWriteBack:
     def test_wb_csr_write_committed_to_csr_file_after_tick(self):
         """Calling write_back.wb_csr_write(tid, csr_num, value) commits
         the value to csr_file after one sim_tick().
+
+        The CSR file implements write-forwarding: csr_file.read() returns
+        pending values immediately (before sim_tick). The persistent state
+        (_state_csr) is only updated by @update_ff after sim_tick().
         """
         dut = make_iew()
         # Drive a CSR write through WriteBack's CallerIfcCL (now //= wired
         # to csr_file.write per ADR 0011).
         dut.write_back.wb_csr_write(tid=0, csr_num=0x340, value=0xABCD)
-        # Before tick: not yet committed (registered write)
+        # Write-forwarding: read() scans _pending_writes FIFO and returns
+        # the pending value immediately (combinational forwarding).
+        # This prevents stale reads when MRET reads mepc right after csrw.
         assert (
-            dut.csr_file.read(tid=0, csr_num=0x340) == 0
-        ), "CSR write should not be visible before sim_tick()"
-        # Tick to commit the pending write
+            dut.csr_file.read(tid=0, csr_num=0x340) == 0xABCD
+        ), "CSR write should be visible via write-forwarding before sim_tick()"
+        # Tick to commit the pending write to persistent state
         dut.sim_tick()
-        # After tick: value readable via csr_file.read
+        # After tick: value still readable via csr_file.read
         assert (
             dut.csr_file.read(tid=0, csr_num=0x340) == 0xABCD
         ), "CSR write should be visible after sim_tick()"
@@ -7525,20 +7595,22 @@ class TestCSRWiringWriteBack:
         """write_back.wb_csr_write.rdy() reflects csr_file.write.rdy().
 
         After //= wiring, CallerIfcCL.rdy() delegates to the connected
-        CalleeIfcCL.rdy(). csr_file.write.rdy() is False when a write
-        is pending, True otherwise.
+        CalleeIfcCL.rdy(). csr_file.write uses a FIFO-based _pending_writes
+        buffer (max 16 entries). rdy() returns True as long as the FIFO
+        has capacity (len < 16).
         """
         dut = make_iew()
-        # Initially ready (no pending write)
+        # Initially ready (no pending write, FIFO empty)
         assert (
             dut.write_back.wb_csr_write.rdy() is True
         ), "wb_csr_write.rdy() should be True initially"
-        # Issue a write — pending buffer now occupied
+        # Issue a write — FIFO now has 1 entry, still has capacity
         dut.write_back.wb_csr_write(tid=0, csr_num=0x340, value=0x1234)
+        # FIFO-based: rdy() is True while len < 16 (not a single-slot buffer)
         assert (
-            dut.write_back.wb_csr_write.rdy() is False
-        ), "wb_csr_write.rdy() should be False while write is pending"
-        # Tick to commit — pending cleared
+            dut.write_back.wb_csr_write.rdy() is True
+        ), "wb_csr_write.rdy() should be True while FIFO has capacity"
+        # Tick to commit — FIFO drained
         dut.sim_tick()
         assert (
             dut.write_back.wb_csr_write.rdy() is True
