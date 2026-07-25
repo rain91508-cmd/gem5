@@ -26,8 +26,14 @@ from pymtl3 import (
     update_once,
 )
 
-from .interfaces.fu_complete_ifc import FUCompleteBundle, LSQExecuteRespBundle
-from .interfaces.types import FaultInfo, PhysRegId
+from .interfaces.fu_complete_ifc import (
+    FUCompleteBundle,
+    LSQExecuteRespBundle,
+)
+from .interfaces.types import (
+    FaultInfo,
+    PhysRegId,
+)
 from .interfaces.wb_rob_ifc import WBToROBUpdate
 from .params import O3Params as P
 
@@ -41,13 +47,21 @@ class WriteBackCL(Component):
     """
 
     _WRITE_PORTS_PER_CLASS = [
-        P.WritePorts_Int, P.WritePorts_Float, P.WritePorts_Vec,
-        P.WritePorts_VecElem, P.WritePorts_VecPred, P.WritePorts_Mat,
+        P.WritePorts_Int,
+        P.WritePorts_Float,
+        P.WritePorts_Vec,
+        P.WritePorts_VecElem,
+        P.WritePorts_VecPred,
+        P.WritePorts_Mat,
         P.WritePorts_CC,
     ]
     _FLAT_INDEX_BASES = [
-        P.FlatIndexBase_Int, P.FlatIndexBase_Float, P.FlatIndexBase_Vec,
-        P.FlatIndexBase_VecElem, P.FlatIndexBase_VecPred, P.FlatIndexBase_Mat,
+        P.FlatIndexBase_Int,
+        P.FlatIndexBase_Float,
+        P.FlatIndexBase_Vec,
+        P.FlatIndexBase_VecElem,
+        P.FlatIndexBase_VecPred,
+        P.FlatIndexBase_Mat,
         P.FlatIndexBase_CC,
     ]
     _NUM_REG_CLASSES = 7
@@ -66,7 +80,9 @@ class WriteBackCL(Component):
         s.cfg_max_threads = cfg_max_threads
         s.cfg_writeback_width = cfg_writeback_width
         if cfg_write_ports_per_class is None:
-            cfg_write_ports_per_class = list(WriteBackCL._WRITE_PORTS_PER_CLASS)
+            cfg_write_ports_per_class = list(
+                WriteBackCL._WRITE_PORTS_PER_CLASS
+            )
         s.cfg_write_ports_per_class = list(cfg_write_ports_per_class)
         s.cfg_flat_index_bases = list(WriteBackCL._FLAT_INDEX_BASES)
         s.cfg_num_reg_classes = WriteBackCL._NUM_REG_CLASSES
@@ -76,10 +92,15 @@ class WriteBackCL(Component):
 
         # R32: Local wrapper for the external handler callable.
         # Undecorated helpers in construct() are not checked by R32.
-        def _invoke_mispredict_handler(seqnum, tid, actual_target, branch_taken):
+        def _invoke_mispredict_handler(
+            seqnum, tid, actual_target, branch_taken
+        ):
             if s._cfg_wb_mispredict_handler is not None:
                 s._cfg_wb_mispredict_handler(
-                    seqnum, tid, actual_target, branch_taken,
+                    seqnum,
+                    tid,
+                    actual_target,
+                    branch_taken,
                 )
 
         # -------------------------------------------------------------------
@@ -120,18 +141,20 @@ class WriteBackCL(Component):
         # (fu_complete, lsq_execute_resp, direct_complete) per cycle.
         # -------------------------------------------------------------------
         s.pending_completion_inserts = []  # list of FUCompleteBundle
-        s.pending_issued = [0] * s.cfg_max_threads       # ro_inst_issued delta
-        s.pending_complete = [0] * s.cfg_max_threads     # completion delta
+        s.pending_issued = [0] * s.cfg_max_threads  # ro_inst_issued delta
+        s.pending_complete = [0] * s.cfg_max_threads  # completion delta
         s.pending_squash_boundary = [0] * s.cfg_max_threads  # ic_squash delta
-        s.pending_squash_max_seqnum = [0] * s.cfg_max_threads  # ic_squash delta
+        s.pending_squash_max_seqnum = [
+            0
+        ] * s.cfg_max_threads  # ic_squash delta
 
         # -------------------------------------------------------------------
         # CallerIfcCL outputs
         # -------------------------------------------------------------------
         s.rf_write = [
-                [CallerIfcCL() for _ in range(s.cfg_write_ports_per_class[cls])]
-                for cls in range(s.cfg_num_reg_classes)
-            ]
+            [CallerIfcCL() for _ in range(s.cfg_write_ports_per_class[cls])]
+            for cls in range(s.cfg_num_reg_classes)
+        ]
         # ADR 0033 §10 Primary path: sb_setReg CallerIfcCL REMOVED from
         # WriteBack. FU/LSQ now fires sb_setReg directly at cycle N (the
         # completion cycle). WriteBack's role is narrowed to: rf_write,
@@ -158,10 +181,12 @@ class WriteBackCL(Component):
             def method(bundle):
                 s.pending_completion_inserts.append(bundle)
                 s.pending_complete[bundle.tid] += 1
+
             return method
 
         s.fu_complete = CalleeIfcCL(
-            method=_fu_complete_method(), rdy=lambda: True,
+            method=_fu_complete_method(),
+            rdy=lambda: True,
         )
 
         # -------------------------------------------------------------------
@@ -176,11 +201,15 @@ class WriteBackCL(Component):
             # identical counters; the name exists only for IEWCL wiring.
             def method(seqnum, tid):
                 s.pending_issued[tid] += 1
+
             return method
 
         for cluster in ["int", "float", "branch", "vector", "mem"]:
-            setattr(s, f"ro_inst_issued_{cluster}",
-                    CalleeIfcCL(method=_make_ro_issued_method(), rdy=lambda: True))
+            setattr(
+                s,
+                f"ro_inst_issued_{cluster}",
+                CalleeIfcCL(method=_make_ro_issued_method(), rdy=lambda: True),
+            )
 
         # -------------------------------------------------------------------
         # Layer 1: ic_squash CalleeIfcCL
@@ -193,6 +222,7 @@ class WriteBackCL(Component):
             def method(tid, seqnum, max_seqnum):
                 s.pending_squash_boundary[tid] = seqnum
                 s.pending_squash_max_seqnum[tid] = max_seqnum
+
             return method
 
         s.ic_squash = CalleeIfcCL(method=_ic_squash_method(), rdy=lambda: True)
@@ -212,10 +242,12 @@ class WriteBackCL(Component):
                 if 0 <= tid < s.cfg_max_threads:
                     s.pending_ic_drain_valid[tid] = True
                     s.pending_ic_drain_flag[tid] = bool(drain_flag)
+
             return method
 
         s.ic_drain = CalleeIfcCL(
-            method=_ic_drain_method(), rdy=lambda: True,
+            method=_ic_drain_method(),
+            rdy=lambda: True,
         )
 
         # -------------------------------------------------------------------
@@ -243,7 +275,8 @@ class WriteBackCL(Component):
             return True
 
         s.drain_complete = CalleeIfcCL(
-            method=_drain_complete_method, rdy=lambda: True,
+            method=_drain_complete_method,
+            rdy=lambda: True,
         )
 
         # -------------------------------------------------------------------
@@ -255,6 +288,7 @@ class WriteBackCL(Component):
                 fu_bundle = bundle.to_fu_complete_bundle()
                 s.pending_completion_inserts.append(fu_bundle)
                 s.pending_complete[fu_bundle.tid] += 1
+
             return method
 
         def _lsq_execute_resp_rdy():
@@ -263,13 +297,17 @@ class WriteBackCL(Component):
             # WB-NEW-9: O(max_width) scan is acceptable for CL model
             # (small buffer, not performance-critical). A hardware
             # implementation would use a free-slot counter.
-            used = sum(1 for i in range(s.cfg_max_width)
-                       if s.state_completion_buf[i].valid)
+            used = sum(
+                1
+                for i in range(s.cfg_max_width)
+                if s.state_completion_buf[i].valid
+            )
             pending = len(s.pending_completion_inserts)
             return (used + pending) < s.cfg_max_width
 
         s.lsq_execute_resp = CalleeIfcCL(
-            method=_lsq_execute_resp_method(), rdy=_lsq_execute_resp_rdy,
+            method=_lsq_execute_resp_method(),
+            rdy=_lsq_execute_resp_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -280,10 +318,12 @@ class WriteBackCL(Component):
             def method(bundle):
                 s.pending_completion_inserts.append(bundle)
                 s.pending_complete[bundle.tid] += 1
+
             return method
 
         s.direct_complete = CalleeIfcCL(
-            method=_direct_complete_method(), rdy=lambda: True,
+            method=_direct_complete_method(),
+            rdy=lambda: True,
         )
 
         # -------------------------------------------------------------------
@@ -343,7 +383,8 @@ class WriteBackCL(Component):
             return True
 
         s.bypass_query = CalleeIfcCL(
-            method=_bypass_query_method, rdy=_bypass_query_rdy,
+            method=_bypass_query_method,
+            rdy=_bypass_query_rdy,
         )
         # ADR 0033 §10 Primary path: bypass_query_<cluster> — five CalleeIfcCL
         # ports all routing to the same _bypass_query_method. Required
@@ -354,9 +395,11 @@ class WriteBackCL(Component):
         # rf_write visible at N+2).
         for _cluster in ("int", "float", "branch", "vector", "mem"):
             setattr(
-                s, f"bypass_query_{_cluster}",
+                s,
+                f"bypass_query_{_cluster}",
                 CalleeIfcCL(
-                    method=_bypass_query_method, rdy=_bypass_query_rdy,
+                    method=_bypass_query_method,
+                    rdy=_bypass_query_rdy,
                 ),
             )
 
@@ -389,7 +432,10 @@ class WriteBackCL(Component):
                 if not bundle.valid:
                     continue
                 # R15: check both committed + pending processed flags
-                if s.state_completion_processed[slot] or s.pending_completion_processed[slot]:
+                if (
+                    s.state_completion_processed[slot]
+                    or s.pending_completion_processed[slot]
+                ):
                     continue
 
                 # Squash check at completion (pop-time).
@@ -430,10 +476,14 @@ class WriteBackCL(Component):
                         phys_reg = bundle.wbinfo.dest_phys_reg[d]
                         cls = s._class_of_phys_reg(phys_reg)
                         if cls >= 0 and s.cfg_write_ports_per_class[cls] > 0:
-                            if port_alloc[cls] < s.cfg_write_ports_per_class[cls]:
+                            if (
+                                port_alloc[cls]
+                                < s.cfg_write_ports_per_class[cls]
+                            ):
                                 w = port_alloc[cls]
                                 s.rf_write[cls][w](
-                                    phys_reg, bundle.result_data[d].data)
+                                    phys_reg, bundle.result_data[d].data
+                                )
                                 port_alloc[cls] += 1
                     if bundle.wbinfo.csr_write_valid:
                         # Use new_csr_val (NEW CSR value = rs1) from WBInfo,
@@ -454,12 +504,16 @@ class WriteBackCL(Component):
                         # removed — IEWCL (merged IEWControl) consumes via the
                         # G5 cfg_wb_mispredict_handler callable exclusively.
                         _invoke_mispredict_handler(
-                            bundle.seqnum, bundle.tid,
-                            bundle.actual_target, bundle.branch_taken,
+                            bundle.seqnum,
+                            bundle.tid,
+                            bundle.actual_target,
+                            bundle.branch_taken,
                         )
                     if bundle.fault_detect:
                         s.wb_fault(
-                            bundle.seqnum, bundle.tid, bundle.fault_type,
+                            bundle.seqnum,
+                            bundle.tid,
+                            bundle.fault_type,
                         )
                     # Populate batched ROB update slot. The ROB reads:
                     #   valid, seqnum, set_completed, set_can_commit, fault,
@@ -590,9 +644,11 @@ class WriteBackCL(Component):
                 for tid in range(s.cfg_max_threads):
                     if s.pending_squash_boundary[tid] > 0:
                         s.state_squash_boundary[tid] = (
-                            s.pending_squash_boundary[tid])
+                            s.pending_squash_boundary[tid]
+                        )
                         s.state_squash_max_seqnum[tid] = (
-                            s.pending_squash_max_seqnum[tid])
+                            s.pending_squash_max_seqnum[tid]
+                        )
                         s.pending_squash_boundary[tid] = 0
                         s.pending_squash_max_seqnum[tid] = 0
 
@@ -628,6 +684,30 @@ class WriteBackCL(Component):
             M(s.lsq_execute_resp.rdy) < U(up_process),
             M(s.direct_complete) < U(up_process),
             M(s.direct_complete.rdy) < U(up_process),
+            # bypass_query scans pending_completion_inserts (written by
+            # fu_complete/lsq_execute_resp/direct_complete same-cycle) for
+            # same-cycle value bypass. M<M is required: the producer's
+            # completion method must run before the consumer's bypass_query.
+            # The cycle with FUPool (U(RO) < U(up_fire) < U(RO)) is broken
+            # by registering pending_fast_path_completes in FUPool via @update_ff.
+            M(s.fu_complete) < M(s.bypass_query),
+            M(s.fu_complete) < M(s.bypass_query_int),
+            M(s.fu_complete) < M(s.bypass_query_float),
+            M(s.fu_complete) < M(s.bypass_query_branch),
+            M(s.fu_complete) < M(s.bypass_query_vector),
+            M(s.fu_complete) < M(s.bypass_query_mem),
+            M(s.lsq_execute_resp) < M(s.bypass_query),
+            M(s.lsq_execute_resp) < M(s.bypass_query_int),
+            M(s.lsq_execute_resp) < M(s.bypass_query_float),
+            M(s.lsq_execute_resp) < M(s.bypass_query_branch),
+            M(s.lsq_execute_resp) < M(s.bypass_query_vector),
+            M(s.lsq_execute_resp) < M(s.bypass_query_mem),
+            M(s.direct_complete) < M(s.bypass_query),
+            M(s.direct_complete) < M(s.bypass_query_int),
+            M(s.direct_complete) < M(s.bypass_query_float),
+            M(s.direct_complete) < M(s.bypass_query_branch),
+            M(s.direct_complete) < M(s.bypass_query_vector),
+            M(s.direct_complete) < M(s.bypass_query_mem),
         )
 
     def _class_of_phys_reg(s, flat_index):

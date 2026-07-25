@@ -22,11 +22,12 @@ if _pymtl3_dir not in sys.path:
 from pymtl3 import (
     CalleeIfcCL,
     Component,
+    M,
+    U,
     update_ff,
 )
 
 from .params import O3Params as P
-
 
 # ---------------------------------------------------------------------------
 # CSR number constants (subset of RISC-V CSR address space)
@@ -87,22 +88,16 @@ class CSRFileCL(Component):
         # ------------------------------------------------------------------
 
         def _read_method(tid=0, csr_num=0):
-            # Write forwarding: scan _pending_writes FIFO in reverse
-            # (newest first) for a matching (tid, csr_num). This prevents
-            # stale reads when a CSR write is queued but not yet committed
-            # by @update_ff (e.g., MRET reading mepc right after csrw mepc's
-            # WriteBack appended to the FIFO but before @update_ff drains it).
-            _fwd_val = None
-            for i in range(len(s._pending_writes) - 1, -1, -1):
-                w_tid, w_csr, w_val = s._pending_writes[i]
-                if w_tid == tid and w_csr == csr_num:
-                    _fwd_val = w_val
-                    break
-            if _fwd_val is not None:
-                _result = _fwd_val
-            else:
-                _result = s._state_csr[tid].get(csr_num, 0)
-            return _result
+            # Return committed CSR value only (no write-forwarding).
+            # CSR instructions are non-speculative (IsNonSpeculative=True,
+            # released by Commit at ROB head), so two CSR instructions can
+            # never be in-flight simultaneously. The fu_operand -> FUPool.compute
+            # path also has a 1-cycle delay (pending_compute -> @update_ff ->
+            # state_complete), so the same instruction's CSR write (via WB)
+            # happens at cycle N+2, not cycle N. Write-forwarding from
+            # _pending_writes is therefore unnecessary and creates a same-cycle
+            # M(write)<M(read) dependency that cycles with M(ro_inst_issued)<U(WB).
+            return s._state_csr[tid].get(csr_num, 0)
 
         s.read = CalleeIfcCL(
             method=_read_method,
@@ -137,20 +132,26 @@ class CSRFileCL(Component):
                     s._state_csr[tid] = {
                         0x301: MISA_DEFAULT,  # misa
                         # MISCREG indices (used by ReadOperandBaseCL):
-                        1: 3,   # MISCREG_PRV = M-mode
+                        1: 3,  # MISCREG_PRV = M-mode
                         2: 0x1800,  # MISCREG_STATUS: MPP=M
-                        3: 0,   # MISCREG_MEPC
-                        4: 0,   # MISCREG_SEPC
-                        5: 0,   # MISCREG_MCAUSE
+                        3: 0,  # MISCREG_MEPC
+                        4: 0,  # MISCREG_SEPC
+                        5: 0,  # MISCREG_MCAUSE
                         16: 0,  # MISCREG_MTVEC
                         # Standard RISC-V CSR numbers (used by CSR
                         # instructions via wb_csr_write):
                         0x300: 0x1800,  # mstatus: MPP=M
-                        0x341: 0,       # mepc
-                        0x342: 0,       # mcause
-                        0x305: 0,       # mtvec
+                        0x341: 0,  # mepc
+                        0x342: 0,  # mcause
+                        0x305: 0,  # mtvec
                     }
             else:
                 if s._pending_writes:
                     tid, csr_num, value = s._pending_writes.pop(0)
                     s._state_csr[tid][csr_num] = value
+
+        # read() returns only committed _state_csr (no write-forwarding from
+        # _pending_writes). CSR instructions are non-speculative and execute
+        # one at a time in program order, so two CSR instructions can never
+        # be in-flight simultaneously. M(write)<M(read) is unnecessary -
+        # there is no same-cycle data dependency between write() and read().

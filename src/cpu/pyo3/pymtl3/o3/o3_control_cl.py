@@ -32,7 +32,10 @@ if _pymtl3_dir not in sys.path:
 from pymtl3 import *
 
 from .commit_cl import CommitCL
-from .interfaces.backward_ctrl_ifc import BackwardCtrlBus, CommitInfo
+from .interfaces.backward_ctrl_ifc import (
+    BackwardCtrlBus,
+    CommitInfo,
+)
 from .interfaces.rename_rob_ifc import (
     RenameROBSquashWalkReq,
     RenameROBSquashWalkResp,
@@ -40,7 +43,6 @@ from .interfaces.rename_rob_ifc import (
 from .params import O3Params as P
 from .rename_cl import RenameCL
 from .rob_cl import ROBCL
-
 
 # ---------------------------------------------------------------------------
 # O3ControlCL
@@ -312,7 +314,11 @@ class O3ControlCL(Component):
             return bus
 
         # cl_check: const_func
-        def _make_squash_walk_req(rob_squash_walk_req, rob_squash_walk_thread, rob_squash_walk_start_seqnum):
+        def _make_squash_walk_req(
+            rob_squash_walk_req,
+            rob_squash_walk_thread,
+            rob_squash_walk_start_seqnum,
+        ):
             return RenameROBSquashWalkReq(
                 rob_squash_walk_req=rob_squash_walk_req,
                 rob_squash_walk_thread=rob_squash_walk_thread,
@@ -345,20 +351,16 @@ class O3ControlCL(Component):
                 ci.pc = s.commit._next_bc_commit_pc[tid]
                 ci.doneSeqNum = s.commit._next_bc_done_seqnum[tid]
                 ci.branchTaken = s.commit._next_bc_branch_taken[tid]
-                ci.interruptPending = (
-                    s.commit._next_bc_interrupt_pending[tid]
-                )
+                ci.interruptPending = s.commit._next_bc_interrupt_pending[tid]
                 ci.clearInterrupt = s.commit._next_bc_clear_interrupt[tid]
                 ci.trapPending = s.commit._next_bc_trap_pending[tid]
                 ci.mispredictInst = s.commit._next_bc_mispredict_inst[tid]
 
                 # Rename-targeted signals
-                bus.bc_rename_squash[tid] = (
-                    s.commit._next_bc_rename_squash[tid]
-                )
-                bus.bc_trap_squash[tid] = (
-                    s.commit._next_bc_trap_squash[tid]
-                )
+                bus.bc_rename_squash[tid] = s.commit._next_bc_rename_squash[
+                    tid
+                ]
+                bus.bc_trap_squash[tid] = s.commit._next_bc_trap_squash[tid]
                 bus.bc_rename_commit_seqnum[tid] = (
                     s.commit._next_bc_rename_commit_seqnum[tid]
                 )
@@ -377,9 +379,7 @@ class O3ControlCL(Component):
                 bus.bc_used_rob[tid] = s.commit._next_bc_used_rob[tid]
 
                 # IEW-targeted signals
-                bus.bc_iew_squash[tid] = (
-                    s.commit._next_bc_iew_squash[tid]
-                )
+                bus.bc_iew_squash[tid] = s.commit._next_bc_iew_squash[tid]
                 bus.bc_iew_rob_squashing[tid] = (
                     s.commit._next_bc_iew_rob_squashing[tid]
                 )
@@ -395,37 +395,31 @@ class O3ControlCL(Component):
 
                 # Merge IEW backward bus signals
                 if iew_bus is not None:
-                    bus.bc_free_iq_entries[tid] = (
-                        iew_bus.bc_free_iq_entries[tid]
-                    )
-                    bus.bc_iq_dispatched[tid] = (
-                        iew_bus.bc_iq_dispatched[tid]
-                    )
+                    bus.bc_free_iq_entries[tid] = iew_bus.bc_free_iq_entries[
+                        tid
+                    ]
+                    bus.bc_iq_dispatched[tid] = iew_bus.bc_iq_dispatched[tid]
                     bus.bc_used_iq[tid] = iew_bus.bc_used_iq[tid]
-                    bus.bc_free_lq_entries[tid] = (
-                        iew_bus.bc_free_lq_entries[tid]
-                    )
-                    bus.bc_free_sq_entries[tid] = (
-                        iew_bus.bc_free_sq_entries[tid]
-                    )
+                    bus.bc_free_lq_entries[tid] = iew_bus.bc_free_lq_entries[
+                        tid
+                    ]
+                    bus.bc_free_sq_entries[tid] = iew_bus.bc_free_sq_entries[
+                        tid
+                    ]
                     bus.bc_used_lsq[tid] = iew_bus.bc_used_lsq[tid]
-                    bus.bc_dispatched_to_lq[tid] = (
-                        iew_bus.bc_dispatched_to_lq[tid]
-                    )
-                    bus.bc_dispatched_to_sq[tid] = (
-                        iew_bus.bc_dispatched_to_sq[tid]
-                    )
+                    bus.bc_dispatched_to_lq[tid] = iew_bus.bc_dispatched_to_lq[
+                        tid
+                    ]
+                    bus.bc_dispatched_to_sq[tid] = iew_bus.bc_dispatched_to_sq[
+                        tid
+                    ]
                     bus.bc_iew_block[tid] = iew_bus.bc_iew_block[tid]
-                    bus.bc_iew_unblock[tid] = (
-                        iew_bus.bc_iew_unblock[tid]
-                    )
+                    bus.bc_iew_unblock[tid] = iew_bus.bc_iew_unblock[tid]
                     bus.bc_iew_has_stores_to_wb[tid] = (
                         iew_bus.bc_iew_has_stores_to_wb[tid]
                     )
                     bus.bc_iq_count[tid] = iew_bus.bc_iq_count[tid]
-                    bus.bc_ldstq_count[tid] = (
-                        iew_bus.bc_ldstq_count[tid]
-                    )
+                    bus.bc_ldstq_count[tid] = iew_bus.bc_ldstq_count[tid]
                 else:
                     # Default IEW signals (all resources available)
                     bus.bc_free_iq_entries[tid] = P.IQSize
@@ -435,7 +429,10 @@ class O3ControlCL(Component):
             # Push to rename (via CallerIfcCL //= rename.backward_ctrl)
             if s.call_rename_bc.rdy():
                 s.call_rename_bc(bus)
-            _any_sq = any(bus.commit_info[tid].squash for tid in range(s._cfg_max_threads))
+            _any_sq = any(
+                bus.commit_info[tid].squash
+                for tid in range(s._cfg_max_threads)
+            )
 
             # Export via backward_ctrl_out (Frontend consumer)
             if (
@@ -472,12 +469,11 @@ class O3ControlCL(Component):
                 # ROBSquashing (internal walk done) before Rename's
                 # replay/free walks complete.
                 _REN_SQUASHING = 5
-                rename_needs_walk = (
-                    s.rename.get_status(tid) == _REN_SQUASHING
-                    and not (
-                        s.rename.get_replay_walk_done(tid)
-                        and s.rename.get_free_walk_done(tid)
-                    )
+                rename_needs_walk = s.rename.get_status(
+                    tid
+                ) == _REN_SQUASHING and not (
+                    s.rename.get_replay_walk_done(tid)
+                    and s.rename.get_free_walk_done(tid)
                 )
 
                 if squash:
@@ -515,7 +511,9 @@ class O3ControlCL(Component):
                         or walk_resp.rob_free_walk_done
                         or walk_resp.rob_squash_walk_abort
                     )
-                    if (has_data or has_done) and s.call_rename_squash_walk.rdy():
+                    if (
+                        has_data or has_done
+                    ) and s.call_rename_squash_walk.rdy():
                         s.call_rename_squash_walk(walk_resp)
 
         # ------------------------------------------------------------------
@@ -523,6 +521,10 @@ class O3ControlCL(Component):
         # ------------------------------------------------------------------
 
         s.add_constraints(
+            # PendingVarCheckPass: missing constraint
+            # backward_ctrl_in writes _pending_bc_in; up_backward_bus reads it.
+            M(s.backward_ctrl_in) < U(up_backward_bus),
+            M(s.backward_ctrl_in.rdy) < U(up_backward_bus),
             # Commit must run before bridges read its _next_bc_*
             U(s.commit.up_commit) < U(up_backward_bus),
             U(s.commit.up_commit) < U(up_squash_walk),

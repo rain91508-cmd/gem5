@@ -18,13 +18,17 @@ Interface Contract
 """
 
 from dataclasses import dataclass
-from enum import Enum, auto
+from enum import (
+    Enum,
+    auto,
+)
 
 from pymtl3 import *
 
 
 class RASOpType(Enum):
     """Operation type for deferred RAS requests."""
+
     NONE = auto()
     SQUASH_TO = auto()
     COMMIT = auto()
@@ -33,6 +37,7 @@ class RASOpType(Enum):
 @dataclass
 class RASChkptEntry:
     """Checkpoint entry for RAS predictor."""
+
     valid: bool = False
     tid: int = 0
     tos: int = 0
@@ -40,6 +45,7 @@ class RASChkptEntry:
     pushed: bool = False
     poped: bool = False
     saved_tos_addr: int = 0
+
 
 from .interfaces.bpu_ras_ifc import (
     RASCommitReq,
@@ -73,7 +79,10 @@ class RASCL(Component):
     """
 
     def construct(
-        s, cfg_depth, cfg_checkpoint_with_addr=True, cfg_num_threads=1,
+        s,
+        cfg_depth,
+        cfg_checkpoint_with_addr=True,
+        cfg_num_threads=1,
         cfg_hist_depth=64,
         cfg_max_squash_per_cycle=1,
         cfg_max_stack_writes_per_cycle=4,
@@ -111,7 +120,7 @@ class RASCL(Component):
         s._next_stack = [[0] * cfg_depth] * cfg_num_threads
 
         # Checkpoint SRAM (unified StorageManager)
-        s.ckpt_sram = StorageManager( # cl_check: allow R30
+        s.ckpt_sram = StorageManager(  # cl_check: allow R30
             cfg_depth=cfg_hist_depth,
             cfg_num_threads=cfg_num_threads,
             cfg_entry_factory=_ckpt_entry,
@@ -178,11 +187,16 @@ class RASCL(Component):
         # Local helper wrappers for external constructors (satisfies R32)
         # ------------------------------------------------------------------
 
-        def _make_chkpt_entry(valid, tid, tos, used, pushed, poped,
-                              saved_tos_addr):
+        def _make_chkpt_entry(
+            valid, tid, tos, used, pushed, poped, saved_tos_addr
+        ):
             return RASChkptEntry(
-                valid=valid, tid=tid, tos=tos, used=used,
-                pushed=pushed, poped=poped,
+                valid=valid,
+                tid=tid,
+                tos=tos,
+                used=used,
+                pushed=pushed,
+                poped=poped,
                 saved_tos_addr=saved_tos_addr,
             )
 
@@ -203,31 +217,39 @@ class RASCL(Component):
 
         def _push_rdy():
             """Push is ready when all push/pending buffers have capacity."""
-            return (s._pending_pw_count < len(s._pending_pw_tid) and
-                    s._pending_pw_tid is not None and
-                    s._pending_pw_idx is not None and
-                    s._pending_pw_val is not None and
-                    s._pending_push_count < len(s._pending_push_tid) and
-                    s._pending_push_tid is not None and
-                    s._pending_push_new_tos is not None and
-                    s._pending_push_new_used is not None)
+            return (
+                s._pending_pw_count < len(s._pending_pw_tid)
+                and s._pending_pw_tid is not None
+                and s._pending_pw_idx is not None
+                and s._pending_pw_val is not None
+                and s._pending_push_count < len(s._pending_push_tid)
+                and s._pending_push_tid is not None
+                and s._pending_push_new_tos is not None
+                and s._pending_push_new_used is not None
+            )
 
         def _pop_rdy():
             """Pop is ready when pop buffer has capacity."""
-            return (s._pending_pop_count < len(s._pending_pop_tid) and
-                    s._pending_pop_new_tos is not None)
+            return (
+                s._pending_pop_count < len(s._pending_pop_tid)
+                and s._pending_pop_new_tos is not None
+            )
 
         def _squash_to_rdy():
             """Squash_to is ready when all squash buffers have capacity."""
-            return (s._pending_ps_count < len(s._pending_ps_type) and
-                    s._pending_ps_req is not None and
-                    s._pending_saved_tos is not None and
-                    s._pending_saved_used is not None)
+            return (
+                s._pending_ps_count < len(s._pending_ps_type)
+                and s._pending_ps_req is not None
+                and s._pending_saved_tos is not None
+                and s._pending_saved_used is not None
+            )
 
         def _commit_rdy():
             """Commit is ready when commit buffer has capacity."""
-            return (s._pending_pc_count < len(s._pending_pc_type) and
-                    s._pending_pc_req is not None)
+            return (
+                s._pending_pc_count < len(s._pending_pc_type)
+                and s._pending_pc_req is not None
+            )
 
         # ------------------------------------------------------------------
         # CalleeIfcCL methods (inside construct per R34)
@@ -263,8 +285,13 @@ class RASCL(Component):
 
             # Save PRE-push state in checkpoint via CallerIfcCL port (R26-safe)
             ckpt_data = _make_chkpt_entry(
-                valid=True, tid=tid, tos=cur_tos, used=cur_used,
-                pushed=True, poped=False, saved_tos_addr=0,
+                valid=True,
+                tid=tid,
+                tos=cur_tos,
+                used=cur_used,
+                pushed=True,
+                poped=False,
+                saved_tos_addr=0,
             )
             bb_idx = s.ckpt_alloc(tid, ckpt_data)
 
@@ -321,8 +348,12 @@ class RASCL(Component):
 
             # Save PRE-pop state in checkpoint via CallerIfcCL port (R26-safe)
             ckpt_data = _make_chkpt_entry(
-                valid=True, tid=tid, tos=cur_tos, used=cur_used,
-                pushed=False, poped=True,
+                valid=True,
+                tid=tid,
+                tos=cur_tos,
+                used=cur_used,
+                pushed=False,
+                poped=True,
                 saved_tos_addr=saved_addr if cfg_checkpoint_with_addr else 0,
             )
             bb_idx = s.ckpt_alloc(tid, ckpt_data)
@@ -339,7 +370,10 @@ class RASCL(Component):
             for i in range(s._cfg_max_stack_writes - 1, -1, -1):
                 if i >= s._pending_pw_count:
                     continue
-                if s._pending_pw_tid[i] == tid and s._pending_pw_idx[i] == index:
+                if (
+                    s._pending_pw_tid[i] == tid
+                    and s._pending_pw_idx[i] == index
+                ):
                     return s._pending_pw_val[i]
             return s._state_stack[tid][index]
 
@@ -426,9 +460,7 @@ class RASCL(Component):
         s.push_req = CalleeIfcCL(
             method=_do_push, rdy=_push_rdy, Type=RASPushReq
         )
-        s.pop_req = CalleeIfcCL(
-            method=_do_pop, rdy=_pop_rdy, Type=RASPopReq
-        )
+        s.pop_req = CalleeIfcCL(method=_do_pop, rdy=_pop_rdy, Type=RASPopReq)
         s.squash_to_req = CalleeIfcCL(
             method=_squash_to_req_method,
             rdy=_squash_to_rdy,
@@ -456,8 +488,9 @@ class RASCL(Component):
             for i in range(s._cfg_max_stack_writes):
                 if i >= s._pending_pw_count:
                     break
-                s._next_stack[s._pending_pw_tid[i]][s._pending_pw_idx[i]] = \
+                s._next_stack[s._pending_pw_tid[i]][s._pending_pw_idx[i]] = (
                     s._pending_pw_val[i]
+                )
             s._pending_pw_count = 0
 
             # 3. Apply pending pushes to _next_tos/_next_used
@@ -502,6 +535,14 @@ class RASCL(Component):
             M(s.pop_req) < U(up_process),
             M(s.squash_to_req) < U(up_process),
             M(s.commit_req) < U(up_process),
+            # PendingVarCheckPass: missing constraint (.rdy variants)
+            M(s.push_req.rdy) < U(up_process),
+            M(s.pop_req.rdy) < U(up_process),
+            M(s.commit_req.rdy) < U(up_process),
+            M(s.squash_to_req.rdy) < U(up_process),
+            # PendingVarCheckPass: missing constraint (M<M ordering)
+            M(s.push_req) < M(s.pop_req),
+            M(s.push_req.rdy) < M(s.pop_req),
         )
 
         # ------------------------------------------------------------------

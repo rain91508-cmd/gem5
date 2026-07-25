@@ -164,6 +164,7 @@ class StorageManagerCL(Component):
         def _make_fresh_entry():
             """Create a fresh default entry (local helper avoids R32 external call in @update_ff)."""
             return cfg_entry_factory()
+
         s._cfg_support_squash_at_idx = cfg_support_squash_at_idx
         s._cfg_max_allocs = cfg_max_allocs_per_cycle
         s._cfg_max_inserts = cfg_max_inserts_per_cycle
@@ -175,9 +176,9 @@ class StorageManagerCL(Component):
         s._cfg_max_write_entries = cfg_max_write_entries_per_cycle
 
         # --- Payload SRAM ---
-        s._state_data = [_make_fresh_entry()] * cfg_depth 
+        s._state_data = [_make_fresh_entry()] * cfg_depth
         # --- Link SRAM — log2(depth) bits per entry ---
-        s._state_nxt_ptr = [s.INVALID] * cfg_depth 
+        s._state_nxt_ptr = [s.INVALID] * cfg_depth
 
         # --- Per-thread pointers ---
         s._state_head = [s.INVALID] * cfg_num_threads
@@ -433,9 +434,9 @@ class StorageManagerCL(Component):
                     data = s._pending_pa_data[i]
 
                     # Pop from free list
-                    assert idx == s._next_free_head, (
-                        f"alloc: expected free_head={s._next_free_head}, got {idx}"
-                    )
+                    assert (
+                        idx == s._next_free_head
+                    ), f"alloc: expected free_head={s._next_free_head}, got {idx}"
                     s._next_free_head = s._next_nxt_ptr[idx]
 
                     # Track data write
@@ -466,15 +467,18 @@ class StorageManagerCL(Component):
 
             # --- Step 1b: Process pending push_backs (append at tail, _next_*) ---
             for i in range(s._cfg_max_allocs):
-                if i < s._pending_pb_count and s._pending_pb_idx[i] != s.INVALID:
+                if (
+                    i < s._pending_pb_count
+                    and s._pending_pb_idx[i] != s.INVALID
+                ):
                     tid = s._pending_pb_tid[i]
                     idx = s._pending_pb_idx[i]
                     data = s._pending_pb_data[i]
 
                     # Pop from free list
-                    assert idx == s._next_free_head, (
-                        f"push_back: expected free_head={s._next_free_head}, got {idx}"
-                    )
+                    assert (
+                        idx == s._next_free_head
+                    ), f"push_back: expected free_head={s._next_free_head}, got {idx}"
                     s._next_free_head = s._next_nxt_ptr[idx]
 
                     # Track data write
@@ -512,9 +516,9 @@ class StorageManagerCL(Component):
                     data = s._pending_pi_data[i]
 
                     # Pop from free list
-                    assert new_idx == s._next_free_head, (
-                        f"insert_after: expected free_head={s._next_free_head}, got {new_idx}"
-                    )
+                    assert (
+                        new_idx == s._next_free_head
+                    ), f"insert_after: expected free_head={s._next_free_head}, got {new_idx}"
                     s._next_free_head = s._next_nxt_ptr[new_idx]
 
                     # Track data write
@@ -524,7 +528,10 @@ class StorageManagerCL(Component):
                         s._next_data_upd_val[upd] = data
                         s._next_data_upd_count = upd + 1
 
-                    if anchor_idx == s.INVALID or s._next_head[tid] == s.INVALID:
+                    if (
+                        anchor_idx == s.INVALID
+                        or s._next_head[tid] == s.INVALID
+                    ):
                         # Insert at head: new entry becomes the new head
                         old_head = s._next_head[tid]
                         s._next_nxt_ptr[new_idx] = old_head
@@ -565,7 +572,10 @@ class StorageManagerCL(Component):
                     tid = s._pending_ps_tid[i]
                     anchor_idx = s._pending_ps_anchor[i]
 
-                    if s._next_head[tid] == s.INVALID or anchor_idx == s.INVALID:
+                    if (
+                        s._next_head[tid] == s.INVALID
+                        or anchor_idx == s.INVALID
+                    ):
                         continue
 
                     # Debug assertion: anchor_idx must be reachable
@@ -771,12 +781,18 @@ class StorageManagerCL(Component):
             # Search pending allocs for a same-cycle write to this index
             for i in range(s._cfg_max_allocs):
                 if i < s._pending_pa_count:
-                    if s._pending_pa_idx[i] == idx and s._pending_pa_data[i] is not None:
+                    if (
+                        s._pending_pa_idx[i] == idx
+                        and s._pending_pa_data[i] is not None
+                    ):
                         return s._pending_pa_data[i]
             # Search pending inserts for a same-cycle write to this index
             for i in range(s._cfg_max_inserts):
                 if i < s._pending_pi_count:
-                    if s._pending_pi_idx[i] == idx and s._pending_pi_data[i] is not None:
+                    if (
+                        s._pending_pi_idx[i] == idx
+                        and s._pending_pi_data[i] is not None
+                    ):
                         return s._pending_pi_data[i]
             # Search _next_data_upd* for just-computed data (from @update_once)
             data = s._find_in_next_data_upd(idx)
@@ -784,7 +800,9 @@ class StorageManagerCL(Component):
                 return data
             return s._state_data[idx]
 
-        s.get_by_index = CalleeIfcCL(method=get_by_index_method, rdy=lambda: True)
+        s.get_by_index = CalleeIfcCL(
+            method=get_by_index_method, rdy=lambda: True
+        )
 
         def is_full_method():
             """Check if SRAM is at capacity (global, including reserved)."""
@@ -871,7 +889,9 @@ class StorageManagerCL(Component):
                 curr = s._next_nxt_ptr[curr]
             return cnt
 
-        s.count_entries = CalleeIfcCL(method=count_entries_method, rdy=lambda: True)
+        s.count_entries = CalleeIfcCL(
+            method=count_entries_method, rdy=lambda: True
+        )
 
         # ------------------------------------------------------------------
         # CalleeIfcCL interfaces — Write (buffered for @update_ff)
@@ -912,10 +932,14 @@ class StorageManagerCL(Component):
             return free_idx
 
         def alloc_rdy():
-            return (s._find_free() != s.INVALID
-                    and s._pending_pa_count < s._cfg_max_allocs)
+            return (
+                s._find_free() != s.INVALID
+                and s._pending_pa_count < s._cfg_max_allocs
+            )
 
-        s.alloc = CalleeIfcCL(method=alloc_method, rdy=alloc_rdy)  # cl_check: allow R20
+        s.alloc = CalleeIfcCL(
+            method=alloc_method, rdy=alloc_rdy
+        )  # cl_check: allow R20
 
         def insert_after_method(tid, anchor_idx, data=None):
             """Reserve a free entry and insert it after anchor_idx.
@@ -936,9 +960,9 @@ class StorageManagerCL(Component):
             Returns the index of the newly inserted entry.
             Raises RuntimeError if no free entry available or buffer full.
             """
-            assert s._cfg_support_squash_at_idx, (
-                "insert_after is only available when cfg_support_squash_at_idx=True"
-            )
+            assert (
+                s._cfg_support_squash_at_idx
+            ), "insert_after is only available when cfg_support_squash_at_idx=True"
             free_idx = s._find_free()
             if free_idx == s.INVALID:
                 s._raise_no_free()
@@ -956,8 +980,11 @@ class StorageManagerCL(Component):
             return free_idx
 
         def insert_after_rdy():
-            return (s._cfg_support_squash_at_idx and s._find_free() != s.INVALID
-                    and s._pending_pi_count < s._cfg_max_inserts)
+            return (
+                s._cfg_support_squash_at_idx
+                and s._find_free() != s.INVALID
+                and s._pending_pi_count < s._cfg_max_inserts
+            )
 
         s.insert_after = CalleeIfcCL(  # cl_check: allow R20
             method=insert_after_method, rdy=insert_after_rdy
@@ -991,9 +1018,9 @@ class StorageManagerCL(Component):
 
             Only available when cfg_support_squash_at_idx=True (BPU mode).
             """
-            assert s._cfg_support_squash_at_idx, (
-                "squash_to is only available when cfg_support_squash_at_idx=True"
-            )
+            assert (
+                s._cfg_support_squash_at_idx
+            ), "squash_to is only available when cfg_support_squash_at_idx=True"
             assert s._pending_ps_count < s._cfg_max_squashes, (
                 f"StorageManager: squash buffer full "
                 f"(cfg_max_squashes_per_cycle={s._cfg_max_squashes})"
@@ -1003,8 +1030,10 @@ class StorageManagerCL(Component):
             s._pending_ps_count += 1
 
         def squash_to_rdy():
-            return (s._cfg_support_squash_at_idx
-                    and s._pending_ps_count < s._cfg_max_squashes)
+            return (
+                s._cfg_support_squash_at_idx
+                and s._pending_ps_count < s._cfg_max_squashes
+            )
 
         s.squash_to = CalleeIfcCL(  # cl_check: allow R20
             method=squash_to_method, rdy=squash_to_rdy
@@ -1037,14 +1066,16 @@ class StorageManagerCL(Component):
             Buffered for @update_ff processing.  The actual write to data[]
             happens in _process_pending Step 2b.
             """
-            assert s._pending_we_count < s._cfg_max_write_entries, (
-                f"StorageManager: write_entry buffer full (max {s._cfg_max_write_entries} per cycle)"
-            )
+            assert (
+                s._pending_we_count < s._cfg_max_write_entries
+            ), f"StorageManager: write_entry buffer full (max {s._cfg_max_write_entries} per cycle)"
             s._pending_we_idx[s._pending_we_count] = idx
             s._pending_we_data[s._pending_we_count] = data
             s._pending_we_count += 1
 
-        s.write_entry = CalleeIfcCL(method=write_entry_method, rdy=lambda: True)  # cl_check: allow R20
+        s.write_entry = CalleeIfcCL(
+            method=write_entry_method, rdy=lambda: True
+        )  # cl_check: allow R20
 
         # ------------------------------------------------------------------
         # FTQ-specific CalleeIfcCL interfaces
@@ -1073,10 +1104,14 @@ class StorageManagerCL(Component):
             return free_idx
 
         def push_back_rdy():
-            return (s._find_free() != s.INVALID
-                    and s._pending_pb_count < s._cfg_max_allocs)
+            return (
+                s._find_free() != s.INVALID
+                and s._pending_pb_count < s._cfg_max_allocs
+            )
 
-        s.push_back = CalleeIfcCL(method=push_back_method, rdy=push_back_rdy)  # cl_check: allow R20
+        s.push_back = CalleeIfcCL(
+            method=push_back_method, rdy=push_back_rdy
+        )  # cl_check: allow R20
 
         def pop_front_method(tid):
             """Buffer a pop_front request for thread tid.
@@ -1202,7 +1237,9 @@ class StorageManagerCL(Component):
                 s._pending_pb_data = [None] * cfg_max_allocs_per_cycle
                 s._pending_pb_count = 0
 
-                s._pending_we_idx = [s.INVALID] * cfg_max_write_entries_per_cycle
+                s._pending_we_idx = [
+                    s.INVALID
+                ] * cfg_max_write_entries_per_cycle
                 s._pending_we_data = [None] * cfg_max_write_entries_per_cycle
                 s._pending_we_count = 0
 
@@ -1245,7 +1282,9 @@ class StorageManagerCL(Component):
                     + s._cfg_max_pops
                 ):
                     if i < s._next_data_upd_count:
-                        s._state_data[s._next_data_upd_idx[i]] = s._next_data_upd_val[i]
+                        s._state_data[s._next_data_upd_idx[i]] = (
+                            s._next_data_upd_val[i]
+                        )
 
         # ------------------------------------------------------------------
         # Constraints: callee methods store pending_* before up_process reads.
@@ -1271,6 +1310,15 @@ class StorageManagerCL(Component):
             M(s.reset_storage) < U(up_process),
             M(s.reset_storage.rdy) < U(up_process),
             M(s.get_by_index) < U(up_process),
+            # PendingVarCheckPass: missing constraint
+            M(s.alloc) < M(s.count),
+            M(s.alloc.rdy) < M(s.count),
+            M(s.alloc) < M(s.get_by_index),
+            M(s.alloc.rdy) < M(s.get_by_index),
+            M(s.insert_after) < M(s.get_by_index),
+            M(s.insert_after.rdy) < M(s.get_by_index),
+            M(s.push_back) < M(s.count),
+            M(s.push_back.rdy) < M(s.count),
         )
 
         s.up_process = up_process

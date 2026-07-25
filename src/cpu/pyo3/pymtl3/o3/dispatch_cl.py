@@ -979,6 +979,12 @@ class DispatchCL(Component):
         s.up_commit = up_commit
 
         s.add_constraints(
+            # PendingVarCheckPass: missing constraint
+            # rename_to_iew writes pending_rename_req; drain_complete reads it.
+            M(s.rename_to_iew) < M(s.drain_complete),
+            M(s.rename_to_iew.rdy) < M(s.drain_complete),
+            # PendingVarCheckPass: rename_to_iew writes pending_rename_req;
+            # up_process reads it (already existed, kept for documentation).
             M(s.rename_to_iew) < U(up_process),
             M(s.rename_to_iew.rdy) < U(up_process),
             M(s.ic_squash) < U(up_process),

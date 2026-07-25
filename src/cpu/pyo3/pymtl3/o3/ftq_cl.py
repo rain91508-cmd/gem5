@@ -930,4 +930,10 @@ class FTQCL(Component):
             M(s.bac_to_ftq.rdy) < U(up_ftq_sm),
             M(s.invalidate_ifc) < U(up_ftq_sm),
             M(s.invalidate_ifc.rdy) < U(up_ftq_sm),
+            # PendingVarCheckPass: missing constraint
+            # M<M: clear_head_history must run before pop_head so the
+            # bpu_history_valid flag is observed as cleared by pop_head
+            # in the same cycle (see pop_head_method comment line ~443).
+            M(s.clear_head_history) < M(s.pop_head),
+            M(s.clear_head_history.rdy) < M(s.pop_head),
         )

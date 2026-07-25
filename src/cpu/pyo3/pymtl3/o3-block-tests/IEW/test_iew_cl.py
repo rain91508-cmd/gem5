@@ -3905,6 +3905,10 @@ class TestE2EPureTLBIInv:
         # Call tlbi_inv (external interface)
         dut.tlbi_inv(tid=0, addr=0)
         dut.sim_tick()
+        # Mark is now registered via @update_ff (1-cycle delay to break
+        # the cross-component constraint cycle). One extra tick for the
+        # @update_ff to commit pending_stale_mark_indices -> state_lq.
+        dut.sim_tick()
 
         # Verify LQ entry is marked stale
         entry = dut.lsq.lq_core.state_lq[lq_idx]
@@ -7570,23 +7574,24 @@ class TestCSRWiringWriteBack:
         """Calling write_back.wb_csr_write(tid, csr_num, value) commits
         the value to csr_file after one sim_tick().
 
-        The CSR file implements write-forwarding: csr_file.read() returns
-        pending values immediately (before sim_tick). The persistent state
-        (_state_csr) is only updated by @update_ff after sim_tick().
+        CSRFile.read() returns only committed _state_csr (no write-forwarding).
+        Before sim_tick(), the write is in _pending_writes (not yet committed),
+        so read() returns the OLD value. After sim_tick(), @update_ff commits
+        the pending write to _state_csr, and read() returns the NEW value.
         """
         dut = make_iew()
         # Drive a CSR write through WriteBack's CallerIfcCL (now //= wired
         # to csr_file.write per ADR 0011).
         dut.write_back.wb_csr_write(tid=0, csr_num=0x340, value=0xABCD)
-        # Write-forwarding: read() scans _pending_writes FIFO and returns
-        # the pending value immediately (combinational forwarding).
-        # This prevents stale reads when MRET reads mepc right after csrw.
+        # Before sim_tick: write is pending, read() returns OLD value (0).
+        # CSR instructions are non-speculative, so no same-cycle forwarding
+        # is needed (two CSR instructions can never be in-flight simultaneously).
         assert (
-            dut.csr_file.read(tid=0, csr_num=0x340) == 0xABCD
-        ), "CSR write should be visible via write-forwarding before sim_tick()"
+            dut.csr_file.read(tid=0, csr_num=0x340) == 0
+        ), "CSR read should return committed value (0), not pending write"
         # Tick to commit the pending write to persistent state
         dut.sim_tick()
-        # After tick: value still readable via csr_file.read
+        # After tick: value committed by @update_ff, readable via csr_file.read
         assert (
             dut.csr_file.read(tid=0, csr_num=0x340) == 0xABCD
         ), "CSR write should be visible after sim_tick()"

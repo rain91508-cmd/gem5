@@ -497,10 +497,11 @@ class FUPoolCL(Component):
                     bundle.uop_type = req.uop_type
                     bundle.lq_idx = req.lq_idx
                     bundle.sq_idx = req.sq_idx
-                    # ADR 0033 §9 Q12: squashed non-LDA fast path — fire
-                    # fu_real_complete IMMEDIATELY at issue (same cycle as
-                    # fu_operand), bypassing op_lat. Squashed LDA is owned
-                    # by LSQ (Q13), so do NOT fast-path it here.
+                    # ADR 0033 §9 Q12: squashed non-LDA fast path -
+                    # pending_fast_path_completes buffers (cluster_id,
+                    # iq_local_id) for up_fire_completions to fire
+                    # fu_real_complete at issue cycle.
+                    # Squashed LDA is owned by LSQ (Q13).
                     if req.uop_type != MemUopType.LDA:
                         s.pending_fast_path_completes.append(
                             (req.wbinfo.cluster_id, req.wbinfo.iq_local_id)
@@ -596,9 +597,11 @@ class FUPoolCL(Component):
 
                 # ADR 0033 §9 STA/STD dealloc-at-issue: STA and STD have no
                 # phys-reg dest, so no consumer can depend on them (consumer_mask
-                # statically zero). Fire fu_real_complete at issue (same cycle as
-                # fu_operand), not at completion. STA still pipelines through to
-                # fire fu_complete_lsq_store at completion (eff_addr handoff).
+                # statically zero). pending_fast_path_completes buffers
+                # (cluster_id, iq_local_id) for up_fire_completions to fire
+                # fu_real_complete at issue cycle.
+                # STA still pipelines through to fire fu_complete_lsq_store
+                # at completion (eff_addr handoff).
                 if (
                     req.uop_type == MemUopType.STA
                     or req.uop_type == MemUopType.STD
@@ -930,11 +933,12 @@ class FUPoolCL(Component):
             # post-squash completions too (their seqnums are also > boundary
             # due to fetch's monotonic seqnum counter).
             #
-            # BUGFIX 2: Also queue (cluster_id, iq_local_id) for these bundles
-            # in pending_fast_path_completes so fu_real_complete fires to
-            # deallocate the IQ entry. Without this, the IQ entry stays
-            # valid (issued=True) forever because up_fire_completions skips
-            # fu_real_complete when bundle.squashed=True. This causes the IQ
+            # BUGFIX 2: Marking these bundles as squashed=True also enables
+            # IQ deallocation. up_fire_completions scans pending_compute_* for
+            # squashed non-LDA entries and fires fu_real_complete (fast-path
+            # dealloc). Without this mark, the IQ entry stays valid
+            # (issued=True) forever because up_fire_completions skips
+            # fu_real_complete when bundle.squashed=False. This causes the IQ
             # slot to leak, eventually stalling the pipeline when all slots
             # are occupied by squashed-but-not-deallocated entries.
             # LDA bundles are excluded (LSQ owns fu_real_complete for LDA).
@@ -965,9 +969,11 @@ class FUPoolCL(Component):
                         elif b.seqnum > seqnum:
                             # Mark in-flight pre-squash bundles as squashed
                             # so WB's safety net doesn't need to catch them.
+                            # pending_fast_path_completes buffers
+                            # (cluster_id, iq_local_id) for up_fire_completions
+                            # to fire fu_real_complete (fast-path dealloc).
+                            # LDA is excluded (LSQ owns fu_real_complete).
                             b.squashed = True
-                            # BUGFIX 2: Queue fu_real_complete to deallocate
-                            # the IQ entry. Skip LDA (LSQ owns it).
                             if b.uop_type != MemUopType.LDA:
                                 s.pending_fast_path_completes.append(
                                     (b.wbinfo.cluster_id, b.wbinfo.iq_local_id)
@@ -986,10 +992,16 @@ class FUPoolCL(Component):
         # Layer 1 (fu_operand_method) appends (cluster_id, iq_local_id) when:
         #   - squashed==True AND uop_type != LDA  (Q12: skip op_lat)
         #   - uop_type in (STA, STD)              (no consumers can depend)
-        # @update_once (up_fire_completions) fires fu_real_complete for each
-        # entry and clears the buffer.
+        # ic_squash also appends for in-flight bundles with seqnum > boundary
+        #   and uop_type != LDA (lazy-squash fast-path dealloc).
+        # Registered: fu_operand/ic_squash append to pending_fast_path_completes,
+        # @update_ff commits to state_fast_path_completes, up_fire_completions
+        # reads state_fast_path_completes. This breaks the same-cycle dependency
+        # between fu_operand (called by RO.up_process) and up_fire_completions
+        # (which fires fu_complete -> WB.bypass_query), enabling M(fu_complete)<M(bypass_query).
         # -------------------------------------------------------------------
         s.pending_fast_path_completes = []
+        s.state_fast_path_completes = []
 
         # -------------------------------------------------------------------
         # Layer 4: @update_once — fire fu_complete for all pending_complete
@@ -1143,43 +1155,37 @@ class FUPoolCL(Component):
                                 s.sb_setReg(bundle.wbinfo.dest_phys_reg[d])
 
             # ADR 0033 §9 Q12 + STA/STD dealloc-at-issue fast path.
-            # Fire fu_real_complete for entries buffered by fu_operand_method
-            # (squashed non-LDA, STA, STD) at issue cycle, then clear.
-            for i in range(len(s.pending_fast_path_completes)):
-                entry = s.pending_fast_path_completes[i]
+            # Fire fu_real_complete from committed state_fast_path_completes
+            # (written by fu_operand/ic_squash -> @update_ff commit).
+            # Reading committed state (not pending) breaks the same-cycle
+            # dependency with fu_operand, enabling M(fu_operand)<U(up_fire).
+            for i in range(len(s.state_fast_path_completes)):
+                entry = s.state_fast_path_completes[i]
                 s.fu_real_complete(entry[0], entry[1])
-            s.pending_fast_path_completes = []
+            # Clear committed buffer (will be refilled by next @update_ff)
+            s.state_fast_path_completes = []
 
         s.up_fire_completions = up_fire_completions
 
         # -------------------------------------------------------------------
         # Constraints (Known Trap #3: M<U for CalleeIfcCL -> @update_once).
         #
-        # ic_squash (CalleeIfcCL) modifies state_complete_* bundles (sets
-        # squashed=True for in-flight instructions with seqnum > boundary)
-        # and appends to pending_fast_path_completes. up_fire_completions
-        # (@update_once) reads both to decide whether to fire sb_setReg and
-        # fu_real_complete. Without M<U, the scheduler may run
+        # ic_squash modifies state_complete_* and pending_compute_* bundles.
+        # up_fire_completions reads both to decide whether to fire sb_setReg
+        # and fu_real_complete. Without M<U, the scheduler may run
         # up_fire_completions BEFORE ic_squash, causing sb_setReg and
-        # fu_real_complete to fire for squashed instructions (wrong
-        # scoreboard state, wrong IQ deallocation). This was the root cause
-        # of the rv64ui-p-andi nondeterministic deadlock: after a branch
-        # mispredict near the FENCE instruction, the wrong scheduling order
-        # corrupted the scoreboard, causing subsequent simple instructions
-        # (li a0, 0) to deadlock.
+        # fu_real_complete to fire for squashed instructions.
         #
-        # NOTE: fu_operand_* also appends to pending_fast_path_completes,
-        # but adding M(fu_operand_*) < U(up_fire_completions) creates a
-        # cycle: ReadOperand.up_process calls fu_operand, then bypass_query
-        # (on WriteBack); fu_complete (fired by up_fire_completions) must
-        # run before bypass_query. So: up_process < up_fire_completions
-        # (fu_operand) AND up_fire_completions < up_process (fu_complete <
-        # bypass_query) = cycle. The fast-path buffer can tolerate a 1-cycle
-        # delay (squashed/STA/STD dealloc is not latency-critical), so we
-        # omit the fu_operand constraint to break the cycle.
+        # fu_operand_* appends to pending_fast_path_completes (registered via
+        # @update_ff -> state_fast_path_completes). up_fire_completions reads
+        # state_fast_path_completes (committed), so NO M(fu_operand)<U(up_fire)
+        # constraint is needed - @update_ff always runs before @update_once,
+        # so up_fire_completions sees the previous cycle's committed data.
+        # This breaks the cycle with M(fu_complete)<M(bypass_query) in WriteBack.
         # -------------------------------------------------------------------
         s.add_constraints(
             M(s.ic_squash) < U(up_fire_completions),
+            M(s.ic_squash.rdy) < U(up_fire_completions),
         )
 
         # -------------------------------------------------------------------
@@ -1226,8 +1232,6 @@ class FUPoolCL(Component):
                 s.pending_complete_fired_branch = _make_fired_flags()
                 s.pending_complete_fired_vector = _make_fired_flags()
                 s.pending_complete_fired_mem = _make_fired_flags()
-                # ADR 0033 §9: clear fast-path buffer on reset
-                s.pending_fast_path_completes = []
                 s.state_rr_ptr_int = 0
                 s.state_rr_ptr_float = 0
                 s.state_rr_ptr_branch = 0
@@ -1241,7 +1245,13 @@ class FUPoolCL(Component):
                 s.pending_ic_drain_valid = [False] * s.cfg_max_threads
                 s.pending_ic_drain_flag = [False] * s.cfg_max_threads
                 s.state_ic_drain = [False] * s.cfg_max_threads
+                s.pending_fast_path_completes = []
+                s.state_fast_path_completes = []
             else:
+                # Commit pending_fast_path_completes -> state_fast_path_completes
+                # (registered: up_fire_completions reads state, not pending)
+                s.state_fast_path_completes = s.pending_fast_path_completes
+                s.pending_fast_path_completes = []
                 # R15: Recycle state_complete_* slots fired by @update_once.
                 # Clear BEFORE shifting so new completions can fill the slots.
                 for fu in range(s.cfg_num_fus_int):

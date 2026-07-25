@@ -10,31 +10,47 @@ response handling, execute response to WriteBack.
 Physical addresses only for violation CAM (CONTEXT.md mandate).
 """
 
-import os, sys
+import os
+import sys
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import (
-    CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
+    CalleeIfcCL,
+    CallerIfcCL,
+    Component,
+    M,
+    U,
+    update_ff,
+    update_once,
 )
+
 from .interfaces.fu_complete_ifc import LSQExecuteRespBundle
-from .interfaces.lsq_dcache_ifc import LoadToDCacheReq, LoadDCacheResp
+from .interfaces.lsq_dcache_ifc import (
+    LoadDCacheResp,
+    LoadToDCacheReq,
+)
 from .params import O3Params as P
 
 
 class LQCoreCL(Component):
     """LQ Core sub-block: LQ entries + violation detector + forwarding trigger."""
 
-    def construct(s, cfg_lq_size=P.LQSize, cfg_max_threads=P.MaxThreads,
-                  cfg_cache_block_size=64, cfg_sq_size=P.SQSize,
-                  cfg_LSQDepCheckShift=0,  # GAP-R3-6: address shift for violation CAM
-                  cfg_ResponseBufferDepth=1,  # GAP-R3-4: dcache resp FIFO depth
-                  cfg_FORWARDING_LATENCY=0,  # GAP-R3-7: 0=combinational, 1=registered
-                  cfg_ISS_LAT=P.ISS_LAT,  # ADR 0033 §12 Q15
-                  cfg_L1_HIT_LAT=P.L1_HIT_LAT,  # ADR 0033 §12 Q15
-                  cfg_L2_HIT_LAT=P.L2_HIT_LAT):  # ADR 0033 §12 Q15
+    def construct(
+        s,
+        cfg_lq_size=P.LQSize,
+        cfg_max_threads=P.MaxThreads,
+        cfg_cache_block_size=64,
+        cfg_sq_size=P.SQSize,
+        cfg_LSQDepCheckShift=0,  # GAP-R3-6: address shift for violation CAM
+        cfg_ResponseBufferDepth=1,  # GAP-R3-4: dcache resp FIFO depth
+        cfg_FORWARDING_LATENCY=0,  # GAP-R3-7: 0=combinational, 1=registered
+        cfg_ISS_LAT=P.ISS_LAT,  # ADR 0033 §12 Q15
+        cfg_L1_HIT_LAT=P.L1_HIT_LAT,  # ADR 0033 §12 Q15
+        cfg_L2_HIT_LAT=P.L2_HIT_LAT,
+    ):  # ADR 0033 §12 Q15
         s.cfg_lq_size = cfg_lq_size
         s.cfg_max_threads = cfg_max_threads
         s.cfg_cache_block_size = cfg_cache_block_size
@@ -64,12 +80,20 @@ class LQCoreCL(Component):
             result = [None] * s.cfg_lq_size
             for i in range(s.cfg_lq_size):
                 result[i] = {
-                    "valid": False, "seqnum": 0, "phys_addr": 0, "size": 0,
-                    "eff_addr_valid": False, "completed": False,
-                    "sq_head": 0, "data": 0, "pc": 0,
-                    "strictly_ordered": False, "possible_load_violation": False,
+                    "valid": False,
+                    "seqnum": 0,
+                    "phys_addr": 0,
+                    "size": 0,
+                    "eff_addr_valid": False,
+                    "completed": False,
+                    "sq_head": 0,
+                    "data": 0,
+                    "pc": 0,
+                    "strictly_ordered": False,
+                    "possible_load_violation": False,
                     "split": None,
-                    "fsm": "idle", "tid": 0,
+                    "fsm": "idle",
+                    "tid": 0,
                     # Bug 5: dest_phys_reg for WriteBack. Set at dispatch by
                     # parent.up_process (same direct-write pattern as
                     # predicted_producer_seq).  Used by LSQExecuteRespBundle
@@ -184,14 +208,17 @@ class LQCoreCL(Component):
         # Shift direction: [0] = pop-side (fires this cycle), [-1] = push-side.
         # -------------------------------------------------------------------
         s.cfg_l1_shift_depth = max(0, s.cfg_L1_HIT_LAT - s.cfg_ISS_LAT)
+
         # cl_check: const_func
         def _make_l1_shift_slot():
             return {"valid": False, "cluster_id": 0, "iq_local_id": 0}
+
         def _make_l1_shift_reg():
             result = [None] * s.cfg_l1_shift_depth
             for i in range(s.cfg_l1_shift_depth):
                 result[i] = _make_l1_shift_slot()
             return result
+
         s.state_l1_spec_shift_reg = _make_l1_shift_reg()
 
         # -------------------------------------------------------------------
@@ -206,13 +233,16 @@ class LQCoreCL(Component):
         # Shift direction matches L1: [0]=pop-side, [-1]=push-side.
         # -------------------------------------------------------------------
         s.cfg_l2_shift_depth = max(0, s.cfg_L2_HIT_LAT - s.cfg_ISS_LAT)
+
         def _make_l2_shift_slot():
             return {"valid": False, "cluster_id": 0, "iq_local_id": 0}
+
         def _make_l2_shift_reg():
             result = [None] * s.cfg_l2_shift_depth
             for i in range(s.cfg_l2_shift_depth):
                 result[i] = _make_l2_shift_slot()
             return result
+
         s.state_l2_spec_shift_reg = _make_l2_shift_reg()
 
         # Sticky violation state (Spec §3.7, ADR 0003) — per-thread
@@ -228,7 +258,9 @@ class LQCoreCL(Component):
 
         # Pending requests (Layer 1)
         s.pending_insert = False
-        s.pending_insert_lq_idx = 0  # ADR 0024 D1: passed in from parent (dispatch-time alloc)
+        s.pending_insert_lq_idx = (
+            0  # ADR 0024 D1: passed in from parent (dispatch-time alloc)
+        )
         s.pending_insert_seqnum = 0
         s.pending_insert_size = 0
         s.pending_insert_sq_head = 0
@@ -236,7 +268,9 @@ class LQCoreCL(Component):
         s.pending_insert_strictly_ordered = False
         s.pending_insert_vaddr = 0  # C3: persist vaddr for re-translation
         s.pending_insert_is_lr = False  # G4: LL/SC load-reserved flag
-        s.pending_insert_is_atomic = False  # H4: ADR 0024 D3 AMO LQ+SQ pair flag
+        s.pending_insert_is_atomic = (
+            False  # H4: ADR 0024 D3 AMO LQ+SQ pair flag
+        )
         s.pending_insert_tid = 0
 
         s.pending_set_phys_addr = False
@@ -335,16 +369,27 @@ class LQCoreCL(Component):
         s.pending_violation_detected = False
         s.pending_violation_seqnum = 0
 
-        # C3: pending TLBI invalidation (Spec §1.10, §3.8) — per-thread.
-        # Buffered by tlbi_inv CalleeIfcCL; consumed by @update_ff which
-        # marks in-flight entries for tid as stale.
+        # C3: pending TLBI invalidation (Spec §1.10, §3.8) - per-thread.
+        # Buffered by tlbi_inv CalleeIfcCL; consumed by up_once_tlbi_stale_mark
+        # which collects indices into pending_stale_mark_indices.
+        # @update_ff applies the stale marking so scan reads committed state
+        # (no U(mark)<U(scan) needed, breaking the cross-component cycle).
         s.pending_tlbi_inv = [False] * s.cfg_max_threads
+        s.pending_stale_mark_indices = (
+            []
+        )  # collected by mark, applied by @update_ff
 
         # CallerIfcCL outputs
-        s.forward_query = CallerIfcCL()  # @export  (tag, phys_addr, size, sq_head)
+        s.forward_query = (
+            CallerIfcCL()
+        )  # @export  (tag, phys_addr, size, sq_head)
         s.lsq_execute_resp = CallerIfcCL()  # @export  (seqnum, data, fault)
-        s.violation_signal = CallerIfcCL()  # @export  (store_seqnum, load_seqnum)
-        s.dcache_load_pa_req = CallerIfcCL()  # @export  LoadToDCacheReq(phys_addr, size, idx, is_frag1)
+        s.violation_signal = (
+            CallerIfcCL()
+        )  # @export  (store_seqnum, load_seqnum)
+        s.dcache_load_pa_req = (
+            CallerIfcCL()
+        )  # @export  LoadToDCacheReq(phys_addr, size, idx, is_frag1)
         s.reschedule_to_iq = CallerIfcCL()  # @export  (seqnum,) — Spec §3.10
         # ADR 0033 §9 Q13 + §10: fu_real_complete — fires (cluster_id,
         # iq_local_id) at every LDA completion site owned by LQCoreCL:
@@ -353,7 +398,9 @@ class LQCoreCL(Component):
         # Parent owns the squashed LDA fast path and translation-fault paths
         # (those fire fu_real_complete directly on the parent's port, which
         # is //= wired to this CallerIfcCL via alias).
-        s.fu_real_complete = CallerIfcCL()  # @export  (cluster_id, iq_local_id)
+        s.fu_real_complete = (
+            CallerIfcCL()
+        )  # @export  (cluster_id, iq_local_id)
         # ADR 0033 §10 Primary path: sb_setReg — fires (dest_phys_reg,) at
         # every LDA completion site owned by LQCoreCL, in lockstep with
         # fu_real_complete (cycle N). WriteBack fires rf_write at N+1 and
@@ -370,7 +417,9 @@ class LQCoreCL(Component):
         # pymtl3 //= is 1-to-1, so IQ exposes a SECOND
         # fu_early_complete_from_lsq CalleeIfcCL for LSQ (mirrors
         # fu_real_complete_from_lsq pattern).
-        s.fu_early_complete = CallerIfcCL()  # @export  (cluster_id, iq_local_id)
+        s.fu_early_complete = (
+            CallerIfcCL()
+        )  # @export  (cluster_id, iq_local_id)
         # ADR 0033 §12 Speculative Wakeup: fu_nack — fires (cluster_id,
         # iq_local_id) at L1 miss. Undoes the speculative wakeup: consumers
         # must re-issue after the cache line is refilled. LSQ only — FUPool
@@ -398,8 +447,18 @@ class LQCoreCL(Component):
         # doesn't pass them).  Sub-block tests that pass them directly
         # get the legacy populate behavior for backward compatibility.
         def _insert_method():
-            def method(lq_idx, seqnum, size=None, sq_head=0, pc=0, strictly_ordered=False,
-                       tid=0, vaddr=None, is_lr=None, is_atomic=False):
+            def method(
+                lq_idx,
+                seqnum,
+                size=None,
+                sq_head=0,
+                pc=0,
+                strictly_ordered=False,
+                tid=0,
+                vaddr=None,
+                is_lr=None,
+                is_atomic=False,
+            ):
                 s.pending_insert = True
                 s.pending_insert_lq_idx = lq_idx  # ADR 0024 D1
                 s.pending_insert_seqnum = seqnum
@@ -412,7 +471,9 @@ class LQCoreCL(Component):
                 s.pending_insert_is_lr = is_lr  # G4: LL/SC
                 s.pending_insert_is_atomic = is_atomic  # H4: ADR 0024 D3
                 s.pending_insert_processed = False
+
             return method
+
         s.insert = CalleeIfcCL(method=_insert_method(), rdy=lambda: True)
 
         # Layer 1: set_phys_addr CalleeIfcCL — called when DTLB translation completes
@@ -422,12 +483,23 @@ class LQCoreCL(Component):
                 s.pending_set_phys_addr_idx = idx
                 s.pending_set_phys_addr_paddr = phys_addr
                 s.pending_set_phys_addr_processed = False
+
             return method
-        s.set_phys_addr = CalleeIfcCL(method=_set_phys_addr_method(), rdy=lambda: True)
+
+        s.set_phys_addr = CalleeIfcCL(
+            method=_set_phys_addr_method(), rdy=lambda: True
+        )
 
         # Layer 1: violation_check CalleeIfcCL (called by SQ)
         def _violation_method():
-            def method(store_pa, store_size, lq_head, store_seqnum=0, store_pc=0, tid=0):
+            def method(
+                store_pa,
+                store_size,
+                lq_head,
+                store_seqnum=0,
+                store_pc=0,
+                tid=0,
+            ):
                 s.pending_violation = True
                 s.pending_violation_store_pa = store_pa
                 s.pending_violation_store_size = store_size
@@ -436,16 +508,24 @@ class LQCoreCL(Component):
                 s.pending_violation_store_pc = store_pc
                 s.pending_violation_tid = tid
                 s.pending_violation_processed = False
+
             return method
-        s.violation_check = CalleeIfcCL(method=_violation_method(), rdy=lambda: True)
+
+        s.violation_check = CalleeIfcCL(
+            method=_violation_method(), rdy=lambda: True
+        )
 
         # Layer 1: violation_ack CalleeIfcCL — clears sticky violation state (Spec §1.1, §3.7)
         def _violation_ack_method():
             def method(tid=0):
                 s.pending_violation_ack = True
                 s.pending_violation_ack_tid = tid
+
             return method
-        s.violation_ack = CalleeIfcCL(method=_violation_ack_method(), rdy=lambda: True)
+
+        s.violation_ack = CalleeIfcCL(
+            method=_violation_ack_method(), rdy=lambda: True
+        )
 
         # Layer 1: dcache_resp CalleeIfcCL — buffer to pending_push (R15/R19/R24 fix)
         def _dcache_resp(resp):
@@ -461,12 +541,19 @@ class LQCoreCL(Component):
             if s.pending_dcache_resp_push:
                 return False
             # Reference push data fields (always cleared together with push flag)
-            _ = (s.pending_dcache_resp_push_idx, s.pending_dcache_resp_push_is_frag1,
-                 s.pending_dcache_resp_push_data, s.pending_dcache_resp_push_fault)
+            _ = (
+                s.pending_dcache_resp_push_idx,
+                s.pending_dcache_resp_push_is_frag1,
+                s.pending_dcache_resp_push_data,
+                s.pending_dcache_resp_push_fault,
+            )
             occupied = 1  # for the push itself
             if s.pending_dcache_resp:
                 occupied += 1
-            return s.state_dcache_resp_fifo_count + occupied <= s.cfg_ResponseBufferDepth
+            return (
+                s.state_dcache_resp_fifo_count + occupied
+                <= s.cfg_ResponseBufferDepth
+            )
 
         s.dcache_resp = CalleeIfcCL(
             method=_dcache_resp,
@@ -484,7 +571,9 @@ class LQCoreCL(Component):
                 s.pending_snoop_addr = addr
                 s.pending_snoop_is_resp = is_resp
                 s.pending_snoop_processed = False
+
             return method
+
         s.snoop_inv = CalleeIfcCL(method=_snoop_inv_method(), rdy=lambda: True)
 
         # Layer 1: commit_loads CalleeIfcCL (Spec §1.3, C2)
@@ -494,8 +583,12 @@ class LQCoreCL(Component):
             def method(tid=0, youngest_seqnum=0):
                 s.pending_commit_load[tid] = True
                 s.pending_commit_load_seqnum[tid] = youngest_seqnum
+
             return method
-        s.commit_loads = CalleeIfcCL(method=_commit_loads_method(), rdy=lambda: True)
+
+        s.commit_loads = CalleeIfcCL(
+            method=_commit_loads_method(), rdy=lambda: True
+        )
 
         # Layer 1: store_complete_notify CalleeIfcCL (Spec §3.6, C1)
         # Called by SQStoreCL when a store completes its D-Cache writeback.
@@ -506,7 +599,9 @@ class LQCoreCL(Component):
             def method(seqnum=0):
                 s.pending_store_complete_notify = True
                 s.pending_store_complete_notify_seqnum = seqnum
+
             return method
+
         s.store_complete_notify = CalleeIfcCL(
             method=_store_complete_notify_method(), rdy=lambda: True
         )
@@ -524,7 +619,9 @@ class LQCoreCL(Component):
                 s.pending_dependents_update = True
                 s.pending_dependents_update_sq_idx = sq_idx
                 s.pending_dependents_update_dependents = dependents
+
             return method
+
         s.dependents_update = CalleeIfcCL(
             method=_dependents_update_method(), rdy=lambda: True
         )
@@ -538,7 +635,9 @@ class LQCoreCL(Component):
         def _tlbi_inv_method():
             def method(tid=0):
                 s.pending_tlbi_inv[tid] = True
+
             return method
+
         s.tlbi_inv = CalleeIfcCL(method=_tlbi_inv_method(), rdy=lambda: True)
 
         # LSQP-2: squash_entry CalleeIfcCL — parent queues squash indices.
@@ -547,9 +646,12 @@ class LQCoreCL(Component):
         def _squash_entry_method():
             def method(idx):
                 s.pending_squash_entries.append(idx)
+
             return method
+
         s.squash_entry = CalleeIfcCL(
-            method=_squash_entry_method(), rdy=lambda: True,
+            method=_squash_entry_method(),
+            rdy=lambda: True,
         )
 
         # ADR 0033 §12 Q16: Force-early-complete on squash. Called from
@@ -566,8 +668,11 @@ class LQCoreCL(Component):
             def method(tid, squashed_num):
                 for lq_idx in range(s.cfg_lq_size):
                     e = s.state_lq[lq_idx]
-                    if (e["valid"] and e["tid"] == tid
-                            and e["seqnum"] > squashed_num):
+                    if (
+                        e["valid"]
+                        and e["tid"] == tid
+                        and e["seqnum"] > squashed_num
+                    ):
                         target_cluster = e["cluster_id"]
                         target_iq_id = e["iq_local_id"]
                         # Fire force-ack immediately (synchronous CallerIfcCL).
@@ -577,7 +682,9 @@ class LQCoreCL(Component):
                         s.pending_force_ack_keys.append(
                             (target_cluster, target_iq_id)
                         )
+
             return method
+
         s.force_ack_squashed_speculation = CalleeIfcCL(
             method=_force_ack_squashed_speculation_method(),
             rdy=lambda: True,
@@ -596,12 +703,18 @@ class LQCoreCL(Component):
                     if entry["has_stale_translation"]:
                         return True
             return False
+
         s.has_stale = CalleeIfcCL(method=_has_stale, rdy=lambda: True)
 
         # R33: Local helper to extract dcache_resp FIFO fields without
         # string literals appearing in s.X = ... assignments.
         def _extract_resp_fields(entry):
-            return entry["idx"], entry["is_frag1"], entry["data"], entry["fault"]
+            return (
+                entry["idx"],
+                entry["is_frag1"],
+                entry["data"],
+                entry["fault"],
+            )
 
         # Layer 2-4: @update_once
         @update_once
@@ -654,12 +767,17 @@ class LQCoreCL(Component):
                 # execute-time field (set by execute_load) and is persisted
                 # across TLBI re-translation — NOT set here.
                 entry["has_stale_translation"] = False
-                s.pending_insert_tail = (s.state_lq_tail[tid] + 1) % s.cfg_lq_per_thread
+                s.pending_insert_tail = (
+                    s.state_lq_tail[tid] + 1
+                ) % s.cfg_lq_per_thread
                 s.pending_insert_count = s.state_lq_count[tid] + 1
                 s.pending_insert_processed = True
 
             # Process set_phys_addr — DTLB translation completed
-            if s.pending_set_phys_addr and not s.pending_set_phys_addr_processed:
+            if (
+                s.pending_set_phys_addr
+                and not s.pending_set_phys_addr_processed
+            ):
                 idx = s.pending_set_phys_addr_idx
                 if idx < s.cfg_lq_size and s.state_lq[idx]["valid"]:
                     entry = s.state_lq[idx]
@@ -677,7 +795,11 @@ class LQCoreCL(Component):
                 if not s.state_violation_valid[vtid]:
                     shift = s.cfg_LSQDepCheckShift  # GAP-R3-6
                     ss = s.pending_violation_store_pa >> shift
-                    se2 = (s.pending_violation_store_pa + s.pending_violation_store_size - 1) >> shift
+                    se2 = (
+                        s.pending_violation_store_pa
+                        + s.pending_violation_store_size
+                        - 1
+                    ) >> shift
                     violation_found = False
                     violator_seqnum = 0
                     violator_pc = 0
@@ -686,7 +808,9 @@ class LQCoreCL(Component):
                     local_tail = s.state_lq_tail[vtid]
                     local_lq_head = s.pending_violation_lq_head - base
                     for offset in range(s.cfg_lq_size // s.cfg_max_threads):
-                        local_idx = (local_lq_head + offset) % s.cfg_lq_per_thread
+                        local_idx = (
+                            local_lq_head + offset
+                        ) % s.cfg_lq_per_thread
                         if local_idx == local_tail:
                             break
                         idx = base + local_idx
@@ -695,7 +819,7 @@ class LQCoreCL(Component):
                             continue
                         if entry["completed"]:
                             continue
-                        ls = entry["phys_addr"] >> shift    # GAP-R3-6
+                        ls = entry["phys_addr"] >> shift  # GAP-R3-6
                         le2 = (entry["phys_addr"] + entry["size"] - 1) >> shift
                         if ls <= se2 and ss <= le2:
                             violation_found = True
@@ -709,8 +833,12 @@ class LQCoreCL(Component):
                         # Stage sticky state for @update_ff commit (per-thread)
                         s.pending_violation_commit = True
                         s.pending_violation_commit_tid = vtid
-                        s.pending_violation_commit_store_seq = s.pending_violation_store_seq
-                        s.pending_violation_commit_store_pc = s.pending_violation_store_pc
+                        s.pending_violation_commit_store_seq = (
+                            s.pending_violation_store_seq
+                        )
+                        s.pending_violation_commit_store_pc = (
+                            s.pending_violation_store_pc
+                        )
                         s.pending_violation_commit_load_seq = violator_seqnum
                         s.pending_violation_commit_load_pc = violator_pc
                         s.violation_signal(
@@ -725,10 +853,15 @@ class LQCoreCL(Component):
 
             # Drain next entry from FIFO into pending slot
             # R15: buffer head/count changes to pending_next, commit in @update_ff
-            if not s.pending_dcache_resp and s.state_dcache_resp_fifo_count > 0:
+            if (
+                not s.pending_dcache_resp
+                and s.state_dcache_resp_fifo_count > 0
+            ):
                 head = s.state_dcache_resp_fifo_head
                 entry = s.state_dcache_resp_fifo_data[head]
-                s.pending_next_fifo_head = (head + 1) % s.cfg_ResponseBufferDepth
+                s.pending_next_fifo_head = (
+                    head + 1
+                ) % s.cfg_ResponseBufferDepth
                 s.pending_next_fifo_count = s.state_dcache_resp_fifo_count - 1
                 s.pending_fifo_drain = True
                 s.pending_dcache_resp = True
@@ -758,7 +891,9 @@ class LQCoreCL(Component):
                             f1_fault = entry["frag1_fault"]
                             f0_size = entry["split"]["frag0_size"]
                             merged_data = f0_data | (f1_data << (f0_size * 8))
-                            merged_fault = f0_fault if f0_fault != 0 else f1_fault
+                            merged_fault = (
+                                f0_fault if f0_fault != 0 else f1_fault
+                            )
                             entry["data"] = merged_data
                             entry["completed"] = True
                             entry["fsm"] = "complete"
@@ -766,10 +901,15 @@ class LQCoreCL(Component):
                             entry["frag0_received"] = False
                             entry["frag1_received"] = False
                             # Bug 5: fire LSQExecuteRespBundle (not 3 positional args)
-                            s.lsq_execute_resp(LSQExecuteRespBundle.create_load(
-                                entry["seqnum"], entry["tid"], merged_data,
-                                merged_fault, entry["dest_phys_reg"],
-                            ))
+                            s.lsq_execute_resp(
+                                LSQExecuteRespBundle.create_load(
+                                    entry["seqnum"],
+                                    entry["tid"],
+                                    merged_data,
+                                    merged_fault,
+                                    entry["dest_phys_reg"],
+                                )
+                            )
                             # ADR 0033 §9: LDA completion — fire fu_real_complete
                             # so IQ deallocates the entry + wakes dependents.
                             s.fu_real_complete(
@@ -782,13 +922,18 @@ class LQCoreCL(Component):
                             s.sb_setReg(entry["dest_phys_reg"])
                             # GAP-4A: LR completion sets reservation
                             if entry.get("is_lr"):
-                                s.set_reservation(entry["phys_addr"], entry["tid"])
+                                s.set_reservation(
+                                    entry["phys_addr"], entry["tid"]
+                                )
                     s.pending_dcache_resp_processed = True
                 elif lq_idx < s.cfg_lq_size and s.state_lq[lq_idx]["valid"]:
                     entry = s.state_lq[lq_idx]
                     # C10: If this is a split load in waiting_split_resp,
                     # route frag0 response to the merge path.
-                    if entry["split"] is not None and entry["fsm"] == "waiting_split_resp":
+                    if (
+                        entry["split"] is not None
+                        and entry["fsm"] == "waiting_split_resp"
+                    ):
                         entry["frag0_data"] = s.pending_dcache_resp_data
                         entry["frag0_fault"] = s.pending_dcache_resp_fault
                         entry["frag0_received"] = True
@@ -800,7 +945,9 @@ class LQCoreCL(Component):
                             f1_fault = entry["frag1_fault"]
                             f0_size = entry["split"]["frag0_size"]
                             merged_data = f0_data | (f1_data << (f0_size * 8))
-                            merged_fault = f0_fault if f0_fault != 0 else f1_fault
+                            merged_fault = (
+                                f0_fault if f0_fault != 0 else f1_fault
+                            )
                             entry["data"] = merged_data
                             entry["completed"] = True
                             entry["fsm"] = "complete"
@@ -808,10 +955,15 @@ class LQCoreCL(Component):
                             entry["frag0_received"] = False
                             entry["frag1_received"] = False
                             # Bug 5: fire LSQExecuteRespBundle (not 3 positional args)
-                            s.lsq_execute_resp(LSQExecuteRespBundle.create_load(
-                                entry["seqnum"], entry["tid"], merged_data,
-                                merged_fault, entry["dest_phys_reg"],
-                            ))
+                            s.lsq_execute_resp(
+                                LSQExecuteRespBundle.create_load(
+                                    entry["seqnum"],
+                                    entry["tid"],
+                                    merged_data,
+                                    merged_fault,
+                                    entry["dest_phys_reg"],
+                                )
+                            )
                             # ADR 0033 §9: LDA completion — fire fu_real_complete
                             # so IQ deallocates the entry + wakes dependents.
                             s.fu_real_complete(
@@ -822,7 +974,9 @@ class LQCoreCL(Component):
                             s.sb_setReg(entry["dest_phys_reg"])
                             # GAP-4A: LR completion sets reservation
                             if entry.get("is_lr"):
-                                s.set_reservation(entry["phys_addr"], entry["tid"])
+                                s.set_reservation(
+                                    entry["phys_addr"], entry["tid"]
+                                )
                         s.pending_dcache_resp_processed = True
                     else:
                         # Non-split load response (existing path).
@@ -836,12 +990,15 @@ class LQCoreCL(Component):
                         entry["has_stale_translation"] = False
                         # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
                         # C9: no try/except — direct factory call.
-                        s.lsq_execute_resp(LSQExecuteRespBundle.create_load(
-                            entry["seqnum"], entry["tid"],
-                            s.pending_dcache_resp_data,
-                            s.pending_dcache_resp_fault,
-                            entry["dest_phys_reg"],
-                        ))
+                        s.lsq_execute_resp(
+                            LSQExecuteRespBundle.create_load(
+                                entry["seqnum"],
+                                entry["tid"],
+                                s.pending_dcache_resp_data,
+                                s.pending_dcache_resp_fault,
+                                entry["dest_phys_reg"],
+                            )
+                        )
                         # ADR 0033 §9: LDA completion — fire fu_real_complete
                         # so IQ deallocates the entry + wakes dependents.
                         s.fu_real_complete(
@@ -866,19 +1023,30 @@ class LQCoreCL(Component):
                             local_head = s.state_lq_head[ltid]
                             shift = s.cfg_LSQDepCheckShift  # GAP-R3-6
                             cb_ss = entry["phys_addr"] >> shift
-                            cb_se2 = (entry["phys_addr"] + entry["size"] - 1) >> shift
-                            for loli_offset in range(s.cfg_lq_size // s.cfg_max_threads):
-                                loli_local = (local_head + loli_offset) % s.cfg_lq_per_thread
+                            cb_se2 = (
+                                entry["phys_addr"] + entry["size"] - 1
+                            ) >> shift
+                            for loli_offset in range(
+                                s.cfg_lq_size // s.cfg_max_threads
+                            ):
+                                loli_local = (
+                                    local_head + loli_offset
+                                ) % s.cfg_lq_per_thread
                                 if loli_local == local_tag:
                                     break  # reached the completing load — stop
                                 loli_idx = lbase + loli_local
                                 older = s.state_lq[loli_idx]
-                                if not older["valid"] or not older["eff_addr_valid"]:
+                                if (
+                                    not older["valid"]
+                                    or not older["eff_addr_valid"]
+                                ):
                                     continue
                                 if not older["possible_load_violation"]:
                                     continue
                                 os_ = older["phys_addr"] >> shift
-                                oe2 = (older["phys_addr"] + older["size"] - 1) >> shift
+                                oe2 = (
+                                    older["phys_addr"] + older["size"] - 1
+                                ) >> shift
                                 if os_ <= cb_se2 and cb_ss <= oe2:
                                     # Violation: stage sticky state for @update_ff.
                                     # Payload semantics (reusing store-on-load state):
@@ -890,10 +1058,18 @@ class LQCoreCL(Component):
                                     older_pc = older["pc"]
                                     s.pending_violation_commit = True
                                     s.pending_violation_commit_tid = ltid
-                                    s.pending_violation_commit_store_seq = trigger_seq
-                                    s.pending_violation_commit_store_pc = trigger_pc
-                                    s.pending_violation_commit_load_seq = older_seq
-                                    s.pending_violation_commit_load_pc = older_pc
+                                    s.pending_violation_commit_store_seq = (
+                                        trigger_seq
+                                    )
+                                    s.pending_violation_commit_store_pc = (
+                                        trigger_pc
+                                    )
+                                    s.pending_violation_commit_load_seq = (
+                                        older_seq
+                                    )
+                                    s.pending_violation_commit_load_pc = (
+                                        older_pc
+                                    )
                                     s.violation_signal(
                                         trigger_seq,
                                         trigger_pc,
@@ -906,7 +1082,9 @@ class LQCoreCL(Component):
                     # GAP-R3-3: entry freed/reused → count discarded response
                     if lq_idx < s.cfg_lq_size * s.cfg_max_threads:
                         dtid = lq_idx // s.cfg_lq_per_thread
-                        s.pending_ignored_responses_inc[dtid] += 1  # R15: buffer via pending
+                        s.pending_ignored_responses_inc[
+                            dtid
+                        ] += 1  # R15: buffer via pending
                     s.pending_dcache_resp_processed = True
 
             # Process snoop_inv — ADR 0021 (C4) Snoop ReExec (Spec §3.7).
@@ -921,7 +1099,9 @@ class LQCoreCL(Component):
             # Committed/completed loads NOT scanned (already popped by
             # commit_loads or have final data).
             if s.pending_snoop and not s.pending_snoop_processed:
-                block_addr = s.pending_snoop_addr & ~(s.cfg_cache_block_size - 1)
+                block_addr = s.pending_snoop_addr & ~(
+                    s.cfg_cache_block_size - 1
+                )
                 block_end = block_addr + s.cfg_cache_block_size - 1
                 force_squash_per_tid = [False] * s.cfg_max_threads
                 for sn_idx in range(s.cfg_lq_size):
@@ -939,12 +1119,13 @@ class LQCoreCL(Component):
                         f0_e = f0_s + sp["frag0_size"] - 1
                         f1_s = sp["frag1_paddr"]
                         f1_e = f1_s + sp["frag1_size"] - 1
-                        hit = ((f0_s <= block_end and block_addr <= f0_e) or
-                               (f1_s <= block_end and block_addr <= f1_e))
+                        hit = (f0_s <= block_end and block_addr <= f0_e) or (
+                            f1_s <= block_end and block_addr <= f1_e
+                        )
                     else:
                         sn_ls = sn_entry["phys_addr"]
                         sn_le2 = sn_entry["phys_addr"] + sn_entry["size"] - 1
-                        hit = (sn_ls <= block_end and block_addr <= sn_le2)
+                        hit = sn_ls <= block_end and block_addr <= sn_le2
                     # TSO force-squash: if a hit was found for this thread,
                     # all younger same-tid loads get ReExec'd even if their
                     # PA doesn't overlap (preserve TSO memory ordering).
@@ -961,24 +1142,36 @@ class LQCoreCL(Component):
                     if sn_entry["split"] is not None:
                         sp = sn_entry["split"]
                         # cl_check: allow R32
-                        s.dcache_load_pa_req(LoadToDCacheReq(
-                            phys_addr=sp["frag0_paddr"], size=sp["frag0_size"],
-                            idx=sn_idx, is_frag1=False,
-                        ))
+                        s.dcache_load_pa_req(
+                            LoadToDCacheReq(
+                                phys_addr=sp["frag0_paddr"],
+                                size=sp["frag0_size"],
+                                idx=sn_idx,
+                                is_frag1=False,
+                            )
+                        )
                         # cl_check: allow R32
-                        s.dcache_load_pa_req(LoadToDCacheReq(
-                            phys_addr=sp["frag1_paddr"], size=sp["frag1_size"],
-                            idx=sn_idx, is_frag1=True,
-                        ))
+                        s.dcache_load_pa_req(
+                            LoadToDCacheReq(
+                                phys_addr=sp["frag1_paddr"],
+                                size=sp["frag1_size"],
+                                idx=sn_idx,
+                                is_frag1=True,
+                            )
+                        )
                         sn_entry["frag0_received"] = False
                         sn_entry["frag1_received"] = False
                         sn_entry["fsm"] = "waiting_split_resp"
                     else:
                         # cl_check: allow R32
-                        s.dcache_load_pa_req(LoadToDCacheReq(
-                            phys_addr=sn_entry["phys_addr"], size=sn_entry["size"],
-                            idx=sn_idx, is_frag1=False,
-                        ))
+                        s.dcache_load_pa_req(
+                            LoadToDCacheReq(
+                                phys_addr=sn_entry["phys_addr"],
+                                size=sn_entry["size"],
+                                idx=sn_idx,
+                                is_frag1=False,
+                            )
+                        )
                         sn_entry["fsm"] = "waiting_resp"
                     # TSO force-squash latch: set once first hit found in this
                     # thread so subsequent younger same-tid loads are ReExec'd.
@@ -1040,11 +1233,15 @@ class LQCoreCL(Component):
                             continue
                         if entry["pending_producers"] > 0:
                             entry["pending_producers"] -= 1
-                            if entry["pending_producers"] == 0 and entry.get("stalled", False):
+                            if entry["pending_producers"] == 0 and entry.get(
+                                "stalled", False
+                            ):
                                 entry["stalled"] = False
                                 entry["stalling_store_seq"] = 0
                                 entry["eff_addr_valid"] = True
-                                entry["fsm"] = "translated"  # re-trigger Stage B/C
+                                entry["fsm"] = (
+                                    "translated"  # re-trigger Stage B/C
+                                )
                 s.pending_dependents_update = False
                 s.pending_dependents_update_sq_idx = 0
                 s.pending_dependents_update_dependents = None
@@ -1070,9 +1267,11 @@ class LQCoreCL(Component):
                     if entry["tid"] != tid:
                         continue
                     if entry["eff_addr_valid"] and not entry["completed"]:
-                        entry["has_stale_translation"] = True
-                        entry["eff_addr_valid"] = False
-                        entry["completed"] = False
+                        # Collect index; @update_ff applies the stale marking.
+                        # This breaks the same-cycle dependency between mark
+                        # and scan (scan reads committed state, not mark's
+                        # same-cycle write).
+                        s.pending_stale_mark_indices.append(idx)
                 s.pending_tlbi_inv[tid] = False
 
         s.up_once_tlbi_stale_mark = up_once_tlbi_stale_mark
@@ -1156,15 +1355,23 @@ class LQCoreCL(Component):
                     frag1_pa = split_info["frag1_paddr"]
                     frag1_sz = split_info["frag1_size"]
                     # cl_check: allow R32
-                    s.dcache_load_pa_req(LoadToDCacheReq(
-                        phys_addr=frag0_pa, size=frag0_sz,
-                        idx=idx, is_frag1=False,
-                    ))
+                    s.dcache_load_pa_req(
+                        LoadToDCacheReq(
+                            phys_addr=frag0_pa,
+                            size=frag0_sz,
+                            idx=idx,
+                            is_frag1=False,
+                        )
+                    )
                     # cl_check: allow R32
-                    s.dcache_load_pa_req(LoadToDCacheReq(
-                        phys_addr=frag1_pa, size=frag1_sz,
-                        idx=idx, is_frag1=True,
-                    ))
+                    s.dcache_load_pa_req(
+                        LoadToDCacheReq(
+                            phys_addr=frag1_pa,
+                            size=frag1_sz,
+                            idx=idx,
+                            is_frag1=True,
+                        )
+                    )
                     entry["fsm"] = "waiting_split_resp"
                     continue
 
@@ -1186,10 +1393,15 @@ class LQCoreCL(Component):
                 if entry.get("is_data_prefetch", False):
                     result = None  # no CAM lookup → proceed to D-Cache
                 else:
-                    result = s.forward_query(idx, phys_addr, size, sq_head,
-                                         tid=entry["tid"],
-                                         load_is_atomic=entry["is_atomic"],
-                                         load_seqnum=entry["seqnum"])
+                    result = s.forward_query(
+                        idx,
+                        phys_addr,
+                        size,
+                        sq_head,
+                        tid=entry["tid"],
+                        load_is_atomic=entry["is_atomic"],
+                        load_seqnum=entry["seqnum"],
+                    )
                 if result is not None:
                     fwd_hit = result[0] if len(result) > 0 else False
                     fwd_partial = result[1] if len(result) > 1 else False
@@ -1214,10 +1426,16 @@ class LQCoreCL(Component):
                     # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
                     # C9: no try/except — direct factory call.
                     # is_async=False: forward hit is combinational (no D-Cache).
-                    s.lsq_execute_resp(LSQExecuteRespBundle.create_load(
-                        seqnum, entry["tid"], fwd_data, 0,
-                        entry["dest_phys_reg"], is_async=False,
-                    ))
+                    s.lsq_execute_resp(
+                        LSQExecuteRespBundle.create_load(
+                            seqnum,
+                            entry["tid"],
+                            fwd_data,
+                            0,
+                            entry["dest_phys_reg"],
+                            is_async=False,
+                        )
+                    )
                     # ADR 0033 §9: LDA completion — fire fu_real_complete
                     # so IQ deallocates the entry + wakes dependents.
                     s.fu_real_complete(
@@ -1237,10 +1455,14 @@ class LQCoreCL(Component):
                 else:
                     # Stage C: no forward -> D-Cache load request
                     # cl_check: allow R32
-                    s.dcache_load_pa_req(LoadToDCacheReq(
-                        phys_addr=phys_addr, size=size,
-                        idx=idx, is_frag1=False,
-                    ))
+                    s.dcache_load_pa_req(
+                        LoadToDCacheReq(
+                            phys_addr=phys_addr,
+                            size=size,
+                            idx=idx,
+                            is_frag1=False,
+                        )
+                    )
                     entry["fsm"] = "waiting_resp"
 
         s.up_once_load_translated = up_once_load_translated
@@ -1335,18 +1557,22 @@ class LQCoreCL(Component):
                 # Scan L1 shift register for matching entry; clear if found.
                 for i in range(s.cfg_l1_shift_depth):
                     slot = s.state_l1_spec_shift_reg[i]
-                    if (slot["valid"]
-                            and slot["cluster_id"] == target_cluster
-                            and slot["iq_local_id"] == target_iq_id):
+                    if (
+                        slot["valid"]
+                        and slot["cluster_id"] == target_cluster
+                        and slot["iq_local_id"] == target_iq_id
+                    ):
                         slot["valid"] = False
                         slot["cluster_id"] = 0
                         slot["iq_local_id"] = 0
                 # Scan L2 shift register for matching entry; clear if found.
                 for i in range(s.cfg_l2_shift_depth):
                     slot = s.state_l2_spec_shift_reg[i]
-                    if (slot["valid"]
-                            and slot["cluster_id"] == target_cluster
-                            and slot["iq_local_id"] == target_iq_id):
+                    if (
+                        slot["valid"]
+                        and slot["cluster_id"] == target_cluster
+                        and slot["iq_local_id"] == target_iq_id
+                    ):
                         slot["valid"] = False
                         slot["cluster_id"] = 0
                         slot["iq_local_id"] = 0
@@ -1370,17 +1596,48 @@ class LQCoreCL(Component):
             U(up_once_dependents_unstall) < U(up_once_load_translated),
             # C3: tlbi_inv stores before stale_mark reads
             M(s.tlbi_inv) < U(up_once_tlbi_stale_mark),
-            # C3: stale_mark runs before stale_scan so newly-stale entries are
-            # picked up in the SAME cycle.
-            U(up_once_tlbi_stale_mark) < U(up_once_tlbi_stale_scan),
+            M(s.tlbi_inv.rdy) < U(up_once_tlbi_stale_mark),
+            # C3: U(mark)<U(scan) REMOVED - mark now collects indices into
+            # pending_stale_mark_indices, @update_ff applies the stale marking.
+            # scan reads committed state (has_stale_translation) set by
+            # @update_ff, not mark's same-cycle write. This breaks the
+            # cross-component cycle: LSQParent -> mark -> scan -> DTLB -> LSQParent.
             # C3: stale_scan runs before load_translated so re-translated
             # entries (set by set_phys_addr in a prior cycle) proceed without
             # being re-scanned.
             U(up_once_tlbi_stale_scan) < U(up_once_load_translated),
             # ADR 0033 §12 Q16: force-ack clear runs BEFORE the natural
             # L1/L2 shift so the cleared slot is observed by the pop.
+            # Note: PendingVarCheckPass suggests U(up_once_l1_shift) < U(up_once_force_ack_clear),
+            # but this is a false positive. The existing reverse constraint enforces intentional
+            # 1-cycle latency: force_ack_clear reads the OLD state_l1_spec_shift_reg value,
+            # then l1_shift writes the NEW value. Both directions would create a constraint cycle.
             U(up_once_force_ack_clear) < U(up_once_l1_shift),
             U(up_once_force_ack_clear) < U(up_once_l2_shift),
+            # PendingVarCheckPass: missing constraint
+            # rdy variants for the M<U constraints above (rdy lambda reads
+            # the same pending_* fields as the method body).
+            M(s.dependents_update.rdy) < U(up_once_dependents_unstall),
+            M(s.store_complete_notify.rdy)
+            < U(up_once_unstall_partial_forward),
+            # Cycle 4 verification: force_ack is called by LSQParent.ic_squash
+            # (CalleeIfcCL), which is called by IEW.up_control (@update_once).
+            # NOT by WriteBack.up_process as previously claimed. The cycle
+            # through lsq_execute_resp doesn't exist because force_ack_clear
+            # and up_once_load_translated are different @update_once blocks.
+            M(s.force_ack_squashed_speculation) < U(up_once_force_ack_clear),
+            M(s.force_ack_squashed_speculation.rdy)
+            < U(up_once_force_ack_clear),
+            # NOTE: M(s.violation_check) < U(up_process) and
+            # M(s.snoop_inv) < U(up_process) are intentionally omitted.
+            # violation_check is called from SQStoreCL via //= wiring, so
+            # M<U propagates to U(SQStoreCL.up_process) < U(LQCoreCL.up_process),
+            # which cycles with the existing parent-child ordering
+            # (LQCoreCL.up_process runs before LSQParentCL.up_process which
+            # calls SQStoreCL methods). The 1-cycle latency is intentional
+            # (registered semantics): violation_check writes in cycle N,
+            # up_process reads it in cycle N+1.
+            # snoop_inv is similar — called from LSQParentCL, same cycle issue.
         )
 
         # Layer 5: @update_ff
@@ -1421,7 +1678,9 @@ class LQCoreCL(Component):
                 s.pending_violation_commit_load_pc = 0
                 s.state_violation_valid = [False] * s.cfg_max_threads
                 s.state_ignored_responses = [0] * s.cfg_max_threads  # GAP-R3-3
-                s.pending_ignored_responses_inc = [0] * s.cfg_max_threads  # R15
+                s.pending_ignored_responses_inc = [
+                    0
+                ] * s.cfg_max_threads  # R15
                 s.state_violator_store_seq = [0] * s.cfg_max_threads
                 s.state_violator_store_pc = [0] * s.cfg_max_threads
                 s.state_violator_load_seq = [0] * s.cfg_max_threads
@@ -1463,7 +1722,9 @@ class LQCoreCL(Component):
                 s.pending_dcache_resp_processed = False
                 s.pending_insert_tail = 0
                 s.pending_insert_count = 0
-                s.state_dcache_resp_fifo_data = [None] * s.cfg_ResponseBufferDepth
+                s.state_dcache_resp_fifo_data = [
+                    None
+                ] * s.cfg_ResponseBufferDepth
                 s.state_dcache_resp_fifo_head = 0
                 s.state_dcache_resp_fifo_tail = 0
                 s.state_dcache_resp_fifo_count = 0
@@ -1475,7 +1736,20 @@ class LQCoreCL(Component):
                 s.pending_violation_seqnum = 0
                 # ADR 0033 §12 Q16: reset force-ack keys list.
                 s.pending_force_ack_keys = []
+                s.pending_stale_mark_indices = (
+                    []
+                )  # C3: reset stale mark indices
             else:
+                # C3: Apply stale markings collected by up_once_tlbi_stale_mark.
+                # By committing here (instead of in mark's @update_once), scan
+                # reads committed state and doesn't need U(mark)<U(scan).
+                if s.pending_stale_mark_indices:
+                    for idx in s.pending_stale_mark_indices:
+                        entry = s.state_lq[idx]
+                        entry["has_stale_translation"] = True
+                        entry["eff_addr_valid"] = False
+                        entry["completed"] = False
+                    s.pending_stale_mark_indices = []
                 if s.pending_insert_processed:
                     tid = s.pending_insert_tid
                     s.state_lq_tail[tid] = s.pending_insert_tail
@@ -1492,10 +1766,18 @@ class LQCoreCL(Component):
                 if s.pending_violation_commit:
                     vtid = s.pending_violation_commit_tid
                     s.state_violation_valid[vtid] = True
-                    s.state_violator_store_seq[vtid] = s.pending_violation_commit_store_seq
-                    s.state_violator_store_pc[vtid] = s.pending_violation_commit_store_pc
-                    s.state_violator_load_seq[vtid] = s.pending_violation_commit_load_seq
-                    s.state_violator_load_pc[vtid] = s.pending_violation_commit_load_pc
+                    s.state_violator_store_seq[vtid] = (
+                        s.pending_violation_commit_store_seq
+                    )
+                    s.state_violator_store_pc[vtid] = (
+                        s.pending_violation_commit_store_pc
+                    )
+                    s.state_violator_load_seq[vtid] = (
+                        s.pending_violation_commit_load_seq
+                    )
+                    s.state_violator_load_pc[vtid] = (
+                        s.pending_violation_commit_load_pc
+                    )
                     s.pending_violation_commit = False
                 if s.pending_violation_ack:
                     atid = s.pending_violation_ack_tid
@@ -1524,7 +1806,9 @@ class LQCoreCL(Component):
                         "data": s.pending_dcache_resp_push_data,
                         "fault": s.pending_dcache_resp_push_fault,
                     }
-                    s.state_dcache_resp_fifo_tail = (tail + 1) % s.cfg_ResponseBufferDepth
+                    s.state_dcache_resp_fifo_tail = (
+                        tail + 1
+                    ) % s.cfg_ResponseBufferDepth
                     s.state_dcache_resp_fifo_count += 1
                     s.pending_dcache_resp_push = False
                 if s.pending_dcache_resp_processed:
@@ -1564,7 +1848,9 @@ class LQCoreCL(Component):
                 s.pending_squash_entries.clear()
                 # R15: commit pending_ignored_responses → state
                 for i in range(s.cfg_max_threads):
-                    s.state_ignored_responses[i] += s.pending_ignored_responses_inc[i]
+                    s.state_ignored_responses[
+                        i
+                    ] += s.pending_ignored_responses_inc[i]
                     s.pending_ignored_responses_inc[i] = 0
                 # C2: commit_loads — pop LQ head entries with seqnum <= youngest
                 # R_FV01: for-range with bounded iterations (max per-thread LQ size)
@@ -1586,8 +1872,8 @@ class LQCoreCL(Component):
                             entry["completed"] = False
                             entry["fsm"] = "idle"
                             s.state_lq_head[cl_tid] = (
-                                (s.state_lq_head[cl_tid] + 1) % s.cfg_lq_per_thread
-                            )
+                                s.state_lq_head[cl_tid] + 1
+                            ) % s.cfg_lq_per_thread
                             s.state_lq_count[cl_tid] -= 1
                             cl_popped += 1
                         s.pending_commit_load[cl_tid] = False

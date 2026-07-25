@@ -296,6 +296,144 @@ up_process < up_fire_completions < up_process = CYCLE.
 Fix: split ReadOperand.up_process into phase1 (fu_operand) and phase2
 (bypass_query), with U(phase1) < U(phase2). See ADR 0005.
 
+**UPDATE (2026-07-24):** Splitting does NOT work for cross-component
+cycles. The correct fix is to **register one stage via @update_ff** -
+see Trap #16 below for the full pattern and real examples.
+
+### 15. PendingVarCheckPass - automated CalleeIfcCL -> @update_once audit
+
+Trap #13 above says "audit ALL CalleeIfcCL → @update_once data
+dependencies." Doing this by hand across ~20 CL components is
+error-prone. The repo has a static-analysis pass that does it for you:
+
+**Files:**
+- Pass implementation:
+  `pymtl3_submodule/pymtl3/passes/sim/PendingVarCheckPass.py`
+- O3 runner (constructs the model, runs the pass, dedupes and groups
+  violations by host component):
+  `run_pending_var_check.py` (run from repo root)
+
+**Run it:**
+```bash
+cd /home/cp/gem5
+python3 run_pending_var_check.py
+```
+Output is grouped by writer host component (the file you should edit
+first), then by kind (`missing_m_u`, `missing_m_m`, `missing_u_u`),
+then one line per (writer → reader, var) pair. Use `--seed=N` is NOT
+needed — this is a static AST/DAG analysis, not a simulation.
+
+**What it detects:**
+- `missing_m_u` — a `CalleeIfcCL` method writes a `pending_*`/`next_*`
+  variable that an `@update_once` block reads, with no
+  `M(callee) < U(block)` constraint.
+- `missing_m_m` — same pattern between two CalleeIfcCL methods.
+- `missing_u_u` — same pattern between two `@update_once` blocks.
+
+**Known limitations (do NOT treat every line as a real bug):**
+1. **Cannot see propagated U<U constraints.** GenDAGPass converts
+   `M(method) < U(block)` (where `method` is a CalleeIfcCL called by a
+   sibling's `@update_once`) into `U(caller_block) < U(block)`. The pass
+   sees the original `M`/`U` pair but not the propagation, so it reports
+   a "missing" constraint that is in fact covered transitively. This is
+   the largest source of false positives.
+2. **Cross-component registered semantics.** When the writer and reader
+   live in different host components, a 1-cycle delay is often
+   intentional (CalleeIfcCL writes `pending_*` in cycle N, the
+   `@update_once` reads it in cycle N+1, because `@update_once` blocks
+   are scheduled after all CalleeIfcCL methods in the default schedule).
+   In that case adding the suggested constraint creates a **cross-component
+   U<U cycle** (Trap #14). Document with a NOTE comment and omit the
+   constraint.
+3. **`.append()` and `+=` calls.** Earlier versions of the pass
+   recorded both a read and a write for `pending_x.append(...)` and
+   `pending_x[i] += 1`, producing hundreds of spurious `missing_m_m`
+   violations between counter-incrementing methods. The current version
+   treats these as write-only (AugAssign records only the write; the
+   `.append` Call does not visit `node.func`). If you see a flood of
+   `missing_m_m` lines on the same counter variable, the pass is stale.
+4. **CLLineTracePass must wrap callees.** After CLLineTracePass runs,
+   `callee.method.method` is replaced with a lambda, so
+   `inspect.getsource` fails. The pass falls back to
+   `callee.method.raw_method` (saved by CLLineTracePass). If you run the
+   pass manually on a sub-component without applying CLLineTracePass
+   first, you may need to skip the wrapper.
+
+**Workflow (the one that produced the current constraint set):**
+1. Run `python3 run_pending_var_check.py` and capture the output.
+2. Start with the **same-host** violations in `missing_m_u` — these are
+   the most likely to be real bugs (Trap #13). Add
+   `M(s.<callee>) < U(<block>)` (and the matching `.rdy` lambda)
+   in the writer's host component.
+3. For each new constraint, immediately try to construct the model
+   (`python3 run_pending_var_check.py` itself calls
+   `DefaultPassGroup()`, which will raise `AssertionError` on a
+   constraint cycle). If a cycle appears, see Trap #14 — split the
+   `@update_once` block, OR if the cycle is cross-component and the
+   1-cycle delay is intentional, remove the new constraint and add a
+   NOTE comment explaining the registered semantics.
+4. Leave cross-host `missing_u_u` and `missing_m_m` for last — most are
+   false positives from limitation #1. Spot-check a few by reading the
+   actual source, but do not bulk-add constraints.
+5. After each batch of constraint changes, re-run the relevant block
+   tests (FUPool, IEW, LSQParent, etc.) to confirm no regressions.
+
+**False-positive baseline (updated 2026-07-24):** after registering
+constraint cycles (Trap #16), the O3 model reports ~248 total / ~203
+unique violations. The CSR `write->read` and FUPool `fu_operand->
+up_fire` violations are GONE (same-cycle dependencies eliminated by
+registration). Remaining violations are mostly cross-component
+propagated U<U constraints (limitation #1) and data dependencies where
+constraints are already added but the checker reports them regardless.
+
+### 16. Register one stage to break cross-component constraint cycles
+
+**The fundamental problem:** PyMTL3's `pending_*` buffers provide
+same-cycle visibility (CalleeIfcCL writes, @update_once reads in the
+same cycle). This is an optimization over real hardware, where each
+pipeline stage has a 1-cycle register. When two components have
+bidirectional `pending_*` dependencies (A sends to B, B sends back to
+A), the same-cycle visibility creates a combinational loop.
+
+**How to identify a real cycle (vs false positive):**
+1. Run `python3 run_pending_var_check.py` to find violations.
+2. Add the suggested constraint.
+3. Run `python3 -c "from ... import O3CoreBareMetalTbCL; ... apply(DefaultPassGroup())"`.
+4. If it raises `UpblkCyclicError`, it's a REAL cycle. If it succeeds,
+   the constraint was just missing (add it and move on).
+
+**The fix pattern (register one stage):**
+1. Identify which `pending_*` variable creates the same-cycle dependency.
+2. Keep the writer appending to `pending_*` (unchanged).
+3. Add `@update_ff` logic: `state_* = pending_*; pending_* = []`.
+4. Change the reader to read `state_*` (committed by @update_ff) instead
+   of `pending_*` (same-cycle).
+5. Do NOT add M<U or M<M for this pair - the @update_ff commit makes
+   it unnecessary (@update_ff always runs before @update_once).
+6. Add the constraint on the OTHER side of the cycle (now safe).
+
+**Choosing which side to register:**
+- Register the path where 1-cycle delay is tolerable (IQ dealloc,
+  TLBI re-translation, DTLB response output).
+- Do NOT register the path where same-cycle visibility is required
+  (value bypass for operand read, scoreboard setReg).
+
+**Verify NOTE comments against actual code:** during this session, we
+found multiple NOTE comments that were factually wrong:
+- "force_ack is called by WriteBack.up_process" -> actually called by
+  `LSQParent.ic_squash` (CalleeIfcCL) via `IEW.up_control`.
+- "tlbi_inv is called by LSQParentCL.up_process" -> actually called by
+  `TLBIControllerCL` (separate component).
+- "bypass reads registered state only" -> `bypass_query` ALSO scans
+  `pending_completion_inserts` (same-cycle).
+- "read always sees the OLD value" -> `CSRFile.read()` did write-
+  forwarding from `_pending_writes` (same-cycle).
+
+**Lesson:** never trust a NOTE comment without reading the actual code
+it describes. The NOTE may have been correct when written but the code
+changed, or the NOTE may have been wrong from the start. Always verify
+by reading the method body and tracing the data flow.
+
 ## Debugging Workflow for pyo3 Failures
 
 ### A. Symptom → failing test

@@ -32,7 +32,6 @@ State invariants:
 """
 
 import math
-
 from dataclasses import dataclass
 
 from pymtl3 import *
@@ -47,6 +46,7 @@ from .interfaces.bpu_btb_ifc import (
 @dataclass
 class BTBEntry:
     """A BTB entry."""
+
     valid: bool = False
     tag: int = 0
     target: int = 0
@@ -82,7 +82,14 @@ class BTBCL(Component):
     only buffer pending operations.
     """
 
-    def construct(s, cfg_num_entries, cfg_assoc, cfg_tag_bits, cfg_inst_shift, cfg_num_threads):
+    def construct(
+        s,
+        cfg_num_entries,
+        cfg_assoc,
+        cfg_tag_bits,
+        cfg_inst_shift,
+        cfg_num_threads,
+    ):
         s._cfg_num_entries = cfg_num_entries
         s._cfg_assoc = cfg_assoc
         s._cfg_num_sets = cfg_num_entries // cfg_assoc
@@ -92,7 +99,8 @@ class BTBCL(Component):
 
         # num_sets MUST be a power of 2 (required for % / math.log2 in _index/_tag)
         assert (
-            s._cfg_num_sets > 0 and (s._cfg_num_sets & (s._cfg_num_sets - 1)) == 0
+            s._cfg_num_sets > 0
+            and (s._cfg_num_sets & (s._cfg_num_sets - 1)) == 0
         ), f"BTBCL: num_sets={s._cfg_num_sets} is not a power of 2"
 
         # Local factory functions for RTL convertibility (R32 fix)
@@ -105,16 +113,38 @@ class BTBCL(Component):
         def _make_lru_initial():
             return list(range(cfg_assoc))
 
-        def _make_entry(valid, tag, target, branch_type, is_call, is_return,
-                        is_indirect, is_uncond, inst_size):
+        def _make_entry(
+            valid,
+            tag,
+            target,
+            branch_type,
+            is_call,
+            is_return,
+            is_indirect,
+            is_uncond,
+            inst_size,
+        ):
             return BTBEntry(
-                valid=valid, tag=tag, target=target, branch_type=branch_type,
-                is_call=is_call, is_return=is_return, is_indirect=is_indirect,
-                is_uncond=is_uncond, inst_size=inst_size,
+                valid=valid,
+                tag=tag,
+                target=target,
+                branch_type=branch_type,
+                is_call=is_call,
+                is_return=is_return,
+                is_indirect=is_indirect,
+                is_uncond=is_uncond,
+                inst_size=inst_size,
             )
 
-        def _make_access_resp_hit(target, branch_type, is_call, is_return,
-                                  is_indirect, is_uncond, inst_size):
+        def _make_access_resp_hit(
+            target,
+            branch_type,
+            is_call,
+            is_return,
+            is_indirect,
+            is_uncond,
+            inst_size,
+        ):
             return BTBAccessResp(
                 btb_access_hit=True,
                 btb_access_target=target,
@@ -202,10 +232,14 @@ class BTBCL(Component):
             s._pending_flush = True
 
         s.access_req = CalleeIfcCL(
-            method=_access, rdy=lambda: s._pending_mru_update is None, Type=BTBAccessResp
+            method=_access,
+            rdy=lambda: s._pending_mru_update is None,
+            Type=BTBAccessResp,
         )
         s.update_req = CalleeIfcCL(
-            method=_buffer_update, rdy=lambda: s._pending_update is None, Type=BTBUpdateReq
+            method=_buffer_update,
+            rdy=lambda: s._pending_update is None,
+            Type=BTBUpdateReq,
         )
         s.flush_req = CalleeIfcCL(
             method=_buffer_flush, rdy=lambda: not s._pending_flush, Type=None
@@ -226,7 +260,9 @@ class BTBCL(Component):
             # 1. Initialise _next_* from committed state
             for set_idx in range(s._cfg_num_sets):
                 for way in range(s._cfg_assoc):
-                    s._next_entries[set_idx][way] = s._state_entries[set_idx][way]
+                    s._next_entries[set_idx][way] = s._state_entries[set_idx][
+                        way
+                    ]
                 # Copy LRU as a new list (not a reference)
                 s._next_lru[set_idx] = list(s._state_lru[set_idx])
 
@@ -283,6 +319,9 @@ class BTBCL(Component):
             M(s.access_req) < U(up_process),
             M(s.update_req) < U(up_process),
             M(s.flush_req) < U(up_process),
+            # PendingVarCheckPass: missing constraint (.rdy variants)
+            M(s.flush_req.rdy) < U(up_process),
+            M(s.access_req.rdy) < U(up_process),
         )
 
         # ------------------------------------------------------------------
@@ -330,7 +369,9 @@ class BTBCL(Component):
             # Commit _next_* → state_*
             for set_idx in range(s._cfg_num_sets):
                 for way in range(s._cfg_assoc):
-                    s._state_entries[set_idx][way] = s._next_entries[set_idx][way]
+                    s._state_entries[set_idx][way] = s._next_entries[set_idx][
+                        way
+                    ]
                 s._state_lru[set_idx] = list(s._next_lru[set_idx])
 
             # NOTE: Layer 5 (@update_ff) MUST NOT clear pending_* here.

@@ -28,16 +28,31 @@ State Invariants:
 
 from pymtl3 import *
 
-from .bac_cl import BACCL, BACStatus
-from .decode_cl import DecodeCL, DecodeStatus
-from .fetch_cl import FetchCL, FetchGlobalStatus
-from .storage_manager_cl import StorageManagerCL
+from .bac_cl import (
+    BACCL,
+    BACStatus,
+)
+from .decode_cl import (
+    DecodeCL,
+    DecodeStatus,
+)
+from .fetch_cl import (
+    FetchCL,
+    FetchGlobalStatus,
+)
+from .interfaces.bac_ctrl_ifc import (
+    BACBackwardCtrlBus,
+    BACTickResp,
+)
 from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
-from .interfaces.bac_ctrl_ifc import BACBackwardCtrlBus, BACTickResp
-from .interfaces.fetch_icache_ifc import FetchToICacheReq, ICacheToFetchResp
-from .interfaces.fetch_decode_ifc import FetchToDecodeReq
 from .interfaces.decode_rename_ifc import DecodeToRenameReq
+from .interfaces.fetch_decode_ifc import FetchToDecodeReq
+from .interfaces.fetch_icache_ifc import (
+    FetchToICacheReq,
+    ICacheToFetchResp,
+)
 from .params import O3Params as P
+from .storage_manager_cl import StorageManagerCL
 
 
 class FrontendCL(Component):
@@ -255,8 +270,10 @@ class FrontendCL(Component):
             if req is None:
                 return
             # Merge any pending decode BPU correction into this request
-            if (s._pending_decode_bpu_correction_valid
-                    and s._pending_decode_bpu_correction is not None):
+            if (
+                s._pending_decode_bpu_correction_valid
+                and s._pending_decode_bpu_correction is not None
+            ):
                 corr = s._pending_decode_bpu_correction
                 s._pending_decode_bpu_correction = None
                 s._pending_decode_bpu_correction_valid = False
@@ -299,9 +316,7 @@ class FrontendCL(Component):
             bac_bus = BACBackwardCtrlBus()
             # Map per-thread fields from BackwardCtrlBus to BACBackwardCtrlBus
             for tid in range(s._cfg_max_threads):
-                bac_bus.bc_commit_squash[tid] = (
-                    bc.commit_info[tid].squash
-                )
+                bac_bus.bc_commit_squash[tid] = bc.commit_info[tid].squash
                 bac_bus.commit_info[tid] = bc.commit_info[tid]
                 bac_bus.bc_bb_idx[tid] = bc.bc_bb_idx[tid]
                 bac_bus.bc_commit_bb_idx[tid] = bc.bc_commit_bb_idx[tid]
@@ -311,8 +326,10 @@ class FrontendCL(Component):
                 bac_bus.bc_committed_pc[tid] = bc.commit_info[tid].pc
 
             # Merge pending Decode BPU correction (same as old pattern)
-            if (s._pending_decode_bpu_correction_valid
-                    and s._pending_decode_bpu_correction is not None):
+            if (
+                s._pending_decode_bpu_correction_valid
+                and s._pending_decode_bpu_correction is not None
+            ):
                 corr = s._pending_decode_bpu_correction
                 # Both backward control paths (BAC backward and decode backward) are mutually exclusive. The pending variables are single-slot buffers cleared by whichever path fires. Safe because only one path fires per cycle.
                 # cl_check: allow R14a
@@ -322,7 +339,9 @@ class FrontendCL(Component):
                 bac_bus.dec_bpu_squash = corr.dec_bpu_squash
                 bac_bus.dec_bpu_tid = corr.dec_bpu_tid
                 bac_bus.dec_bpu_next_pc = corr.dec_bpu_next_pc
-                bac_bus.dec_bpu_branch_mispredict = corr.dec_bpu_branch_mispredict
+                bac_bus.dec_bpu_branch_mispredict = (
+                    corr.dec_bpu_branch_mispredict
+                )
                 bac_bus.dec_bpu_branch_taken = corr.dec_bpu_branch_taken
                 bac_bus.dec_bpu_bb_idx = corr.dec_bpu_bb_idx
                 bac_bus.dec_bpu_btb_miss = corr.dec_bpu_btb_miss
@@ -357,8 +376,10 @@ class FrontendCL(Component):
             s._pending_decode_bpu_correction_valid = True
 
         def decode_bpu_correction_sink_rdy():
-            return (s._pending_decode_bpu_correction is None
-                    and not s._pending_decode_bpu_correction_valid)
+            return (
+                s._pending_decode_bpu_correction is None
+                and not s._pending_decode_bpu_correction_valid
+            )
 
         s.decode_bpu_correction_sink = CalleeIfcCL(
             method=decode_bpu_correction_sink_method,
@@ -415,6 +436,11 @@ class FrontendCL(Component):
         # consumes it. Ensure Fetch runs before BAC in the same cycle.
         s.add_constraints(
             U(s.fetch.up_dispatch) < U(s.bac.up_tick),
+        )
+        # PendingVarCheckPass: missing constraint
+        s.add_constraints(
+            M(s.decode_bpu_correction_sink) < M(s.bac_backward_ctrl),
+            M(s.decode_bpu_correction_sink.rdy) < M(s.bac_backward_ctrl),
         )
 
     # ------------------------------------------------------------------
@@ -507,9 +533,7 @@ class FrontendCL(Component):
             fq_cnt = s.fetch._state_fq_count[tid]
             status_name = pt._next_status.name
             pc_val = pt._next_pc
-            fetch_parts[tid] = (
-                f"T{tid}:{status_name}:0x{pc_val:x}:fq={fq_cnt}"
-            )
+            fetch_parts[tid] = f"T{tid}:{status_name}:0x{pc_val:x}:fq={fq_cnt}"
         fetch_global = s.fetch._state_global_status
         fetch_global_name = (
             FetchGlobalStatus(fetch_global).name

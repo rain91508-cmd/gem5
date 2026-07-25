@@ -13,25 +13,41 @@ when DTLB responds. Returns translation + L1 hit/miss result to parent.
   Layer 5: @update_ff commits state, clears pending
 """
 
-import os, sys
+import os
+import sys
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import (
-    CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
+    CalleeIfcCL,
+    CallerIfcCL,
+    Component,
+    M,
+    U,
+    update_ff,
+    update_once,
 )
-from .interfaces.lsq_dcache_ifc import VAProbeReq, VAProbePA, VAProbeResp
+
+from .interfaces.lsq_dcache_ifc import (
+    VAProbePA,
+    VAProbeReq,
+    VAProbeResp,
+)
 from .params import O3Params as P
 
 
 class DTLBProbeCL(Component):
     """DTLB + VIPT L1 probe sub-block (Spec: DTLBProbeCL_SubBlock_Spec.md)."""
 
-    def construct(s, cfg_lq_size=P.LQSize, cfg_sq_size=P.SQSize,
-                  cfg_max_threads=P.MaxThreads,
-                  cfg_DTLBPorts=1):  # GAP-R3-5: DTLB port count
+    def construct(
+        s,
+        cfg_lq_size=P.LQSize,
+        cfg_sq_size=P.SQSize,
+        cfg_max_threads=P.MaxThreads,
+        cfg_DTLBPorts=1,
+    ):  # GAP-R3-5: DTLB port count
         s.cfg_lq_size = cfg_lq_size
         s.cfg_sq_size = cfg_sq_size
         s.cfg_max_threads = cfg_max_threads
@@ -52,11 +68,20 @@ class DTLBProbeCL(Component):
         def _make_in_flight():
             result = [None] * s.cfg_max_tags
             for i in range(s.cfg_max_tags):
-                result[i] = {"active": False, "vaddr": 0, "tid": 0,
-                             "is_load": True, "l1_probed": False,
-                             "l1_hit": False, "l1_data": 0,
-                             "paddr": 0, "fault": 0, "dtlb_done": False,
-                             "result_sent": False, "l1_cancelled": False}
+                result[i] = {
+                    "active": False,
+                    "vaddr": 0,
+                    "tid": 0,
+                    "is_load": True,
+                    "l1_probed": False,
+                    "l1_hit": False,
+                    "l1_data": 0,
+                    "paddr": 0,
+                    "fault": 0,
+                    "dtlb_done": False,
+                    "result_sent": False,
+                    "l1_cancelled": False,
+                }
             return result
 
         s.state_in_flight = _make_in_flight()
@@ -90,10 +115,34 @@ class DTLBProbeCL(Component):
         s.dcache_va_probe_pa = CallerIfcCL()
         s.translate_result = CallerIfcCL()
 
+        # Registered translate_result output: up_process writes to pending_*,
+        # @update_ff commits to state_*, up_fire_result fires translate_result.
+        # This breaks the bidirectional cycle: LSQParent -> translate_req ->
+        # DTLBProbe.up_process -> translate_result -> LSQParent.up_process.
+        # By registering the output, up_fire_result reads committed state (no
+        # U(up_process) < U(up_fire_result) constraint needed), breaking the cycle.
+        s.pending_result_valid = False
+        s.pending_result_tag = 0
+        s.pending_result_paddr = 0
+        s.pending_result_fault = 0
+        s.pending_result_l1_hit = False
+        s.pending_result_l1_data = 0
+        s.state_result_valid = False
+        s.state_result_tag = 0
+        s.state_result_paddr = 0
+        s.state_result_fault = 0
+        s.state_result_l1_hit = False
+        s.state_result_l1_data = 0
+
         # Layer 1: translate_req CalleeIfcCL — GAP-R3-5: multi-port support
         def _translate_req_method():
             def method(tag, vaddr, tid, is_load):
-                req = {"tag": tag, "vaddr": vaddr, "tid": tid, "is_load": is_load}
+                req = {
+                    "tag": tag,
+                    "vaddr": vaddr,
+                    "tid": tid,
+                    "is_load": is_load,
+                }
                 if not s.pending_translate_req:
                     s.pending_translate_req = True
                     s.pending_translate_tag = tag
@@ -102,14 +151,18 @@ class DTLBProbeCL(Component):
                     s.pending_translate_is_load = is_load
                 else:
                     # R_FV03: ring-buffer write instead of .append()
-                    idx = (s.pending_translate_reqs_head + s.pending_translate_reqs_count) % s.cfg_DTLBPorts
+                    idx = (
+                        s.pending_translate_reqs_head
+                        + s.pending_translate_reqs_count
+                    ) % s.cfg_DTLBPorts
                     s.pending_translate_reqs[idx] = req
                     s.pending_translate_reqs_count += 1
+
             return method
 
         s.translate_req = CalleeIfcCL(
             method=_translate_req_method(),
-            rdy=lambda: s.pending_translate_reqs_count < s.cfg_DTLBPorts
+            rdy=lambda: s.pending_translate_reqs_count < s.cfg_DTLBPorts,
         )
 
         # Layer 1: dtlb_resp CalleeIfcCL
@@ -120,6 +173,7 @@ class DTLBProbeCL(Component):
                 s.pending_dtlb_paddr = paddr
                 s.pending_dtlb_fault = fault
                 s.pending_dtlb_miss = miss
+
             return method
 
         s.dtlb_resp = CalleeIfcCL(method=_dtlb_resp_method(), rdy=lambda: True)
@@ -131,9 +185,12 @@ class DTLBProbeCL(Component):
                 s.pending_l1_tag = resp.tag
                 s.pending_l1_hit = resp.hit
                 s.pending_l1_data = resp.data
+
             return method
 
-        s.dcache_va_probe_resp = CalleeIfcCL(method=_l1_resp_method(), rdy=lambda: True)
+        s.dcache_va_probe_resp = CalleeIfcCL(
+            method=_l1_resp_method(), rdy=lambda: True
+        )
 
         # R33: Local helper to extract translate request fields without
         # string literals appearing in s.X = ... assignments.
@@ -158,21 +215,32 @@ class DTLBProbeCL(Component):
                 entry["l1_cancelled"] = False  # reset for tag reuse (ADR 0015)
 
                 # Send DTLB request
-                s.dtlb_req(tag, s.pending_translate_vaddr, s.pending_translate_tid, s.pending_translate_is_load)
+                s.dtlb_req(
+                    tag,
+                    s.pending_translate_vaddr,
+                    s.pending_translate_tid,
+                    s.pending_translate_is_load,
+                )
                 # Send speculative L1 probe
                 # cl_check: allow R32
-                s.dcache_va_probe_req(VAProbeReq(tag=tag, vaddr=s.pending_translate_vaddr))
+                s.dcache_va_probe_req(
+                    VAProbeReq(tag=tag, vaddr=s.pending_translate_vaddr)
+                )
                 entry["l1_probed"] = True
                 s.pending_translate_req = False
                 # GAP-R3-5: drain next from ring-buffer queue
                 if s.pending_translate_reqs_count > 0:
-                    nr = s.pending_translate_reqs[s.pending_translate_reqs_head]
+                    nr = s.pending_translate_reqs[
+                        s.pending_translate_reqs_head
+                    ]
                     s.pending_translate_reqs_head = (
                         s.pending_translate_reqs_head + 1
                     ) % s.cfg_DTLBPorts
                     s.pending_translate_reqs_count -= 1
                     s.pending_translate_req = True
-                    _tag, _vaddr, _tid, _is_load = _extract_translate_fields(nr)
+                    _tag, _vaddr, _tid, _is_load = _extract_translate_fields(
+                        nr
+                    )
                     s.pending_translate_tag = _tag
                     s.pending_translate_vaddr = _vaddr
                     s.pending_translate_tid = _tid
@@ -192,7 +260,12 @@ class DTLBProbeCL(Component):
                         # If fault, send result immediately
                         if s.pending_dtlb_fault != 0:
                             entry["l1_cancelled"] = True
-                            s.translate_result(tag, 0, s.pending_dtlb_fault, False, 0)
+                            s.pending_result_valid = True
+                            s.pending_result_tag = tag
+                            s.pending_result_paddr = 0
+                            s.pending_result_fault = s.pending_dtlb_fault
+                            s.pending_result_l1_hit = False
+                            s.pending_result_l1_data = 0
                             entry["result_sent"] = True
                         elif entry["l1_cancelled"]:
                             # DTLB miss recovery (spec §3.4): speculative L1
@@ -200,13 +273,19 @@ class DTLBProbeCL(Component):
                             # with l1_hit=False immediately; parent re-issues
                             # via dcache_load_pa_req.  Do NOT send
                             # dcache_va_probe_pa (probe no longer valid).
-                            s.translate_result(tag, s.pending_dtlb_paddr,
-                                               0, False, 0)
+                            s.pending_result_valid = True
+                            s.pending_result_tag = tag
+                            s.pending_result_paddr = s.pending_dtlb_paddr
+                            s.pending_result_fault = 0
+                            s.pending_result_l1_hit = False
+                            s.pending_result_l1_data = 0
                             entry["result_sent"] = True
                         else:
                             # Normal DTLB hit: send PA for L1 tag comparison
                             # cl_check: allow R32
-                            s.dcache_va_probe_pa(VAProbePA(tag=tag, paddr=s.pending_dtlb_paddr))
+                            s.dcache_va_probe_pa(
+                                VAProbePA(tag=tag, paddr=s.pending_dtlb_paddr)
+                            )
                     else:
                         # DTLB miss: cancel L1 probe (ADR 0015)
                         entry["l1_cancelled"] = True
@@ -227,12 +306,49 @@ class DTLBProbeCL(Component):
                     entry["l1_data"] = s.pending_l1_data
                     # If DTLB done and result not sent, send result
                     if entry["dtlb_done"] and not entry["result_sent"]:
-                        s.translate_result(tag, entry["paddr"], entry["fault"],
-                                           s.pending_l1_hit, s.pending_l1_data)
+                        s.pending_result_valid = True
+                        s.pending_result_tag = tag
+                        s.pending_result_paddr = entry["paddr"]
+                        s.pending_result_fault = entry["fault"]
+                        s.pending_result_l1_hit = s.pending_l1_hit
+                        s.pending_result_l1_data = s.pending_l1_data
                         entry["result_sent"] = True
                 s.pending_l1_resp = False
 
         s.up_process = up_process
+
+        # Registered translate_result output: fires from committed state
+        # (written by @update_ff from up_process's pending_* buffer).
+        # This decouples up_process from translate_result, breaking the
+        # bidirectional cycle with LSQParent.
+        @update_once
+        def up_fire_result():
+            if s.state_result_valid:
+                s.translate_result(
+                    s.state_result_tag,
+                    s.state_result_paddr,
+                    s.state_result_fault,
+                    s.state_result_l1_hit,
+                    s.state_result_l1_data,
+                )
+
+        s.up_fire_result = up_fire_result
+
+        # --- Constraints: CalleeIfcCL methods run before @update_once ---
+        # These are required: translate_req/dtlb_resp/dcache_va_probe_resp
+        # write pending_* fields that up_process reads same-cycle.
+        # The cross-component cycle (LSQParent -> mark -> scan -> DTLB ->
+        # LSQParent) is broken by registering mark's state changes via
+        # @update_ff in LQCoreCL/SQStoreCL (scan reads committed state,
+        # not mark's same-cycle writes). See lq_core_cl.py/sq_store_cl.py.
+        s.add_constraints(
+            M(s.translate_req) < U(up_process),
+            M(s.translate_req.rdy) < U(up_process),
+            M(s.dtlb_resp) < U(up_process),
+            M(s.dtlb_resp.rdy) < U(up_process),
+            M(s.dcache_va_probe_resp) < U(up_process),
+            M(s.dcache_va_probe_resp.rdy) < U(up_process),
+        )
 
         # Layer 5: @update_ff — clear completed entries
         @update_ff
@@ -244,7 +360,9 @@ class DTLBProbeCL(Component):
                 s.pending_translate_vaddr = 0
                 s.pending_translate_tid = 0
                 s.pending_translate_is_load = True
-                s.pending_translate_reqs = [None] * s.cfg_DTLBPorts  # ring-buffer
+                s.pending_translate_reqs = [
+                    None
+                ] * s.cfg_DTLBPorts  # ring-buffer
                 s.pending_translate_reqs_head = 0
                 s.pending_translate_reqs_count = 0
                 s.pending_dtlb_resp = False
@@ -256,11 +374,21 @@ class DTLBProbeCL(Component):
                 s.pending_l1_tag = 0
                 s.pending_l1_hit = False
                 s.pending_l1_data = 0
+                s.pending_result_valid = False
+                s.state_result_valid = False
             else:
                 for i in range(s.cfg_max_tags):
                     if s.state_in_flight[i]["result_sent"]:
                         s.state_in_flight[i]["active"] = False
                         s.state_in_flight[i]["result_sent"] = False
+                # Commit pending translate_result output -> state
+                s.state_result_valid = s.pending_result_valid
+                s.state_result_tag = s.pending_result_tag
+                s.state_result_paddr = s.pending_result_paddr
+                s.state_result_fault = s.pending_result_fault
+                s.state_result_l1_hit = s.pending_result_l1_hit
+                s.state_result_l1_data = s.pending_result_l1_data
+                s.pending_result_valid = False
 
         s.up_clear = up_clear
 

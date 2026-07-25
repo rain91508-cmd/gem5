@@ -24,35 +24,52 @@ Features implemented (Round 7-10):
   - Multi-thread support (MaxThreads ≥ 1)
 """
 
-import os, sys
+import os
+import sys
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import (
-    CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
+    CalleeIfcCL,
+    CallerIfcCL,
+    Component,
+    M,
+    U,
+    update_ff,
+    update_once,
 )
-from .interfaces.fu_complete_ifc import LSQExecuteRespBundle
-from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
-from .interfaces.lsq_dcache_ifc import LoadDCacheResp, StoreDCacheResp, VAProbeResp
-from .params import O3Params as P
+
 from .dtlb_probe_cl import DTLBProbeCL
-from .sq_store_cl import SQStoreCL
+from .interfaces.backward_ctrl_ifc import BackwardCtrlBus
+from .interfaces.fu_complete_ifc import LSQExecuteRespBundle
+from .interfaces.lsq_dcache_ifc import (
+    LoadDCacheResp,
+    StoreDCacheResp,
+    VAProbeResp,
+)
 from .lq_core_cl import LQCoreCL
+from .params import O3Params as P
+from .sq_store_cl import SQStoreCL
 from .store_set_cl import StoreSetCL
 
 
 class LSQParentCL(Component):
     """LSQ Parent: wires DTLBProbeCL + SQStoreCL + LQCoreCL."""
 
-    def construct(s, cfg_lq_size=P.LQSize, cfg_sq_size=P.SQSize,
-                  cfg_max_threads=P.MaxThreads,
-                  cfg_load_ports=P.LoadPorts, cfg_store_ports=P.StorePorts,
-                  cfg_LSQDepCheckShift=0,  # GAP-R3-6
-                  cfg_ISS_LAT=P.ISS_LAT,  # ADR 0033 §12 Q15
-                  cfg_L1_HIT_LAT=P.L1_HIT_LAT,  # ADR 0033 §12 Q15
-                  cfg_L2_HIT_LAT=P.L2_HIT_LAT):  # ADR 0033 §12 Q15
+    def construct(
+        s,
+        cfg_lq_size=P.LQSize,
+        cfg_sq_size=P.SQSize,
+        cfg_max_threads=P.MaxThreads,
+        cfg_load_ports=P.LoadPorts,
+        cfg_store_ports=P.StorePorts,
+        cfg_LSQDepCheckShift=0,  # GAP-R3-6
+        cfg_ISS_LAT=P.ISS_LAT,  # ADR 0033 §12 Q15
+        cfg_L1_HIT_LAT=P.L1_HIT_LAT,  # ADR 0033 §12 Q15
+        cfg_L2_HIT_LAT=P.L2_HIT_LAT,
+    ):  # ADR 0033 §12 Q15
         s.cfg_lq_size = cfg_lq_size
         s.cfg_sq_size = cfg_sq_size
         s.cfg_max_threads = cfg_max_threads
@@ -81,14 +98,21 @@ class LSQParentCL(Component):
         # Not all sub-block CalleeIfcCL ports are exposed at parent level
         # (e.g. dtlb_resp, dcache_resp are wired externally by a future IEW
         # orchestrator).  R30 is suppressed per-instantiation below.
-        s.dtlb_probe = DTLBProbeCL(cfg_lq_size, cfg_sq_size, cfg_max_threads)  # cl_check: allow=R30
+        s.dtlb_probe = DTLBProbeCL(
+            cfg_lq_size, cfg_sq_size, cfg_max_threads
+        )  # cl_check: allow=R30
         # ADR 0028: cfg_done_notify_gate removed (C5 fu_or_lsq_done scan eliminated).
-        s.sq_store = SQStoreCL(cfg_sq_size, cfg_max_threads)  # cl_check: allow=R30
-        s.lq_core = LQCoreCL(cfg_lq_size, cfg_max_threads,  # cl_check: allow=R30
-                             cfg_LSQDepCheckShift=cfg_LSQDepCheckShift,
-                             cfg_ISS_LAT=cfg_ISS_LAT,
-                             cfg_L1_HIT_LAT=cfg_L1_HIT_LAT,
-                             cfg_L2_HIT_LAT=cfg_L2_HIT_LAT)
+        s.sq_store = SQStoreCL(
+            cfg_sq_size, cfg_max_threads
+        )  # cl_check: allow=R30
+        s.lq_core = LQCoreCL(
+            cfg_lq_size,
+            cfg_max_threads,  # cl_check: allow=R30
+            cfg_LSQDepCheckShift=cfg_LSQDepCheckShift,
+            cfg_ISS_LAT=cfg_ISS_LAT,
+            cfg_L1_HIT_LAT=cfg_L1_HIT_LAT,
+            cfg_L2_HIT_LAT=cfg_L2_HIT_LAT,
+        )
         # ADR 0024 Decision 2 (C2): StoreSetCL — 4th LSQ sub-block.
         # LSQ-private predictor (SSIT/LFST/storeList/clear-counter).
         # No CallerIfcCL outputs — purely reactive.  Trained by
@@ -195,9 +219,15 @@ class LSQParentCL(Component):
 
         # --- VIPT speculative L1 DTLB/D-Cache ports (LSQP-1 fix, ADR 0015) ---
         # CallerIfcCL outputs: DTLBProbeCL drives these → parent aliases.
-        s.dtlb_req = s.dtlb_probe.dtlb_req  # → external DTLB translation request
-        s.dcache_va_probe_req = s.dtlb_probe.dcache_va_probe_req  # → L1 VA-indexed probe
-        s.dcache_va_probe_pa = s.dtlb_probe.dcache_va_probe_pa  # → L1 PA for tag compare
+        s.dtlb_req = (
+            s.dtlb_probe.dtlb_req
+        )  # → external DTLB translation request
+        s.dcache_va_probe_req = (
+            s.dtlb_probe.dcache_va_probe_req
+        )  # → L1 VA-indexed probe
+        s.dcache_va_probe_pa = (
+            s.dtlb_probe.dcache_va_probe_pa
+        )  # → L1 PA for tag compare
         # CalleeIfcCL inputs: direct-forward methods defined below (Layer 1).
         # dtlb_resp, dcache_va_probe_resp — see Layer 1 section.
         # LSQP-1: VIPT speculative L1 path now complete parent→DTLBProbe→external.
@@ -207,9 +237,15 @@ class LSQParentCL(Component):
         # external callers connect directly to the source. Parent-driven
         # outputs (mdu_violation, squash_complete, tlbi_sync_comp,
         # violation_signal) remain as parent CallerIfcCLs.
-        s.lsq_execute_resp = s.lq_core.lsq_execute_resp  # C8: alias to sub-block
-        s.dcache_load_pa_req = s.lq_core.dcache_load_pa_req  # C8: alias to sub-block
-        s.dcache_store_pa_req = s.sq_store.dcache_store_pa_req  # C8: alias to sub-block
+        s.lsq_execute_resp = (
+            s.lq_core.lsq_execute_resp
+        )  # C8: alias to sub-block
+        s.dcache_load_pa_req = (
+            s.lq_core.dcache_load_pa_req
+        )  # C8: alias to sub-block
+        s.dcache_store_pa_req = (
+            s.sq_store.dcache_store_pa_req
+        )  # C8: alias to sub-block
         # C8: violation_signal is owned by LQCoreCL (the detector). Parent
         # aliases it; LQCoreCL fires directly at lines 282-287 (store-on-load)
         # and 342-347 (load-on-load snoop). Parent no longer re-fires.
@@ -245,13 +281,17 @@ class LSQParentCL(Component):
         # ADR 0028: fu_or_lsq_done_idx removed (IQ entry freed at issue time).
         # ADR 0025: ro_inst_executed removed (completion arrival IS the executed signal).
         s.squash_complete = CallerIfcCL(Type=int)  # @export (Spec §1.4, §3.8)
-        s.tlbi_sync_comp = CallerIfcCL(Type=int)  # @export (Spec §1.9, ADR 0013)
+        s.tlbi_sync_comp = CallerIfcCL(
+            Type=int
+        )  # @export (Spec §1.9, ADR 0013)
 
         # --- Status output signals (Spec §1.4) — per-thread arrays ---
         s.state_drain_done = True  # aggregate: True if all threads drained
         s.state_free_lq_entries = [s.cfg_lq_per_thread] * s.cfg_max_threads
         s.state_free_sq_entries = [s.cfg_sq_per_thread] * s.cfg_max_threads
-        s.state_has_stores_to_wb = False  # aggregate: True if any thread has stores
+        s.state_has_stores_to_wb = (
+            False  # aggregate: True if any thread has stores
+        )
         # M2 (Spec §1.4): update_next_cycle — 1-bit pulse, True on the cycle
         # the SQ head is popped (by sq_store.up_ff_store_complete).  Computed
         # in up_once_update_next_cycle (@update_once, which runs after all
@@ -331,7 +371,9 @@ class LSQParentCL(Component):
         s.pending_insert_load_strictly_ordered = False
         s.pending_insert_load_lq_idx = 0
         s.pending_insert_load_processed = False
-        s.pending_insert_load_is_atomic = False  # H4: ADR 0024 D3 AMO LQ+SQ pair
+        s.pending_insert_load_is_atomic = (
+            False  # H4: ADR 0024 D3 AMO LQ+SQ pair
+        )
         # N2 (ADR 0024 D6): decode info set at insert (dispatch) time, not execute.
         s.pending_insert_load_mem_size = 0
         s.pending_insert_load_is_lr = False
@@ -413,9 +455,16 @@ class LSQParentCL(Component):
         # None.  Per spec, the caller (IQ) checks rdy() before calling, so a
         # free slot is guaranteed to exist when method() is invoked.
         def _exec_load_method():
-            def method(lq_idx, vaddr, tid, inst_list_idx=0, squashed=False,
-                       predicated=False,  # GAP-R3-1: predicated-false fast path
-                       cluster_id=0, iq_local_id=0):  # ADR 0033 §10
+            def method(
+                lq_idx,
+                vaddr,
+                tid,
+                inst_list_idx=0,
+                squashed=False,
+                predicated=False,  # GAP-R3-1: predicated-false fast path
+                cluster_id=0,
+                iq_local_id=0,
+            ):  # ADR 0033 §10
                 for p in range(s.cfg_load_ports):
                     if s.pending_exec_load_slots[p] is None:
                         s.pending_exec_load_slots[p] = {
@@ -431,10 +480,14 @@ class LSQParentCL(Component):
                         }
                         return
                 # Should never reach here if rdy() was checked.
+
             return method
+
         s.execute_load = CalleeIfcCL(
             method=_exec_load_method(),
-            rdy=lambda: any(slot is None for slot in s.pending_exec_load_slots),
+            rdy=lambda: any(
+                slot is None for slot in s.pending_exec_load_slots
+            ),
         )
 
         # --- Layer 1: execute_store_addr / execute_store_data (ADR 0027) ---
@@ -459,10 +512,14 @@ class LSQParentCL(Component):
                             "processed": False,
                         }
                         return
+
             return method
+
         s.execute_store_addr = CalleeIfcCL(
             method=_exec_store_addr_method(),
-            rdy=lambda: any(slot is None for slot in s.pending_exec_store_slots),
+            rdy=lambda: any(
+                slot is None for slot in s.pending_exec_store_slots
+            ),
         )
 
         # ADR 0027: STD (Store Data) — data-only execute from ReadOperand
@@ -481,10 +538,14 @@ class LSQParentCL(Component):
                             "processed": False,
                         }
                         return
+
             return method
+
         s.execute_store_data = CalleeIfcCL(
             method=_exec_store_data_method(),
-            rdy=lambda: any(slot is None for slot in s.pending_exec_store_slots),
+            rdy=lambda: any(
+                slot is None for slot in s.pending_exec_store_slots
+            ),
         )
 
         # --- Layer 1: insert_load CalleeIfcCL (ADR 0024 Decision 1) ---
@@ -497,9 +558,18 @@ class LSQParentCL(Component):
         # sqIt (sq_head) is a dispatch-time field: youngest store at load
         # dispatch = tid * cfg_sq_per_thread + state_sq_alloc[tid].
         def _insert_load_method():
-            def method(seqnum, tid, pc, strictly_ordered=False, is_atomic=False,
-                       mem_size=0, is_lr=False, is_data_prefetch=False,
-                       is_fence_load=False, dest_phys_reg=0):
+            def method(
+                seqnum,
+                tid,
+                pc,
+                strictly_ordered=False,
+                is_atomic=False,
+                mem_size=0,
+                is_lr=False,
+                is_data_prefetch=False,
+                is_fence_load=False,
+                dest_phys_reg=0,
+            ):
                 lq_idx = tid * s.cfg_lq_per_thread + s.state_lq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
                 # check_inst is a plain method (combinational SSIT+LFST read),
@@ -508,7 +578,9 @@ class LSQParentCL(Component):
                 # The load only needs the producer_seq (for dependents setup);
                 # the ssid is used by insert_store → issue_store.
                 valid, _ssid, producer_seq = s.store_set.check_inst(pc)
-                s.pending_insert_load_producer_seq = producer_seq if valid else 0
+                s.pending_insert_load_producer_seq = (
+                    producer_seq if valid else 0
+                )
                 s.pending_insert_load = True
                 s.pending_insert_load_seqnum = seqnum
                 s.pending_insert_load_tid = tid
@@ -517,13 +589,17 @@ class LSQParentCL(Component):
                 s.pending_insert_load_is_atomic = is_atomic  # H4: ADR 0024 D3
                 s.pending_insert_load_mem_size = mem_size  # N2: ADR 0024 D6
                 s.pending_insert_load_is_lr = is_lr  # N2: ADR 0024 D6
-                s.pending_insert_load_is_data_prefetch = is_data_prefetch  # GAP-R3-2
+                s.pending_insert_load_is_data_prefetch = (
+                    is_data_prefetch  # GAP-R3-2
+                )
                 s.pending_insert_load_is_fence_load = is_fence_load  # ADR 0029
                 s.pending_insert_load_dest_phys_reg = dest_phys_reg  # Bug 5
                 s.pending_insert_load_lq_idx = lq_idx
                 s.pending_insert_load_processed = False
                 return lq_idx
+
             return method
+
         # BUGFIX: rdy() must return False when a pending insert exists.
         # The pending_insert_load_* fields are a SINGLE-slot buffer (only 1
         # insert processed per cycle).  Without this guard, if dispatch
@@ -533,7 +609,9 @@ class LSQParentCL(Component):
         # inserted into the LQ — the load is "lost" (in ROB but not in LQ).
         # Returning False after the first call serializes loads to 1/cycle,
         # matching the single-slot pending buffer capacity.
-        s.insert_load = CalleeIfcCL(method=_insert_load_method(), rdy=lambda: not s.pending_insert_load)
+        s.insert_load = CalleeIfcCL(
+            method=_insert_load_method(), rdy=lambda: not s.pending_insert_load
+        )
 
         # --- Layer 1: insert_store CalleeIfcCL (ADR 0024 Decision 1) ---
         # Dispatch-time SQ allocation with COMBINATIONAL return of sq_idx.
@@ -542,15 +620,26 @@ class LSQParentCL(Component):
         # pending_insert_store, and RETURNS sq_idx.  up_process forwards to
         # SQStoreCL.insert; up_clear commits the alloc increment.
         def _insert_store_method():
-            def method(seqnum, tid, pc, is_atomic=False, mem_size=0, is_sc=False,
-                       is_fence_store=False, cache_maintenance=False, cbo_type=0):
+            def method(
+                seqnum,
+                tid,
+                pc,
+                is_atomic=False,
+                mem_size=0,
+                is_sc=False,
+                is_fence_store=False,
+                cache_maintenance=False,
+                cbo_type=0,
+            ):
                 sq_idx = tid * s.cfg_sq_per_thread + s.state_sq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
                 # check_inst is a plain method (combinational SSIT+LFST read),
                 # NOT a CalleeIfcCL — called directly, returns 3-tuple
                 # (valid, ssid, producer_seq) per ADR 0024 D5 (N1 fix).
                 valid, ssid, producer_seq = s.store_set.check_inst(pc)
-                s.pending_insert_store_producer_seq = producer_seq if valid else 0
+                s.pending_insert_store_producer_seq = (
+                    producer_seq if valid else 0
+                )
                 # ADR 0024 D5 (N1): store the SSID regardless of valid (even
                 # if LFST is not yet populated, the SSID is needed by
                 # issue_store when this store executes).  ssid=0 means no
@@ -563,7 +652,9 @@ class LSQParentCL(Component):
                 s.pending_insert_store_is_atomic = is_atomic
                 s.pending_insert_store_mem_size = mem_size  # N2: ADR 0024 D6
                 s.pending_insert_store_is_sc = is_sc  # N2: ADR 0024 D6
-                s.pending_insert_store_is_fence_store = is_fence_store  # ADR 0029
+                s.pending_insert_store_is_fence_store = (
+                    is_fence_store  # ADR 0029
+                )
                 s.pending_insert_store_sq_idx = sq_idx
                 s.pending_insert_store_processed = False
                 # C4: atomics are non-speculative (Spec §1.13).  Computed
@@ -573,7 +664,9 @@ class LSQParentCL(Component):
                 s.pending_insert_store_cache_maintenance = cache_maintenance
                 s.pending_insert_store_cbo_type = cbo_type
                 return sq_idx
+
             return method
+
         # BUGFIX: rdy() must return False when a pending insert exists.
         # Same single-slot buffer issue as insert_load.  Without this guard,
         # if dispatch dispatches multiple stores in the same cycle
@@ -584,7 +677,10 @@ class LSQParentCL(Component):
         # in the same cycle as another store (pc=0x48) and their pending
         # state was overwritten.  Serializing to 1 store/cycle matches the
         # single-slot pending buffer and sq_store's 1-insert/cycle capacity.
-        s.insert_store = CalleeIfcCL(method=_insert_store_method(), rdy=lambda: not s.pending_insert_store)
+        s.insert_store = CalleeIfcCL(
+            method=_insert_store_method(),
+            rdy=lambda: not s.pending_insert_store,
+        )
 
         # --- Layer 1: commit_stores CalleeIfcCL (Spec §1.6, §3.6, ADR 0021 C6) ---
         # Direct-forward to SQStoreCL.commit_stores (matching commit_loads
@@ -599,17 +695,29 @@ class LSQParentCL(Component):
         # bypassed the canWB gate and TSO serialization — fixed by ADR 0021 C6.
         def _commit_stores_method():
             def method(tid=0, youngest_seqnum=0):
-                s.sq_store.commit_stores(tid=tid, youngest_seqnum=youngest_seqnum)
+                s.sq_store.commit_stores(
+                    tid=tid, youngest_seqnum=youngest_seqnum
+                )
+
             return method
-        s.commit_stores = CalleeIfcCL(method=_commit_stores_method(), rdy=lambda: True)
+
+        s.commit_stores = CalleeIfcCL(
+            method=_commit_stores_method(), rdy=lambda: True
+        )
 
         # --- Layer 1: commit_loads CalleeIfcCL (Spec §1.3, C2) ---
         # Direct-forward to LQCoreCL.commit_loads (pop LQ head entries at commit).
         def _commit_loads_method():
             def method(tid=0, youngest_seqnum=0):
-                s.lq_core.commit_loads(tid=tid, youngest_seqnum=youngest_seqnum)
+                s.lq_core.commit_loads(
+                    tid=tid, youngest_seqnum=youngest_seqnum
+                )
+
             return method
-        s.commit_loads = CalleeIfcCL(method=_commit_loads_method(), rdy=lambda: True)
+
+        s.commit_loads = CalleeIfcCL(
+            method=_commit_loads_method(), rdy=lambda: True
+        )
 
         # --- Layer 1: violation_ack CalleeIfcCL (Spec §1.1, §3.7, ADR 0003) ---
         # H1: Thin forwarder to LQCoreCL.violation_ack(tid).  LQCoreCL owns
@@ -622,9 +730,12 @@ class LSQParentCL(Component):
         def _violation_ack_method():
             def method(tid=0):
                 s.lq_core.violation_ack(tid=tid)
+
             return method
+
         s.violation_ack = CalleeIfcCL(
-            method=_violation_ack_method(), rdy=lambda: True,
+            method=_violation_ack_method(),
+            rdy=lambda: True,
         )
 
         # --- Layer 1: ic_squash CalleeIfcCL (Spec §1.3, §3.8) ---
@@ -648,7 +759,9 @@ class LSQParentCL(Component):
                 # slots are cleared by LQCoreCL.up_once_force_ack_clear
                 # so the natural pop is silent (no redundant re-fire).
                 s.lq_core.force_ack_squashed_speculation(tid, squashed_num)
+
             return method
+
         s.ic_squash = CalleeIfcCL(method=_ic_squash_method(), rdy=lambda: True)
 
         # --- Layer 1: ic_drain CalleeIfcCL (Spec §1.3) ---
@@ -656,7 +769,9 @@ class LSQParentCL(Component):
             def method(tid=0):
                 s.pending_drain = True
                 s.pending_drain_tid = tid
+
             return method
+
         s.ic_drain = CalleeIfcCL(method=_ic_drain_method(), rdy=lambda: True)
 
         # --- Layer 1: tlbi_inv CalleeIfcCL (Spec §1.9, ADR 0013) ---
@@ -665,7 +780,9 @@ class LSQParentCL(Component):
                 s.pending_tlbi_inv = True
                 s.pending_tlbi_inv_tid = tid
                 s.pending_tlbi_inv_addr = addr
+
             return method
+
         s.tlbi_inv = CalleeIfcCL(method=_tlbi_inv_method(), rdy=lambda: True)
 
         # ADR 0029: insert_fence CalleeIfcCL ELIMINATED.  FENCE now allocates
@@ -679,9 +796,12 @@ class LSQParentCL(Component):
             def method(seqnum):
                 s.pending_non_spec_ready = True
                 s.pending_non_spec_ready_seqnum = seqnum
+
             return method
+
         s.nonSpecInstReady = CalleeIfcCL(
-            method=_non_spec_ready_method(), rdy=lambda: True,
+            method=_non_spec_ready_method(),
+            rdy=lambda: True,
         )
 
         # --- Layer 1: fence_complete CalleeIfcCL (Spec §1.3, §1.13, ADR 0029) ---
@@ -692,9 +812,12 @@ class LSQParentCL(Component):
             def method(seqnum):
                 s.pending_fence_complete = True
                 s.pending_fence_complete_seqnum = seqnum
+
             return method
+
         s.fence_complete = CalleeIfcCL(
-            method=_fence_complete_method(), rdy=lambda: True,
+            method=_fence_complete_method(),
+            rdy=lambda: True,
         )
 
         # ADR 0029: is_load_barred / is_store_barred — plain methods (not
@@ -704,21 +827,29 @@ class LSQParentCL(Component):
         def _is_load_barred(seqnum):
             for i in range(s.cfg_lq_size):
                 entry = s.lq_core.state_lq[i]
-                if (entry["valid"] and entry["is_fence_load"]
-                        and not entry["completed"]
-                        and entry["seqnum"] < seqnum):
+                if (
+                    entry["valid"]
+                    and entry["is_fence_load"]
+                    and not entry["completed"]
+                    and entry["seqnum"] < seqnum
+                ):
                     return True
             return False
+
         s.is_load_barred = _is_load_barred
 
         def _is_store_barred(seqnum):
             for i in range(s.cfg_sq_size):
                 entry = s.sq_store.state_sq[i]
-                if (entry["valid"] and entry["is_fence_store"]
-                        and not entry["completed"]
-                        and entry["seqnum"] < seqnum):
+                if (
+                    entry["valid"]
+                    and entry["is_fence_store"]
+                    and not entry["completed"]
+                    and entry["seqnum"] < seqnum
+                ):
                     return True
             return False
+
         s.is_store_barred = _is_store_barred
 
         # M2 (Spec §1.4): ldstq_count(tid) — combinational read of sub-block
@@ -726,7 +857,11 @@ class LSQParentCL(Component):
         # total LSQ occupancy (LQ + SQ) for the Fetch SMT LSQCount policy.
         # Plain method (not CalleeIfcCL), like is_load_barred / is_store_barred.
         def _ldstq_count(tid):
-            return s.lq_core.state_lq_count[tid] + s.sq_store.state_store_count[tid]
+            return (
+                s.lq_core.state_lq_count[tid]
+                + s.sq_store.state_store_count[tid]
+            )
+
         s.ldstq_count = _ldstq_count
 
         # --- Layer 1: translate_result CalleeIfcCL (from DTLBProbe) ---
@@ -742,9 +877,12 @@ class LSQParentCL(Component):
                 s.pending_translate_result_fault = fault
                 s.pending_translate_result_l1_hit = l1_hit
                 s.pending_translate_result_processed = False
+
             return method
+
         s.translate_result = CalleeIfcCL(
-            method=_translate_result_method(), rdy=lambda: True,
+            method=_translate_result_method(),
+            rdy=lambda: True,
         )
         s.dtlb_probe.translate_result //= s.translate_result
 
@@ -754,7 +892,9 @@ class LSQParentCL(Component):
         def _dtlb_resp_method():
             def method(tag, paddr, fault, miss):
                 s.dtlb_probe.dtlb_resp(tag, paddr, fault, miss)
+
             return method
+
         s.dtlb_resp = CalleeIfcCL(method=_dtlb_resp_method(), rdy=lambda: True)
 
         # --- LSQP-1: dcache_va_probe_resp CalleeIfcCL (from L1 D-Cache → LSQ) ---
@@ -763,9 +903,12 @@ class LSQParentCL(Component):
         def _dcache_va_probe_resp_method():
             def method(resp):
                 s.dtlb_probe.dcache_va_probe_resp(resp)
+
             return method
+
         s.dcache_va_probe_resp = CalleeIfcCL(
-            method=_dcache_va_probe_resp_method(), rdy=lambda: True,
+            method=_dcache_va_probe_resp_method(),
+            rdy=lambda: True,
         )
 
         # --- Layer 1: dcache_load_resp CalleeIfcCL (ADR 0022, ADR 0023 G6) ---
@@ -773,9 +916,12 @@ class LSQParentCL(Component):
         def _dcache_load_resp_method():
             def method(resp):
                 s.lq_core.dcache_resp(resp)
+
             return method
+
         s.dcache_load_resp = CalleeIfcCL(
-            method=_dcache_load_resp_method(), rdy=lambda: True,
+            method=_dcache_load_resp_method(),
+            rdy=lambda: True,
         )
 
         # --- Layer 1: dcache_store_resp CalleeIfcCL (ADR 0022, ADR 0023 G6) ---
@@ -791,9 +937,12 @@ class LSQParentCL(Component):
                         s.sq_store.store_complete(
                             entry["tid"], resp.idx, resp.is_frag1
                         )
+
             return method
+
         s.dcache_store_resp = CalleeIfcCL(
-            method=_dcache_store_resp_method(), rdy=lambda: True,
+            method=_dcache_store_resp_method(),
+            rdy=lambda: True,
         )
 
         # --- Layer 1: snoop_inv CalleeIfcCL (Spec §1.7, ADR 0016) ---
@@ -808,9 +957,12 @@ class LSQParentCL(Component):
         def _snoop_inv_method():
             def method(addr, is_resp=False):
                 s.lq_core.snoop_inv(addr=addr, is_resp=is_resp)
+
             return method
+
         s.snoop_inv = CalleeIfcCL(
-            method=_snoop_inv_method(), rdy=lambda: True,
+            method=_snoop_inv_method(),
+            rdy=lambda: True,
         )
 
         # --- Layer 2-4: @update_once — forward to sub-blocks ---
@@ -830,7 +982,9 @@ class LSQParentCL(Component):
                 # LQ partition walk
                 lq_base = stid * s.cfg_lq_per_thread
                 for offset in range(s.cfg_lq_size // s.cfg_max_threads):
-                    local_idx = (s.lq_core.state_lq_tail[stid] - 1 - offset) % s.cfg_lq_per_thread
+                    local_idx = (
+                        s.lq_core.state_lq_tail[stid] - 1 - offset
+                    ) % s.cfg_lq_per_thread
                     idx = lq_base + local_idx
                     lq_entry = s.lq_core.state_lq[idx]
                     if lq_entry["valid"] and lq_entry["seqnum"] > squashed_num:
@@ -840,10 +994,16 @@ class LSQParentCL(Component):
                 # SQ partition walk
                 sq_base = stid * s.cfg_sq_per_thread
                 for offset in range(s.cfg_sq_size // s.cfg_max_threads):
-                    local_idx = (s.sq_store.state_store_tail[stid] - 1 - offset) % s.cfg_sq_per_thread
+                    local_idx = (
+                        s.sq_store.state_store_tail[stid] - 1 - offset
+                    ) % s.cfg_sq_per_thread
                     idx = sq_base + local_idx
                     sq_entry = s.sq_store.state_sq[idx]
-                    if sq_entry["valid"] and sq_entry["seqnum"] > squashed_num and not sq_entry["canWB"]:
+                    if (
+                        sq_entry["valid"]
+                        and sq_entry["seqnum"] > squashed_num
+                        and not sq_entry["canWB"]
+                    ):
                         s.sq_squash_entry(idx)
                     if local_idx == s.sq_store.state_store_head[stid]:
                         break
@@ -873,13 +1033,19 @@ class LSQParentCL(Component):
                 fseq = s.pending_fence_complete_seqnum
                 for i in range(s.cfg_lq_size):
                     le = s.lq_core.state_lq[i]
-                    if (le["valid"] and le["is_fence_load"]
-                            and le["seqnum"] == fseq):
+                    if (
+                        le["valid"]
+                        and le["is_fence_load"]
+                        and le["seqnum"] == fseq
+                    ):
                         le["completed"] = True
                 for i in range(s.cfg_sq_size):
                     se = s.sq_store.state_sq[i]
-                    if (se["valid"] and se["is_fence_store"]
-                            and se["seqnum"] == fseq):
+                    if (
+                        se["valid"]
+                        and se["is_fence_store"]
+                        and se["seqnum"] == fseq
+                    ):
                         se["completed"] = True
                 s.pending_fence_complete = False
                 s.pending_fence_complete_seqnum = 0
@@ -897,7 +1063,10 @@ class LSQParentCL(Component):
                 # CAM search SQ for the producer entry by seqnum
                 for sq_idx in range(s.cfg_sq_size):
                     sq_entry = s.sq_store.state_sq[sq_idx]
-                    if sq_entry["valid"] and sq_entry["seqnum"] == producer_seq:
+                    if (
+                        sq_entry["valid"]
+                        and sq_entry["seqnum"] == producer_seq
+                    ):
                         sq_entry["dependents"][lq_idx] = True
                         break
                 # Set pending_producers=1 on the LQ entry (after LQCoreCL
@@ -1047,11 +1216,17 @@ class LSQParentCL(Component):
                     # Bug 5: fire LSQExecuteRespBundle with squashed=True.
                     # dest_phys_reg still needed so WriteBack can wake dependents.
                     # is_async=False: no D-Cache access (squash short-circuit).
-                    s.lsq_execute_resp(LSQExecuteRespBundle.create_load(
-                        load_seqnum, slot["tid"], 0, 0,
-                        s.lq_core.state_lq[lq_idx]["dest_phys_reg"],
-                        squashed=True, is_async=False,
-                    ))
+                    s.lsq_execute_resp(
+                        LSQExecuteRespBundle.create_load(
+                            load_seqnum,
+                            slot["tid"],
+                            0,
+                            0,
+                            s.lq_core.state_lq[lq_idx]["dest_phys_reg"],
+                            squashed=True,
+                            is_async=False,
+                        )
+                    )
                     # ADR 0033 §9 Q13: squashed LDA fast path — fire
                     # fu_real_complete IMMEDIATELY at execute_load cycle
                     # (same cycle as squashed-bypass lsq_execute_resp), NOT
@@ -1059,21 +1234,26 @@ class LSQParentCL(Component):
                     # deallocated + dependents woken in this cycle so the
                     # squashed load does not occupy IQ capacity.  LSQ owns
                     # this fire (FUPool skips LDA in its Q12 fast path).
-                    s.fu_real_complete(
-                        slot["cluster_id"], slot["iq_local_id"]
-                    )
+                    s.fu_real_complete(slot["cluster_id"], slot["iq_local_id"])
                     s.lq_core.state_lq[lq_idx]["completed"] = True
                     slot["processed"] = True
-                elif slot.get("predicated"):  # GAP-R3-1: predicated-false fast path
+                elif slot.get(
+                    "predicated"
+                ):  # GAP-R3-1: predicated-false fast path
                     # Skip DTLB/CAM/D-Cache; same short-circuit as squashed-bypass.
                     # Result=0 per spec §3.3 "execute_resp with zero result".
                     # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
                     # squashed=False: predicated-false still writes 0 to dest reg.
-                    s.lsq_execute_resp(LSQExecuteRespBundle.create_load(
-                        load_seqnum, slot["tid"], 0, 0,
-                        s.lq_core.state_lq[lq_idx]["dest_phys_reg"],
-                        is_async=False,
-                    ))
+                    s.lsq_execute_resp(
+                        LSQExecuteRespBundle.create_load(
+                            load_seqnum,
+                            slot["tid"],
+                            0,
+                            0,
+                            s.lq_core.state_lq[lq_idx]["dest_phys_reg"],
+                            is_async=False,
+                        )
+                    )
                     s.lq_core.state_lq[lq_idx]["completed"] = True
                     slot["processed"] = True
                 elif _is_load_barred(load_seqnum):
@@ -1093,10 +1273,14 @@ class LSQParentCL(Component):
                     # call).  Persisted here so LQCoreCL completion sites can
                     # fire fu_real_complete(cluster_id, iq_local_id) for LDA.
                     entry = s.lq_core.state_lq[lq_idx]
-                    entry["vaddr"] = vaddr  # C3: persist vaddr for re-translation
+                    entry["vaddr"] = (
+                        vaddr  # C3: persist vaddr for re-translation
+                    )
                     entry["cluster_id"] = slot["cluster_id"]
                     entry["iq_local_id"] = slot["iq_local_id"]
-                    size = entry["size"]  # N2: read insert-time value for split detection
+                    size = entry[
+                        "size"
+                    ]  # N2: read insert-time value for split detection
 
                     # ADR 0005: split detection — page boundary is 4KB (0x1000)
                     page_offset = vaddr & 0xFFF
@@ -1125,7 +1309,9 @@ class LSQParentCL(Component):
                         # frag1 uses tag=(1<<N)|lq_idx (is_sq=0, is_frag1=1).
                         s.parent_translate_req(tag, vaddr, tid, True)
                         frag1_tag = (1 << s.cfg_tag_n) | tag
-                        s.parent_translate_req(frag1_tag, frag1_vaddr, tid, True)
+                        s.parent_translate_req(
+                            frag1_tag, frag1_vaddr, tid, True
+                        )
                     else:
                         # Non-split: clear split field (entry may be reused)
                         s.lq_core.state_lq[lq_idx]["split"] = None
@@ -1175,9 +1361,13 @@ class LSQParentCL(Component):
                     # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
                     # Stores have dest_count=0 (no PhysRegFile write).
                     # create_store_bypass sets squashed=True, dest_count=0.
-                    s.lsq_execute_resp(LSQExecuteRespBundle.create_store_bypass(
-                        store_seqnum, slot["tid"], squashed=True,
-                    ))
+                    s.lsq_execute_resp(
+                        LSQExecuteRespBundle.create_store_bypass(
+                            store_seqnum,
+                            slot["tid"],
+                            squashed=True,
+                        )
+                    )
                     s.sq_store.state_sq[sq_idx]["completed"] = True
                     slot["processed"] = True
                 elif _is_store_barred(store_seqnum):
@@ -1186,7 +1376,9 @@ class LSQParentCL(Component):
                     tid = slot["tid"]
                     vaddr = slot["vaddr"]
                     tag = sq_idx  # for SQ DTLB tag computation
-                    store_uop = slot.get("store_uop")  # ADR 0027: "ADDR" or "DATA"
+                    store_uop = slot.get(
+                        "store_uop"
+                    )  # ADR 0027: "ADDR" or "DATA"
 
                     sq_entry = s.sq_store.state_sq[sq_idx]
                     # ADR 0028: inst_list_idx removed (fu_or_lsq_done_idx eliminated).
@@ -1196,7 +1388,9 @@ class LSQParentCL(Component):
                         sq_entry["vaddr"] = vaddr
                     if store_uop == "DATA":
                         sq_entry["store_data"] = slot["data"]
-                        sq_entry["data_valid"] = True  # ADR 0027: mark data present
+                        sq_entry["data_valid"] = (
+                            True  # ADR 0027: mark data present
+                        )
                     size = sq_entry["size"]
 
                     # ADR 0027: DTLB only for STA (store_uop == "ADDR")
@@ -1208,17 +1402,25 @@ class LSQParentCL(Component):
                             frag1_size = size - frag0_size
                             frag1_vaddr = (vaddr & ~0xFFF) + 0x1000
                             s.sq_store.state_sq[sq_idx]["split"] = {
-                                "frag0_valid": False, "frag1_valid": False,
-                                "frag0_fault": 0, "frag1_fault": 0,
-                                "frag0_paddr": 0, "frag1_paddr": 0,
-                                "frag0_size": frag0_size, "frag1_size": frag1_size,
-                                "frag0_vaddr": vaddr, "frag1_vaddr": frag1_vaddr,
-                                "frag0_done": False, "frag1_done": False,
+                                "frag0_valid": False,
+                                "frag1_valid": False,
+                                "frag0_fault": 0,
+                                "frag1_fault": 0,
+                                "frag0_paddr": 0,
+                                "frag1_paddr": 0,
+                                "frag0_size": frag0_size,
+                                "frag1_size": frag1_size,
+                                "frag0_vaddr": vaddr,
+                                "frag1_vaddr": frag1_vaddr,
+                                "frag0_done": False,
+                                "frag1_done": False,
                             }
                             sq_tag = (1 << (s.cfg_tag_n + 1)) | tag
                             s.parent_translate_req(sq_tag, vaddr, tid, False)
                             frag1_tag = sq_tag | (1 << s.cfg_tag_n)
-                            s.parent_translate_req(frag1_tag, frag1_vaddr, tid, False)
+                            s.parent_translate_req(
+                                frag1_tag, frag1_vaddr, tid, False
+                            )
                         else:
                             s.sq_store.state_sq[sq_idx]["split"] = None
                             sq_tag = (1 << (s.cfg_tag_n + 1)) | tag
@@ -1234,7 +1436,10 @@ class LSQParentCL(Component):
             # Process translate_result: set phys_addr on LQ and/or SQ entry
             # ADR 0005: handle split fragment translations separately.
             # ADR 0022: bit-field tag decode [is_sq:1][is_frag1:1][idx:N].
-            if s.pending_translate_result and not s.pending_translate_result_processed:
+            if (
+                s.pending_translate_result
+                and not s.pending_translate_result_processed
+            ):
                 tag = s.pending_translate_result_tag
                 paddr = s.pending_translate_result_paddr
                 fault = s.pending_translate_result_fault
@@ -1265,7 +1470,9 @@ class LSQParentCL(Component):
                                     sq_entry["fsm"] = "complete"
                                 else:
                                     sq_entry["eff_addr_valid"] = True
-                                    sq_entry["phys_addr"] = sq_entry["split"]["frag0_paddr"]
+                                    sq_entry["phys_addr"] = sq_entry["split"][
+                                        "frag0_paddr"
+                                    ]
                                     if sq_entry["fsm"] == "idle":
                                         sq_entry["fsm"] = "translated"
                     else:
@@ -1285,7 +1492,9 @@ class LSQParentCL(Component):
                                     sq_entry["fsm"] = "complete"
                                 else:
                                     sq_entry["eff_addr_valid"] = True
-                                    sq_entry["phys_addr"] = paddr  # frag0_paddr
+                                    sq_entry["phys_addr"] = (
+                                        paddr  # frag0_paddr
+                                    )
                                     if sq_entry["fsm"] == "idle":
                                         sq_entry["fsm"] = "translated"
                         else:
@@ -1304,7 +1513,9 @@ class LSQParentCL(Component):
                                     sq_entry["committed"] = True
                                     sq_entry["fsm"] = "complete"
                                 else:
-                                    s.parent_sq_set_phys_addr(actual_idx, paddr)
+                                    s.parent_sq_set_phys_addr(
+                                        actual_idx, paddr
+                                    )
                 else:
                     # LQ entry (is_sq=0)
                     entry = s.lq_core.state_lq[actual_idx]
@@ -1319,19 +1530,28 @@ class LSQParentCL(Component):
                                 f0_fault = entry["split"]["frag0_fault"]
                                 f1_fault = entry["split"]["frag1_fault"]
                                 if f0_fault != 0 or f1_fault != 0:
-                                    fault_val = f0_fault if f0_fault != 0 else f1_fault
+                                    fault_val = (
+                                        f0_fault if f0_fault != 0 else f1_fault
+                                    )
                                     entry["completed"] = True
                                     entry["fsm"] = "complete"
                                     # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
                                     # is_async=False: translation fault is combinational.
-                                    s.lsq_execute_resp(LSQExecuteRespBundle.create_load(
-                                        entry["seqnum"], entry["tid"], 0, fault_val,
-                                        entry["dest_phys_reg"], is_async=False,
-                                    ))
+                                    s.lsq_execute_resp(
+                                        LSQExecuteRespBundle.create_load(
+                                            entry["seqnum"],
+                                            entry["tid"],
+                                            0,
+                                            fault_val,
+                                            entry["dest_phys_reg"],
+                                            is_async=False,
+                                        )
+                                    )
                                     # ADR 0033 §9: Translation fault LDA
                                     # completion — fire fu_real_complete.
                                     s.fu_real_complete(
-                                        entry["cluster_id"], entry["iq_local_id"]
+                                        entry["cluster_id"],
+                                        entry["iq_local_id"],
                                     )
                                     # ADR 0033 §10 Primary path: fire sb_setReg
                                     # at N (same cycle as fu_real_complete).
@@ -1341,7 +1561,9 @@ class LSQParentCL(Component):
                                     s.sb_setReg(entry["dest_phys_reg"])
                                 else:
                                     entry["eff_addr_valid"] = True
-                                    entry["phys_addr"] = entry["split"]["frag0_paddr"]
+                                    entry["phys_addr"] = entry["split"][
+                                        "frag0_paddr"
+                                    ]
                                     if entry["fsm"] == "idle":
                                         entry["fsm"] = "translated"
                     else:
@@ -1356,19 +1578,28 @@ class LSQParentCL(Component):
                                 f0_fault = entry["split"]["frag0_fault"]
                                 f1_fault = entry["split"]["frag1_fault"]
                                 if f0_fault != 0 or f1_fault != 0:
-                                    fault_val = f0_fault if f0_fault != 0 else f1_fault
+                                    fault_val = (
+                                        f0_fault if f0_fault != 0 else f1_fault
+                                    )
                                     entry["completed"] = True
                                     entry["fsm"] = "complete"
                                     # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
                                     # is_async=False: translation fault is combinational.
-                                    s.lsq_execute_resp(LSQExecuteRespBundle.create_load(
-                                        entry["seqnum"], entry["tid"], 0, fault_val,
-                                        entry["dest_phys_reg"], is_async=False,
-                                    ))
+                                    s.lsq_execute_resp(
+                                        LSQExecuteRespBundle.create_load(
+                                            entry["seqnum"],
+                                            entry["tid"],
+                                            0,
+                                            fault_val,
+                                            entry["dest_phys_reg"],
+                                            is_async=False,
+                                        )
+                                    )
                                     # ADR 0033 §9: Translation fault LDA
                                     # completion — fire fu_real_complete.
                                     s.fu_real_complete(
-                                        entry["cluster_id"], entry["iq_local_id"]
+                                        entry["cluster_id"],
+                                        entry["iq_local_id"],
                                     )
                                     # ADR 0033 §10 Primary path: fire sb_setReg
                                     # at N (same cycle as fu_real_complete).
@@ -1387,10 +1618,16 @@ class LSQParentCL(Component):
                                 entry["fsm"] = "complete"
                                 # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
                                 # is_async=False: translation fault is combinational.
-                                s.lsq_execute_resp(LSQExecuteRespBundle.create_load(
-                                    entry["seqnum"], entry["tid"], 0, fault,
-                                    entry["dest_phys_reg"], is_async=False,
-                                ))
+                                s.lsq_execute_resp(
+                                    LSQExecuteRespBundle.create_load(
+                                        entry["seqnum"],
+                                        entry["tid"],
+                                        0,
+                                        fault,
+                                        entry["dest_phys_reg"],
+                                        is_async=False,
+                                    )
+                                )
                                 # ADR 0033 §9: Translation fault LDA
                                 # completion — fire fu_real_complete.
                                 s.fu_real_complete(
@@ -1415,12 +1652,21 @@ class LSQParentCL(Component):
                                 # Fault path skips push (L2 speculation only
                                 # for non-faulted LDAs that may miss in L1
                                 # and need L2 refill).
-                                if (entry["valid"] and not l1_hit
-                                        and s.lq_core.cfg_l2_shift_depth > 0):
-                                    push_slot = s.lq_core.state_l2_spec_shift_reg[-1]
+                                if (
+                                    entry["valid"]
+                                    and not l1_hit
+                                    and s.lq_core.cfg_l2_shift_depth > 0
+                                ):
+                                    push_slot = (
+                                        s.lq_core.state_l2_spec_shift_reg[-1]
+                                    )
                                     push_slot["valid"] = True
-                                    push_slot["cluster_id"] = entry["cluster_id"]
-                                    push_slot["iq_local_id"] = entry["iq_local_id"]
+                                    push_slot["cluster_id"] = entry[
+                                        "cluster_id"
+                                    ]
+                                    push_slot["iq_local_id"] = entry[
+                                        "iq_local_id"
+                                    ]
                                 # ADR 0033 §12 Q15: L1 miss → fire fu_nack.
                                 # Undoes the speculative fu_early_complete
                                 # issued by L1 shift register at
@@ -1521,12 +1767,18 @@ class LSQParentCL(Component):
         def up_once_store_execute_resp():
             for idx in range(s.cfg_sq_size):
                 entry = s.sq_store.state_sq[idx]
-                if (entry["valid"]
-                        and entry["fsm"] == "executed"
-                        and not entry["execute_resp_notified"]):
-                    s.lsq_execute_resp(LSQExecuteRespBundle.create_store_bypass(
-                        entry["seqnum"], entry["tid"], squashed=False,
-                    ))
+                if (
+                    entry["valid"]
+                    and entry["fsm"] == "executed"
+                    and not entry["execute_resp_notified"]
+                ):
+                    s.lsq_execute_resp(
+                        LSQExecuteRespBundle.create_store_bypass(
+                            entry["seqnum"],
+                            entry["tid"],
+                            squashed=False,
+                        )
+                    )
                     entry["execute_resp_notified"] = True
 
         s.up_once_store_execute_resp = up_once_store_execute_resp
@@ -1536,15 +1788,32 @@ class LSQParentCL(Component):
         # interaction with up_process) — no constraint needed, matching
         # the commit_loads pattern.
         s.add_constraints(
-            M(s.execute_load)       < U(up_process),
+            M(s.execute_load) < U(up_process),
             M(s.execute_store_addr) < U(up_process),  # ADR 0027 STA
             M(s.execute_store_data) < U(up_process),  # ADR 0027 STD
-            M(s.insert_load)        < U(up_process),  # ADR 0024 D1
-            M(s.insert_store)       < U(up_process),  # ADR 0024 D1
-            M(s.translate_result)   < U(up_process),
-            M(s.ic_squash)          < U(up_process),
-            M(s.ic_drain)           < U(up_process),
-            M(s.tlbi_inv)           < U(up_process),
+            M(s.insert_load) < U(up_process),  # ADR 0024 D1
+            M(s.insert_store) < U(up_process),  # ADR 0024 D1
+            M(s.translate_result) < U(up_process),
+            M(s.ic_squash) < U(up_process),
+            M(s.ic_drain) < U(up_process),
+            M(s.tlbi_inv) < U(up_process),
+            # PendingVarCheckPass: missing constraint
+            # CalleeIfcCL .rdy lambdas read the same pending_* state that
+            # up_process writes, so they must run before up_process.
+            M(s.execute_load.rdy) < U(up_process),
+            M(s.execute_store_addr.rdy) < U(up_process),  # ADR 0027 STA
+            M(s.execute_store_data.rdy) < U(up_process),  # ADR 0027 STD
+            M(s.insert_load.rdy) < U(up_process),  # ADR 0024 D1
+            M(s.insert_store.rdy) < U(up_process),  # ADR 0024 D1
+            # NOTE: M(s.translate_result.rdy) < U(up_process) is intentionally
+            # omitted. translate_result is called by DTLBProbe.up_process, so
+            # M<U propagates to U(DTLBProbe.up_process) < U(LSQParentCL.up_process).
+            # This cycles with U(LSQParentCL) < U(LQCoreCL.tlbi_stale_scan)
+            # (via M(tlbi_inv) < U(LQCoreCL.tlbi_stale_mark) < U(tlbi_stale_scan))
+            # and U(LQCoreCL.tlbi_stale_scan) < U(DTLBProbe.up_process) (if
+            # M(translate_req) < U(DTLBProbe.up_process) were added).
+            # Registered semantics: 1-cycle latency is intentional.
+            M(s.nonSpecInstReady.rdy) < U(up_process),
             # ADR 0033 §12 Q15: LSQParent's up_process pushes to L1 shift
             # register BEFORE LQCoreCL's up_once_l1_shift runs in the same
             # cycle. This way push+shift happen in one tick: at T_issue the
@@ -1557,18 +1826,20 @@ class LSQParentCL(Component):
             U(up_process) < U(s.lq_core.up_once_l2_shift),
             # C4: nonSpecInstReady buffers before up_process consumes it
             # (CAM search + clear non_spec).
-            M(s.nonSpecInstReady)   < U(up_process),
+            M(s.nonSpecInstReady) < U(up_process),
             # ADR 0029: fence_complete buffers before up_process reads the
             # fence entry completed state (via is_load_barred / is_store_barred).
-            M(s.fence_complete)     < U(up_process),
+            M(s.fence_complete) < U(up_process),
             # ADR 0017: LQCoreCL's violation detection must run before
             # LSQParent reads pending_violation_detected.
             U(s.lq_core.up_process) < U(up_process),
             # Store execute_resp: must run AFTER SQStoreCL's FSM transition
             # blocks (which set fsm='executed') so the scan sees the updated
             # state in the same cycle.
-            U(s.sq_store.up_once_store_translated)      < U(up_once_store_execute_resp),
-            U(s.sq_store.up_once_waiting_data_to_executed) < U(up_once_store_execute_resp),
+            U(s.sq_store.up_once_store_translated)
+            < U(up_once_store_execute_resp),
+            U(s.sq_store.up_once_waiting_data_to_executed)
+            < U(up_once_store_execute_resp),
             # ADR 0028: C5 fu_or_lsq_done scan removed (IQ entry freed at issue).
         )
 
@@ -1639,8 +1910,12 @@ class LSQParentCL(Component):
                 s.pending_drain = False
                 s.pending_drain_tid = 0
                 s.state_drain_done = True
-                s.state_free_lq_entries = [s.cfg_lq_per_thread] * s.cfg_max_threads
-                s.state_free_sq_entries = [s.cfg_sq_per_thread] * s.cfg_max_threads
+                s.state_free_lq_entries = [
+                    s.cfg_lq_per_thread
+                ] * s.cfg_max_threads
+                s.state_free_sq_entries = [
+                    s.cfg_sq_per_thread
+                ] * s.cfg_max_threads
                 s.state_has_stores_to_wb = False
                 # M2 (Spec §1.4): reset update_next_cycle pulse + head snapshot
                 s.pending_update_next_cycle = False
@@ -1673,15 +1948,15 @@ class LSQParentCL(Component):
                 if s.pending_insert_load_processed:
                     tid = s.pending_insert_load_tid
                     s.state_lq_alloc[tid] = (
-                        (s.state_lq_alloc[tid] + 1) % s.cfg_lq_per_thread
-                    )
+                        s.state_lq_alloc[tid] + 1
+                    ) % s.cfg_lq_per_thread
                     s.pending_insert_load = False
                     s.pending_insert_load_processed = False
                 if s.pending_insert_store_processed:
                     tid = s.pending_insert_store_tid
                     s.state_sq_alloc[tid] = (
-                        (s.state_sq_alloc[tid] + 1) % s.cfg_sq_per_thread
-                    )
+                        s.state_sq_alloc[tid] + 1
+                    ) % s.cfg_sq_per_thread
                     s.pending_insert_store = False
                     s.pending_insert_store_processed = False
                 if s.pending_translate_result_processed:
@@ -1703,7 +1978,9 @@ class LSQParentCL(Component):
                 # R15: commit pending_next_sq_head_last → state_sq_head_last
                 for tid_idx in range(s.cfg_max_threads):
                     if s.pending_next_sq_head_last[tid_idx] is not None:
-                        s.state_sq_head_last[tid_idx] = s.pending_next_sq_head_last[tid_idx]
+                        s.state_sq_head_last[tid_idx] = (
+                            s.pending_next_sq_head_last[tid_idx]
+                        )
                         s.pending_next_sq_head_last[tid_idx] = None
                 # Drain handling (Spec §1.3)
                 if s.pending_drain:
@@ -1715,8 +1992,12 @@ class LSQParentCL(Component):
                 for tid_idx in range(s.cfg_max_threads):
                     lq_count = s.lq_core.state_lq_count[tid_idx]
                     sq_count = s.sq_store.state_store_count[tid_idx]
-                    s.state_free_lq_entries[tid_idx] = s.cfg_lq_per_thread - lq_count
-                    s.state_free_sq_entries[tid_idx] = s.cfg_sq_per_thread - sq_count
+                    s.state_free_lq_entries[tid_idx] = (
+                        s.cfg_lq_per_thread - lq_count
+                    )
+                    s.state_free_sq_entries[tid_idx] = (
+                        s.cfg_sq_per_thread - sq_count
+                    )
                     if lq_count > 0 or sq_count > 0:
                         all_drained = False
                 s.state_drain_done = all_drained
@@ -1744,11 +2025,17 @@ class LSQParentCL(Component):
         def up_once_update_next_cycle():
             any_popped = False
             for tid_idx in range(s.cfg_max_threads):
-                if s.sq_store.state_store_head[tid_idx] != s.state_sq_head_last[tid_idx]:
+                if (
+                    s.sq_store.state_store_head[tid_idx]
+                    != s.state_sq_head_last[tid_idx]
+                ):
                     any_popped = True
-                    s.pending_next_sq_head_last[tid_idx] = s.sq_store.state_store_head[tid_idx]  # R15
+                    s.pending_next_sq_head_last[tid_idx] = (
+                        s.sq_store.state_store_head[tid_idx]
+                    )  # R15
             if any_popped:
                 s.pending_update_next_cycle = True  # 1-cycle pulse: set in @update_once, cleared in @update_ff next cycle
+
         s.up_once_update_next_cycle = up_once_update_next_cycle
 
         # -------------------------------------------------------------------
@@ -1775,9 +2062,9 @@ class LSQParentCL(Component):
             # to P.MaxThreads which may be smaller than cfg_max_threads).
             bus.bc_free_lq_entries = list(s.state_free_lq_entries)
             bus.bc_free_sq_entries = list(s.state_free_sq_entries)
-            bus.bc_iew_has_stores_to_wb = (
-                [s.state_has_stores_to_wb] * s.cfg_max_threads
-            )
+            bus.bc_iew_has_stores_to_wb = [
+                s.state_has_stores_to_wb
+            ] * s.cfg_max_threads
             s.bc_contribution(bus)
 
         s.up_bc_contribute = up_bc_contribute

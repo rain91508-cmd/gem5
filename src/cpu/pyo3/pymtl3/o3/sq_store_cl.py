@@ -10,15 +10,23 @@ calls LQ).
 Physical addresses only for forwarding CAM (CONTEXT.md mandate).
 """
 
-import os, sys
+import os
+import sys
 
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import (
-    CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
+    CalleeIfcCL,
+    CallerIfcCL,
+    Component,
+    M,
+    U,
+    update_ff,
+    update_once,
 )
+
 from .interfaces.lsq_dcache_ifc import StoreToDCacheReq
 from .params import O3Params as P
 
@@ -26,10 +34,14 @@ from .params import O3Params as P
 class SQStoreCL(Component):
     """SQ Store sub-block: SQ entries + forwarding CAM + store buffer."""
 
-    def construct(s, cfg_sq_size=P.SQSize, cfg_max_threads=P.MaxThreads,
-                  cfg_writeback_width=P.WritebackWidth,
-                  cfg_lq_size=P.LQSize,
-                  cfg_FORWARDING_LATENCY=0):  # GAP-R3-7
+    def construct(
+        s,
+        cfg_sq_size=P.SQSize,
+        cfg_max_threads=P.MaxThreads,
+        cfg_writeback_width=P.WritebackWidth,
+        cfg_lq_size=P.LQSize,
+        cfg_FORWARDING_LATENCY=0,
+    ):  # GAP-R3-7
         # ADR 0028: cfg_done_notify_gate removed (C5 fu_or_lsq_done scan eliminated;
         # SQ pop no longer needs to defer for done_notified).
         s.cfg_sq_size = cfg_sq_size
@@ -54,12 +66,20 @@ class SQStoreCL(Component):
             result = [None] * s.cfg_sq_size
             for i in range(s.cfg_sq_size):
                 result[i] = {
-                    "valid": False, "seqnum": 0, "phys_addr": 0, "size": 0,
-                    "store_data": 0, "eff_addr_valid": False,
-                    "committed": False, "is_atomic": False,
-                    "canWB": False, "pc": 0,
-                    "is_sc": False, "is_release": False,
-                    "is_all_zeros": False, "cache_maintenance": False,
+                    "valid": False,
+                    "seqnum": 0,
+                    "phys_addr": 0,
+                    "size": 0,
+                    "store_data": 0,
+                    "eff_addr_valid": False,
+                    "committed": False,
+                    "is_atomic": False,
+                    "canWB": False,
+                    "pc": 0,
+                    "is_sc": False,
+                    "is_release": False,
+                    "is_all_zeros": False,
+                    "cache_maintenance": False,
                     "cbo_type": 0,
                     # ADR 0027: data_valid flag — True when STD delivers store
                     # data. Checking store_data != 0 is wrong (0 is valid data).
@@ -77,8 +97,10 @@ class SQStoreCL(Component):
                     # is_store_barred scans for is_fence_store && !completed.
                     # fence_complete marks completed=True (early barrier release).
                     "is_fence_store": False,
-                    "completed": False, "split": None,
-                    "fsm": "idle", "tid": 0,
+                    "completed": False,
+                    "split": None,
+                    "fsm": "idle",
+                    "tid": 0,
                     # C3: TLBI stale re-translation (Spec §1.10-§1.12, ADR 0021 C3)
                     "has_stale_translation": False,
                     "vaddr": 0,
@@ -175,7 +197,7 @@ class SQStoreCL(Component):
         # Two separate pending flags avoid ordering dependency between
         # up_clear (clears storeInFlight) and up_ff_store_complete (batch-pop),
         # since @update_ff block ordering within a component is undefined.
-        s.pending_store_complete = False       # consumed by up_ff_store_complete
+        s.pending_store_complete = False  # consumed by up_ff_store_complete
         s.pending_store_complete_tid = 0
         s.pending_store_inflight_clear = False  # consumed by up_clear
         s.pending_store_inflight_clear_tid = 0
@@ -190,6 +212,9 @@ class SQStoreCL(Component):
         # pending_tlbi_inv[tid] is set by tlbi_inv CalleeIfcCL (Layer 1),
         # consumed by up_once_tlbi_stale_mark (Layer 2).
         s.pending_tlbi_inv = [False] * s.cfg_max_threads
+        s.pending_stale_mark_indices = (
+            []
+        )  # collected by mark, applied by @update_ff
         # C3: 2-stage shift register to delay scan enable by 2 ticks.
         # The mark (@update_once) sets pending_stale_scan, @update_ff shifts
         # it through stale_scan_stage1 → stale_scan_enable.  The scan
@@ -209,7 +234,9 @@ class SQStoreCL(Component):
 
         # Pending requests (Layer 1)
         s.pending_insert = False
-        s.pending_insert_sq_idx = 0  # ADR 0024 D1: passed in from parent (dispatch-time alloc)
+        s.pending_insert_sq_idx = (
+            0  # ADR 0024 D1: passed in from parent (dispatch-time alloc)
+        )
         s.pending_insert_seqnum = 0
         s.pending_insert_size = 0
         s.pending_insert_data = 0
@@ -221,7 +248,9 @@ class SQStoreCL(Component):
         s.pending_insert_cache_maintenance = False
         s.pending_insert_cbo_type = 0
         s.pending_insert_tid = 0
-        s.pending_insert_vaddr = 0  # C3: original vaddr for TLBI re-translation
+        s.pending_insert_vaddr = (
+            0  # C3: original vaddr for TLBI re-translation
+        )
         s.pending_insert_pc = 0  # ADR 0024 D1: dispatch-time field
         # C4: non_spec flag buffered at insert (Spec §1.13, §2.2).
         s.pending_insert_non_spec = False
@@ -279,8 +308,12 @@ class SQStoreCL(Component):
         # CallerIfcCL outputs
         # ADR 0022 (G5): dcache_store_pa_req now carries a 5th `tag` arg
         # encoding the SQ entry index for D-Cache response routing.
-        s.dcache_store_pa_req = CallerIfcCL()  # @export  StoreToDCacheReq(phys_addr, size, data, cbo_type, idx, is_frag1)
-        s.violation_check = CallerIfcCL()  # @export  (store_phys_addr, store_size, store_lq_head)
+        s.dcache_store_pa_req = (
+            CallerIfcCL()
+        )  # @export  StoreToDCacheReq(phys_addr, size, data, cbo_type, idx, is_frag1)
+        s.violation_check = (
+            CallerIfcCL()
+        )  # @export  (store_phys_addr, store_size, store_lq_head)
         # C1: store_complete_notify CallerIfcCL — fires (seqnum,) to LQCoreCL
         # when a store's D-Cache writeback is ack'd, so LQCoreCL can un-stall
         # loads waiting on that store (partial-forwarding stall wakeup,
@@ -318,10 +351,24 @@ class SQStoreCL(Component):
         # Sub-block tests that pass them directly get the legacy populate
         # behavior for backward compatibility.
         def _insert_method():
-            def method(sq_idx, seqnum, size=None, sq_head=0, is_atomic=False, is_sc=False,
-                       is_release=False, is_all_zeros=False, cache_maintenance=False,
-                       cbo_type=0, tid=0, vaddr=None, pc=0, non_spec=False,
-                       is_data_prefetch=False, ssid=0):
+            def method(
+                sq_idx,
+                seqnum,
+                size=None,
+                sq_head=0,
+                is_atomic=False,
+                is_sc=False,
+                is_release=False,
+                is_all_zeros=False,
+                cache_maintenance=False,
+                cbo_type=0,
+                tid=0,
+                vaddr=None,
+                pc=0,
+                non_spec=False,
+                is_data_prefetch=False,
+                ssid=0,
+            ):
                 s.pending_insert = True
                 s.pending_insert_sq_idx = sq_idx  # ADR 0024 D1
                 s.pending_insert_seqnum = seqnum
@@ -341,7 +388,9 @@ class SQStoreCL(Component):
                 s.pending_insert_is_data_prefetch = is_data_prefetch  # M4
                 s.pending_insert_ssid = ssid  # ADR 0024 D5 (N1)
                 s.pending_insert_processed = False
+
             return method
+
         s.insert = CalleeIfcCL(method=_insert_method(), rdy=lambda: True)
 
         # Layer 1: set_phys_addr CalleeIfcCL — called when DTLB translation completes
@@ -351,8 +400,12 @@ class SQStoreCL(Component):
                 s.pending_set_phys_addr_idx = idx
                 s.pending_set_phys_addr_paddr = phys_addr
                 s.pending_set_phys_addr_processed = False
+
             return method
-        s.set_phys_addr = CalleeIfcCL(method=_set_phys_addr_method(), rdy=lambda: True)
+
+        s.set_phys_addr = CalleeIfcCL(
+            method=_set_phys_addr_method(), rdy=lambda: True
+        )
 
         # Layer 1: forward_query CalleeIfcCL (called by LQ)
         # Performs synchronous CAM scan and returns a 6-tuple:
@@ -367,8 +420,15 @@ class SQStoreCL(Component):
         # pending_producers and stalls until dependents_broadcast fires.
         # Scans within the load's thread partition only (Spec §2.1, §2.4)
         def _forward_method():
-            def method(tag, phys_addr, size, sq_head, tid=0,
-                       load_is_atomic=False, load_seqnum=0):
+            def method(
+                tag,
+                phys_addr,
+                size,
+                sq_head,
+                tid=0,
+                load_is_atomic=False,
+                load_seqnum=0,
+            ):
                 # Synchronous CAM scan (Spec §2.4 — combinational read of state_sq)
                 req_s = phys_addr
                 req_e = phys_addr + size
@@ -384,7 +444,9 @@ class SQStoreCL(Component):
                 # Per-thread partition scan (Spec §2.1)
                 base = tid * s.cfg_sq_per_thread
                 local_tail = s.state_store_tail[tid]
-                local_sq_head = sq_head - base  # convert global sq_head to local
+                local_sq_head = (
+                    sq_head - base
+                )  # convert global sq_head to local
                 for offset in range(s.cfg_sq_per_thread):
                     local_idx = (local_tail - 1 - offset) % s.cfg_sq_per_thread
                     if local_idx == (local_sq_head - 1) % s.cfg_sq_per_thread:
@@ -457,10 +519,20 @@ class SQStoreCL(Component):
                 s.pending_forward_tid = tid
                 s.pending_forward_processed = False
 
-                return (found_hit, found_partial, found_data,
-                        found_stalling_seq, found_waiting_data, waiting_sq_idx)
+                return (
+                    found_hit,
+                    found_partial,
+                    found_data,
+                    found_stalling_seq,
+                    found_waiting_data,
+                    waiting_sq_idx,
+                )
+
             return method
-        s.forward_query = CalleeIfcCL(method=_forward_method(), rdy=lambda: True)
+
+        s.forward_query = CalleeIfcCL(
+            method=_forward_method(), rdy=lambda: True
+        )
 
         # Layer 1: store_execute CalleeIfcCL — triggered at store EXECUTE time.
         # Triggers violation_check on LQ (CallerIfcCL) and marks the store
@@ -471,8 +543,12 @@ class SQStoreCL(Component):
                 s.pending_execute = True
                 s.pending_execute_idx = idx
                 s.pending_execute_processed = False
+
             return method
-        s.store_execute = CalleeIfcCL(method=_store_execute_method(), rdy=lambda: True)
+
+        s.store_execute = CalleeIfcCL(
+            method=_store_execute_method(), rdy=lambda: True
+        )
 
         # GAP-4D: store_writeback/commit removed — superseded by two-stage
         # commit_stores → canWB → up_once_writeback_stores pipeline (ADR 0021 C6).
@@ -483,8 +559,12 @@ class SQStoreCL(Component):
                 s.pending_set_reservation = True
                 s.pending_set_reservation_addr = addr
                 s.pending_set_reservation_tid = tid
+
             return method
-        s.set_reservation = CalleeIfcCL(method=_set_reservation_method(), rdy=lambda: True)
+
+        s.set_reservation = CalleeIfcCL(
+            method=_set_reservation_method(), rdy=lambda: True
+        )
 
         # Layer 1: commit_stores CalleeIfcCL — sets canWB (Spec §3.5)
         def _commit_stores_method():
@@ -492,8 +572,12 @@ class SQStoreCL(Component):
                 s.pending_commit_stores = True
                 s.pending_commit_stores_youngest = youngest_seqnum
                 s.pending_commit_stores_tid = tid
+
             return method
-        s.commit_stores = CalleeIfcCL(method=_commit_stores_method(), rdy=lambda: True)
+
+        s.commit_stores = CalleeIfcCL(
+            method=_commit_stores_method(), rdy=lambda: True
+        )
 
         # Layer 1: store_complete CalleeIfcCL — D-Cache signals store completion
         # (Spec §3.5, ADR 0023).  Sets THREE pending flags: one for up_clear to
@@ -558,12 +642,16 @@ class SQStoreCL(Component):
                         # the writeback engine's pattern: idx = base + local.
                         head_local = s.state_store_head[tid]
                         base = tid * s.cfg_sq_per_thread
-                        s.pending_store_complete_notify_seqnum = (
-                            s.state_sq[base + head_local]["seqnum"]
-                        )
+                        s.pending_store_complete_notify_seqnum = s.state_sq[
+                            base + head_local
+                        ]["seqnum"]
                         s.pending_store_complete_notify = True
+
             return method
-        s.store_complete = CalleeIfcCL(method=_store_complete_method(), rdy=lambda: True)
+
+        s.store_complete = CalleeIfcCL(
+            method=_store_complete_method(), rdy=lambda: True
+        )
 
         # Layer 1: has_stores_to_wb CalleeIfcCL — combinational read (Spec §1.4)
         # FENCE predecessor draining gate: returns True when storesToWB > 0.
@@ -571,8 +659,12 @@ class SQStoreCL(Component):
         def _has_stores_to_wb_method():
             def method(tid=0):
                 return s.state_storesToWB[tid] > 0
+
             return method
-        s.has_stores_to_wb = CalleeIfcCL(method=_has_stores_to_wb_method(), rdy=lambda: True)
+
+        s.has_stores_to_wb = CalleeIfcCL(
+            method=_has_stores_to_wb_method(), rdy=lambda: True
+        )
 
         # C3: tlbi_inv CalleeIfcCL — TLB invalidation notification (Spec §1.10,
         # ADR 0021 C3).  Sets pending_tlbi_inv[tid] for up_once_tlbi_stale_mark
@@ -580,7 +672,9 @@ class SQStoreCL(Component):
         def _tlbi_inv_method():
             def method(tid=0):
                 s.pending_tlbi_inv[tid] = True
+
             return method
+
         s.tlbi_inv = CalleeIfcCL(method=_tlbi_inv_method(), rdy=lambda: True)
 
         # C3: has_stale(tid) — combinational read (Spec §1.12, ADR 0021 C3).
@@ -595,6 +689,7 @@ class SQStoreCL(Component):
                     if entry["has_stale_translation"]:
                         return True
             return False
+
         s.has_stale = CalleeIfcCL(method=_has_stale, rdy=lambda: True)
 
         # G4: clear_reservation CalleeIfcCL (Spec §3.7, ADR 0021 C4).
@@ -604,9 +699,12 @@ class SQStoreCL(Component):
             def method(tid=0):
                 s.pending_clear_reservation = True
                 s.pending_clear_reservation_tid = tid
+
             return method
+
         s.clear_reservation = CalleeIfcCL(
-            method=_clear_reservation_method(), rdy=lambda: True,
+            method=_clear_reservation_method(),
+            rdy=lambda: True,
         )
 
         # LSQP-2: squash_entry CalleeIfcCL — parent queues squash indices.
@@ -615,9 +713,12 @@ class SQStoreCL(Component):
         def _squash_entry_method():
             def method(idx):
                 s.pending_squash_entries.append(idx)
+
             return method
+
         s.squash_entry = CalleeIfcCL(
-            method=_squash_entry_method(), rdy=lambda: True,
+            method=_squash_entry_method(),
+            rdy=lambda: True,
         )
 
         # Note: retire_store CalleeIfcCL was ELIMINATED by ADR 0021 C7.
@@ -690,12 +791,17 @@ class SQStoreCL(Component):
                 entry["ssid"] = s.pending_insert_ssid
                 entry["issue_store_called"] = False
                 entry["execute_resp_notified"] = False  # reset on reuse
-                s.pending_insert_tail = (s.state_store_tail[tid] + 1) % s.cfg_sq_per_thread
+                s.pending_insert_tail = (
+                    s.state_store_tail[tid] + 1
+                ) % s.cfg_sq_per_thread
                 s.pending_insert_count = s.state_store_count[tid] + 1
                 s.pending_insert_processed = True
 
             # Process set_phys_addr — DTLB translation completed
-            if s.pending_set_phys_addr and not s.pending_set_phys_addr_processed:
+            if (
+                s.pending_set_phys_addr
+                and not s.pending_set_phys_addr_processed
+            ):
                 idx = s.pending_set_phys_addr_idx
                 if idx < s.cfg_sq_size and s.state_sq[idx]["valid"]:
                     entry = s.state_sq[idx]
@@ -783,16 +889,21 @@ class SQStoreCL(Component):
                         pass
                     else:
                         # Trigger violation check on LQ (only if PA known + not CBO)
-                        if entry["eff_addr_valid"] and not entry["cache_maintenance"]:
+                        if (
+                            entry["eff_addr_valid"]
+                            and not entry["cache_maintenance"]
+                        ):
                             # G3: per-fragment violation_check for split stores
                             if entry["split"] is not None:
                                 s.violation_check(
                                     entry["split"]["frag0_paddr"],
-                                    entry["split"]["frag0_size"], idx
+                                    entry["split"]["frag0_size"],
+                                    idx,
                                 )
                                 s.violation_check(
                                     entry["split"]["frag1_paddr"],
-                                    entry["split"]["frag1_size"], idx
+                                    entry["split"]["frag1_size"],
+                                    idx,
                                 )
                             else:
                                 s.violation_check(
@@ -829,11 +940,13 @@ class SQStoreCL(Component):
                     if entry["split"] is not None:
                         s.violation_check(
                             entry["split"]["frag0_paddr"],
-                            entry["split"]["frag0_size"], idx
+                            entry["split"]["frag0_size"],
+                            idx,
                         )
                         s.violation_check(
                             entry["split"]["frag1_paddr"],
-                            entry["split"]["frag1_size"], idx
+                            entry["split"]["frag1_size"],
+                            idx,
                         )
                     else:
                         s.violation_check(
@@ -865,7 +978,11 @@ class SQStoreCL(Component):
                 # without this guard the fsm would transition to 'executed' on
                 # a dead entry, causing downstream side effects
                 # (store_executed, dependents_broadcast) on a squashed store.
-                if entry["valid"] and entry["fsm"] == "waiting_data" and entry["data_valid"]:
+                if (
+                    entry["valid"]
+                    and entry["fsm"] == "waiting_data"
+                    and entry["data_valid"]
+                ):
                     entry["fsm"] = "executed"
 
         s.up_once_waiting_data_to_executed = up_once_waiting_data_to_executed
@@ -884,9 +1001,12 @@ class SQStoreCL(Component):
                 entry = s.state_sq[idx]
                 # Valid guard: defense-in-depth against squashed entries
                 # that may have fsm='executed' from a pre-squash transition.
-                if (entry["valid"] and entry["fsm"] == "executed"
-                        and not entry["dependents_broadcast"]
-                        and any(entry["dependents"])):
+                if (
+                    entry["valid"]
+                    and entry["fsm"] == "executed"
+                    and not entry["dependents_broadcast"]
+                    and any(entry["dependents"])
+                ):
                     s.dependents_broadcast(idx, entry["dependents"])
                     entry["dependents_broadcast"] = True
 
@@ -904,9 +1024,12 @@ class SQStoreCL(Component):
                 entry = s.state_sq[idx]
                 # Valid guard: defense-in-depth — prevents firing store_executed
                 # on a squashed entry that may have fsm='executed'.
-                if (entry["valid"] and entry["fsm"] == "executed"
-                        and not entry["issue_store_called"]
-                        and entry["ssid"] != 0):
+                if (
+                    entry["valid"]
+                    and entry["fsm"] == "executed"
+                    and not entry["issue_store_called"]
+                    and entry["ssid"] != 0
+                ):
                     s.store_executed(entry["seqnum"], entry["ssid"])
                     entry["issue_store_called"] = True
 
@@ -945,7 +1068,9 @@ class SQStoreCL(Component):
                 # incremented for this entry — e.g., a squashed entry that
                 # was invalidated before commit_stores ran).
                 if not entry["valid"] or entry["committed"]:
-                    s.next_storeWBIt[tid] = (local_wb_it + 1) % s.cfg_sq_per_thread
+                    s.next_storeWBIt[tid] = (
+                        local_wb_it + 1
+                    ) % s.cfg_sq_per_thread
                     if entry["canWB"]:
                         s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
                     continue
@@ -958,7 +1083,9 @@ class SQStoreCL(Component):
                     entry["committed"] = True
                     entry["completed"] = True
                     entry["fsm"] = "committed"
-                    s.next_storeWBIt[tid] = (local_wb_it + 1) % s.cfg_sq_per_thread
+                    s.next_storeWBIt[tid] = (
+                        local_wb_it + 1
+                    ) % s.cfg_sq_per_thread
                     s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
                     continue  # no storeInFlight — keep scanning threads
                 # SC reservation check (Spec §3.9) — per-thread
@@ -967,13 +1094,17 @@ class SQStoreCL(Component):
                     entry["completed"] = True
                     entry["committed"] = True
                     entry["fsm"] = "committed"
-                    s.next_storeWBIt[tid] = (local_wb_it + 1) % s.cfg_sq_per_thread
+                    s.next_storeWBIt[tid] = (
+                        local_wb_it + 1
+                    ) % s.cfg_sq_per_thread
                     s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
                     continue  # no storeInFlight — keep scanning threads
                 # Release/SC SQ-head ordering (Spec §1.4, §3.5) — must be at
                 # SQ head before firing.  state_store_head is advanced by
                 # retire_store (Commit).  Normal stores bypass this check.
-                if (entry["is_sc"] or entry["is_release"]) and local_wb_it != s.state_store_head[tid]:
+                if (
+                    entry["is_sc"] or entry["is_release"]
+                ) and local_wb_it != s.state_store_head[tid]:
                     continue  # release/SC must wait until at SQ head
                 # M4 (ADR 0024, Spec §3.5, §3.10): Data-prefetch store — skip
                 # D-Cache send, just advance storeWBIt + dec storesToWB.  The
@@ -983,7 +1114,9 @@ class SQStoreCL(Component):
                 if entry["is_data_prefetch"]:
                     entry["committed"] = True
                     entry["fsm"] = "committed"
-                    s.next_storeWBIt[tid] = (local_wb_it + 1) % s.cfg_sq_per_thread
+                    s.next_storeWBIt[tid] = (
+                        local_wb_it + 1
+                    ) % s.cfg_sq_per_thread
                     s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
                     continue  # no storeInFlight — keep scanning threads
                 # M4 (Spec §3.5): Zero-size store — complete immediately, no
@@ -994,7 +1127,9 @@ class SQStoreCL(Component):
                     entry["committed"] = True
                     entry["completed"] = True
                     entry["fsm"] = "committed"
-                    s.next_storeWBIt[tid] = (local_wb_it + 1) % s.cfg_sq_per_thread
+                    s.next_storeWBIt[tid] = (
+                        local_wb_it + 1
+                    ) % s.cfg_sq_per_thread
                     s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
                     continue  # no storeInFlight — keep scanning threads
                 # G8 (ADR 0023): Split-store writeback — issue TWO
@@ -1010,21 +1145,33 @@ class SQStoreCL(Component):
                     sp = entry["split"]
                     if not entry["is_all_zeros"]:
                         # cl_check: allow R32
-                        s.dcache_store_pa_req(StoreToDCacheReq(
-                            phys_addr=sp["frag0_paddr"], size=sp["frag0_size"],
-                            data=entry["store_data"], cbo_type=entry["cbo_type"],
-                            idx=idx, is_frag1=False,
-                        ))
+                        s.dcache_store_pa_req(
+                            StoreToDCacheReq(
+                                phys_addr=sp["frag0_paddr"],
+                                size=sp["frag0_size"],
+                                data=entry["store_data"],
+                                cbo_type=entry["cbo_type"],
+                                idx=idx,
+                                is_frag1=False,
+                            )
+                        )
                         # cl_check: allow R32
-                        s.dcache_store_pa_req(StoreToDCacheReq(
-                            phys_addr=sp["frag1_paddr"], size=sp["frag1_size"],
-                            data=entry["store_data"], cbo_type=entry["cbo_type"],
-                            idx=idx, is_frag1=True,
-                        ))
+                        s.dcache_store_pa_req(
+                            StoreToDCacheReq(
+                                phys_addr=sp["frag1_paddr"],
+                                size=sp["frag1_size"],
+                                data=entry["store_data"],
+                                cbo_type=entry["cbo_type"],
+                                idx=idx,
+                                is_frag1=True,
+                            )
+                        )
                     entry["committed"] = True
                     entry["fsm"] = "committed"
                     s.next_storeInFlight[tid] = True
-                    s.next_storeWBIt[tid] = (local_wb_it + 1) % s.cfg_sq_per_thread
+                    s.next_storeWBIt[tid] = (
+                        local_wb_it + 1
+                    ) % s.cfg_sq_per_thread
                     s.next_storesToWB[tid] = s.state_storesToWB[tid] - 1
                     break  # TSO: one store per cycle globally
                 # M5 (ADR 0024 Decision 4): rdy() backpressure check.
@@ -1034,19 +1181,28 @@ class SQStoreCL(Component):
                 # CBOs write to D-Cache with cbo_type (ADR 0018).
                 if not entry["is_all_zeros"]:
                     if not s.dcache_store_pa_req.rdy():
-                        s.pending_isStoreBlocked[tid] = True  # R15: buffer via pending
+                        s.pending_isStoreBlocked[tid] = (
+                            True  # R15: buffer via pending
+                        )
                         break  # retry next cycle, don't advance WBIt
-                    s.pending_isStoreBlocked[tid] = False  # R15: buffer via pending
+                    s.pending_isStoreBlocked[tid] = (
+                        False  # R15: buffer via pending
+                    )
                     cbo_type_val = entry["cbo_type"]
                     pa_val = entry["phys_addr"]
                     sz_val = entry["size"]
                     sd_val = entry["store_data"]
                     # cl_check: allow R32
-                    s.dcache_store_pa_req(StoreToDCacheReq(
-                        phys_addr=pa_val, size=sz_val,
-                        data=sd_val, cbo_type=cbo_type_val,
-                        idx=idx, is_frag1=False,
-                    ))
+                    s.dcache_store_pa_req(
+                        StoreToDCacheReq(
+                            phys_addr=pa_val,
+                            size=sz_val,
+                            data=sd_val,
+                            cbo_type=cbo_type_val,
+                            idx=idx,
+                            is_frag1=False,
+                        )
+                    )
                 else:
                     s.pending_isStoreBlocked[tid] = False  # R15
                 entry["committed"] = True
@@ -1091,12 +1247,14 @@ class SQStoreCL(Component):
                 if s.pending_tlbi_inv[tid]:
                     for idx in range(s.cfg_sq_size):
                         entry = s.state_sq[idx]
-                        if (entry["valid"] and entry["tid"] == tid
-                                and entry["eff_addr_valid"]
-                                and not entry["completed"]):
-                            entry["has_stale_translation"] = True
-                            entry["eff_addr_valid"] = False
-                            entry["completed"] = False
+                        if (
+                            entry["valid"]
+                            and entry["tid"] == tid
+                            and entry["eff_addr_valid"]
+                            and not entry["completed"]
+                        ):
+                            # Collect index; @update_ff applies the stale marking.
+                            s.pending_stale_mark_indices.append(idx)
                     s.pending_tlbi_inv[tid] = False
                     # Trigger scan enable through 2-stage shift register
                     s.pending_stale_scan[tid] = True
@@ -1111,9 +1269,12 @@ class SQStoreCL(Component):
         def up_once_tlbi_stale_scan():
             for idx in range(s.cfg_sq_size):
                 entry = s.state_sq[idx]
-                if (entry["valid"] and entry["has_stale_translation"]
-                        and not entry["stale_retranslate_in_flight"]
-                        and s.state_stale_scan_enable[entry["tid"]]):
+                if (
+                    entry["valid"]
+                    and entry["has_stale_translation"]
+                    and not entry["stale_retranslate_in_flight"]
+                    and s.state_stale_scan_enable[entry["tid"]]
+                ):
                     s.translate_req(idx, entry["vaddr"], entry["tid"], False)
                     entry["stale_retranslate_in_flight"] = True
 
@@ -1125,8 +1286,10 @@ class SQStoreCL(Component):
             M(s.store_complete) < U(up_once_store_complete_notify),
             # C3: tlbi_inv stores before stale_mark reads
             M(s.tlbi_inv) < U(up_once_tlbi_stale_mark),
-            # C3: stale_mark before stale_scan (mark then scan)
-            U(up_once_tlbi_stale_mark) < U(up_once_tlbi_stale_scan),
+            M(s.tlbi_inv.rdy) < U(up_once_tlbi_stale_mark),
+            # C3: U(mark)<U(scan) REMOVED - mark collects indices, @update_ff
+            # applies stale marking. scan reads committed state, breaking the
+            # cross-component cycle: LSQParent -> mark -> scan -> DTLB -> LSQParent.
             # ADR 0024 D3 (C3): store_translated sets fsm='executed' before
             # dependents_broadcast checks it.
             U(up_once_store_translated) < U(up_once_dependents_broadcast),
@@ -1139,10 +1302,20 @@ class SQStoreCL(Component):
             # ADR 0027: waiting_data_to_executed sets fsm='executed' before
             # dependents_broadcast + store_executed check it (same cycle the
             # STD data arrives via parent.up_process).
-            U(up_once_waiting_data_to_executed) < U(up_once_dependents_broadcast),
+            U(up_once_waiting_data_to_executed)
+            < U(up_once_dependents_broadcast),
             U(up_once_waiting_data_to_executed) < U(up_once_store_executed),
             # up_process (parent sets data_valid) before waiting_data_to_executed
             U(up_process) < U(up_once_waiting_data_to_executed),
+            # PendingVarCheckPass: missing constraint
+            # rdy variant for the existing M<U constraint above.
+            M(s.store_complete.rdy) < U(up_once_store_complete_notify),
+            # NOTE: M(s.forward_query/store_execute/set_phys_addr) < U(up_process)
+            # are intentionally omitted. These CalleeIfcCL methods are called
+            # from LQCoreCL or LSQParentCL via //= wiring, so M<U propagates
+            # to U(caller_up_process) < U(SQStoreCL.up_process), which cycles
+            # with existing parent-child ordering constraints. The 1-cycle
+            # latency is intentional (registered semantics).
         )
 
         # Layer 5: @update_ff
@@ -1232,11 +1405,25 @@ class SQStoreCL(Component):
                 s.pending_forward_result_waiting_data = False  # ADR 0027
                 s.pending_forward_result_waiting_sq_idx = 0
                 s.pending_squash_entries = []  # R17: reset squash entries
+                s.pending_stale_mark_indices = (
+                    []
+                )  # C3: reset stale mark indices
             else:
-                # R15: commit pending_isStoreBlocked → state
+                # C3: Apply stale markings collected by up_once_tlbi_stale_mark.
+                # By committing here, scan reads committed state (no U(mark)<U(scan)).
+                if s.pending_stale_mark_indices:
+                    for idx in s.pending_stale_mark_indices:
+                        entry = s.state_sq[idx]
+                        entry["has_stale_translation"] = True
+                        entry["eff_addr_valid"] = False
+                        entry["completed"] = False
+                    s.pending_stale_mark_indices = []
+                # R15: commit pending_isStoreBlocked -> state
                 for tid in range(s.cfg_max_threads):
                     if s.pending_isStoreBlocked[tid] is not None:
-                        s.state_isStoreBlocked[tid] = s.pending_isStoreBlocked[tid]
+                        s.state_isStoreBlocked[tid] = s.pending_isStoreBlocked[
+                            tid
+                        ]
                         s.pending_isStoreBlocked[tid] = None
                 # Step 1: Commit next_* from previous cycle's writeback_stores
                 # (Spec §3.5 — next_* staging committed at clock edge).
@@ -1246,7 +1433,9 @@ class SQStoreCL(Component):
                     s.state_storesToWB[tid] = s.next_storesToWB[tid]
                 # C3: shift scan-enable register (2-tick delay from mark to scan)
                 for tid in range(s.cfg_max_threads):
-                    s.state_stale_scan_enable[tid] = s.state_stale_scan_stage1[tid]
+                    s.state_stale_scan_enable[tid] = s.state_stale_scan_stage1[
+                        tid
+                    ]
                     s.state_stale_scan_stage1[tid] = s.pending_stale_scan[tid]
                     s.pending_stale_scan[tid] = False
                 # ADR 0024 D3 (C3): shift executed_seen_1/2 register (2-cycle
@@ -1261,11 +1450,14 @@ class SQStoreCL(Component):
                 for idx in range(s.cfg_sq_size):
                     entry = s.state_sq[idx]
                     old_seen_1 = entry["executed_seen_1"]
-                    new_seen_1 = (entry["fsm"] == "executed")
+                    new_seen_1 = entry["fsm"] == "executed"
                     entry["executed_seen_2"] = old_seen_1
                     entry["executed_seen_1"] = new_seen_1
-                    if (new_seen_1 and old_seen_1
-                            and not entry["dependents_broadcast"]):
+                    if (
+                        new_seen_1
+                        and old_seen_1
+                        and not entry["dependents_broadcast"]
+                    ):
                         # R_FV08: explicit loop instead of any()
                         # R_FV02: use cfg_lq_size (compile-time constant bound)
                         _has_deps = False
@@ -1297,7 +1489,9 @@ class SQStoreCL(Component):
                 if s.pending_set_reservation:
                     tid = s.pending_set_reservation_tid
                     s.state_reservation_valid[tid] = True
-                    s.state_reservation_addr[tid] = s.pending_set_reservation_addr
+                    s.state_reservation_addr[tid] = (
+                        s.pending_set_reservation_addr
+                    )
                     s.pending_set_reservation = False
                 # Process commit_stores (Spec §3.5) — set canWB for entries with seqnum <= youngest
                 # Per-thread partition walk (Spec §2.1)
@@ -1306,12 +1500,18 @@ class SQStoreCL(Component):
                     youngest = s.pending_commit_stores_youngest
                     base = tid * s.cfg_sq_per_thread
                     for offset in range(s.cfg_sq_size // s.cfg_max_threads):
-                        local_idx = (s.state_store_head[tid] + offset) % s.cfg_sq_per_thread
+                        local_idx = (
+                            s.state_store_head[tid] + offset
+                        ) % s.cfg_sq_per_thread
                         if local_idx == s.state_store_tail[tid]:
                             break
                         idx = base + local_idx
                         sq_entry = s.state_sq[idx]
-                        if sq_entry["valid"] and sq_entry["seqnum"] <= youngest and not sq_entry["canWB"]:
+                        if (
+                            sq_entry["valid"]
+                            and sq_entry["seqnum"] <= youngest
+                            and not sq_entry["canWB"]
+                        ):
                             sq_entry["canWB"] = True
                             s.state_storesToWB[tid] += 1
                     s.pending_commit_stores = False
@@ -1322,7 +1522,9 @@ class SQStoreCL(Component):
                 # ordering within a component is undefined, so each block must
                 # have its own pending flag.
                 if s.pending_store_inflight_clear:
-                    s.state_storeInFlight[s.pending_store_inflight_clear_tid] = False
+                    s.state_storeInFlight[
+                        s.pending_store_inflight_clear_tid
+                    ] = False
                     s.pending_store_inflight_clear = False
                 # LSQP-2: process squash entries — parent queues indices,
                 # @update_ff invalidates + cleans up stale state.
@@ -1356,7 +1558,9 @@ class SQStoreCL(Component):
 
                 # G4: Process clear_reservation (Spec §3.7, ADR 0021 C4)
                 if s.pending_clear_reservation:
-                    s.state_reservation_valid[s.pending_clear_reservation_tid] = False
+                    s.state_reservation_valid[
+                        s.pending_clear_reservation_tid
+                    ] = False
                     s.pending_clear_reservation = False
 
                 # LSQP-2 holes strategy: advance head past any holes (valid=False)
@@ -1378,17 +1582,21 @@ class SQStoreCL(Component):
                 # test hang.  Mirrors the writeback engine pattern at line 924.
                 for tid_h in range(s.cfg_max_threads):
                     base_h = tid_h * s.cfg_sq_per_thread
-                    while (s.state_store_count[tid_h] > 0
-                           and not s.state_sq[base_h + s.state_store_head[tid_h]]["valid"]):
+                    while (
+                        s.state_store_count[tid_h] > 0
+                        and not s.state_sq[base_h + s.state_store_head[tid_h]][
+                            "valid"
+                        ]
+                    ):
                         head_idx_h = s.state_store_head[tid_h]
                         # Advance WBIt past the hole if it was pointing at it
                         if s.state_storeWBIt[tid_h] == head_idx_h:
                             s.state_storeWBIt[tid_h] = (
-                                (head_idx_h + 1) % s.cfg_sq_per_thread
-                            )
+                                head_idx_h + 1
+                            ) % s.cfg_sq_per_thread
                         s.state_store_head[tid_h] = (
-                            (head_idx_h + 1) % s.cfg_sq_per_thread
-                        )
+                            head_idx_h + 1
+                        ) % s.cfg_sq_per_thread
                     # If count reached 0 after skipping holes, reset WBIt to tail
                     if s.state_store_count[tid_h] == 0:
                         s.state_storeWBIt[tid_h] = s.state_store_tail[tid_h]
@@ -1409,7 +1617,9 @@ class SQStoreCL(Component):
                         # just advance the head.  This prevents holes from
                         # blocking batch-pop of completed entries behind them.
                         if not head_entry["valid"]:
-                            s.state_store_head[tid] = (head_idx + 1) % s.cfg_sq_per_thread
+                            s.state_store_head[tid] = (
+                                head_idx + 1
+                            ) % s.cfg_sq_per_thread
                             continue
                         if not head_entry["completed"]:
                             break
@@ -1418,18 +1628,30 @@ class SQStoreCL(Component):
                         # (head_idx is LOCAL, state_sq is GLOBAL).  See note
                         # above on the hole-skipping loop.
                         s.state_sq[base_pop + head_idx]["valid"] = False
-                        s.state_sq[base_pop + head_idx]["data_valid"] = False  # ADR 0027: reset on free
+                        s.state_sq[base_pop + head_idx][
+                            "data_valid"
+                        ] = False  # ADR 0027: reset on free
                         s.state_sq[base_pop + head_idx]["completed"] = False
-                        s.state_sq[base_pop + head_idx]["has_stale_translation"] = False
-                        s.state_sq[base_pop + head_idx]["stale_retranslate_in_flight"] = False
-                        s.state_store_head[tid] = (head_idx + 1) % s.cfg_sq_per_thread
+                        s.state_sq[base_pop + head_idx][
+                            "has_stale_translation"
+                        ] = False
+                        s.state_sq[base_pop + head_idx][
+                            "stale_retranslate_in_flight"
+                        ] = False
+                        s.state_store_head[tid] = (
+                            head_idx + 1
+                        ) % s.cfg_sq_per_thread
                         s.state_store_count[tid] -= 1
                         popped += 1
                         if s.state_store_count[tid] == 0:
                             s.state_storeWBIt[tid] = s.state_store_tail[tid]
-                    if (popped > 0
-                            or s.state_store_count[tid] == 0
-                            or not s.state_sq[base_pop + s.state_store_head[tid]]["completed"]):
+                    if (
+                        popped > 0
+                        or s.state_store_count[tid] == 0
+                        or not s.state_sq[base_pop + s.state_store_head[tid]][
+                            "completed"
+                        ]
+                    ):
                         s.pending_store_complete = False
 
         s.up_clear = up_clear

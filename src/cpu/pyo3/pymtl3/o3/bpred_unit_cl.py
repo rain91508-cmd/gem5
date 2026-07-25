@@ -117,6 +117,7 @@ def _make_hist_entry():
 
 class _DrainCompleteResp:
     """Response for drain_complete queries with .complete attribute and bool coercion."""
+
     __slots__ = ("complete",)
 
     def __init__(self, complete):
@@ -271,7 +272,9 @@ class BPredUnitCL(Component):
         s._state_perf_branches = 0
         s._state_perf_mispredicts = 0
         s._pending_perf_branches = 0  # buffered for @update_ff
-        s._next_perf_mispredicts = 0  # buffered mispredicts committed by @update_ff
+        s._next_perf_mispredicts = (
+            0  # buffered mispredicts committed by @update_ff
+        )
 
         # --- 2-cycle pipeline registers ---
         # _reg_* is only written by @update_ff (registered state).
@@ -340,7 +343,9 @@ class BPredUnitCL(Component):
             return _DrainCompleteResp(complete)
 
         s.predict_req = CalleeIfcCL(
-            method=(lambda msg: s._predict(msg)), rdy=lambda: True, Type=BPUPredictResp
+            method=(lambda msg: s._predict(msg)),
+            rdy=lambda: True,
+            Type=BPUPredictResp,
         )
         s.update_req = CalleeIfcCL(
             method=_buffer_update, rdy=_update_rdy, Type=None
@@ -445,9 +450,13 @@ class BPredUnitCL(Component):
 
                 # Reset update walk FSM state
                 s._state_update_fsm_active = [False] * s.cfg_num_threads
-                s._state_update_fsm_target = [s._cfg_INVALID] * s.cfg_num_threads
+                s._state_update_fsm_target = [
+                    s._cfg_INVALID
+                ] * s.cfg_num_threads
                 s._next_update_fsm_active = [False] * s.cfg_num_threads
-                s._next_update_fsm_target = [s._cfg_INVALID] * s.cfg_num_threads
+                s._next_update_fsm_target = [
+                    s._cfg_INVALID
+                ] * s.cfg_num_threads
 
                 # Reset performance counters
                 s._state_perf_branches = 0
@@ -473,8 +482,12 @@ class BPredUnitCL(Component):
 
                 # Commit update walk FSM next state
                 for tid in range(s.cfg_num_threads):
-                    s._state_update_fsm_active[tid] = s._next_update_fsm_active[tid]
-                    s._state_update_fsm_target[tid] = s._next_update_fsm_target[tid]
+                    s._state_update_fsm_active[tid] = (
+                        s._next_update_fsm_active[tid]
+                    )
+                    s._state_update_fsm_target[tid] = (
+                        s._next_update_fsm_target[tid]
+                    )
 
                 # Flush buffered performance counters to state
                 s._state_perf_branches += s._pending_perf_branches
@@ -504,8 +517,12 @@ class BPredUnitCL(Component):
 
             # Start from committed FSM state
             for tid in range(s.cfg_num_threads):
-                s._next_update_fsm_active[tid] = s._state_update_fsm_active[tid]
-                s._next_update_fsm_target[tid] = s._state_update_fsm_target[tid]
+                s._next_update_fsm_active[tid] = s._state_update_fsm_active[
+                    tid
+                ]
+                s._next_update_fsm_target[tid] = s._state_update_fsm_target[
+                    tid
+                ]
 
             # Process squashes first (highest priority — cancels active walks)
             for tid in range(s.cfg_num_threads):
@@ -524,8 +541,8 @@ class BPredUnitCL(Component):
                     req = s._pending_update_req[tid]
                     if req.bpu_update_valid:
                         s._next_update_fsm_target[tid] = req.bpu_update_bb_idx
-                        s._next_update_fsm_active[tid] = (
-                            not s.hist_is_empty(tid)
+                        s._next_update_fsm_active[tid] = not s.hist_is_empty(
+                            tid
                         )
                     s._pending_update_valid[tid] = False
                     s._pending_update_req[tid] = None
@@ -582,6 +599,16 @@ class BPredUnitCL(Component):
             # process them in the same cycle.
             U(up_bpu_comb) < U(s.cpred.up_process),
             U(up_bpu_comb) < U(s.ras.up_process),
+        )
+
+        # PendingVarCheckPass: missing constraint
+        # BPU's own CalleeIfcCL methods (squash_req, update_req) buffer
+        # pending_ requests that the up_bpu_comb @update_once block consumes.
+        s.add_constraints(
+            M(s.squash_req) < U(up_bpu_comb),
+            M(s.squash_req.rdy) < U(up_bpu_comb),
+            M(s.update_req) < U(up_bpu_comb),
+            M(s.update_req.rdy) < U(up_bpu_comb),
         )
         if s.ipred is not None:
             s.add_constraints(
@@ -952,7 +979,10 @@ class BPredUnitCL(Component):
         # !requiresBTBHit, and for indirects when ipred is available
         if entry["actuallyTaken"] and not s.cfg_update_btb_at_squash:
             skip_btb_update = False
-            if not s.cfg_requires_btb_hit and entry["type"] == BranchType.Return:
+            if (
+                not s.cfg_requires_btb_hit
+                and entry["type"] == BranchType.Return
+            ):
                 skip_btb_update = True
             if (
                 not s.cfg_requires_btb_hit

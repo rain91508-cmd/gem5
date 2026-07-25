@@ -2344,6 +2344,10 @@ class RenameCL(Component):
             M(s.backward_ctrl) < U(up_rename),
             M(s.rob_squash_walk) < U(up_rename),
             U(up_rename) < U(up_rename_ff),
+            # PendingVarCheckPass: missing constraint
+            M(s.decode_from.rdy) < U(up_rename),
+            M(s.backward_ctrl.rdy) < U(up_rename),
+            M(s.rob_squash_walk.rdy) < U(up_rename),
         )
 
     # ------------------------------------------------------------------
