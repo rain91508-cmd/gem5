@@ -153,9 +153,10 @@ class SQStoreCL(Component):
                     "executed_seen_1": False,
                     "executed_seen_2": False,
                     # C4: non_spec flag (Spec §1.13, §2.2). Set at insert_store
-                    # for atomics/load-acquire/store-release. Gates store_execute:
-                    # the LSQ does NOT execute the store until Commit sends
-                    # nonSpecInstReady(seqnum), which clears this flag.
+                    # for atomics/load-acquire/store-release. Gates
+                    # up_once_store_translated: the LSQ does NOT execute the
+                    # store until Commit sends nonSpecInstReady(seqnum), which
+                    # clears this flag.
                     "non_spec": False,
                     # ADR 0028: inst_list_idx removed (fu_or_lsq_done_idx eliminated;
                     # IQ entry freed at issue time, no instList release needed).
@@ -275,9 +276,6 @@ class SQStoreCL(Component):
         s.pending_forward_sq_head = 0
         s.pending_forward_tid = 0
 
-        s.pending_execute = False
-        s.pending_execute_idx = 0
-
         s.pending_set_reservation = False
         s.pending_set_reservation_addr = 0
         s.pending_set_reservation_tid = 0
@@ -289,7 +287,6 @@ class SQStoreCL(Component):
         s.pending_insert_processed = False
         s.pending_set_phys_addr_processed = False
         s.pending_forward_processed = False
-        s.pending_execute_processed = False
 
         # Pending commit values (for @update_ff)
         s.pending_insert_tail = 0
@@ -534,24 +531,15 @@ class SQStoreCL(Component):
             method=_forward_method(), rdy=lambda: True
         )
 
-        # Layer 1: store_execute CalleeIfcCL — triggered at store EXECUTE time.
-        # Triggers violation_check on LQ (CallerIfcCL) and marks the store
-        # as "executed" in the FSM.  Per Spec §3.4, violation detection happens
-        # at execute, not commit.
-        def _store_execute_method():
-            def method(idx):
-                s.pending_execute = True
-                s.pending_execute_idx = idx
-                s.pending_execute_processed = False
-
-            return method
-
-        s.store_execute = CalleeIfcCL(
-            method=_store_execute_method(), rdy=lambda: True
-        )
-
         # GAP-4D: store_writeback/commit removed — superseded by two-stage
         # commit_stores → canWB → up_once_writeback_stores pipeline (ADR 0021 C6).
+        # NOTE: An older `store_execute` CalleeIfcCL surface existed here for
+        # unit-test-driven violation-scan testing. It was DEAD CODE in
+        # integration (never wired up by LSQParentCL). Removed 2026-07-25:
+        # the real store execution path is execute_store_addr (STA) → DTLB
+        # → set_phys_addr → up_once_store_translated (violation scan +
+        # fsm='waiting_data' or 'executed') → up_once_waiting_data_to_executed
+        # → up_once_store_execute_resp (fires lsq_execute_resp).
 
         # Layer 1: set_reservation CalleeIfcCL — LR sets reservation (Spec §3.9)
         def _set_reservation_method():
@@ -873,44 +861,6 @@ class SQStoreCL(Component):
                 s.pending_forward_result_waiting_data = found_waiting_data
                 s.pending_forward_result_waiting_sq_idx = waiting_sq_idx
                 s.pending_forward_processed = True
-
-            # Process store_execute — trigger violation check + mark executed.
-            # Per Spec §3.4, violation detection happens at store EXECUTE time.
-            # CBOs are excluded from violation scan (ADR 0018).
-            # C4: if non_spec=True, do NOT transition fsm — the store waits
-            # until Commit sends nonSpecInstReady(seqnum) to clear the flag.
-            if s.pending_execute and not s.pending_execute_processed:
-                idx = s.pending_execute_idx
-                if idx < s.cfg_sq_size and s.state_sq[idx]["valid"]:
-                    entry = s.state_sq[idx]
-                    if entry["non_spec"]:
-                        # Non-speculative store: stall until non_spec is cleared.
-                        # Do NOT transition fsm; leave pending_execute for retry.
-                        pass
-                    else:
-                        # Trigger violation check on LQ (only if PA known + not CBO)
-                        if (
-                            entry["eff_addr_valid"]
-                            and not entry["cache_maintenance"]
-                        ):
-                            # G3: per-fragment violation_check for split stores
-                            if entry["split"] is not None:
-                                s.violation_check(
-                                    entry["split"]["frag0_paddr"],
-                                    entry["split"]["frag0_size"],
-                                    idx,
-                                )
-                                s.violation_check(
-                                    entry["split"]["frag1_paddr"],
-                                    entry["split"]["frag1_size"],
-                                    idx,
-                                )
-                            else:
-                                s.violation_check(
-                                    entry["phys_addr"], entry["size"], idx
-                                )
-                        entry["fsm"] = "executed"
-                s.pending_execute_processed = True
 
         s.up_process = up_process
 
@@ -1310,12 +1260,34 @@ class SQStoreCL(Component):
             # PendingVarCheckPass: missing constraint
             # rdy variant for the existing M<U constraint above.
             M(s.store_complete.rdy) < U(up_once_store_complete_notify),
-            # NOTE: M(s.forward_query/store_execute/set_phys_addr) < U(up_process)
-            # are intentionally omitted. These CalleeIfcCL methods are called
-            # from LQCoreCL or LSQParentCL via //= wiring, so M<U propagates
-            # to U(caller_up_process) < U(SQStoreCL.up_process), which cycles
-            # with existing parent-child ordering constraints. The 1-cycle
-            # latency is intentional (registered semantics).
+            # insert: called from LSQParentCL.up_process (via //= wiring).
+            # M<U propagates to U(LSQParentCL.up_process) < U(up_process).
+            # No reverse constraint U(up_process) < U(LSQParentCL.up_process)
+            # exists (only U(LQCoreCL.up_process) < U(LSQParentCL.up_process)),
+            # so NO cycle. Enforces 1-cycle registered semantics.
+            M(s.insert) < U(up_process),
+            M(s.insert.rdy) < U(up_process),
+            # set_phys_addr: same as insert — called from LSQParentCL.up_process.
+            # M<U propagates to U(LSQParentCL.up_process) < U(up_process), no cycle.
+            M(s.set_phys_addr) < U(up_process),
+            M(s.set_phys_addr.rdy) < U(up_process),
+            # NOTE: forward_query M<U is intentionally OMITTED because it
+            # creates a constraint cycle.
+            #
+            # forward_query: called from LQCoreCL.up_once_load_translated.
+            # M<U would propagate to U(LQCoreCL.up_once_load_translated)
+            # < U(up_process), which cycles via:
+            #   U(up_process) < U(up_once_store_translated)
+            #     < U(up_once_dependents_broadcast)
+            #     < U(LQCoreCL.up_once_dependents_unstall)  [via dependents_update M<U]
+            #     < U(LQCoreCL.up_once_load_translated)
+            #     < U(up_process)                            [via forward_query M<U]
+            # Also cycles with the violation_check M<U in LQCoreCL (see
+            # lq_core_cl.py NOTE). The 1-cycle latency is currently relying
+            # on PYTHONHASHSEED-determined block order — POTENTIAL
+            # NONDETERMINISM. TODO (future investigation): break the cycle by
+            # moving forward_query processing to a separate @update_once that
+            # runs after LQCoreCL.up_once_load_translated.
         )
 
         # Layer 5: @update_ff
@@ -1343,8 +1315,6 @@ class SQStoreCL(Component):
                 s.pending_forward_size = 0
                 s.pending_forward_sq_head = 0
                 s.pending_forward_tid = 0
-                s.pending_execute = False
-                s.pending_execute_idx = 0
                 s.pending_set_reservation = False
                 s.pending_set_reservation_addr = 0
                 s.pending_set_reservation_tid = 0
@@ -1394,7 +1364,6 @@ class SQStoreCL(Component):
                 s.pending_insert_processed = False
                 s.pending_set_phys_addr_processed = False
                 s.pending_forward_processed = False
-                s.pending_execute_processed = False
                 s.pending_insert_tail = 0
                 s.pending_insert_count = 0
                 s.pending_forward_result_valid = False
@@ -1482,9 +1451,6 @@ class SQStoreCL(Component):
                     s.pending_forward = False
                     s.pending_forward_processed = False
                     s.pending_forward_result_valid = False
-                if s.pending_execute_processed:
-                    s.pending_execute = False
-                    s.pending_execute_processed = False
                 # Process set_reservation (Spec §3.9) — LR sets reservation per-thread
                 if s.pending_set_reservation:
                     tid = s.pending_set_reservation_tid

@@ -708,6 +708,16 @@ class WriteBackCL(Component):
             M(s.direct_complete) < M(s.bypass_query_branch),
             M(s.direct_complete) < M(s.bypass_query_vector),
             M(s.direct_complete) < M(s.bypass_query_mem),
+            # drain_complete scans pending_completion_inserts (written by
+            # fu_complete/lsq_execute_resp/direct_complete same-cycle) to
+            # check if all in-flight completions have drained. M<M is
+            # required: the producer's completion method must append to
+            # pending_completion_inserts before drain_complete scans it,
+            # otherwise drain_complete could falsely report "drained"
+            # while there are pending inserts not yet added.
+            M(s.fu_complete) < M(s.drain_complete),
+            M(s.lsq_execute_resp) < M(s.drain_complete),
+            M(s.direct_complete) < M(s.drain_complete),
         )
 
     def _class_of_phys_reg(s, flat_index):

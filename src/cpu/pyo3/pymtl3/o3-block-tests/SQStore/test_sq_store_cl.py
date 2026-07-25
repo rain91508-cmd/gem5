@@ -167,20 +167,6 @@ class TestForwardQuery:
         assert dut.pending_forward_result_partial is True
 
 
-class TestStoreExecute:
-    def test_store_execute_marks_executed(self):
-        dut = make_sq_store()
-        dut.insert(0, seqnum=1, size=4, sq_head=0)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.set_phys_addr(idx=0, phys_addr=0x1000)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.store_execute(idx=0)
-        dut.sim_tick()
-        assert dut.state_sq[0]["fsm"] == "executed"
-
-
 class TestTwoStageWriteback:
     """GAP-4D: store_writeback/commit removed. Two-stage pipeline:
     commit_stores → canWB → up_once_writeback_stores."""
@@ -425,7 +411,6 @@ class TestInterfaces:
         dut = make_sq_store()
         assert hasattr(dut, "insert")
         assert hasattr(dut, "forward_query")
-        assert hasattr(dut, "store_execute")
         assert hasattr(dut, "commit_stores")  # GAP-4D: canonical two-stage path
         assert hasattr(dut, "set_phys_addr")
 
@@ -551,37 +536,6 @@ class TestCBOType:
         dut.sim_tick(); dut.sim_tick()
         result = dut.forward_query(tag=0, phys_addr=0x1000, size=4, sq_head=0)
         assert result[0] is False  # no hit (CBO excluded from forwarding)
-
-    def test_cbo_no_violation_scan_on_execute(self):
-        """CBO store_execute → violation_check NOT called (ADR 0018)."""
-        dut = make_sq_store()
-        dut.insert(0, seqnum=1, size=4, sq_head=0,
-                   cache_maintenance=True, cbo_type=2)
-        dut.sim_tick(); dut.sim_tick()
-        dut.set_phys_addr(idx=0, phys_addr=0x1000)
-        dut.sim_tick(); dut.sim_tick()
-        viol_calls = []
-        def capture_viol(phys_addr, size, idx):
-            viol_calls.append((phys_addr, size, idx))
-        dut.violation_check.method = capture_viol
-        dut.store_execute(idx=0)
-        dut.sim_tick(); dut.sim_tick()
-        assert len(viol_calls) == 0  # CBOs don't trigger violation scan
-
-    def test_normal_store_triggers_violation_scan_on_execute(self):
-        """Normal store store_execute → violation_check IS called (control)."""
-        dut = make_sq_store()
-        dut.insert(0, seqnum=1, size=4, sq_head=0)
-        dut.sim_tick(); dut.sim_tick()
-        dut.set_phys_addr(idx=0, phys_addr=0x1000)
-        dut.sim_tick(); dut.sim_tick()
-        viol_calls = []
-        def capture_viol(phys_addr, size, idx):
-            viol_calls.append((phys_addr, size, idx))
-        dut.violation_check.method = capture_viol
-        dut.store_execute(idx=0)
-        dut.sim_tick(); dut.sim_tick()
-        assert len(viol_calls) == 1  # normal stores DO trigger violation scan
 
     def test_cbo_no_violation_scan_on_translated(self):
         """CBO up_once_store_translated → violation_check NOT called (ADR 0018)."""
@@ -1091,23 +1045,25 @@ class TestPerFragmentViolationCheck:
     """
 
     def test_split_store_triggers_violation_check_twice(self):
-        """store_execute on a split store calls violation_check twice: once
-        for (frag0_pa, frag0_size) and once for (frag1_pa, frag1_size)."""
+        """up_once_store_translated on a split store calls violation_check
+        twice: once for (frag0_pa, frag0_size) and once for
+        (frag1_pa, frag1_size)."""
         dut = make_sq_store()
         vio_calls = []
         dut.violation_check.method = lambda *a, **k: vio_calls.append(a)
         dut.insert(0, seqnum=1, size=8, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
-        dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
-        dut.sim_tick(); dut.sim_tick()
-        # Mark as split store
+        # Mark as split store BEFORE set_phys_addr triggers
+        # up_once_store_translated (which fires same tick as up_process
+        # processes set_phys_addr, per U(up_process) < U(up_once_*))
         dut.state_sq[0]["split"] = {
             "frag0_paddr": 0x0FFC, "frag0_size": 4,
             "frag1_paddr": 0x2000, "frag1_size": 4,
         }
         vio_calls.clear()
-        dut.store_execute(idx=0)
-        dut.sim_tick()
+        dut.set_phys_addr(idx=0, phys_addr=0x0FFC)
+        dut.sim_tick()  # up_process: fsm->translated; up_once_store_translated fires
+        dut.sim_tick()  # extra tick for safety (continuation propagation)
         assert len(vio_calls) == 2, (
             f"split store must call violation_check twice, got {len(vio_calls)}"
         )
@@ -1670,8 +1626,9 @@ class TestDependentsBroadcast:
 
 
 class TestNonSpecFlag:
-    """C4: non_spec flag on SQ entry gates store_execute for atomics/
-    load-acquire/store-release until Commit signals nonSpecInstReady."""
+    """C4: non_spec flag on SQ entry gates up_once_store_translated for
+    atomics/load-acquire/store-release until Commit signals
+    nonSpecInstReady."""
 
     def test_sq_entry_has_non_spec_field(self):
         dut = make_sq_store()
@@ -1692,47 +1649,45 @@ class TestNonSpecFlag:
         dut.sim_tick()
         assert dut.state_sq[0]["non_spec"] is False
 
-    def test_store_execute_skipped_when_non_spec(self):
-        """store_execute does NOT transition fsm when non_spec=True."""
+    def test_up_once_store_translated_skipped_when_non_spec(self):
+        """up_once_store_translated does NOT transition fsm when
+        non_spec=True (entry stays in 'translated')."""
         dut = make_sq_store()
         dut.insert(0, seqnum=1, size=4, sq_head=0, non_spec=True)
         dut.sim_tick()
         dut.sim_tick()
+        dut.state_sq[0]["data_valid"] = True  # so fsm could go to 'executed'
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
-        dut.sim_tick()
-        dut.sim_tick()
-        # fsm is now 'translated'; store_execute should NOT advance it
-        assert dut.state_sq[0]["fsm"] == "translated"
-        dut.store_execute(idx=0)
-        dut.sim_tick()
+        dut.sim_tick()  # fsm -> translated
+        dut.sim_tick()  # up_once_store_translated fires but skips (non_spec)
         assert dut.state_sq[0]["fsm"] == "translated"
 
-    def test_store_execute_proceeds_when_non_spec_cleared(self):
-        """After clearing non_spec, store_execute proceeds to 'executed'."""
+    def test_up_once_store_translated_proceeds_when_non_spec_cleared(self):
+        """After clearing non_spec, up_once_store_translated proceeds to
+        'executed' (with data_valid=True)."""
         dut = make_sq_store()
         dut.insert(0, seqnum=1, size=4, sq_head=0, non_spec=True)
         dut.sim_tick()
         dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
-        dut.sim_tick()
-        dut.sim_tick()
-        # Clear non_spec (as nonSpecInstReady would)
+        dut.sim_tick()  # fsm -> translated
+        # Clear non_spec (as nonSpecInstReady would) + set data_valid
         dut.state_sq[0]["non_spec"] = False
-        dut.store_execute(idx=0)
-        dut.sim_tick()
+        dut.state_sq[0]["data_valid"] = True
+        dut.sim_tick()  # up_once_store_translated fires -> 'executed'
         assert dut.state_sq[0]["fsm"] == "executed"
 
-    def test_store_execute_proceeds_when_non_spec_false(self):
-        """Control: store_execute proceeds normally when non_spec=False."""
+    def test_up_once_store_translated_proceeds_when_non_spec_false(self):
+        """Control: up_once_store_translated proceeds normally when
+        non_spec=False (with data_valid=True)."""
         dut = make_sq_store()
         dut.insert(0, seqnum=1, size=4, sq_head=0, non_spec=False)
         dut.sim_tick()
         dut.sim_tick()
+        dut.state_sq[0]["data_valid"] = True
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
-        dut.sim_tick()
-        dut.sim_tick()
-        dut.store_execute(idx=0)
-        dut.sim_tick()
+        dut.sim_tick()  # fsm -> translated
+        dut.sim_tick()  # up_once_store_translated fires -> 'executed'
         assert dut.state_sq[0]["fsm"] == "executed"
 
 

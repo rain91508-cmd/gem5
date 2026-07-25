@@ -1012,8 +1012,8 @@ class LSQParentCL(Component):
 
             # C4: Process nonSpecInstReady — CAM search SQ for the entry
             # matching pending_non_spec_ready_seqnum and clear non_spec
-            # (Spec §1.3, §1.13).  Runs early so a same-cycle store_execute
-            # (if any) sees the cleared flag.
+            # (Spec §1.3, §1.13).  Runs early so a same-cycle
+            # up_once_store_translated (if any) sees the cleared flag.
             if s.pending_non_spec_ready:
                 target_seq = s.pending_non_spec_ready_seqnum
                 for sq_idx in range(s.cfg_sq_size):
@@ -1841,6 +1841,18 @@ class LSQParentCL(Component):
             U(s.sq_store.up_once_waiting_data_to_executed)
             < U(up_once_store_execute_resp),
             # ADR 0028: C5 fu_or_lsq_done scan removed (IQ entry freed at issue).
+            # PendingVarCheckPass: M<M ordering between execute_store_addr
+            # and execute_store_data. Both write to per-port
+            # pending_exec_store_slots (searching for the first None slot
+            # and filling it). Both rdys read the same list (any None check).
+            # Without M<M, both rdys could see the same free slots and both
+            # methods could target the same slot, causing a collision
+            # (second write overwrites first). M(STA)<M(STD) serializes them:
+            # STA fills a slot first, then STD's rdy sees one fewer free slot
+            # and fills a different slot. One direction suffices — the reverse
+            # is automatically resolved by the total order this creates.
+            M(s.execute_store_addr) < M(s.execute_store_data),
+            M(s.execute_store_addr.rdy) < M(s.execute_store_data),
         )
 
         # --- Layer 5: @update_ff ---

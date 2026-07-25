@@ -1628,16 +1628,41 @@ class LQCoreCL(Component):
             M(s.force_ack_squashed_speculation) < U(up_once_force_ack_clear),
             M(s.force_ack_squashed_speculation.rdy)
             < U(up_once_force_ack_clear),
-            # NOTE: M(s.violation_check) < U(up_process) and
-            # M(s.snoop_inv) < U(up_process) are intentionally omitted.
-            # violation_check is called from SQStoreCL via //= wiring, so
-            # M<U propagates to U(SQStoreCL.up_process) < U(LQCoreCL.up_process),
-            # which cycles with the existing parent-child ordering
-            # (LQCoreCL.up_process runs before LSQParentCL.up_process which
-            # calls SQStoreCL methods). The 1-cycle latency is intentional
-            # (registered semantics): violation_check writes in cycle N,
-            # up_process reads it in cycle N+1.
-            # snoop_inv is similar — called from LSQParentCL, same cycle issue.
+            # snoop_inv: called from LSQParentCL.snoop_inv CalleeIfcCL method
+            # (a top-level CalleeIfcCL, NOT an update block). M<U therefore
+            # does NOT propagate to any U<U constraint — no cycle possible.
+            M(s.snoop_inv) < U(up_process),
+            M(s.snoop_inv.rdy) < U(up_process),
+            # NOTE: M(s.insert), M(s.set_phys_addr), and M(s.violation_check)
+            # < U(up_process) are intentionally OMITTED because they create
+            # constraint cycles.
+            #
+            # insert/set_phys_addr: called from LSQParentCL.up_process.
+            # M<U propagates to U(LSQParentCL.up_process) < U(LQCoreCL.up_process),
+            # which cycles with the existing parent-child ordering constraint
+            # U(LQCoreCL.up_process) < U(LSQParentCL.up_process) in
+            # lsq_parent_cl.py:1835. The 1-cycle latency is intentional
+            # (registered semantics): parent writes pending_* in cycle N,
+            # LQCoreCL.up_process reads it in cycle N+1.
+            #
+            # violation_check: called from SQStoreCL.up_once_store_translated
+            # and SQStoreCL.up_once_waiting_data_to_executed. M<U propagates
+            # to U(SQStoreCL.up_once_*) < U(LQCoreCL.up_process), which cycles
+            # via:
+            #   U(LQCoreCL.up_process) < U(LSQParentCL.up_process)
+            #     < U(SQStoreCL.up_process)            [via insert/set_phys_addr M<U]
+            #     < U(SQStoreCL.up_once_waiting_data_to_executed)
+            #     < U(LQCoreCL.up_process)              [via violation_check M<U]
+            # Also cycles via the forward_query/dependents_broadcast chain
+            # (see sq_store_cl.py NOTE on forward_query).
+            #
+            # The 1-cycle latency for all three is currently relying on
+            # PYTHONHASHSEED-determined block order — POTENTIAL
+            # NONDETERMINISM. TODO (future investigation): break the cycle by
+            # either (a) splitting LQCoreCL.up_process so insert/set_phys_addr/
+            # violation processing moves to a separate @update_once that runs
+            # after the callers, or (b) move processing to @update_once blocks
+            # with explicit U<U constraints.
         )
 
         # Layer 5: @update_ff
