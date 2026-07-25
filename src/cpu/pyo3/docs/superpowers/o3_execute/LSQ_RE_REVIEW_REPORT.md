@@ -1,8 +1,8 @@
 # LSQ Re-Review Report — Gap Resolution Verification
 
-**Date:** 2026-07-07 (Second Review)  
-**Prior Review:** [LSQ_GAP_REPORT.md](LSQ_GAP_REPORT.md) (2026-07-07, 17 gaps identified)  
-**New ADR:** [ADR 0024](adr/0024-lsq-gap-report-resolution-decisions.md) (2026-07-07, 4 decisions)  
+**Date:** 2026-07-07 (Second Review)
+**Prior Review:** [LSQ_GAP_REPORT.md](LSQ_GAP_REPORT.md) (2026-07-07, 17 gaps identified)
+**New ADR:** [ADR 0024](adr/0024-lsq-gap-report-resolution-decisions.md) (2026-07-07, 4 decisions)
 **Implementation reviewed:** `lsq_parent_cl.py` (1371 lines), `sq_store_cl.py` (1261 lines), `lq_core_cl.py` (1105 lines), `store_set_cl.py` (355 lines), `dtlb_probe_cl.py` (228 lines)
 
 ---

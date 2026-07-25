@@ -341,5 +341,3 @@ fault_type: int = 0   # FaultType enum value
 
 - [ ] Add `tests/test_compute_purity.py` that iterates all Instruction subclasses, calls `compute()` with minimal operands, and asserts no `xc.*` access (using a sentinel ExecContext that raises on any method call).
 - [ ] Add golden-vector test: capture `(operands, result)` pairs from functional `execute_phased()` and replay against `compute()`.
-
-

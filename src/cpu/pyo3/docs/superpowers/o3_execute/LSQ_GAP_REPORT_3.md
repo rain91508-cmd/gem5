@@ -1,10 +1,10 @@
 # LSQ — 3rd Independent Gap Analysis Report
 
-**Date:** 2026-07-08 (updated 2026-07-08 07:20)  
-**Review scope:** Exhaustive cross-reference of ALL block specs against current CL implementation  
-**Prior Reports:** [LSQ_GAP_REPORT.md](LSQ_GAP_REPORT.md) (17 gaps), [LSQ_RE_REVIEW_REPORT.md](LSQ_RE_REVIEW_REPORT.md) (2 new gaps, all prior resolved)  
-**Implementation reviewed:** `lsq_parent_cl.py`, `sq_store_cl.py`, `lq_core_cl.py`, `dtlb_probe_cl.py`, `store_set_cl.py`  
-**Spec corpus:** LSQ_Block_Spec.md, 5 sub-block specs  
+**Date:** 2026-07-08 (updated 2026-07-08 07:20)
+**Review scope:** Exhaustive cross-reference of ALL block specs against current CL implementation
+**Prior Reports:** [LSQ_GAP_REPORT.md](LSQ_GAP_REPORT.md) (17 gaps), [LSQ_RE_REVIEW_REPORT.md](LSQ_RE_REVIEW_REPORT.md) (2 new gaps, all prior resolved)
+**Implementation reviewed:** `lsq_parent_cl.py`, `sq_store_cl.py`, `lq_core_cl.py`, `dtlb_probe_cl.py`, `store_set_cl.py`
+**Spec corpus:** LSQ_Block_Spec.md, 5 sub-block specs
 **ADR decisions:** 0020, 0021, 0022, 0024
 
 ---

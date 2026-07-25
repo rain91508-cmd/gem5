@@ -182,7 +182,7 @@ The following blocks were read in full and found to be spec-compliant with no ma
 
 ~~`read_operand_mem_cl.py` declares `lsq_execute_req` CallerIfcCL (L21), but `IEWCL` never wires this port to `LSQParentCL.execute_req` (or equivalent).~~
 
-**Resolution (IEW-1 + IEW-2):** 
+**Resolution (IEW-1 + IEW-2):**
 - IEW-1: STD ops route to LSQ via G5 plain callable (`cfg_lsq_execute_store_data`).
 - IEW-2: `ic_squash` fanned to WriteBack via `s.write_back.ic_squash(tid, seqnum)` in `up_control`.
 

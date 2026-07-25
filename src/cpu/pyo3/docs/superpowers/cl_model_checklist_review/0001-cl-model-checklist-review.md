@@ -1,7 +1,7 @@
 # CL Model Checklist Review Report
 
-**Date:** 2026-06-17  
-**Reviewer:** PyMTL3 Modeling Skill (Automated)  
+**Date:** 2026-06-17
+**Reviewer:** PyMTL3 Modeling Skill (Automated)
 **Scope:** All cycle-level (CL) models in `/home/cp/gem5/src/cpu/pyo3/pymtl3/o3/`
 
 ---
@@ -148,7 +148,7 @@ The checklist requires O(1) operations on common-case paths. O(N) operations are
 
 **Impact:** O(N) operations on common-case paths will create timing bottlenecks in RTL. Hardware must complete operations within a single clock cycle, so O(N) becomes O(1) only if N is small and operations are parallelized.
 
-**Remediation:** 
+**Remediation:**
 - Add explicit justification comments for acceptable O(N) operations: `# Parallel scan: OK for small N (N <= 4)`
 - For unacceptable O(N) operations, restructure to use fixed-size hardware structures with O(1) access (e.g., direct-indexed arrays, hash tables with bounded collision chains)
 
@@ -239,7 +239,7 @@ entry = CheckpointEntry()
 
 **Impact:** Modulo by non-power-of-2 requires hardware divider, which is expensive in area and timing.
 
-**Remediation:** 
+**Remediation:**
 - Add validation in `construct()`: `assert (depth & (depth - 1)) == 0, "depth must be power of 2"`
 - Or use comparator-based wrap: `if idx == N-1: idx = 0 else: idx += 1`
 
@@ -851,6 +851,6 @@ A follow-up review should be scheduled after the immediate actions are completed
 
 ---
 
-**Report Generated:** 2026-06-17  
-**Review Tool:** PyMTL3 Modeling Skill (Automated)  
+**Report Generated:** 2026-06-17
+**Review Tool:** PyMTL3 Modeling Skill (Automated)
 **Checklist Version:** CL_MODELING_CHECKLIST.md (as of 2026-06-17)

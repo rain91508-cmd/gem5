@@ -181,7 +181,7 @@ Where:
    ```python
    # Before:
    wbinfo.dest_phys_reg[d] = inst.get_dest_phys_reg(d)
-   
+
    # After:
    wbinfo.dest_phys_reg[d] = entry["phys_dest_regs"][d].flat_index
    ```
@@ -190,7 +190,7 @@ Where:
    ```python
    # Before:
    operands_data[src_idx] = 0
-   
+
    # After:
    phys_reg = entry["phys_src_regs"][src_idx]
    operands_data[src_idx] = s.rf_read(phys_reg)  # actual PhysRegFile read
@@ -335,12 +335,12 @@ result = req.inst.compute(operands)  # let exceptions propagate
 Accepted (grilling session 2026-07-08)
 
 ## Context
-The pyisa Instruction class exposes only architectural register indices 
-(`get_src_reg_idx(i)`). The physical mapping is created by Rename and 
-stored in the IQ's internal DynInstIQExec. ReadOperand needs physical 
+The pyisa Instruction class exposes only architectural register indices
+(`get_src_reg_idx(i)`). The physical mapping is created by Rename and
+stored in the IQ's internal DynInstIQExec. ReadOperand needs physical
 register IDs to call PhysRegFile.read_reg() for source operand values.
 
-Currently, ReadOperand uses placeholder zeros for all operands and a 
+Currently, ReadOperand uses placeholder zeros for all operands and a
 mock-only `inst.get_dest_phys_reg(d)` pattern for destinations.
 
 ## Decision

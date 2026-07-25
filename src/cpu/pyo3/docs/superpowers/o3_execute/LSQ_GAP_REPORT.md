@@ -1,8 +1,8 @@
 # LSQ Full Implementation Gap Analysis
 
-**Date:** 2026-07-07  
-**Review scope:** Cross-reference of all block specs, sub-block specs, and ADRs against current CL implementation  
-**Spec corpus:** `LSQ_Block_Spec.md`, `LSQParentCL_SubBlock_Spec.md`, `SQStoreCL_SubBlock_Spec.md`, `LQCoreCL_SubBlock_Spec.md`, `DTLBProbeCL_SubBlock_Spec.md`, `StoreSetCL_SubBlock_Spec.md`, ADR 0020, ADR 0021, ADR 0022  
+**Date:** 2026-07-07
+**Review scope:** Cross-reference of all block specs, sub-block specs, and ADRs against current CL implementation
+**Spec corpus:** `LSQ_Block_Spec.md`, `LSQParentCL_SubBlock_Spec.md`, `SQStoreCL_SubBlock_Spec.md`, `LQCoreCL_SubBlock_Spec.md`, `DTLBProbeCL_SubBlock_Spec.md`, `StoreSetCL_SubBlock_Spec.md`, ADR 0020, ADR 0021, ADR 0022
 **Implementation reviewed:** `lsq_parent_cl.py`, `sq_store_cl.py`, `lq_core_cl.py`, `dtlb_probe_cl.py`
 
 ---

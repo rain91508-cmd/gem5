@@ -475,7 +475,7 @@ def test_duplicate_index_assertion(make_phys_reg_file):
         dut.sim_tick()
 ```
 
-- [ ] **Step 2:** Run — FAIL (no assertion). 
+- [ ] **Step 2:** Run — FAIL (no assertion).
 - [ ] **Step 3 (GREEN):** Confirm assertion in `up_commit` (already added in Task 1.4). Run — PASS.
 
 ### Task 1.8: Test per-class isolation
