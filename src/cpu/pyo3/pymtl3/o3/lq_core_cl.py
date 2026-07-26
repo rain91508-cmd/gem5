@@ -131,6 +131,16 @@ class LQCoreCL(Component):
                     # store_complete_notify(stalling_store_seq).
                     "stalled": False,
                     "stalling_store_seq": 0,
+                    # C10 (Cycle C fix): SQ index of a waiting_data store
+                    # discovered by forward_query at execute time. Set by
+                    # up_once_load_translated when forward_query returns
+                    # found_waiting_data=True. Checked by
+                    # up_once_dependents_unstall against the broadcast sq_idx
+                    # to un-stall dynamically-dependent loads. Replaces the
+                    # previous in-place mutation of state_sq[idx].dependents
+                    # by forward_query (which was an R15 violation and created
+                    # constraint Cycle C).
+                    "waiting_sq_idx": -1,
                     # C3: TLBI stale re-translation (Spec §3.8, §3.9,
                     # LQCoreCL_SubBlock_Spec.md §1.10-§1.12, §3.8, §3.9).
                     # has_stale_translation is set by tlbi_inv @update_ff on
@@ -361,6 +371,17 @@ class LQCoreCL(Component):
         s.pending_violation_processed = False
         s.pending_dcache_resp_processed = False
 
+        # A1+B1 fix: pending force_complete — CalleeIfcCL force_complete
+        # (called by parent.up_process in squashed/predicated LDA fast paths)
+        # writes this pending flag; up_process processes it AFTER the insert
+        # (which sets completed=False). Without this, the parent's direct
+        # write to state_lq[idx]["completed"]=True would be overwritten by
+        # the insert (parent.up_process runs before lq.up_process due to
+        # M(insert) < U(up_process) → U(parent.up_process) < U(up_process)).
+        s.pending_force_complete = False
+        s.pending_force_complete_idx = 0
+        s.pending_force_complete_processed = False
+
         # Pending commit values (for @update_ff)
         s.pending_insert_tail = 0
         s.pending_insert_count = 0
@@ -371,13 +392,13 @@ class LQCoreCL(Component):
 
         # C3: pending TLBI invalidation (Spec §1.10, §3.8) - per-thread.
         # Buffered by tlbi_inv CalleeIfcCL; consumed by up_once_tlbi_stale_mark
-        # which collects indices into pending_stale_mark_indices.
-        # @update_ff applies the stale marking so scan reads committed state
-        # (no U(mark)<U(scan) needed, breaking the cross-component cycle).
+        # which applies stale markings DIRECTLY in @update_once (no longer
+        # deferred to @update_ff). U(scan) < U(mark) constraint prevents
+        # the cross-component cycle through DTLB→parent.
         s.pending_tlbi_inv = [False] * s.cfg_max_threads
-        s.pending_stale_mark_indices = (
-            []
-        )  # collected by mark, applied by @update_ff
+        # pending_stale_mark_indices is no longer used (mark applies directly).
+        # Kept for reset compatibility; safe to remove in a future cleanup.
+        s.pending_stale_mark_indices = []
 
         # CallerIfcCL outputs
         s.forward_query = (
@@ -690,6 +711,27 @@ class LQCoreCL(Component):
             rdy=lambda: True,
         )
 
+        # A1+B1 fix: force_complete(lq_idx) — called by parent.up_process in
+        # the squashed/predicated LDA fast paths to mark the LQ entry
+        # completed=True. Writes a pending flag that up_process processes
+        # AFTER the insert (which sets completed=False). This is needed
+        # because parent.up_process runs BEFORE lq.up_process (due to
+        # M(insert) < U(up_process) propagation), so the parent's direct
+        # write to state_lq[idx]["completed"]=True would be overwritten by
+        # the insert's completed=False reset.
+        def _force_complete_method():
+            def method(lq_idx):
+                s.pending_force_complete = True
+                s.pending_force_complete_idx = lq_idx
+                s.pending_force_complete_processed = False
+
+            return method
+
+        s.force_complete = CalleeIfcCL(
+            method=_force_complete_method(),
+            rdy=lambda: True,
+        )
+
         # C3: has_stale(tid) — combinational read for sync barrier polling
         # (Spec §1.12).  Parent polls both lq_core.has_stale(tid) and
         # sq_store.has_stale(tid); asserts tlbi_sync_comp(tid) when both
@@ -757,6 +799,7 @@ class LQCoreCL(Component):
                 # commit_loads frees it; clear any stale stall from prior load)
                 entry["stalled"] = False
                 entry["stalling_store_seq"] = 0
+                entry["waiting_sq_idx"] = -1  # C10: clear dynamic dep
                 # ADR 0024 D3 (C3): reset pending_producers on insert (entry
                 # reuse safety — a freed slot may carry a stale counter from a
                 # prior load). The parent sets pending_producers AFTER insert
@@ -773,6 +816,20 @@ class LQCoreCL(Component):
                 s.pending_insert_count = s.state_lq_count[tid] + 1
                 s.pending_insert_processed = True
 
+            # A1+B1 fix: Process force_complete — set completed=True on the
+            # entry AFTER insert (which sets completed=False). The parent
+            # calls force_complete(lq_idx) in the squashed/predicated LDA
+            # fast paths. Must run AFTER insert processing so the entry
+            # exists and isn't overwritten.
+            if (
+                s.pending_force_complete
+                and not s.pending_force_complete_processed
+            ):
+                idx = s.pending_force_complete_idx
+                if idx < s.cfg_lq_size and s.state_lq[idx]["valid"]:
+                    s.state_lq[idx]["completed"] = True
+                s.pending_force_complete_processed = True
+
             # Process set_phys_addr — DTLB translation completed
             if (
                 s.pending_set_phys_addr
@@ -786,70 +843,6 @@ class LQCoreCL(Component):
                     if entry["fsm"] == "idle":
                         entry["fsm"] = "translated"
                 s.pending_set_phys_addr_processed = True
-
-            # Process violation_check — scan LQ for address overlap (PA-based)
-            # Sticky+ack: drop if violation already valid (oldest-store-wins, Spec §3.7)
-            # Per-thread partition scan + per-thread sticky state (Spec §2.1, §3.7)
-            if s.pending_violation and not s.pending_violation_processed:
-                vtid = s.pending_violation_tid
-                if not s.state_violation_valid[vtid]:
-                    shift = s.cfg_LSQDepCheckShift  # GAP-R3-6
-                    ss = s.pending_violation_store_pa >> shift
-                    se2 = (
-                        s.pending_violation_store_pa
-                        + s.pending_violation_store_size
-                        - 1
-                    ) >> shift
-                    violation_found = False
-                    violator_seqnum = 0
-                    violator_pc = 0
-
-                    base = vtid * s.cfg_lq_per_thread
-                    local_tail = s.state_lq_tail[vtid]
-                    local_lq_head = s.pending_violation_lq_head - base
-                    for offset in range(s.cfg_lq_size // s.cfg_max_threads):
-                        local_idx = (
-                            local_lq_head + offset
-                        ) % s.cfg_lq_per_thread
-                        if local_idx == local_tail:
-                            break
-                        idx = base + local_idx
-                        entry = s.state_lq[idx]
-                        if not entry["valid"] or not entry["eff_addr_valid"]:
-                            continue
-                        if entry["completed"]:
-                            continue
-                        ls = entry["phys_addr"] >> shift  # GAP-R3-6
-                        le2 = (entry["phys_addr"] + entry["size"] - 1) >> shift
-                        if ls <= se2 and ss <= le2:
-                            violation_found = True
-                            violator_seqnum = entry["seqnum"]
-                            violator_pc = entry["pc"]
-                            break
-
-                    s.pending_violation_detected = violation_found
-                    s.pending_violation_seqnum = violator_seqnum
-                    if violation_found:
-                        # Stage sticky state for @update_ff commit (per-thread)
-                        s.pending_violation_commit = True
-                        s.pending_violation_commit_tid = vtid
-                        s.pending_violation_commit_store_seq = (
-                            s.pending_violation_store_seq
-                        )
-                        s.pending_violation_commit_store_pc = (
-                            s.pending_violation_store_pc
-                        )
-                        s.pending_violation_commit_load_seq = violator_seqnum
-                        s.pending_violation_commit_load_pc = violator_pc
-                        s.violation_signal(
-                            s.pending_violation_store_seq,
-                            s.pending_violation_store_pc,
-                            violator_seqnum,
-                            violator_pc,
-                        )
-                else:
-                    s.pending_violation_detected = False
-                s.pending_violation_processed = True
 
             # Drain next entry from FIFO into pending slot
             # R15: buffer head/count changes to pending_next, commit in @update_ff
@@ -1184,6 +1177,96 @@ class LQCoreCL(Component):
 
         s.up_process = up_process
 
+        # A1+B1 (Cycle A/B fix): up_once_violation_process — extracted from
+        # up_process to break the constraint cycle between LQCoreCL and
+        # LSQParentCL.
+        #
+        # Data flow: SQStoreCL.up_once_store_translated calls
+        # violation_check CalleeIfcCL (writes pending_violation*) → this block
+        # reads pending_violation*, scans LQ for address overlap, and writes
+        # pending_violation_detected / pending_violation_commit* → parent's
+        # up_process reads pending_violation_detected.
+        #
+        # Constraints (data-flow-accurate, no parent-child ordering):
+        #   M(violation_check) < U(up_once_violation_process)
+        #     → propagates to U(SQStoreCL.up_once_store_translated)
+        #       < U(up_once_violation_process)
+        #   U(up_once_violation_process) < U(LSQParentCL.up_process)
+        #     (added in lsq_parent_cl.py — parent reads pending_violation_detected)
+        #
+        # This breaks the cycle:
+        #   U(parent.up_process) < U(up_process)           [insert M<U]
+        #   U(up_once_violation_process) < U(parent.up_process)  [violation flow]
+        # No cycle because up_process and up_once_violation_process are
+        # different @update_once blocks with no data flow between them.
+        @update_once
+        def up_once_violation_process():
+            # Process violation_check — scan LQ for address overlap (PA-based)
+            # Sticky+ack: drop if violation already valid (oldest-store-wins, Spec §3.7)
+            # Per-thread partition scan + per-thread sticky state (Spec §2.1, §3.7)
+            if s.pending_violation and not s.pending_violation_processed:
+                vtid = s.pending_violation_tid
+                if not s.state_violation_valid[vtid]:
+                    shift = s.cfg_LSQDepCheckShift  # GAP-R3-6
+                    ss = s.pending_violation_store_pa >> shift
+                    se2 = (
+                        s.pending_violation_store_pa
+                        + s.pending_violation_store_size
+                        - 1
+                    ) >> shift
+                    violation_found = False
+                    violator_seqnum = 0
+                    violator_pc = 0
+
+                    base = vtid * s.cfg_lq_per_thread
+                    local_tail = s.state_lq_tail[vtid]
+                    local_lq_head = s.pending_violation_lq_head - base
+                    for offset in range(s.cfg_lq_size // s.cfg_max_threads):
+                        local_idx = (
+                            local_lq_head + offset
+                        ) % s.cfg_lq_per_thread
+                        if local_idx == local_tail:
+                            break
+                        idx = base + local_idx
+                        entry = s.state_lq[idx]
+                        if not entry["valid"] or not entry["eff_addr_valid"]:
+                            continue
+                        if entry["completed"]:
+                            continue
+                        ls = entry["phys_addr"] >> shift  # GAP-R3-6
+                        le2 = (entry["phys_addr"] + entry["size"] - 1) >> shift
+                        if ls <= se2 and ss <= le2:
+                            violation_found = True
+                            violator_seqnum = entry["seqnum"]
+                            violator_pc = entry["pc"]
+                            break
+
+                    s.pending_violation_detected = violation_found
+                    s.pending_violation_seqnum = violator_seqnum
+                    if violation_found:
+                        # Stage sticky state for @update_ff commit (per-thread)
+                        s.pending_violation_commit = True
+                        s.pending_violation_commit_tid = vtid
+                        s.pending_violation_commit_store_seq = (
+                            s.pending_violation_store_seq
+                        )
+                        s.pending_violation_commit_store_pc = (
+                            s.pending_violation_store_pc
+                        )
+                        s.pending_violation_commit_load_seq = violator_seqnum
+                        s.pending_violation_commit_load_pc = violator_pc
+                        s.violation_signal(
+                            s.pending_violation_store_seq,
+                            s.pending_violation_store_pc,
+                            violator_seqnum,
+                            violator_pc,
+                        )
+                else:
+                    s.pending_violation_detected = False
+                s.pending_violation_processed = True
+
+        s.up_once_violation_process = up_once_violation_process
+
         # Layer 2-4: @update_once — un-stall partial-forward (Spec §3.6, C1)
         # When store_complete_notify(seqnum) fires (a store completed its
         # D-Cache writeback), scan LQ for stalled loads waiting on that
@@ -1220,15 +1303,32 @@ class LQCoreCL(Component):
         # Runs BEFORE up_once_load_translated (constraint below) so un-stalled
         # entries are picked up immediately.  Guard on pending_producers > 0
         # prevents negative underflow on spurious broadcasts.
+        # C10: Also check waiting_sq_idx for dynamically-discovered
+        # dependencies (from forward_query at execute time). These are NOT
+        # in the dependents bit vector (which is only set at dispatch by
+        # StoreSet prediction). The waiting_sq_idx field is set by
+        # up_once_load_translated when forward_query returns
+        # found_waiting_data=True.
         @update_once
         def up_once_dependents_unstall():
             if s.pending_dependents_update:
                 bv = s.pending_dependents_update_dependents
+                sq_idx = s.pending_dependents_update_sq_idx
                 if bv is not None:
                     for lq_idx in range(s.cfg_lq_size):
-                        if lq_idx >= len(bv) or not bv[lq_idx]:
-                            continue
+                        # C10: match if either the static bit vector has
+                        # this LQ bit set OR the LQ entry's waiting_sq_idx
+                        # matches the broadcast sq_idx (dynamic discovery).
+                        static_match = (
+                            lq_idx < len(bv) and bv[lq_idx]
+                        )
                         entry = s.state_lq[lq_idx]
+                        dynamic_match = (
+                            entry.get("waiting_sq_idx", -1) == sq_idx
+                            and entry.get("stalled", False)
+                        )
+                        if not static_match and not dynamic_match:
+                            continue
                         if not entry["valid"]:
                             continue
                         if entry["pending_producers"] > 0:
@@ -1238,6 +1338,7 @@ class LQCoreCL(Component):
                             ):
                                 entry["stalled"] = False
                                 entry["stalling_store_seq"] = 0
+                                entry["waiting_sq_idx"] = -1  # C10: clear
                                 entry["eff_addr_valid"] = True
                                 entry["fsm"] = (
                                     "translated"  # re-trigger Stage B/C
@@ -1255,6 +1356,22 @@ class LQCoreCL(Component):
         # has_stale_translation=1, clears eff_addr_valid (force re-translation)
         # and completed (force re-execution).  Full flush only — no
         # addr-range filtering.
+        #
+        # Fix: apply markings DIRECTLY in @update_once (not deferred to
+        # @update_ff via pending_stale_mark_indices). @update_ff writes are
+        # not visible until the NEXT tick (registered semantics), causing a
+        # 1-cycle delay where has_stale_translation wasn't set until tick N+1.
+        # Direct @update_once writes are visible within the same tick AND
+        # persist to the next tick.
+        #
+        # Constraint: U(scan) < U(mark) — scan runs BEFORE mark so it reads
+        # the OLD has_stale_translation (False). This prevents scan from
+        # re-issuing translate_req in the same cycle as mark, which would
+        # create a constraint cycle: U(mark) < U(scan) < M(translate_req) <
+        # U(DTLB.up_process) < M(translate_result) < U(parent.up_process) <
+        # M(tlbi_inv) < U(mark). With U(scan) < U(mark), scan re-translates
+        # in the NEXT cycle (1-cycle delay for re-translation, but
+        # has_stale_translation is visible after 1 tick as required).
         @update_once
         def up_once_tlbi_stale_mark():
             for tid in range(s.cfg_max_threads):
@@ -1267,11 +1384,11 @@ class LQCoreCL(Component):
                     if entry["tid"] != tid:
                         continue
                     if entry["eff_addr_valid"] and not entry["completed"]:
-                        # Collect index; @update_ff applies the stale marking.
-                        # This breaks the same-cycle dependency between mark
-                        # and scan (scan reads committed state, not mark's
-                        # same-cycle write).
-                        s.pending_stale_mark_indices.append(idx)
+                        # Apply stale marking directly in @update_once.
+                        # Visible within this tick AND persists to next tick.
+                        entry["has_stale_translation"] = True
+                        entry["eff_addr_valid"] = False
+                        entry["completed"] = False
                 s.pending_tlbi_inv[tid] = False
 
         s.up_once_tlbi_stale_mark = up_once_tlbi_stale_mark
@@ -1409,16 +1526,26 @@ class LQCoreCL(Component):
                     fwd_stalling_seq = result[3] if len(result) > 3 else 0
                     fwd_waiting_data = result[4] if len(result) > 4 else False
 
-                # ADR 0027: waiting_data store matched — dynamic dependency
-                # registered by SQ (dependents[idx]=True).  Increment
-                # pending_producers and stall; do NOT send dcache_load_pa_req.
-                # up_once_dependents_unstall will un-stall when STD arrives
-                # (store fsm='executed' → dependents_broadcast).
+                # ADR 0027: waiting_data store matched — dynamic dependency.
+                # C10: Track the waiting_sq_idx on the LQ entry (instead of
+                # the old in-place mutation of state_sq[idx].dependents by
+                # forward_query). up_once_dependents_unstall checks this
+                # field against the broadcast sq_idx to un-stall.
+                # Increment pending_producers and stall; do NOT send
+                # dcache_load_pa_req. up_once_dependents_unstall will
+                # un-stall when STD arrives (store fsm='executed' →
+                # dependents_broadcast).
                 if fwd_waiting_data:
                     entry["pending_producers"] += 1
                     entry["stalled"] = True
                     entry["eff_addr_valid"] = False
                     entry["fsm"] = "stalled"
+                    # C10: store the SQ index of the waiting_data store
+                    # for matching in up_once_dependents_unstall.
+                    # fwd_waiting_data comes from forward_query's return
+                    # value (result[5]).
+                    fwd_waiting_sq_idx = result[5] if len(result) > 5 else -1
+                    entry["waiting_sq_idx"] = fwd_waiting_sq_idx
                 elif fwd_hit:
                     entry["data"] = fwd_data
                     entry["completed"] = True
@@ -1597,11 +1724,18 @@ class LQCoreCL(Component):
             # C3: tlbi_inv stores before stale_mark reads
             M(s.tlbi_inv) < U(up_once_tlbi_stale_mark),
             M(s.tlbi_inv.rdy) < U(up_once_tlbi_stale_mark),
-            # C3: U(mark)<U(scan) REMOVED - mark now collects indices into
-            # pending_stale_mark_indices, @update_ff applies the stale marking.
-            # scan reads committed state (has_stale_translation) set by
-            # @update_ff, not mark's same-cycle write. This breaks the
-            # cross-component cycle: LSQParent -> mark -> scan -> DTLB -> LSQParent.
+            # C3: stale_scan runs BEFORE stale_mark so it reads the OLD
+            # has_stale_translation (False). This prevents scan from
+            # re-issuing translate_req in the same cycle as mark, which
+            # would create a constraint cycle:
+            # U(mark) < U(scan) < M(translate_req) < U(DTLB.up_process)
+            # < M(translate_result) < U(parent.up_process) < M(tlbi_inv)
+            # < U(mark). With U(scan) < U(mark), scan re-translates in the
+            # NEXT cycle (1-cycle delay for re-translation). Mark applies
+            # stale markings directly in @update_once, so has_stale_translation
+            # is visible after 1 tick (fixes the 1-cycle delay caused by
+            # @update_ff's registered semantics).
+            U(up_once_tlbi_stale_scan) < U(up_once_tlbi_stale_mark),
             # C3: stale_scan runs before load_translated so re-translated
             # entries (set by set_phys_addr in a prior cycle) proceed without
             # being re-scanned.
@@ -1633,36 +1767,34 @@ class LQCoreCL(Component):
             # does NOT propagate to any U<U constraint — no cycle possible.
             M(s.snoop_inv) < U(up_process),
             M(s.snoop_inv.rdy) < U(up_process),
-            # NOTE: M(s.insert), M(s.set_phys_addr), and M(s.violation_check)
-            # < U(up_process) are intentionally OMITTED because they create
-            # constraint cycles.
-            #
-            # insert/set_phys_addr: called from LSQParentCL.up_process.
-            # M<U propagates to U(LSQParentCL.up_process) < U(LQCoreCL.up_process),
-            # which cycles with the existing parent-child ordering constraint
-            # U(LQCoreCL.up_process) < U(LSQParentCL.up_process) in
-            # lsq_parent_cl.py:1835. The 1-cycle latency is intentional
-            # (registered semantics): parent writes pending_* in cycle N,
-            # LQCoreCL.up_process reads it in cycle N+1.
-            #
-            # violation_check: called from SQStoreCL.up_once_store_translated
-            # and SQStoreCL.up_once_waiting_data_to_executed. M<U propagates
-            # to U(SQStoreCL.up_once_*) < U(LQCoreCL.up_process), which cycles
-            # via:
-            #   U(LQCoreCL.up_process) < U(LSQParentCL.up_process)
-            #     < U(SQStoreCL.up_process)            [via insert/set_phys_addr M<U]
-            #     < U(SQStoreCL.up_once_waiting_data_to_executed)
-            #     < U(LQCoreCL.up_process)              [via violation_check M<U]
-            # Also cycles via the forward_query/dependents_broadcast chain
-            # (see sq_store_cl.py NOTE on forward_query).
-            #
-            # The 1-cycle latency for all three is currently relying on
-            # PYTHONHASHSEED-determined block order — POTENTIAL
-            # NONDETERMINISM. TODO (future investigation): break the cycle by
-            # either (a) splitting LQCoreCL.up_process so insert/set_phys_addr/
-            # violation processing moves to a separate @update_once that runs
-            # after the callers, or (b) move processing to @update_once blocks
-            # with explicit U<U constraints.
+            # A1+B1 (Cycle A/B fix): M(s.insert) and M(s.set_phys_addr)
+            # < U(up_process) are now ADDED (previously omitted to avoid
+            # cycles). The cycle is broken by extracting violation_check
+            # processing into up_once_violation_process (a separate
+            # @update_once block). Data flow:
+            #   parent.up_process → insert/set_phys_addr (writes pending_*)
+            #   → up_process reads pending_* (M<U → U(parent) < U(up_process))
+            #   up_once_violation_process writes pending_violation_detected
+            #   → parent.up_process reads it (U<U added in parent)
+            # No cycle: up_process and up_once_violation_process have no
+            # data flow between them.
+            M(s.insert) < U(up_process),
+            M(s.set_phys_addr) < U(up_process),
+            M(s.insert.rdy) < U(up_process),
+            M(s.set_phys_addr.rdy) < U(up_process),
+            # A1+B1 fix: force_complete is called by parent.up_process in
+            # the squashed/predicated LDA fast paths. M<U propagates to
+            # U(parent.up_process) < U(up_process), which is already implied
+            # by M(insert) above. Adding explicitly for data-flow clarity.
+            M(s.force_complete) < U(up_process),
+            M(s.force_complete.rdy) < U(up_process),
+            # A1+B1: violation_check now feeds up_once_violation_process
+            # (extracted from up_process). M<U propagates to
+            # U(SQStoreCL.up_once_store_translated)
+            # < U(up_once_violation_process), which is data-flow-correct
+            # (SQ writes pending_violation*, LQ reads it).
+            M(s.violation_check) < U(up_once_violation_process),
+            M(s.violation_check.rdy) < U(up_once_violation_process),
         )
 
         # Layer 5: @update_ff
@@ -1745,6 +1877,10 @@ class LQCoreCL(Component):
                 s.pending_set_phys_addr_processed = False
                 s.pending_violation_processed = False
                 s.pending_dcache_resp_processed = False
+                # A1+B1 fix: reset force_complete pending state
+                s.pending_force_complete = False
+                s.pending_force_complete_idx = 0
+                s.pending_force_complete_processed = False
                 s.pending_insert_tail = 0
                 s.pending_insert_count = 0
                 s.state_dcache_resp_fifo_data = [
@@ -1765,16 +1901,9 @@ class LQCoreCL(Component):
                     []
                 )  # C3: reset stale mark indices
             else:
-                # C3: Apply stale markings collected by up_once_tlbi_stale_mark.
-                # By committing here (instead of in mark's @update_once), scan
-                # reads committed state and doesn't need U(mark)<U(scan).
-                if s.pending_stale_mark_indices:
-                    for idx in s.pending_stale_mark_indices:
-                        entry = s.state_lq[idx]
-                        entry["has_stale_translation"] = True
-                        entry["eff_addr_valid"] = False
-                        entry["completed"] = False
-                    s.pending_stale_mark_indices = []
+                # C3: stale markings now applied directly in
+                # up_once_tlbi_stale_mark (@update_once) — no @update_ff
+                # commit needed. pending_stale_mark_indices is no longer used.
                 if s.pending_insert_processed:
                     tid = s.pending_insert_tid
                     s.state_lq_tail[tid] = s.pending_insert_tail
@@ -1784,6 +1913,10 @@ class LQCoreCL(Component):
                 if s.pending_set_phys_addr_processed:
                     s.pending_set_phys_addr = False
                     s.pending_set_phys_addr_processed = False
+                # A1+B1 fix: commit force_complete pending state
+                if s.pending_force_complete_processed:
+                    s.pending_force_complete = False
+                    s.pending_force_complete_processed = False
                 if s.pending_violation_processed:
                     s.pending_violation = False
                     s.pending_violation_processed = False

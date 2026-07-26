@@ -434,6 +434,31 @@ it describes. The NOTE may have been correct when written but the code
 changed, or the NOTE may have been wrong from the start. Always verify
 by reading the method body and tracing the data flow.
 
+### 17. Three patterns for breaking cross-component constraint cycles (LSQ session 2026-07-26)
+
+Three cycles in the LSQ (A: LQ.insert/set_phys_addr, B: LQ.violation_check, C: SQ.forward_query) were resolved with three distinct patterns. Pick the pattern that matches your cycle's data flow, do NOT copy-paste the same fix to all three.
+
+**Pattern 1 — Split @update_once into ordered phases (Cycle A).**
+When parent's `up_process` calls a sub-block's CalleeIfcCL (`insert`, `set_phys_addr`) AND the same `up_process` also writes state the sub-block reads, the `U(parent.up_process) < U(child.up_process)` parent-child ordering creates a cycle. Fix: split `child.up_process` into phase1 (CalleeIfcCL processing — reads `pending_*` written by parent) and phase2 (continuation). Add `U(phase1) < U(phase2)`. Do NOT add `U(parent.up_process) < U(child.up_process)` parent-child ordering — it cycles. **Caveat:** if parent's `up_process` also writes sub-block state directly (e.g., squashed LDA marks `completed=True`), the parent must instead call a NEW CalleeIfcCL (`force_complete`) that buffers to `pending_*` consumed by phase1 — direct state writes would be overwritten by phase1's reset.
+
+**Pattern 2 — Symmetric parent-child ordering (Cycle B).**
+When sub-block A's `@update_once` calls sub-block B's CalleeIfcCL, and B's `@update_once` calls A's CalleeIfcCL, adding `M<U` on one side creates a cycle through the existing `U(A) < U(parent) < U(B)` chain. Fix: add symmetric `U(B) < U(parent)` ordering (mirrors the existing `U(A) < U(parent)`). This lets both CalleeIfcCL calls happen in the same cycle without parent having to choose an order. Verify the data flow is truly bidirectional before applying — false cycles come from assumed (not real) dependencies.
+
+**Pattern 3 — Move the dependency to the reader's state (Cycle C).**
+When sub-block A's `@update_once` mutates sub-block B's state in-place (e.g., LQ sets `SQ[idx].dependents` bit during `forward_query`), this is an R15 violation AND creates a cycle through `M<U` constraints. Fix: do NOT mutate the writer's state. Instead, store the dependency on the READER's state (LQ `waiting_sq_idx` field), and have the reader's `@update_once` check it against the broadcast `sq_idx`. The writer broadcasts unconditionally (no `any(dependents)` check), so dynamic dependencies get un-stalled. Bound the broadcast scan per cycle with a round-robin cursor persisted in `@update_ff` (match the load issue width — full queue scan is OK, but broadcasts per cycle are capped to `cfg_load_ports`).
+
+**General lessons from this session:**
+
+1. **@update_ff writes are NOT visible in the same tick.** `@update_ff` reads start-of-tick values and writes end-of-tick values. If a test asserts state that an `@update_once` block writes via `pending_*` → `@update_ff` commit, the test needs TWO ticks (one for the @update_once to collect, one for @update_ff to commit). If the test asserts state after one tick, the @update_once must write the state DIRECTLY (not via `pending_*` → `@update_ff`). This bit us on TLBI stale marking: `up_once_tlbi_stale_mark` collected indices into `pending_stale_mark_indices`, `@update_ff` applied them, but `has_stale_translation` wasn't `True` until tick N+1. Fix: apply markings directly in `@update_once` and add `U(scan) < U(mark)` so scan reads the OLD value (avoiding the cross-component cycle through DTLB→parent).
+
+2. **PendingVarCheckPass does NOT detect dict field mutations.** `s.state_lq[idx]["has_stale_translation"] = True` is not flagged as a write to `state_lq`. So moving state writes from `@update_ff` (committed via `pending_*` list) to `@update_once` (direct dict mutation) does NOT change the violation count. Use the pass to find missing M<U/U<U constraints, but manually verify dict-field writes are in the correct `@update_once`/`@update_ff` layer.
+
+3. **Fixed-size array scan: bound per cycle, not the scan range.** User requirement: "scanning the whole queue is OK, but the number of whole scans per cycle should be limited, which usually same as the corresponding load store issue width." Implement as: full `for offset in range(cfg_size)` scan, but break when `broadcasts_this_cycle >= cfg_load_ports`. Persist a round-robin cursor (`state_*` in `@update_ff`, `next_*` working copy in `@update_once`) so progress carries across cycles. This matches hardware (CAM port count = issue width).
+
+4. **Same-tick registered semantics trap.** When you move a state write from `@update_ff` to `@update_once` to fix a 1-cycle delay, the write becomes visible in the SAME tick. If another `@update_once` block reads that state and feeds back to a parent component via CalleeIfcCL, you re-create the constraint cycle. Always pair the direct-write fix with a `U(reader) < U(writer)` constraint so the reader sees the OLD value and re-translates in the NEXT cycle.
+
+5. **Constraint comments must be updated when the code changes.** We found stale comments saying "U(mark)<U(scan) REMOVED - mark now collects indices into pending_stale_mark_indices, @update_ff applies the stale marking" — but the code had been changed to apply directly in `@update_once`. The constraint was then re-added as `U(scan) < U(mark)` (reversed direction). Always update the comment block ABOVE the `s.add_constraints(...)` call to match the current code.
+
 ## Debugging Workflow for pyo3 Failures
 
 ### A. Symptom → failing test

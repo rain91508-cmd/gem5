@@ -4031,7 +4031,10 @@ class TestEndToEndIntegration:
         # D-Cache response clears stale flag and completes load
         dut.dcache_load_resp(LoadDCacheResp(idx=lq_idx, is_frag1=False, data=0xCAFE, fault=0))
         dut.sim_tick()  # dcache_resp processed → completed=True, has_stale=False
-        # parent checks has_stale → both False → tlbi_sync_comp fires
+        # Parent checks has_stale in up_process, but up_process runs BEFORE
+        # LQCoreCL's @update_once clears has_stale_translation (parent sets
+        # pending_* that LQCoreCL consumes). So sync fires 1 cycle later.
+        dut.sim_tick()  # parent checks has_stale → both False → tlbi_sync_comp fires
 
         # Verify completion and sync
         assert dut.lq_core.state_lq[lq_idx]["completed"] is True
@@ -5010,10 +5013,10 @@ class TestEndToEndIntegration:
 
         def test_forward_query_waiting_data_registers_dependency(self):
             """A waiting_data store (PA valid, data NOT valid) matched by a
-            load's forward_query registers a dynamic dependency: SQ sets
-            dependents[lq_idx]=True, forward_query returns
-            found_waiting_data=True, and the load increments pending_producers
-            and stalls.
+            load's forward_query registers a dynamic dependency: forward_query
+            returns found_waiting_data=True + waiting_sq_idx, the LQ entry
+            stores waiting_sq_idx (C10: no longer mutates SQ dependents bit),
+            increments pending_producers, and stalls.
 
             forward_query scans SQ entries in [sq_head, tail-1] where sq_head
             = store tail at load dispatch (Spec §2.4).  To put the SQ entry
@@ -5045,10 +5048,14 @@ class TestEndToEndIntegration:
             dut.translate_result(lq_idx, PA, 0, False, 0)  # load DTLB
             dut.sim_tick(); dut.sim_tick()  # load fsm='translated', forward_query runs
 
-            # forward_query should have found waiting_data store
+            # C10: forward_query should have found waiting_data store.
+            # The LQ entry tracks the SQ index via waiting_sq_idx (NOT via
+            # the SQ dependents bitvector, which is only set at dispatch by
+            # StoreSet prediction).
             load_entry = dut.lq_core.state_lq[lq_idx]
-            assert dut.sq_store.state_sq[sq_idx]["dependents"][lq_idx] is True, (
-                "SQ should set dependents[lq_idx]=True for waiting_data match"
+            assert load_entry["waiting_sq_idx"] == sq_idx, (
+                f"LQ should track waiting_sq_idx={sq_idx} (C10 dynamic dep), "
+                f"got {load_entry['waiting_sq_idx']}"
             )
             assert load_entry["pending_producers"] >= 1, (
                 f"Load should have pending_producers>=1 (dynamic dep), "

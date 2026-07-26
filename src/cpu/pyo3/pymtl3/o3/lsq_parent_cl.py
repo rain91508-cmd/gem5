@@ -102,8 +102,9 @@ class LSQParentCL(Component):
             cfg_lq_size, cfg_sq_size, cfg_max_threads
         )  # cl_check: allow=R30
         # ADR 0028: cfg_done_notify_gate removed (C5 fu_or_lsq_done scan eliminated).
+        # C1: pass cfg_load_ports to bound up_once_dependents_broadcast scan.
         s.sq_store = SQStoreCL(
-            cfg_sq_size, cfg_max_threads
+            cfg_sq_size, cfg_max_threads, cfg_load_ports=cfg_load_ports
         )  # cl_check: allow=R30
         s.lq_core = LQCoreCL(
             cfg_lq_size,
@@ -1235,7 +1236,12 @@ class LSQParentCL(Component):
                     # squashed load does not occupy IQ capacity.  LSQ owns
                     # this fire (FUPool skips LDA in its Q12 fast path).
                     s.fu_real_complete(slot["cluster_id"], slot["iq_local_id"])
-                    s.lq_core.state_lq[lq_idx]["completed"] = True
+                    # A1+B1 fix: use force_complete CalleeIfcCL instead of
+                    # direct state write. parent.up_process runs BEFORE
+                    # lq.up_process (M(insert) < U(up_process)), so a direct
+                    # write to state_lq[idx]["completed"]=True would be
+                    # overwritten by insert's completed=False reset.
+                    s.lq_core.force_complete(lq_idx)
                     slot["processed"] = True
                 elif slot.get(
                     "predicated"
@@ -1254,7 +1260,8 @@ class LSQParentCL(Component):
                             is_async=False,
                         )
                     )
-                    s.lq_core.state_lq[lq_idx]["completed"] = True
+                    # A1+B1 fix: use force_complete (same reason as squashed path)
+                    s.lq_core.force_complete(lq_idx)
                     slot["processed"] = True
                 elif _is_load_barred(load_seqnum):
                     pass  # barred — leave slot for next cycle
@@ -1830,9 +1837,29 @@ class LSQParentCL(Component):
             # ADR 0029: fence_complete buffers before up_process reads the
             # fence entry completed state (via is_load_barred / is_store_barred).
             M(s.fence_complete) < U(up_process),
-            # ADR 0017: LQCoreCL's violation detection must run before
-            # LSQParent reads pending_violation_detected.
-            U(s.lq_core.up_process) < U(up_process),
+            # A1+B1 (Cycle A/B fix): Replaced parent-child ordering with
+            # data-flow-accurate constraints. The old
+            # U(s.lq_core.up_process) < U(up_process) is DROPPED.
+            #
+            # New data-flow constraint: LQCoreCL.up_once_violation_process
+            # writes pending_violation_detected, which parent.up_process
+            # reads. So this block must run BEFORE the parent.
+            U(s.lq_core.up_once_violation_process) < U(up_process),
+            # The reverse direction (parent writes pending_insert* /
+            # pending_set_phys_addr* → LQCoreCL.up_process reads them) is
+            # enforced by M(lq_core.insert/.set_phys_addr)
+            # < U(lq_core.up_process) in lq_core_cl.py, which propagates to
+            # U(parent.up_process) < U(lq_core.up_process). No cycle because
+            # up_once_violation_process and up_process are different blocks.
+            #
+            # B3: Symmetric parent-child ordering for SQStoreCL. Mirrors
+            # the LQCoreCL insert/set_phys_addr data flow above. Data-flow
+            # justification: parent writes pending_insert* / pending_set_phys_addr*
+            # in cycle N (via //= wiring to sq_store.insert/.set_phys_addr),
+            # SQStoreCL.up_process reads them in cycle N+1. Subsumes the
+            # M(sq_store.insert/.set_phys_addr) < U(sq_store.up_process)
+            # constraints that were dropped (see sq_store_cl.py NOTE).
+            U(s.sq_store.up_process) < U(up_process),
             # Store execute_resp: must run AFTER SQStoreCL's FSM transition
             # blocks (which set fsm='executed') so the scan sees the updated
             # state in the same cycle.

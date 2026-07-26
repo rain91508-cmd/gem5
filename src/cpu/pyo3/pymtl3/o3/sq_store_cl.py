@@ -41,12 +41,21 @@ class SQStoreCL(Component):
         cfg_writeback_width=P.WritebackWidth,
         cfg_lq_size=P.LQSize,
         cfg_FORWARDING_LATENCY=0,
+        cfg_load_ports=P.LoadPorts,
     ):  # GAP-R3-7
         # ADR 0028: cfg_done_notify_gate removed (C5 fu_or_lsq_done scan eliminated;
         # SQ pop no longer needs to defer for done_notified).
         s.cfg_sq_size = cfg_sq_size
         s.cfg_max_threads = cfg_max_threads
         s.cfg_lq_size = cfg_lq_size
+        # C1 (Cycle C fix, user-guided): bound the number of full-SQ scans
+        # per cycle in up_once_dependents_broadcast to match load issue width.
+        # Scanning the whole queue is acceptable, but the number of broadcasts
+        # issued per cycle is limited to cfg_load_ports (matches LoadPorts in
+        # O3Params — the load issue width). Uses a round-robin cursor persisted
+        # in @update_ff so multiple cycles are needed to drain a large batch
+        # of executed entries (hardware-realistic — matches CAM port count).
+        s.cfg_load_ports = cfg_load_ports
         # Per-thread partition size (Spec §2.1 — per-thread circular SRAM buffer)
         if cfg_max_threads > 0:
             s.cfg_sq_per_thread = cfg_sq_size // cfg_max_threads
@@ -168,6 +177,14 @@ class SQStoreCL(Component):
         s.state_store_head = [0] * s.cfg_max_threads  # local head index
         s.state_store_tail = [0] * s.cfg_max_threads  # local tail index
         s.state_store_count = [0] * s.cfg_max_threads
+
+        # C1 (Cycle C fix): round-robin cursor for up_once_dependents_broadcast.
+        # Limits per-cycle broadcast scans to cfg_load_ports entries. Persisted
+        # in @update_ff (next_dependents_scan_cursor → state_dependents_scan_cursor)
+        # so progress carries across cycles when more than cfg_load_ports entries
+        # need broadcasts in the same tick.
+        s.state_dependents_scan_cursor = 0
+        s.next_dependents_scan_cursor = 0
 
         # SC/LR reservation registers (Spec §3.9) — per-thread
         s.state_reservation_valid = [False] * s.cfg_max_threads
@@ -471,11 +488,16 @@ class SQStoreCL(Component):
                         # valid) — register dynamic dependency instead of
                         # forwarding.  Do NOT set found_hit (no data yet);
                         # break (youngest match wins).
+                        # C10: The in-place mutation of state_sq[idx].dependents
+                        # has been REMOVED. Dynamic dependency tracking now
+                        # lives on the LQ entry (waiting_sq_idx field, set
+                        # by LQCoreCL.up_once_load_translated based on the
+                        # return value). This breaks Cycle C: forward_query
+                        # no longer writes to state_sq, so no M(forward_query)
+                        # < U(up_process) constraint is needed.
                         if entry["fsm"] == "waiting_data":
                             found_waiting_data = True
                             waiting_sq_idx = idx
-                            if lq_idx < s.cfg_lq_size:
-                                entry["dependents"][lq_idx] = True
                             break
                         # Atomic stores: no forward, stall + replay (Spec §3.3)
                         if entry["is_atomic"]:
@@ -836,11 +858,11 @@ class SQStoreCL(Component):
                     # Check overlap
                     if req_s < st_e and req_e > st_s:
                         # ADR 0027: waiting_data store — register dependency
+                        # C10: in-place mutation removed; LQ tracks via
+                        # waiting_sq_idx (see forward_query comment above).
                         if entry["fsm"] == "waiting_data":
                             found_waiting_data = True
                             waiting_sq_idx = idx
-                            if lq_idx < s.cfg_lq_size:
-                                entry["dependents"][lq_idx] = True
                             break
                         # Full coverage?
                         if req_s >= st_s and req_e <= st_e:
@@ -937,28 +959,66 @@ class SQStoreCL(Component):
 
         s.up_once_waiting_data_to_executed = up_once_waiting_data_to_executed
 
-        # ADR 0024 D3 (C3): up_once_dependents_broadcast — broadcast the SQ
-        # entry's dependents bit vector to LQCoreCL when the store reaches
-        # fsm='executed' (data + PA valid) with at least one dependent bit set
-        # (Spec §1.13, §3.8).  One-shot per entry (gated by dependents_broadcast
-        # flag).  The 2-cycle grace window (executed_seen_2 in up_clear) gives
-        # the parent time to set dependents bits after set_phys_addr before SQ
+        # ADR 0024 D3 (C3) + C10 + C1 (Cycle C fix): up_once_dependents_broadcast
+        # — broadcast the SQ entry's dependents bit vector to LQCoreCL when the
+        # store reaches fsm='executed' (data + PA valid). One-shot per entry
+        # (gated by dependents_broadcast flag).
+        #
+        # C10 fix: Removed the `any(entry["dependents"])` guard. Dynamic
+        # dependencies discovered by forward_query at execute time are tracked
+        # on the LQ entry (waiting_sq_idx), NOT in the SQ dependents bitvector
+        # (which is only populated by StoreSet prediction at dispatch). Without
+        # this fix, dynamically-discovered dependencies would never be
+        # un-stalled because the broadcast never fires for entries with empty
+        # bitvectors. LQCoreCL.up_once_dependents_unstall matches on
+        # waiting_sq_idx == sq_idx for dynamic dependencies.
+        #
+        # C1 fix (user-guided, bounded scan): The full SQ is scanned each cycle,
+        # but the number of broadcasts issued per cycle is limited to
+        # cfg_load_ports (matches LoadPorts — the load issue width). A
+        # round-robin cursor (state_dependents_scan_cursor) tracks the start
+        # position; after issuing cfg_load_ports broadcasts, the scan stops and
+        # the cursor advances. This matches hardware CAM port count: a real SQ
+        # cannot broadcast to all entries simultaneously. The cursor persists
+        # across cycles so a large batch of executed entries drains over
+        # multiple ticks.
+        #
+        # The 2-cycle grace window (executed_seen_2 in up_clear) gives the
+        # parent time to set dependents bits after set_phys_addr before SQ
         # gives up and sets the flag without firing (no spurious wakeups).
         # Must run AFTER up_once_store_translated (which sets fsm='executed').
         @update_once
         def up_once_dependents_broadcast():
-            for idx in range(s.cfg_sq_size):
+            # Refresh cursor from committed state (advanced in @update_ff
+            # last cycle). next_* is the working copy this block advances.
+            s.next_dependents_scan_cursor = s.state_dependents_scan_cursor
+            broadcasts_this_cycle = 0
+            start = s.state_dependents_scan_cursor
+            for offset in range(s.cfg_sq_size):
+                idx = (start + offset) % s.cfg_sq_size
+                if broadcasts_this_cycle >= s.cfg_load_ports:
+                    # Hit the per-cycle broadcast limit — save cursor so
+                    # next cycle resumes from where we stopped.
+                    s.next_dependents_scan_cursor = idx
+                    break
                 entry = s.state_sq[idx]
                 # Valid guard: defense-in-depth against squashed entries
                 # that may have fsm='executed' from a pre-squash transition.
+                # C10: no `any(entry["dependents"])` check — broadcast fires
+                # for all executed entries so dynamic dependencies (tracked
+                # on LQ via waiting_sq_idx) get un-stalled.
                 if (
                     entry["valid"]
                     and entry["fsm"] == "executed"
                     and not entry["dependents_broadcast"]
-                    and any(entry["dependents"])
                 ):
                     s.dependents_broadcast(idx, entry["dependents"])
                     entry["dependents_broadcast"] = True
+                    broadcasts_this_cycle += 1
+            else:
+                # Full scan completed (no early break) — reset cursor to 0
+                # so next cycle starts from the beginning.
+                s.next_dependents_scan_cursor = 0
 
         s.up_once_dependents_broadcast = up_once_dependents_broadcast
 
@@ -1260,34 +1320,25 @@ class SQStoreCL(Component):
             # PendingVarCheckPass: missing constraint
             # rdy variant for the existing M<U constraint above.
             M(s.store_complete.rdy) < U(up_once_store_complete_notify),
-            # insert: called from LSQParentCL.up_process (via //= wiring).
-            # M<U propagates to U(LSQParentCL.up_process) < U(up_process).
-            # No reverse constraint U(up_process) < U(LSQParentCL.up_process)
-            # exists (only U(LQCoreCL.up_process) < U(LSQParentCL.up_process)),
-            # so NO cycle. Enforces 1-cycle registered semantics.
-            M(s.insert) < U(up_process),
-            M(s.insert.rdy) < U(up_process),
-            # set_phys_addr: same as insert — called from LSQParentCL.up_process.
-            # M<U propagates to U(LSQParentCL.up_process) < U(up_process), no cycle.
-            M(s.set_phys_addr) < U(up_process),
-            M(s.set_phys_addr.rdy) < U(up_process),
-            # NOTE: forward_query M<U is intentionally OMITTED because it
-            # creates a constraint cycle.
+            # insert/set_phys_addr: called from LSQParentCL.up_process (via
+            # //= wiring). The M<U would propagate to
+            # U(LSQParentCL.up_process) < U(up_process), which cycles with
+            # the symmetric parent-child ordering
+            # U(SQStoreCL.up_process) < U(LSQParentCL.up_process) declared
+            # in lsq_parent_cl.py (mirrors U(LQCoreCL.up_process) < U(parent)).
+            # The parent-child ordering is the data-flow-correct constraint:
+            # parent writes pending_* in cycle N (registered semantics),
+            # SQStoreCL.up_process reads them in cycle N+1.
+            # No M<U needed — parent-child ordering subsumes it.
             #
-            # forward_query: called from LQCoreCL.up_once_load_translated.
-            # M<U would propagate to U(LQCoreCL.up_once_load_translated)
-            # < U(up_process), which cycles via:
-            #   U(up_process) < U(up_once_store_translated)
-            #     < U(up_once_dependents_broadcast)
-            #     < U(LQCoreCL.up_once_dependents_unstall)  [via dependents_update M<U]
-            #     < U(LQCoreCL.up_once_load_translated)
-            #     < U(up_process)                            [via forward_query M<U]
-            # Also cycles with the violation_check M<U in LQCoreCL (see
-            # lq_core_cl.py NOTE). The 1-cycle latency is currently relying
-            # on PYTHONHASHSEED-determined block order — POTENTIAL
-            # NONDETERMINISM. TODO (future investigation): break the cycle by
-            # moving forward_query processing to a separate @update_once that
-            # runs after LQCoreCL.up_once_load_translated.
+            # forward_query M<U is NOT needed — C10 fix:
+            # forward_query no longer mutates state_sq (the in-place
+            # dependents[lq_idx]=True mutation has been removed). Dynamic
+            # dependency tracking now lives on the LQ entry (waiting_sq_idx
+            # field, set by LQCoreCL.up_once_load_translated based on the
+            # return value). Since forward_query doesn't write to state_sq,
+            # no M(forward_query) < U(up_process) constraint is needed,
+            # and Cycle C is broken.
         )
 
         # Layer 5: @update_ff
@@ -1377,6 +1428,9 @@ class SQStoreCL(Component):
                 s.pending_stale_mark_indices = (
                     []
                 )  # C3: reset stale mark indices
+                # C1: reset dependents broadcast scan cursor
+                s.state_dependents_scan_cursor = 0
+                s.next_dependents_scan_cursor = 0
             else:
                 # C3: Apply stale markings collected by up_once_tlbi_stale_mark.
                 # By committing here, scan reads committed state (no U(mark)<U(scan)).
@@ -1407,37 +1461,27 @@ class SQStoreCL(Component):
                     ]
                     s.state_stale_scan_stage1[tid] = s.pending_stale_scan[tid]
                     s.pending_stale_scan[tid] = False
-                # ADR 0024 D3 (C3): shift executed_seen_1/2 register (2-cycle
-                # grace window for dependents_broadcast).  After an SQ entry has
-                # been in fsm='executed' for 2 consecutive committed cycles
-                # (new_seen_1 and old_seen_1 both True) with no dependents bits
-                # and no broadcast yet, set dependents_broadcast=True to stop
-                # checking (avoids spurious wakeups; matches test_broadcast_skipped
-                # expectation that the flag is set even when no broadcast fires).
-                # If dependents bits ARE set, leave the flag False so
-                # up_once_dependents_broadcast can fire this cycle.
+                # ADR 0024 D3 (C3): shift executed_seen_1/2 register.
+                # C10+C1: The 2-cycle grace window that previously set
+                # dependents_broadcast=True (without firing) for entries
+                # with no dependents bits has been REMOVED. With C10, the
+                # broadcast fires for ALL executed entries (no `any()` check)
+                # so dynamic dependencies (tracked on LQ via waiting_sq_idx)
+                # get un-stalled. The grace window would prematurely mark
+                # entries as broadcast=True when the bounded scan (C1) hasn't
+                # reached them yet, leaving dynamic dependents stuck. The
+                # shift register is kept for observability/debugging only.
                 for idx in range(s.cfg_sq_size):
                     entry = s.state_sq[idx]
                     old_seen_1 = entry["executed_seen_1"]
                     new_seen_1 = entry["fsm"] == "executed"
                     entry["executed_seen_2"] = old_seen_1
                     entry["executed_seen_1"] = new_seen_1
-                    if (
-                        new_seen_1
-                        and old_seen_1
-                        and not entry["dependents_broadcast"]
-                    ):
-                        # R_FV08: explicit loop instead of any()
-                        # R_FV02: use cfg_lq_size (compile-time constant bound)
-                        _has_deps = False
-                        for _di in range(s.cfg_lq_size):
-                            if _di >= len(entry["dependents"]):
-                                break
-                            if entry["dependents"][_di]:
-                                _has_deps = True
-                                break
-                        if not _has_deps:
-                            entry["dependents_broadcast"] = True
+                # C1: commit the round-robin cursor for
+                # up_once_dependents_broadcast (bounded scan).
+                s.state_dependents_scan_cursor = (
+                    s.next_dependents_scan_cursor
+                )
                 if s.pending_insert_processed:
                     tid = s.pending_insert_tid
                     s.state_store_tail[tid] = s.pending_insert_tail
