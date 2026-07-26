@@ -345,14 +345,32 @@ needed — this is a static AST/DAG analysis, not a simulation.
    In that case adding the suggested constraint creates a **cross-component
    U<U cycle** (Trap #14). Document with a NOTE comment and omit the
    constraint.
-3. **`.append()` and `+=` calls.** Earlier versions of the pass
+3. **Bidirectional read-write relationships (both methods read AND write
+   the same state).** The pass detects only ONE direction of the
+   read-write relationship — it picks one method as "writer" (the first
+   write it encounters in AST traversal) and the other as "reader," then
+   suggests `U(writer) < U(reader)`. When both methods read AND write
+   the same state variable, this suggestion may be **backwards** — the
+   correct direction follows the DATA FLOW (which write must be observed
+   by which read), not the AST traversal order. Example (LSQ session
+   2026-07-26): `up_once_l1_shift` and `up_once_force_ack_clear` both
+   read AND write `state_l1_spec_shift_reg`. The pass sees `l1_shift` as
+   writer and `force_ack_clear` as reader, suggesting
+   `U(l1_shift) < U(force_ack_clear)`. The correct constraint is the
+   REVERSE: `U(force_ack_clear) < U(l1_shift)` — force_ack_clear must
+   clear the slot BEFORE l1_shift pops it (ADR §Q16: "pop is silent").
+   **How to identify:** if the pass suggests `U(A) < U(B)` for a state
+   variable that BOTH methods write, read both method bodies and trace
+   the data flow. The correct direction is the one where the writer's
+   output is observed by the reader's input — not the AST order.
+4. **`.append()` and `+=` calls.** Earlier versions of the pass
    recorded both a read and a write for `pending_x.append(...)` and
    `pending_x[i] += 1`, producing hundreds of spurious `missing_m_m`
    violations between counter-incrementing methods. The current version
    treats these as write-only (AugAssign records only the write; the
    `.append` Call does not visit `node.func`). If you see a flood of
    `missing_m_m` lines on the same counter variable, the pass is stale.
-4. **CLLineTracePass must wrap callees.** After CLLineTracePass runs,
+5. **CLLineTracePass must wrap callees.** After CLLineTracePass runs,
    `callee.method.method` is replaced with a lambda, so
    `inspect.getsource` fails. The pass falls back to
    `callee.method.raw_method` (saved by CLLineTracePass). If you run the
@@ -458,6 +476,56 @@ When sub-block A's `@update_once` mutates sub-block B's state in-place (e.g., LQ
 4. **Same-tick registered semantics trap.** When you move a state write from `@update_ff` to `@update_once` to fix a 1-cycle delay, the write becomes visible in the SAME tick. If another `@update_once` block reads that state and feeds back to a parent component via CalleeIfcCL, you re-create the constraint cycle. Always pair the direct-write fix with a `U(reader) < U(writer)` constraint so the reader sees the OLD value and re-translates in the NEXT cycle.
 
 5. **Constraint comments must be updated when the code changes.** We found stale comments saying "U(mark)<U(scan) REMOVED - mark now collects indices into pending_stale_mark_indices, @update_ff applies the stale marking" — but the code had been changed to apply directly in `@update_once`. The constraint was then re-added as `U(scan) < U(mark)` (reversed direction). Always update the comment block ABOVE the `s.add_constraints(...)` call to match the current code.
+
+### 18. Add data dependency constraints, not AST-order constraints
+
+**The principle:** `U<U` constraints between two `@update_once` blocks
+should follow the **DATA FLOW** (which write must be observed by which
+read), not the simple "writer before reader" rule that PendingVarCheckPass
+suggests. When both methods read AND write the same state, the pass can
+only detect one direction and may suggest the wrong constraint.
+
+**When to apply this trap:**
+- PendingVarCheckPass reports `missing_u_u` for a state variable that BOTH
+  methods write (not just the one it labels "writer")
+- The pass suggests `U(A) < U(B)` but the code already has `U(B) < U(A)`
+- You're tempted to label the existing constraint as "intentional reverse"
+
+**How to determine the correct direction:**
+1. Read BOTH method bodies completely.
+2. List every READ and every WRITE of the shared state variable in each method.
+3. Identify which WRITE produces the value that the other method's READ must
+   observe. That write → read direction is the correct `U<U` constraint.
+4. If both methods read BEFORE writing (read-modify-write pattern), the
+   constraint should order the method whose WRITE must be observed by the
+   other's READ.
+
+**Example (LSQ `up_once_l1_shift` vs `up_once_force_ack_clear`):**
+- `force_ack_clear` reads `state_l1_spec_shift_reg[i]` (scan), writes
+  `state_l1_spec_shift_reg[i]` (clear matching slot)
+- `l1_shift` reads `state_l1_spec_shift_reg[0]` (pop), writes
+  `state_l1_spec_shift_reg[0..-1]` (shift + clear push-side)
+- Correct data flow: `force_ack_clear` writes (clears slot) FIRST, then
+  `l1_shift` reads (pops slot[0]) — so `U(force_ack_clear) < U(l1_shift)`.
+- PendingVarCheckPass sees `l1_shift` as writer, `force_ack_clear` as
+  reader, suggests the REVERSE — which is wrong (would cause redundant
+  `fu_early_complete` fire before the slot is cleared).
+
+**Anti-pattern: "intentional reverse constraint" labeling.**
+Don't label an existing reverse-direction constraint as "intentional
+reverse" without verifying the data flow. The LSQ code had a comment
+saying "intentional 1-cycle latency: force_ack_clear reads the OLD
+value, then l1_shift writes the NEW value" — but both methods run in
+the SAME cycle, and the constraint enforces write-before-read ordering,
+not 1-cycle latency. The comment was wrong and has been corrected.
+
+**When restructuring is better than a constraint:**
+If the bidirectional read-write creates a TRUE cycle (adding either
+direction causes `UpblkCyclicError`), then a constraint alone can't fix
+it. Restructure instead:
+- Merge the two methods (one method does clear-then-pop)
+- Register one stage in `@update_ff` (1-cycle delay)
+- Move the dependency to the reader's state (Trap #17 Pattern 3)
 
 ## Debugging Workflow for pyo3 Failures
 

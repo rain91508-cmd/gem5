@@ -1742,10 +1742,25 @@ class LQCoreCL(Component):
             U(up_once_tlbi_stale_scan) < U(up_once_load_translated),
             # ADR 0033 §12 Q16: force-ack clear runs BEFORE the natural
             # L1/L2 shift so the cleared slot is observed by the pop.
-            # Note: PendingVarCheckPass suggests U(up_once_l1_shift) < U(up_once_force_ack_clear),
-            # but this is a false positive. The existing reverse constraint enforces intentional
-            # 1-cycle latency: force_ack_clear reads the OLD state_l1_spec_shift_reg value,
-            # then l1_shift writes the NEW value. Both directions would create a constraint cycle.
+            #
+            # Data flow (both methods read AND write state_l1/l2_spec_shift_reg):
+            #   1. force_ack_clear WRITES (clears matching slots) — scans all
+            #      slots, sets valid=False for entries matching pending_force_ack_keys
+            #   2. l1_shift/l2_shift READS slot[0] (pop) — sees the cleared slot
+            #      and does NOT fire fu_early_complete (ADR §Q16: "pop is silent")
+            #
+            # Correct constraint: U(force_ack_clear) < U(l1_shift) — writer
+            # before reader. Both methods run in the SAME cycle (no 1-cycle
+            # latency); the constraint enforces write-before-read ordering.
+            #
+            # PendingVarCheckPass false positive: the pass sees l1_shift as
+            # writer (shift + clear push-side) and force_ack_clear as reader
+            # (scan loop), suggesting U(l1_shift) < U(force_ack_clear). This
+            # is WRONG — it would cause l1_shift to pop and fire
+            # fu_early_complete BEFORE force_ack_clear clears the slot,
+            # violating ADR §Q16. The pass can't detect bidirectional
+            # read-write relationships (both methods read AND write the same
+            # state). See pyo3-debug skill Trap #15 limitation #3.
             U(up_once_force_ack_clear) < U(up_once_l1_shift),
             U(up_once_force_ack_clear) < U(up_once_l2_shift),
             # PendingVarCheckPass: missing constraint
