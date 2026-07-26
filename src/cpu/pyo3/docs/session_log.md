@@ -9,6 +9,37 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-07-26: **CL checker — sub-component state write detection at any
+  depth + R15/R26 fix for parent direct child-state writes.** Two parts:
+  (1) Improved `extract_writes_with_values` in
+  `pymtl3/cl_checker/ast_utils.py` to detect sub-component state writes
+  (`s.<sub>.<state_X>`) at ANY depth (10+ levels verified). Rewrote
+  `_get_tracked_attr_from_s_chain` from hardcoded 2-level/3-level
+  `isinstance` checks into a single `while`-loop walker that returns the
+  first tracked attribute (closest to `s`) encountered while walking
+  toward the root. Also extended `_get_s_mutation_base` (deep mutation
+  calls like `s.a.b.c.state_X[i].append(...)`) and the nested attribute
+  write branch of `_check_target` (deep field writes like
+  `s.sub.state_X.field = ...`). The local `_get_alias_base` closure in
+  `extract_writes_with_values` now delegates to the module-level helper,
+  so aliases to sub-component state arrays at any depth are detected.
+  Verified with 22 unit tests covering depths 2-11. (2) Fixed two
+  R15/R26 violations in `lsq_parent_cl.py::up_process` where the parent
+  directly wrote child state. Added two new CalleeIfcCL methods:
+  `SQStoreCL.set_dependent_by_seq(producer_seq, lq_idx)` (CAM search SQ
+  by seqnum + set dependents bit) replaces
+  `s.sq_store.state_sq[sq_idx]["dependents"][lq_idx] = True`;
+  `LQCoreCL.set_pending_producers(lq_idx, count)` replaces
+  `s.lq_core.state_lq[lq_idx]["pending_producers"] = 1`. The parent now
+  calls these via `parent_sq_set_dependent` / `parent_lq_set_pending_producers`
+  CallerIfcCL ports (R26 compliant). Children own their state writes,
+  following the same direct-write pattern as `SQStoreCL.store_complete`
+  (same-tick visibility). Verification: LQCore 117, SQStore 116, LSQParent
+  265 — all PASS across PYTHONHASHSEED 0/1/42/100. CL checker tests 44/44
+  PASS. R15 on lsq_parent_cl.py: 72 → 70 errors (the two specific cases
+  eliminated; remaining 70 are other pre-existing direct writes out of
+  scope). No new false positives introduced.
+
 - 2026-07-25: **CL checker R_VAR audit + no_suppress fix.** Ran the CL
   checker R_VAR rule against all 39 o3 components (1421 variables).
   Result: 0 R_VAR violations — all var naming prefix issues from prior

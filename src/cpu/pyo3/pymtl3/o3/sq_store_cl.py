@@ -663,6 +663,33 @@ class SQStoreCL(Component):
             method=_store_complete_method(), rdy=lambda: True
         )
 
+        # Layer 1: set_dependent_by_seq CalleeIfcCL — StoreSet predicted producer
+        # dependents bit setup (Spec §1.13, ADR 0024 D3/C3).  Called by the
+        # parent's up_process to mark LQ entry lq_idx as dependent on the SQ
+        # entry whose seqnum == producer_seq.  Does a CAM search of state_sq
+        # for the matching producer entry and sets the dependents bit.
+        #
+        # Replaces the parent's direct write to s.sq_store.state_sq[sq_idx]
+        # ["dependents"][lq_idx] = True (R15/R26 violation — parent writing
+        # child state).  Now the child writes its own state via this method,
+        # following the same direct-state-write pattern as store_complete.
+        def _set_dependent_by_seq_method():
+            def method(producer_seq, lq_idx):
+                for sq_idx in range(s.cfg_sq_size):
+                    entry = s.state_sq[sq_idx]
+                    if (
+                        entry["valid"]
+                        and entry["seqnum"] == producer_seq
+                    ):
+                        entry["dependents"][lq_idx] = True
+                        break
+
+            return method
+
+        s.set_dependent_by_seq = CalleeIfcCL(
+            method=_set_dependent_by_seq_method(), rdy=lambda: True
+        )
+
         # Layer 1: has_stores_to_wb CalleeIfcCL — combinational read (Spec §1.4)
         # FENCE predecessor draining gate: returns True when storesToWB > 0.
         # Read-only — no pending buffer needed (combinational state_* read).
@@ -736,6 +763,9 @@ class SQStoreCL(Component):
         # (Spec §3.11) when consecutive completed=1 entries are at the SQ head.
 
         # Layer 2-4: @update_once
+        # cl_check: allow=R15  Same-tick state_sq visibility required for
+        # combined-call pattern (insert+execute_store same cycle) and fsm
+        # state transitions read by subsequent @update_once blocks.
         @update_once
         def up_process():
             # Process insert — dispatch insert (phys_addr set later by set_phys_addr)
@@ -895,6 +925,8 @@ class SQStoreCL(Component):
         # FSM now transitions to 'waiting_data' (data NOT yet present) instead
         # of directly to 'executed'. If data is already valid (STD-before-STA),
         # transition directly to 'executed' in the same pass.
+        # cl_check: allow=R15  Same-tick state_sq fsm visibility required so
+        # up_once_dependents_broadcast/store_executed observe fsm='executed'.
         @update_once
         def up_once_store_translated():
             for idx in range(s.cfg_sq_size):
@@ -940,6 +972,8 @@ class SQStoreCL(Component):
         # after STA (DTLB). Must run BEFORE up_once_dependents_broadcast and
         # up_once_store_executed (which check fsm=='executed') so the
         # broadcast/firing happens in the SAME cycle the data arrives.
+        # cl_check: allow=R15  Same-tick state_sq fsm visibility required
+        # so broadcast/store_executed blocks observe fsm='executed'.
         @update_once
         def up_once_waiting_data_to_executed():
             for idx in range(s.cfg_sq_size):
@@ -987,6 +1021,8 @@ class SQStoreCL(Component):
         # parent time to set dependents bits after set_phys_addr before SQ
         # gives up and sets the flag without firing (no spurious wakeups).
         # Must run AFTER up_once_store_translated (which sets fsm='executed').
+        # cl_check: allow=R15  Same-tick state_sq visibility (dependents_broadcast
+        # one-shot flag) required to prevent duplicate broadcasts.
         @update_once
         def up_once_dependents_broadcast():
             # Refresh cursor from committed state (advanced in @update_ff
@@ -1028,6 +1064,8 @@ class SQStoreCL(Component):
         # One-shot per entry (gated by issue_store_called flag).  Must run
         # AFTER up_once_store_translated (which sets fsm='executed') — same
         # constraint pattern as up_once_dependents_broadcast.
+        # cl_check: allow=R15  Same-tick state_sq visibility (issue_store_called
+        # one-shot flag) required to prevent duplicate store_executed calls.
         @update_once
         def up_once_store_executed():
             for idx in range(s.cfg_sq_size):
@@ -1050,6 +1088,8 @@ class SQStoreCL(Component):
         # entry with canWB=True and !committed is found and storeInFlight is
         # False, issues dcache_store_pa_req and stages next_storeInFlight=True.
         # TSO serialization: one D-Cache store in flight globally per cycle.
+        # cl_check: allow=R15  Same-tick state_sq visibility (canWB/completed)
+        # required for writeback pipeline progression within the same cycle.
         @update_once
         def up_once_writeback_stores():
             # Refresh next_* from state_* (state_* was committed in @update_ff
@@ -1275,6 +1315,9 @@ class SQStoreCL(Component):
         # ADR 0021 C3).  Scans SQ for entries with has_stale_translation=True
         # and stale_retranslate_in_flight=False, issues translate_req and
         # sets stale_retranslate_in_flight=True to prevent duplicate requests.
+        # cl_check: allow=R15  Same-tick state_sq visibility required:
+        # stale_retranslate_in_flight must be visible to prevent duplicate
+        # translate_req re-issue in the same cycle.
         @update_once
         def up_once_tlbi_stale_scan():
             for idx in range(s.cfg_sq_size):

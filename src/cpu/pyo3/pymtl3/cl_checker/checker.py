@@ -110,6 +110,11 @@ class CLChecker:
         self.rules: List[Rule] = [cls() for cls in selected]
         self.severity_filter = severity_filter
         self.no_suppress = no_suppress
+        # Propagate no_suppress to each rule instance so is_suppressed()
+        # calls inside rule.check() can honor it. Rules that don't read
+        # this attribute are unaffected.
+        for rule in self.rules:
+            rule.no_suppress = no_suppress
         self.total_waivers = 0
 
     def check_file(self, filepath: str) -> List[Violation]:

@@ -33,11 +33,14 @@ class RVarPrefix(BaseRule):
 
     def check(self, comp: ComponentInfo, source_lines: List[str]) -> List[Violation]:
         violations = []
+        # no_suppress is set by CLChecker.__init__ (defaults to False if
+        # the rule is used standalone, e.g., in unit tests).
+        no_suppress = getattr(self, "no_suppress", False)
 
         # 1. Name collision detection
         collisions = detect_name_collisions(comp.variables)
         for name1, name2, line in collisions:
-            if not is_suppressed(source_lines, line, "R_VAR"):
+            if not is_suppressed(source_lines, line, "R_VAR", no_suppress):
                 violations.append(Violation(
                     rule="R_VAR",
                     severity="error",
@@ -64,7 +67,7 @@ class RVarPrefix(BaseRule):
                     var_name, var_info, usage_map)
                 if mismatch:
                     line = var_info.line
-                    if not is_suppressed(source_lines, line, "R_VAR"):
+                    if not is_suppressed(source_lines, line, "R_VAR", no_suppress):
                         violations.append(Violation(
                             rule="R_VAR",
                             severity="error",
@@ -76,7 +79,7 @@ class RVarPrefix(BaseRule):
                 continue
 
             line = var_info.line
-            if is_suppressed(source_lines, line, "R_VAR"):
+            if is_suppressed(source_lines, line, "R_VAR", no_suppress):
                 continue
 
             # Determine suggested prefix based on usage

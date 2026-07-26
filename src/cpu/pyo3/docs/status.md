@@ -1,15 +1,26 @@
 # PyO3 CL Model - Project Status
 
-Last updated: 2026-07-26 (session: LSQ constraint cycle fixes A1/B1+B3/C10 + C1 scan bound + TLBI stale-mark direct-write fix)
+Last updated: 2026-07-26 (session: CL checker — sub-component state write detection at any depth + R15/R26 fix for parent direct child-state writes)
 
 ## Current Focus
 
-LSQ constraint cycle resolution. All three cycles (A: LQ insert/set_phys_addr,
-B: LQ violation_check, C: SQ forward_query) are RESOLVED with three distinct
-patterns documented in pyo3-debug skill Trap #17. C1 bounds per-cycle
-dependents broadcasts to `cfg_load_ports` (round-robin cursor in @update_ff).
-TLBI stale-marking moved from @update_ff (1-cycle delay) to direct @update_once
-writes with `U(scan) < U(mark)` to prevent the cross-component cycle.
+CL checker improvement + CL model R15/R26 fix. The CL checker's
+`extract_writes_with_values` (in `ast_utils.py`) now detects sub-component
+state writes of ANY depth — `s.<sub>.<state_X>` and arbitrary chains like
+`s.a.b.c.d.e.f.g.h.state_X`. Previously only 2-level (`s.state_X`) and
+hardcoded 3-level patterns were detected. The fix is a single attribute-chain
+walker (`_get_tracked_attr_from_s_chain`) that returns the first tracked
+attribute (closest to `s`) encountered while walking toward the root.
+
+Two R15/R26 violations in `lsq_parent_cl.py::up_process` (parent directly
+writing child state) are now FIXED via two new CalleeIfcCL methods:
+- `SQStoreCL.set_dependent_by_seq(producer_seq, lq_idx)` — replaces
+  parent's `s.sq_store.state_sq[sq_idx]["dependents"][lq_idx] = True`
+- `LQCoreCL.set_pending_producers(lq_idx, count)` — replaces parent's
+  `s.lq_core.state_lq[lq_idx]["pending_producers"] = 1`
+
+Children now own their state writes via CalleeIfcCL, following the same
+direct-state-write pattern as `SQStoreCL.store_complete` (same-tick visibility).
 
 ## Test Status
 
@@ -46,6 +57,39 @@ Block-level unit tests (verified 2026-07-23 against HEAD):
 
 ## Recent Changes
 
+- **2026-07-26** — CL checker: sub-component state write detection at any depth + R15/R26 fix.
+  - **`ast_utils.py::_get_tracked_attr_from_s_chain`** — rewrote from hardcoded
+    2-level/3-level `isinstance` checks to a single `while`-loop walker that
+    supports arbitrary depth (10+ levels verified). Returns the FIRST tracked
+    attribute (closest to `s`) in the chain. Non-`s`-rooted chains return None.
+  - **`ast_utils.py::_get_s_mutation_base`** — added fallbacks to
+    `_get_s_sub_state_base` / `_get_tracked_attr_from_s_chain` so deep
+    mutation calls like `s.a.b.c.state_X[i].append(...)` are detected.
+  - **`ast_utils.py::_check_target`** (nested attribute write branch) — added
+    fallback to `_get_tracked_attr_from_s_chain` for deep field writes like
+    `s.sub.state_X.field = ...`.
+  - **`ast_utils.py::extract_writes_with_values`** — local `_get_alias_base`
+    closure now delegates to the module-level helper, so aliases to sub-component
+    state arrays (e.g. `sq_entry = s.sq_store.state_sq[sq_idx]` then
+    `sq_entry["dependents"][lq_idx] = True`) are detected at any depth.
+  - **`sq_store_cl.py`** — added `set_dependent_by_seq` CalleeIfcCL method
+    (CAM search SQ by seqnum + set dependents bit). Direct state write,
+    same-tick visibility, same pattern as `store_complete`.
+  - **`lq_core_cl.py`** — added `set_pending_producers` CalleeIfcCL method
+    (set LQ entry's pending_producers counter). Direct state write.
+  - **`lsq_parent_cl.py`** — added `parent_sq_set_dependent` and
+    `parent_lq_set_pending_producers` CallerIfcCL ports (wired to the new
+    child CalleeIfcCL methods). Replaced parent's direct writes to
+    `s.sq_store.state_sq[...]["dependents"][...]` and
+    `s.lq_core.state_lq[...]["pending_producers"]` in `up_process` with
+    calls through these ports.
+  - Tests: LQCore 117, SQStore 116, LSQParent 265 — all PASS across
+    PYTHONHASHSEED 0/1/42/100. CL checker tests 44/44 PASS.
+  - R15 on lsq_parent_cl.py: 72 → 70 errors (the two specific cases eliminated;
+    remaining 70 are other pre-existing direct writes not in scope of this fix).
+  - Verified: no new false positives introduced; child components sq_store_cl.py
+    and lq_core_cl.py still pass R15 cleanly (24 waivers applied for
+    intentional same-tick direct writes, same as before).
 - **2026-07-26** — LSQ constraint cycle resolution + TLBI stale-mark fix.
   - **Cycle A (A1):** Split `LQCoreCL.up_process` into phase1 (insert/set_phys_addr
     processing) and phase2 (violation/force_complete continuation). Added

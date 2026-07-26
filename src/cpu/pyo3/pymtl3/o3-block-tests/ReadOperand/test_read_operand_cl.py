@@ -82,21 +82,39 @@ class TestFromIQ:
 class TestProcessing:
     """@update_once processing (Spec §3.1).
 
-    New architecture: fromIQ -> @update_ff (commit to state_fromiq) ->
-    @update_once (process state_fromiq). So processing happens 1 tick
-    after fromIQ is called.
+    New architecture (CL 5-layer pattern, 1-tick buffered):
+      fromIQ() -> pending_fromiq
+      Tick N+1: @update_ff commits pending_fromiq -> state_fromiq;
+                @update_once sees OLD state_fromiq (None) -> no-op
+      Tick N+2: @update_once sees committed state_fromiq -> process +
+                set _pending_fromiq_clear; @update_ff clears state_fromiq
+
+    So processing completes 2 ticks after fromIQ() is called. The rdy
+    check includes _pending_fromiq_clear so IQ can issue a new request in
+    the same cycle as the clear (preserving 1-tick back-to-back latency
+    for subsequent instructions).
     """
 
     def test_process_clears_state_after_tick(self):
-        """Spec: @update_once processes state_fromiq, clears it."""
+        """Spec: @update_once processes state_fromiq, clears it (2-tick path)."""
         dut = make_read_operand()
         inst = MockInstruction(seqnum=42, op_class="IntAluOp")
         req = make_iq_issue_req(inst, fu_idx=0)
         dut.fromIQ(req)
-        # Tick 1: @update_ff commits pending_fromiq -> state_fromiq,
-        #         @update_once processes state_fromiq -> handoff + clear
+        # Tick 1: @update_ff commits pending_fromiq -> state_fromiq.
+        #         @update_once sees OLD state_fromiq (None) -> no-op.
         dut.sim_tick()
-        assert dut.state_fromiq is None
+        assert dut.state_fromiq is req, (
+            "After tick 1, state_fromiq should hold the committed request "
+            "(not yet processed by @update_once)"
+        )
+        # Tick 2: @update_once processes state_fromiq -> handoff + set
+        #         _pending_fromiq_clear; @update_ff clears state_fromiq.
+        dut.sim_tick()
+        assert dut.state_fromiq is None, (
+            "After tick 2, state_fromiq should be cleared by @update_ff "
+            "after @update_once processed it"
+        )
 
     def test_no_handoff_without_fromiq(self):
         """Spec §3.1: no fromIQ call -> no handoff."""

@@ -1535,8 +1535,10 @@ class TestDependentsBroadcast:
         assert dut.state_sq[0]["dependents_broadcast"] is False
 
     def test_broadcast_fires_on_executed_fsm_with_dependents(self):
-        """When an SQ entry reaches fsm=='executed' with at least one
-        dependent bit set, dependents_broadcast CallerIfcCL fires once."""
+        """When an SQ entry reaches fsm=='executed', dependents_broadcast
+        CallerIfcCL fires once. C10: the broadcast fires regardless of
+        dependents bits (dynamic deps tracked on LQ via waiting_sq_idx),
+        so we set the bit BEFORE fsm='executed' to verify it's in the payload."""
         dut = make_sq_store()
         broadcast_calls = []
         dut.dependents_broadcast.method = lambda *a, **k: broadcast_calls.append(a)
@@ -1545,12 +1547,12 @@ class TestDependentsBroadcast:
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.state_sq[0]["data_valid"] = True
-        dut.sim_tick(); dut.sim_tick()
-        # set_phys_addr + data_valid triggers up_once_store_translated → fsm='executed'
-        # Set a dependent bit so the broadcast has a payload
+        # C10: Set dependents bit BEFORE fsm='executed' so the broadcast
+        # (which fires immediately when fsm='executed') carries the bit.
         dut.state_sq[0]["dependents"][3] = True
-        broadcast_calls.clear()
-        dut.sim_tick()  # up_once_dependents_broadcast fires
+        dut.sim_tick()  # up_once_store_translated → fsm='executed'
+        # Broadcast fires in the SAME tick (up_once_dependents_broadcast runs
+        # after up_once_store_translated).
         assert len(broadcast_calls) == 1, (
             f"expected 1 broadcast, got {len(broadcast_calls)}"
         )
@@ -1569,9 +1571,10 @@ class TestDependentsBroadcast:
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.state_sq[0]["data_valid"] = True
-        dut.sim_tick(); dut.sim_tick()
+        # C10: Set dependents bit BEFORE fsm='executed' (broadcast fires
+        # immediately when fsm transitions to 'executed').
         dut.state_sq[0]["dependents"][0] = True
-        # First broadcast
+        # First broadcast (fires when fsm='executed')
         dut.sim_tick()
         assert len(broadcast_calls) == 1
         assert dut.state_sq[0]["dependents_broadcast"] is True
@@ -1582,9 +1585,15 @@ class TestDependentsBroadcast:
             "broadcast must be one-shot (dependents_broadcast flag)"
         )
 
-    def test_broadcast_skipped_when_no_dependents(self):
-        """When no dependents bits are set, the CallerIfcCL is NOT invoked
-        (avoids spurious wakeups)."""
+    def test_broadcast_fires_even_without_dependents_bits(self):
+        """C10: When an SQ entry reaches fsm=='executed', the broadcast fires
+        even if no dependents bits are set. This is required because dynamic
+        dependencies (discovered by forward_query at execute time) are tracked
+        on the LQ entry via waiting_sq_idx, NOT in the SQ dependents bitvector.
+        Without this broadcast, dynamically-dependent loads would never be
+        un-stalled. The LQ side (up_once_dependents_unstall) checks
+        waiting_sq_idx == sq_idx for dynamic matches, so a broadcast with an
+        empty bitvector is a no-op for static deps but un-stalls dynamic deps."""
         dut = make_sq_store()
         broadcast_calls = []
         dut.dependents_broadcast.method = lambda *a, **k: broadcast_calls.append(a)
@@ -1593,17 +1602,21 @@ class TestDependentsBroadcast:
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.state_sq[0]["data_valid"] = True
-        dut.sim_tick(); dut.sim_tick()
-        # No dependents bits set — broadcast should NOT fire
+        # No dependents bits set — C10: broadcast STILL fires on fsm='executed'
         assert all(not b for b in dut.state_sq[0]["dependents"])
-        dut.sim_tick()
-        assert len(broadcast_calls) == 0
-        # But the one-shot flag should still be set (entry is "done" broadcasting)
+        broadcast_calls.clear()
+        dut.sim_tick()  # fsm='executed' → broadcast fires
+        assert len(broadcast_calls) == 1, (
+            f"C10: broadcast must fire even without dependents bits, "
+            f"got {len(broadcast_calls)}"
+        )
+        # And the one-shot flag is set
         assert dut.state_sq[0]["dependents_broadcast"] is True
 
     def test_broadcast_passes_sq_idx_and_bitvector(self):
         """dependents_broadcast fires (sq_idx, dependents_bitvector) —
-        the bitvector is a list of bools width LQSize."""
+        the bitvector is a list of bools width LQSize. C10: bits must be
+        set BEFORE fsm='executed' (broadcast fires immediately on transition)."""
         dut = make_sq_store(cfg_lq_size=16)
         broadcast_calls = []
         dut.dependents_broadcast.method = lambda *a, **k: broadcast_calls.append(a)
@@ -1612,10 +1625,10 @@ class TestDependentsBroadcast:
         dut.sim_tick(); dut.sim_tick()
         dut.set_phys_addr(idx=0, phys_addr=0x1000)
         dut.state_sq[0]["data_valid"] = True
-        dut.sim_tick(); dut.sim_tick()
+        # C10: Set dependents bits BEFORE fsm='executed' so they're in the payload.
         dut.state_sq[0]["dependents"][5] = True
         dut.state_sq[0]["dependents"][10] = True
-        dut.sim_tick()
+        dut.sim_tick()  # fsm='executed' → broadcast fires
         assert len(broadcast_calls) == 1
         sq_idx, bv = broadcast_calls[0]
         assert sq_idx == 0

@@ -151,8 +151,11 @@ TEST_CASES: Dict[str, Tuple[List[str], List[str]]] = {
 
     # --- R24: dynamic list operations ---
     "bad_r24_dynamic_alloc.py": (
-        ["R24"],  # Primary target
-        ["R14", "R14a", "R14b", "R15", "R16", "R18",
+        # R15 also fires correctly: s._state_queue.append() in @update_once
+        # is a state_ write outside @update_ff (detected after mutator-call
+        # write tracking was added to extract_writes).
+        ["R15", "R24"],  # Primary target plus expected R15
+        ["R14", "R14a", "R14b", "R16", "R18",
          "R19", "R20", "R21", "R22", "R23", "R26"],
     ),
 

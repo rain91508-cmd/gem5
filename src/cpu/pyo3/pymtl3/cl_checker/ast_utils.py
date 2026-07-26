@@ -91,6 +91,61 @@ class ComponentInfo:
 # Only these prefixes are recognized for R_VAR
 RECOGNIZED_PREFIXES = ("pending_", "next_", "state_", "cfg_", "_cfg_")
 
+# Methods that mutate the receiver (list/dict/set in place).
+# Calls of the form s.X[i].<method>(...) or s.X.<method>(...) where <method>
+# is in this set count as writes to s.X.
+MUTATOR_METHODS = frozenset({
+    # list
+    "append", "extend", "insert", "remove", "pop", "clear", "sort", "reverse",
+    # dict
+    "update", "setdefault", "popitem",
+    # set
+    "add", "discard",
+})
+
+# Subset of MUTATOR_METHODS that empty the receiver entirely.
+# These are treated as "clear writes" (equivalent to assigning None / empty
+# collection / initial value) for clear-write filtering in usage maps.
+CLEAR_METHODS = frozenset({"clear"})
+
+
+def _get_s_mutation_base(node: ast.Call) -> Optional[str]:
+    """If node is a mutating method call on s.X or s.X[...], return 'X'.
+
+    Handles patterns (any depth, including sub-component state):
+      s.X.append(...)              -> "X"
+      s.X[i].append(...)           -> "X"
+      s.X[i][j].pop(...)           -> "X"
+      s.X.y.append(...)             -> "X"  (rare, but still a mutation of s.X.y)
+      s.sub.state_X[i].append(...)  -> "state_X"   (sub-component state)
+      s.a.b.c.state_X.pop(...)     -> "state_X"   (deep sub-component)
+
+    Returns None if the call is not a mutator on a s.X base.
+    """
+    if not isinstance(node, ast.Call):
+        return None
+    if not isinstance(node.func, ast.Attribute):
+        return None
+    if node.func.attr not in MUTATOR_METHODS:
+        return None
+    receiver = node.func.value
+    # Walk through Subscript chain to reach the base attribute
+    if isinstance(receiver, ast.Subscript):
+        # Try 2-level first (s.X[i] -> "X"), then fall back to deeper
+        # sub-component state chains (s.sub.state_X[i] -> "state_X").
+        base = _get_s_subscript_base(receiver)
+        if base is not None:
+            return base
+        return _get_s_sub_state_base(receiver)
+    # Direct attribute: s.X.append(...) or s.sub.state_X.append(...)
+    if isinstance(receiver, ast.Attribute):
+        # Try 2-level first (s.X -> "X"), then deeper sub-component chains.
+        base = _get_s_attr_name(receiver)
+        if base is not None:
+            return base
+        return _get_tracked_attr_from_s_chain(receiver)
+    return None
+
 
 def classify_prefix(base_name: str) -> str:
     """Classify a variable's base name (no leading underscores) by prefix.
@@ -107,15 +162,20 @@ def classify_prefix(base_name: str) -> str:
 # Suppression checking
 # ---------------------------------------------------------------------------
 
-def is_suppressed(source_lines: List[str], line_no: int, rule: str) -> bool:
+def is_suppressed(source_lines: List[str], line_no: int, rule: str,
+                  no_suppress: bool = False) -> bool:
     """Check if a violation at line_no is suppressed by # cl_check: allow.
 
     line_no is 1-based. Returns True if suppressed.
+
+    If no_suppress=True, always returns False (waivers are ignored).
 
     Checks both the violation line itself AND the previous line, so waivers
     can be placed either inline (same line) or on the line above the
     declaration (a common convention for multi-statement blocks).
     """
+    if no_suppress:
+        return False
     if line_no < 1 or line_no > len(source_lines):
         return False
     line_text = source_lines[line_no - 1]
@@ -164,6 +224,85 @@ def _get_s_subscript_base(target: ast.AST) -> Optional[str]:
     while isinstance(current, ast.Subscript):
         current = current.value
     return _get_s_attr_name(current)
+
+
+# Tracked variable prefixes (state_*, pending_*, next_* with optional _ prefix).
+# Used for sub-component state write detection (s.<sub>.<state_X>).
+_TRACKED_PREFIXES = ("pending_", "next_", "state_")
+
+
+def _is_tracked_attr_name(name: str) -> bool:
+    """Return True if name (without leading _) starts with a tracked prefix."""
+    base = name.lstrip("_")
+    return any(base.startswith(p) for p in _TRACKED_PREFIXES)
+
+
+def _get_tracked_attr_from_s_chain(node: ast.AST) -> Optional[str]:
+    """If `node` is an attribute chain rooted at `s` that contains a tracked
+    attribute, return the tracked attribute name. Otherwise None.
+
+    Supports arbitrary depth (no level limit). The tracked attribute is the
+    FIRST attribute in the chain (walking from `s` outward) whose name
+    matches a tracked prefix (state_*, pending_*, next_*). Intermediates
+    between `s` and the tracked attribute are sub-component attribute names
+    and may be any depth.
+
+    Handles (non-exhaustive):
+      s.state_X                  -> "state_X"
+      s.state_X.field            -> "state_X"
+      s.sub.state_X              -> "state_X"
+      s.sub.state_X.field        -> "state_X"
+      s.a.b.c.d.state_X          -> "state_X"
+      s.a.b.c.d.e.f.g.h.i.state_X -> "state_X"   (10+ levels)
+
+    Non-tracked chains (root is not `s`, or no tracked attribute) return None:
+      some_var.state_X           -> None (root not `s`)
+      s.sub.field                -> None (no tracked attribute in chain)
+    """
+    if not isinstance(node, ast.Attribute):
+        return None
+    # Collect attribute names from the outermost Attribute down to the root.
+    # Walk: node (Attribute) -> node.value (Attribute or Name) -> ...
+    chain = []
+    cur: ast.AST = node
+    while isinstance(cur, ast.Attribute):
+        chain.append(cur.attr)
+        cur = cur.value
+    # The root must be `s` (ast.Name with id "s"). Anything else (e.g. a
+    # local variable, a call result) means this chain is not rooted at `s`.
+    if not (isinstance(cur, ast.Name) and cur.id == "s"):
+        return None
+    # chain is in outermost-first order; reverse to walk s -> outward,
+    # matching the textual order (s.attr0.attr1.attr2...).
+    chain.reverse()
+    # Return the FIRST tracked attribute encountered (closest to `s`).
+    # This is the tracked variable; subsequent attributes are fields/sub-fields.
+    for attr in chain:
+        if _is_tracked_attr_name(attr):
+            return attr
+    return None
+
+
+def _get_s_sub_state_base(target: ast.AST) -> Optional[str]:
+    """Walk nested Subscript nodes to find the base tracked attribute.
+
+    Like _get_s_subscript_base, but also handles sub-component state access
+    patterns of arbitrary depth (e.g. `s.<sub>.<state_X>[...]` or
+    `s.<a>.<b>.<c>.<state_X>[...]`). Returns the tracked attribute name
+    (e.g. "state_lq") or None.
+
+    Handles (non-exhaustive):
+      s.state_X[i]                    -> "state_X"
+      s.state_X[i][j]                 -> "state_X"
+      s.sub.state_X[i]                -> "state_X"
+      s.sub.state_X[i][j]             -> "state_X"
+      s.a.b.c.d.state_X[i]            -> "state_X"
+      s.a.b.c.d.state_X[i][j]         -> "state_X"
+    """
+    current = target
+    while isinstance(current, ast.Subscript):
+        current = current.value
+    return _get_tracked_attr_from_s_chain(current)
 
 
 def _get_call_func_name(node: ast.Call) -> Optional[str]:
@@ -300,7 +439,8 @@ class SignalAccess:
 def extract_writes(body: ast.AST) -> List[SignalAccess]:
     """Extract all s.XXX write targets from an AST body.
 
-    Detects: s.XXX = ..., s.XXX[idx] = ..., s.XXX <<= ..., s.XXX @= ...
+    Detects: s.XXX = ..., s.XXX[idx] = ..., s.XXX <<= ..., s.XXX @= ...,
+             and mutating method calls like s.X[i].append(...), s.X.pop(...).
     """
     writes = []
 
@@ -311,6 +451,15 @@ def extract_writes(body: ast.AST) -> List[SignalAccess]:
 
         def visit_AugAssign(self, node):
             self._check_target(node.target, node.lineno, node.col_offset)
+            self.generic_visit(node)
+
+        def visit_Call(self, node):
+            # Detect mutating method calls on s.X or s.X[...]:
+            #   s._pending_fq_push_insts[tid].append(inst)
+            #   s._pending_pop_count.pop(0)
+            base = _get_s_mutation_base(node)
+            if base:
+                writes.append(SignalAccess(base, node.lineno, node.col_offset))
             self.generic_visit(node)
 
         def _check_target(self, target, line, col):
@@ -338,11 +487,24 @@ def _is_cleared_value(node: ast.expr, init_node: Optional[ast.expr] = None) -> b
 
     A cleared value is:
     - None or 0 literal
+    - Empty collection literal: [], {}, () (semantically "emptied")
     - The construct's initial value (if init_node is provided and matches)
     """
     if isinstance(node, ast.Constant):
         if node.value is None or node.value == 0:
             return True
+        # Empty tuple is a Constant in Python 3.8+
+        if node.value == ():
+            return True
+    # Empty list literal: []
+    if isinstance(node, ast.List) and not node.elts:
+        return True
+    # Empty dict literal: {}
+    if isinstance(node, ast.Dict) and not node.keys:
+        return True
+    # Empty tuple literal: () (in older Python AST representations)
+    if isinstance(node, ast.Tuple) and not node.elts:
+        return True
     if init_node is not None and ast_literal_equal(node, init_node):
         return True
     # Also check against the array element initial value (for subscript writes)
@@ -380,36 +542,172 @@ def extract_writes_with_values(
     Returns list of (attr_name, line, is_cleared) tuples.
     is_cleared is True if the RHS is None, 0, or matches the variable's initial_value
     from the optional initial_values dict.
+
+    Also detects mutating method calls (s.X[i].append(...), s.X.pop(...), etc.),
+    which are always treated as non-cleared writes (the variable is mutated, not reset).
+
+    Alias tracking: recognizes writes through dict/list element aliases, i.e. patterns
+    like:
+        entry = s.state_X[idx]
+        entry["field"] = val      # detected as write to state_X
+        entry[i] = val            # detected as write to state_X
+
+    Aliases are local Name -> tracked_var_name mappings. They are created on
+    assignments whose RHS is a Subscript or Attribute rooted at s.<tracked_var>,
+    and invalidated when the alias is reassigned to a non-tracked RHS. This lets
+    R15 catch the common CL model pattern of mutating dict-based state through
+    local references, which previously bypassed the check.
     """
     writes = []
 
+    # Determine which tracked prefixes we care about for alias RHS.
+    # Aliases are only meaningful for state_* (R15) — but tracking pending_*/next_*
+    # aliases too doesn't hurt: they don't violate R15, and the consumer filters by
+    # prefix anyway. Match _VAR_PATTERN-equivalent: pending_*, next_*, state_* (with
+    # optional leading _).
+    _ALIAS_PREFIXES = ("pending_", "next_", "state_")
+
+    def _is_tracked_attr_name(name: str) -> bool:
+        """Return True if name (without leading _) starts with a tracked prefix."""
+        base = name.lstrip("_")
+        return any(base.startswith(p) for p in _ALIAS_PREFIXES)
+
+    def _get_alias_base(node: ast.expr) -> Optional[str]:
+        """If `node` is `s.<tracked>` or a Subscript/Attribute chain rooted at
+        `s.<tracked>`, return the tracked attribute name. Otherwise None.
+        Walks nested Subscript/Attribute so `s.state_X[i]`, `s.state_X[i][j]`,
+        `s.state_X.field`, etc. all resolve to `state_X`.
+
+        Also handles 3-level sub-component chains rooted at `s.<sub>.<tracked>`
+        (e.g. `s.sq_store.state_sq[idx]` -> "state_sq", `s.lq_core.state_lq[i]`
+        -> "state_lq"). This lets R15 catch alias writes through sub-component
+        state arrays, e.g.:
+            sq_entry = s.sq_store.state_sq[sq_idx]
+            sq_entry["dependents"][lq_idx] = True   # write to state_sq
+        """
+        current = node
+        # Peel Subscript wrappers (s.state_X[i] -> s.state_X)
+        while isinstance(current, ast.Subscript):
+            current = current.value
+        # Now `current` is an Attribute chain. Use the module-level helper
+        # which handles both 2-level (s.state_X) and 3-level (s.sub.state_X)
+        # tracked attribute roots.
+        return _get_tracked_attr_from_s_chain(current)
+
     class WriteVisitor(ast.NodeVisitor):
+        def __init__(self):
+            # local_var -> tracked_attr_name (e.g. {"entry": "state_lq"})
+            self._alias_map: Dict[str, str] = {}
+
         def visit_Assign(self, node):
+            # Track alias: `entry = s.state_X[idx]` or `entry = s.state_X.field`.
+            # Visit RHS first (records reads on RHS), then handle targets.
+            # NOTE: We do NOT call self.visit(node.value) here because the
+            # standalone extract_reads pass handles reads. We only need to
+            # detect alias creation, which is done in the target loop below.
             for target in node.targets:
+                # Alias creation: target is a Name, RHS is Subscript/Attribute
+                # rooted at s.<tracked>.
+                if isinstance(target, ast.Name):
+                    rhs = node.value
+                    if isinstance(rhs, (ast.Subscript, ast.Attribute)):
+                        alias_base = _get_alias_base(rhs)
+                        if alias_base:
+                            self._alias_map[target.id] = alias_base
+                        else:
+                            # Reassignment to a non-tracked RHS: invalidate
+                            # any stale alias to prevent false positives.
+                            self._alias_map.pop(target.id, None)
+                    else:
+                        self._alias_map.pop(target.id, None)
                 self._check_target(target, node.lineno, node.col_offset, node.value)
 
         def visit_AugAssign(self, node):
+            # e.g. s.pending_x[tid] += 1 (atomic read-modify-write on s.X directly)
             self._check_target(node.target, node.lineno, node.col_offset, None)
             self.generic_visit(node)
 
+        def visit_For(self, node):
+            # for x in s.state_X: -> track x as alias to state_X (so
+            # subsequent x["field"] = val is detected).
+            iter_alias = _get_alias_base(node.iter)
+            if iter_alias and isinstance(node.target, ast.Name):
+                self._alias_map[node.target.id] = iter_alias
+            self.generic_visit(node)
+
+        def visit_Call(self, node):
+            # Detect mutating method calls on s.X or s.X[...].
+            # .clear() counts as a clear write (is_cleared=True) since it
+            # empties the collection (equivalent to reset); other mutators
+            # (append, extend, pop, etc.) are non-clear data writes.
+            base = _get_s_mutation_base(node)
+            if base:
+                is_clear = (isinstance(node.func, ast.Attribute)
+                            and node.func.attr in CLEAR_METHODS)
+                writes.append((base, node.lineno, is_clear))
+            self.generic_visit(node)
+
         def _check_target(self, target, line, col, value):
+            # Direct write: s.XXX = ...
             attr_name = _get_s_attr_name(target)
             if attr_name:
                 init_node = initial_values.get(attr_name) if initial_values else None
                 is_cleared = _is_cleared_value(value, init_node) if value else False
                 writes.append((attr_name, line, is_cleared))
+            # Direct subscript write: s.XXX[idx] = ... or s.XXX[i][j] = ...
+            # Also handles 3-level sub-component state writes:
+            #   s.<sub>.<state_X>[idx] = ...     (e.g. s.lq_core.state_lq[i]["f"] = v)
+            #   s.<sub>.<state_X>[i][j] = ...    (e.g. s.sq_store.state_sq[i]["d"][j] = v)
             if isinstance(target, ast.Subscript):
                 attr_name = _get_s_subscript_base(target)
                 if attr_name:
                     init_node = initial_values.get(attr_name) if initial_values else None
                     is_cleared = _is_cleared_value(value, init_node) if value else False
                     writes.append((attr_name, line, is_cleared))
+                else:
+                    # 2-level base not found — try 3-level tracked base
+                    # (s.<sub>.<state_X>[idx]). This catches direct writes to
+                    # sub-component state arrays that the 2-level helper misses.
+                    sub_state = _get_s_sub_state_base(target)
+                    if sub_state:
+                        init_node = initial_values.get(sub_state) if initial_values else None
+                        is_cleared = _is_cleared_value(value, init_node) if value else False
+                        writes.append((sub_state, line, is_cleared))
+                    else:
+                        # Indirect subscript write: alias[i] = ... where alias
+                        # maps to a tracked variable.
+                        base_node = target
+                        while isinstance(base_node, ast.Subscript):
+                            base_node = base_node.value
+                        if isinstance(base_node, ast.Name) and base_node.id in self._alias_map:
+                            tracked = self._alias_map[base_node.id]
+                            init_node = initial_values.get(tracked) if initial_values else None
+                            is_cleared = _is_cleared_value(value, init_node) if value else False
+                            writes.append((tracked, line, is_cleared))
+            # Nested attribute write: s.X.y = ... (s.X is the base).
+            # Also handles sub-component state field writes of any depth:
+            #   s.sub.state_X.field = ...   -> "state_X"
+            #   s.a.b.c.state_X.field = ... -> "state_X"
             if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Attribute):
                 outer = _get_s_attr_name(target.value)
+                if outer is None:
+                    # 2-level failed — try deeper sub-component state chain.
+                    outer = _get_tracked_attr_from_s_chain(target.value)
                 if outer:
                     init_node = initial_values.get(outer) if initial_values else None
                     is_cleared = _is_cleared_value(value, init_node) if value else False
                     writes.append((outer, line, is_cleared))
+            # Indirect field write: alias.field = ... where alias maps to a
+            # tracked variable (e.g. entry["valid"] = True, where entry is
+            # aliased to s.state_lq[idx]). Note: alias.field uses Attribute
+            # target while alias[i] uses Subscript target (handled above).
+            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                name = target.value.id
+                if name in self._alias_map:
+                    tracked = self._alias_map[name]
+                    init_node = initial_values.get(tracked) if initial_values else None
+                    is_cleared = _is_cleared_value(value, init_node) if value else False
+                    writes.append((tracked, line, is_cleared))
 
     WriteVisitor().visit(body)
     return writes

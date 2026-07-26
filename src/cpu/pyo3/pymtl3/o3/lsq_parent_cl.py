@@ -218,6 +218,17 @@ class LSQParentCL(Component):
         s.parent_sq_set_phys_addr = CallerIfcCL()
         s.parent_sq_set_phys_addr //= s.sq_store.set_phys_addr
 
+        # C3 (R15/R26 fix): CallerIfcCL ports for StoreSet predicted producer
+        # dependents/pending_producers setup.  Replaces direct parent writes to
+        # s.sq_store.state_sq[...]["dependents"][...] and
+        # s.lq_core.state_lq[...]["pending_producers"] in up_process.
+        # Children now own their state writes via CalleeIfcCL methods.
+        s.parent_sq_set_dependent = CallerIfcCL()
+        s.parent_sq_set_dependent //= s.sq_store.set_dependent_by_seq
+
+        s.parent_lq_set_pending_producers = CallerIfcCL()
+        s.parent_lq_set_pending_producers //= s.lq_core.set_pending_producers
+
         # --- VIPT speculative L1 DTLB/D-Cache ports (LSQP-1 fix, ADR 0015) ---
         # CallerIfcCL outputs: DTLBProbeCL drives these → parent aliases.
         s.dtlb_req = (
@@ -1058,21 +1069,19 @@ class LSQParentCL(Component):
             # < U(up_process)), which has already processed the insert and
             # reset pending_producers=0 for entry reuse safety.  Here we
             # set pending_producers=1 + dependents bit on the producer SQ.
+            #
+            # R15/R26 fix: uses CalleeIfcCL methods (parent_sq_set_dependent,
+            # parent_lq_set_pending_producers) instead of directly writing
+            # child state.  The child methods write their own state directly
+            # (same-tick visibility, following SQStoreCL.store_complete pattern).
             if s.pending_insert_load_dependents_setup:
                 producer_seq = s.pending_insert_load_dependents_producer_seq
                 lq_idx = s.pending_insert_load_dependents_lq_idx
-                # CAM search SQ for the producer entry by seqnum
-                for sq_idx in range(s.cfg_sq_size):
-                    sq_entry = s.sq_store.state_sq[sq_idx]
-                    if (
-                        sq_entry["valid"]
-                        and sq_entry["seqnum"] == producer_seq
-                    ):
-                        sq_entry["dependents"][lq_idx] = True
-                        break
+                # CAM search SQ + set dependents bit (delegated to SQStoreCL)
+                s.parent_sq_set_dependent(producer_seq, lq_idx)
                 # Set pending_producers=1 on the LQ entry (after LQCoreCL
                 # insert handler reset it to 0 in this cycle).
-                s.lq_core.state_lq[lq_idx]["pending_producers"] = 1
+                s.parent_lq_set_pending_producers(lq_idx, 1)
                 s.pending_insert_load_dependents_setup = False
                 s.pending_insert_load_dependents_lq_idx = 0
                 s.pending_insert_load_dependents_producer_seq = 0

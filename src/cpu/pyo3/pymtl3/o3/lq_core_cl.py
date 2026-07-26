@@ -647,6 +647,29 @@ class LQCoreCL(Component):
             method=_dependents_update_method(), rdy=lambda: True
         )
 
+        # Layer 1: set_pending_producers CalleeIfcCL — StoreSet predicted
+        # producer setup (Spec §1.13, ADR 0024 D3/C3).  Called by the
+        # parent's up_process to set the pending_producers counter on an LQ
+        # entry for a StoreSet-predicted producer store.  When >0,
+        # up_once_load_translated GATES load execution (parks in fsm='stalled').
+        #
+        # Replaces the parent's direct write to
+        # s.lq_core.state_lq[lq_idx]["pending_producers"] = 1 (R15/R26
+        # violation — parent writing child state).  Now the child writes its
+        # own state via this method, following the same direct-state-write
+        # pattern as SQStoreCL.store_complete (same-tick visibility required
+        # so subsequent @update_once blocks see the new value this cycle).
+        def _set_pending_producers_method():
+            def method(lq_idx, count):
+                if 0 <= lq_idx < s.cfg_lq_size:
+                    s.state_lq[lq_idx]["pending_producers"] = count
+
+            return method
+
+        s.set_pending_producers = CalleeIfcCL(
+            method=_set_pending_producers_method(), rdy=lambda: True
+        )
+
         # Layer 1: tlbi_inv CalleeIfcCL (Spec §1.10, §3.8, ADR 0021 C3)
         # Called by parent (TLBI controller) to invalidate translations for a
         # tid.  Buffers to pending_tlbi_inv[tid]; @update_ff marks all
@@ -759,6 +782,9 @@ class LQCoreCL(Component):
             )
 
         # Layer 2-4: @update_once
+        # cl_check: allow=R15  Same-tick state_lq visibility required for
+        # combined-call pattern (insert+execute_load same cycle) and fsm
+        # state transitions read by subsequent @update_once blocks.
         @update_once
         def up_process():
             # Process insert — dispatch insert (phys_addr set later by set_phys_addr)
@@ -1274,6 +1300,8 @@ class LQCoreCL(Component):
         # so up_once_load_translated re-runs Stage B (forward CAM) / Stage C.
         # Runs BEFORE up_once_load_translated so un-stalled entries are picked
         # up in the SAME cycle (constraint below).
+        # cl_check: allow=R15  Same-tick state_lq visibility (stalled/fsm)
+        # required so up_once_load_translated picks up un-stalled entries.
         @update_once
         def up_once_unstall_partial_forward():
             if s.pending_store_complete_notify:
@@ -1309,6 +1337,8 @@ class LQCoreCL(Component):
         # StoreSet prediction). The waiting_sq_idx field is set by
         # up_once_load_translated when forward_query returns
         # found_waiting_data=True.
+        # cl_check: allow=R15  Same-tick state_lq visibility (stalled/fsm/
+        # pending_producers) required so un-stalled loads resume this cycle.
         @update_once
         def up_once_dependents_unstall():
             if s.pending_dependents_update:
@@ -1372,6 +1402,9 @@ class LQCoreCL(Component):
         # M(tlbi_inv) < U(mark). With U(scan) < U(mark), scan re-translates
         # in the NEXT cycle (1-cycle delay for re-translation, but
         # has_stale_translation is visible after 1 tick as required).
+        # cl_check: allow=R15  Same-tick state_lq visibility required:
+        # has_stale_translation/eff_addr_valid must be visible to
+        # up_once_tlbi_stale_scan (runs after mark) within the same tick.
         @update_once
         def up_once_tlbi_stale_mark():
             for tid in range(s.cfg_max_threads):
@@ -1424,6 +1457,8 @@ class LQCoreCL(Component):
         # fsm='stalled' (no forward_query / dcache_load_pa_req) until
         # up_once_dependents_unstall decrements the counter to 0 and
         # re-triggers fsm='translated'.
+        # cl_check: allow=R15  Same-tick state_lq visibility (fsm/eff_addr_valid/
+        # stalled) required for multi-stage @update_once pipeline (Stage B/C).
         @update_once
         def up_once_load_translated():
             for idx in range(s.cfg_lq_size):
@@ -1607,6 +1642,8 @@ class LQCoreCL(Component):
         # L1_HIT_LAT=1), the block is a no-op — early-ack must be fired by
         # the parent at T_issue (degenerate case, not handled here).
         # -------------------------------------------------------------------
+        # cl_check: allow=R15  Shift register state must update in same tick
+        # to fire fu_early_complete at the correct cycle.
         @update_once
         def up_once_l1_shift():
             if s.cfg_l1_shift_depth == 0:
@@ -1641,6 +1678,8 @@ class LQCoreCL(Component):
         # — IQ's acked_mask is idempotent, so re-ack from L2 is a no-op if L1
         # already acked. Depth = L2_HIT_LAT - ISS_LAT.
         # -------------------------------------------------------------------
+        # cl_check: allow=R15  Shift register state must update in same tick
+        # to fire fu_early_complete at the correct cycle.
         @update_once
         def up_once_l2_shift():
             if s.cfg_l2_shift_depth == 0:
@@ -1675,6 +1714,8 @@ class LQCoreCL(Component):
         # Must run BEFORE up_once_l1_shift/up_once_l2_shift (U constraints
         # below) so the cleared slot is observed by the natural pop.
         # -------------------------------------------------------------------
+        # cl_check: allow=R15  Same-tick shift register visibility required
+        # so l1/l2 shift blocks observe the cleared slot this cycle.
         @update_once
         def up_once_force_ack_clear():
             if not s.pending_force_ack_keys:
