@@ -160,13 +160,6 @@ RISC-V ISA semantics, LSQ constraint cycles, CL checker R15 fix, etc.).
 
 ## Open Issues / TODOs
 
-### RESOLVED — LSQ constraint cycles (2026-07-26)
-
-All three LSQ constraint cycles are RESOLVED (see session_log.md for
-details). The stale NOTE comments in `lq_core_cl.py` and `sq_store_cl.py`
-about "intentional omission" have been REMOVED — the constraints are in
-place. See pyo3-debug skill Trap #17 for the three patterns used.
-
 ### HIGH — SimpleSchedulePass run-to-run nondeterminism
 
 `SimpleSchedulePass` uses `random.shuffle(Q)` to order unconstrained

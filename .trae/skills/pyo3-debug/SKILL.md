@@ -774,15 +774,59 @@ THREE points in a session:
 - **`status.md` `## Current Focus`** — live, single-paragraph
   description of the CURRENT task. Overwritten at task start. Never
   accumulates history.
-- **`status.md` `## Open Issues / TODOs`** — unresolved items,
-  incomplete tasks (moved here from Current Focus), spec gaps
-  escalated to the user.
+- **`status.md` `## Open Issues / TODOs`** — **OPEN items only.**
+  Unresolved bugs, incomplete tasks (moved here from Current Focus),
+  spec gaps escalated to the user. When an item is RESOLVED, it MUST
+  be removed from this section and the resolution recorded in
+  `session_log.md` (see "Resolving a TODO" below). Do NOT leave
+  `### RESOLVED — ...` headers sitting in `status.md` — they bloat
+  the file and obscure what's actually still open.
 - **`session_log.md` `## Historical Session Entries`** — completed
   work archive. Prepend new entries (reverse chronological). Each
   entry: date, one-line summary, root cause, files changed, test
   results. This is the long-term history; `status.md` points here.
+  Resolved TODOs land here as part of the session entry that closed
+  them (with a "Resolves: <TODO title>" line).
 - **`status.md` `## Test Status`** — current pass/fail/timeout
   table for the test suite. Updated after each full or partial run.
+
+### Resolving a TODO
+
+When a `## Open Issues / TODOs` item is fixed or otherwise closed:
+
+1. **Remove it from `status.md` `## Open Issues / TODOs`** — delete
+   the whole `### <priority> — <title>` block. Do NOT leave a
+   `### RESOLVED — <title>` stub; the status board should only show
+   what is still OPEN.
+2. **Record the resolution in `session_log.md`** — either add a new
+   session entry (if a distinct debugging/implementation session) or
+   append a "Resolves: <TODO title>" line to the current session's
+   entry. Include the root cause and the fix (files changed).
+3. **If the resolution is non-obvious or a reusable pitfall**, also
+   add it to the "Known Project Traps" section of this skill.
+
+This keeps `status.md` concise — a reader scanning `## Open Issues
+/ TODOs` sees ONLY work that still needs doing. History lives in
+`session_log.md`.
+
+### Keeping `status.md` concise
+
+`status.md` is a status board, not a narrative. Keep it scannable:
+
+- **`## Current Focus`** — ONE paragraph. If it grows past ~10 lines,
+  move detail to `session_log.md` and leave a summary + pointer.
+- **`## Test Status`** — tables only (PASS/FAIL/TIMEOUT + one-line
+  notes). No prose. Long explanations go to `session_log.md` or an
+  Open Issues entry.
+- **`## Open Issues / TODOs`** — one short paragraph per item
+  (symptom + next step). Multi-paragraph root-cause analysis belongs
+  in `session_log.md`; the TODO just points at it.
+- **`## Recent Changes`** — one-line pointer to `session_log.md`.
+  Never accumulates entries.
+- **`## Reference`** — links to session_log, skill, runners. Static.
+
+If `status.md` grows past ~300 lines, audit each section for content
+that should have moved to `session_log.md`.
 
 ### `status.md` format
 
