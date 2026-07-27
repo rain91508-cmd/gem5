@@ -366,13 +366,28 @@ class BACCL(Component):
                 # without tick_req.  Must gate on _reg_bacStatus (committed
                 # state) to guarantee the Squashing transient persists through
                 # at least one @update_ff commit before transitioning.
-                # bac_resteer now processes the resteer directly (sets
-                # Squashing), so this transition is essential to resume
-                # target generation in the following cycle.
+                # bac_resteer now buffers; up_tick processes the buffer (sets
+                # Squashing via _squash), so this transition is essential to
+                # resume target generation in the following cycle.
                 if s._state_reg_bacStatus[tid] == BACStatus.Squashing:
                     s._next_bacStatus[tid] = BACStatus.Running
                     s._next_pending_resteer_ack[tid] = False
                     status_change = True
+
+                # Process pending bac_resteer (buffered by bac_resteer
+                # CalleeIfcCL method, Priority 4 BAC Block Spec Section 3.6).
+                # Runs after Priority 11 (Squashing -> Running) so a new
+                # resteer can override the transition, and before Phase 1
+                # (checkSignalsAndUpdate) so the Squashing status is visible
+                # to the priority chain. M(bac_resteer_from_fetch) < U(up_tick)
+                # guarantees the buffer is written before up_tick reads it.
+                bac_resteer_req = s._pending_bac_resteer[tid]
+                s._pending_bac_resteer[tid] = None  # Clear after consumption
+                if bac_resteer_req is not None:
+                    new_pc = bac_resteer_req.bac_resteer_req_pc
+                    s._squash_bpu_histories(tid)
+                    s._squash(new_pc, tid)
+                    s._next_pending_resteer_ack[tid] = True
 
                 # Phase 1: checkSignalsAndUpdate (BAC Block Spec Section 2.2)
                 if tick_req is not None:
@@ -763,7 +778,7 @@ class BACCL(Component):
 
         # --- bacResteer() — BAC Block Spec Section 3.6 ---
         def bac_resteer(req):
-            """Process Fetch-initiated redirect immediately.
+            """Buffer Fetch-initiated redirect for up_tick processing.
 
             Spec reference: BAC Block Spec Section 3.6 Fetch -> BAC: bac_resteer.
             Priority 4: Fetch squash (bac_resteer).
@@ -771,16 +786,11 @@ class BACCL(Component):
             squash from being processed while BAC is already in the one-cycle
             Squashing transient (handles stale-target window of time buffer).
 
-            The resteer is processed directly here (not buffered for up_tick)
-            because the M<U constraint between this CalleeIfcCL method and
-            BAC's up_tick is not respected for cross-component calls.  If
-            buffered, up_tick may run before this method is called, causing
-            BAC to generate stale FTQ entries with the old PC.  By processing
-            directly, _next_bacStatus is set to Squashing before up_tick's
-            Phase 2 (generateFetchTargets) checks it, preventing stale target
-            generation.  The ftq_squash call sets _pending_squash in FTQ,
-            which causes up_ftq_sm to drop any stale _pending_bac_insert
-            from the same cycle.
+            CL pattern: CalleeIfcCL buffers to _pending_bac_resteer;
+            up_tick (@update_once) processes it via _squash (writes _next_*).
+            M(s.bac_resteer_from_fetch) < U(up_tick) ensures the buffer is
+            written before up_tick reads it, so the Squashing status is
+            visible before Phase 2 (generateFetchTargets) checks it.
             """
             if not req.bac_resteer_req_valid:
                 return _make_bac_to_fetch_resteer_resp()
@@ -792,11 +802,10 @@ class BACCL(Component):
             if s._next_bacStatus[tid] == BACStatus.Squashing:
                 return _make_bac_to_fetch_resteer_resp()
 
-            # Process the resteer directly (not buffered for up_tick)
-            new_pc = req.bac_resteer_req_pc
-            s._squash_bpu_histories(tid)
-            s._squash(new_pc, tid)
-            s._next_pending_resteer_ack[tid] = True
+            # Buffer the request; up_tick processes it (writes _next_* via
+            # _squash). The M<U constraint guarantees up_tick runs AFTER
+            # this method, so the buffer is populated before consumption.
+            s._pending_bac_resteer[tid] = req
             return _make_bac_to_fetch_resteer_resp(ack=False)
 
         s.bac_resteer = bac_resteer
@@ -1212,4 +1221,6 @@ class BACCL(Component):
             M(s.tick_req_ifc.rdy) < U(up_tick),
             M(s.deactivate_thread_ifc) < U(up_tick),
             M(s.deactivate_thread_ifc.rdy) < U(up_tick),
+            M(s.bac_resteer_from_fetch) < U(up_tick),
+            M(s.bac_resteer_from_fetch.rdy) < U(up_tick),
         )

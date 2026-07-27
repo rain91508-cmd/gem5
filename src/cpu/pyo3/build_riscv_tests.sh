@@ -205,7 +205,12 @@ ensure_canonical_prefix() {
     for t in "$RISCV/bin/${TOOL_PREFIX}-"*; do
       [ -e "$t" ] || continue
       local bn; bn="$(basename "$t")"
-      ln -sf "$t" "$RISCV/bin/${exp}-${bn#"$TOOL_PREFIX"-}"
+      local dst="$RISCV/bin/${exp}-${bn#"$TOOL_PREFIX"-}"
+      # Skip if dst already exists (e.g. riscv32- and riscv64- binaries
+      # are hardlinked to the same inode — ln -sf would error with
+      # "are the same file" and create circular symlinks if forced).
+      [ -e "$dst" ] && continue
+      ln -sf "$t" "$dst"
     done
   done
   log "Toolchain prefix in use: $TOOL_PREFIX  (canonical riscv*-unknown-elf symlinks created if needed)"

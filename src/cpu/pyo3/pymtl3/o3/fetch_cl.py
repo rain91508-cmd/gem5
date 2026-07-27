@@ -302,7 +302,6 @@ class FetchCL(Component):
         # tick (e.g. fetch_width=8 → 8 pushes, only last one survived).
         # Fix: use a list. Bounded by fetch_queue_size per thread.
         s._pending_fq_push_tid = [0] * cfg_max_threads
-        # cl_check: allow R_VAR -- Pending buffer accumulates pushes via append() during @update_once (called from _process_per_thread_resp). Only direct assignment (clear/reset) is in @update_ff. Element-wise mutations through local methods are not detected as writes by R_VAR.
         s._pending_fq_push_insts = [None] * cfg_max_threads  # list per tid
         for _tid in range(cfg_max_threads):
             s._pending_fq_push_insts[_tid] = []
@@ -1523,6 +1522,7 @@ class FetchCL(Component):
             M(s.decode_squash_to_fetch.rdy) < U(up_dispatch),
             M(s.decode_drain_sel) < U(up_dispatch),
             M(s.decode_drain_sel.rdy) < U(up_dispatch),
+            M(s.backward_ctrl) < U(up_dispatch),
         )
 
     # ------------------------------------------------------------------

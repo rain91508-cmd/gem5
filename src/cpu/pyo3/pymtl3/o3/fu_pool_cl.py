@@ -1162,8 +1162,9 @@ class FUPoolCL(Component):
             for i in range(len(s.state_fast_path_completes)):
                 entry = s.state_fast_path_completes[i]
                 s.fu_real_complete(entry[0], entry[1])
-            # Clear committed buffer (will be refilled by next @update_ff)
-            s.state_fast_path_completes = []
+            # No clear here: state_fast_path_completes is overwritten by
+            # @update_ff (commits pending_fast_path_completes -> state_).
+            # Writing state_* in @update_once violates R_VAR.
 
         s.up_fire_completions = up_fire_completions
 

@@ -13,7 +13,16 @@ advanced, the captured head instruction committed.
 """
 import argparse
 import os
+import random
 import sys
+
+# Match pytest conftest's reset_pymtl3_test_state fixture: reset_test_state
+# (if available) + PYMTL3_SEED env var (default to seed=42 for determinism).
+from pymtl3.dsl.Component import Component
+if hasattr(Component, "reset_test_state"):
+    Component.reset_test_state()
+_seed = os.environ.get("PYMTL3_SEED", "42")
+random.seed(int(_seed))
 
 # --- Path setup: find the pymtl3 directory ---
 _HERE = os.path.dirname(os.path.abspath(__file__))

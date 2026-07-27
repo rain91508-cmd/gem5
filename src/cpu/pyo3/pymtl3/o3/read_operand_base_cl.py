@@ -50,13 +50,14 @@ class ReadOperandBaseCL(Component):
         # This avoids the combinational IQ→ReadOperand timing path:
         # IQ fires iq_issue() in its @update_once, ReadOperand's fromIQ()
         # buffers it, and ReadOperand processes it in the NEXT tick.
-        # CL 5-layer waiver (R15): @update_once directly clears state_fromiq
-        # after processing to maintain 1-tick latency. The proper 5-layer
-        # pattern would require a pending flag + 2-tick pipeline, changing
-        # behavior and breaking tests.
-        # cl_check: allow R_VAR
+        # CL 5-layer pattern: @update_once sets _pending_fromiq_clear after
+        # processing; @update_ff clears state_fromiq and commits any new
+        # pending_fromiq. The rdy check includes _pending_fromiq_clear so IQ
+        # can issue a new request in the same cycle (preserving 1-tick
+        # back-to-back latency).
         s.state_fromiq = None        # committed IQIssueReq (read by @update_once)
         s.pending_fromiq = None      # pending from this tick's fromIQ() calls
+        s._pending_fromiq_clear = False # set by @update_once after processing
 
         # --- CallerIfcCL outputs (wired by parent) ---
         s.rf_read = CallerIfcCL(Type=object)      # returns int value
@@ -85,7 +86,15 @@ class ReadOperandBaseCL(Component):
             s.pending_fromiq = req
 
         def _fromiq_rdy():
-            return s.pending_fromiq is None and s.state_fromiq is None
+            # rdy=True if no pending request AND no committed request that
+            # hasn't been processed yet. The _pending_fromiq_clear flag is set
+            # by @update_once after it has processed state_fromiq; in that
+            # case state_fromiq will be cleared at the next @update_ff, so
+            # we can accept a new request in the same cycle (preserving
+            # 1-tick back-to-back latency).
+            return s.pending_fromiq is None and (
+                s.state_fromiq is None or s._pending_fromiq_clear
+            )
 
         s.fromIQ = CalleeIfcCL(method=_fromiq_method, rdy=_fromiq_rdy)
 
@@ -123,10 +132,10 @@ class ReadOperandBaseCL(Component):
         # --- Layer 2-4: @update_once ---
         # Reads committed state_fromiq (set by @update_ff from previous
         # tick's fromIQ() calls). This is a 1-tick buffered path.
-        # CL 5-layer waiver (R15): @update_once directly clears state_fromiq
-        # after processing to maintain 1-tick latency. The proper 5-layer
-        # pattern would require a pending flag + 2-tick pipeline, changing
-        # behavior and breaking tests.
+        # CL 5-layer pattern: after processing, sets _pending_fromiq_clear
+        # (a next_ variable). @update_ff consumes the flag to clear
+        # state_fromiq, preserving 1-tick back-to-back latency via the
+        # rdy check that includes _pending_fromiq_clear.
         @update_once
         def up_process():
             if s.state_fromiq is None:
@@ -250,8 +259,8 @@ class ReadOperandBaseCL(Component):
                     fault_type=fault if fault is not None else 0,
                 )
                 s.direct_complete(bundle)
-                # cl_check: allow R15
-                s.state_fromiq = None
+                # CL 5-layer: signal clear to @update_ff (preserves 1-tick latency)
+                s._pending_fromiq_clear = True
                 return
 
             # Handoff: ask routing hook whether to send to fu_operand.
@@ -276,8 +285,8 @@ class ReadOperandBaseCL(Component):
                 )
                 s.fu_operand(fu_req)
 
-            # cl_check: allow R15
-            s.state_fromiq = None
+            # CL 5-layer: signal clear to @update_ff (preserves 1-tick latency)
+            s._pending_fromiq_clear = True
 
         s.up_process = up_process
 
@@ -296,14 +305,21 @@ class ReadOperandBaseCL(Component):
             if s.reset:
                 s.state_fromiq = None
                 s.pending_fromiq = None
+                s._pending_fromiq_clear = False
                 s.pending_ic_drain_valid = [False] * s.cfg_max_threads
                 s.pending_ic_drain_flag = [False] * s.cfg_max_threads
                 s.state_ic_drain = [False] * s.cfg_max_threads
             else:
+                # CL 5-layer pattern: if @update_once signaled clear
+                # (processed the previous state_fromiq), clear state first.
+                if s._pending_fromiq_clear:
+                    s.state_fromiq = None
+                    s._pending_fromiq_clear = False
                 # Commit new pending request to state (overwrites None
                 # if a new req arrived; preserves None if no new req).
-                s.state_fromiq = s.pending_fromiq
-                s.pending_fromiq = None
+                if s.pending_fromiq is not None:
+                    s.state_fromiq = s.pending_fromiq
+                    s.pending_fromiq = None
                 # Commit ic_drain -> state_ic_drain
                 for tid in range(s.cfg_max_threads):
                     if s.pending_ic_drain_valid[tid]:

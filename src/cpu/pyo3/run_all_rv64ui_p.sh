@@ -1,16 +1,10 @@
 #!/bin/bash
-# Run all rv64ui-p tests, each in a separate Python process to avoid
-# PyMTL3 state leakage. Each test gets a fresh interpreter.
-set -u
-
-_PYO3="/home/cp/gem5/src/cpu/pyo3"
-ISA_DIR="$_PYO3/riscv-tests/isa"
-TIMEOUT=180
-WORKER="$_PYO3/_run_one_test_worker.py"
-
-export PYMTL3_SEED=0
-export PYTHONHASHSEED=0
-export PYTHONUNBUFFERED=1
+# Run all rv64ui-p tests with per-test process isolation
+cd /home/cp/gem5/src/cpu/pyo3
+PYO3=/home/cp/gem5/src/cpu/pyo3
+ISA_DIR="$PYO3/riscv-tests/isa"
+WORKER="$PYO3/_run_one_test_worker.py"
+TIMEOUT=120
 
 TESTS=(
   rv64ui-p-add rv64ui-p-addi rv64ui-p-addiw rv64ui-p-addw
@@ -37,39 +31,32 @@ NFAIL=0
 NTIME=0
 NERR=0
 NMISS=0
-FAILS=""
 
 for name in "${TESTS[@]}"; do
   elf="$ISA_DIR/$name"
   if [ ! -f "$elf" ]; then
     printf "%-25s MISSING\n" "$name"
     NMISS=$((NMISS+1))
-    FAILS="$FAILS $name:MISSING"
     continue
   fi
   t0=$(date +%s)
-  out=$(timeout "$TIMEOUT" python3 -u "$WORKER" "$name" 2>/tmp/_rv64ui_err.log)
+  out=$(timeout "$TIMEOUT" python3 -u "$WORKER" "$name" 2>/dev/null)
   rc=$?
   t1=$(date +%s)
   el=$((t1-t0))
   if [ "$rc" -eq 124 ]; then
     printf "%-25s TIMEOUT (%ds)\n" "$name" "$el"
     NTIME=$((NTIME+1))
-    FAILS="$FAILS $name:TIMEOUT"
   elif [ "$rc" -ne 0 ]; then
-    err=$(tail -1 /tmp/_rv64ui_err.log 2>/dev/null)
-    printf "%-25s ERROR rc=%d: %s (%ds)\n" "$name" "$rc" "$err" "$el"
+    printf "%-25s ERROR rc=%d (%ds)\n" "$name" "$rc" "$el"
     NERR=$((NERR+1))
-    FAILS="$FAILS $name:ERROR"
   else
-    # Worker prints: "<name> <status> <time>s"
     status=$(echo "$out" | tail -1 | sed 's/^[^ ]* //; s/ [0-9.]*s$//')
     printf "%-25s %s (%ds)\n" "$name" "$status" "$el"
     if [ "$status" = "PASS" ]; then
       NPASS=$((NPASS+1))
     else
       NFAIL=$((NFAIL+1))
-      FAILS="$FAILS $name:$status"
     fi
   fi
 done
@@ -77,8 +64,3 @@ done
 echo ""
 echo "=== SUMMARY ==="
 echo "PASS: $NPASS  FAIL: $NFAIL  TIMEOUT: $NTIME  ERROR: $NERR  MISSING: $NMISS"
-echo ""
-echo "Failures:"
-for f in $FAILS; do
-  echo "  $f"
-done

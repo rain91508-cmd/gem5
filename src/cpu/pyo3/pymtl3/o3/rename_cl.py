@@ -365,13 +365,13 @@ class RenameCL(Component):
         # ------------------------------------------------------------------
 
         # insts[tid] pending operations
-        s._pending_insts_push = _make_empty_lists()  # cl_check: allow=R_VAR
+        s._pending_insts_push = _make_empty_lists()
         s._pending_insts_pop_count = [0] * s._cfg_max_threads
         s._pending_insts_flush_valid = [False] * s._cfg_max_threads
         s._pending_insts_push_front = [None] * s._cfg_max_threads
 
         # skidBuffer[tid] pending operations
-        s._pending_skid_push = _make_empty_lists()  # cl_check: allow=R_VAR
+        s._pending_skid_push = _make_empty_lists()
         s._pending_skid_pop_count = [0] * s._cfg_max_threads
         s._pending_skid_flush_valid = [False] * s._cfg_max_threads
         # m11: skid_push_front for SerializeStall re-queue when skid

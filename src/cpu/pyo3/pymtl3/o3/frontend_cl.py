@@ -531,8 +531,8 @@ class FrontendCL(Component):
         for tid in range(s._cfg_max_threads):
             pt = s.fetch._cfg_per_thread[tid]
             fq_cnt = s.fetch._state_fq_count[tid]
-            status_name = pt._next_status.name
-            pc_val = pt._next_pc
+            status_name = pt._pending_status.name
+            pc_val = pt._pending_pc
             fetch_parts[tid] = f"T{tid}:{status_name}:0x{pc_val:x}:fq={fq_cnt}"
         fetch_global = s.fetch._state_global_status
         fetch_global_name = (

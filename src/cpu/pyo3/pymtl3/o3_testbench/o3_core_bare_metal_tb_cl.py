@@ -223,7 +223,8 @@ class O3CoreBareMetalTbCL(Component):
             from o3.interfaces.lsq_dcache_ifc import StoreDCacheResp
             for req in s._dcache_store_pending:
                 pa = s._norm_addr(req.phys_addr)
-                if pa == (s._cfg_exit_addr & 0xFFFFFFFF):
+                _is_exit = (pa == (s._cfg_exit_addr & 0xFFFFFFFF))
+                if _is_exit:
                     s.exit_code = req.data
                     s.halted = True
                 else:

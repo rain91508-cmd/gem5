@@ -198,6 +198,9 @@ class DTLBProbeCL(Component):
             return nr["tag"], nr["vaddr"], nr["tid"], nr["is_load"]
 
         # Layer 2-4: @update_once — process pending requests
+        # cl_check: allow=R15  Same-tick state_in_flight visibility required
+        # for multi-stage @update_once pipeline (translate_req → dtlb_resp →
+        # l1_resp) and combined-call pattern (translate_req + dtlb_resp same cycle).
         @update_once
         def up_process():
             # Process translate_req: send DTLB + L1 probe

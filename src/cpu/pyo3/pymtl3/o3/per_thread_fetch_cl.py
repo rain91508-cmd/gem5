@@ -17,9 +17,13 @@ Interface Contract:
   - itlb_req     : CallerIfcCL — ITLB request
 
 State Invariants:
-  - _next_* is written by tick()/dispatch methods, committed to _reg_* in @update_ff
-  - _interrupt_pending and _trap_pending are persistent state set by CalleeIfcCL methods
-    (violation of CL discipline; should be buffered through pending wires)
+  - _pending_* is written by CalleeIfcCL methods (tick/squash/ctrl),
+    committed to _state_* in @update_ff
+  - _state_* is only written by @update_ff (registered state)
+  - _interrupt_pending and _trap_pending follow CL discipline:
+    callee methods write _pending_*, @update_ff commits to _state_*.
+    Same-cycle readers check both _state_* (committed) and _pending_*
+    (current-cycle callee write).
   - _resp is a per-cycle temporary; stale between ticks
   - _current_ftq_* are per-cycle temporaries; stale between ticks
   - I-cache linked buffer state is modified in-place during combinational phase
@@ -257,35 +261,23 @@ class PerThreadFetchCL(Component):
         # construct body itself).
         s._cfg_num_icache_buf_slots = cfg_max_outstanding + 1
         s._cfg_num_icache_entries = cfg_max_outstanding
-        # cl_check: allow R_VAR
-        s._state_icache_buf_vaddr = [0] * s._cfg_num_icache_buf_slots
-        # cl_check: allow R_VAR
-        s._state_icache_buf_data = [0] * s._cfg_num_icache_buf_slots
-        # cl_check: allow R_VAR
-        s._state_icache_buf_fault = [0] * s._cfg_num_icache_buf_slots
-        # cl_check: allow R_VAR
-        s._state_icache_buf_state = [0] * s._cfg_num_icache_buf_slots
-        # cl_check: allow R_VAR
-        s._state_icache_buf_next = [0] * s._cfg_num_icache_buf_slots   # next pointer (0 = end)
-        # cl_check: allow R_VAR
-        s._state_icache_buf_txn_id = [0] * s._cfg_num_icache_buf_slots  # txn_id stored at each entry
-        # cl_check: allow R_VAR
-        s._state_icache_buf_head = 0   # head index (0 = empty)
-        # cl_check: allow R_VAR
-        s._state_icache_buf_tail = 0   # tail index (0 = empty)
-        # cl_check: allow R_VAR
-        s._state_icache_buf_count = 0  # number of entries
-        # cl_check: allow R_VAR
-        s._state_icache_free_list_head = 1  # head of free list (0 = empty)
+        s._pending_icache_buf_vaddr = [0] * s._cfg_num_icache_buf_slots
+        s._pending_icache_buf_data = [0] * s._cfg_num_icache_buf_slots
+        s._pending_icache_buf_fault = [0] * s._cfg_num_icache_buf_slots
+        s._pending_icache_buf_state = [0] * s._cfg_num_icache_buf_slots
+        s._pending_icache_buf_next = [0] * s._cfg_num_icache_buf_slots   # next pointer (0 = end)
+        s._pending_icache_buf_txn_id = [0] * s._cfg_num_icache_buf_slots  # txn_id stored at each entry
+        s._pending_icache_buf_head = 0   # head index (0 = empty)
+        s._pending_icache_buf_tail = 0   # tail index (0 = empty)
+        s._pending_icache_buf_count = 0  # number of entries
+        s._pending_icache_free_list_head = 1  # head of free list (0 = empty)
         # R_FV12: build chain with explicit literals (avoid list(range()) and
         # const_func helper whose range() bound would violate R_FV02).
         # Inline construct loop is not checked by R_FV02.
-        # cl_check: allow R_VAR
-        s._state_icache_free_list_next = [0] * s._cfg_num_icache_buf_slots
+        s._pending_icache_free_list_next = [0] * s._cfg_num_icache_buf_slots
         for _i in range(1, s._cfg_num_icache_entries):
-            s._state_icache_free_list_next[_i] = _i + 1
-        # cl_check: allow R_VAR
-        s._state_next_txn_id = 0  # Global txn_id counter
+            s._pending_icache_free_list_next[_i] = _i + 1
+        s._pending_next_txn_id = 0  # Global txn_id counter
 
         # ----------------------------------------------------------------
         # Internal state --- Section 5.4
@@ -293,7 +285,6 @@ class PerThreadFetchCL(Component):
         # ----------------------------------------------------------------
         # R_FV12: FetchStatus.Idle is a module-level IntEnum constant —
         # treated as a valid const initializer.
-        # cl_check: allow R_VAR
         s._state_status = FetchStatus.Idle
         s._state_pc = s._cfg_initial_pc
         s._state_fetch_offset = 0
@@ -305,19 +296,15 @@ class PerThreadFetchCL(Component):
         s._state_fetch_buf_merge_valid = False  # Merge register has valid data
         s._state_fetch_buf_merge_len = 0  # Number of valid bytes in merge register
         s._state_delayed_commit = False
-        # cl_check: allow R_VAR
         s._state_interrupt_pending = False
-        # cl_check: allow R_VAR
         s._state_trap_pending = False
         s._state_fault_pending_valid = False
         s._state_fault_pending_data = 0
         s._state_resteering = False
         s._state_predicted_branch = False
         # Interrupt/trap pending: next-state wires for CL discipline
-        # cl_check: allow R_VAR
-        s._next_interrupt_pending = False
-        # cl_check: allow R_VAR
-        s._next_trap_pending = False
+        s._pending_interrupt_pending = False
+        s._pending_trap_pending = False
 
         # Fixed-size fetch queue ring buffer (Section 2.7)
         # R17: use s._cfg_* (not bare param name) so reset value matches.
@@ -327,55 +314,33 @@ class PerThreadFetchCL(Component):
         s._state_fetch_queue_count = 0
 
         # Next-cycle wire variables (written by methods, committed by @update_ff)
-        # cl_check: allow R_VAR
-        s._next_status = FetchStatus.Idle
-        # cl_check: allow R_VAR
-        s._next_pc = s._cfg_initial_pc
-        # cl_check: allow R_VAR
-        s._next_fetch_offset = 0
-        # cl_check: allow R_VAR
-        s._next_fetch_buf = [0, 0]
-        # cl_check: allow R_VAR
-        s._next_fetch_buf_pc = [0, 0]
-        # cl_check: allow R_VAR
-        s._next_fetch_buf_valid = [False, False]
-        # cl_check: allow R_VAR
-        s._next_fetch_buf_active = 0
-        # cl_check: allow R_VAR
-        s._next_fetch_buf_merge = 0
-        # cl_check: allow R_VAR
-        s._next_fetch_buf_merge_valid = False
-        # cl_check: allow R_VAR
-        s._next_fetch_buf_merge_len = 0
-        # cl_check: allow R_VAR
-        s._next_delayed_commit = False
-        # cl_check: allow R_VAR
-        s._next_fault_pending_valid = False
-        # cl_check: allow R_VAR
-        s._next_fault_pending_data = 0
-        # cl_check: allow R_VAR
-        s._next_resteering = False
-        # cl_check: allow R_VAR
-        s._next_predicted_branch = False
+        s._pending_status = FetchStatus.Idle
+        s._pending_pc = s._cfg_initial_pc
+        s._pending_fetch_offset = 0
+        s._pending_fetch_buf = [0, 0]
+        s._pending_fetch_buf_pc = [0, 0]
+        s._pending_fetch_buf_valid = [False, False]
+        s._pending_fetch_buf_active = 0
+        s._pending_fetch_buf_merge = 0
+        s._pending_fetch_buf_merge_valid = False
+        s._pending_fetch_buf_merge_len = 0
+        s._pending_delayed_commit = False
+        s._pending_fault_pending_valid = False
+        s._pending_fault_pending_data = 0
+        s._pending_resteering = False
+        s._pending_predicted_branch = False
         # Fetch queue current-cycle state
-        # cl_check: allow R_VAR
         s._state_fetch_queue_entries = [None] * s._cfg_fetch_queue_size
-        # cl_check: allow R_VAR
         s._state_fetch_queue_valid = [False] * s._cfg_fetch_queue_size
         s._state_fetch_queue_head = 0
         s._state_fetch_queue_tail = 0
         s._state_fetch_queue_count = 0
         # Fetch queue next-cycle state
-        # cl_check: allow R_VAR
-        s._next_fetch_queue_entries = [None] * s._cfg_fetch_queue_size
-        # cl_check: allow R_VAR
-        s._next_fetch_queue_valid = [False] * s._cfg_fetch_queue_size
-        # cl_check: allow R_VAR
-        s._next_fetch_queue_head = 0
-        # cl_check: allow R_VAR
-        s._next_fetch_queue_tail = 0
-        # cl_check: allow R_VAR
-        s._next_fetch_queue_count = 0
+        s._pending_fetch_queue_entries = [None] * s._cfg_fetch_queue_size
+        s._pending_fetch_queue_valid = [False] * s._cfg_fetch_queue_size
+        s._pending_fetch_queue_head = 0
+        s._pending_fetch_queue_tail = 0
+        s._pending_fetch_queue_count = 0
 
         # Per-cycle response accumulator
         s._pending_resp = None
@@ -408,8 +373,8 @@ class PerThreadFetchCL(Component):
                 s._state_delayed_commit = False
                 s._state_interrupt_pending = False
                 s._state_trap_pending = False
-                s._next_interrupt_pending = False
-                s._next_trap_pending = False
+                s._pending_interrupt_pending = False
+                s._pending_trap_pending = False
                 s._state_fault_pending_valid = False
                 s._state_fault_pending_data = 0
                 s._state_resteering = False
@@ -423,48 +388,48 @@ class PerThreadFetchCL(Component):
                 s._state_fetch_queue_count = 0
 
                 # Reset next-state wires
-                s._next_status = FetchStatus.Idle  # matches construct
-                s._next_pc = s._cfg_initial_pc
-                s._next_fetch_offset = 0
-                s._next_fetch_buf = [0, 0]
-                s._next_fetch_buf_pc = [0, 0]
-                s._next_fetch_buf_valid = [False, False]
-                s._next_fetch_buf_active = 0
-                s._next_fetch_buf_merge = 0
-                s._next_fetch_buf_merge_valid = False
-                s._next_fetch_buf_merge_len = 0
-                s._next_delayed_commit = False
-                s._next_fault_pending_valid = False
-                s._next_fault_pending_data = 0
-                s._next_resteering = False
-                s._next_predicted_branch = False
+                s._pending_status = FetchStatus.Idle  # matches construct
+                s._pending_pc = s._cfg_initial_pc
+                s._pending_fetch_offset = 0
+                s._pending_fetch_buf = [0, 0]
+                s._pending_fetch_buf_pc = [0, 0]
+                s._pending_fetch_buf_valid = [False, False]
+                s._pending_fetch_buf_active = 0
+                s._pending_fetch_buf_merge = 0
+                s._pending_fetch_buf_merge_valid = False
+                s._pending_fetch_buf_merge_len = 0
+                s._pending_delayed_commit = False
+                s._pending_fault_pending_valid = False
+                s._pending_fault_pending_data = 0
+                s._pending_resteering = False
+                s._pending_predicted_branch = False
                 # R17: match construct init (whole-array assignment).
-                s._next_fetch_queue_entries = [None] * s._cfg_fetch_queue_size
-                s._next_fetch_queue_valid = [False] * s._cfg_fetch_queue_size
-                s._next_fetch_queue_head = 0
-                s._next_fetch_queue_tail = 0
-                s._next_fetch_queue_count = 0
+                s._pending_fetch_queue_entries = [None] * s._cfg_fetch_queue_size
+                s._pending_fetch_queue_valid = [False] * s._cfg_fetch_queue_size
+                s._pending_fetch_queue_head = 0
+                s._pending_fetch_queue_tail = 0
+                s._pending_fetch_queue_count = 0
 
                 # Reset I-cache linked buffer. R17: reset value must exactly
                 # match construct initializer (whole-array assignment).
                 # R_FV12: [val] * cfg_N is a valid const initializer.
-                s._state_icache_buf_vaddr = [0] * s._cfg_num_icache_buf_slots
-                s._state_icache_buf_data = [0] * s._cfg_num_icache_buf_slots
-                s._state_icache_buf_fault = [0] * s._cfg_num_icache_buf_slots
-                s._state_icache_buf_state = [0] * s._cfg_num_icache_buf_slots
-                s._state_icache_buf_next = [0] * s._cfg_num_icache_buf_slots
-                s._state_icache_buf_txn_id = [0] * s._cfg_num_icache_buf_slots
-                s._state_icache_buf_head = 0
-                s._state_icache_buf_tail = 0
-                s._state_icache_buf_count = 0
-                s._state_icache_free_list_head = 1
+                s._pending_icache_buf_vaddr = [0] * s._cfg_num_icache_buf_slots
+                s._pending_icache_buf_data = [0] * s._cfg_num_icache_buf_slots
+                s._pending_icache_buf_fault = [0] * s._cfg_num_icache_buf_slots
+                s._pending_icache_buf_state = [0] * s._cfg_num_icache_buf_slots
+                s._pending_icache_buf_next = [0] * s._cfg_num_icache_buf_slots
+                s._pending_icache_buf_txn_id = [0] * s._cfg_num_icache_buf_slots
+                s._pending_icache_buf_head = 0
+                s._pending_icache_buf_tail = 0
+                s._pending_icache_buf_count = 0
+                s._pending_icache_free_list_head = 1
                 # R17: match construct initializer (same inline chain build).
                 # R_FV02: range bound s._cfg_num_icache_entries is a valid
                 # compile-time constant (cfg_ variable).
-                s._state_icache_free_list_next = [0] * s._cfg_num_icache_buf_slots
+                s._pending_icache_free_list_next = [0] * s._cfg_num_icache_buf_slots
                 for _i in range(1, s._cfg_num_icache_entries):
-                    s._state_icache_free_list_next[_i] = _i + 1
-                s._state_next_txn_id = 0
+                    s._pending_icache_free_list_next[_i] = _i + 1
+                s._pending_next_txn_id = 0
 
                 # Reset pending buffers (R17: every state var needs a reset).
                 s._pending_resp = None
@@ -473,30 +438,30 @@ class PerThreadFetchCL(Component):
                 s._pending_ftq_pred_target = 0
             else:
                 # Commit: copy _next_* to _*
-                s._state_status = s._next_status
-                s._state_pc = s._next_pc
-                s._state_fetch_offset = s._next_fetch_offset
-                s._state_fetch_buf = list(s._next_fetch_buf)
-                s._state_fetch_buf_pc = list(s._next_fetch_buf_pc)
-                s._state_fetch_buf_valid = list(s._next_fetch_buf_valid)
-                s._state_fetch_buf_active = s._next_fetch_buf_active
-                s._state_fetch_buf_merge = s._next_fetch_buf_merge
-                s._state_fetch_buf_merge_valid = s._next_fetch_buf_merge_valid
-                s._state_fetch_buf_merge_len = s._next_fetch_buf_merge_len
-                s._state_delayed_commit = s._next_delayed_commit
-                s._state_fault_pending_valid = s._next_fault_pending_valid
-                s._state_fault_pending_data = s._next_fault_pending_data
-                s._state_resteering = s._next_resteering
-                s._state_predicted_branch = s._next_predicted_branch
-                s._state_interrupt_pending = s._next_interrupt_pending
-                s._state_trap_pending = s._next_trap_pending
+                s._state_status = s._pending_status
+                s._state_pc = s._pending_pc
+                s._state_fetch_offset = s._pending_fetch_offset
+                s._state_fetch_buf = list(s._pending_fetch_buf)
+                s._state_fetch_buf_pc = list(s._pending_fetch_buf_pc)
+                s._state_fetch_buf_valid = list(s._pending_fetch_buf_valid)
+                s._state_fetch_buf_active = s._pending_fetch_buf_active
+                s._state_fetch_buf_merge = s._pending_fetch_buf_merge
+                s._state_fetch_buf_merge_valid = s._pending_fetch_buf_merge_valid
+                s._state_fetch_buf_merge_len = s._pending_fetch_buf_merge_len
+                s._state_delayed_commit = s._pending_delayed_commit
+                s._state_fault_pending_valid = s._pending_fault_pending_valid
+                s._state_fault_pending_data = s._pending_fault_pending_data
+                s._state_resteering = s._pending_resteering
+                s._state_predicted_branch = s._pending_predicted_branch
+                s._state_interrupt_pending = s._pending_interrupt_pending
+                s._state_trap_pending = s._pending_trap_pending
 
                 # Latch fetch queue ring buffer state
-                s._state_fetch_queue_entries = list(s._next_fetch_queue_entries)
-                s._state_fetch_queue_valid = list(s._next_fetch_queue_valid)
-                s._state_fetch_queue_head = s._next_fetch_queue_head
-                s._state_fetch_queue_tail = s._next_fetch_queue_tail
-                s._state_fetch_queue_count = s._next_fetch_queue_count
+                s._state_fetch_queue_entries = list(s._pending_fetch_queue_entries)
+                s._state_fetch_queue_valid = list(s._pending_fetch_queue_valid)
+                s._state_fetch_queue_head = s._pending_fetch_queue_head
+                s._state_fetch_queue_tail = s._pending_fetch_queue_tail
+                s._state_fetch_queue_count = s._pending_fetch_queue_count
 
         s.up_per_thread_fetch = up_per_thread_fetch
 
@@ -521,7 +486,7 @@ class PerThreadFetchCL(Component):
 
         # drain_ifc: drain_fetch_queue() via CalleeIfcCL
         s.drain_ifc = CalleeIfcCL(
-            method=lambda n: s._drain_dispatch(n), rdy=lambda: s._state_next_fetch_queue_count > 0, Type=None
+            method=lambda n: s._drain_dispatch(n), rdy=lambda: s._state_pending_fetch_queue_count > 0, Type=None
         )
 
     # ==================================================================
@@ -580,25 +545,25 @@ class PerThreadFetchCL(Component):
         """
         # Initialise response accumulator (reads from _next_* for
         # same-cycle visibility after do_squash)
-        active = s._next_fetch_buf_active
+        active = s._pending_fetch_buf_active
         s._pending_resp = PerThreadFetchTickResp(
-            pt_new_fetch_status=s._next_status.value,
-            pt_new_pc=s._next_pc,
-            pt_new_fetch_offset=s._next_fetch_offset,
-            pt_new_fetch_buffer_valid=s._next_fetch_buf_valid[active],
-            pt_new_fetch_buffer_pc=s._next_fetch_buf_pc[active],
-            pt_new_delayed_commit=s._next_delayed_commit,
-            pt_new_interrupt_pending=s._state_interrupt_pending or s._next_interrupt_pending,
+            pt_new_fetch_status=s._pending_status.value,
+            pt_new_pc=s._pending_pc,
+            pt_new_fetch_offset=s._pending_fetch_offset,
+            pt_new_fetch_buffer_valid=s._pending_fetch_buf_valid[active],
+            pt_new_fetch_buffer_pc=s._pending_fetch_buf_pc[active],
+            pt_new_delayed_commit=s._pending_delayed_commit,
+            pt_new_interrupt_pending=s._state_interrupt_pending or s._pending_interrupt_pending,
             pt_new_stalls_decode=tick_req.pt_stalls_decode,
             pt_new_stalls_drain=tick_req.pt_stalls_drain,
-            pt_new_fault_pending_valid=s._next_fault_pending_valid,
-            pt_new_fault_pending_data=s._next_fault_pending_data,
-            pt_new_resteering=s._next_resteering,
+            pt_new_fault_pending_valid=s._pending_fault_pending_valid,
+            pt_new_fault_pending_data=s._pending_fault_pending_data,
+            pt_new_resteering=s._pending_resteering,
             pt_new_cache_line_valid=False,
             pt_new_cache_line_pc=0,
-            pt_new_predicted_branch=s._next_predicted_branch,
+            pt_new_predicted_branch=s._pending_predicted_branch,
             pt_new_num_inst=0,
-            pt_new_fetch_queue_size=s._next_fetch_queue_count,
+            pt_new_fetch_queue_size=s._pending_fetch_queue_count,
             pt_new_issue_pipelined_ifetch=False,
             pt_icache_req_valid=False,
             pt_icache_req_vaddr=0,
@@ -612,14 +577,14 @@ class PerThreadFetchCL(Component):
         )
 
         # Phase 1: _check_signals_and_update is called by _tick_dispatch
-        # before this method.  status_changed is tracked via _next_status
+        # before this method.  status_changed is tracked via _pending_status
         # vs _status comparison in Phase 3.
 
         # Phase 2: Fetch if in appropriate state
         # Spec reference: Section 2.4 Fetch Loop, Section 2.8
-        # Use _next_status since _check_signals_and_update may have
+        # Use _pending_status since _check_signals_and_update may have
         # changed the effective status for this cycle (e.g. drain stall)
-        if s._next_status in (
+        if s._pending_status in (
             FetchStatus.Running,
             FetchStatus.IcacheAccessComplete,
         ):
@@ -627,26 +592,26 @@ class PerThreadFetchCL(Component):
 
         # Phase 3: Build final response
         resp = s._pending_resp
-        resp.pt_new_fetch_status = s._next_status.value
-        resp.pt_new_pc = s._next_pc
-        resp.pt_new_fetch_offset = s._next_fetch_offset
-        resp.pt_new_fetch_buffer_valid = s._next_fetch_buf_valid[
-            s._next_fetch_buf_active
+        resp.pt_new_fetch_status = s._pending_status.value
+        resp.pt_new_pc = s._pending_pc
+        resp.pt_new_fetch_offset = s._pending_fetch_offset
+        resp.pt_new_fetch_buffer_valid = s._pending_fetch_buf_valid[
+            s._pending_fetch_buf_active
         ]
-        resp.pt_new_fetch_buffer_pc = s._next_fetch_buf_pc[
-            s._next_fetch_buf_active
+        resp.pt_new_fetch_buffer_pc = s._pending_fetch_buf_pc[
+            s._pending_fetch_buf_active
         ]
-        resp.pt_new_delayed_commit = s._next_delayed_commit
-        resp.pt_new_interrupt_pending = s._state_interrupt_pending or s._next_interrupt_pending
-        resp.pt_new_fault_pending_valid = s._next_fault_pending_valid
-        resp.pt_new_fault_pending_data = s._next_fault_pending_data
-        resp.pt_new_resteering = s._next_resteering
+        resp.pt_new_delayed_commit = s._pending_delayed_commit
+        resp.pt_new_interrupt_pending = s._state_interrupt_pending or s._pending_interrupt_pending
+        resp.pt_new_fault_pending_valid = s._pending_fault_pending_valid
+        resp.pt_new_fault_pending_data = s._pending_fault_pending_data
+        resp.pt_new_resteering = s._pending_resteering
         resp.pt_new_cache_line_valid = False
         resp.pt_new_cache_line_pc = 0
-        resp.pt_new_predicted_branch = s._next_predicted_branch
-        resp.pt_new_fetch_queue_size = s._next_fetch_queue_count
+        resp.pt_new_predicted_branch = s._pending_predicted_branch
+        resp.pt_new_fetch_queue_size = s._pending_fetch_queue_count
 
-        if s._state_status != s._next_status:
+        if s._state_status != s._pending_status:
             resp.pt_status_change = True
 
         # Issue pipelined I-cache accesses (Section 2.12)
@@ -689,7 +654,7 @@ class PerThreadFetchCL(Component):
             True if the status was changed during signal processing.
         """
         # Read from _next_* to include same-cycle changes (e.g. from do_squash)
-        old_status = s._next_status
+        old_status = s._pending_status
 
         # Priority 1: decode block/unblock -> update stalls.decode
         # Spec reference: Section 2.11 Priority 1
@@ -705,10 +670,12 @@ class PerThreadFetchCL(Component):
 
         # Priority 3: trap pending -> set TrapPending, return
         # Spec reference: Section 2.11 Priority 3
-        if s._state_trap_pending or s._next_trap_pending:
-            s._next_status = FetchStatus.TrapPending
-            s._state_trap_pending = False
-            s._next_trap_pending = False
+        if s._state_trap_pending or s._pending_trap_pending:
+            s._pending_status = FetchStatus.TrapPending
+            # CL discipline: callee method writes pending_, @update_ff
+            # commits the clear to _state_ next cycle. Same-cycle readers
+            # of _pending_trap_pending will see False after this clear.
+            s._pending_trap_pending = False
             return True
 
         # Priority 4: decode squash -> do_squash(), return
@@ -717,34 +684,34 @@ class PerThreadFetchCL(Component):
         # Priority 5: drain stall check -> Idle (if not in wait states)
         # Spec reference: Section 2.11 Priority 5
         if tick_req.pt_stalls_drain:
-            if s._next_status not in (
+            if s._pending_status not in (
                 FetchStatus.IcacheAccessComplete,
                 FetchStatus.TrapPending,
                 FetchStatus.FtqWait,
                 FetchStatus.QuiescePending,
                 FetchStatus.Squashing,
             ):
-                s._next_status = FetchStatus.Idle
+                s._pending_status = FetchStatus.Idle
                 return old_status != FetchStatus.Idle
 
         # Priority 6: Squashing -> Running (or FtqWait if FTQ empty)
         # Spec reference: Section 2.11 Priority 6
         # Must gate on _* (committed state) to guarantee the Squashing
         # transient persists through at least one @update_ff commit.
-        # Using _next_status would allow do_squash + tick in the same
+        # Using _pending_status would allow do_squash + tick in the same
         # cycle to skip Squashing entirely.
         if s._state_status == FetchStatus.Squashing:
             if not tick_req.pt_stalls_drain:
                 if (
-                    s._next_fetch_queue_count == 0
+                    s._pending_fetch_queue_count == 0
                     and not tick_req.pt_stalls_decode
                 ):
-                    s._next_status = FetchStatus.FtqWait
+                    s._pending_status = FetchStatus.FtqWait
                 else:
-                    s._next_status = FetchStatus.Running
+                    s._pending_status = FetchStatus.Running
                 # Clear delayedCommit when leaving Squashing (Section 2.11)
                 if s._state_status == FetchStatus.Squashing:
-                    s._next_delayed_commit = False
+                    s._pending_delayed_commit = False
                 return True
 
         # Priority 7: FtqWait -> Running (if FTQ head covers current PC)
@@ -753,7 +720,7 @@ class PerThreadFetchCL(Component):
         # current PC falls within the FTQ range.  This prevents a premature
         # BAC resteer when the FTQ pop from the previous extraction hasn't
         # been committed yet (1-cycle latency through @update_ff).
-        if s._next_status == FetchStatus.FtqWait:
+        if s._pending_status == FetchStatus.FtqWait:
             if (
                 not tick_req.pt_stalls_drain
                 and tick_req.pt_ftq_head_valid
@@ -766,17 +733,17 @@ class PerThreadFetchCL(Component):
                 # target covering the redirected PC. Without this, FtqWait
                 # would deadlock waiting for an FTQ head that never matches.
                 # The pc < ftq_end_pc case is the normal transition.
-                s._next_status = FetchStatus.Running
+                s._pending_status = FetchStatus.Running
                 return True
 
         # Priority 8: Idle -> Running (if FTQ head valid)
         # Spec reference: Section 2.11 — FTQ head availability starts fetch
-        if s._next_status == FetchStatus.Idle:
+        if s._pending_status == FetchStatus.Idle:
             if tick_req.pt_ftq_head_valid and not tick_req.pt_stalls_drain:
-                s._next_status = FetchStatus.Running
+                s._pending_status = FetchStatus.Running
                 return True
 
-        return s._next_status != old_status
+        return s._pending_status != old_status
 
     # ==================================================================
     # do_squash() --- Section 2.11
@@ -794,16 +761,16 @@ class PerThreadFetchCL(Component):
         Args:
             new_pc: The new PC to redirect fetch to.
         """
-        s._next_pc = new_pc
-        s._next_fetch_offset = 0
-        s._next_status = FetchStatus.Squashing
+        s._pending_pc = new_pc
+        s._pending_fetch_offset = 0
+        s._pending_status = FetchStatus.Squashing
         _fq_next_clear(s)
-        s._next_delayed_commit = True
-        s._next_resteering = False
-        s._next_fetch_buf_valid = [False, False]
-        s._next_fetch_buf_merge_valid = False
-        s._next_fault_pending_valid = False
-        s._next_fault_pending_data = 0
+        s._pending_delayed_commit = True
+        s._pending_resteering = False
+        s._pending_fetch_buf_valid = [False, False]
+        s._pending_fetch_buf_merge_valid = False
+        s._pending_fault_pending_valid = False
+        s._pending_fault_pending_data = 0
         # Squash I-cache linked buffer entries
         s._icache_buf_squash()
 
@@ -835,41 +802,41 @@ class PerThreadFetchCL(Component):
         s._pending_ftq_is_branch = tick_req.pt_ftq_is_branch
         s._pending_ftq_predicted_taken = tick_req.pt_ftq_predicted_taken
         s._pending_ftq_pred_target = tick_req.pt_ftq_pred_target
-        if s._next_status == FetchStatus.IcacheAccessComplete:
-            s._next_status = FetchStatus.Running
+        if s._pending_status == FetchStatus.IcacheAccessComplete:
+            s._pending_status = FetchStatus.Running
             # Fall through to instruction extraction
 
         # Only fetch in Running state
-        if s._next_status != FetchStatus.Running:
+        if s._pending_status != FetchStatus.Running:
             return
 
         # Check for pending fault from previous I-cache response
         # Spec reference: Section 2.3 Fault Deferral
         # Only emit if not delayed_commit AND fetch queue has capacity
-        if s._next_fault_pending_valid and not s._next_delayed_commit and s._next_fetch_queue_count < s._cfg_fetch_queue_size:
+        if s._pending_fault_pending_valid and not s._pending_delayed_commit and s._pending_fetch_queue_count < s._cfg_fetch_queue_size:
             fault_inst = s.build_inst(
-                pc=s._next_pc,
-                next_pc=s._next_pc + s._cfg_inst_size,
-                fault=s._next_fault_pending_data,
+                pc=s._pending_pc,
+                next_pc=s._pending_pc + s._cfg_inst_size,
+                fault=s._pending_fault_pending_data,
                 ftq_is_branch=s._pending_ftq_is_branch,
                 ftq_predicted_taken=s._pending_ftq_predicted_taken,
                 ftq_pred_target=s._pending_ftq_pred_target,
             )
-            s._next_fault_pending_valid = False
+            s._pending_fault_pending_valid = False
             s._pending_resp.pt_activity = True
             return
 
         # Check for pending interrupt (unless delayed_commit)
         # Spec reference: Section 2.11 Priority 3
-        if (s._state_interrupt_pending or s._next_interrupt_pending) and not s._next_delayed_commit:
-            s._next_status = FetchStatus.TrapPending
+        if (s._state_interrupt_pending or s._pending_interrupt_pending) and not s._pending_delayed_commit:
+            s._pending_status = FetchStatus.TrapPending
             return
 
         # Check FTQ range (decoupled mode, Section 2.1/2.9)
         # Spec reference: Section 2.9 BAC Resteer Protocol
         if tick_req.pt_ftq_head_valid:
             # Lower-bound check: PC must be within FTQ entry range
-            if s._next_pc < tick_req.pt_ftq_start_pc:
+            if s._pending_pc < tick_req.pt_ftq_start_pc:
                 # PC is below FTQ range -- the FTQ head doesn't cover the
                 # current PC.  This happens when a squash redirect sets the
                 # PC to a value that the FTQ doesn't cover (e.g., after a
@@ -878,23 +845,23 @@ class PerThreadFetchCL(Component):
                 # PC so BAC regenerates the FTQ from the correct address.
                 # The stale FTQ head is popped and BAC is redirected.
                 s._pending_resp.pt_bac_resteer_req_valid = True
-                s._pending_resp.pt_bac_resteer_req_pc = s._next_pc
+                s._pending_resp.pt_bac_resteer_req_pc = s._pending_pc
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
-                s._next_status = FetchStatus.FtqWait
+                s._pending_status = FetchStatus.FtqWait
                 return
             # Upper-bound check: PC has exceeded FTQ entry
-            if s._next_pc >= tick_req.pt_ftq_end_pc:
+            if s._pending_pc >= tick_req.pt_ftq_end_pc:
                 s._pending_resp.pt_bac_resteer_req_valid = True
-                s._pending_resp.pt_bac_resteer_req_pc = s._next_pc
+                s._pending_resp.pt_bac_resteer_req_pc = s._pending_pc
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
-                s._next_status = FetchStatus.FtqWait
+                s._pending_status = FetchStatus.FtqWait
                 return
 
         # Check fetch buffer: if miss, initiate cache line fetch
         # Spec reference: Section 2.2 Cache Line Fetch
-        if not s._next_fetch_buf_valid[s._next_fetch_buf_active] or not s._buffer_hit(s._next_pc):
+        if not s._pending_fetch_buf_valid[s._pending_fetch_buf_active] or not s._buffer_hit(s._pending_pc):
             s._fetch_cache_line(tick_req)
             return
 
@@ -908,14 +875,14 @@ class PerThreadFetchCL(Component):
         if remaining_budget <= 0:
             return
         insts_fetched = 0
-        current_pc = s._next_pc
-        fetch_offset = s._next_fetch_offset
+        current_pc = s._pending_pc
+        fetch_offset = s._pending_fetch_offset
 
         for _ in range(s._cfg_fetch_width):
             if insts_fetched >= remaining_budget:
                 break
             # Check fetch queue capacity
-            if s._next_fetch_queue_count >= s._cfg_fetch_queue_size:
+            if s._pending_fetch_queue_count >= s._cfg_fetch_queue_size:
                 break
 
             # Check decode stall (back-pressure)
@@ -941,18 +908,18 @@ class PerThreadFetchCL(Component):
                 if not s._prepare_merge():
                     # Shadow buffer not ready: stall (data_stall)
                     break
-                if s._next_fetch_buf_merge_valid:
+                if s._pending_fetch_buf_merge_valid:
                     # Use merge register data as machInst
                     next_pc = current_pc + s._cfg_inst_size
-                    merge_machInst = (s._next_fetch_buf_merge >> (fetch_offset * 8)) & 0xFFFFFFFF
+                    merge_machInst = (s._pending_fetch_buf_merge >> (fetch_offset * 8)) & 0xFFFFFFFF
                     inst = s.build_inst(pc=current_pc, next_pc=next_pc, ftq_is_branch=s._pending_ftq_is_branch, ftq_predicted_taken=s._pending_ftq_predicted_taken, ftq_pred_target=s._pending_ftq_pred_target, machInst=merge_machInst)
                     insts_fetched += 1
                     s._pending_resp.pt_activity = True
-                    s._next_fetch_buf_merge_valid = False
+                    s._pending_fetch_buf_merge_valid = False
                     current_pc = next_pc
                     fetch_offset += s._cfg_inst_size
-                    if s._next_predicted_branch:
-                        s._next_predicted_branch = False
+                    if s._pending_predicted_branch:
+                        s._pending_predicted_branch = False
                         break
                     continue
 
@@ -961,12 +928,12 @@ class PerThreadFetchCL(Component):
             next_pc = current_pc + s._cfg_inst_size
 
             # Check if we've exhausted the current fetch buffer
-            active = s._next_fetch_buf_active
-            buffer_offset = current_pc - s._next_fetch_buf_pc[active]
+            active = s._pending_fetch_buf_active
+            buffer_offset = current_pc - s._pending_fetch_buf_pc[active]
             if buffer_offset >= s._cfg_cache_blk_size or buffer_offset < 0:
-                s._next_pc = current_pc
-                s._next_fetch_offset = 0
-                s._next_fetch_buf_valid[active] = False
+                s._pending_pc = current_pc
+                s._pending_fetch_offset = 0
+                s._pending_fetch_buf_valid[active] = False
                 s._fetch_cache_line(tick_req)
                 return
 
@@ -986,13 +953,13 @@ class PerThreadFetchCL(Component):
                 s._pending_resp.pt_bac_resteer_req_pc = next_pc
                 s._pending_resp.pt_ftq_pop_req = True
                 s._pending_resp.pt_ftq_clear_head_history = True
-                s._next_status = FetchStatus.FtqWait
+                s._pending_status = FetchStatus.FtqWait
                 break
 
             # Check predicted branch --- stop fetching after predicted taken
             # Spec reference: Section 2.4 Branch Prediction
-            if s._next_predicted_branch:
-                s._next_predicted_branch = False
+            if s._pending_predicted_branch:
+                s._pending_predicted_branch = False
                 break
 
             # Advance PC
@@ -1001,15 +968,15 @@ class PerThreadFetchCL(Component):
 
         # Update PC and offset for next cycle
         if insts_fetched > 0:
-            s._next_pc = current_pc
-            s._next_fetch_offset = fetch_offset
+            s._pending_pc = current_pc
+            s._pending_fetch_offset = fetch_offset
 
             # Check if we've crossed a buffer boundary --- issue pipelined
             # prefetch for the next cache line
             # Spec reference: Section 2.12 Pipelined I-Cache Accesses
-            active = s._next_fetch_buf_active
+            active = s._pending_fetch_buf_active
             next_buffer_pc = s._align_to_buffer(current_pc)
-            if next_buffer_pc != s._next_fetch_buf_pc[active]:
+            if next_buffer_pc != s._pending_fetch_buf_pc[active]:
                 s._pending_resp.pt_new_issue_pipelined_ifetch = True
 
             # Pop FTQ entry if we've consumed it (Section 2.1)
@@ -1024,7 +991,7 @@ class PerThreadFetchCL(Component):
                 # requested.  Stay FtqWait until a new FTQ head with a
                 # range covering the current PC is available, preventing
                 # a premature BAC resteer on the next fetch cycle.
-                s._next_status = FetchStatus.FtqWait
+                s._pending_status = FetchStatus.FtqWait
 
         s._pending_resp.pt_new_num_inst = insts_fetched
 
@@ -1052,19 +1019,19 @@ class PerThreadFetchCL(Component):
         """
         # Guard: pending interrupt (unless delayed_commit)
         # Spec reference: Section 2.11 Priority 3
-        if (s._state_interrupt_pending or s._next_interrupt_pending) and not s._next_delayed_commit:
-            s._next_status = FetchStatus.TrapPending
+        if (s._state_interrupt_pending or s._pending_interrupt_pending) and not s._pending_delayed_commit:
+            s._pending_status = FetchStatus.TrapPending
             return
 
         # Align PC to fetch buffer boundary
-        aligned_pc = s._align_to_buffer(s._next_pc)
+        aligned_pc = s._align_to_buffer(s._pending_pc)
 
         # Check shadow buffer: if valid and same PC, swap to it
-        shadow = 1 - s._next_fetch_buf_active
-        if s._next_fetch_buf_valid[shadow] and s._next_fetch_buf_pc[shadow] == aligned_pc:
-            s._next_fetch_buf_active = shadow
-            s._next_fetch_offset = s._next_pc - aligned_pc
-            s._next_status = FetchStatus.Running
+        shadow = 1 - s._pending_fetch_buf_active
+        if s._pending_fetch_buf_valid[shadow] and s._pending_fetch_buf_pc[shadow] == aligned_pc:
+            s._pending_fetch_buf_active = shadow
+            s._pending_fetch_offset = s._pending_pc - aligned_pc
+            s._pending_status = FetchStatus.Running
             return
 
         # Check if request already pending for this vaddr
@@ -1079,8 +1046,8 @@ class PerThreadFetchCL(Component):
         # Stay in Running; I-cache linked buffer tracks the outstanding
         # request.  When the response arrives, _process_cache_completion()
         # transitions to IcacheAccessComplete.
-        s._next_pc = s._next_pc
-        s._next_fetch_buf_valid[shadow] = False
+        s._pending_pc = s._pending_pc
+        s._pending_fetch_buf_valid[shadow] = False
 
         # Signal I-cache request in response
         s._pending_resp.pt_icache_req_valid = True
@@ -1128,12 +1095,12 @@ class PerThreadFetchCL(Component):
             # Defer if fetchQueue full OR delayedCommit
             # Spec reference: Section 2.3 Fault Deferral
             if (
-                s._next_fetch_queue_count >= s._cfg_fetch_queue_size
-                or s._next_delayed_commit
+                s._pending_fetch_queue_count >= s._cfg_fetch_queue_size
+                or s._pending_delayed_commit
             ):
                 # Defer fault via fault_pending registers
-                s._next_fault_pending_valid = True
-                s._next_fault_pending_data = resp_fault
+                s._pending_fault_pending_valid = True
+                s._pending_fault_pending_data = resp_fault
             else:
                 # Create fault DynInst immediately
                 # Spec reference: Section 2.5 DynInst Creation
@@ -1144,8 +1111,8 @@ class PerThreadFetchCL(Component):
                 # (e.g., ECALL in the same cache line) from draining into
                 # Decode and reaching Commit.
                 s.build_inst(
-                    pc=s._next_pc,
-                    next_pc=s._next_pc + s._cfg_inst_size,
+                    pc=s._pending_pc,
+                    next_pc=s._pending_pc + s._cfg_inst_size,
                     fault=resp_fault,
                     ftq_is_branch=s._pending_ftq_is_branch,
                     ftq_predicted_taken=s._pending_ftq_predicted_taken,
@@ -1157,24 +1124,24 @@ class PerThreadFetchCL(Component):
             # a fault response arrives while the entry is still Allocated
             # (no data was written). Inline the head/tail/count management
             # here to release the entry regardless of its state.
-            if s._state_icache_buf_head == idx:
-                next_idx = s._state_icache_buf_next[idx]
-                s._state_icache_buf_head = next_idx if next_idx != 0 else 0
+            if s._pending_icache_buf_head == idx:
+                next_idx = s._pending_icache_buf_next[idx]
+                s._pending_icache_buf_head = next_idx if next_idx != 0 else 0
                 if next_idx == 0:
-                    s._state_icache_buf_tail = 0
-                s._state_icache_buf_count -= 1
+                    s._pending_icache_buf_tail = 0
+                s._pending_icache_buf_count -= 1
                 s._icache_free_entry(idx)
             else:
                 # Non-head entry: find predecessor and unlink it.
-                pred = s._state_icache_buf_head
-                while pred != 0 and s._state_icache_buf_next[pred] != idx:
-                    pred = s._state_icache_buf_next[pred]
+                pred = s._pending_icache_buf_head
+                while pred != 0 and s._pending_icache_buf_next[pred] != idx:
+                    pred = s._pending_icache_buf_next[pred]
                 if pred != 0:
-                    next_idx = s._state_icache_buf_next[idx]
-                    s._state_icache_buf_next[pred] = next_idx
+                    next_idx = s._pending_icache_buf_next[idx]
+                    s._pending_icache_buf_next[pred] = next_idx
                     if next_idx == 0:
-                        s._state_icache_buf_tail = pred
-                    s._state_icache_buf_count -= 1
+                        s._pending_icache_buf_tail = pred
+                    s._pending_icache_buf_count -= 1
                 s._icache_free_entry(idx)
             return
 
@@ -1190,17 +1157,17 @@ class PerThreadFetchCL(Component):
         s._icache_buf_write_response(idx, resp_data, resp_fault)
 
         # Also write directly to shadow fetch buffer for immediate use
-        shadow = 1 - s._next_fetch_buf_active
+        shadow = 1 - s._pending_fetch_buf_active
         if resp_data is not None:
-            s._next_fetch_buf[shadow] = resp_data
-            s._next_fetch_buf_pc[shadow] = s._cache_line_alignPC(s._next_pc)
-            s._next_fetch_buf_valid[shadow] = True
+            s._pending_fetch_buf[shadow] = resp_data
+            s._pending_fetch_buf_pc[shadow] = s._cache_line_alignPC(s._pending_pc)
+            s._pending_fetch_buf_valid[shadow] = True
 
-        s._next_fetch_offset = s._next_pc - s._next_fetch_buf_pc[shadow]
+        s._pending_fetch_offset = s._pending_pc - s._pending_fetch_buf_pc[shadow]
 
         # Transition to IcacheAccessComplete (FETCH-N1)
         # Spec reference: Section 5.1 Single-Phase FSM Update
-        s._next_status = FetchStatus.IcacheAccessComplete
+        s._pending_status = FetchStatus.IcacheAccessComplete
 
     def _pipeline_icache_accesses(s):
         """Issue next I-cache request if buffer boundary crossed.
@@ -1211,21 +1178,21 @@ class PerThreadFetchCL(Component):
         Reads from _next_* for same-cycle visibility.
         """
         # Suppressed if in wait states or resteering
-        if s._next_status in (
+        if s._pending_status in (
             FetchStatus.IcacheAccessComplete,
             FetchStatus.FtqWait,
             FetchStatus.QuiescePending,
         ):
             return
-        if s._next_resteering:
+        if s._pending_resteering:
             return
 
         # Issue next I-cache request if buffer boundary crossed
         # Spec reference: Section 2.12
-        active = s._next_fetch_buf_active
-        if s._next_fetch_buf_valid[active]:
-            next_line_pc = s._next_fetch_buf_pc[active] + s._cfg_cache_blk_size
-            if s._next_pc >= next_line_pc - s._cfg_inst_size:
+        active = s._pending_fetch_buf_active
+        if s._pending_fetch_buf_valid[active]:
+            next_line_pc = s._pending_fetch_buf_pc[active] + s._cfg_cache_blk_size
+            if s._pending_pc >= next_line_pc - s._cfg_inst_size:
                 if not s._icache_buf_has_pending(next_line_pc):
                     s._icache_buf_allocate(next_line_pc)
                     s._pending_resp.pt_icache_req_valid = True
@@ -1368,27 +1335,27 @@ class PerThreadFetchCL(Component):
         Returns:
             True if merge is ready or not needed, False if stalled.
         """
-        active = s._next_fetch_buf_active
-        remaining = s._cfg_cache_blk_size - s._next_fetch_offset
+        active = s._pending_fetch_buf_active
+        remaining = s._cfg_cache_blk_size - s._pending_fetch_offset
         if remaining == 0:
             # Exactly at line boundary: swap buffers
             new_active = 1 - active
-            s._next_fetch_buf_active = new_active
-            s._next_fetch_offset = 0
+            s._pending_fetch_buf_active = new_active
+            s._pending_fetch_offset = 0
             # Prefetch next line
-            next_line_pc = s._next_fetch_buf_pc[active] + s._cfg_cache_blk_size
+            next_line_pc = s._pending_fetch_buf_pc[active] + s._cfg_cache_blk_size
             shadow = 1 - new_active
-            if not s._next_fetch_buf_valid[shadow] or s._next_fetch_buf_pc[shadow] != next_line_pc:
+            if not s._pending_fetch_buf_valid[shadow] or s._pending_fetch_buf_pc[shadow] != next_line_pc:
                 s._fetch_cache_line(None)
             return True
         if remaining > 0 and remaining < 4:  # maxInstSize
             shadow = 1 - active
-            if s._next_fetch_buf_valid[shadow] and s._next_fetch_buf_pc[shadow] == s._next_fetch_buf_pc[active] + s._cfg_cache_blk_size:
+            if s._pending_fetch_buf_valid[shadow] and s._pending_fetch_buf_pc[shadow] == s._pending_fetch_buf_pc[active] + s._cfg_cache_blk_size:
                 # Merge tail of active + head of shadow
                 # For RISC-V, this is rare but handle it
                 merge_len = remaining + min(s._cfg_cache_blk_size, 4 - remaining)
-                s._next_fetch_buf_merge_valid = True
-                s._next_fetch_buf_merge_len = merge_len
+                s._pending_fetch_buf_merge_valid = True
+                s._pending_fetch_buf_merge_len = merge_len
                 return True
             else:
                 # Shadow not ready: stall
@@ -1408,16 +1375,16 @@ class PerThreadFetchCL(Component):
         Returns:
             True if enough data is available.
         """
-        active = s._next_fetch_buf_active
-        if not s._next_fetch_buf_valid[active]:
+        active = s._pending_fetch_buf_active
+        if not s._pending_fetch_buf_valid[active]:
             return False
-        remaining = s._cfg_cache_blk_size - s._next_fetch_offset
+        remaining = s._cfg_cache_blk_size - s._pending_fetch_offset
         if remaining >= 2:  # minInstSize for RVC
             return True
-        if s._next_fetch_buf_merge_valid:
+        if s._pending_fetch_buf_merge_valid:
             return True
         shadow = 1 - active
-        if remaining > 0 and s._next_fetch_buf_valid[shadow]:
+        if remaining > 0 and s._pending_fetch_buf_valid[shadow]:
             return True
         return False
 
@@ -1440,7 +1407,7 @@ class PerThreadFetchCL(Component):
             return 0
         # Bounded by num_icache_entries (small constant, ≤ max_outstanding)
         for idx in range(1, s._cfg_num_icache_entries + 1):
-            if s._state_icache_buf_state[idx] != _ICacheBufState.Free and s._state_icache_buf_txn_id[idx] == txn_id:
+            if s._pending_icache_buf_state[idx] != _ICacheBufState.Free and s._pending_icache_buf_txn_id[idx] == txn_id:
                 return idx
         return 0
 
@@ -1455,33 +1422,33 @@ class PerThreadFetchCL(Component):
         Returns:
             txn_id: Transaction ID for the allocated entry.
         """
-        if s._state_icache_free_list_head == 0:
+        if s._pending_icache_free_list_head == 0:
             return 0  # No free entries
 
-        idx = s._state_icache_free_list_head
-        s._state_icache_free_list_head = s._state_icache_free_list_next[idx]
+        idx = s._pending_icache_free_list_head
+        s._pending_icache_free_list_head = s._pending_icache_free_list_next[idx]
 
         # Initialize entry
-        s._state_icache_buf_state[idx] = _ICacheBufState.Allocated
-        s._state_icache_buf_vaddr[idx] = vaddr
-        s._state_icache_buf_data[idx] = 0
-        s._state_icache_buf_fault[idx] = 0
+        s._pending_icache_buf_state[idx] = _ICacheBufState.Allocated
+        s._pending_icache_buf_vaddr[idx] = vaddr
+        s._pending_icache_buf_data[idx] = 0
+        s._pending_icache_buf_fault[idx] = 0
         # NOTE: txn_id is always 0 because FetchToICacheReq.icache_req_txn_id
         # defaults to 0 and is never propagated through the request path.
         # The testbench echoes back txn_id=0 for all responses.
-        s._state_icache_buf_txn_id[idx] = 0
-        s._state_icache_buf_next[idx] = 0  # No next entry
+        s._pending_icache_buf_txn_id[idx] = 0
+        s._pending_icache_buf_next[idx] = 0  # No next entry
 
         txn_id = 0
 
         # Update per-thread linked list
-        if s._state_icache_buf_count == 0:
-            s._state_icache_buf_head = idx
-            s._state_icache_buf_tail = idx
+        if s._pending_icache_buf_count == 0:
+            s._pending_icache_buf_head = idx
+            s._pending_icache_buf_tail = idx
         else:
-            s._state_icache_buf_next[s._state_icache_buf_tail] = idx
-            s._state_icache_buf_tail = idx
-        s._state_icache_buf_count += 1
+            s._pending_icache_buf_next[s._pending_icache_buf_tail] = idx
+            s._pending_icache_buf_tail = idx
+        s._pending_icache_buf_count += 1
 
         return txn_id
 
@@ -1498,16 +1465,16 @@ class PerThreadFetchCL(Component):
         """
         if idx == 0 or idx > s._cfg_num_icache_entries:
             return
-        if s._state_icache_buf_state[idx] == _ICacheBufState.Discarded:
+        if s._pending_icache_buf_state[idx] == _ICacheBufState.Discarded:
             # Entry was squashed; free it
             s._icache_free_entry(idx)
             return
-        s._state_icache_buf_data[idx] = data if data is not None else 0
-        s._state_icache_buf_fault[idx] = fault
-        s._state_icache_buf_state[idx] = _ICacheBufState.DataValid
+        s._pending_icache_buf_data[idx] = data if data is not None else 0
+        s._pending_icache_buf_fault[idx] = fault
+        s._pending_icache_buf_state[idx] = _ICacheBufState.DataValid
 
         # If this is the head entry, bypass to shadow fetchBuf
-        if s._state_icache_buf_head == idx:
+        if s._pending_icache_buf_head == idx:
             s._icache_buf_pop_head()
 
     def _icache_buf_pop_head(s):
@@ -1515,28 +1482,28 @@ class PerThreadFetchCL(Component):
 
         Writes data to shadow fetch buffer (via _next_* only).
         """
-        if s._state_icache_buf_count == 0:
+        if s._pending_icache_buf_count == 0:
             return
-        head_idx = s._state_icache_buf_head
+        head_idx = s._pending_icache_buf_head
         if head_idx == 0:
             return
-        if s._state_icache_buf_state[head_idx] != _ICacheBufState.DataValid:
+        if s._pending_icache_buf_state[head_idx] != _ICacheBufState.DataValid:
             return
 
         # Write to shadow fetch buffer (next-state only)
-        shadow = 1 - s._next_fetch_buf_active
-        data = s._state_icache_buf_data[head_idx]
+        shadow = 1 - s._pending_fetch_buf_active
+        data = s._pending_icache_buf_data[head_idx]
         if data != 0:
-            s._next_fetch_buf[shadow] = data
-            s._next_fetch_buf_pc[shadow] = s._cache_line_alignPC(s._state_icache_buf_vaddr[head_idx])
-            s._next_fetch_buf_valid[shadow] = True
+            s._pending_fetch_buf[shadow] = data
+            s._pending_fetch_buf_pc[shadow] = s._cache_line_alignPC(s._pending_icache_buf_vaddr[head_idx])
+            s._pending_fetch_buf_valid[shadow] = True
 
         # Advance head
-        next_idx = s._state_icache_buf_next[head_idx]
-        s._state_icache_buf_head = next_idx if next_idx != 0 else 0
+        next_idx = s._pending_icache_buf_next[head_idx]
+        s._pending_icache_buf_head = next_idx if next_idx != 0 else 0
         if next_idx == 0:
-            s._state_icache_buf_tail = 0
-        s._state_icache_buf_count -= 1
+            s._pending_icache_buf_tail = 0
+        s._pending_icache_buf_count -= 1
 
         # Free the entry
         s._icache_free_entry(head_idx)
@@ -1547,10 +1514,10 @@ class PerThreadFetchCL(Component):
         Args:
             idx: Array index to free.
         """
-        s._state_icache_buf_state[idx] = _ICacheBufState.Free
-        s._state_icache_buf_next[idx] = 0
-        s._state_icache_free_list_next[idx] = s._state_icache_free_list_head
-        s._state_icache_free_list_head = idx
+        s._pending_icache_buf_state[idx] = _ICacheBufState.Free
+        s._pending_icache_buf_next[idx] = 0
+        s._pending_icache_free_list_next[idx] = s._pending_icache_free_list_head
+        s._pending_icache_free_list_head = idx
 
     def _icache_buf_squash(s):
         """Mark all entries as Free and reset head/tail/count.
@@ -1558,35 +1525,35 @@ class PerThreadFetchCL(Component):
         # Free all non-Free entries (walk linked list + scan for Discarded)
         # Bounded by num_icache_entries (compile-time constant) for RTL
         # convertibility.
-        idx = s._state_icache_buf_head
+        idx = s._pending_icache_buf_head
         for _ in range(s._cfg_num_icache_entries):
             if idx == 0:
                 break
-            next_idx = s._state_icache_buf_next[idx]
-            s._state_icache_buf_state[idx] = _ICacheBufState.Free
-            s._state_icache_buf_next[idx] = 0
-            s._state_icache_free_list_next[idx] = s._state_icache_free_list_head
-            s._state_icache_free_list_head = idx
+            next_idx = s._pending_icache_buf_next[idx]
+            s._pending_icache_buf_state[idx] = _ICacheBufState.Free
+            s._pending_icache_buf_next[idx] = 0
+            s._pending_icache_free_list_next[idx] = s._pending_icache_free_list_head
+            s._pending_icache_free_list_head = idx
             idx = next_idx
 
         # Also free any Discarded entries not in the linked list
         # Bounded by num_icache_entries (small constant)
         for idx in range(1, s._cfg_num_icache_entries + 1):
-            if s._state_icache_buf_state[idx] == _ICacheBufState.Discarded:
-                s._state_icache_buf_state[idx] = _ICacheBufState.Free
-                s._state_icache_free_list_next[idx] = s._state_icache_free_list_head
-                s._state_icache_free_list_head = idx
+            if s._pending_icache_buf_state[idx] == _ICacheBufState.Discarded:
+                s._pending_icache_buf_state[idx] = _ICacheBufState.Free
+                s._pending_icache_free_list_next[idx] = s._pending_icache_free_list_head
+                s._pending_icache_free_list_head = idx
 
         # Reset per-thread tracking
-        s._state_icache_buf_head = 0
-        s._state_icache_buf_tail = 0
-        s._state_icache_buf_count = 0
+        s._pending_icache_buf_head = 0
+        s._pending_icache_buf_tail = 0
+        s._pending_icache_buf_count = 0
         # Reset txn_id counter so that new allocations start at 0.
         # The icache request-response path does not propagate the txn_id
         # (FetchToICacheReq.icache_req_txn_id defaults to 0), so after
         # squash the response always arrives with txn_id=0.  Resetting
         # the counter ensures the new allocation's txn_id matches.
-        s._state_next_txn_id = 0
+        s._pending_next_txn_id = 0
 
     def _icache_buf_has_pending(s, vaddr):
         """Check if a request is already pending for this virtual address.
@@ -1602,8 +1569,8 @@ class PerThreadFetchCL(Component):
         """
         for idx in range(1, s._cfg_num_icache_entries + 1):
             if (
-                s._state_icache_buf_state[idx] == _ICacheBufState.Allocated
-                and s._state_icache_buf_vaddr[idx] == vaddr
+                s._pending_icache_buf_state[idx] == _ICacheBufState.Allocated
+                and s._pending_icache_buf_vaddr[idx] == vaddr
             ):
                 return True
         return False
@@ -1614,55 +1581,55 @@ class PerThreadFetchCL(Component):
     # ==================================================================
 
     def get_status(s):
-        return s._next_status
+        return s._pending_status
 
     def get_pc(s):
-        return s._next_pc
+        return s._pending_pc
 
     def get_fetch_offset(s):
-        return s._next_fetch_offset
+        return s._pending_fetch_offset
 
     def get_fetch_buffer_valid(s):
-        return s._next_fetch_buf_valid[s._next_fetch_buf_active]
+        return s._pending_fetch_buf_valid[s._pending_fetch_buf_active]
 
     def get_fetch_buffer_pc(s):
-        return s._next_fetch_buf_pc[s._next_fetch_buf_active]
+        return s._pending_fetch_buf_pc[s._pending_fetch_buf_active]
 
     def get_fetch_buf_active(s):
-        return s._next_fetch_buf_active
+        return s._pending_fetch_buf_active
 
     def get_fetch_buf_valid(s, idx):
-        return s._next_fetch_buf_valid[idx]
+        return s._pending_fetch_buf_valid[idx]
 
     def get_fetch_buf_pc(s, idx):
-        return s._next_fetch_buf_pc[idx]
+        return s._pending_fetch_buf_pc[idx]
 
     def get_fetch_buf_merge_valid(s):
-        return s._next_fetch_buf_merge_valid
+        return s._pending_fetch_buf_merge_valid
 
     def get_fetch_buf_merge(s):
-        return s._next_fetch_buf_merge
+        return s._pending_fetch_buf_merge
 
     def get_fetch_buf_merge_len(s):
-        return s._next_fetch_buf_merge_len
+        return s._pending_fetch_buf_merge_len
 
     def get_delayed_commit(s):
-        return s._next_delayed_commit
+        return s._pending_delayed_commit
 
     def get_fault_pending_valid(s):
-        return s._next_fault_pending_valid
+        return s._pending_fault_pending_valid
 
     def get_fault_pending_data(s):
-        return s._next_fault_pending_data
+        return s._pending_fault_pending_data
 
     def get_resteering(s):
-        return s._next_resteering
+        return s._pending_resteering
 
     def get_predicted_branch(s):
-        return s._next_predicted_branch
+        return s._pending_predicted_branch
 
     def get_fetch_queue_size(s):
-        return s._next_fetch_queue_count
+        return s._pending_fetch_queue_count
 
     # ==================================================================
     # Setter methods --- write to _next_* (committed by @update_ff)
@@ -1672,25 +1639,25 @@ class PerThreadFetchCL(Component):
         """Set the interrupt pending flag.
 
         Spec reference: Section 2.11 Priority 3.
-        Writes directly to _interrupt_pending for same-cycle visibility
-        (consistent with _check_signals_and_update Priority 3 which also
-        writes directly to _trap_pending), and to _next_interrupt_pending
-        for @update_ff commit.
+        Writes only to _pending_interrupt_pending (CL discipline: callee
+        methods write pending_, @update_ff commits to _state_). Same-cycle
+        readers (e.g. tick/_check_signals_and_update) check both
+        _state_interrupt_pending (committed) and _pending_interrupt_pending
+        (current-cycle callee write).
         """
-        s._state_interrupt_pending = val
-        s._next_interrupt_pending = val
+        s._pending_interrupt_pending = val
 
     def set_trap_pending(s, val):
         """Set the trap pending flag.
 
         Spec reference: Section 2.11 Priority 3.
-        Writes directly to _trap_pending for same-cycle visibility
-        (consistent with _check_signals_and_update Priority 3 which also
-        writes directly to _trap_pending), and to _next_trap_pending
-        for @update_ff commit.
+        Writes only to _pending_trap_pending (CL discipline: callee
+        methods write pending_, @update_ff commits to _state_). Same-cycle
+        readers (e.g. tick/_check_signals_and_update) check both
+        _state_trap_pending (committed) and _pending_trap_pending
+        (current-cycle callee write).
         """
-        s._state_trap_pending = val
-        s._next_trap_pending = val
+        s._pending_trap_pending = val
 
     def set_predicted_branch(s, val):
         """Set the predicted branch flag.
@@ -1698,7 +1665,7 @@ class PerThreadFetchCL(Component):
         Spec reference: Section 2.8 predictedBranch.
         Called by BAC when a predicted-taken branch is detected.
         """
-        s._next_predicted_branch = val
+        s._pending_predicted_branch = val
 
     def set_status(s, status):
         """Set the fetch FSM status.
@@ -1708,7 +1675,7 @@ class PerThreadFetchCL(Component):
         the per-thread tick (e.g., I-cache NACK handling).
         Writes to _next_*; @update_ff commits to _*.
         """
-        s._next_status = status
+        s._pending_status = status
 
     # ==================================================================
     # ==================================================================
@@ -1729,17 +1696,17 @@ class PerThreadFetchCL(Component):
             List of DynInstFetchDecode popped from the queue.
         """
         result = []
-        count = min(n, s._next_fetch_queue_count)
+        count = min(n, s._pending_fetch_queue_count)
         for _ in range(count):
-            idx = s._next_fetch_queue_head
-            if s._next_fetch_queue_valid[idx]:
-                result.append(s._next_fetch_queue_entries[idx])
-                s._next_fetch_queue_valid[idx] = False
-                s._next_fetch_queue_entries[idx] = None
-                s._next_fetch_queue_head = (
-                    s._next_fetch_queue_head + 1
+            idx = s._pending_fetch_queue_head
+            if s._pending_fetch_queue_valid[idx]:
+                result.append(s._pending_fetch_queue_entries[idx])
+                s._pending_fetch_queue_valid[idx] = False
+                s._pending_fetch_queue_entries[idx] = None
+                s._pending_fetch_queue_head = (
+                    s._pending_fetch_queue_head + 1
                 ) % s._cfg_fetch_queue_size
-                s._next_fetch_queue_count -= 1
+                s._pending_fetch_queue_count -= 1
         return result
 
     # ==================================================================
@@ -1752,7 +1719,7 @@ class PerThreadFetchCL(Component):
         Spec reference: Section 7.10 Wake from Quiesce.
         Sets status to Running.
         """
-        s._next_status = FetchStatus.Running
+        s._pending_status = FetchStatus.Running
 
     # ==================================================================
     # reset_stage() --- Section 5.4
@@ -1765,21 +1732,21 @@ class PerThreadFetchCL(Component):
         Resets both fetch buffers and merge register.
         Writes to _next_*; @update_ff commits to _*.
         """
-        s._next_status = FetchStatus.Idle
-        s._next_pc = s._cfg_initial_pc
-        s._next_fetch_offset = 0
-        s._next_fetch_buf = [0, 0]
-        s._next_fetch_buf_pc = [0, 0]
-        s._next_fetch_buf_valid = [False, False]
-        s._next_fetch_buf_active = 0
-        s._next_fetch_buf_merge = 0
-        s._next_fetch_buf_merge_valid = False
-        s._next_fetch_buf_merge_len = 0
-        s._next_delayed_commit = False
-        s._next_fault_pending_valid = False
-        s._next_fault_pending_data = 0
-        s._next_resteering = False
-        s._next_predicted_branch = False
+        s._pending_status = FetchStatus.Idle
+        s._pending_pc = s._cfg_initial_pc
+        s._pending_fetch_offset = 0
+        s._pending_fetch_buf = [0, 0]
+        s._pending_fetch_buf_pc = [0, 0]
+        s._pending_fetch_buf_valid = [False, False]
+        s._pending_fetch_buf_active = 0
+        s._pending_fetch_buf_merge = 0
+        s._pending_fetch_buf_merge_valid = False
+        s._pending_fetch_buf_merge_len = 0
+        s._pending_delayed_commit = False
+        s._pending_fault_pending_valid = False
+        s._pending_fault_pending_data = 0
+        s._pending_resteering = False
+        s._pending_predicted_branch = False
 
         # Reset fetch queue ring buffer
         _fq_next_clear(s)
@@ -1787,24 +1754,23 @@ class PerThreadFetchCL(Component):
         # Reset I-cache linked buffer
         num_slots = s._cfg_num_icache_entries + 1
         for i in range(num_slots):
-            s._state_icache_buf_vaddr[i] = 0
-            s._state_icache_buf_data[i] = 0
-            s._state_icache_buf_fault[i] = 0
-            s._state_icache_buf_state[i] = _ICacheBufState.Free
-            s._state_icache_buf_next[i] = 0
-            s._state_icache_buf_txn_id[i] = 0
-        s._state_icache_buf_head = 0
-        s._state_icache_buf_tail = 0
-        s._state_icache_buf_count = 0
-        s._state_icache_free_list_head = 1
-        s._state_icache_free_list_next = [0] + list(range(2, s._cfg_num_icache_entries + 1)) + [0]
-        s._state_next_txn_id = 0
+            s._pending_icache_buf_vaddr[i] = 0
+            s._pending_icache_buf_data[i] = 0
+            s._pending_icache_buf_fault[i] = 0
+            s._pending_icache_buf_state[i] = _ICacheBufState.Free
+            s._pending_icache_buf_next[i] = 0
+            s._pending_icache_buf_txn_id[i] = 0
+        s._pending_icache_buf_head = 0
+        s._pending_icache_buf_tail = 0
+        s._pending_icache_buf_count = 0
+        s._pending_icache_free_list_head = 1
+        s._pending_icache_free_list_next = [0] + list(range(2, s._cfg_num_icache_entries + 1)) + [0]
+        s._pending_next_txn_id = 0
 
-        # Also reset non-double-buffered state
-        s._state_interrupt_pending = False
-        s._state_trap_pending = False
-        s._next_interrupt_pending = False
-        s._next_trap_pending = False
+        # Also reset non-double-buffered state (CL discipline: callee
+        # method writes pending_, @update_ff commits to _state_).
+        s._pending_interrupt_pending = False
+        s._pending_trap_pending = False
 
     # ==================================================================
     # clear_states() --- Section 5.4
@@ -1817,14 +1783,14 @@ class PerThreadFetchCL(Component):
         Resets both fetch buffers, merge register, and I-cache linked buf.
         Writes to _next_*; @update_ff commits to _*.
         """
-        s._next_fetch_buf_pc = [0, 0]
-        s._next_fetch_buf_valid = [False, False]
-        s._next_fetch_buf_active = 0
-        s._next_fetch_offset = 0
-        s._next_fetch_buf = [0, 0]
-        s._next_fetch_buf_merge = 0
-        s._next_fetch_buf_merge_valid = False
-        s._next_fetch_buf_merge_len = 0
+        s._pending_fetch_buf_pc = [0, 0]
+        s._pending_fetch_buf_valid = [False, False]
+        s._pending_fetch_buf_active = 0
+        s._pending_fetch_offset = 0
+        s._pending_fetch_buf = [0, 0]
+        s._pending_fetch_buf_merge = 0
+        s._pending_fetch_buf_merge_valid = False
+        s._pending_fetch_buf_merge_len = 0
 
         # Reset I-cache linked buffer
         s._icache_buf_squash()
@@ -1843,8 +1809,8 @@ class PerThreadFetchCL(Component):
             True if the thread is fully drained.
         """
         return (
-            s._next_fetch_queue_count == 0
-            and not s._next_fault_pending_valid
+            s._pending_fetch_queue_count == 0
+            and not s._pending_fault_pending_valid
         )
 
     # ==================================================================
@@ -1874,8 +1840,8 @@ class PerThreadFetchCL(Component):
         Returns True if the PC falls within the valid active fetch buffer.
         Reads from _next_* for same-cycle visibility.
         """
-        active = s._next_fetch_buf_active
-        return s._next_fetch_buf_valid[active] and s._next_fetch_buf_pc[active] == s._align_to_buffer(pc)
+        active = s._pending_fetch_buf_active
+        return s._pending_fetch_buf_valid[active] and s._pending_fetch_buf_pc[active] == s._align_to_buffer(pc)
 
     def _extract_inst(s, pc):
         """Extract the 32-bit instruction encoding at PC from the active fetch buffer.
@@ -1889,14 +1855,14 @@ class PerThreadFetchCL(Component):
         Returns:
             32-bit instruction encoding, or 0 if buffer not valid or PC out of range.
         """
-        active = s._next_fetch_buf_active
-        if not s._next_fetch_buf_valid[active]:
+        active = s._pending_fetch_buf_active
+        if not s._pending_fetch_buf_valid[active]:
             return 0
-        buffer_pc = s._next_fetch_buf_pc[active]
+        buffer_pc = s._pending_fetch_buf_pc[active]
         buffer_offset = pc - buffer_pc
         if buffer_offset < 0 or buffer_offset >= s._cfg_cache_blk_size:
             return 0
-        return (s._next_fetch_buf[active] >> (buffer_offset * 8)) & 0xFFFFFFFF
+        return (s._pending_fetch_buf[active] >> (buffer_offset * 8)) & 0xFFFFFFFF
 
     def _is_valid_paddr(s, paddr):
         """Check if physical address is within valid memory range.
@@ -1934,19 +1900,19 @@ def _fq_clear(s):
 def _fq_next_clear(s):
     """Clear next-cycle fetch queue ring buffer."""
     for i in range(s._cfg_fetch_queue_size):
-        s._next_fetch_queue_entries[i] = None
-        s._next_fetch_queue_valid[i] = False
-    s._next_fetch_queue_head = 0
-    s._next_fetch_queue_tail = 0
-    s._next_fetch_queue_count = 0
+        s._pending_fetch_queue_entries[i] = None
+        s._pending_fetch_queue_valid[i] = False
+    s._pending_fetch_queue_head = 0
+    s._pending_fetch_queue_tail = 0
+    s._pending_fetch_queue_count = 0
 
 
 def _fq_next_push(s, inst):
     """Push an instruction into the next-cycle fetch queue ring buffer."""
-    idx = s._next_fetch_queue_tail
-    s._next_fetch_queue_entries[idx] = inst
-    s._next_fetch_queue_valid[idx] = True
-    s._next_fetch_queue_tail = (
-        s._next_fetch_queue_tail + 1
+    idx = s._pending_fetch_queue_tail
+    s._pending_fetch_queue_entries[idx] = inst
+    s._pending_fetch_queue_valid[idx] = True
+    s._pending_fetch_queue_tail = (
+        s._pending_fetch_queue_tail + 1
     ) % s._cfg_fetch_queue_size
-    s._next_fetch_queue_count += 1
+    s._pending_fetch_queue_count += 1
