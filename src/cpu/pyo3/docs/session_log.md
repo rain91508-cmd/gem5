@@ -9,6 +9,90 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-07-27: **Dispatch-loss bug fix in `DispatchCL.up_process`.**
+  - **Root cause:** `op_class = No_OpClass` (cluster_id = -1) and
+    `IntAluOp` (cluster_id = 0) share the same physical IntIQ, but the
+    per-cluster capacity check used the raw `cluster_id` as the batch-slot
+    tracker key. Two separate keys (-1 and 0) for the same IQ caused
+    the capacity check to undercount, so `iq_dispatch` returned -1. The
+    instruction was popped from the FIFO and inserted into the LSQ but
+    never reached the IQ — a silent dispatch-loss that deadlocked the
+    ROB (observed at seq=1741, `li a0, 0` at pc=0x80000470).
+  - **`dispatch_cl.py` capacity normalization:** `_cap_cluster_id =
+    cluster_id if cluster_id >= 0 else P.Cluster_Int` (NoOp routes to
+    IntIQ, same as IntAluOp). All `batch_cluster_slots` lookups and
+    `int_iq`/`mem_iq` target selection now use `_cap_cluster_id`.
+  - **`dispatch_cl.py` dispatch-loss safety net:** if `iq_dispatch`
+    returns -1 (idx < 0) despite the capacity check, un-pop the
+    instruction (`s.pending_fifo_pops[tid] -= 1`), set
+    `s.pending_fsm_next[tid] = FSM_BLOCKED`, and `continue` so the inst
+    stays in the FIFO and retries next cycle.
+  - Result: `lb/lbu/lhu/lw` now PASS (was `tohost=5/7` deadlock).
+    seq=1741 ROB deadlock resolved. Run-to-run nondeterminism persists
+    (see Open Issues — `SimpleSchedulePass` `random.shuffle`).
+
+- 2026-07-27: **RISC-V instruction semantics fixes (3 bug categories).**
+  - **`runtime.py::rvSelect`** — `MachInstWrapper.rv_type` defaults to 64,
+    but `rvSelect` only accepted `rv_type == 1` as RV64. All `rvSelect`
+    calls in `compute()` (using `self.machInst.rv_type`) returned the RV32
+    value, limiting shift amounts to 5 bits instead of 6 for RV64. Fixed
+    to accept both 1 and 64: `rv_type in (1, 64)`.
+  - **`isa_header.py::Srli`** — `Rd = rvSext(Rs1 >> imm)` performs
+    arithmetic right shift for negative Rs1 (Python `>>` preserves sign).
+    Fixed to mask Rs1 to unsigned 64-bit before logical shift:
+    `rvSext((Rs1 & 0xFFFFFFFFFFFFFFFF) >> imm)`. Applied to both
+    `execute()` and `compute()` in `pymtl3/pyisa/out` and `util/pyisa/out`.
+  - **`decoder.isa`** — Updated `srli` source to match the generated fix.
+  - **`isa_header.py::Addw/Subw/Mulw/Sllw/Srlw`** — Added explicit
+    `sext(..., 32)` for 32-bit truncation + sign-extension to 64 bits.
+    Fixed `Srlw` to mask Rs1 to 32 bits: `(Rs1 & 0xFFFFFFFF) >> ...`.
+    Applied to both `execute()` and `compute()` in both deploy copies.
+  - **`decoder.isa`** — Updated `addw/subw/mulw/add_uw/sllw/srlw` source
+    with explicit `sext(..., 32)`.
+  - **`decoder.isa` csrrwi** — Replaced undefined `CSRIMMrvSext(self.machInst)`
+    with `bits(self.machInst, 19, 15)` (inline 5-bit CSR index extraction).
+  - **`run_all_rv64ui_p.sh`** — New shell-based test runner that spawns a
+    separate Python process per test (avoids PyMTL3 state leakage that
+    caused spurious hangs when tests shared one process). Replaces the
+    single-process `run_all_rv64ui_p.py`.
+  - Result: 24/44 rv64ui-p tests PASS (was 4/44 before W-suffix fixes).
+    `srli` newly fixed by the rvSelect + logical shift fixes.
+
+- 2026-07-26: **LSQ constraint cycle resolution + TLBI stale-mark fix.**
+  - **Cycle A (A1):** Split `LQCoreCL.up_process` into phase1 (insert/set_phys_addr
+    processing) and phase2 (violation/force_complete continuation). Added
+    `force_complete` CalleeIfcCL so parent's squashed/predicated LDA paths
+    can mark `completed=True` AFTER insert (parent runs BEFORE child).
+  - **Cycle B (B1+B3):** Symmetric parent-child ordering for SQStoreCL
+    (`U(SQStoreCL.up_process) < U(LSQParentCL.up_process)`, mirroring LQCoreCL).
+  - **Cycle C (C10):** Replaced SQ `dependents` bitvector mutations (R15
+    violation) with LQ `waiting_sq_idx` field. SQ broadcasts unconditionally;
+    LQ un-stalls by matching `waiting_sq_idx == sq_idx`.
+  - **C1:** Round-robin cursor in `up_once_dependents_broadcast` limits
+    broadcasts per cycle to `cfg_load_ports` (LoadPorts=4). Full queue scan
+    is OK, but per-cycle broadcasts are capped to match issue width.
+  - **TLBI stale-mark:** Moved from @update_ff (1-cycle delay via
+    `pending_stale_mark_indices`) to direct @update_once writes in
+    `up_once_tlbi_stale_mark`. Added `U(up_once_tlbi_stale_scan) < U(up_once_tlbi_stale_mark)`
+    so scan reads OLD `has_stale_translation` (False), preventing the
+    cross-component cycle through DTLB→parent.
+  - Tests: LQCore 117, SQStore 116, LSQParent 265 (all pass). rv64ui-p-add
+    and rv64ui-p-bne pass with PYTHONHASHSEED 0/1/42/100. TestIntegrationCheckpointRestore
+    5/5 pass individually; 2 fail in-suite (pre-existing state leakage).
+  - PendingVarCheckPass: 36 violations (all pre-existing, no new).
+
+- **e22a9bd661** — cpu-o3: fix LSQ constraint violations + remove dead `store_execute`.
+  Added safe M<U/M<M constraints (snoop_inv, insert, set_phys_addr, STA<STD,
+  drain_complete races). Removed dead `store_execute` CalleeIfcCL + all
+  `pending_execute*` state and processing. Migrated tests to drive the real
+  `up_once_store_translated` path. PendingVarCheckPass: 249/204 → 34/34.
+- **70f8909485** — cpu-o3: fix constraint cycles by registering stages.
+- **3273a617fc** — o3: fix FTQ/BAC squash timing + trap squash arch_map
+  restore + CSR read forwarding.
+- ADR 0033 implementation: 93d05a5597, dcc09e9214, 00bab0816e (global IQ
+  ID + per-entry consumer mask + counter-based wakeup; LSQ-owned LDA
+  completion).
+
 - 2026-07-26: **CL checker — sub-component state write detection at any
   depth + R15/R26 fix for parent direct child-state writes.** Two parts:
   (1) Improved `extract_writes_with_values` in

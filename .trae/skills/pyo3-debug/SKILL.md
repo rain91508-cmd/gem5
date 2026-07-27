@@ -727,36 +727,74 @@ project documentation, not skill metadata.
 
 ### When to update `status.md`
 
-Update it **after every debug or implementation run** (i.e., at the end
-of a work session, before reporting results to the user). Specifically:
+The `## Current Focus` section is a live status board. Update it at
+THREE points in a session:
 
-1. **After a debug session** (whether the bug was fixed or not):
-   - What test was failing, what the root cause was, what was changed
-     (or why no fix was applied)
-   - New known pitfalls discovered (also add to "Known Project Traps"
-     above if reusable)
-   - Current test status (pass/fail/timeout per test)
+1. **At the start of every new task** — overwrite `## Current Focus`
+   with a one-paragraph summary of the task you are about to begin
+   (what test/bug/feature, which block, which spec/ADR it tracks).
+   - **Before overwriting:** check whether the PREVIOUS focus is
+     complete. If it is NOT (e.g., bug only partially fixed, test still
+     failing, feature half-implemented), move the old focus paragraph
+     to the `## Open Issues / TODOs` section first, prefixed with the
+     date and a `[INCOMPLETE]` marker. Do NOT silently drop an
+     incomplete task — the next session needs to know it is pending.
+   - If the previous focus IS complete (bug fixed, test passes,
+     feature landed), move it to `src/cpu/pyo3/docs/session_log.md`
+     under the `## Historical Session Entries` section (prepend, with
+     date) and then overwrite `## Current Focus`.
 
-2. **After an implementation session** (new feature, refactor, spec
-   change applied to code):
-   - What was implemented, which spec/ADR it tracks
-   - Which tests were verified passing afterward
-   - Outstanding follow-up work (TODOs)
+2. **On discovery of key information** — update `## Current Focus`
+   mid-session when you discover something that changes the task's
+   direction, scope, or root cause. Examples:
+   - A "mispredict" bug turns out to be a missing constraint (update
+     focus from "branch resolution bug" to "missing M<U constraint in
+     FUPool").
+   - A spec gap is found that requires user direction (note the gap
+     and the pending question in the focus paragraph).
+   - The root cause shifts from one block to another (update the
+     focus to name the actual culprit block).
+   - A previously-passing test starts failing (note the regression).
 
-3. **When a session ends with an unresolved question** (e.g., a spec
-   gap you escalated per the STOP rule above):
-   - Record the open question and the user's pending decision
-   - So the next session can resume without re-deriving context
+3. **At the end of the session** (whether the task is done or not):
+   - If the task is COMPLETE: move the focus paragraph + a summary of
+     what was changed (files, root cause, fix) to `session_log.md`
+     under `## Historical Session Entries` (prepend, with date), then
+     set `## Current Focus` to a one-line "Ready for next task" or
+     leave it describing the just-completed work for the next session
+     to overwrite.
+   - If the task is INCOMPLETE: leave the current focus paragraph in
+     place (it describes the in-progress work) AND add a `[INCOMPLETE]`
+     entry to `## Open Issues / TODOs` with what remains.
+   - Update the `Last updated:` header line with today's date and a
+     brief session id.
+
+### What goes in `session_log.md` vs `status.md`
+
+- **`status.md` `## Current Focus`** — live, single-paragraph
+  description of the CURRENT task. Overwritten at task start. Never
+  accumulates history.
+- **`status.md` `## Open Issues / TODOs`** — unresolved items,
+  incomplete tasks (moved here from Current Focus), spec gaps
+  escalated to the user.
+- **`session_log.md` `## Historical Session Entries`** — completed
+  work archive. Prepend new entries (reverse chronological). Each
+  entry: date, one-line summary, root cause, files changed, test
+  results. This is the long-term history; `status.md` points here.
+- **`status.md` `## Test Status`** — current pass/fail/timeout
+  table for the test suite. Updated after each full or partial run.
 
 ### `status.md` format
 
 ```markdown
 # PyO3 CL Model — Project Status
 
-Last updated: <YYYY-MM-DD HH:MM> (session: <brief id>)
+Last updated: <YYYY-MM-DD> (session: <brief id>)
 
 ## Current Focus
-<one-paragraph summary of what's being worked on>
+<one-paragraph summary of the CURRENT task — what test/bug/feature,
+which block, which spec/ADR. Overwrite at task start; update on key
+discovery; move to session_log.md or TODO at task end.>
 
 ## Test Status
 | Test | Status | Notes |
@@ -766,17 +804,18 @@ Last updated: <YYYY-MM-DD HH:MM> (session: <brief id>)
 | ... | ... | ... |
 
 ## Recent Changes
-- <commit or change description>
+Moved to session_log.md.
 
 ## Open Issues / TODOs
+- [INCOMPLETE] <date>: <task moved here because it was not finished>
 - <unresolved items, spec gaps escalated to user, etc.>
 
-## Session Log
-- <date>: <what was done, what was found>
+## Reference
+- Historical session log: [session_log.md](session_log.md)
 ```
 
 Keep entries concise — this is a status board, not a narrative. Append
-to the Session Log rather than overwriting history.
+to session_log.md rather than overwriting history.
 
 ## Running Tests
 
