@@ -1285,7 +1285,7 @@ decode QUADRANT default Unknown::unknown() {
                             raise IllegalInstFault(
                                     "shmat[5] != 0", self.machInst)
 
-                        Rd = rvSext(Rs1 >> imm)
+                        Rd = rvSext((Rs1 & 0xFFFFFFFFFFFFFFFF) >> imm)
                     }}, imm_type = uint64_t, imm_code = {{ imm = SHAMT6; }});
                     0x1: decode RVTYPE {
                         0x0: unzip({{
@@ -2217,21 +2217,21 @@ decode QUADRANT default Unknown::unknown() {
                 format ROp {
                     0x0: decode FUNCT7 {
                         0x0: addw({{
-                            Rd = Rs1_sw + Rs2_sw
+                            Rd = sext(Rs1_sw + Rs2_sw, 32)
                         }});
                         0x1: mulw({{
-                            Rd = (Rs1_sw*Rs2_sw)
+                            Rd = sext(Rs1_sw*Rs2_sw, 32)
                         }}, IntMultOp);
                         0x4: add_uw({{
-                            Rd = Rs1_uw + Rs2
+                            Rd = sext(Rs1_uw + Rs2, 32)
                         }});
                         0x20: subw({{
-                            Rd = Rs1_sw - Rs2_sw
+                            Rd = sext(Rs1_sw - Rs2_sw, 32)
                         }});
                     }
                     0x1: decode FUNCT7 {
                         0x0: sllw({{
-                            Rd = Rs1_sw << bits(Rs2, 4, 0)
+                            Rd = sext(Rs1_sw << bits(Rs2, 4, 0), 32)
                         }});
                         0x30: rolw({{
                             shamt = Rs2 & (32 - 1)
@@ -2257,7 +2257,7 @@ decode QUADRANT default Unknown::unknown() {
                     }
                     0x5: decode FUNCT7 {
                         0x0: srlw({{
-                            Rd = (Rs1_uw >> bits(Rs2, 4, 0))
+                            Rd = sext((Rs1 & 0xFFFFFFFF) >> bits(Rs2, 4, 0), 32)
                         }});
                         0x1: divuw({{
                             Rd = sext(divu(Rs1, Rs2, 32))
@@ -9106,7 +9106,7 @@ decode QUADRANT default Unknown::unknown() {
                     csr_num = bits(self.machInst, 31, 20)
                     data = operands.csr_val
                     Rd = rvSext(data)
-                    csr_val = CSRIMMrvSext(self.machInst)
+                    csr_val = bits(self.machInst, 19, 15)
                 }}, 'RD != 0', 'true'
                   , IsSerializeAfter, IsNonSpeculative, IprAccessOp);
                 0x6: csrrsi({{

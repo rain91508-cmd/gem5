@@ -94,10 +94,11 @@ def sext(x: int, width: int) -> int:
 
 def rvSelect(rv32_val, rv64_val, rv_type=None):
     """Select value based on RV32 or RV64 architecture.
-    rv_type: 0 = RV32, 1 = RV64. Defaults to RV64 if not specified.
+    rv_type: 0/32 = RV32, 1/64 = RV64. Defaults to RV64 if not specified.
+    MachInstWrapper stores rv_type as 64 (not 1), so both must be accepted.
     """
     # Default to RV64 for compatibility with generated code
-    return rv64_val if (rv_type is None or rv_type == 1) else rv32_val
+    return rv64_val if (rv_type is None or rv_type in (1, 64)) else rv32_val
 
 
 def rvSext(x: int, xlen: int = 64) -> int:

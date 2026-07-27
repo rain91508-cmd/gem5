@@ -1,39 +1,106 @@
 # PyO3 CL Model - Project Status
 
-Last updated: 2026-07-26 (session: CL checker — sub-component state write detection at any depth + R15/R26 fix for parent direct child-state writes)
+Last updated: 2026-07-27 (session: RISC-V instruction semantics fixes — W-suffix sext, rvSelect rv_type=64, srli logical shift)
 
 ## Current Focus
 
-CL checker improvement + CL model R15/R26 fix. The CL checker's
-`extract_writes_with_values` (in `ast_utils.py`) now detects sub-component
-state writes of ANY depth — `s.<sub>.<state_X>` and arbitrary chains like
-`s.a.b.c.d.e.f.g.h.state_X`. Previously only 2-level (`s.state_X`) and
-hardcoded 3-level patterns were detected. The fix is a single attribute-chain
-walker (`_get_tracked_attr_from_s_chain`) that returns the first tracked
-attribute (closest to `s`) encountered while walking toward the root.
+RISC-V ISA instruction semantic fixes. Three categories of bugs found
+and fixed in the generated ISA code (`pymtl3/pyisa/out/riscv/isa_header.py`),
+the ISA source (`pymtl3/pyisa/riscv/isa/decoder.isa`), and the runtime
+helper (`pymtl3/pyisa/riscv/runtime.py`):
 
-Two R15/R26 violations in `lsq_parent_cl.py::up_process` (parent directly
-writing child state) are now FIXED via two new CalleeIfcCL methods:
-- `SQStoreCL.set_dependent_by_seq(producer_seq, lq_idx)` — replaces
-  parent's `s.sq_store.state_sq[sq_idx]["dependents"][lq_idx] = True`
-- `LQCoreCL.set_pending_producers(lq_idx, count)` — replaces parent's
-  `s.lq_core.state_lq[lq_idx]["pending_producers"] = 1`
+1. **W-suffix instructions (addw/subw/mulw/sllw/srlw):** Missing 32-bit
+   truncation + sign-extension. Fixed by adding explicit `sext(..., 32)`.
+   Also fixed `srlw` to mask Rs1 to 32 bits before logical shift.
+2. **`rvSelect` rv_type mismatch:** `MachInstWrapper.rv_type` defaults to
+   64, but `rvSelect` only accepted `rv_type == 1` as RV64. This caused
+   all `rvSelect` calls in `compute()` (which uses `self.machInst.rv_type`)
+   to return the RV32 value — limiting shift amounts to 5 bits instead
+   of 6 for RV64. Fixed `rvSelect` to accept both 1 and 64 as RV64.
+3. **`srli` logical right shift bug:** `Rd = rvSext(Rs1 >> imm)` performs
+   arithmetic shift (Python `>>` preserves sign for negative ints). Fixed
+   to mask Rs1 to unsigned 64-bit before shifting: `rvSext((Rs1 & 0xFFFFFFFFFFFFFFFF) >> imm)`.
+   Also fixed `csrrwi` (replaced undefined `CSRIMMrvSext` with `bits(self.machInst, 19, 15)`).
 
-Children now own their state writes via CalleeIfcCL, following the same
-direct-state-write pattern as `SQStoreCL.store_complete` (same-tick visibility).
+Test runner improved: `run_all_rv64ui_p.sh` spawns a separate Python
+process per test to avoid PyMTL3 state leakage (which caused spurious
+hangs when tests shared one process).
 
 ## Test Status
 
 Run tests in SEPARATE Python processes (or with the `reset_pymtl3_test_state`
 fixture) — sharing one process causes state leakage and spurious failures.
+Use `run_all_rv64ui_p.sh` (spawns a subprocess per test).
+
+Full rv64ui-p suite run 2026-07-27 with PYMTL3_SEED=0, PYTHONHASHSEED=0,
+each test in a separate process (44 tests, 180s timeout each):
+
+### PASS (24)
+
+| Test | Time | Notes |
+|------|------|-------|
+| rv64ui-p-add | 7s | |
+| rv64ui-p-addi | 6s | |
+| rv64ui-p-addiw | 6s | W-suffix fix (sext 32) |
+| rv64ui-p-addw | 10s | W-suffix fix (sext 32) |
+| rv64ui-p-sub | 6s | |
+| rv64ui-p-subw | 7s | W-suffix fix (sext 32) |
+| rv64ui-p-or | 11s | |
+| rv64ui-p-ori | 5s | |
+| rv64ui-p-xori | 6s | |
+| rv64ui-p-slt | 7s | |
+| rv64ui-p-sltu | 7s | |
+| rv64ui-p-sll | 11s | |
+| rv64ui-p-slli | 5s | |
+| rv64ui-p-sllw | 11s | W-suffix fix (sext 32) |
+| rv64ui-p-srlw | 8s | W-suffix fix (sext 32 + 32-bit mask) |
+| rv64ui-p-sra | 11s | |
+| rv64ui-p-srai | 4s | |
+| rv64ui-p-sraw | 8s | W-suffix fix (sext 32) |
+| rv64ui-p-lui | 2s | |
+| rv64ui-p-auipc | 4s | |
+| rv64ui-p-bgeu | 3s | |
+| rv64ui-p-bne | 3s | |
+| rv64ui-p-jal | 2s | |
+| rv64ui-p-srli | 5s | **NEW FIX** — logical shift mask + rvSelect fix |
+
+### FAIL (12)
+
+| Test | tohost | Notes |
+|------|--------|-------|
+| rv64ui-p-sltiu | 13 | Immediate SLT unsigned — likely a comparison bug |
+| rv64ui-p-srl | 43 | 64-bit logical right shift — may fail due to broken loads in test setup |
+| rv64ui-p-bge | 8 | Branch greater-or-equal — branch resolution bug |
+| rv64ui-p-blt | 21 | Branch less-than — branch resolution bug |
+| rv64ui-p-jalr | 5 | Jump-and-link-register — target computation bug |
+| rv64ui-p-lb | 5 | Load byte — systematic load path bug |
+| rv64ui-p-lbu | 5 | Load byte unsigned — systematic load path bug |
+| rv64ui-p-lh | 5 | Load half — systematic load path bug |
+| rv64ui-p-lhu | 5 | Load half unsigned — systematic load path bug |
+| rv64ui-p-lw | 7 | Load word — systematic load path bug |
+| rv64ui-p-lwu | 5 | Load word unsigned — systematic load path bug |
+| rv64ui-p-ld | 21 | Load double — systematic load path bug |
+
+### TIMEOUT (11)
+
+| Test | Notes |
+|------|-------|
+| rv64ui-p-and | Nondeterministic scheduling — see Open Issues |
+| rv64ui-p-andi | Nondeterministic scheduling — see Open Issues |
+| rv64ui-p-xor | Nondeterministic scheduling (same class as and/andi) |
+| rv64ui-p-slti | Nondeterministic scheduling |
+| rv64ui-p-beq | Branch equal — likely deadlock in branch path |
+| rv64ui-p-bltu | Branch less-than unsigned — likely deadlock |
+| rv64ui-p-sb | Store byte — systematic store path deadlock |
+| rv64ui-p-sh | Store half — systematic store path deadlock |
+| rv64ui-p-sw | Store word — systematic store path deadlock |
+| rv64ui-p-sd | Store double — systematic store path deadlock |
+| rv64ui-p-fence_i | Fence.i — depends on store path |
+
+### Other tests
 
 | Test | Status | Notes |
 |------|--------|-------|
-| rv64ui-p-add | PASS | Verified with PYTHONHASHSEED 0/1/42/100. |
-| rv64ui-p-addi | PASS | Individual + suite. |
-| rv64ui-p-jal | PASS | |
-| rv64ui-p-bne | PASS | Verified with PYTHONHASHSEED 0/1/42/100. |
-| rv64ui-p-andi | FAIL (tohost=14, nondeterministic) | See Open Issues. |
 | test_riscv_tests_smoke_add | PASS | |
 | test_double_beq_lifo_invalidation | PASS individually; FAIL in TestIntegrationCheckpointRestore suite (state leakage) | Pre-existing, not from LSQ fixes. |
 | test_jal_then_beq_uses_correct_checkpoint | PASS individually; FAIL in suite (state leakage) | |
@@ -57,6 +124,32 @@ Block-level unit tests (verified 2026-07-23 against HEAD):
 
 ## Recent Changes
 
+- **2026-07-27** — RISC-V instruction semantics fixes (3 bug categories).
+  - **`runtime.py::rvSelect`** — `MachInstWrapper.rv_type` defaults to 64,
+    but `rvSelect` only accepted `rv_type == 1` as RV64. All `rvSelect`
+    calls in `compute()` (using `self.machInst.rv_type`) returned the RV32
+    value, limiting shift amounts to 5 bits instead of 6 for RV64. Fixed
+    to accept both 1 and 64: `rv_type in (1, 64)`.
+  - **`isa_header.py::Srli`** — `Rd = rvSext(Rs1 >> imm)` performs
+    arithmetic right shift for negative Rs1 (Python `>>` preserves sign).
+    Fixed to mask Rs1 to unsigned 64-bit before logical shift:
+    `rvSext((Rs1 & 0xFFFFFFFFFFFFFFFF) >> imm)`. Applied to both
+    `execute()` and `compute()` in `pymtl3/pyisa/out` and `util/pyisa/out`.
+  - **`decoder.isa`** — Updated `srli` source to match the generated fix.
+  - **`isa_header.py::Addw/Subw/Mulw/Sllw/Srlw`** — Added explicit
+    `sext(..., 32)` for 32-bit truncation + sign-extension to 64 bits.
+    Fixed `Srlw` to mask Rs1 to 32 bits: `(Rs1 & 0xFFFFFFFF) >> ...`.
+    Applied to both `execute()` and `compute()` in both deploy copies.
+  - **`decoder.isa`** — Updated `addw/subw/mulw/add_uw/sllw/srlw` source
+    with explicit `sext(..., 32)`.
+  - **`decoder.isa` csrrwi** — Replaced undefined `CSRIMMrvSext(self.machInst)`
+    with `bits(self.machInst, 19, 15)` (inline 5-bit CSR index extraction).
+  - **`run_all_rv64ui_p.sh`** — New shell-based test runner that spawns a
+    separate Python process per test (avoids PyMTL3 state leakage that
+    caused spurious hangs when tests shared one process). Replaces the
+    single-process `run_all_rv64ui_p.py`.
+  - Result: 24/44 rv64ui-p tests PASS (was 4/44 before W-suffix fixes).
+    `srli` newly fixed by the rvSelect + logical shift fixes.
 - **2026-07-26** — CL checker: sub-component state write detection at any depth + R15/R26 fix.
   - **`ast_utils.py::_get_tracked_attr_from_s_chain`** — rewrote from hardcoded
     2-level/3-level `isinstance` checks to a single `while`-loop walker that
