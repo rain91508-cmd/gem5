@@ -35,6 +35,23 @@ from .interfaces.lsq_dcache_ifc import (
 from .params import O3Params as P
 
 
+def _sext_load_data(data, size, is_signed):
+    """Sign-extend load data from size bytes to 64-bit unsigned.
+
+    For signed loads (lb/lh/lw/ld), sign-extend from size*8 bits.
+    For unsigned loads (lbu/lhu/lwu), zero-extend (mask to 64 bits).
+    For 8-byte loads (ld/lwu is not 8), no extension needed.
+    """
+    if size >= 8:
+        return data & 0xFFFFFFFFFFFFFFFF
+    if is_signed:
+        bit_width = size * 8
+        sign_bit = 1 << (bit_width - 1)
+        result = (data & (sign_bit - 1)) - (data & sign_bit)
+        return result & 0xFFFFFFFFFFFFFFFF
+    return data & ((1 << (size * 8)) - 1)
+
+
 class LQCoreCL(Component):
     """LQ Core sub-block: LQ entries + violation detector + forwarding trigger."""
 
@@ -84,6 +101,7 @@ class LQCoreCL(Component):
                     "seqnum": 0,
                     "phys_addr": 0,
                     "size": 0,
+                    "is_signed": False,  # sign-extend load data (lb/lh/lw)
                     "eff_addr_valid": False,
                     "completed": False,
                     "sq_head": 0,
@@ -273,6 +291,7 @@ class LQCoreCL(Component):
         )
         s.pending_insert_seqnum = 0
         s.pending_insert_size = 0
+        s.pending_insert_is_signed = False  # sign-extend for lb/lh/lw
         s.pending_insert_sq_head = 0
         s.pending_insert_pc = 0
         s.pending_insert_strictly_ordered = False
@@ -479,11 +498,13 @@ class LQCoreCL(Component):
                 vaddr=None,
                 is_lr=None,
                 is_atomic=False,
+                is_signed=False,
             ):
                 s.pending_insert = True
                 s.pending_insert_lq_idx = lq_idx  # ADR 0024 D1
                 s.pending_insert_seqnum = seqnum
                 s.pending_insert_size = size
+                s.pending_insert_is_signed = is_signed
                 s.pending_insert_sq_head = sq_head
                 s.pending_insert_pc = pc
                 s.pending_insert_strictly_ordered = strictly_ordered
@@ -806,6 +827,8 @@ class LQCoreCL(Component):
                 # owns them (prevents tick-N+1 overwrite in combined-call pattern).
                 if s.pending_insert_size is not None:
                     entry["size"] = s.pending_insert_size
+                # is_signed is owned by parent's direct write (like size/is_lr)
+                # — not set here to avoid overwriting parent's value.
                 if s.pending_insert_vaddr is not None:
                     entry["vaddr"] = s.pending_insert_vaddr
                 if s.pending_insert_is_lr is not None:
@@ -924,7 +947,11 @@ class LQCoreCL(Component):
                                 LSQExecuteRespBundle.create_load(
                                     entry["seqnum"],
                                     entry["tid"],
-                                    merged_data,
+                                    _sext_load_data(
+                                        merged_data,
+                                        entry["size"],
+                                        entry["is_signed"],
+                                    ),
                                     merged_fault,
                                     entry["dest_phys_reg"],
                                 )
@@ -978,7 +1005,11 @@ class LQCoreCL(Component):
                                 LSQExecuteRespBundle.create_load(
                                     entry["seqnum"],
                                     entry["tid"],
-                                    merged_data,
+                                    _sext_load_data(
+                                        merged_data,
+                                        entry["size"],
+                                        entry["is_signed"],
+                                    ),
                                     merged_fault,
                                     entry["dest_phys_reg"],
                                 )
@@ -1013,7 +1044,11 @@ class LQCoreCL(Component):
                             LSQExecuteRespBundle.create_load(
                                 entry["seqnum"],
                                 entry["tid"],
-                                s.pending_dcache_resp_data,
+                                _sext_load_data(
+                                    s.pending_dcache_resp_data,
+                                    entry["size"],
+                                    entry["is_signed"],
+                                ),
                                 s.pending_dcache_resp_fault,
                                 entry["dest_phys_reg"],
                             )
@@ -1592,7 +1627,11 @@ class LQCoreCL(Component):
                         LSQExecuteRespBundle.create_load(
                             seqnum,
                             entry["tid"],
-                            fwd_data,
+                            _sext_load_data(
+                                fwd_data,
+                                entry["size"],
+                                entry["is_signed"],
+                            ),
                             0,
                             entry["dest_phys_reg"],
                             is_async=False,
@@ -1869,6 +1908,7 @@ class LQCoreCL(Component):
                 s.pending_insert_lq_idx = 0  # ADR 0024 D1
                 s.pending_insert_seqnum = 0
                 s.pending_insert_size = 0
+                s.pending_insert_is_signed = False
                 s.pending_insert_sq_head = 0
                 s.pending_insert_tid = 0
                 s.pending_set_phys_addr = False

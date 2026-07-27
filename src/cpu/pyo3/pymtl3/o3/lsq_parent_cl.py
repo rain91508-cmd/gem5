@@ -389,6 +389,7 @@ class LSQParentCL(Component):
         # N2 (ADR 0024 D6): decode info set at insert (dispatch) time, not execute.
         s.pending_insert_load_mem_size = 0
         s.pending_insert_load_is_lr = False
+        s.pending_insert_load_is_signed = False  # sign-extend lb/lh/lw
         s.pending_insert_load_is_data_prefetch = False  # GAP-R3-2
         s.pending_insert_load_is_fence_load = False  # ADR 0029
         # Bug 5: dest_phys_reg for WriteBack (plumbed from dispatch).
@@ -581,6 +582,7 @@ class LSQParentCL(Component):
                 is_data_prefetch=False,
                 is_fence_load=False,
                 dest_phys_reg=0,
+                is_signed=False,
             ):
                 lq_idx = tid * s.cfg_lq_per_thread + s.state_lq_alloc[tid]
                 # C2: StoreSet prediction at dispatch (Spec §1.1, ADR 0024 D2).
@@ -601,6 +603,7 @@ class LSQParentCL(Component):
                 s.pending_insert_load_is_atomic = is_atomic  # H4: ADR 0024 D3
                 s.pending_insert_load_mem_size = mem_size  # N2: ADR 0024 D6
                 s.pending_insert_load_is_lr = is_lr  # N2: ADR 0024 D6
+                s.pending_insert_load_is_signed = is_signed
                 s.pending_insert_load_is_data_prefetch = (
                     is_data_prefetch  # GAP-R3-2
                 )
@@ -1118,6 +1121,9 @@ class LSQParentCL(Component):
                 s.lq_core.state_lq[s.pending_insert_load_lq_idx][
                     "size"
                 ] = s.pending_insert_load_mem_size
+                s.lq_core.state_lq[s.pending_insert_load_lq_idx][
+                    "is_signed"
+                ] = s.pending_insert_load_is_signed
                 s.lq_core.state_lq[s.pending_insert_load_lq_idx][
                     "is_lr"
                 ] = s.pending_insert_load_is_lr
@@ -1914,6 +1920,7 @@ class LSQParentCL(Component):
                 s.pending_insert_load_is_atomic = False  # H4: ADR 0024 D3
                 s.pending_insert_load_mem_size = 0  # N2: ADR 0024 D6
                 s.pending_insert_load_is_lr = False  # N2: ADR 0024 D6
+                s.pending_insert_load_is_signed = False
                 s.pending_insert_load_is_data_prefetch = False  # GAP-R3-2
                 s.pending_insert_load_is_fence_load = False  # ADR 0029
                 # R17: missing reset for dest_phys_reg (Bug 5).

@@ -154,7 +154,7 @@ class DispatchCL(Component):
         # local indices). When resolving a not-ready source, the shadow is
         # consulted FIRST (same-cycle producer wins over stale Scoreboard
         # value). Cleared at the start of each up_process invocation.
-        s.intra_batch_shadow = {}
+        s.next_intra_batch_shadow = None  # Created fresh as {} in up_process per batch
 
         # Round-robin start tid (DISPATCH-1: renamed to state_rr_tid).
         s.state_rr_tid = 0
@@ -576,7 +576,7 @@ class DispatchCL(Component):
             #     sb_get_producer), dedup, call iq_set_dependency per distinct
             #     producer
             #   - call sb_set_producer for each dest reg, record in shadow
-            s.intra_batch_shadow = {}  # ADR 0033 §7: cleared per batch
+            s.next_intra_batch_shadow = {}  # ADR 0033 §7: cleared per batch
 
             # Per-cluster slot accounting for the current batch. The per-cluster
             # IQ's _dispatch_rdy() returns a permissive True/False that does NOT
@@ -665,6 +665,17 @@ class DispatchCL(Component):
                         else head_inst.get("op_class", "IntAluOp")
                     )
                     cluster_id = P.get_cluster_for_opclass(_op_class)
+                    # Normalize cluster_id for capacity tracking: No_OpClass
+                    # (cluster_id=-1) routes to int_iq just like IntAluOp
+                    # (cluster_id=Cluster_Int). Without normalization,
+                    # batch_cluster_slots would use separate keys (-1 and 0)
+                    # for instructions sharing the same physical IQ, causing
+                    # the capacity check to undercount and iq_dispatch to
+                    # return -1 (dispatch-loss: inst popped from FIFO but
+                    # never reaching IQ).
+                    _cap_cluster_id = (
+                        cluster_id if cluster_id >= 0 else P.Cluster_Int
+                    )
                     # Per-cluster IQ rdy check (BUGFIX: dispatch-loss + batch
                     # over-commit). The permissive iq_dispatch.rdy() only
                     # returns True/False without reflecting slots already
@@ -678,24 +689,24 @@ class DispatchCL(Component):
                     # MemIQ stores cost 2 slots (STA+STD); all others cost 1.
                     _iq_parent = getattr(s, "_iq_parent_ref", None)
                     if _iq_parent is not None:
-                        if cluster_id == P.Cluster_Float:
+                        if _cap_cluster_id == P.Cluster_Float:
                             _target_iq = _iq_parent.float_iq
-                        elif cluster_id == P.Cluster_Branch:
+                        elif _cap_cluster_id == P.Cluster_Branch:
                             _target_iq = _iq_parent.branch_iq
-                        elif cluster_id == P.Cluster_Vector:
+                        elif _cap_cluster_id == P.Cluster_Vector:
                             _target_iq = _iq_parent.vector_iq
-                        elif cluster_id == P.Cluster_Mem:
+                        elif _cap_cluster_id == P.Cluster_Mem:
                             _target_iq = _iq_parent.mem_iq
                         else:  # P.Cluster_Int or -1 (NoOp default)
                             _target_iq = _iq_parent.int_iq
                         # Slot cost for this inst in the target cluster
                         _slot_cost = (
                             2
-                            if (cluster_id == P.Cluster_Mem and is_store)
+                            if (_cap_cluster_id == P.Cluster_Mem and is_store)
                             else 1
                         )
                         _already_in_batch = batch_cluster_slots.get(
-                            cluster_id, 0
+                            _cap_cluster_id, 0
                         )
                         _free = _target_iq._free_count() - _already_in_batch
                         if _free < _slot_cost:
@@ -707,11 +718,12 @@ class DispatchCL(Component):
                         # Reserve the slots in the batch tracker so the
                         # next inst targeting this same cluster sees the
                         # updated count.
-                        batch_cluster_slots[cluster_id] = (
+                        batch_cluster_slots[_cap_cluster_id] = (
                             _already_in_batch + _slot_cost
                         )
                     # Decode mem_size from mach_inst if not explicitly provided
                     head_mem_size = head_inst.get("mem_size", 0)
+                    head_is_signed = False
                     if head_mem_size == 0:
                         _mi = head_inst.get(
                             "ri_inst_static_opcode",
@@ -722,6 +734,15 @@ class DispatchCL(Component):
 
                             # cl_check: allow R32
                             head_mem_size = _extract_mem_size(_mi)
+                    if is_load and head_mem_size > 0:
+                        _mi = head_inst.get(
+                            "ri_inst_static_opcode",
+                            head_inst.get("dr_inst_static_opcode", 0),
+                        )
+                        if _mi != 0:
+                            from .decode_cl import _extract_is_signed
+
+                            head_is_signed = _extract_is_signed(_mi)
                     if is_load:
                         # Bug 5: pass dest_phys_reg so LSQ can construct
                         # LSQExecuteRespBundle with correct wbinfo.dest_phys_reg
@@ -739,6 +760,7 @@ class DispatchCL(Component):
                             mem_size=head_mem_size,
                             is_lr=head_inst.get("IsLR", False),
                             dest_phys_reg=dest_phys_reg,
+                            is_signed=head_is_signed,
                         )
                         iq_req.lq_idx = lq_idx
                     elif is_store:
@@ -762,16 +784,23 @@ class DispatchCL(Component):
                 reqs = [b[2] for b in batch]
                 local_indices = s.iq_dispatch(reqs)
                 # ADR 0033 §2: local_indices is List[int], one per req.
-                # -1 means the IQ couldn't allocate (cluster full); skip
-                # post-processing for that req (the inst stays dispatched
-                # from the FIFO standpoint — partial fulfillment is the
-                # caller's concern; for now we trust rdy()=True contract).
+                # -1 (or missing) means the IQ couldn't allocate (cluster
+                # full). The per-cluster capacity check in Phase A should
+                # prevent this, but as a defensive safety net: un-pop the
+                # instruction from the FIFO so it's retried next cycle,
+                # and block the thread's dispatch. Without this, the inst
+                # is popped from the FIFO + LSQ-inserted but never reaches
+                # IQ, causing a ROB deadlock (inst in ROB with done=False
+                # forever).
                 for bi in range(len(batch)):
                     tid, inst_dict, iq_req, cluster_id = batch[bi]
                     local_idx = (
                         local_indices[bi] if bi < len(local_indices) else -1
                     )
                     if local_idx < 0:
+                        # Safety net: un-pop so the inst stays in the FIFO
+                        s.pending_fifo_pops[tid] -= 1
+                        s.pending_fsm_next[tid] = FSM_BLOCKED
                         continue
                     # ADR 0033 §1: global_id = cluster_base + local_idx.
                     # NoOp (cluster_id == -1) routes to Int IQ by default
@@ -825,8 +854,8 @@ class DispatchCL(Component):
                         # When ready=False, producer_id is meaningful
                         # (0..63, all valid; no sentinel collision with
                         # global_id=0 — Int cluster slot 0 is base+0=0).
-                        if src_flat in s.intra_batch_shadow:
-                            producer_gid = s.intra_batch_shadow[src_flat]
+                        if src_flat in s.next_intra_batch_shadow:
+                            producer_gid = s.next_intra_batch_shadow[src_flat]
                             if producer_gid not in distinct_producers:
                                 distinct_producers.append(producer_gid)
                         else:
@@ -877,7 +906,7 @@ class DispatchCL(Component):
                             break
                         dest_flat = iq_req.phys_dest_reg[d_idx].flat_index
                         s.sb_set_producer(dest_flat, my_global_id)
-                        s.intra_batch_shadow[dest_flat] = my_global_id
+                        s.next_intra_batch_shadow[dest_flat] = my_global_id
 
             s.next_rr_tid = (
                 start_tid + 1
@@ -914,6 +943,7 @@ class DispatchCL(Component):
                 s.pending_ic_drain_flag = [False] * s.cfg_max_threads
                 s.state_ic_drain = [False] * s.cfg_max_threads
                 s.state_was_blocked = [False] * s.cfg_max_threads
+                s.next_intra_batch_shadow = None
             else:
                 # ---- 0. Snapshot state_was_blocked BEFORE push/pop (W4) ----
                 # Captures last cycle's FIFO fullness so next cycle's

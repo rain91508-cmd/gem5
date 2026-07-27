@@ -245,17 +245,33 @@ def _extract_mem_size(machInst):
     """Extract memory access size (bytes) from RISC-V instruction encoding.
 
     For integer load/store ops (opcode 0x03/0x23), funct3 determines size:
-      0=byte(1), 1=halfword(2), 2=word(4), 3=doubleword(8).
+      0/4=byte(1), 1/5=halfword(2), 2/6=word(4), 3=doubleword(8).
+    Bit 2 of funct3 distinguishes signed/unsigned, not size.
     For non-memory instructions, returns 0.
     """
     opcode = machInst & 0x7F
     if opcode in (0x03, 0x23):  # LOAD, STORE
         funct3 = (machInst >> 12) & 0x7
-        return 1 << funct3
+        return 1 << (funct3 & 0x3)
     if opcode in (0x07, 0x27):  # FP LOAD, FP STORE
         funct3 = (machInst >> 12) & 0x7
-        return 1 << funct3
+        return 1 << (funct3 & 0x3)
     return 0
+
+
+def _extract_is_signed(machInst):
+    """Determine if an integer load is sign-extended (lb/lh/lw/ld).
+
+    For loads (opcode 0x03), funct3 bit 2 distinguishes signed vs unsigned:
+      funct3 0,1,2,3 = signed (lb, lh, lw, ld)
+      funct3 4,5,6   = unsigned (lbu, lhu, lwu)
+    Returns False for non-load instructions.
+    """
+    opcode = machInst & 0x7F
+    if opcode == 0x03:  # LOAD
+        funct3 = (machInst >> 12) & 0x7
+        return (funct3 & 0x4) == 0
+    return False
 
 
 def _extract_jal_imm(machInst):
@@ -502,6 +518,13 @@ class DecodeCL(Component):
         s._pending_dr_pop_tid = [0] * s._cfg_max_threads
         s._pending_dr_pop_count = [0] * s._cfg_max_threads
         s._pending_dr_pop_valid = [False] * s._cfg_max_threads
+        # Pending DR drain count (written by up_decode @update_once to drain
+        # entries already sent to Rename; consumed/cleared by @update_ff
+        # alongside _pending_dr_pop_count). Kept separate so
+        # _pending_dr_pop_* are only written by the CalleeIfcCL
+        # _dr_pop_method (R_VAR). Uses pending_ prefix so clear writes in
+        # @update_ff are recognized as buffer consumption, not state mutation.
+        s._pending_dr_drain_count = [0] * s._cfg_max_threads
         # Pending DR flush operations
         s._pending_dr_flush_tid = [0] * s._cfg_max_threads
         s._pending_dr_flush_valid = [False] * s._cfg_max_threads
@@ -1714,8 +1737,12 @@ class DecodeCL(Component):
                         _drain_count = (
                             s._next_caller_decode_to_rename_req.dr_size
                         )
-                        for _ in range(_drain_count):
-                            _dr_pop_head(_drain_tid)
+                        # R_VAR: drain via _pending_dr_drain_count (written by
+                        # @update_once) instead of calling _dr_pop_head
+                        # (which writes _pending_dr_pop_* — CalleeIfcCL-only).
+                        # _drain_count is validated against dr_size which was
+                        # built from actual DR entries, so no bounds check needed.
+                        s._pending_dr_drain_count[_drain_tid] += _drain_count
                     s._next_caller_decode_to_rename_valid = False
                     # NOTE: This fix unblocks the Decode→Rename pipeline but
                     # exposes pre-existing bugs in the execution backend
@@ -1847,6 +1874,7 @@ class DecodeCL(Component):
                 s._pending_dr_pop_tid = [0] * s._cfg_max_threads
                 s._pending_dr_pop_valid = [False] * s._cfg_max_threads
                 s._pending_dr_pop_count = [0] * s._cfg_max_threads
+                s._pending_dr_drain_count = [0] * s._cfg_max_threads
                 s._pending_dr_flush_tid = [0] * s._cfg_max_threads
                 s._pending_dr_flush_valid = [False] * s._cfg_max_threads
             else:
@@ -1906,6 +1934,7 @@ class DecodeCL(Component):
                     s._pending_dr_pop_tid = [0] * s._cfg_max_threads
                     s._pending_dr_pop_valid = [False] * s._cfg_max_threads
                     s._pending_dr_pop_count = [0] * s._cfg_max_threads
+                    s._pending_dr_drain_count = [0] * s._cfg_max_threads
                     s._pending_dr_flush_tid = [0] * s._cfg_max_threads
                     s._pending_dr_flush_valid = [False] * s._cfg_max_threads
 
@@ -2081,11 +2110,19 @@ class DecodeCL(Component):
                         s._pending_dr_pop_valid[tid] = False
                         s._pending_dr_pop_count[tid] = 0
 
-                    # Pop
+                    # Pop — process both CalleeIfcCL pops (_pending_dr_pop_*)
+                    # and @update_once drains (_pending_dr_drain_count) in one
+                    # pass so both advance the head together.
+                    total_pop = 0
                     if s._pending_dr_pop_valid[tid]:
-                        dr_pop_cnt = s._pending_dr_pop_count[tid]
+                        total_pop += s._pending_dr_pop_count[tid]
+                        s._pending_dr_pop_valid[tid] = False
+                        s._pending_dr_pop_count[tid] = 0
+                    total_pop += s._pending_dr_drain_count[tid]
+                    s._pending_dr_drain_count[tid] = 0
+                    if total_pop > 0:
                         for _di in range(s._cfg_decode_rename_buf_size):
-                            if _di >= dr_pop_cnt:
+                            if _di >= total_pop:
                                 break
                             idx = s._state_dr_head[tid]
                             if idx == 0:
@@ -2105,8 +2142,6 @@ class DecodeCL(Component):
                             s._state_dr_count[tid] -= 1
                             if s._state_dr_count[tid] == 0:
                                 s._state_dr_tail[tid] = 0
-                        s._pending_dr_pop_valid[tid] = False
-                        s._pending_dr_pop_count[tid] = 0
 
         # Expose update blocks
         s.up_dispatch = up_dispatch
