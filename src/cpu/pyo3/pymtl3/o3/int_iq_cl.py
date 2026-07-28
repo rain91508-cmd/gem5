@@ -73,6 +73,17 @@ class IntIQCL(Component):
                 "issued": False,          # True once issued to ReadOperand
                 "acked_mask": 0,          # 64-bit: consumers already acked (early-complete)
                 "last_ack_mask": 0,       # 64-bit: snapshot of mask used for most recent ack (NACK mask)
+                # Sticky per-entry squash flag (rv64ui-p-bge fix).
+                # Set at INSERT time if seqnum > effective squash boundary,
+                # OR at ic_squash time if existing entry has seqnum > boundary.
+                # Once set, stays True until entry is deallocated (recycled).
+                # This fixes the max_sn gap: late-arriving wrong-path entries
+                # (from rename/decode, not in IQ at squash time) have seqnum
+                # > max_sn and escape the dynamic boundary check. The per-entry
+                # flag catches them at insert time. Recovery-path entries are
+                # NOT marked because the boundary is cleared before they arrive
+                # (wrong-path entries drain first).
+                "squashed": False,
             }
 
         # cl_check: const_func
@@ -459,6 +470,30 @@ class IntIQCL(Component):
             # the need for a cross-IQ stale consumer_mask cleanup bus: by
             # the time a consumer drains and frees its slot, its producer
             # has already deallocated and cleared its own consumer_mask.
+            #
+            # BUGFIX (rv64ui-p-bge): Compute EFFECTIVE squash boundary
+            # considering BOTH pending_squash (set same-cycle by ic_squash,
+            # consumed by up_commit @update_ff) AND state_squash_boundary
+            # (committed). Without this, a 1-cycle race allows the IQ to
+            # issue an instruction that should be squashed: ic_squash sets
+            # pending_squash during @update_once (called by WriteBack's
+            # mispredict handler), but up_process reads state_squash_boundary
+            # which is still the OLD value (pending not yet committed by
+            # @update_ff). The constraint M(ic_squash) < U(up_process)
+            # guarantees ic_squash runs before up_process, so pending_squash
+            # IS set — we just need to READ it. When pending_squash is set,
+            # ALL entries with seqnum > boundary are pre-squash (post-squash
+            # entries haven't been fetched/dispatched yet), so max_sn is
+            # effectively infinity.
+            _eff_bnd = [0] * s.cfg_max_threads
+            _eff_max_sn = [0] * s.cfg_max_threads
+            for _tid in range(s.cfg_max_threads):
+                if s.pending_squash[_tid] > 0:
+                    _eff_bnd[_tid] = s.pending_squash[_tid]
+                    _eff_max_sn[_tid] = 0x7FFFFFFF
+                else:
+                    _eff_bnd[_tid] = s.state_squash_boundary[_tid]
+                    _eff_max_sn[_tid] = s.state_squash_max_seqnum[_tid]
             claimed = [False] * s.cfg_iq_size
             for _ in range(s.cfg_issue_width):
                 best_idx = -1
@@ -473,10 +508,15 @@ class IntIQCL(Component):
                     # checked is_non_spec BEFORE squash, causing squashed
                     # non-spec entries (e.g., CSR instructions) to be skipped
                     # forever — the IQ fills up and blocks dispatch.
-                    entry_sq = False
-                    if entry["inst"] and s.state_squash_boundary[entry["tid"]] > 0:
-                        bnd = s.state_squash_boundary[entry["tid"]]
-                        max_sn = s.state_squash_max_seqnum[entry["tid"]]
+                    # rv64ui-p-bge fix: check sticky per-entry "squashed" flag
+                    # FIRST (catches late-arriving wrong-path entries that
+                    # escaped max_sn). Fall back to dynamic boundary check for
+                    # same-cycle ic_squash case (entries not yet marked by
+                    # @update_ff).
+                    entry_sq = entry.get("squashed", False)
+                    if not entry_sq and entry["inst"] and _eff_bnd[entry["tid"]] > 0:
+                        bnd = _eff_bnd[entry["tid"]]
+                        max_sn = _eff_max_sn[entry["tid"]]
                         if bnd < entry["inst"].seqnum <= max_sn:
                             entry_sq = True
                     # Skip non-spec entries ONLY if NOT squashed (they need
@@ -502,10 +542,11 @@ class IntIQCL(Component):
                                 is_oldest = False
                                 break
                     # Branch serialization: don't issue a younger non-squashed
-                    # CondBranch if there's an older NON-SQUASHED, NOT-YET-ISSUED
-                    # CondBranch still in the IQ. Prevents wrong-path conditional
-                    # branches from completing before older conditional branches
-                    # resolve, which would redirect the pipeline incorrectly.
+                    # CondBranch if there's an older NON-SQUASHED CondBranch
+                    # still in the IQ (whether issued or not). Prevents
+                    # wrong-path conditional branches from completing before
+                    # older conditional branches resolve, which would redirect
+                    # the pipeline incorrectly.
                     # Only CondBranch (BNE/BEQ/BLT/...) is serialized — these
                     # don't write registers, so no circular dependency is
                     # possible. DirectBranch (JAL/JALR) is exempt because it
@@ -514,8 +555,26 @@ class IntIQCL(Component):
                     # Exemptions (to avoid deadlock):
                     #  - entry i is squashed (entry_sq): drain as NOP
                     #  - older branch j is squashed: it won't resolve normally
-                    #  - older branch j has already issued: it's in the FU
-                    #    pipeline and will complete before the younger's redirect
+                    #
+                    # rv64ui-p-bge fix: REMOVED the "older branch j has
+                    # already issued" exemption. The prior exemption assumed
+                    # "it's in the FU pipeline and will complete before the
+                    # younger's redirect." This is WRONG: the mispredict
+                    # signal from WriteBack takes 2+ cycles to propagate
+                    # back to the IQ (WB → iew_to_commit [registered] →
+                    # backward_ctrl [registered] → up_control → ic_squash →
+                    # IQ pending_squash). During those cycles, a younger
+                    # wrong-path CondBranch can issue, compute its own
+                    # (wrong) target, and fire its OWN mispredict redirect
+                    # to the fail handler (observed: seq=517 BGE mispredict
+                    # at 0x800001a8, then seq=523 issues from wrong path,
+                    # computes actual=0x800004b0=FAIL_HANDLER, fires
+                    # mispredict before ic_squash for seq=517 arrives).
+                    # The fix: younger CondBranches must wait until older
+                    # CondBranches are FULLY DEALLOCATED (entry becomes
+                    # invalid, i.e., fu_real_complete has fired and IQ
+                    # entry is recycled). Only then is the older branch's
+                    # result known and the mispredict signal en route.
                     if s.cfg_serialize_branches and is_oldest and not entry_sq:
                         _inst_i = entry["inst"]
                         if _inst_i and getattr(_inst_i, 'op_class', None) == P.OpClass_CondBranch:
@@ -531,12 +590,10 @@ class IntIQCL(Component):
                                     continue
                                 if not s.state_age_matrix[j][i]:
                                     continue
-                                if j_entry["issued"]:
-                                    continue
-                                j_sq = False
-                                if _inst_j and s.state_squash_boundary[j_entry["tid"]] > 0:
-                                    jbnd = s.state_squash_boundary[j_entry["tid"]]
-                                    jmax_sn = s.state_squash_max_seqnum[j_entry["tid"]]
+                                j_sq = j_entry.get("squashed", False)
+                                if not j_sq and _inst_j and _eff_bnd[j_entry["tid"]] > 0:
+                                    jbnd = _eff_bnd[j_entry["tid"]]
+                                    jmax_sn = _eff_max_sn[j_entry["tid"]]
                                     if jbnd < _inst_j.seqnum <= jmax_sn:
                                         j_sq = True
                                 if j_sq:
@@ -554,13 +611,15 @@ class IntIQCL(Component):
                     break
                 claimed[best_idx] = True
                 entry = s.state_entries[best_idx]
-                # Squash check at issue time (reads state_squash_boundary).
-                # Only PRE-squash entries (boundary < seqnum <= max_sn) are NOPs.
+                # Squash check at issue time.
+                # rv64ui-p-bge fix: check sticky per-entry "squashed" flag
+                # FIRST (catches late-arriving wrong-path entries). Fall back
+                # to dynamic boundary check for same-cycle ic_squash case.
                 tid = entry["tid"]
-                squashed = False
-                if entry["inst"] and s.state_squash_boundary[tid] > 0:
-                    bnd = s.state_squash_boundary[tid]
-                    max_sn = s.state_squash_max_seqnum[tid]
+                squashed = entry.get("squashed", False)
+                if not squashed and entry["inst"] and _eff_bnd[tid] > 0:
+                    bnd = _eff_bnd[tid]
+                    max_sn = _eff_max_sn[tid]
                     if bnd < entry["inst"].seqnum <= max_sn:
                         squashed = True
                 # Issue via CallerIfcCL (combinational — same cycle).
@@ -746,6 +805,39 @@ class IntIQCL(Component):
                     entry["issued"] = False
                     entry["acked_mask"] = 0
                     entry["last_ack_mask"] = 0
+                    # rv64ui-p-bge fix: Set sticky per-entry squash flag at
+                    # insert time. Pre-squash entries (boundary < seqnum <=
+                    # max_sn) that arrive at the IQ AFTER the squash (from
+                    # rename/decode, not in IQ at squash time) escape the
+                    # dynamic boundary check at issue time because their
+                    # seqnum > max_sn. The per-entry flag catches them here.
+                    #
+                    # IMPORTANT: Use max_sn upper bound for state_squash_boundary
+                    # to avoid marking RECOVERY-path entries as squashed.
+                    # Recovery-path entries (fetched after squash, from the
+                    # redirect target) also have seqnum > boundary, but they
+                    # are NOT wrong-path — they must execute. Without the
+                    # max_sn bound, recovery-path entries arriving while the
+                    # boundary is still active (wrong-path entries haven't
+                    # drained yet) get incorrectly marked as squashed,
+                    # causing a deadlock.
+                    #
+                    # For pending_squash (same-cycle as ic_squash): max_sn
+                    # isn't computed yet (computed in @update_ff), so use
+                    # 0x7FFFFFFF. This is safe because entries in
+                    # pending_inserts at ic_squash time are pre-squash.
+                    _ins_sn = entry["seqnum"]
+                    _ins_tid = entry["tid"]
+                    _ins_sq = False
+                    if s.pending_squash[_ins_tid] > 0:
+                        if _ins_sn > s.pending_squash[_ins_tid]:
+                            _ins_sq = True
+                    elif s.state_squash_boundary[_ins_tid] > 0:
+                        _bnd = s.state_squash_boundary[_ins_tid]
+                        _max_sn = s.state_squash_max_seqnum[_ins_tid]
+                        if _bnd < _ins_sn <= _max_sn:
+                            _ins_sq = True
+                    entry["squashed"] = _ins_sq
                     # Update age matrix: new entry is youngest
                     for j in range(s.cfg_iq_size):
                         if s.state_entries[j]["valid"] and j != idx:
@@ -919,6 +1011,30 @@ class IntIQCL(Component):
                                     and e["seqnum"] > max_sn):
                                 max_sn = e["seqnum"]
                         s.state_squash_max_seqnum[tid] = max_sn
+                        # rv64ui-p-bge fix: Set sticky per-entry squashed flag
+                        # for EXISTING entries at ic_squash time. Entries with
+                        # seqnum > boundary are all pre-squash at ic_squash time
+                        # (post-squash entries haven't been fetched/dispatched
+                        # yet), so no max_sn upper bound is needed here.
+                        #
+                        # Without this, an older wrong-path entry that survives
+                        # a boundary UPDATE (from a newer mispredict) escapes
+                        # the dynamic boundary check at issue time. The dynamic
+                        # check uses the CURRENT boundary, which may have been
+                        # updated to a NEWER (larger) seqnum. Since the older
+                        # wrong-path entry has seqnum < new_boundary, the check
+                        # `boundary < seqnum` fails, and the entry issues with
+                        # squashed=False — firing a stale mispredict that
+                        # redirects fetch to a wrong path.
+                        #
+                        # The per-entry flag is sticky: once set, it persists
+                        # until the entry is deallocated (recycled), surviving
+                        # any number of boundary updates.
+                        for i in range(s.cfg_iq_size):
+                            e = s.state_entries[i]
+                            if (e["valid"] and e["tid"] == tid
+                                    and e["seqnum"] > s.pending_squash[tid]):
+                                e["squashed"] = True
                         s.pending_squash[tid] = 0
                         _squash_this_cycle[tid] = True
 

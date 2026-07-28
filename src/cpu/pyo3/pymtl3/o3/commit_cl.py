@@ -266,6 +266,8 @@ class CommitCL(Component):
         s._next_bc_commit_pc = [0] * s._cfg_max_threads
         s._next_bc_done_seqnum = [0] * s._cfg_max_threads
         s._next_bc_branch_taken = [False] * s._cfg_max_threads
+        # DEBUG: track last committed PC (not +4) for trace comparison
+        s._next_bc_committed_pc = [0] * s._cfg_max_threads
         s._next_bc_interrupt_pending = [False] * s._cfg_max_threads
         s._next_bc_clear_interrupt = [False] * s._cfg_max_threads
         s._next_bc_trap_pending = [False] * s._cfg_max_threads
@@ -1168,6 +1170,8 @@ class CommitCL(Component):
                             s._next_last_committed_seqnum[selected_tid] = (
                                 head.robhi_seqnum
                             )
+                            # DEBUG: track committed PC for trace
+                            s._next_bc_committed_pc[selected_tid] = head.robhi_pc
 
                             # Store flag
                             commit_committed_stores_flag[selected_tid] = True
@@ -1680,6 +1684,11 @@ class CommitCL(Component):
             return s._next_bc_commit_pc[tid]
 
         s.get_bc_commit_pc = get_bc_commit_pc
+
+        def get_bc_committed_pc(tid):
+            return s._next_bc_committed_pc[tid]
+
+        s.get_bc_committed_pc = get_bc_committed_pc
 
         def get_bc_done_seqnum(tid):
             return s._next_bc_done_seqnum[tid]

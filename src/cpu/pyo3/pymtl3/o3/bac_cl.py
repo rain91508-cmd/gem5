@@ -717,6 +717,18 @@ class BACCL(Component):
                 # actual validation happens in @update_ff)
                 s.ftq_insert(ftq_req)
 
+                # BGE_DEBUG: trace FTQ entries around the problematic range
+                import os as _os
+                if _os.environ.get("BGE_DEBUG") and (
+                    0x80000200 <= start_addr <= 0x80000300
+                ):
+                    print(
+                        f"[BAC_FTQ] tid={tid} start=0x{start_addr:08x} "
+                        f"end=0x{end_pc:08x} pred_target=0x{next_pc:08x} "
+                        f"is_branch={branch_found} taken={predict_taken}",
+                        flush=True,
+                    )
+
                 num_ft += 1
 
                 # Update bacPC (write to next-state)

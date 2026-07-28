@@ -140,11 +140,26 @@ class IEWCL(Component):
         # ADR 0033 §12 Q16: FUPool receives ic_squash for force-early-complete
         # on squash (bypasses normal speculation timing, unblocks dependents).
         s.ic_squash_fu_pool = CallerIfcCL(Type=None)
+        # rv64ui-p-bge fix: ReadOperand clusters receive ic_squash to mark
+        # in-transit instructions (state_fromiq/pending_fromiq) as squashed.
+        # Without this, instructions issued before the squash pass through
+        # ReadOperand to FUPool with squashed=False, causing wrong-path
+        # branches to fire and redirect.
+        s.ic_squash_ro_int = CallerIfcCL(Type=None)
+        s.ic_squash_ro_float = CallerIfcCL(Type=None)
+        s.ic_squash_ro_branch = CallerIfcCL(Type=None)
+        s.ic_squash_ro_vector = CallerIfcCL(Type=None)
+        s.ic_squash_ro_mem = CallerIfcCL(Type=None)
         s.ic_squash_dispatch //= s.dispatch.ic_squash
         s.ic_squash_iq //= s.iq.ic_squash
         s.ic_squash_lsq //= s.lsq.ic_squash
         s.ic_squash_wb //= s.write_back.ic_squash
         s.ic_squash_fu_pool //= s.fu_pool.ic_squash
+        s.ic_squash_ro_int //= s.ro_int.ic_squash
+        s.ic_squash_ro_float //= s.ro_float.ic_squash
+        s.ic_squash_ro_branch //= s.ro_branch.ic_squash
+        s.ic_squash_ro_vector //= s.ro_vector.ic_squash
+        s.ic_squash_ro_mem //= s.ro_mem.ic_squash
 
         # --- Internal wiring: Dispatch → IQ + LSQ (ADR 0033 batched) ---
         # DISPATCH-5-6-7: LSQ insert now via CallerIfcCL //= connection
@@ -544,6 +559,16 @@ class IEWCL(Component):
                     # and fires fu_early_complete immediately (bypasses normal
                     # speculation timing, unblocks dependents for faster IQ drain).
                     s.ic_squash_fu_pool(tid, seqnum)
+                    # rv64ui-p-bge fix: mark in-transit instructions in
+                    # ReadOperand buffers (state_fromiq/pending_fromiq) as
+                    # squashed. These were issued by the IQ BEFORE the squash
+                    # (with squashed=False) and are now in ReadOperand's
+                    # 1-tick buffer, waiting to be sent to FUPool.
+                    s.ic_squash_ro_int(tid, seqnum)
+                    s.ic_squash_ro_float(tid, seqnum)
+                    s.ic_squash_ro_branch(tid, seqnum)
+                    s.ic_squash_ro_vector(tid, seqnum)
+                    s.ic_squash_ro_mem(tid, seqnum)
                     s.pending_ic_squash_seqnum[tid] = 0
 
         s.up_control = up_control
@@ -557,6 +582,12 @@ class IEWCL(Component):
             # ADR 0033 §12 Q16: fu_pool.ic_squash called by up_control.
             M(s.fu_pool.ic_squash) < U(up_control),
             M(s.fu_pool.ic_squash.rdy) < U(up_control),
+            # rv64ui-p-bge: ReadOperand ic_squash called by up_control.
+            M(s.ro_int.ic_squash) < U(up_control),
+            M(s.ro_float.ic_squash) < U(up_control),
+            M(s.ro_branch.ic_squash) < U(up_control),
+            M(s.ro_vector.ic_squash) < U(up_control),
+            M(s.ro_mem.ic_squash) < U(up_control),
             # Cross-component constraint (Trap #3 pattern): up_control calls
             # fu_pool.ic_squash which modifies state_complete_* and
             # pending_fast_path_completes. FUPool.up_fire_completions reads
@@ -566,6 +597,54 @@ class IEWCL(Component):
             # runs before up_fire_completions, preventing sb_setReg from
             # firing for squashed instructions (scoreboard corruption).
             U(up_control) < U(s.fu_pool.up_fire_completions),
+            # Cross-component constraint: up_control calls write_back.ic_squash
+            # which marks bundles in state_completion_buf as squashed=True.
+            # WB.up_process reads state_completion_buf to process completions
+            # (including branch mispredict redirects). The local
+            # M(ic_squash) < U(up_process) in WB may not enforce ordering when
+            # the caller (up_control) is in a different component (Trap #3).
+            # This U<U constraint ensures up_control runs before up_process,
+            # so bundles are marked squashed BEFORE up_process reads them.
+            # Without this, an older squashed branch's completion is processed
+            # by up_process before ic_squash can mark it, causing an incorrect
+            # redirect (rv64ui-p-bge: PC goes to wrong target).
+            U(up_control) < U(s.write_back.up_process),
+            # Cross-component constraint (Trap #3): up_control calls
+            # ro_*.ic_squash which marks state_fromiq.squashed=True.
+            # ro_*.up_process reads state_fromiq (including .squashed) and
+            # sends to FUPool via fu_operand. The local
+            # M(ic_squash) < U(up_process) in ReadOperand may not enforce
+            # ordering when the caller (up_control) is in a different
+            # component. This U<U constraint ensures up_control runs before
+            # ro_*.up_process, so instructions are marked squashed BEFORE
+            # up_process sends them to FUPool. Without this, a wrong-path
+            # branch in ReadOperand's buffer escapes to FUPool with
+            # squashed=False and fires a mispredict redirect.
+            U(up_control) < U(s.ro_int.up_process),
+            U(up_control) < U(s.ro_float.up_process),
+            U(up_control) < U(s.ro_branch.up_process),
+            U(up_control) < U(s.ro_vector.up_process),
+            U(up_control) < U(s.ro_mem.up_process),
+            # Cross-component constraint (Trap #3): up_control calls
+            # iq.ic_squash which writes pending_squash (per-thread) read
+            # by each cluster IQ's up_process to detect same-cycle squash
+            # (rv64ui-p-bge fix in int_iq_cl.py up_process: reads
+            # s.pending_squash[_tid] to compute _eff_bnd before select).
+            # The local M(ic_squash) < U(up_process) in each IQ cluster
+            # may not enforce ordering when the caller (up_control) is in
+            # a different component (IEW). Without this U<U constraint,
+            # up_process may run BEFORE up_control has called ic_squash,
+            # so pending_squash is still 0 and the IQ selects a younger
+            # wrong-path branch for issue before the squash boundary is
+            # visible. The branch then fires a stale mispredict redirect
+            # (observed in rv64ui-p-bge: seq=520 issues before seq=496's
+            # squash propagates, redirecting PC to 0x80000228 instead of
+            # 0x800001a4).
+            U(up_control) < U(s.iq.int_iq.up_process),
+            U(up_control) < U(s.iq.float_iq.up_process),
+            U(up_control) < U(s.iq.branch_iq.up_process),
+            U(up_control) < U(s.iq.vector_iq.up_process),
+            U(up_control) < U(s.iq.mem_iq.up_process),
         )
 
         # ================================================================

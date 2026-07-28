@@ -117,6 +117,29 @@ class ReadOperandBaseCL(Component):
             method=_ic_drain_method(), rdy=lambda: True,
         )
 
+        # --- Layer 1: ic_squash CalleeIfcCL (rv64ui-p-bge fix) ---
+        # When IEW broadcasts ic_squash, instructions in ReadOperand's
+        # buffer (state_fromiq / pending_fromiq) that are younger than
+        # the squash boundary must be marked squashed=True. Without this,
+        # an instruction issued from the IQ BEFORE the squash (with
+        # squashed=False) passes through ReadOperand to FUPool without
+        # being caught, causing a wrong-path branch to fire and redirect.
+        # At ic_squash time, ALL in-flight instructions with seqnum >
+        # boundary are pre-squash (post-squash entries haven't been
+        # fetched/dispatched yet), so no max_seqnum upper bound is needed.
+        def _ic_squash_method(tid, seqnum):
+            for buf in (s.state_fromiq, s.pending_fromiq):
+                if buf is not None and buf.inst is not None:
+                    inst = buf.inst
+                    if (hasattr(inst, 'tid') and inst.tid == tid
+                            and hasattr(inst, 'seqnum')
+                            and inst.seqnum > seqnum):
+                        buf.squashed = True
+
+        s.ic_squash = CalleeIfcCL(
+            method=_ic_squash_method, rdy=lambda: True,
+        )
+
         # --- Routing hook (overridden by ReadOperandMemCL for STA/STD/LDA) ---
         def _route_handoff(req, wbinfo, operands, num_src):
             """Default: always route to fu_operand. Returns True.
@@ -327,3 +350,13 @@ class ReadOperandBaseCL(Component):
                         s.pending_ic_drain_valid[tid] = False
 
         s.up_commit = up_commit
+
+        # --- Constraints ---
+        # ic_squash (Layer 1) modifies state_fromiq.squashed / pending_fromiq.squashed.
+        # up_process (Layer 2-4) reads state_fromiq (including .squashed field).
+        # Constraint ensures ic_squash runs before up_process so that
+        # squashed=True marking is visible when up_process reads state_fromiq.
+        s.add_constraints(
+            M(s.ic_squash) < U(up_process),
+            M(s.ic_squash.rdy) < U(up_process),
+        )

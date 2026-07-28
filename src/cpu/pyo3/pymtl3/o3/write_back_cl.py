@@ -217,11 +217,33 @@ class WriteBackCL(Component):
         # The safety net uses `boundary < seqnum <= max_seqnum` to distinguish
         # pre-squash completions (drain as NOPs) from post-squash completions
         # (from redirect path, issue normally).
+        #
+        # BUGFIX (rv64ui-p-bge): also directly mark bundles in
+        # state_completion_buf whose seqnum > squash_seqnum as squashed=True.
+        # These bundles were completed by FUPool in a PREVIOUS cycle and are
+        # no longer in FUPool's state_complete_*/pending_compute_* arrays, so
+        # FUPool's ic_squash cannot mark them. Without this, WB's safety net
+        # must catch them via max_sn, but max_sn is computed from IQ entries
+        # only — bundles already issued to FUPool/WB are not in IQ, so their
+        # seqnums exceed max_sn and the safety net misses them.
+        #
+        # The bundle object reference is shared between FUPool and WB (fu_complete
+        # appends the same object), so marking squashed=True here is observed
+        # by up_process. The constraint M(ic_squash) < U(up_process) (declared
+        # below) ensures ic_squash runs before up_process reads the bundles.
         # -------------------------------------------------------------------
         def _ic_squash_method():
             def method(tid, seqnum, max_seqnum):
                 s.pending_squash_boundary[tid] = seqnum
                 s.pending_squash_max_seqnum[tid] = max_seqnum
+                for slot in range(s.cfg_max_width):
+                    b = s.state_completion_buf[slot]
+                    if (
+                        b.valid
+                        and b.tid == tid
+                        and b.seqnum > seqnum
+                    ):
+                        b.squashed = True
 
             return method
 
@@ -425,6 +447,72 @@ class WriteBackCL(Component):
             _non_squashed_count = 0
             _wb_slot = 0
 
+            # Pre-scan: find the oldest mispredict and mark all YOUNGER
+            # completions in state_completion_buf as squashed BEFORE the
+            # main loop processes them.
+            #
+            # PROBLEM: up_process iterates state_completion_buf by slot
+            # index, not by seqnum. When two branches complete in the same
+            # cycle (e.g., a correct-path BNE and a wrong-path BNE from a
+            # mispredicted fall-through), both land in state_completion_buf.
+            # If the younger wrong-path branch is in a LOWER slot, it's
+            # processed FIRST. At that point:
+            #   - bundle.squashed = False (FUPool didn't mark it; no ic_squash
+            #     has fired yet at completion time)
+            #   - state_squash_boundary = 0 (ic_squash hasn't been committed)
+            # The wrong-path branch fires its OWN mispredict, redirecting
+            # fetch to a WRONG target (e.g., fail handler at 0x800004b0
+            # instead of the correct redirect target).
+            #
+            # FIX: Scan all completions for the OLDEST mispredict. When found,
+            # mark ALL younger completions (seqnum > oldest_mispredict.seqnum,
+            # same tid) as squashed=True. This is safe because any in-flight
+            # completion younger than a mispredicting branch is on the wrong
+            # path — post-squash (redirect-path) completions haven't been
+            # fetched/issued/completed yet (the squash signal stops fetch).
+            #
+            # The bundle object reference is shared between FUPool and WB
+            # (fu_complete appends the same object), so marking squashed=True
+            # here is observed by the main loop below.
+            _oldest_mispredict_sn = [0] * s.cfg_max_threads
+            _oldest_mispredict_tid = -1
+            for slot in range(s.cfg_max_width):
+                b = s.state_completion_buf[slot]
+                if not b.valid:
+                    continue
+                if (s.state_completion_processed[slot]
+                        or s.pending_completion_processed[slot]):
+                    continue
+                if b.squashed:
+                    continue
+                if not b.branch_mispredict:
+                    continue
+                tid = b.tid
+                if (_oldest_mispredict_sn[tid] == 0
+                        or b.seqnum < _oldest_mispredict_sn[tid]):
+                    _oldest_mispredict_sn[tid] = b.seqnum
+                    _oldest_mispredict_tid = tid
+                    import os as _os
+                    if _os.environ.get("BGE_DBG", ""):
+                        print(
+                            f"[WB_PRESCAN] oldest mispredict: sn={b.seqnum}"
+                            f" tid={tid} actual_target=0x{b.actual_target:x}"
+                            f" taken={b.branch_taken}",
+                            flush=True,
+                        )
+            # Mark all younger completions as squashed for each thread with
+            # an oldest mispredict. ic_squash (called later by up_control)
+            # would do this, but we need it NOW so the main loop sees it.
+            if _oldest_mispredict_tid >= 0:
+                for tid in range(s.cfg_max_threads):
+                    if _oldest_mispredict_sn[tid] == 0:
+                        continue
+                    for slot in range(s.cfg_max_width):
+                        b = s.state_completion_buf[slot]
+                        if (b.valid and b.tid == tid
+                                and b.seqnum > _oldest_mispredict_sn[tid]):
+                            b.squashed = True
+
             for slot in range(s.cfg_max_width):
                 if processed_count >= s.cfg_writeback_width:
                     break
@@ -503,6 +591,15 @@ class WriteBackCL(Component):
                         # R28+R29 (2026-07-13 fix): wb_mispredict CallerIfcCL
                         # removed — IEWCL (merged IEWControl) consumes via the
                         # G5 cfg_wb_mispredict_handler callable exclusively.
+                        import os as _os
+                        if _os.environ.get("BGE_DBG", ""):
+                            print(
+                                f"[WB_MISPREDICT] sn={bundle.seqnum} tid={bundle.tid}"
+                                f" actual_target=0x{bundle.actual_target:x}"
+                                f" branch_taken={bundle.branch_taken}"
+                                f" squashed={bundle.squashed}",
+                                flush=True,
+                            )
                         _invoke_mispredict_handler(
                             bundle.seqnum,
                             bundle.tid,
@@ -596,11 +693,29 @@ class WriteBackCL(Component):
             else:
                 # ---- 1. Apply pending inserts → state_completion_buf ----
                 # R_FV02: use cfg_max_width bound (compile-time constant), not len()
+                #
+                # BUGFIX (rv64ui-p-bge): If ic_squash fired THIS cycle
+                # (pending_squash_boundary[tid] > 0), mark bundles in
+                # pending_completion_inserts whose seqnum > boundary as
+                # squashed. These bundles were in the FUPool pipeline
+                # BEFORE the squash — they are pre-squash (wrong-path)
+                # completions. Without this, they arrive in
+                # state_completion_buf with squashed=False in the next
+                # cycle, and up_process fires their mispredict BEFORE
+                # the ic_squash's boundary is committed. Post-squash
+                # (redirect-path) bundles arrive in LATER cycles, when
+                # pending_squash_boundary has been cleared (step 4),
+                # so they are NOT affected.
                 n_inserts = len(s.pending_completion_inserts)
                 for pi in range(s.cfg_max_width):
                     if pi >= n_inserts:
                         break
                     bundle = s.pending_completion_inserts[pi]
+                    _btid = bundle.tid
+                    if (s.pending_squash_boundary[_btid] > 0
+                            and bundle.seqnum
+                            > s.pending_squash_boundary[_btid]):
+                        bundle.squashed = True
                     slot = s.state_next_slot
                     for offset in range(s.cfg_max_width):
                         idx = (slot + offset) % s.cfg_max_width

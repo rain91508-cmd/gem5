@@ -30,6 +30,10 @@ import os
 import sys
 from enum import Enum
 
+# DEBUG: verify env var is loaded
+if os.environ.get("BGE_DEBUG"):
+    print("[FU_POOL_LOAD] BGE_DEBUG is set, module loaded", flush=True)
+
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
@@ -467,9 +471,26 @@ class FUPoolCL(Component):
                 because @update_ff reset replaces the list — closure would
                 point to the stale list.
                 """
+                # DEBUG: trace at method entry (before valid check)
+                import os as _os
+                if _os.environ.get("BGE_DEBUG"):
+                    _v = req.valid
+                    _sq = getattr(req, 'squashed', '?')
+                    _pc = getattr(req.inst, "pc", 0) if req.inst else 0
+                    _sn = getattr(req, 'seqnum', -1)
+                    print(f"[FU_ENTRY] seq={_sn} pc=0x{_pc:x} cluster={cluster_name} "
+                          f"valid={_v} squash={_sq}",
+                          flush=True)
                 if not req.valid:
                     return
                 fu_idx = req.fu_idx
+                # DEBUG: trace all fu_operand calls that pass valid check
+                if _os.environ.get("BGE_DEBUG"):
+                    _cat = getattr(req.inst, "category", "?") if req.inst else "?"
+                    _opc = getattr(req.inst, "op_class", "?") if req.inst else "?"
+                    print(f"[FU_DBG] seq={_sn} pc=0x{_pc:x} cluster={cluster_name} "
+                          f"cat={_cat} opc={_opc} squash={_sq}",
+                          flush=True)
                 # Access pending_compute directly from s to avoid stale closure
                 if cluster_name == Cluster.INT:
                     bundle = s.pending_compute_int[fu_idx]
@@ -521,6 +542,21 @@ class FUPoolCL(Component):
                         extracted = _extract_results(category, result)
                     else:
                         extracted = None
+
+                    # DEBUG: trace ALL branch-category instructions
+                    import os as _os
+                    if _os.environ.get("BGE_DEBUG") and category == "BRANCH":
+                        _npc_val = getattr(req.inst, "npc", "MISSING")
+                        _pc_val = getattr(req.inst, "pc", 0)
+                        _pt = getattr(req.inst, "pred_target", 0)
+                        _bt = extracted.branch_taken if extracted else None
+                        _at = extracted.actual_target if extracted else None
+                        print(f"[BR_DBG] seq={req.seqnum} pc=0x{_pc_val:x} "
+                              f"npc_attr={_npc_val} "
+                              f"bt={_bt} at=0x{_at if _at else 0:x} "
+                              f"pred=0x{_pt:x} "
+                              f"squash={req.squashed}",
+                              flush=True)
 
                     # Populate bundle
                     bundle.valid = True
@@ -575,7 +611,30 @@ class FUPoolCL(Component):
                                 extracted.actual_target
                                 != (pred_target & ((1 << 64) - 1))
                             )
-                        # else: non-branch → branch_mispredict stays False
+                            # DEBUG: trace branch resolution for BGE test
+                            import os as _os
+                            if _os.environ.get("BGE_DEBUG"):
+                                _pc = getattr(req.inst, "pc", 0)
+                                print(f"[BGE_DBG] seq={req.seqnum} pc=0x{_pc:x} "
+                                      f"taken={extracted.branch_taken} "
+                                      f"actual=0x{extracted.actual_target:x} "
+                                      f"pred=0x{pred_target:x} "
+                                      f"mispredict={bundle.branch_mispredict}",
+                                      flush=True)
+                        else:
+                            # Non-branch instruction: clear branch_mispredict
+                            # explicitly. Bundles in pending_compute_<cluster>
+                            # are REUSED via swap in @update_ff (lines 1416-1422
+                            # for 1-cycle ops; swap pattern in shift loops for
+                            # multi-cycle). Without this, a stale True from a
+                            # previous branch instruction on the same FU persists
+                            # and triggers a false mispredict in WriteBack,
+                            # redirecting fetch to a wrong target (e.g., fail
+                            # handler at 0x800004b0 instead of the correct
+                            # fall-through PC). The old comment "non-branch →
+                            # branch_mispredict stays False" was WRONG — it stays
+                            # at whatever value the previous use left.
+                            bundle.branch_mispredict = False
                     else:
                         # No extractor available — just store raw result
                         for d in range(req.dest_count):
@@ -945,6 +1004,13 @@ class FUPoolCL(Component):
             # The IQ's fu_real_complete is idempotent — if the entry was
             # already deallocated (e.g., squashed-at-issue fast-path), the
             # second call is a no-op (entry["valid"] guard in up_commit 3c).
+            import os as _os
+            _dbg = _os.environ.get("BGE_DBG", "")
+            if _dbg:
+                print(
+                    f"[IC_SQUASH] tid={tid} seqnum={seqnum}",
+                    flush=True,
+                )
             for bundle_arr in (
                 s.pending_compute_int,
                 s.pending_compute_float,
@@ -963,6 +1029,17 @@ class FUPoolCL(Component):
                         if b.seqnum == seqnum:
                             # ADR 0033 §12 Q16: force-early-complete fires
                             # immediately, bypassing normal speculation timing.
+                            if _dbg:
+                                _arr_name = (
+                                    bundle_arr.__name__
+                                    if hasattr(bundle_arr, "__name__")
+                                    else "?"
+                                )
+                                print(
+                                    f"  MATCH {_arr_name}[{fu}] "
+                                    f"seq={b.seqnum} -> fu_early_complete",
+                                    flush=True,
+                                )
                             s.fu_early_complete(
                                 b.wbinfo.cluster_id, b.wbinfo.iq_local_id
                             )
@@ -973,11 +1050,75 @@ class FUPoolCL(Component):
                             # (cluster_id, iq_local_id) for up_fire_completions
                             # to fire fu_real_complete (fast-path dealloc).
                             # LDA is excluded (LSQ owns fu_real_complete).
+                            if _dbg:
+                                _arr_name = (
+                                    bundle_arr.__name__
+                                    if hasattr(bundle_arr, "__name__")
+                                    else "?"
+                                )
+                                print(
+                                    f"  MARK  {_arr_name}[{fu}] "
+                                    f"seq={b.seqnum} -> squashed=True",
+                                    flush=True,
+                                )
                             b.squashed = True
                             if b.uop_type != MemUopType.LDA:
                                 s.pending_fast_path_completes.append(
                                     (b.wbinfo.cluster_id, b.wbinfo.iq_local_id)
                                 )
+            # FUPool Block Spec §3.6: pipelined FU squash must also flush
+            # shift-register pipeline entries younger than the squash seqnum.
+            # state_pipeline_*[fu][stage] holds in-flight bundles for FUs with
+            # op_lat > 1 (multi-cycle shift-register pipeline). Without this,
+            # an older branch (seq=489) currently in the shift register is NOT
+            # marked squashed; when it reaches state_complete_* on the next
+            # tick, up_fire_completions fires fu_complete with squashed=False,
+            # and WriteBack invokes the mispredict handler for an instruction
+            # that was supposed to be squashed — causing an incorrect redirect
+            # (observed in rv64ui-p-bge: PC goes to 0x80000208 instead of
+            # 0x800001a4). The shift-register tuple-swap moves object
+            # references, so the squashed flag set here persists into
+            # state_complete_* at the next tick.
+            for pipeline_arr in (
+                s.state_pipeline_int,
+                s.state_pipeline_float,
+                s.state_pipeline_branch,
+                s.state_pipeline_vector,
+                s.state_pipeline_mem,
+            ):
+                for fu in range(s.cfg_max_num_fus):
+                    for stage in range(s.cfg_max_op_latency):
+                        b = pipeline_arr[fu][stage]
+                        if b.valid and b.tid == tid:
+                            if b.seqnum == seqnum:
+                                # ADR 0033 §12 Q16: force-early-complete fires
+                                # immediately for the matching instruction too.
+                                if _dbg:
+                                    print(
+                                        f"  MATCH pipeline[{fu}][{stage}] "
+                                        f"seq={b.seqnum} -> fu_early_complete",
+                                        flush=True,
+                                    )
+                                s.fu_early_complete(
+                                    b.wbinfo.cluster_id,
+                                    b.wbinfo.iq_local_id,
+                                )
+                            elif b.seqnum > seqnum:
+                                # Spec §3.6: flush_younger — mark as squashed.
+                                if _dbg:
+                                    print(
+                                        f"  MARK  pipeline[{fu}][{stage}] "
+                                        f"seq={b.seqnum} -> squashed=True",
+                                        flush=True,
+                                    )
+                                b.squashed = True
+                                if b.uop_type != MemUopType.LDA:
+                                    s.pending_fast_path_completes.append(
+                                        (
+                                            b.wbinfo.cluster_id,
+                                            b.wbinfo.iq_local_id,
+                                        )
+                                    )
 
         def _ic_squash_rdy():
             return True

@@ -96,6 +96,17 @@ class MemIQCL(Component):
                 # STD's pending_src_count stays 0 and all_srcs_ready stays
                 # False forever — store hangs (integration timeout).
                 "paired_idx": -1,
+                # Sticky per-entry squash flag (rv64ui-p-bge fix).
+                # Set at INSERT time if seqnum > effective squash boundary,
+                # OR at ic_squash time if existing entry has seqnum > boundary.
+                # Once set, stays True until entry is deallocated (recycled).
+                # This fixes the max_sn gap: late-arriving wrong-path entries
+                # (from rename/decode, not in IQ at squash time) have seqnum
+                # > max_sn and escape the dynamic boundary check. The per-entry
+                # flag catches them at insert time. Recovery-path entries are
+                # NOT marked because the boundary is cleared before they arrive
+                # (wrong-path entries drain first).
+                "squashed": False,
             }
 
         # cl_check: const_func
@@ -518,6 +529,21 @@ class MemIQCL(Component):
             # the need for a cross-IQ stale consumer_mask cleanup bus: by
             # the time a consumer drains and frees its slot, its producer
             # has already deallocated and cleared its own consumer_mask.
+            #
+            # BUGFIX (rv64ui-p-bge): Compute EFFECTIVE squash boundary
+            # considering BOTH pending_squash (same-cycle, set by ic_squash)
+            # AND state_squash_boundary (committed by @update_ff). Without
+            # this, a 1-cycle race allows issuing squashed instructions.
+            # See int_iq_cl.py for detailed comment.
+            _eff_bnd = [0] * s.cfg_max_threads
+            _eff_max_sn = [0] * s.cfg_max_threads
+            for _tid in range(s.cfg_max_threads):
+                if s.pending_squash[_tid] > 0:
+                    _eff_bnd[_tid] = s.pending_squash[_tid]
+                    _eff_max_sn[_tid] = 0x7FFFFFFF
+                else:
+                    _eff_bnd[_tid] = s.state_squash_boundary[_tid]
+                    _eff_max_sn[_tid] = s.state_squash_max_seqnum[_tid]
             claimed = [False] * s.cfg_iq_size
             for _ in range(s.cfg_issue_width):
                 best_idx = -1
@@ -556,12 +582,16 @@ class MemIQCL(Component):
                     break
                 claimed[best_idx] = True
                 entry = s.state_entries[best_idx]
-                # Squash check at issue time (lazy squash).
-                # Only PRE-squash entries (boundary < seqnum <= max_sn) are NOPs.
-                squashed = False
-                if entry["inst"] and s.state_squash_boundary[entry["tid"]] > 0:
-                    bnd = s.state_squash_boundary[entry["tid"]]
-                    max_sn = s.state_squash_max_seqnum[entry["tid"]]
+                # Squash check at issue time.
+                # rv64ui-p-bge fix: check sticky per-entry "squashed" flag
+                # FIRST (catches late-arriving wrong-path entries). Fall back
+                # to dynamic boundary check for same-cycle ic_squash case
+                # (entries not yet marked by @update_ff).
+                tid = entry["tid"]
+                squashed = entry.get("squashed", False)
+                if not squashed and entry["inst"] and _eff_bnd[tid] > 0:
+                    bnd = _eff_bnd[tid]
+                    max_sn = _eff_max_sn[tid]
                     if bnd < entry["inst"].seqnum <= max_sn:
                         squashed = True
                 # Map uop_type string to MemUopType enum
@@ -948,6 +978,30 @@ class MemIQCL(Component):
                                     and e["seqnum"] > max_sn):
                                 max_sn = e["seqnum"]
                         s.state_squash_max_seqnum[tid] = max_sn
+                        # rv64ui-p-bge fix: Set sticky per-entry squashed flag
+                        # for EXISTING entries at ic_squash time. Entries with
+                        # seqnum > boundary are all pre-squash at ic_squash time
+                        # (post-squash entries haven't been fetched/dispatched
+                        # yet), so no max_sn upper bound is needed here.
+                        #
+                        # Without this, an older wrong-path entry that survives
+                        # a boundary UPDATE (from a newer mispredict) escapes
+                        # the dynamic boundary check at issue time. The dynamic
+                        # check uses the CURRENT boundary, which may have been
+                        # updated to a NEWER (larger) seqnum. Since the older
+                        # wrong-path entry has seqnum < new_boundary, the check
+                        # `boundary < seqnum` fails, and the entry issues with
+                        # squashed=False — firing a stale mispredict that
+                        # redirects fetch to a wrong path.
+                        #
+                        # The per-entry flag is sticky: once set, it persists
+                        # until the entry is deallocated (recycled), surviving
+                        # any number of boundary updates.
+                        for i in range(s.cfg_iq_size):
+                            e = s.state_entries[i]
+                            if (e["valid"] and e["tid"] == tid
+                                    and e["seqnum"] > s.pending_squash[tid]):
+                                e["squashed"] = True
                         s.pending_squash[tid] = 0
                         _squash_this_cycle[tid] = True
 
@@ -1058,6 +1112,35 @@ def _init_entry(s, idx, req, uop_type, seqnum, tid, _sb, nps):
     # STA/STD pairing: reset; set by @update_ff section 3 after both
     # STA and STD are initialized for the same store req.
     entry["paired_idx"] = -1
+    # rv64ui-p-bge fix: Set sticky per-entry squash flag at insert time.
+    # Pre-squash entries (boundary < seqnum <= max_sn) that arrive at
+    # the IQ AFTER the squash (from rename/decode, not in IQ at squash
+    # time) escape the dynamic boundary check at issue time because
+    # their seqnum > max_sn. The per-entry flag catches them here.
+    #
+    # IMPORTANT: Use max_sn upper bound for state_squash_boundary to
+    # avoid marking RECOVERY-path entries as squashed. Recovery-path
+    # entries (fetched after squash, from the redirect target) also
+    # have seqnum > boundary, but they are NOT wrong-path — they must
+    # execute. Without the max_sn bound, recovery-path entries arriving
+    # while the boundary is still active (wrong-path entries haven't
+    # drained yet) get incorrectly marked as squashed, causing a deadlock.
+    #
+    # For pending_squash (same-cycle as ic_squash): max_sn isn't computed
+    # yet (computed in @update_ff), so use 0x7FFFFFFF. This is safe
+    # because entries in pending_inserts at ic_squash time are pre-squash.
+    _ins_sn = seqnum
+    _ins_tid = tid
+    _ins_sq = False
+    if s.pending_squash[_ins_tid] > 0:
+        if _ins_sn > s.pending_squash[_ins_tid]:
+            _ins_sq = True
+    elif s.state_squash_boundary[_ins_tid] > 0:
+        _bnd = s.state_squash_boundary[_ins_tid]
+        _max_sn = s.state_squash_max_seqnum[_ins_tid]
+        if _bnd < _ins_sn <= _max_sn:
+            _ins_sq = True
+    entry["squashed"] = _ins_sq
 
 
 def _update_age_matrix(s, idx):
