@@ -419,6 +419,12 @@ class LQCoreCL(Component):
         # Kept for reset compatibility; safe to remove in a future cleanup.
         s.pending_stale_mark_indices = []
 
+        # CL discipline: pending_producer_updates buffers set_pending_producers
+        # calls (Layer 1 -> pending_*).  @update_ff commits to state_lq.
+        # Safe to defer 1 cycle because a newly inserted load cannot reach
+        # up_once_load_translated until DTLB translation completes (>= 1 cycle).
+        s.pending_producer_updates = []
+
         # CallerIfcCL outputs
         s.forward_query = (
             CallerIfcCL()
@@ -678,12 +684,14 @@ class LQCoreCL(Component):
         # s.lq_core.state_lq[lq_idx]["pending_producers"] = 1 (R15/R26
         # violation — parent writing child state).  Now the child writes its
         # own state via this method, following the same direct-state-write
-        # pattern as SQStoreCL.store_complete (same-tick visibility required
-        # so subsequent @update_once blocks see the new value this cycle).
+        # CL discipline: buffers to pending_producer_updates (Layer 1 ->
+        # pending_*); @update_ff commits to state_lq (Layer 5).  The 1-cycle
+        # deferral is safe because the load cannot reach load_translated
+        # until DTLB translation completes (>= 1 cycle after insert).
         def _set_pending_producers_method():
             def method(lq_idx, count):
                 if 0 <= lq_idx < s.cfg_lq_size:
-                    s.state_lq[lq_idx]["pending_producers"] = count
+                    s.pending_producer_updates.append((lq_idx, count))
 
             return method
 
@@ -1384,14 +1392,11 @@ class LQCoreCL(Component):
                         # C10: match if either the static bit vector has
                         # this LQ bit set OR the LQ entry's waiting_sq_idx
                         # matches the broadcast sq_idx (dynamic discovery).
-                        static_match = (
-                            lq_idx < len(bv) and bv[lq_idx]
-                        )
+                        static_match = lq_idx < len(bv) and bv[lq_idx]
                         entry = s.state_lq[lq_idx]
-                        dynamic_match = (
-                            entry.get("waiting_sq_idx", -1) == sq_idx
-                            and entry.get("stalled", False)
-                        )
+                        dynamic_match = entry.get(
+                            "waiting_sq_idx", -1
+                        ) == sq_idx and entry.get("stalled", False)
                         if not static_match and not dynamic_match:
                             continue
                         if not entry["valid"]:
@@ -1996,6 +2001,7 @@ class LQCoreCL(Component):
                 s.pending_stale_mark_indices = (
                     []
                 )  # C3: reset stale mark indices
+                s.pending_producer_updates = []
             else:
                 # C3: stale markings now applied directly in
                 # up_once_tlbi_stale_mark (@update_once) — no @update_ff
@@ -2132,6 +2138,13 @@ class LQCoreCL(Component):
                             cl_popped += 1
                         s.pending_commit_load[cl_tid] = False
                         s.pending_commit_load_seqnum[cl_tid] = 0
+
+                # CL discipline: commit pending_producer_updates -> state_lq
+                if s.pending_producer_updates:
+                    for pp_idx, pp_count in s.pending_producer_updates:
+                        if 0 <= pp_idx < s.cfg_lq_size:
+                            s.state_lq[pp_idx]["pending_producers"] = pp_count
+                    s.pending_producer_updates = []
 
         s.up_clear = up_clear
 

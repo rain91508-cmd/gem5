@@ -1075,8 +1075,9 @@ class LSQParentCL(Component):
             #
             # R15/R26 fix: uses CalleeIfcCL methods (parent_sq_set_dependent,
             # parent_lq_set_pending_producers) instead of directly writing
-            # child state.  The child methods write their own state directly
-            # (same-tick visibility, following SQStoreCL.store_complete pattern).
+            # child state.  LQCoreCL buffers to pending_* and commits via
+            # @update_ff (1-cycle delay; safe because load needs DTLB
+            # translation before reaching load_translated).
             if s.pending_insert_load_dependents_setup:
                 producer_seq = s.pending_insert_load_dependents_producer_seq
                 lq_idx = s.pending_insert_load_dependents_lq_idx
