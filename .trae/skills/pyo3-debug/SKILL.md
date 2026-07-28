@@ -22,6 +22,81 @@ Three operating rules apply to every session:
    Spike gold trace and cross-reference the CL trace to find the first
    mismatch; debug from there (see "D. Get a gold trace" below).
 
+## Execution Strategy: Parallel Sub-Agent Debugging
+
+When multiple tests fail, **do not trace and fix them serially in the main
+agent context**. That burns the main context window on trace dumps and
+repeated tool runs. Instead, use the Agent tool to dispatch focused
+sub-agents in parallel.
+
+### Roles
+
+- **Main agent** — orchestrator. It owns `status.md`, decides which
+  hypotheses/tests to dispatch, reviews sub-agent reports, resolves
+  conflicts, and applies the final merged change to the real CL files.
+- **Sub-agents** — single-problem workers. Each is given one failing test
+  (or one narrow root-cause hypothesis) and runs the debug loop to
+  completion on that one problem.
+
+### Dispatch rules
+
+1. **One test or one hypothesis per sub-agent.** A sub-agent should solve
+   exactly one problem and then stop. Do not give a sub-agent a laundry
+   list of unrelated failures.
+2. **Include the required context only.** In the sub-agent prompt, give:
+   - The failing test name / ELF path.
+   - The symptom (tohost value, timeout, assertion, etc.).
+   - Relevant spec/ADR paths to read first.
+   - The exact commands to run (e.g. `run_o3_trace.py`, `diff_spike.py`).
+   - A reminder to report back only key findings.
+3. **Sub-agents do not edit shared files.** They should produce an
+   isolated patch or a copy of the fixed file (e.g.
+   `/tmp/<test>_fix_<file>.py`), not modify `src/cpu/pyo3/pymtl3/o3/`
+   directly. This prevents conflicting edits when multiple sub-agents run
+   in parallel.
+
+### Sub-agent report format
+
+When a sub-agent finishes, its final message should be concise and
+structured:
+
+- **Root cause** — one or two sentences.
+- **Evidence** — first divergent instruction, cycle number, or assertion
+  message. Not a full trace dump.
+- **Affected files/blocks** — which CL files need to change.
+- **Proposed fix** — a unified diff or a path to the isolated fixed file
+  the sub-agent created.
+- **Verification** — which test(s) pass with the fix, and whether block
+  tests show regressions.
+
+### Main-agent merge flow
+
+1. Read all sub-agent reports.
+2. If two sub-agents propose changes to the same file, inspect the diffs
+   and merge them manually; do not blindly apply both.
+3. Apply the merged changes to the real CL files in
+   `src/cpu/pyo3/pymtl3/o3/`.
+4. Re-run the affected tests **in the main agent** (or spawn verification
+   sub-agents) to confirm the merged fix works across all previously
+   failing tests.
+5. Update `status.md` with the results and start the next round.
+
+### Context-window discipline
+
+- Sub-agents may load and analyze trace files; the main agent should not.
+- The main agent only keeps in context: the list of failing tests, the
+  sub-agent summaries, and the diffs under review.
+- If a trace file must be shown to the main agent, quote at most 5-10
+  lines around the event, never the whole file.
+- Keep status.md updates short; move long narrative to session_log.md.
+
+### When not to use sub-agents
+
+For a single obvious failure, a one-line fix, or a quick regression check,
+run it directly in the main agent. Only parallelize when there are
+multiple independent failures or when a single failure needs several
+competing hypotheses explored at once.
+
 ## Iron Rule: Spec First, Code Second (and when to STOP)
 
 **NEVER base your understanding solely on reading the `.py` CL code.**
@@ -698,6 +773,65 @@ cyc=  47 CALL s.core.iew.iq.branch_iq.fu_real_complete(2)
 Useful for debugging wakeup races, squash propagation, and cross-
 component handshake ordering. Combine with `text_trace_output` to
 capture to a file or StringIO instead of stderr.
+
+Other `CLLineTracePass` metadata keys:
+
+- `text_trace_output` — file-like object or callable sink (default:
+  `sys.stderr.write`).
+- `text_trace_max_len` — maximum argument/return string length before
+  truncation (default: `120`). Set to `0` to disable truncation and
+  emit full payloads such as `BackwardCtrlBus` or `IQDispatchReq`
+  (produces much larger traces, useful for focused debug runs).
+- `text_trace_exclude` — list of glob patterns to skip even if they
+  match `text_trace_include`.
+- `text_trace_rdy` — if `True`, also log `RDY` probes for
+  `NonBlockingIfc` (default: `False`, log method calls only).
+
+#### Convenience wrapper: `src/cpu/pyo3/tools/run_o3_trace.py`
+
+A ready-to-use wrapper is checked in under
+`src/cpu/pyo3/tools/run_o3_trace.py`. It constructs
+`O3CoreBareMetalTbCL` once and produces up to three trace files in a
+single run:
+
+1. **Interface trace** (`*.ifc.trace`) — selective text log of CL method
+   calls (via `CLLineTracePass`).
+2. **Line trace** (`*.line.trace`) — per-cycle visual line trace from
+   PyMTL3.
+3. **Commit trace** (`*.commit.trace`) — Spike-compatible commit log of
+   retired instructions.
+
+```bash
+# All three traces for rv64ui-p-bge
+python3 src/cpu/pyo3/tools/run_o3_trace.py rv64ui-p-bge \
+    -o /tmp/traces --seed 1
+
+# Only interface trace, focused on IQ/branch traffic with full args
+python3 src/cpu/pyo3/tools/run_o3_trace.py rv64ui-p-bge \
+    --no-line-trace --no-commit-trace \
+    -o /tmp/traces \
+    --include '*.branch_iq.*' '*.iew.iq_bc_in' \
+    --max-len 0 --seed 1
+
+# Custom ELF
+python3 src/cpu/pyo3/tools/run_o3_trace.py /path/to/my.elf \
+    -o /tmp/traces --max-cycles 500000
+```
+
+Key options:
+
+- `test` — ELF path or `rv64ui-p-*` name (resolved in
+  `src/cpu/pyo3/riscv-tests/isa/`).
+- `-o/--output-dir` — directory for trace files (default: current dir).
+- `--ifc-output`, `--line-output`, `--commit-output` — override individual
+  trace file paths.
+- `--no-ifc-trace`, `--no-line-trace`, `--no-commit-trace` — disable one
+  or more trace types.
+- `--include/--exclude` — glob patterns for interface paths.
+- `--max-len` — argument truncation limit; `0` disables truncation.
+- `--seed` — seeds `random`, `PYMTL3_SEED`, and `PYTHONHASHSEED` for
+  reproducibility.
+- `--max-cycles`, `--mem-latency`, `--tlb-latency`, `--trace-rdy`.
 
 For branch mispredict debugging, print at the FUPool boundary:
 
