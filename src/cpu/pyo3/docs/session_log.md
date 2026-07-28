@@ -9,6 +9,17 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-07-28: **Fixed final 6 PendingVarCheckPass violations.**
+  Converted `LQCoreCL.set_pending_producers` from a direct `state_lq`
+  write to the standard 5-layer CL discipline pattern:
+  - `set_pending_producers` appends `(lq_idx, count)` to
+    `pending_producer_updates` (Layer 1 -> pending_*)
+  - `@update_ff` (`up_clear`) commits to `state_lq` and clears the list
+  - `lsq_parent_cl.py` comment updated to reflect the registered pattern
+  - Three LSQParent tests adjusted for the extra @update_ff commit tick.
+  **Verification:** PendingVarCheckPass 0 violations, FUPool 51/51,
+  IEW 111/111, LSQParent 265/265 PASS.
+
 - 2026-07-28: **Merged remote bugfix branch (fast-forward).**
   Merged 14 commits from `mygithub/pycpu` (`8d610bac90..cc8b9f730c`)
   into local `pycpu` via clean fast-forward. The remote commits include:
