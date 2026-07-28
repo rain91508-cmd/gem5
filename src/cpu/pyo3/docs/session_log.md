@@ -9,6 +9,15 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-07-28: **Removed stale "Pre-existing Known Failures" section from pyo3-debug skill.**
+  Current status: no pre-existing known failures. The previous entries
+  were resolved:
+  - `test_double_beq_lifo_invalidation` was verified to PASS across
+    PYTHONHASHSEED 0/1/42/1337/99999 on 2026-07-24 (LIFO loop in commit
+    `70f092fd74`); see Known Trap #4 in the skill.
+  - `rv64ui-p-add` and `rv64ui-p-jal` were fixed in commit `3273a617fc`.
+  See [status.md](status.md) for the current test status.
+
 - 2026-07-28: **Fixed rv64ui-p-bge deadlock + added CL interface text tracing.**
   - **IQ wakeup race fix** (`int_iq_cl.py`, `mem_iq_cl.py`):
     `fu_real_complete`/`fu_early_complete` captured `consumer_mask` from
