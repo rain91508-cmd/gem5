@@ -1,51 +1,71 @@
 # PyO3 CL Model - Project Status
 
-Last updated: 2026-07-27 (session: dispatch-loss fix in DispatchCL — lb/lbu/lhu/lw now PASS)
+Last updated: 2026-07-28 (session: bge free-list corruption fix in decode preload buffer)
 
 ## Current Focus
 
-**Dispatch-loss bug fix (2026-07-27).** Instructions with `op_class =
-No_OpClass` (cluster_id = -1) and `IntAluOp` (cluster_id = 0) share the
-same physical IntIQ, but the per-cluster capacity check in
-`DispatchCL.up_process` used the raw `cluster_id` as the batch-slot
-tracker key. This caused the capacity check to undercount (two separate
-keys, -1 and 0, for the same IQ) and `iq_dispatch` to return -1, popping
-the instruction from the FIFO and inserting it into the LSQ without ever
-reaching the IQ — a silent dispatch-loss that deadlocks the ROB.
+**Fix rv64ui-p-bge (2026-07-28).** Root-caused to preload buffer (PB)
+free list corruption in `decode_cl.py`. Fix applied; verification run
+pending (context compressed before test completed).
 
-Fix in [dispatch_cl.py](../pymtl3/o3/dispatch_cl.py):
-1. Normalize `cluster_id` for capacity tracking: `_cap_cluster_id =
-   cluster_id if cluster_id >= 0 else P.Cluster_Int` (NoOp routes to
-   IntIQ, same as IntAluOp).
-2. Defensive safety net: if `iq_dispatch` still returns -1, un-pop the
-   instruction (`s.pending_fifo_pops[tid] -= 1`) and block the thread
-   so it retries next cycle.
+### Root cause (2026-07-28)
 
-Result: load path now progresses — `lb/lbu/lhu/lw` PASS (previously
-deadlocked at `tohost=5/7`). Confirmed seq=1741 ROB deadlock resolved.
+`rv64ui-p-bge` tohost=8 was NOT a branch condition compute bug — the
+BGE instruction itself evaluated correctly. The bug was a **silent
+instruction drop** in the Decode preload buffer free list.
 
-**Prior focus — RISC-V ISA instruction semantic fixes.** Three categories
-of bugs found and fixed in the generated ISA code
-(`pymtl3/pyisa/out/riscv/isa_header.py`), the ISA source
-(`pymtl3/pyisa/riscv/isa/decoder.isa`), and the runtime helper
-(`pymtl3/pyisa/riscv/runtime.py`):
+In `decode_cl.py` `_pb_alloc_index` / inline PB alloc in `up_decode`
+(@update_ff): when allocating the **last** slot, `free_head` correctly
+becomes `0` (empty) but `free_tail` is **NOT** reset → stays at a stale
+value. When slots are later freed via `_pb_free_index`, the freed slot
+is appended via `free_next[stale_tail]`, but `free_head` stays `0`, so
+**freed slots become unreachable**. Subsequent `_pb_push_tail` calls
+silently fail (capacity check sees `free_head==0` as "full"), causing
+fetched instructions to be dropped on the floor.
 
-1. **W-suffix instructions (addw/subw/mulw/sllw/srlw):** Missing 32-bit
-   truncation + sign-extension. Fixed by adding explicit `sext(..., 32)`.
-   Also fixed `srlw` to mask Rs1 to 32 bits before logical shift.
-2. **`rvSelect` rv_type mismatch:** `MachInstWrapper.rv_type` defaults to
-   64, but `rvSelect` only accepted `rv_type == 1` as RV64. This caused
-   all `rvSelect` calls in `compute()` (which uses `self.machInst.rv_type`)
-   to return the RV32 value — limiting shift amounts to 5 bits instead
-   of 6 for RV64. Fixed `rvSelect` to accept both 1 and 64 as RV64.
-3. **`srli` logical right shift bug:** `Rd = rvSext(Rs1 >> imm)` performs
-   arithmetic shift (Python `>>` preserves sign for negative ints). Fixed
-   to mask Rs1 to unsigned 64-bit before shifting: `rvSext((Rs1 & 0xFFFFFFFFFFFFFFFF) >> imm)`.
-   Also fixed `csrrwi` (replaced undefined `CSRIMMrvSext` with `bits(self.machInst, 19, 15)`).
+### Symptom in bge test_9 (`bge ra(-1), sp(1)`, should NOT be taken)
 
-Test runner improved: `run_all_rv64ui_p.sh` spawns a separate Python
-process per test to avoid PyMTL3 state leakage (which caused spurious
-hangs when tests shared one process).
+```
+0x80000278: bge  ra,sp,0x80000280  # NOT taken → fall to 0x8000027c
+0x8000027c: bne  zero,gp,0x80000284 # TAKEN → skip fail branch
+0x80000280: bne  zero,gp,fail      # should be SKIPPED
+0x80000284: bge  ra,sp,0x80000280  # NOT taken → test_10
+```
+
+Trace showed seq=1102 (the BNE at 0x8000027c) was fetched and pushed
+to PB, but never popped — silently dropped due to stale `free_tail=16`
+while `free_head=0`. Execution fell through to 0x80000280 (the fail
+branch), which then jumped to `fail` handler → tohost=8.
+
+### Fix applied (2026-07-28)
+
+Reset `free_tail = 0` whenever `free_head` becomes `0` during allocation,
+in 5 places (same pattern bug):
+- `decode_cl.py` `_pb_alloc_index` (L694)
+- `decode_cl.py` inline PB alloc in `@update_ff` (L2047)
+- `decode_cl.py` `_dr_alloc_index` (L860)
+- `decode_cl.py` inline DR alloc in `@update_ff` (L2178)
+- `fetch_cl.py` `_fq_alloc_index` (L1168)
+
+### Verification status
+
+**PENDING** — `run_bge_quick.py` was created to verify exit_code=1 (PASS).
+Context was compressed before the run completed. Re-run needed:
+
+```
+$env:PYTHONHASHSEED="0"; $env:PYMTL3_SEED="0"; python run_bge_quick.py
+```
+
+If bge passes, also re-run regressions: `beq`, `bltu`, `blt` (these
+were TIMEOUT/FAIL in the 2026-07-27 baseline and may now pass if the
+same free-list corruption was blocking their flow).
+
+### Hypothesis for other tests
+
+The same free-list corruption likely affected other branch tests
+(`beq`/`bltu`/`blt` TIMEOUT) and possibly load tests (`lh`/`ld`
+TIMEOUT). Any test that exercises the PB/DR free list to exhaustion
+would hit this. Re-run the full rv64ui-p suite after confirming bge.
 
 ## Test Status
 
@@ -189,17 +209,24 @@ Needs pipeline trace to find where stores stall — likely a missing
 wakeup, an LSQ completion that never fires, or a WriteBack drain that
 never observes the store completion.
 
-### HIGH — Branch resolution bugs (bge, beq, bltu, blt)
+### HIGH — Branch resolution bugs (bge, beq, bltu, blt) — PARTIALLY FIXED 2026-07-28
 
-- `rv64ui-p-bge` FAIL tohost=8 — branch greater-or-equal wrong result.
-- `rv64ui-p-beq` TIMEOUT — branch-equal path deadlocks.
-- `rv64ui-p-bltu` TIMEOUT — branch-less-than-unsigned deadlocks.
-- `rv64ui-p-blt` TIMEOUT/FAIL — branch-less-than + nondeterminism.
+Root cause for `bge` identified: preload buffer free list corruption in
+`decode_cl.py` (see Current Focus above). Fix applied but NOT yet
+verified by test run. The same corruption likely explains the
+`beq`/`bltu`/`blt` TIMEOUTs — any test exercising PB/DR free list to
+exhaustion would hit the silent instruction drop.
 
-Other branches PASS (`bne`, `bgeu`, `jal`). Likely a bug in the specific
-condition compute() or branch-taken/target propagation for these opcodes.
-Get a Spike gold trace and diff at the first divergence (pyo3-debug skill
-section D).
+Pre-fix status (2026-07-27 baseline):
+- `rv64ui-p-bge` FAIL tohost=8 — silent BNE drop in test_9
+- `rv64ui-p-beq` TIMEOUT — branch-equal path deadlocks
+- `rv64ui-p-bltu` TIMEOUT — branch-less-than-unsigned deadlocks
+- `rv64ui-p-blt` TIMEOUT/FAIL — branch-less-than + nondeterminism
+
+Other branches PASS (`bne`, `bgeu`, `jal`) — they didn't exercise the
+free list to exhaustion.
+
+Post-fix verification: re-run bge, beq, bltu, blt, then full rv64ui-p suite.
 
 ### MEDIUM — jalr target computation
 

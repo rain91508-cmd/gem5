@@ -1118,6 +1118,13 @@ class FetchCL(Component):
                     break
                 # Assign global sequence number (Fetch Block Spec Section 2.6)
                 inst.fd_inst_seqnum = get_and_increment_inst_seq()
+                # BGE_DEBUG: trace every instruction drained from fq
+                import os as _os_fetch
+                if _os_fetch.environ.get("BGE_DEBUG"):
+                    _pc_f = getattr(inst, "fd_inst_pc", 0)
+                    _seq_f = inst.fd_inst_seqnum
+                    print(f"[FETCH_DRAIN] tid={tid} seq={_seq_f} pc=0x{_pc_f:x}",
+                          flush=True)
                 valid_insts[drain_count] = inst
                 valid_flags[drain_count] = True
                 drain_count += 1
@@ -1158,6 +1165,8 @@ class FetchCL(Component):
             idx = s._state_fq_free_head
             s._state_fq_free_head = s._state_fq_free_next[idx]
             s._state_fq_free_next[idx] = 0
+            if s._state_fq_free_head == 0:
+                s._state_fq_free_tail = 0
             return idx
 
         s._fq_alloc_index = _fq_alloc_index
