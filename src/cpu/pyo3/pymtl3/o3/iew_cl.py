@@ -530,12 +530,10 @@ class IEWCL(Component):
                     # (drain as NOPs) from post-squash (from redirect, issue
                     # normally). Without this, the old `seqnum > boundary`
                     # check incorrectly squashes post-squash completions.
-                    # FUPool's ic_squash already marks ALL in-flight bundles
-                    # (they're all pre-squash at ic_squash time). The max_seqnum
-                    # is only needed by WB to catch the IQ timing-hole completions
-                    # (pre-squash entries issued by IQ in the same cycle as
-                    # ic_squash, after FUPool.ic_squash has already run — these
-                    # bypass FUPool's marking but their seqnums are <= IQ's max).
+                    # FUPool's ic_squash marks in-flight bundles with
+                    # boundary < seqnum <= max_seqnum as squashed.
+                    # max_seqnum gates the squash so recovery-path bundles
+                    # (seqnum > max_seqnum, fetched after redirect) survive.
                     max_sn = 0
                     for _ciq in (
                         s.iq.int_iq,
@@ -558,7 +556,7 @@ class IEWCL(Component):
                     # FUPool iterates in-flight bundles matching (tid, seqnum)
                     # and fires fu_early_complete immediately (bypasses normal
                     # speculation timing, unblocks dependents for faster IQ drain).
-                    s.ic_squash_fu_pool(tid, seqnum)
+                    s.ic_squash_fu_pool(tid, seqnum, max_sn)
                     # rv64ui-p-bge fix: mark in-transit instructions in
                     # ReadOperand buffers (state_fromiq/pending_fromiq) as
                     # squashed. These were issued by the IQ BEFORE the squash

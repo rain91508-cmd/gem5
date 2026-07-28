@@ -29,16 +29,28 @@ ADR 0033 supersedes ADR 0028:
   Layer 5: @update_ff → commit state_*, clear consumed slots
 """
 
-import os, sys
+import os
+import sys
+
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import (
-    CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
+    CalleeIfcCL,
+    CallerIfcCL,
+    Component,
+    M,
+    U,
+    update_ff,
+    update_once,
 )
+
 from .interfaces.dispatch_iq_ifc import IQDispatchReq
-from .interfaces.iq_issue_ifc import IQIssueReq, MemUopType
+from .interfaces.iq_issue_ifc import (
+    IQIssueReq,
+    MemUopType,
+)
 from .params import O3Params as P
 
 
@@ -80,11 +92,11 @@ class MemIQCL(Component):
                 "lq_idx": -1,
                 "sq_idx": -1,
                 # ADR 0033 fields (§3, §4, §9, §12)
-                "consumer_mask": 0,       # 64-bit bit-vector
-                "pending_src_count": 0,   # Counter: distinct producers
-                "issued": False,          # True once issued to ReadOperand
-                "acked_mask": 0,          # 64-bit: consumers already acked
-                "last_ack_mask": 0,       # 64-bit: snapshot of most recent ack
+                "consumer_mask": 0,  # 64-bit bit-vector
+                "pending_src_count": 0,  # Counter: distinct producers
+                "issued": False,  # True once issued to ReadOperand
+                "acked_mask": 0,  # 64-bit: consumers already acked
+                "last_ack_mask": 0,  # 64-bit: snapshot of most recent ack
                 # STA/STD pairing (ADR 0020 narrowed + ADR 0033 §4 fix):
                 # For STA entries, paired_idx = paired STD's local_idx.
                 # For STD entries, paired_idx = paired STA's local_idx.
@@ -184,7 +196,9 @@ class MemIQCL(Component):
 
         # R32: Local helper wrapping external constructor.
         # cl_check: const_func
-        def _make_iq_issue_req(inst, fu_idx, squashed, uop_type, lq_idx, sq_idx):
+        def _make_iq_issue_req(
+            inst, fu_idx, squashed, uop_type, lq_idx, sq_idx
+        ):
             return IQIssueReq(
                 inst=inst,
                 fu_idx=fu_idx,
@@ -276,7 +290,8 @@ class MemIQCL(Component):
             return free >= 2
 
         s.iq_dispatch = CalleeIfcCL(
-            method=_dispatch_method, rdy=_dispatch_rdy,
+            method=_dispatch_method,
+            rdy=_dispatch_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -324,7 +339,8 @@ class MemIQCL(Component):
             return True
 
         s.add_consumer = CalleeIfcCL(
-            method=_add_consumer_method, rdy=_add_consumer_rdy,
+            method=_add_consumer_method,
+            rdy=_add_consumer_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -350,7 +366,8 @@ class MemIQCL(Component):
             return True
 
         s.increment_src_count = CalleeIfcCL(
-            method=_increment_src_count_method, rdy=_increment_src_count_rdy,
+            method=_increment_src_count_method,
+            rdy=_increment_src_count_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -375,6 +392,11 @@ class MemIQCL(Component):
                 entry = s.state_entries[producer_local_idx]
                 if entry["valid"]:
                     wakeup_mask = entry["consumer_mask"] & ~entry["acked_mask"]
+                    # Same-cycle add_consumer race fix (see int_iq_cl.py)
+                    for aci in range(len(s.pending_add_consumers)):
+                        p_idx, c_g_id = s.pending_add_consumers[aci]
+                        if p_idx == producer_local_idx:
+                            wakeup_mask |= (1 << c_g_id) & ~entry["acked_mask"]
                     if wakeup_mask and s.broadcast_wakeup.rdy():
                         s.broadcast_wakeup(wakeup_mask)
                     # Buffer (wakeup_mask, local_idx) for @update_ff section 3c
@@ -388,7 +410,8 @@ class MemIQCL(Component):
             return True
 
         s.fu_real_complete = CalleeIfcCL(
-            method=_fu_real_complete_method, rdy=_fu_real_complete_rdy,
+            method=_fu_real_complete_method,
+            rdy=_fu_real_complete_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -404,7 +427,8 @@ class MemIQCL(Component):
             return True
 
         s.wb_wakeup = CalleeIfcCL(
-            method=_wb_wakeup_method, rdy=_wb_wakeup_rdy,
+            method=_wb_wakeup_method,
+            rdy=_wb_wakeup_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -423,6 +447,11 @@ class MemIQCL(Component):
                 entry = s.state_entries[producer_local_idx]
                 if entry["valid"]:
                     wakeup_mask = entry["consumer_mask"]
+                    # Same-cycle add_consumer race fix (see int_iq_cl.py)
+                    for aci in range(len(s.pending_add_consumers)):
+                        p_idx, c_g_id = s.pending_add_consumers[aci]
+                        if p_idx == producer_local_idx:
+                            wakeup_mask |= 1 << c_g_id
                     if wakeup_mask and s.broadcast_wakeup.rdy():
                         s.broadcast_wakeup(wakeup_mask)
                     s.pending_fu_early_completes.append(
@@ -433,7 +462,8 @@ class MemIQCL(Component):
             return True
 
         s.fu_early_complete = CalleeIfcCL(
-            method=_fu_early_complete_method, rdy=_fu_early_complete_rdy,
+            method=_fu_early_complete_method,
+            rdy=_fu_early_complete_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -460,7 +490,8 @@ class MemIQCL(Component):
             return True
 
         s.fu_nack = CalleeIfcCL(
-            method=_fu_nack_method, rdy=_fu_nack_rdy,
+            method=_fu_nack_method,
+            rdy=_fu_nack_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -476,7 +507,8 @@ class MemIQCL(Component):
             return True
 
         s.wb_nack = CalleeIfcCL(
-            method=_wb_nack_method, rdy=_wb_nack_rdy,
+            method=_wb_nack_method,
+            rdy=_wb_nack_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -492,7 +524,8 @@ class MemIQCL(Component):
             return True
 
         s.ic_squash = CalleeIfcCL(
-            method=_squash_method, rdy=_squash_rdy,
+            method=_squash_method,
+            rdy=_squash_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -506,7 +539,8 @@ class MemIQCL(Component):
             return True
 
         s.scheduleNonSpec = CalleeIfcCL(
-            method=_non_spec_method, rdy=_non_spec_rdy,
+            method=_non_spec_method,
+            rdy=_non_spec_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -563,14 +597,21 @@ class MemIQCL(Component):
                         continue
                     is_oldest = True
                     for j in range(s.cfg_iq_size):
-                        if j != i and s.state_entries[j]["valid"] \
-                                and not s.state_entries[j]["issued"]:
+                        if (
+                            j != i
+                            and s.state_entries[j]["valid"]
+                            and not s.state_entries[j]["issued"]
+                        ):
                             j_entry = s.state_entries[j]
                             # Age ordering uses readiness only — squashed
                             # entries participate only when ready (honoring
                             # dependencies, same as non-squashed).
                             j_eligible = j_entry["all_srcs_ready"]
-                            if not claimed[j] and j_eligible and s.state_age_matrix[j][i]:
+                            if (
+                                not claimed[j]
+                                and j_eligible
+                                and s.state_age_matrix[j][i]
+                            ):
                                 is_oldest = False
                                 break
                     if is_oldest:
@@ -604,20 +645,24 @@ class MemIQCL(Component):
                 elif uop_str == "LDA":
                     uop = MemUopType.LDA
                 # Issue via CallerIfcCL (combinational — same cycle)
-                s.iq_issue(_make_iq_issue_req(
-                    inst=entry["inst"],
-                    fu_idx=0,
-                    squashed=squashed,
-                    uop_type=uop,
-                    lq_idx=entry.get("lq_idx", -1),
-                    sq_idx=entry.get("sq_idx", -1),
-                ))
+                s.iq_issue(
+                    _make_iq_issue_req(
+                        inst=entry["inst"],
+                        fu_idx=0,
+                        squashed=squashed,
+                        uop_type=uop,
+                        lq_idx=entry.get("lq_idx", -1),
+                        sq_idx=entry.get("sq_idx", -1),
+                    )
+                )
                 # Buffer issue op for @update_ff section 1.
                 # STA/STD: dealloc-at-issue; LDA/other: mark issued=True.
-                s.pending_issues += [{
-                    "idx": best_idx,
-                    "uop_type": uop_str,
-                }]
+                s.pending_issues += [
+                    {
+                        "idx": best_idx,
+                        "uop_type": uop_str,
+                    }
+                ]
 
         s.up_process = up_process
 
@@ -755,22 +800,26 @@ class MemIQCL(Component):
                 #   - Store: primary=STA idx, secondary=STD idx
                 #   - Load/other: primary=entry idx, secondary=-1
                 for _ins_idx in range(len(s.pending_inserts)):
-                    primary_idx, secondary_idx, req = s.pending_inserts[_ins_idx]
+                    primary_idx, secondary_idx, req = s.pending_inserts[
+                        _ins_idx
+                    ]
                     seqnum = req.inst.seqnum if req.inst else 0
                     tid = req.inst.tid if req.inst else 0
-                    _sb = getattr(s, '_sb_ref', None)
+                    _sb = getattr(s, "_sb_ref", None)
                     nps = len(req.phys_src_reg) if req.phys_src_reg else 0
 
                     if req.is_store:
                         # Insert STA at primary_idx
-                        _init_entry(s, primary_idx, req, "STA", seqnum, tid,
-                                    _sb, nps)
+                        _init_entry(
+                            s, primary_idx, req, "STA", seqnum, tid, _sb, nps
+                        )
                         # Update age matrix for STA (before STD is inserted,
                         # so STA becomes younger than existing entries only).
                         _update_age_matrix(s, primary_idx)
                         # Insert STD at secondary_idx
-                        _init_entry(s, secondary_idx, req, "STD", seqnum, tid,
-                                    _sb, nps)
+                        _init_entry(
+                            s, secondary_idx, req, "STD", seqnum, tid, _sb, nps
+                        )
                         # Update age matrix for STD (STA is already valid;
                         # STA marked older than STD — preserves store ordering).
                         _update_age_matrix(s, secondary_idx)
@@ -778,17 +827,23 @@ class MemIQCL(Component):
                         # increment_src_count, wb_wakeup, and wb_nack to
                         # its paired STD (Dispatch only registers STA as the
                         # consumer; STD would otherwise never be woken up).
-                        s.state_entries[primary_idx]["paired_idx"] = secondary_idx
-                        s.state_entries[secondary_idx]["paired_idx"] = primary_idx
+                        s.state_entries[primary_idx][
+                            "paired_idx"
+                        ] = secondary_idx
+                        s.state_entries[secondary_idx][
+                            "paired_idx"
+                        ] = primary_idx
                     elif req.is_load:
                         # Insert LDA at primary_idx
-                        _init_entry(s, primary_idx, req, "LDA", seqnum, tid,
-                                    _sb, nps)
+                        _init_entry(
+                            s, primary_idx, req, "LDA", seqnum, tid, _sb, nps
+                        )
                         _update_age_matrix(s, primary_idx)
                     else:
                         # Other memory op (uop_type=None) — treat like LDA lifecycle
-                        _init_entry(s, primary_idx, req, None, seqnum, tid,
-                                    _sb, nps)
+                        _init_entry(
+                            s, primary_idx, req, None, seqnum, tid, _sb, nps
+                        )
                         _update_age_matrix(s, primary_idx)
                 s.pending_inserts.clear()
 
@@ -801,7 +856,7 @@ class MemIQCL(Component):
                     if 0 <= p_idx < s.cfg_iq_size:
                         entry = s.state_entries[p_idx]
                         if entry["valid"]:
-                            entry["consumer_mask"] |= (1 << c_g_id)
+                            entry["consumer_mask"] |= 1 << c_g_id
                 s.pending_add_consumers.clear()
 
                 # --- 3b'. Apply increment_src_count ops (ADR 0033 §4, §5) ---
@@ -884,12 +939,16 @@ class MemIQCL(Component):
                                 p_idx = entry["paired_idx"]
                                 if 0 <= p_idx < s.cfg_iq_size:
                                     p_entry = s.state_entries[p_idx]
-                                    if (p_entry["valid"]
-                                            and p_entry["pending_src_count"] > 0):
+                                    if (
+                                        p_entry["valid"]
+                                        and p_entry["pending_src_count"] > 0
+                                    ):
                                         p_entry["pending_src_count"] -= 1
                                         if p_entry["pending_src_count"] == 0:
                                             if not p_entry["issued"]:
-                                                p_entry["all_srcs_ready"] = True
+                                                p_entry["all_srcs_ready"] = (
+                                                    True
+                                                )
                 s.pending_wakeups.clear()
 
                 # --- 3e. Apply fu_early_complete (ADR 0033 §12) ---
@@ -942,8 +1001,10 @@ class MemIQCL(Component):
                                     p_entry = s.state_entries[p_idx]
                                     if p_entry["valid"]:
                                         p_entry["pending_src_count"] += 1
-                                        if (p_entry["all_srcs_ready"]
-                                                and not p_entry["issued"]):
+                                        if (
+                                            p_entry["all_srcs_ready"]
+                                            and not p_entry["issued"]
+                                        ):
                                             p_entry["all_srcs_ready"] = False
                 s.pending_nacks.clear()
 
@@ -973,9 +1034,12 @@ class MemIQCL(Component):
                         max_sn = 0
                         for i in range(s.cfg_iq_size):
                             e = s.state_entries[i]
-                            if (e["valid"] and e["tid"] == tid
-                                    and e["seqnum"] > s.pending_squash[tid]
-                                    and e["seqnum"] > max_sn):
+                            if (
+                                e["valid"]
+                                and e["tid"] == tid
+                                and e["seqnum"] > s.pending_squash[tid]
+                                and e["seqnum"] > max_sn
+                            ):
                                 max_sn = e["seqnum"]
                         s.state_squash_max_seqnum[tid] = max_sn
                         # rv64ui-p-bge fix: Set sticky per-entry squashed flag
@@ -999,8 +1063,11 @@ class MemIQCL(Component):
                         # any number of boundary updates.
                         for i in range(s.cfg_iq_size):
                             e = s.state_entries[i]
-                            if (e["valid"] and e["tid"] == tid
-                                    and e["seqnum"] > s.pending_squash[tid]):
+                            if (
+                                e["valid"]
+                                and e["tid"] == tid
+                                and e["seqnum"] > s.pending_squash[tid]
+                            ):
                                 e["squashed"] = True
                         s.pending_squash[tid] = 0
                         _squash_this_cycle[tid] = True
@@ -1012,14 +1079,21 @@ class MemIQCL(Component):
                 # they're from the redirect path and should keep the boundary
                 # from clearing until all pre-squash entries are drained.
                 for tid in range(s.cfg_max_threads):
-                    if s.state_squash_boundary[tid] > 0 \
-                            and not _squash_this_cycle[tid]:
+                    if (
+                        s.state_squash_boundary[tid] > 0
+                        and not _squash_this_cycle[tid]
+                    ):
                         has_squashed = False
                         for i in range(s.cfg_iq_size):
                             entry_i = s.state_entries[i]
-                            if (entry_i["valid"] and entry_i["tid"] == tid
-                                    and entry_i["seqnum"] > s.state_squash_boundary[tid]
-                                    and entry_i["seqnum"] <= s.state_squash_max_seqnum[tid]):
+                            if (
+                                entry_i["valid"]
+                                and entry_i["tid"] == tid
+                                and entry_i["seqnum"]
+                                > s.state_squash_boundary[tid]
+                                and entry_i["seqnum"]
+                                <= s.state_squash_max_seqnum[tid]
+                            ):
                                 has_squashed = True
                                 break
                         if not has_squashed:
@@ -1036,6 +1110,12 @@ class MemIQCL(Component):
             M(s.iq_dispatch.rdy) < U(up_process),
             M(s.add_consumer) < U(up_process),
             M(s.add_consumer.rdy) < U(up_process),
+            # fu_real_complete/fu_early_complete read pending_add_consumers
+            # (written by add_consumer). M<M ensures add_consumer runs first.
+            M(s.add_consumer) < M(s.fu_real_complete),
+            M(s.add_consumer.rdy) < M(s.fu_real_complete),
+            M(s.add_consumer) < M(s.fu_early_complete),
+            M(s.add_consumer.rdy) < M(s.fu_early_complete),
             M(s.increment_src_count) < U(up_process),
             M(s.increment_src_count.rdy) < U(up_process),
             M(s.fu_real_complete) < U(up_fu_complete),
@@ -1059,6 +1139,7 @@ class MemIQCL(Component):
 # Internal helpers — state mutators (called from @update_ff only)
 # =========================================================================
 
+
 def _init_entry(s, idx, req, uop_type, seqnum, tid, _sb, nps):
     """Initialize one IQ entry from dispatch request.
 
@@ -1078,8 +1159,11 @@ def _init_entry(s, idx, req, uop_type, seqnum, tid, _sb, nps):
     for s_idx in range(s.cfg_max_src_regs):
         if s_idx >= req.num_src_regs:
             break
-        src_ready = (bool(req.ready_src_idx[s_idx])
-                     if s_idx < len(req.ready_src_idx) else True)
+        src_ready = (
+            bool(req.ready_src_idx[s_idx])
+            if s_idx < len(req.ready_src_idx)
+            else True
+        )
         if not src_ready and _sb is not None:
             if s_idx < nps:
                 flat = req.phys_src_reg[s_idx].flat_index

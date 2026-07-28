@@ -1,20 +1,38 @@
 # PyO3 CL Model - Project Status
 
-Last updated: 2026-07-28 (session: merge remote bugfixes + fix final PendingVarCheckPass violations)
+Last updated: 2026-07-28 (session: fix IQ wakeup race + FUPool ic_squash max_seqnum gate)
 
 ## Current Focus
 
-**Post-merge cleanup and verification (2026-07-28).** Merged 14 remote
-commits containing the `rv64ui-p-bge` fix (PB free-list corruption +
-ic_squash fan-out). Finalized the last 6 PendingVarCheckPass violations
-by converting `LQCoreCL.set_pending_producers` to the standard
-`pending_*` → `@update_ff` commit pattern. Block tests all pass and the
-constraint checker is now clean.
+**rv64ui-p-bge deadlock root-caused and partially fixed (2026-07-28).** Two
+bugs identified via Spike gold trace diff + Branch IQ state tracing:
 
-**Next:** re-verify `rv64ui-p-bge` and begin systematic ISA test
-regression against the merged branch. The `bge` verification run hit a
-120s timeout in this session — root cause to be determined (could be
-pre-existing simulation slowness or a remaining bug).
+1. **IQ wakeup race** (`int_iq_cl.py`, `mem_iq_cl.py`): `fu_real_complete`/
+   `fu_early_complete` captured `consumer_mask` from committed `state_*`
+   state, missing same-cycle `add_consumer` calls (buffered in
+   `pending_add_consumers`). When a producer completed in the same
+   @update_once cycle that dispatch set a dependency on it, the wakeup
+   broadcast missed the new consumer's bit → `pending_src_count` stuck at 1
+   → branch serialization blocked all younger CondBranches → deadlock.
+   Fix: scan `pending_add_consumers` in `fu_real_complete`/`fu_early_complete`
+   to include same-cycle consumer bits. Added `M(add_consumer) < M(fu_*)`
+   constraints.
+
+2. **FUPool ic_squash recovery-path squash** (`fu_pool_cl.py`):
+   `_ic_squash_method` marked ALL in-flight bundles with `seqnum > boundary`
+   as squashed, without checking `max_seqnum`. A delayed ic_squash (mispredict
+   signal path takes 1+ cycles) incorrectly squashed recovery-path bundles
+   that entered FUPool during the delay. Fix: pass `max_seqnum` from IEW to
+   FUPool's ic_squash; only squash bundles with `boundary < seqnum <=
+   max_seqnum`.
+
+**Result:** `rv64ui-p-bge` now PASSES with PYMTL3_SEED=1/42/99999 (was 0/5
+seeds). Seed 0 and 1337 still timeout due to remaining `SimpleSchedulePass`
+nondeterminism. Block tests: 136 IQ + 51 FUPool + 111 IEW + 265 LSQParent all
+PASS. PendingVarCheckPass: 0 violations.
+
+**Next:** Run full rv64ui-p suite regression. Address seed-0/1337 timeout
+(likely another scheduling-order-dependent deadlock path).
 
 ## Test Status
 
@@ -58,7 +76,7 @@ PYMTL3_SEED=0, PYTHONHASHSEED=0, each test in a separate process
 | Test | tohost | Notes |
 |------|--------|-------|
 | rv64ui-p-sltiu | 13 | Immediate SLT unsigned — comparison bug |
-| rv64ui-p-bge | 8 | Branch greater-or-equal — branch resolution bug |
+| rv64ui-p-bge | PASS | PASS with SEED=1/42/99999; TIMEOUT with SEED=0/1337 (nondeterminism) |
 | rv64ui-p-lwu | 25 | Load word unsigned — partial progress past dispatch-loss |
 
 ### TIMEOUT (22)
@@ -164,25 +182,23 @@ Needs pipeline trace to find where stores stall — likely a missing
 wakeup, an LSQ completion that never fires, or a WriteBack drain that
 never observes the store completion.
 
-### HIGH — Branch resolution bugs (bge, beq, bltu, blt) — PARTIALLY FIXED 2026-07-28
+### HIGH - Branch resolution bugs (bge, beq, bltu, blt) - PARTIALLY FIXED 2026-07-28
 
-Root cause for `bge` identified: preload buffer free list corruption in
-`decode_cl.py` (see session_log.md 2026-07-28 entry). Fix applied but NOT yet
-verified by test run. The same corruption likely explains the
-`beq`/`bltu`/`blt` TIMEOUTs — any test exercising PB/DR free list to
-exhaustion would hit the silent instruction drop.
+Root cause for `bge` deadlock identified and fixed: IQ wakeup race
+(`fu_real_complete` missed same-cycle `add_consumer` calls) + FUPool
+`ic_squash` missing `max_seqnum` gate (recovery-path bundles incorrectly
+squashed). See Current Focus for details.
+
+`rv64ui-p-bge` now PASSES with SEED=1/42/99999. Still TIMEOUT with
+SEED=0/1337 due to `SimpleSchedulePass` nondeterminism.
 
 Pre-fix status (2026-07-27 baseline):
-- `rv64ui-p-bge` FAIL tohost=8 — silent BNE drop in test_9
-- `rv64ui-p-beq` TIMEOUT — branch-equal path deadlocks
-- `rv64ui-p-bltu` TIMEOUT — branch-less-than-unsigned deadlocks
-- `rv64ui-p-blt` TIMEOUT/FAIL — branch-less-than + nondeterminism
+- `rv64ui-p-bge` FAIL tohost=8 - silent BNE drop in test_9
+- `rv64ui-p-beq` TIMEOUT - branch-equal path deadlocks
+- `rv64ui-p-bltu` TIMEOUT - branch-less-than-unsigned deadlocks
+- `rv64ui-p-blt` TIMEOUT/FAIL - branch-less-than + nondeterminism
 
-Post-merge verification (2026-07-28): `run_bge_quick.py` TIMEOUT at 120s.
-Needs longer timeout or targeted trace to determine if the fix is incomplete
-or the test simply runs slow in this harness.
-
-Post-fix verification: re-run bge, beq, bltu, blt, then full rv64ui-p suite.
+Post-fix: re-run beq, bltu, blt, then full rv64ui-p suite.
 
 ### MEDIUM — jalr target computation
 

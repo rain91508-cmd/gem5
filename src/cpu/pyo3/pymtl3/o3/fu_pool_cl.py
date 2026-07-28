@@ -473,24 +473,33 @@ class FUPoolCL(Component):
                 """
                 # DEBUG: trace at method entry (before valid check)
                 import os as _os
+
                 if _os.environ.get("BGE_DEBUG"):
                     _v = req.valid
-                    _sq = getattr(req, 'squashed', '?')
+                    _sq = getattr(req, "squashed", "?")
                     _pc = getattr(req.inst, "pc", 0) if req.inst else 0
-                    _sn = getattr(req, 'seqnum', -1)
-                    print(f"[FU_ENTRY] seq={_sn} pc=0x{_pc:x} cluster={cluster_name} "
-                          f"valid={_v} squash={_sq}",
-                          flush=True)
+                    _sn = getattr(req, "seqnum", -1)
+                    print(
+                        f"[FU_ENTRY] seq={_sn} pc=0x{_pc:x} cluster={cluster_name} "
+                        f"valid={_v} squash={_sq}",
+                        flush=True,
+                    )
                 if not req.valid:
                     return
                 fu_idx = req.fu_idx
                 # DEBUG: trace all fu_operand calls that pass valid check
                 if _os.environ.get("BGE_DEBUG"):
-                    _cat = getattr(req.inst, "category", "?") if req.inst else "?"
-                    _opc = getattr(req.inst, "op_class", "?") if req.inst else "?"
-                    print(f"[FU_DBG] seq={_sn} pc=0x{_pc:x} cluster={cluster_name} "
-                          f"cat={_cat} opc={_opc} squash={_sq}",
-                          flush=True)
+                    _cat = (
+                        getattr(req.inst, "category", "?") if req.inst else "?"
+                    )
+                    _opc = (
+                        getattr(req.inst, "op_class", "?") if req.inst else "?"
+                    )
+                    print(
+                        f"[FU_DBG] seq={_sn} pc=0x{_pc:x} cluster={cluster_name} "
+                        f"cat={_cat} opc={_opc} squash={_sq}",
+                        flush=True,
+                    )
                 # Access pending_compute directly from s to avoid stale closure
                 if cluster_name == Cluster.INT:
                     bundle = s.pending_compute_int[fu_idx]
@@ -545,18 +554,21 @@ class FUPoolCL(Component):
 
                     # DEBUG: trace ALL branch-category instructions
                     import os as _os
+
                     if _os.environ.get("BGE_DEBUG") and category == "BRANCH":
                         _npc_val = getattr(req.inst, "npc", "MISSING")
                         _pc_val = getattr(req.inst, "pc", 0)
                         _pt = getattr(req.inst, "pred_target", 0)
                         _bt = extracted.branch_taken if extracted else None
                         _at = extracted.actual_target if extracted else None
-                        print(f"[BR_DBG] seq={req.seqnum} pc=0x{_pc_val:x} "
-                              f"npc_attr={_npc_val} "
-                              f"bt={_bt} at=0x{_at if _at else 0:x} "
-                              f"pred=0x{_pt:x} "
-                              f"squash={req.squashed}",
-                              flush=True)
+                        print(
+                            f"[BR_DBG] seq={req.seqnum} pc=0x{_pc_val:x} "
+                            f"npc_attr={_npc_val} "
+                            f"bt={_bt} at=0x{_at if _at else 0:x} "
+                            f"pred=0x{_pt:x} "
+                            f"squash={req.squashed}",
+                            flush=True,
+                        )
 
                     # Populate bundle
                     bundle.valid = True
@@ -613,14 +625,17 @@ class FUPoolCL(Component):
                             )
                             # DEBUG: trace branch resolution for BGE test
                             import os as _os
+
                             if _os.environ.get("BGE_DEBUG"):
                                 _pc = getattr(req.inst, "pc", 0)
-                                print(f"[BGE_DBG] seq={req.seqnum} pc=0x{_pc:x} "
-                                      f"taken={extracted.branch_taken} "
-                                      f"actual=0x{extracted.actual_target:x} "
-                                      f"pred=0x{pred_target:x} "
-                                      f"mispredict={bundle.branch_mispredict}",
-                                      flush=True)
+                                print(
+                                    f"[BGE_DBG] seq={req.seqnum} pc=0x{_pc:x} "
+                                    f"taken={extracted.branch_taken} "
+                                    f"actual=0x{extracted.actual_target:x} "
+                                    f"pred=0x{pred_target:x} "
+                                    f"mispredict={bundle.branch_mispredict}",
+                                    flush=True,
+                                )
                         else:
                             # Non-branch instruction: clear branch_mispredict
                             # explicitly. Bundles in pending_compute_<cluster>
@@ -975,22 +990,23 @@ class FUPoolCL(Component):
         # FU computation is NOT cancelled (CL model simplification);
         # fu_real_complete still fires at natural completion for IQ dealloc.
         # -------------------------------------------------------------------
-        def _ic_squash_method(tid, seqnum):
+        def _ic_squash_method(tid, seqnum, max_seqnum=0):
             # Iterate all in-flight (pending_compute_*) and completed-but-
             # not-yet-fired (state_complete_*) bundles for matching (tid,
             # seqnum). Fire fu_early_complete immediately for matches.
-            # The IQ's acked_mask state machine is idempotent — re-ack on
+            # The IQ's acked_mask state machine is idempotent - re-ack on
             # natural completion is a no-op (same bit set twice).
             #
-            # BUGFIX 1: Also mark ALL in-flight bundles with seqnum > boundary
-            # as squashed=True. At ic_squash time, ALL in-flight instructions
-            # are pre-squash (post-squash instructions haven't been issued yet
-            # — the squash signal stops fetch/dispatch, and new instructions
-            # only arrive after the redirect). Without this mark, in-flight
-            # pre-squash completions arrive at WB with bundle.squashed=False,
-            # and WB's safety net (seqnum > boundary) incorrectly catches
-            # post-squash completions too (their seqnums are also > boundary
-            # due to fetch's monotonic seqnum counter).
+            # BUGFIX 1: Also mark in-flight bundles with boundary < seqnum <=
+            # max_seqnum as squashed=True. These are pre-squash (wrong-path)
+            # completions still in FUPool's pipeline.
+            #
+            # max_seqnum gates the squash: bundles with seqnum > max_seqnum
+            # are from the recovery path (fetched after squash redirect) and
+            # must NOT be squashed. Without this gate, a delayed ic_squash
+            # (mispredict signal path: FUPool -> WB -> IEW -> ic_squash takes
+            # 1+ cycles) incorrectly squashes recovery-path bundles that
+            # entered FUPool during the delay.
             #
             # BUGFIX 2: Marking these bundles as squashed=True also enables
             # IQ deallocation. up_fire_completions scans pending_compute_* for
@@ -1005,6 +1021,7 @@ class FUPoolCL(Component):
             # already deallocated (e.g., squashed-at-issue fast-path), the
             # second call is a no-op (entry["valid"] guard in up_commit 3c).
             import os as _os
+
             _dbg = _os.environ.get("BGE_DBG", "")
             if _dbg:
                 print(
@@ -1044,6 +1061,11 @@ class FUPoolCL(Component):
                                 b.wbinfo.cluster_id, b.wbinfo.iq_local_id
                             )
                         elif b.seqnum > seqnum:
+                            # Gate with max_seqnum: only squash pre-squash
+                            # (wrong-path) bundles. Recovery-path bundles
+                            # (seqnum > max_seqnum) must survive.
+                            if max_seqnum > 0 and b.seqnum > max_seqnum:
+                                continue
                             # Mark in-flight pre-squash bundles as squashed
                             # so WB's safety net doesn't need to catch them.
                             # pending_fast_path_completes buffers
@@ -1104,7 +1126,10 @@ class FUPoolCL(Component):
                                     b.wbinfo.iq_local_id,
                                 )
                             elif b.seqnum > seqnum:
-                                # Spec §3.6: flush_younger — mark as squashed.
+                                # Gate with max_seqnum (same as above)
+                                if max_seqnum > 0 and b.seqnum > max_seqnum:
+                                    continue
+                                # Spec §3.6: flush_younger - mark as squashed.
                                 if _dbg:
                                     print(
                                         f"  MARK  pipeline[{fu}][{stage}] "
