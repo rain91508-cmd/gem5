@@ -9,6 +9,25 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-07-28: **Merged remote bugfix branch (fast-forward).**
+  Merged 14 commits from `mygithub/pycpu` (`8d610bac90..cc8b9f730c`)
+  into local `pycpu` via clean fast-forward. The remote commits include:
+  - LSQ constraint cycle fixes A/B/C (block extraction, registered
+    ordering, state relocation) + TLBI stale-mark delay fix
+  - Wrong-path branch escape fix (ic_squash fan-out + sticky IQ flags +
+    WB pre-scan + FUPool pipeline squash)
+  - PB/DR/FQ free-list corruption fix (free_tail reset on empty)
+  - RISC-V ISA semantics (W-suffix sext, srli logical shift, rvSelect)
+  - Dispatch-loss deadlock fix (NoOp cluster_id normalization)
+  - CL checker enhancements (deep sub-component walker, alias tracking)
+  - PendingVarCheckPass transitive closure + bidirectional detection
+  - CL discipline compliance (R15/R_VAR waiver -> 5-layer pattern)
+  **Post-merge verification:**
+  - Block tests: FUPool 51/51, IEW 111/111, LSQParent 265/265 - all PASS
+  - PendingVarCheckPass: 6 violations (all intentional direct-write)
+  - rv64ui-p-bge: TIMEOUT (pre-existing - fix was PENDING verification
+    per status.md; needs further debugging)
+
 - 2026-07-27: **Dispatch-loss bug fix in `DispatchCL.up_process`.**
   - **Root cause:** `op_class = No_OpClass` (cluster_id = -1) and
     `IntAluOp` (cluster_id = 0) share the same physical IntIQ, but the

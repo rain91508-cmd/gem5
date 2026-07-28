@@ -1,11 +1,12 @@
 """Quick runner for rv64ui-p-bge without debug tracing."""
+
 import os
 import sys
 
 os.environ["PYTHONHASHSEED"] = "0"
 os.environ["PYMTL3_SEED"] = "0"
 
-_REPO = r"z:\home\cp\gem5"
+_REPO = "/home/cp/gem5"
 _TB_DIR = os.path.join(_REPO, "src", "cpu", "pyo3", "pymtl3")
 sys.path.insert(0, _TB_DIR)
 
