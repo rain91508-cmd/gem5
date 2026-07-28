@@ -9,6 +9,32 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-07-28: **Fixed rv64ui-p-bge deadlock + added CL interface text tracing.**
+  - **IQ wakeup race fix** (`int_iq_cl.py`, `mem_iq_cl.py`):
+    `fu_real_complete`/`fu_early_complete` captured `consumer_mask` from
+    committed `state_*`, missing same-cycle `add_consumer` calls buffered
+    in `pending_add_consumers`. When a producer completed in the same
+    @update_once cycle dispatch set a dependency, the wakeup broadcast
+    missed the new consumer bit → `pending_src_count` stuck at 1 → branch
+    serialization blocked younger CondBranches → deadlock. Fix: scan
+    `pending_add_consumers` to include same-cycle consumer bits; add
+    `M(add_consumer) < M(fu_*)` constraints.
+  - **FUPool ic_squash recovery-path fix** (`fu_pool_cl.py`, `iew_cl.py`):
+    `_ic_squash_method` marked all in-flight bundles with `seqnum > boundary`
+    as squashed without checking `max_seqnum`. A delayed ic_squash
+    incorrectly squashed recovery-path bundles that entered FUPool during
+    the delay. Fix: pass `max_seqnum` from IEW to FUPool's ic_squash;
+    only squash bundles with `boundary < seqnum <= max_seqnum`.
+  - **Result:** `rv64ui-p-bge` PASSES with PYMTL3_SEED=1/42/99999
+    (was 0/5). Seed 0/1337 still timeout due to `SimpleSchedulePass`
+    nondeterminism. Block tests: 136 IQ + 51 FUPool + 111 IEW + 265
+    LSQParent all PASS. PendingVarCheckPass: 0 violations.
+  - **CL interface text tracing:** extended `CLLineTracePass` to emit
+    selective, path-filtered text logs of CL interface method calls.
+    New metadata keys and `DefaultPassGroup(cl_ifc_trace=True)` flag.
+    Added `CLInterfaceTracePass_test.py` (6/6 PASS) and updated
+    `pyo3-debug` skill with usage guide.
+
 - 2026-07-28: **Fixed final 6 PendingVarCheckPass violations.**
   Converted `LQCoreCL.set_pending_producers` from a direct `state_lq`
   write to the standard 5-layer CL discipline pattern:

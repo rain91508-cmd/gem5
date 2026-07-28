@@ -1,38 +1,28 @@
 # PyO3 CL Model - Project Status
 
-Last updated: 2026-07-28 (session: fix IQ wakeup race + FUPool ic_squash max_seqnum gate)
+Last updated: 2026-07-28 (session: CL interface text tracing pass)
 
 ## Current Focus
 
-**rv64ui-p-bge deadlock root-caused and partially fixed (2026-07-28).** Two
-bugs identified via Spike gold trace diff + Branch IQ state tracing:
+**Added selective CL interface text tracing to PyMTL3 (2026-07-28).**
+Extended `CLLineTracePass` in `pymtl3_submodule` to emit cycle-accurate,
+path-filtered text logs of `CalleeIfcCL`/`CallerIfcCL` method calls.
 
-1. **IQ wakeup race** (`int_iq_cl.py`, `mem_iq_cl.py`): `fu_real_complete`/
-   `fu_early_complete` captured `consumer_mask` from committed `state_*`
-   state, missing same-cycle `add_consumer` calls (buffered in
-   `pending_add_consumers`). When a producer completed in the same
-   @update_once cycle that dispatch set a dependency on it, the wakeup
-   broadcast missed the new consumer's bit → `pending_src_count` stuck at 1
-   → branch serialization blocked all younger CondBranches → deadlock.
-   Fix: scan `pending_add_consumers` in `fu_real_complete`/`fu_early_complete`
-   to include same-cycle consumer bits. Added `M(add_consumer) < M(fu_*)`
-   constraints.
+- New `CLLineTracePass` metadata: `text_trace`, `text_trace_include`,
+  `text_trace_exclude`, `text_trace_output`, `text_trace_max_len`,
+  `text_trace_rdy`.
+- `DefaultPassGroup(linetrace=True, cl_ifc_trace=True)` enables the
+  convenience flag.
+- Added unit tests in
+  `pymtl3_submodule/pymtl3/passes/tracing/test/CLInterfaceTracePass_test.py`.
+- Updated `pyo3-debug` skill with usage examples.
 
-2. **FUPool ic_squash recovery-path squash** (`fu_pool_cl.py`):
-   `_ic_squash_method` marked ALL in-flight bundles with `seqnum > boundary`
-   as squashed, without checking `max_seqnum`. A delayed ic_squash (mispredict
-   signal path takes 1+ cycles) incorrectly squashed recovery-path bundles
-   that entered FUPool during the delay. Fix: pass `max_seqnum` from IEW to
-   FUPool's ic_squash; only squash bundles with `boundary < seqnum <=
-   max_seqnum`.
+**Verification:** 13/13 tracing tests PASS, O3 testbench smoke tests PASS,
+selective filtering works on O3CoreCL (e.g. `*.int_iq.fu_real_complete`).
+Disabled by default; zero overhead when off.
 
-**Result:** `rv64ui-p-bge` now PASSES with PYMTL3_SEED=1/42/99999 (was 0/5
-seeds). Seed 0 and 1337 still timeout due to remaining `SimpleSchedulePass`
-nondeterminism. Block tests: 136 IQ + 51 FUPool + 111 IEW + 265 LSQParent all
-PASS. PendingVarCheckPass: 0 violations.
-
-**Next:** Run full rv64ui-p suite regression. Address seed-0/1337 timeout
-(likely another scheduling-order-dependent deadlock path).
+**Next:** Use the new trace mode to debug remaining branch/store deadlocks
+instead of ad-hoc `diag_*.py` scripts.
 
 ## Test Status
 

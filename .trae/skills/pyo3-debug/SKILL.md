@@ -664,8 +664,42 @@ bug is definitively in the CL model (not the test program).
 
 ### E. Add narrow tracing, do NOT guess
 
-Before proposing a fix, instrument the specific pipeline stage. For
-branch mispredict debugging, print at the FUPool boundary:
+Before proposing a fix, instrument the specific pipeline stage. The
+repository now supports selective text tracing of CL interface method
+calls via `CLLineTracePass`; use it instead of hand-patching individual
+`CalleeIfcCL.method` hooks.
+
+#### CL interface text tracing
+
+Enable with `DefaultPassGroup(linetrace=True, cl_ifc_trace=True)`. By
+default this traces every interface method call and is very noisy, so
+set an include/exclude filter via metadata:
+
+```python
+from pymtl3 import DefaultPassGroup
+from pymtl3.passes.tracing.CLLineTracePass import CLLineTracePass
+
+dut.apply(DefaultPassGroup(linetrace=True, cl_ifc_trace=True))
+# or selective:
+dut.set_metadata(CLLineTracePass.text_trace, True)
+dut.set_metadata(CLLineTracePass.text_trace_include,
+                 ["*.int_iq.fu_real_complete", "*.branch_iq.*"])
+dut.set_metadata(CLLineTracePass.text_trace_exclude,
+                 ["*.rdy"])  # only meaningful if text_trace_rdy is True
+dut.apply(DefaultPassGroup(linetrace=True))
+```
+
+Output lines look like:
+```
+cyc=  47 CALL s.core.iew.iq.int_iq.fu_real_complete(5) -> None
+cyc=  47 CALL s.core.iew.iq.branch_iq.fu_real_complete(2)
+```
+
+Useful for debugging wakeup races, squash propagation, and cross-
+component handshake ordering. Combine with `text_trace_output` to
+capture to a file or StringIO instead of stderr.
+
+For branch mispredict debugging, print at the FUPool boundary:
 
 ```python
 if extracted.branch_taken or extracted.actual_target:
