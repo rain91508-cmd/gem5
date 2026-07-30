@@ -61,8 +61,6 @@ def make_lq_core(**kwargs):
     dut.dcache_load_pa_req.method = lambda *a, **k: None
     dut.violation_signal.method = lambda *a, **k: None
     dut.forward_query.method = lambda *a, **k: None
-    if hasattr(dut, "reschedule_to_iq"):
-        dut.reschedule_to_iq.method = lambda *a, **k: None
     # ADR 0021 (C4): LL/SC reservation clear CallerIfcCL mock (Spec §3.7).
     if hasattr(dut, "ll_sc_clear_reservation"):
         dut.ll_sc_clear_reservation.method = lambda *a, **k: None

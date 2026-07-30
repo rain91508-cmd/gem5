@@ -631,4 +631,4 @@ def up_once_dcache_resp_merge():
 - ~~No TLBI / stale-translation handling~~ **In scope per ADR 0021 C3** — full-flush `tlbi_inv`, eager re-translation, sub-block-owned stale scan, `has_stale(tid)` sync barrier. See §3.8/§3.9.
 - ~~No snoop ReExec~~ **In scope per ADR 0021 C4** — LSQ-owns-re-execution (clear `completed`, re-issue D-Cache, NO DTLB re-trigger), TSO force-squash, LL/SC clear. See §3.7.
 - No load-on-load violation scanning (LSQCheckLoads default True, but simplified)
-- No strictly-ordered load reschedule (reschedule-until-commit-head)
+- ~~No strictly-ordered load reschedule~~ **IMPLEMENTED: LSQ-owns-re-execution (ADR 0020)** — strictly-ordered loads poll internally in `fsm='translated'` with `eff_addr_valid=True`, re-checking `local_idx == lq_head` each cycle. The `reschedule_to_iq` CallerIfcCL has been removed.

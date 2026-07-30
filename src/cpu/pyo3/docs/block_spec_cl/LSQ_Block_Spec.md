@@ -512,7 +512,7 @@ def up_once_load():
                     next_lq_stalled[lq_idx]            = 1
                     next_lq_stalling_store_seq[lq_idx] = se.seqnum
                     next_lq_eff_addr_valid[lq_idx]     = 0     # match gem5 :1576
-                    reschedule_to_iq(inst)                       # CallerIfcCL to IQ
+                    # (Re-execution owned by LSQ — no IQ reschedule. See ADR 0020.)
                     pending_exec_load = None
                     return
                 if full and not se.is_atomic and not inst.is_llsc and not se.is_masked:
@@ -605,7 +605,7 @@ def up_once_load_translated():
                         next_lq_stalled[lq_idx]            = 1
                         next_lq_stalling_store_seq[lq_idx] = se.seqnum
                         next_lq_eff_addr_valid[lq_idx]     = 0     # match gem5 :1576
-                        reschedule_to_iq(inst)
+                        # (Re-execution owned by LSQ — no IQ reschedule. See ADR 0020.)
                         next_lq_fsm[lq_idx] = Stalled
                         break
                     if full and not se.is_atomic and not inst.is_llsc and not se.is_masked:
@@ -1062,7 +1062,7 @@ A second violation detected on the same thread before `violation_ack` is **dropp
 ### 3.10 Strictly-Ordered / Predicated-False / Prefetch Loads
 
 - **Predicated-false load** (`memAccPredicate=0`): bypass DTLB/CAM/D-Cache; `execute_resp` combinational same cycle with zero result.
-- **Strictly-ordered load** not at LQ/ROB commit head: `eff_addr_valid` cleared (C++ `lsq_unit.cc:1361`; Issue 9 — staged via `next_lq_eff_addr_valid[lq_idx]=0` in `@update_once`), load rescheduled until it reaches the head. Downstream CAMs/snoops skip `eff_addr_valid=0` entries (§2.1 transition table), so the rescheduled load is invisible to violation/forwarding scans until re-issued.
+- **Strictly-ordered load** not at LQ/ROB commit head: **polls internally** (GAP-4B/ADR 0020: LSQ-owns-re-execution). The load stays in `fsm='translated'` with `eff_addr_valid=True`, re-checking `local_idx == lq_head` each cycle. When `commit_loads` advances the head past this entry, it proceeds to forward/D-Cache. The old `reschedule_to_iq` path (which cleared `eff_addr_valid` and notified the IQ to re-issue) has been removed — the IQ is no longer in the re-execution loop. Note: `eff_addr_valid` remains True while polling, so the entry is visible to CAM/snoop scans (a divergence from gem5's `effAddrValid(false)` + `rescheduleMemInst()` pattern at `lsq_unit.cc:1361`).
 - **Data-prefetch load:** skips SQ CAM scan, still accesses D-Cache.
 
 ### 3.11 Squashed Bypass (pyisa ADR 0002, lazy squash at issue time)
@@ -1207,7 +1207,7 @@ IQ issue ──execute_load(vaddr)──> [pending_exec_load]
      if !eff_addr_valid: dtlb_req(vaddr) ──> dtlb_resp(paddr) ─@update_ff─> state_lq.phys_addr
      SQ CAM (combinational, physical addr):
         full hit  ──execute_resp(forwarding_valid=1, data)──> WriteBack (Phase C writeback)
-        partial   ──stall + reschedule_to_iq──> replay on store completion
+        partial   ──stall (internal polling)──> replay on store completion
         no hit    ──dcache_req(paddr,is_load=1)──> D-Cache
 D-Cache ──dcache_resp(data)──> [pending_dcache_resp] ─@update_ff─> state_lq=Complete
                                   └──execute_resp(forwarding_valid=0, data)──> WriteBack

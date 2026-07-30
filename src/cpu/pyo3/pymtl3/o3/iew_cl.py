@@ -709,9 +709,8 @@ class IEWCL(Component):
             # re-fetch from load_pc. The load is re-fetched clean and
             # re-executed: by now the older store's PA is known, so
             # forward_query will forward the store's data to the load.
-            # (ADR 0020 "LSQ-owns-re-execution" was never implemented —
-            # reschedule_to_iq is dead code. Standard squash+refetch is
-            # used instead.)
+            # (Reschedule_to_iq was removed per ADR 0020 — LSQ-owns-
+            # re-execution. Standard squash+refetch is used instead.)
             # ic_mispredict_inst stays empty (not a branch mispredict).
             if s.pending_mem_violation is not None:
                 tid, load_seq, load_pc = s.pending_mem_violation

@@ -4305,7 +4305,7 @@ class TestEndToEndIntegration:
     def test_e2e_strictly_ordered_internal_poll(self):
         """GAP-4B: Strictly-ordered load not at LQ commit head
         must poll internally (LSQ-owns-re-execution, ADR 0020).
-        No reschedule_to_iq wiring — load stays in translated state
+        reschedule_to_iq wiring REMOVED — load stays in translated state
         and re-checks each cycle until at commit head."""
         dut = make_lsq_parent()
         # Ensure reschedule_to_iq does NOT exist at parent level

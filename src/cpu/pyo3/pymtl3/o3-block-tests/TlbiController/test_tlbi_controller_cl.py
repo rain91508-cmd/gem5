@@ -210,8 +210,6 @@ def _mock_lsq_externals(lsq):
     # ADR 0028/0025: fu_or_lsq_done_idx and ro_inst_executed removed from LSQ.
     # W4: bc_contribution fires every cycle — mock to avoid NoneType call.
     lsq.bc_contribution.method = lambda *a, **k: None
-    if hasattr(lsq.lq_core, "reschedule_to_iq"):
-        lsq.lq_core.reschedule_to_iq.method = lambda *a, **k: None
     if hasattr(lsq.sq_store, "store_complete_notify"):
         lsq.sq_store.store_complete_notify.method = lambda *a, **k: None
     lsq.lq_core.lsq_execute_resp.method = lambda *a, **k: None

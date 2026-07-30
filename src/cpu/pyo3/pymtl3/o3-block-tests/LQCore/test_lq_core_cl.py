@@ -495,20 +495,15 @@ class TestInterfaces:
         assert hasattr(dut, "dcache_load_pa_req")
 
 
-class TestStrictlyOrderedReschedule:
-    """Spec §3.10: Strictly-ordered load not at LQ commit head is rescheduled.
+class TestStrictlyOrderedLoad:
+    """ADR 0020 / GAP-4B: Strictly-ordered load polls internally.
 
     When a strictly-ordered load's translation completes (fsm=='translated'),
     if it's not at the LQ commit head (local_idx != state_lq_head[tid]):
-    - eff_addr_valid is cleared (load invisible to CAMs/snoops)
-    - fsm set back to 'idle' (awaiting re-issue)
-    - reschedule_to_iq called to notify IQ
+    - stays in fsm='translated' with eff_addr_valid=True
+    - re-checks each cycle until commit_loads advances head past this entry
+    - reschedule_to_iq is REMOVED (LSQ-owns-re-execution, no IQ involvement)
     """
-
-    def test_reschedule_to_iq_caller_ifc_exists(self):
-        """LQCoreCL has reschedule_to_iq CallerIfcCL (Spec §3.10)."""
-        dut = make_lq_core()
-        assert hasattr(dut, "reschedule_to_iq")
 
     def test_strictly_ordered_not_at_head_polls_internally(self):
         """GAP-4B/ADR 0020: Strictly-ordered load not at commit head
@@ -550,20 +545,17 @@ class TestStrictlyOrderedReschedule:
 
     def test_strictly_ordered_polls_internally(self):
         """GAP-4B/ADR 0020: Strictly-ordered load polls internally.
-        reschedule_to_iq is NOT fired; load stays in translated state."""
+        reschedule_to_iq is removed; load stays in translated state."""
         dut = make_lq_core()
+        # reschedule_to_iq should NOT exist (ADR 0020)
+        assert not hasattr(dut, "reschedule_to_iq"), \
+            "reschedule_to_iq should be removed per ADR 0020"
         dut.insert(0, seqnum=1, size=4, sq_head=0)
         dut.sim_tick(); dut.sim_tick()
         dut.insert(1, seqnum=2, size=4, sq_head=1, strictly_ordered=True)
         dut.sim_tick(); dut.sim_tick()
-        reschedule_calls = []
-        def capture_reschedule(seqnum):
-            reschedule_calls.append(seqnum)
-        dut.reschedule_to_iq.method = capture_reschedule
         dut.set_phys_addr(idx=1, phys_addr=0x2000)
-        dut.sim_tick()  # GAP-4B: reschedule_to_iq NOT fired
-        assert len(reschedule_calls) == 0, "ADR 0020: reschedule_to_iq should not fire"
-        # Load stays in translated, polls each cycle
+        dut.sim_tick()  # Load stays in translated, polls each cycle
         assert dut.state_lq[1]["fsm"] == "translated"
 
     def test_strictly_ordered_not_at_head_visible_to_snoop(self):

@@ -444,7 +444,6 @@ class LQCoreCL(Component):
         s.dcache_load_pa_req = (
             CallerIfcCL()
         )  # @export  LoadToDCacheReq(phys_addr, size, idx, is_frag1)
-        s.reschedule_to_iq = CallerIfcCL()  # @export  (seqnum,) — Spec §3.10
         # ADR 0033 §9 Q13 + §10: fu_real_complete — fires (cluster_id,
         # iq_local_id) at every LDA completion site owned by LQCoreCL:
         #   - D-Cache response (non-split, split frag0 merge, split frag1 merge)
@@ -1566,7 +1565,12 @@ class LQCoreCL(Component):
 
         # Layer 2-4: @update_once — load translated continuation (Spec §6.1, §3.3)
         # When fsm=='translated', resume Stage B (forward CAM) / Stage C (D-Cache req)
-        # Spec §3.10: strictly-ordered load not at LQ commit head is rescheduled.
+        # Spec §3.10: strictly-ordered load not at LQ commit head polls internally.
+        # GAP-4B/ADR 0020: LSQ-owns-re-execution — no IQ re-issue. The load stays
+        # in fsm='translated' with eff_addr_valid=True, re-checking local_idx ==
+        # lq_head each cycle. When commit_loads advances head past this entry,
+        # it proceeds to forward/D-Cache. The old reschedule_to_iq CallerIfcCL
+        # has been removed — the IQ is no longer in the re-execution loop.
         # C1: If forward_query returns partial=True, stall the load internally
         # (ADR 0020: LSQ-owns-re-execution — no IQ re-issue).
         # ADR 0024 D3 (C3): GATE on pending_producers > 0 — if the load is
@@ -1596,18 +1600,17 @@ class LQCoreCL(Component):
                     entry["fsm"] = "stalled"
                     continue
 
-                # Spec §3.10: Strictly-ordered load not at LQ commit head → reschedule.
-                # Clear eff_addr_valid (invisible to CAMs/snoops), set fsm back to idle,
-                # notify IQ to re-issue when the load reaches commit head.
+                # GAP-4B/ADR 0020: Strictly-ordered load not at LQ commit head
+                # → poll internally. Keep fsm="translated", eff_addr_valid,
+                # re-check each cycle. commit_loads advances head;
+                # when load reaches head, this check passes.
+                # (Old spec §3.10 reschedule_to_iq path removed — LSQ-owns-
+                # re-execution, no IQ involvement.)
                 if entry["strictly_ordered"]:
                     tid = entry["tid"]
                     base = tid * s.cfg_lq_per_thread
                     local_idx = idx - base
                     if local_idx != s.state_lq_head[tid]:
-                        # GAP-4B: LSQ owns re-execution (ADR 0020).
-                        # Poll internally: keep fsm="translated", eff_addr_valid,
-                        # re-check each cycle. commit_loads advances head;
-                        # when load reaches head, this check passes.
                         continue
 
                 seqnum = entry["seqnum"]
