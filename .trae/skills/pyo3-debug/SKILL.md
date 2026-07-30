@@ -32,29 +32,34 @@ sub-agents in parallel.
 ### Roles
 
 - **Main agent** — orchestrator. It owns `status.md`, decides which
-  hypotheses/tests to dispatch, reviews sub-agent reports, resolves
-  conflicts, and applies the final merged change to the real CL files.
+  hypotheses/tests to dispatch, **assigns each sub-agent a unique name**
+  (used to stamp its working-copy directories), reviews sub-agent reports,
+  resolves conflicts, and applies the final merged change to the real CL
+  files.
 - **Sub-agents** — single-problem workers. Each is given one failing test
   (or one narrow root-cause hypothesis) and runs the debug loop to
   completion on that one problem.
 
 ### Dispatch rules
 
-1. **One test or one hypothesis per sub-agent.** A sub-agent should solve
+1. **Main agent never debugs or analyzes failures itself.** The main agent
+   must never analyze a test failure, load traces to find root cause, or
+   devise the fix on its own. Always spawn a sub-agent for diagnosis and
+   fix investigation.
+2. **One test or one hypothesis per sub-agent.** A sub-agent should solve
    exactly one problem and then stop. Do not give a sub-agent a laundry
    list of unrelated failures.
-2. **Include the required context only.** In the sub-agent prompt, give:
+3. **Include the required context only.** In the sub-agent prompt, give:
    - The failing test name / ELF path.
    - The symptom (tohost value, timeout, assertion, etc.).
    - Relevant spec/ADR paths to read first.
    - The exact commands to run (e.g. `run_o3_trace.py`, `diff_spike.py`).
    - A reminder to report back only key findings.
-3. **Sub-agents do not edit shared files.** They should produce an
-   isolated patch or a copy of the fixed file (e.g.
-   `/tmp/<test>_fix_<file>.py`), not modify `src/cpu/pyo3/pymtl3/o3/`
-   directly. This prevents conflicting edits when multiple sub-agents run
-   in parallel.
-4. **Sub-agents must read IMPORTANT.md and use pymtl3-modeling
+4. **Sub-agents do not edit shared files.** They must work only inside
+   their own copied directory tree (see "Sub-agent bug fixes flow" below),
+   never modify `src/cpu/pyo3/pymtl3/o3/` directly. This prevents
+   conflicting edits when multiple sub-agents run in parallel.
+5. **Sub-agents must read IMPORTANT.md and use pymtl3-modeling
    conventions.** Before touching code, they must follow the spec-first
    iron rule and the PyMTL3 modeling conventions in the `pymtl3-modeling`
    skill (caller/callee wiring, @update_ff discipline, CL interface
@@ -81,10 +86,36 @@ structured:
    and merge them manually; do not blindly apply both.
 3. Apply the merged changes to the real CL files in
    `src/cpu/pyo3/pymtl3/o3/`.
-4. Re-run the affected tests **in the main agent** (or spawn verification
-   sub-agents) to confirm the merged fix works across all previously
-   failing tests.
+4. Always spawn a verification sub-agent to re-run the affected tests and
+   confirm the merged fix across all previously failing tests. The main
+   agent must never run verification in its own context.
 5. Update `status.md` with the results and start the next round.
+
+### Sub-agent bug fixes flow
+
+To let a sub-agent edit and re-run the model without touching the real
+source, the main agent assigns each sub-agent a unique name (e.g. `rob-div`,
+`iq-cyclic`), and the sub-agent works only inside its own copy:
+
+1. **Copy, never edit in place.** Before changing any code, copy the
+   directories the fix needs from `src/cpu/pyo3/pymtl3/` into the same
+   parent, prefixed `sa-{agent-name}-`. For the core model that is
+   `src/cpu/pyo3/pymtl3/sa-{agent-name}-o3/`. Copy only what the fix
+   touches (e.g. `o3/`, plus supporting files like `pyo3_cpu_cl.py` if
+   needed).
+2. **Edit only inside the copy.** All changes stay under `sa-{agent-name}-*`.
+   The real `o3/` tree must stay untouched so parallel sub-agents never
+   collide.
+3. **Run tests against the copy.** Point the run commands at the copied
+   tree (adjust `PYTHONPATH` / import paths) so verification exercises the
+   patched code, not the original.
+4. **Report the isolated path.** The sub-agent gives the `sa-{agent-name}-*`
+   path(s) and a unified diff; the main agent merges from there into the
+   real `o3/` during the merge flow above.
+5. **Clean up (main agent only).** The sub-agent must never remove its
+   `sa-{agent-name}-*` copy — it may still hold the fixed solution the main
+   agent merges from. Only the main agent deletes the copy, after the merge
+   is confirmed via the verification sub-agent.
 
 ### Context-window discipline
 
@@ -97,8 +128,10 @@ structured:
 
 ### When not to use sub-agents
 
-For a single obvious failure, a one-line fix, or a quick regression check,
-run it directly in the main agent. Only parallelize when there are
+For obvious line fixes and simple code inspections (no active test
+failure to diagnose), the main agent may apply the change directly. The
+main agent must still never analyze or debug a *failing* test itself —
+always spawn a sub-agent for that. Only parallelize when there are
 multiple independent failures or when a single failure needs several
 competing hypotheses explored at once.
 
