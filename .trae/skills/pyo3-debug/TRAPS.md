@@ -159,6 +159,15 @@ Testing: run block tests with `--seed` flag (default: random). If a
 test produces different results across 50 runs, it has a missing
 constraint. Use `--seed=N` to reproduce a specific failing seed.
 
+**`PYMTL3_DETERMINISTIC_SCHED=1`** — enables deterministic scheduling in
+both `SimpleSchedulePass` and `DynamicSchedulePass` via stable sort by
+`(host_component, func_name, src_loc)`. This eliminates schedule-induced
+nondeterminism entirely, making debug runs reproducible regardless of
+`reset_test_state()` or `random.seed`. Use this when tracing a specific
+failure across multiple runs — the schedule will be identical every time.
+Without it, `random.shuffle` (default) or `deque.pop` (DynamicSchedulePass)
+can produce different orderings, masking or revealing bugs at random.
+
 ### 14. Constraint cycles: split @update_once, don't accept delays
 
 When adding M<U constraints creates a cycle (A < B < A), do NOT accept

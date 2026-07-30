@@ -231,6 +231,12 @@ Key options:
 - `--max-len` — argument truncation limit; `0` disables truncation.
 - `--seed` — seeds `random`, `PYMTL3_SEED`, and `PYTHONHASHSEED` for
   reproducibility.
+- `PYMTL3_DETERMINISTIC_SCHED=1` — enables deterministic scheduling in
+  `SimpleSchedulePass` and `DynamicSchedulePass` (stable sort by component,
+  function name, source location). Without this, `random.shuffle` determines
+  `@update_once` block order, which can produce different results across runs
+  even with the same `PYTHONHASHSEED`. Set this when debugging to eliminate
+  schedule-induced nondeterminism. See Trap #13 in TRAPS.md.
 - `--max-cycles`, `--mem-latency`, `--tlb-latency`, `--trace-rdy`.
 
 For branch mispredict debugging, print at the FUPool boundary:

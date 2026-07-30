@@ -1,6 +1,6 @@
 # PyO3 CL Model - Project Status
 
-Last updated: 2026-07-30 (session: IQ seqnum filtering + rename/commit regression fixes + D2 guard removal + D2 setRegSquash spec alignment + SRE implementation + block test fixes)
+Last updated: 2026-07-30 (session: IQ seqnum filtering + rename/commit regression fixes + D2 guard removal + D2 setRegSquash spec alignment + SRE implementation + block test fixes + PYMTL3_DETERMINISTIC_SCHED env var + status.md cleanup)
 
 ## Current Focus
 
@@ -240,63 +240,6 @@ active). Results:
 - Store failures (sb/sh/sw/sd) are NOT caused by the IQ wakeup
   mechanism — they're from a different root cause (store execution
   path: STA/STD lifecycle, LSQ store translation, DCache writeback).
-
-**D2 (former) — stale `fu_real_complete` guard: REMOVED 2026-07-29.**
-The disabled guard (commented out with `pass`) addressed a scenario
-ADR 0033 §9 says is impossible: slot deallocation is owned by
-`fu_real_complete` itself (§9: "After wakeup broadcast, the completing
-producer's IQ entry is deallocated"), so no spec path can free a slot
-with `consumer_mask != 0` before its own `fu_real_complete` fires. The
-guard's real failure mode was blocking legitimate same-cycle fast-path
-completions of squashed entries (the `issued` flag isn't committed to
-`state_entries` until `@update_ff`, so the guard mis-classified a
-legitimate fast-path completion as "stale"). Dead code removed from
-[int_iq_cl.py](file:///z:/home/cp/gem5/src/cpu/pyo3/pymtl3/o3/int_iq_cl.py)
-and [mem_iq_cl.py](file:///z:/home/cp/gem5/src/cpu/pyo3/pymtl3/o3/mem_iq_cl.py).
-D1 is the spec-aligned defense. Regression: 13/13 previously-passing
-tests still PASS with identical cycle counts; sb/sh/sw/sd unchanged.
-
-### Scoreboard spec §1.1 — setRegSquash for renameable registers: RESOLVED 2026-07-29
-
-**D2 (former) — setRegSquash called for ALL Phase 3 dests: REMOVED 2026-07-29.**
-The code previously called `sb_set` (setRegSquash) for ALL Phase 3 dests
-(renameable + misc) as a workaround. The spec
-([Scoreboard_Block_Spec.md:21](file:///z:/home/cp/gem5/src/cpu/pyo3/docs/block_spec_cl/Scoreboard_Block_Spec.md#L21)
-§1.1) says `setRegSquash` is redundant for renameable registers
-(`sb_unset` at reallocation handles readiness). The "and deadlock"
-previously attributed to misc-only filtering was a **misattribution** —
-it was actually caused by the `_pending_walk` discard and early
-`commit_new_status` apply (both reverted in the same session). With those
-fixes in place, spec-compliant misc-only filtering passes all 39
-ALU/branch/load tests with identical cycle counts. The workaround has
-been removed from [rename_cl.py](file:///z:/home/cp/gem5/src/cpu/pyo3/pymtl3/o3/rename_cl.py);
-the code now matches the spec. Store path shifted slightly (sb: FAIL→TIMEOUT,
-sh: tohost 5→19) but that path was already broken.
-
-### IQ lazy-squash spec gap — SUPERSEDED by ADR 0034 (2026-07-29)
-
-IQ_Block_Spec.md §5.5
-([:780-788](file:///z:/home/cp/gem5/src/cpu/pyo3/docs/block_spec_cl/IQ_Block_Spec.md#L780-L788))
-defines squash detection as a dynamic issue-time single-threshold check:
-`is_squashed = (boundary[inst.tid] set AND inst.seqNum > boundary[inst.tid])`.
-This was insufficient for two cases (monotonic seqnum counter, cascading
-squashes), which previously required two workarounds (former D2 and D3).
-Both have been **REMOVED** and replaced by the SRE mechanism (ADR 0034):
-
-**Former D2 (`state_squash_max_seqnum`): REMOVED.** Replaced by SRE's
-`[oldest, youngest]` range per speculation epoch. The SRE boundary
-distinguishes pre-squash wrong-path entries from post-squash redirect-
-path entries without a separate max_seqnum snapshot.
-
-**Former D3 (sticky per-entry `squashed` flag): REMOVED.** Replaced by
-dynamic O(1) issue-time check against the SRE shadow: `if sre.state ==
-SQUASHING and entry.seqnum > sre.boundary → squashed`. No per-entry flag
-needed; cascading squashes handled by lowering SRE boundary via `min()`
-and fully squashing younger SREs.
-
-See [ADR 0034](file:///z:/home/cp/gem5/src/cpu/pyo3/docs/superpowers/o3_execute/adr/0034-squash-range-entry.md)
-for full design. Implementation: `iq_cl.py` (SRE state machine + shadow
-distribution), `int_iq_cl.py` / `mem_iq_cl.py` (dynamic check + sre_decrement).
 
 ### LSQ spec §3.10 — strictly-ordered load mechanism (D2)
 
