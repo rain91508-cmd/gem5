@@ -33,7 +33,7 @@ if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import (
-    CallerIfcCL, CalleeIfcCL, Component,
+    CallerIfcCL, CalleeIfcCL, Component, U,
 )
 
 from .frontend_cl import FrontendCL
@@ -235,6 +235,42 @@ class O3CoreCL(Component):
 
         # get_pc(tid) aliased from O3Control → Commit
         s.get_pc = s.control.commit.get_pc
+
+        # ------------------------------------------------------------------
+        # Scheduling constraints (root-cause fix, bisection sweep 2026-07-30)
+        #
+        # fetch::up_dispatch and lsq.dtlb_probe::up_fire_result must run AFTER
+        # the IQ functional-unit completion blocks (up_fu_complete /
+        # up_fu_early_complete). Those markers are themselves ordered after the
+        # real fu_complete / fu_early_complete writes via M()<U() constraints in
+        # the IQs.  up_dispatch / up_fire_result read IQ state that the
+        # completion blocks update within the same cycle; if they run first they
+        # observe stale IQ state and the model deadlocks. This hang is
+        # schedule-order dependent and was reproduced on perm seeds 3, 6, 7.
+        # Enforcing the IQ-completion-before-dispatch ordering removes it.
+        # ------------------------------------------------------------------
+        s.add_constraints(
+            U(s.iew.iq.int_iq.up_fu_complete)   < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.int_iq.up_fu_early_complete) < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.int_iq.up_fu_complete)   < U(s.iew.lsq.dtlb_probe.up_fire_result),
+            U(s.iew.iq.int_iq.up_fu_early_complete) < U(s.iew.lsq.dtlb_probe.up_fire_result),
+            U(s.iew.iq.mem_iq.up_fu_complete)   < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.mem_iq.up_fu_early_complete) < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.mem_iq.up_fu_complete)   < U(s.iew.lsq.dtlb_probe.up_fire_result),
+            U(s.iew.iq.mem_iq.up_fu_early_complete) < U(s.iew.lsq.dtlb_probe.up_fire_result),
+            U(s.iew.iq.float_iq.up_fu_complete) < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.float_iq.up_fu_early_complete) < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.float_iq.up_fu_complete) < U(s.iew.lsq.dtlb_probe.up_fire_result),
+            U(s.iew.iq.float_iq.up_fu_early_complete) < U(s.iew.lsq.dtlb_probe.up_fire_result),
+            U(s.iew.iq.branch_iq.up_fu_complete) < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.branch_iq.up_fu_early_complete) < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.branch_iq.up_fu_complete) < U(s.iew.lsq.dtlb_probe.up_fire_result),
+            U(s.iew.iq.branch_iq.up_fu_early_complete) < U(s.iew.lsq.dtlb_probe.up_fire_result),
+            U(s.iew.iq.vector_iq.up_fu_complete) < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.vector_iq.up_fu_early_complete) < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.vector_iq.up_fu_complete) < U(s.iew.lsq.dtlb_probe.up_fire_result),
+            U(s.iew.iq.vector_iq.up_fu_early_complete) < U(s.iew.lsq.dtlb_probe.up_fire_result),
+        )
 
     def line_trace(s):
         # ADR 0010: SB segment moved into IEW's line_trace (Scoreboard is

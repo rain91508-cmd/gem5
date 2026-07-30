@@ -293,6 +293,21 @@ if extracted.branch_taken or extracted.actual_target:
     bundle.branch_mispredict = (extracted.actual_target != pred_target)
 ```
 
+### H. Schedule-order hangs → bisect for missing constraints
+
+If a test passes or hangs **depending on the update-block schedule**
+(different `PYTHONHASHSEED`, pytest vs direct run, random seeds — see
+Trap #13), the bug is a missing `U<U` / `M<U` scheduling constraint:
+some block reads state another block updates in the same cycle, with no
+ordering enforced.
+
+Do NOT guess constraints. Follow the systematic bisection playbook in
+[SCHED_BISECT.md](SCHED_BISECT.md): sweep `PYMTL3_SCHED_PERM_SEED`
+values to find failing/passing schedules, dump host-qualified schedules,
+compute candidate constraints from the passing consensus, and bisect to
+the minimal necessary set. The scripts are checked in under
+`src/cpu/pyo3/tools/sched_bisect/`.
+
 ## Running Tests
 
 ### Single ELF test

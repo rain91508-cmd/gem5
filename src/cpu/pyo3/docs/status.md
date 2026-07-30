@@ -1,6 +1,6 @@
 # PyO3 CL Model - Project Status
 
-Last updated: 2026-07-30 (session: IQ seqnum filtering + rename/commit regression fixes + D2 guard removal + D2 setRegSquash spec alignment + SRE implementation + block test fixes + PYMTL3_DETERMINISTIC_SCHED env var + status.md cleanup)
+Last updated: 2026-07-30 (session: IQ seqnum filtering + rename/commit regression fixes + D2 guard removal + D2 setRegSquash spec alignment + SRE implementation + block test fixes + PYMTL3_DETERMINISTIC_SCHED/PYMTL3_SCHED_PERM_SEED env vars + **bisection sweep isolating + fixing the rv64ui-p-add schedule-order deadlock** + status.md cleanup)
 
 ## Current Focus
 
@@ -74,6 +74,137 @@ Six changes were applied this session:
 
 **Next:** Debug remaining store path issues: sh tohost=19 (functional
 bug), sb/sw/sd deadlock (store byte/word/double path).
+
+## Nondeterminism investigation: rv64ui-p-add (2026-07-30, data only)
+
+**Question:** why does `rv64ui-p-add` occasionally hang while normally
+passing, and does `PYMTL3_DETERMINISTIC_SCHED=1` remove the variance?
+
+**Measurement setup:** one fresh Python process per run
+(`/tmp/pyo3_run_one.py`, mirrors `run_elf` + prints an MD5 fingerprint of
+`top._sched.update_schedule` block-name order), `mem_latency=0`,
+`tlb_latency=0`.
+
+| Config | Runs | Result |
+|---|---|---|
+| det=0, SEED=0, HASHSEED=0, max_cycles=200k | 1 (first run of session) | **TIMEOUT** (no halt in 200 000 cycles, 363 s) |
+| det=0, SEED=0, HASHSEED=0, max_cycles=200k | 5 | PASS, exit=1, halt @ cycle 2015 |
+| det=0, SEED=HASHSEED ∈ {0,1,2,3,42}, max_cycles=20k | 5 | PASS, halt @ 2015 |
+| det=0, SEED=0, HASHSEED=0, max_cycles=20k | 8 + 15 + 40 | PASS, halt @ 2015 |
+| det=1, SEED=HASHSEED ∈ {0,1}, max_cycles=20k | 2 | PASS, halt @ 2015 |
+| det=1, SEED=0, HASHSEED=0, max_cycles=20k | 15 | PASS, halt @ 2015 |
+
+**Key finding — the schedule fingerprint, not the result, is what varies:**
+
+- det=0: **every one of 55 runs produced a different schedule hash**
+  (`3296e9a9…`, `1ffce83b…`, `1018d6bb…`, …), even with `PYMTL3_SEED=0`
+  *and* `PYTHONHASHSEED=0`. Block count constant (93).
+- det=1: **all 15 runs produced the identical hash `d7cc7aacc6b2`.**
+
+**Root cause of the nondeterminism (mechanism, confirmed by code read):**
+`DefaultPassGroup` uses `DynamicSchedulePass`, whose non-deterministic
+path builds `V = top._dag.final_upblks - top.get_all_update_ff()` — a
+**set of function objects**. Function objects hash by `id()`, so set
+iteration order depends on heap addresses (ASLR), which `PYTHONHASHSEED`
+(strings only) and `random.seed()` cannot control. The topological order,
+and hence `@update`/`@update_once` firing order, therefore differs in
+every process. `PYMTL3_DETERMINISTIC_SCHED=1` sorts by
+`(host_repr, func_name, src_loc)` and removes this entirely.
+
+**Status of the hang:** observed **1 time in 76 det=0 runs (~1.3 %)** and
+not reproduced since; det=1 has never hung (15 runs). The rare hang is
+therefore *schedule-order-dependent* → a missing `M<U` / `U<U` constraint
+(TRAPS.md #13), not a data-path bug. Cycle count is identical (2015) in
+every passing run regardless of schedule, so the sensitive window is
+narrow.
+
+**Blocker for root-causing (RESOLVED):** a failing schedule cannot be
+replayed with det=0 (ASLR) and det=1 gives only one fixed order. Fixed by
+adding **`PYMTL3_SCHED_PERM_SEED=N`** to `DynamicSchedulePass`: when set it
+forces the deterministic branch and applies a seeded tie-break in the
+topological sort (Kahn ready-set pick + SCC-internal BFS pick) using
+`random.Random(seed)`, so every seed yields a *different but reproducible*
+valid schedule. SCC-wrapped blocks are also named with their member order
+(`SCC{id}__a,b,c`) so dumps are diffable. (The deterministic base order is
+unchanged when the seed is unset, so det=1 behaviour is preserved.)
+
+**Reproducing the hang (10-seed sweep, 2026-07-30):** with
+`PYMTL3_SCHED_PERM_SEED=0..9`, `max_cycles=20000`:
+**seeds 3, 6, 7 → TIMEOUT (hang); seeds 0,1,2,4,5,8,9 → PASS** (halt
+1978–2015 cycles, schedule-dependent). So the hang is now 100% reproducible
+per seed and can be compared.
+
+**Comparison method:** for each run, dump `top._sched.update_schedule`
+block names (incl. SCC member order) via `DUMP_SCHED=<file>`, then diff a
+failing schedule against a passing one. Scripts developed:
+- `analyze_order.py` — pairs consistently inverted between all fails and all passes.
+- `analyze_boundary.py` — blocks on opposite sides of a reference block (`up_tick`).
+- `analyze_div.py` — majority-divergent functional pairs.
+
+**Finding — the flip is around `up_tick` / FU-completion / `up_ftq_sm`, but it
+is NOT a single missing `U<U` constraint:**
+- The naive pairwise inversion is `up_tick` vs **`up_fu_early_complete`**
+  (and `up_ftq_sm` vs `up_fu_early_complete`). But `up_fu_early_complete` is a
+  **no-op `@update_once`** placeholder (both int/mem IQ versions are `pass`),
+  so it is a *red herring*.
+- Forcing `U(up_fu_early_complete) < U(up_tick)` (the obvious fix) did **NOT**
+  resolve the hang for seeds 3/6/7 — confirming the no-op position is
+  irrelevant.
+- A strict pairwise scan over **all functional blocks** finds **zero** pairs
+  that are consistently inverted across all 3 fails vs all 7 passes. So the
+  three failing seeds do **not** share one cleanly-flipped ordering → the
+  cause is a *combination* of orderings, an intra-SCC internal-order
+  sensitivity, or several distinct order-sensitivity bugs, not one missing
+  constraint.
+
+**Next step — bisection sweep (DONE 2026-07-30):** systematic bisection
+isolated the exact responsible ordering(s).
+
+Method: dump **host-qualified** schedules (`host._dsl.full_name::blk.__name__`)
+for seeds 0–9 (scripts: `/tmp/dump_sched_hq.py`, `/tmp/compute_candidates.py`,
+`/tmp/bisect_run.py` — the last subclasses the testbench and injects `U<U`
+constraints inside `construct`). Compute candidate pairs = (A,B) where seed F
+has B before A but **all 7 passing seeds** agree A before B. Add them all, then
+greedily remove unnecessary ones to reach a minimal necessary set.
+
+**Result — the hang is a TOP-LEVEL schedule-ordering bug, fully explained and fixed:**
+
+1. Adding **all 85** seed-3-reversed passing-consensus constraints makes seed 3
+   **PASS** (1980 cycles) — so it is NOT an intra-SCC internal-order issue.
+2. **Minimal necessary set for seed 3 = 2 constraints**, both involving the IQ
+   `up_fu_early_complete` marker:
+   - `mem_iq::up_fu_early_complete < frontend.fetch::up_dispatch`
+   - `float_iq::up_fu_early_complete < iew.lsq.dtlb_probe::up_fire_result`
+3. **Minimal necessary set for seed 7 = 1 constraint:**
+   - `mem_iq::up_fu_complete < frontend.fetch::up_dispatch`
+4. Seed 3 **and 6** are fixed by the 2 seed-3 constraints; seed 7 needs the
+   `mem_iq::up_fu_complete` ordering (a different IQ marker flipped).
+
+**Root cause:** `frontend.fetch::up_dispatch` (and
+`iew.lsq.dtlb_probe::up_fire_result`) read IQ state that the IQ functional-unit
+completion blocks (`up_fu_complete` / `up_fu_early_complete`) update **within
+the same cycle**. Those markers are themselves ordered after the real
+`fu_complete` / `fu_early_complete` writes via the existing `M()<U()`
+constraints in the IQs. When dispatch / dtlb-fire run *before* the IQ
+completion blocks, they observe stale IQ state → model deadlocks. The original
+"no-op `up_fu_early_complete` red herring" was misleading: the marker's *position
+relative to dispatch* is what matters, because the real `fu_complete` write sits
+behind it via `M(fu_complete) < U(up_fu_early_complete)`.
+
+**Fix applied (`o3_core_cl.py` `construct`):** enforce, for **all 5 IQs**
+(int/mem/float/branch/vector), both completion markers before
+`frontend.fetch::up_dispatch` AND before `iew.lsq.dtlb_probe::up_fire_result`
+(20 `U<U` constraints). This is the standard PyMTL3 CL pattern for same-cycle
+dataflow-order dependencies.
+
+**Verification:** all 10 perm seeds (0–9) now **PASS** `rv64ui-p-add`
+(`max_cycles=20000`) with the production fix; seeds 3/6/7 previously TIMEOUT'd.
+Default (no perm seed, SEED=42) run also PASSes (`run_elf` exit=1, 2015 cycles).
+No cycle/over-constraint errors. Lint clean.
+
+(Note: `/tmp/minimal_3.txt` was overwritten by the seed-7 bisection — the
+seed-3 minimal set is the 2 constraints listed in point 2 above; the seed-7
+minimal set is the 1 constraint in point 3.)
 
 ## Test Status
 

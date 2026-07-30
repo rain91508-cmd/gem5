@@ -172,6 +172,9 @@ The full step-by-step debugging playbook is in
   (Section E).
 - You need to walk a value propagation chain (Section F) or guard
   branch-only logic (Section G).
+- A test's result depends on the schedule (hash seed / run method /
+  random) — Section H points to [SCHED_BISECT.md](SCHED_BISECT.md), the
+  bisection playbook for finding missing scheduling constraints.
 
 Main agents dispatching sub-agents should include a link to the
 relevant WORKFLOW.md section in the sub-agent prompt so each worker
