@@ -226,7 +226,7 @@ The LQCoreCL is a sub-block of the LSQ responsible for load queue management, me
 ### 3.3 `violation_check(store_pa, store_size, lq_head, store_seq, store_pc)` — Violation Detection
 
 1. Scan LQ from `lq_head` to tail (younger loads)
-2. Skip entries with `eff_addr_valid=False`, `completed=True`, `strictly_ordered=True`
+2. Skip entries with `eff_addr_valid=False`, `strictly_ordered=True`, or `completed=False`. Only **completed** loads need violation checking — they may have read stale data from D-Cache before this older store's PA was known. Non-completed loads haven't read data yet; they will forward from the store (whose PA is now known) via `forward_query` or stall until store data arrives.
 3. Compare PA ranges for overlap
 4. On match: set `state_violation_valid=True`, store `{store_seq, store_pc, load_seq, load_pc}`, send `violation_signal`
 5. Oldest matching load wins

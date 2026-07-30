@@ -855,11 +855,32 @@ class RenameCL(Component):
                     elif is_phase3:
                         # Phase 3: FIP push + scoreboard set (ADR 0005
                         # §3.8 Phase 3, §1.8, §1.5).
+                        # FIP push happens for ALL Phase 3 dests (renameable
+                        # + misc) — the FreeList reclaims the squashed
+                        # instruction's newPhysReg.
                         cmt_fip_req.cmt_fip_write_valid[i] = True
                         cmt_fip_req.cmt_fip_write_phys_reg[i] = new_phys
-                        sb_set_req.sq_sb_set_valid[i] = True
-                        sb_set_req.sq_sb_set_phys_reg[i] = new_phys
                         has_fip_write = True
+                        if new_phys.flat_index == 180 and os.environ.get("SB_TRACE_P180"):
+                            print(f"[FIP_PUSH] P180 pushed to FIP entry_seqnum={entry_seqnum} arch_reg={arch_reg} squash_sq={squash_seqnum} ckpt_sq={ckpt_seqnum}", flush=True)
+                        if os.environ.get("BGE_DEBUG") and new_phys.flat_index in (208, 209, 206, 63, 80):
+                            print(f"[FIP_PUSH] P{new_phys.flat_index} pushed to FIP entry_seqnum={entry_seqnum} arch_reg={arch_reg} squash_sq={squash_seqnum} ckpt_sq={ckpt_seqnum}", flush=True)
+                        # Spec §1.1: setRegSquash ONLY for misc (non-renameable)
+                        # regs. For renameable regs, sb_unset at reallocation
+                        # handles readiness (spec: "setRegSquash is redundant
+                        # for them — FreeList handles readiness").
+                        #
+                        # WORKAROUND REMOVED 2026-07-29: previously called
+                        # sb_set for ALL Phase 3 dests as a workaround that
+                        # masked a deeper bug. Spec-compliant misc-only filter
+                        # causes rv64ui-p-and deadlock — root cause under
+                        # investigation (see status.md D2). The spec is
+                        # correct in principle; the deadlock indicates a bug
+                        # elsewhere (rename map restore, FreeList recycling
+                        # timing, or scoreboard same-cycle bypass).
+                        if arch_reg.reg_class == REG_CLASS_MISC:
+                            sb_set_req.sq_sb_set_valid[i] = True
+                            sb_set_req.sq_sb_set_phys_reg[i] = new_phys
 
             # Call rename_map.set_req (Phase 2: setEntry for survivors)
             s.call_rename_map_set(set_req, tid)
@@ -1361,6 +1382,8 @@ class RenameCL(Component):
                     s._next_bc_rename_block[tid] = True
                     if status in (RenameStatus.Running, RenameStatus.Idle):
                         s._next_rename_status[tid] = RenameStatus.Blocked
+                    if os.environ.get("BGE_DEBUG") and status == RenameStatus.Unblocking and tid == 0:
+                        print(f"[REN_UB_STALL] M0 rename_to_iew not rdy", flush=True)
                     continue
 
                 # M1: rmap_bypass_stall pre-loop check (Spec §3.2, §1.3).
@@ -1375,6 +1398,8 @@ class RenameCL(Component):
                     s._next_bc_rename_block[tid] = True
                     if status in (RenameStatus.Running, RenameStatus.Idle):
                         s._next_rename_status[tid] = RenameStatus.Blocked
+                    if os.environ.get("BGE_DEBUG") and status == RenameStatus.Unblocking and tid == 0:
+                        print(f"[REN_UB_STALL] M1 rename_map_bundle not rdy", flush=True)
                     continue
 
                 # ADR 0005: Checkpoint save pending stall (Spec §3.9).
@@ -1392,6 +1417,8 @@ class RenameCL(Component):
                 if queue_count == 0:
                     if status == RenameStatus.Running:
                         s._next_rename_status[tid] = RenameStatus.Idle
+                    if os.environ.get("BGE_DEBUG") and status == RenameStatus.Unblocking and tid == 0:
+                        print(f"[REN_UB_STALL] queue_count=0 source={source} insts={_insts_count(tid)} skid={_skid_count(tid)}", flush=True)
                     continue
 
                 # ROB / IQ capacity check (Spec Section 3.2)
@@ -1400,6 +1427,8 @@ class RenameCL(Component):
                     s._next_bc_rename_block[tid] = True
                     if status in (RenameStatus.Running, RenameStatus.Idle):
                         s._next_rename_status[tid] = RenameStatus.Blocked
+                    if os.environ.get("BGE_DEBUG") and status == RenameStatus.Unblocking and tid == 0:
+                        print(f"[REN_UB_STALL] min_free<=0 free_rob={free_rob[tid]} free_iq={free_iq[tid]} source={source}", flush=True)
                     continue
 
                 # Collect instructions to rename (Spec Section 3.2)
@@ -1769,6 +1798,19 @@ class RenameCL(Component):
                             ri_inst.ri_inst_phys_dest_reg[d_idx] = (
                                 rename_resp.rename_new_phys_reg[slot]
                             )
+                            if os.environ.get("BGE_DEBUG"):
+                                _np = rename_resp.rename_new_phys_reg[slot]
+                                _pp = rename_resp.rename_prev_phys_reg[slot]
+                                if _np.flat_index in (208, 209):
+                                    print(
+                                        f"[RENAME_DEST] seq={ri_inst.ri_inst_seqnum} "
+                                        f"pc=0x{ri_inst.ri_inst_pc:x} "
+                                        f"arch={ri_inst.ri_inst_flat_dest_reg[d_idx]} "
+                                        f"new=P{_np.flat_index} "
+                                        f"prev=P{_pp.flat_index} "
+                                        f"tid={tid}",
+                                        flush=True,
+                                    )
 
                 # --------------------------------------------------
                 # Pre-check: rename_to_iew rdy (must succeed before

@@ -536,6 +536,8 @@ class FUPoolCL(Component):
                         s.pending_fast_path_completes.append(
                             (req.wbinfo.cluster_id, req.wbinfo.iq_local_id)
                         )
+                        if os.environ.get("BGE_DEBUG"):
+                            print("[FU_FP_COMPLETE] cluster=", req.wbinfo.cluster_id, "iq_local=", req.wbinfo.iq_local_id, "seq=", req.seqnum, flush=True)
                     return
 
                 # Normal path: call inst.compute(operands) + extract_results
@@ -561,12 +563,17 @@ class FUPoolCL(Component):
                         _pt = getattr(req.inst, "pred_target", 0)
                         _bt = extracted.branch_taken if extracted else None
                         _at = extracted.actual_target if extracted else None
+                        _od = req.operoperands_data if hasattr(req, "operoperands_data") else req.operands_data
+                        _s0 = _od[0] if len(_od) > 0 else 0
+                        _s1 = _od[1] if len(_od) > 1 else 0
                         print(
                             f"[BR_DBG] seq={req.seqnum} pc=0x{_pc_val:x} "
                             f"npc_attr={_npc_val} "
                             f"bt={_bt} at=0x{_at if _at else 0:x} "
                             f"pred=0x{_pt:x} "
-                            f"squash={req.squashed}",
+                            f"squash={req.squashed} "
+                            f"src0=0x{_s0 & 0xFFFFFFFFFFFFFFFF:x} "
+                            f"src1=0x{_s1 & 0xFFFFFFFFFFFFFFFF:x}",
                             flush=True,
                         )
 

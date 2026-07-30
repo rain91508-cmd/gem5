@@ -1095,9 +1095,20 @@ class LSQParentCL(Component):
             # in the CalleeIfcCL method; here we forward it + dispatch fields
             # to the sub-block.  sq_head (sqIt) = youngest store at load
             # dispatch = tid * cfg_sq_per_thread + state_sq_alloc[tid].
+            #
+            # Same-cycle store fix: if a store is being inserted in the same
+            # cycle for the same thread, state_sq_alloc hasn't been incremented
+            # yet (it's committed in up_clear @update_ff).  The load's sq_head
+            # must include this store so forward_query can find it.  Without
+            # this adjustment, the load would miss the store in the SQ CAM scan,
+            # go to D-Cache, and read stale data.
             if s.pending_insert_load and not s.pending_insert_load_processed:
                 tid = s.pending_insert_load_tid
                 sq_head = tid * s.cfg_sq_per_thread + s.state_sq_alloc[tid]
+                if (s.pending_insert_store
+                        and s.pending_insert_store_tid == tid
+                        and not s.pending_insert_store_processed):
+                    sq_head += 1
                 s.parent_lq_insert(
                     s.pending_insert_load_lq_idx,
                     s.pending_insert_load_seqnum,
@@ -2058,12 +2069,45 @@ class LSQParentCL(Component):
                         all_drained = False
                 s.state_drain_done = all_drained
                 # Aggregate has_stores_to_wb: True if any thread has stores
+                # pending D-cache writeback (committed stores with canWB=True).
+                # Spec: LSQ_Block_Spec.md §1.4 — has_stores_to_wb[tid] =
+                # state_storesToWB[tid] > 0.
+                #
+                # BUGFIX: previously used state_store_count (all valid SQ
+                # entries, including uncommitted/unexecuted younger stores),
+                # which deadlocked non-speculative CSR instructions at the ROB
+                # head — younger stores in the SQ blocked the CSR's
+                # nonSpecInstReady release, but the CSR had to commit before
+                # those stores could execute (cycle). Use state_storesToWB
+                # (committed stores pending writeback) per the spec.
                 any_stores = False
                 for tid_idx in range(s.cfg_max_threads):
-                    if s.sq_store.state_store_count[tid_idx] > 0:
+                    if s.sq_store.state_storesToWB[tid_idx] > 0:
                         any_stores = True
                         break
                 s.state_has_stores_to_wb = any_stores
+                if os.environ.get("SB_DBG") and any_stores:
+                    _sq = s.sq_store
+                    for _ti in range(s.cfg_max_threads):
+                        if _sq.state_store_count[_ti] == 0:
+                            continue
+                        _base = _ti * _sq.cfg_sq_per_thread
+                        print(
+                            f"[SB_DBG-SQ] tid={_ti} "
+                            f"count={_sq.state_store_count[_ti]} "
+                            f"head={_sq.state_store_head[_ti]} tail={_sq.state_store_tail[_ti]} "
+                            f"WBIt={_sq.state_storeWBIt[_ti]}",
+                            flush=True,
+                        )
+                        for _oi in range(_sq.cfg_sq_per_thread):
+                            _e = _sq.state_sq[_base + _oi]
+                            if _e["valid"]:
+                                print(
+                                    f"  idx={_oi} seq={_e['seqnum']} canWB={_e['canWB']} "
+                                    f"fsm={_e.get('fsm','?')} data_valid={_e.get('data_valid',False)} "
+                                    f"addr=0x{_e.get('phys_addr',0):x}",
+                                    flush=True,
+                                )
 
         s.up_clear = up_clear
 

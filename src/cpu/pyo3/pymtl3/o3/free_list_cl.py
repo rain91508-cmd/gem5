@@ -34,6 +34,8 @@ State Invariants:
 
 import os
 import sys
+if os.environ.get("SB_TRACE_P180"):
+    print(f"[FL_LOAD] free_list_cl.py loaded from {__file__}", flush=True)
 
 # ---------------------------------------------------------------------------
 # Path setup: pymtl3
@@ -249,6 +251,7 @@ class FreeListCL(Component):
         s._pending_alloc_class = [0] * s._cfg_alloc_width
         s._pending_free_valid = [False] * s._cfg_alloc_width
         s._pending_free_reg = _make_pending_free_reg()
+        s._fl_trace_cnt = 0
 
         # ------------------------------------------------------------------
         # Pre-allocated response object (reused across alloc_req calls,
@@ -288,6 +291,8 @@ class FreeListCL(Component):
 
             rdy(): always True (can always accept allocation requests).
             """
+            if os.environ.get("SB_TRACE_P180"):
+                print(f"[FL_ALLOC_ENTER] alloc_req called", flush=True)
             resp = s._pre_alloc_resp
 
             # Reset response fields for this call
@@ -312,6 +317,18 @@ class FreeListCL(Component):
                         resp.fl_alloc_resp_phys_reg[i] = (
                             s._state_free_list[c][virtual_head[c]]
                         )
+                        _alloc_pidx = s._state_free_list[c][virtual_head[c]].flat_index
+                        if os.environ.get("SB_TRACE_P180") and (_alloc_pidx == 180 or s._fl_trace_cnt < 3):
+                            s._fl_trace_cnt += 1
+                            print(f"[FL_ALLOC] P{_alloc_pidx} allocated class={c} head={virtual_head[c]} count={available[c]}", flush=True)
+                        if _alloc_pidx == 180 and os.environ.get("SB_TRACE_P180"):
+                            import traceback as _tb
+                            print(f"[FL_ALLOC] P180 allocated class={c} head={virtual_head[c]} count={available[c]}", flush=True)
+                            _tb.print_stack()
+                        if os.environ.get("BGE_DEBUG") and _alloc_pidx in (208, 206, 63, 80):
+                            import traceback as _tb
+                            print(f"[FL_ALLOC] P{_alloc_pidx} allocated class={c} head={virtual_head[c]} count={available[c]}", flush=True)
+                            _tb.print_stack()
                         virtual_head[c] = (virtual_head[c] + 1) % depth
                         available[c] -= 1
                         # Buffer pending alloc for @update_ff to apply
@@ -362,6 +379,14 @@ class FreeListCL(Component):
             for i in range(s._cfg_alloc_width):
                 if req.cmt_fl_free_req_valid[i]:
                     phys_reg = req.cmt_fl_free_phys_reg[i]
+                    if phys_reg.flat_index == 180 and os.environ.get("SB_TRACE_P180"):
+                        print(f"[FL_FREE] P180 freed class={phys_reg.reg_class}", flush=True)
+                        import traceback as _tb
+                        _tb.print_stack()
+                    if os.environ.get("BGE_DEBUG") and phys_reg.flat_index in (208, 206, 63, 80):
+                        import traceback as _tb
+                        print(f"[FL_FREE] P{phys_reg.flat_index} freed class={phys_reg.reg_class}", flush=True)
+                        _tb.print_stack()
                     s._pending_free_valid[i] = True
                     s._pending_free_reg[i] = phys_reg
 

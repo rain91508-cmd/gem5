@@ -63,12 +63,16 @@ def make_int_iq(**kwargs):
     # ADR 0033: mock broadcast_wakeup CallerIfcCL (fires to IQ parent).
     # Capture calls for verification; use a list to collect wakeup masks.
     if hasattr(dut, "broadcast_wakeup"):
-        dut.broadcast_wakeup.method = lambda mask: None
+        dut.broadcast_wakeup.method = lambda *args: None
         dut.broadcast_wakeup.rdy.method = lambda: True
     # ADR 0033 §12: mock broadcast_nack CallerIfcCL (fires to IQ parent).
     if hasattr(dut, "broadcast_nack"):
-        dut.broadcast_nack.method = lambda mask: None
+        dut.broadcast_nack.method = lambda *args: None
         dut.broadcast_nack.rdy.method = lambda: True
+    # ADR 0034: mock sre_decrement CallerIfcCL (fires to IQ parent).
+    if hasattr(dut, "sre_decrement"):
+        dut.sre_decrement.method = lambda *args: None
+        dut.sre_decrement.rdy.method = lambda: True
     return dut
 
 
@@ -90,12 +94,16 @@ def make_mem_iq(**kwargs):
     dut.iq_issue.rdy.method = lambda: True
     # ADR 0033: mock broadcast_wakeup CallerIfcCL (fires to IQ parent).
     if hasattr(dut, "broadcast_wakeup"):
-        dut.broadcast_wakeup.method = lambda mask: None
+        dut.broadcast_wakeup.method = lambda *args: None
         dut.broadcast_wakeup.rdy.method = lambda: True
     # ADR 0033 §12: mock broadcast_nack CallerIfcCL (fires to IQ parent).
     if hasattr(dut, "broadcast_nack"):
-        dut.broadcast_nack.method = lambda mask: None
+        dut.broadcast_nack.method = lambda *args: None
         dut.broadcast_nack.rdy.method = lambda: True
+    # ADR 0034: mock sre_decrement CallerIfcCL (fires to IQ parent).
+    if hasattr(dut, "sre_decrement"):
+        dut.sre_decrement.method = lambda *args: None
+        dut.sre_decrement.rdy.method = lambda: True
     return dut
 
 

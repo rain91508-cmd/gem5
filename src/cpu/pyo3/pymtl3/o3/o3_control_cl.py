@@ -491,6 +491,15 @@ class O3ControlCL(Component):
                         rob_squash_walk_start_seqnum=0,
                     )
                 else:
+                    if os.environ.get("BGE_DEBUG") and tid == 0:
+                        _rstat = s.rename.get_status(tid)
+                        _rdone = s.rename.get_replay_walk_done(tid)
+                        _fdone = s.rename.get_free_walk_done(tid)
+                        print(f"[WALK_SKIP] tid={tid} squash={squash} "
+                              f"rob_squashing={rob_squashing} "
+                              f"rename_status={_rstat} "
+                              f"replay_done={_rdone} free_done={_fdone}",
+                              flush=True)
                     continue
 
                 # Call ROB squash walk (via CallerIfcCL //= rob.rob_squash_walk)

@@ -259,6 +259,9 @@ class ScoreboardCL(Component):
         # -------------------------------------------------------------------
         s.pending_sb_reset = False  # Layer 1 pending buffer
 
+        # TEMP DEBUG: trace counter for SB_TRACE (increments each @update_ff)
+        s._sb_trace_cyc = 0
+
         def _sb_reset_method():
             s.pending_sb_reset = True
 
@@ -438,6 +441,7 @@ class ScoreboardCL(Component):
         # Iterates sb_unset_valid[] + sb_unset_phys_reg[] and writes to
         # pending_unset[i * MaxDestRegs + d]. Short-circuits serializing regs.
         def _unset_req_method(req):
+            _sb_trace_idx = int(os.environ.get("SB_TRACE", "-1"))
             for i in range(cfg_max_rename_width):
                 for d in range(cfg_max_dest_regs):
                     slot = i * cfg_max_dest_regs + d
@@ -449,6 +453,9 @@ class ScoreboardCL(Component):
                         buf = s.pending_unset[slot]
                         buf.valid = True
                         buf.phys_reg = phys
+                        if idx == _sb_trace_idx:
+                            import sys as _sys
+                            print(f"[SB_TRACE cyc={s._sb_trace_cyc}] unsetReg(P{idx}) slot={slot} cur_state={s.state_reg_scoreboard[idx]} cur_pid={s.state_producer_id[idx]}", file=_sys.stderr)
 
         def _unset_req_rdy():
             # Bundle port always ready — pending_unset capacity matches bundle
@@ -464,6 +471,7 @@ class ScoreboardCL(Component):
         # Iterates sq_sb_set_valid[] + sq_sb_set_phys_reg[] and writes to
         # pending_sq_set[s * MaxDestRegs + d]. Short-circuits serializing regs.
         def _set_req_method(req):
+            _sb_trace_idx = int(os.environ.get("SB_TRACE", "-1"))
             for sq in range(cfg_squash_width):
                 for d in range(cfg_max_dest_regs):
                     slot = sq * cfg_max_dest_regs + d
@@ -475,6 +483,9 @@ class ScoreboardCL(Component):
                         buf = s.pending_sq_set[slot]
                         buf.valid = True
                         buf.phys_reg = phys
+                        if idx == _sb_trace_idx:
+                            import sys as _sys
+                            print(f"[SB_TRACE cyc={s._sb_trace_cyc}] setRegSquash(P{idx}) slot={slot} cur_state={s.state_reg_scoreboard[idx]} cur_pid={s.state_producer_id[idx]}", file=_sys.stderr)
 
         def _set_req_rdy():
             return True
@@ -489,6 +500,7 @@ class ScoreboardCL(Component):
         # logic as getReg_<i>_<s>: (state | sq_bypass) & ~unset_bypass.
         def _query_req_method(req):
             # cl_check: allow R32
+            _sb_trace_idx = int(os.environ.get("SB_TRACE", "-1"))
             resp = RenameScoreboardQueryResp()
             for i in range(cfg_max_rename_width):
                 for src in range(cfg_max_src_regs):
@@ -522,6 +534,9 @@ class ScoreboardCL(Component):
                             break
                     ready = (s.state_reg_scoreboard[idx] | sq_bypass) & ~unset_bypass
                     resp.sb_query_ready[slot] = bool(ready)
+                    if idx == _sb_trace_idx:
+                        import sys as _sys
+                        print(f"[SB_TRACE cyc={s._sb_trace_cyc}] query(P{idx}) slot={slot} -> ready={bool(ready)} state={s.state_reg_scoreboard[idx]} sq_bp={sq_bypass} un_bp={unset_bypass} pid={s.state_producer_id[idx]}", file=_sys.stderr)
             return resp
 
         def _query_req_rdy():
@@ -542,6 +557,7 @@ class ScoreboardCL(Component):
         # Internally store a PhysRegId so downstream consumers (Tier 3
         # wb_hit check) can uniformly access .flat_index.
         def _wb_set_req_method(phys_reg):
+            _sb_trace_idx = int(os.environ.get("SB_TRACE", "-1"))
             if isinstance(phys_reg, int):
                 flat = phys_reg
                 # cl_check: allow R32
@@ -556,6 +572,9 @@ class ScoreboardCL(Component):
                     buf = s.pending_wb_set[j]
                     buf.valid = True
                     buf.phys_reg = phys_reg
+                    if idx == _sb_trace_idx:
+                        import sys as _sys
+                        print(f"[SB_TRACE cyc={s._sb_trace_cyc}] setReg(wb)(P{idx}) slot={j} cur_state={s.state_reg_scoreboard[idx]} cur_pid={s.state_producer_id[idx]}", file=_sys.stderr)
                     return
             # No free slot — overflow. This shouldn't happen if WritebackWidth
             # * MaxDestRegs >= max concurrent writebacks per cycle.
@@ -731,6 +750,72 @@ class ScoreboardCL(Component):
         )
 
         # -------------------------------------------------------------------
+        # MISSING CONSTRAINT FIX: M(unsetReg_*) < M(get_producer)
+        # M(setRegSquash_*) < M(get_producer)
+        #
+        # get_producer reads pending_unset (unset_bypass) and pending_sq_set
+        # (sq_bypass) — the SAME pending lists that getReg reads.  Without
+        # these constraints, the scheduler can run get_producer BEFORE
+        # unsetReg/setRegSquash, causing get_producer to miss the pending
+        # entry and return stale state_reg_scoreboard (ready=True).
+        #
+        # Symptom (rv64ui-p-sb test 13): branch (bne a4,t2) dispatches
+        # without a dependency on lb (load a4) because get_producer returns
+        # ready=True for the load's freshly-allocated dest P214 (stale
+        # ready bit from a previous instruction that used P214).  The
+        # branch issues with the old PRF value (0x6) instead of waiting
+        # for the load to write the correct value (0xffffffffffffffcd).
+        # -------------------------------------------------------------------
+        producer_constraints = []
+        for i in range(cfg_max_rename_width):
+            for d in range(cfg_max_dest_regs):
+                unset_port = getattr(s, f"unsetReg_{i}_{d}")
+                producer_constraints.append(
+                    M(unset_port) < M(s.get_producer)
+                )
+                producer_constraints.append(
+                    M(unset_port.rdy) < M(s.get_producer)
+                )
+        for sq in range(cfg_squash_width):
+            for d in range(cfg_max_dest_regs):
+                sq_port = getattr(s, f"setRegSquash_{sq}_{d}")
+                producer_constraints.append(
+                    M(sq_port) < M(s.get_producer)
+                )
+                producer_constraints.append(
+                    M(sq_port.rdy) < M(s.get_producer)
+                )
+        if producer_constraints:
+            s.add_constraints(*producer_constraints)
+
+        # -------------------------------------------------------------------
+        # BUNDLE PORT constraints: M(unset_req) < M(get_producer)
+        #                         M(set_req) < M(get_producer)
+        #
+        # The per-slot constraints above are INEFFECTIVE because Rename uses
+        # the BUNDLE ports (unset_req, set_req), not the per-slot ports
+        # (unsetReg_*, setRegSquash_*).  Without these bundle constraints,
+        # the scheduler can run get_producer BEFORE unset_req/set_req,
+        # causing get_producer to miss the pending_unset/pending_sq_set
+        # entries and return stale state_reg_scoreboard (ready=True).
+        #
+        # Symptom (rv64ui-p-sb): store (sb sp,7(ra)) dispatches without a
+        # dependency on its address producer (addi ra,ra,-6) because
+        # get_producer returns ready=True for the freshly-allocated dest
+        # P18 (stale ready bit from a previous instruction).  The store
+        # executes with a stale ra value, computes a wrong address, and
+        # writes to the wrong LSQ slot.  The subsequent load (lb t0,0(tp))
+        # reads from the correct address but finds no matching store,
+        # reading stale memory (0) instead of the stored value (0x98).
+        # -------------------------------------------------------------------
+        s.add_constraints(
+            M(s.unset_req) < M(s.get_producer),
+            M(s.unset_req.rdy) < M(s.get_producer),
+            M(s.set_req) < M(s.get_producer),
+            M(s.set_req.rdy) < M(s.get_producer),
+        )
+
+        # -------------------------------------------------------------------
         # Layer 5: @update_ff up_commit (Spec §3.5, §3.6, §4.5)
         # Reset (s.reset OR pending_sb_reset): state all-1, clear all pending.
         # Normal: priority commit per entry (squash > unset > wb), clear pending.
@@ -784,11 +869,20 @@ class ScoreboardCL(Component):
                 # (tier 1 and tier 3) override setProducer in the same cycle
                 # (WriteBack wins — producer has completed, producer_id is stale).
                 # Tier 2 (unset) preserves producer_id per ADR 0033 §2.
+                _sb_trace_idx = int(os.environ.get("SB_TRACE", "-1"))
+                _sb_trace_prev_state = -1
+                _sb_trace_prev_pid = -1
+                if _sb_trace_idx >= 0:
+                    _sb_trace_prev_state = s.state_reg_scoreboard[_sb_trace_idx]
+                    _sb_trace_prev_pid = s.state_producer_id[_sb_trace_idx]
                 for j in range(s.cfg_pending_set_producer_size):
                     if s.pending_set_producer[j].valid:
                         idx = s.pending_set_producer[j].flat_index
                         s.state_producer_id[idx] = \
                             s.pending_set_producer[j].producer_global_id
+                        if idx == _sb_trace_idx:
+                            import sys as _sys
+                            print(f"[SB_TRACE cyc={s._sb_trace_cyc}] setProducer(P{idx}) -> pid={s.pending_set_producer[j].producer_global_id} (was pid={_sb_trace_prev_pid})", file=_sys.stderr)
                 for e in range(s.cfg_num_phys_regs):
                     # Spec §2.3: serializing registers never updated
                     if s.cfg_is_always_ready[e]:
@@ -806,6 +900,9 @@ class ScoreboardCL(Component):
                         s.state_reg_scoreboard[e] = 1
                         # ADR 0033 §2, §8: squash restore clears producer_id.
                         s.state_producer_id[e] = 0
+                        if e == _sb_trace_idx:
+                            import sys as _sys
+                            print(f"[SB_TRACE cyc={s._sb_trace_cyc}] COMMIT P{e}: TIER1 squash-set state={_sb_trace_prev_state}->1 (was pid={_sb_trace_prev_pid}, now 0)", file=_sys.stderr)
                         continue
                     # Tier 2: unset (state=0, preserve producer_id per ADR 0033 §2)
                     unset_hit = 0
@@ -819,6 +916,9 @@ class ScoreboardCL(Component):
                     if unset_hit:
                         s.state_reg_scoreboard[e] = 0
                         # ADR 0033 §2: unset does NOT clear producer_id.
+                        if e == _sb_trace_idx:
+                            import sys as _sys
+                            print(f"[SB_TRACE cyc={s._sb_trace_cyc}] COMMIT P{e}: TIER2 unset state={_sb_trace_prev_state}->0 (pid preserved={s.state_producer_id[e]})", file=_sys.stderr)
                         continue
                     # Tier 3: wb-set (state=1, clear producer_id)
                     wb_hit = 0
@@ -833,6 +933,9 @@ class ScoreboardCL(Component):
                         s.state_reg_scoreboard[e] = 1
                         # ADR 0033 §2: WriteBack clears producer_id.
                         s.state_producer_id[e] = 0
+                        if e == _sb_trace_idx:
+                            import sys as _sys
+                            print(f"[SB_TRACE cyc={s._sb_trace_cyc}] COMMIT P{e}: TIER3 wb-set state={_sb_trace_prev_state}->1 (was pid={_sb_trace_prev_pid}, now 0)", file=_sys.stderr)
                         # else: retain current value (no assignment)
                 # Clear all consumed pending_* slots (Layer 5 clears)
                 for j in range(s.cfg_pending_unset_size):
@@ -843,6 +946,8 @@ class ScoreboardCL(Component):
                     s.pending_sq_set[j].valid = False
                 for j in range(s.cfg_pending_set_producer_size):
                     s.pending_set_producer[j].valid = False
+            # TEMP DEBUG: increment trace counter (all branches)
+            s._sb_trace_cyc += 1
 
         s.up_commit = up_commit
 

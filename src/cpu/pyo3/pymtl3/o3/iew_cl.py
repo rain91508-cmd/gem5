@@ -680,6 +680,12 @@ class IEWCL(Component):
                 load_seq = s.lsq.lq_core.pending_violation_commit_load_seq
                 load_pc = s.lsq.lq_core.pending_violation_commit_load_pc
                 s.pending_mem_violation = (tid, load_seq, load_pc)
+                if os.environ.get("BGE_DEBUG"):
+                    print(
+                        f"[IEW_VIOLATION] buffered tid={tid} load_seq={load_seq} "
+                        f"load_pc=0x{load_pc:x}",
+                        flush=True,
+                    )
 
         s.up_violation = up_violation
 
@@ -699,11 +705,13 @@ class IEWCL(Component):
         @update_once
         def up_mispredict():
             # Priority 1: memory-ordering violation (Spec §2.5).
-            # The violating load itself is re-executed by LSQ (ADR 0020:
-            # LSQ-owns-re-execution), so ic_include_squash_inst=False
-            # (keep load, squash younger instructions that consumed its
-            # stale result). ic_next_pc=load_pc redirects fetch to re-fetch
-            # from the load onwards (younger instructions are squashed).
+            # Squash the violating load AND younger instructions, then
+            # re-fetch from load_pc. The load is re-fetched clean and
+            # re-executed: by now the older store's PA is known, so
+            # forward_query will forward the store's data to the load.
+            # (ADR 0020 "LSQ-owns-re-execution" was never implemented —
+            # reschedule_to_iq is dead code. Standard squash+refetch is
+            # used instead.)
             # ic_mispredict_inst stays empty (not a branch mispredict).
             if s.pending_mem_violation is not None:
                 tid, load_seq, load_pc = s.pending_mem_violation
@@ -711,9 +719,15 @@ class IEWCL(Component):
                 req.ic_squash[tid] = True
                 req.ic_squash_seqnum[tid] = load_seq
                 req.ic_next_pc[tid] = load_pc
-                req.ic_include_squash_inst[tid] = False
+                req.ic_include_squash_inst[tid] = True
                 # ic_mispredict_inst stays [] (memory violation, not mispredict)
                 # ic_branch_taken stays False
+                if os.environ.get("BGE_DEBUG"):
+                    print(
+                        f"[IEW_SQUASH_MEM] tid={tid} load_seq={load_seq} "
+                        f"load_pc=0x{load_pc:x} (memory violation)",
+                        flush=True,
+                    )
                 s.iew_to_commit(req)
                 s.pending_mem_violation = None
             # Priority 2: branch mispredict (R29).

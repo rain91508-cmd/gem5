@@ -28,51 +28,43 @@ import sys
 def parse_spike(path):
     """Return list of (pc, [(reg, val), ...]) from Spike gold trace.
 
-    Spike commit-log line forms:
-      core 0: 0xPC (enc) mnemonic ...          # instruction
-      core 0: <d> 0xPC (enc) xREG 0xVAL         # int register writeback (d=0 or 3)
-      core 0: <d> 0xPC (enc) xREG 0xVAL mem 0x. # memory + reg
-      core 0: <d> 0xPC (enc) c###_name 0xVAL    # CSR writeback (ignored)
-      core 0: >>>>  ...                          # marker (skip)
-
-    An instruction line has 0x immediately after 'core 0:'; a writeback
-    line has a single digit then a space then 0x.
+    Spike --log-commits format: each line is one committed instruction.
+      core 0: <d> 0xPC (0xenc)                      # no writeback
+      core 0: <d> 0xPC (0xenc) xREG 0xVAL           # int register writeback
+      core 0: <d> 0xPC (0xenc) xREG 0xVAL mem 0x.   # memory + reg
+      core 0: <d> 0xPC (0xenc) c###_name 0xVAL      # CSR writeback (ignored)
+      core 0: >>>>  ...                               # marker (skip)
     """
-    inst_re = re.compile(r"^core\s+0:\s+0x([0-9a-f]+)\s+\(0x[0-9a-f]+\)\s+\S")
+    # Matches any Spike commit line, capturing PC
+    line_re = re.compile(
+        r"^core\s+0:\s+\d\s+0x([0-9a-f]+)\s+\(0x[0-9a-f]+\)"
+    )
+    # Matches writeback (subset of line_re), capturing reg+val
     wb_re = re.compile(
         r"^core\s+0:\s+\d\s+0x([0-9a-f]+)\s+\(0x[0-9a-f]+\)\s+x(\d+)\s+0x([0-9a-f]+)"
     )
     out = []
-    cur_pc = None
-    cur_wb = []
     started = False  # skip spike boot stub until 0x80000000
     with open(path) as f:
         for line in f:
             line = line.rstrip()
+            m = line_re.match(line)
+            if not m:
+                continue
+            pc = int(m.group(1), 16)
             if not started:
-                m = inst_re.match(line)
-                if m and int(m.group(1), 16) == 0x80000000:
+                if pc == 0x80000000:
                     started = True
                 else:
                     continue
-            m = wb_re.match(line)
-            if m:
-                pc = int(m.group(1), 16)
-                reg = int(m.group(2))
-                val = int(m.group(3), 16)
-                if cur_pc is not None and pc == cur_pc:
-                    cur_wb.append((reg, val))
-                continue
-            m = inst_re.match(line)
-            if m:
-                pc = int(m.group(1), 16)
-                if cur_pc is not None:
-                    out.append((cur_pc, cur_wb))
-                cur_pc = pc
-                cur_wb = []
-                continue
-    if cur_pc is not None:
-        out.append((cur_pc, cur_wb))
+            # Extract writeback (if any)
+            wb = []
+            mwb = wb_re.match(line)
+            if mwb:
+                reg = int(mwb.group(2))
+                val = int(mwb.group(3), 16)
+                wb.append((reg, val))
+            out.append((pc, wb))
     return out
 
 

@@ -480,11 +480,11 @@ class TestBroadcastWakeupFanout:
         # But the parent calls cluster.wb_wakeup(mask), so the CalleeIfcCL.method
         # is the target. Since the cluster's wb_wakeup is a CalleeIfcCL on a
         # sub-component (not wired via //=), we can replace .method directly.
-        dut.int_iq.wb_wakeup.method = lambda mask: calls['int'].append(mask)
-        dut.float_iq.wb_wakeup.method = lambda mask: calls['float'].append(mask)
-        dut.branch_iq.wb_wakeup.method = lambda mask: calls['branch'].append(mask)
-        dut.vector_iq.wb_wakeup.method = lambda mask: calls['vector'].append(mask)
-        dut.mem_iq.wb_wakeup.method = lambda mask: calls['mem'].append(mask)
+        dut.int_iq.wb_wakeup.method = lambda *args: calls['int'].append(args[-1])
+        dut.float_iq.wb_wakeup.method = lambda *args: calls['float'].append(args[-1])
+        dut.branch_iq.wb_wakeup.method = lambda *args: calls['branch'].append(args[-1])
+        dut.vector_iq.wb_wakeup.method = lambda *args: calls['vector'].append(args[-1])
+        dut.mem_iq.wb_wakeup.method = lambda *args: calls['mem'].append(args[-1])
         # Allocate a producer in int_iq at local 0 with unready src
         p_req = _make_req(seqnum=1, op_class='IntAluOp',
                           num_src=1, ready_src=[False])
@@ -518,11 +518,11 @@ class TestBroadcastNackFanout:
         """Verify broadcast_nack fans out to all 5 clusters' wb_nack."""
         dut = make_iq()
         calls = { 'int': [], 'float': [], 'branch': [], 'vector': [], 'mem': [] }
-        dut.int_iq.wb_nack.method = lambda mask: calls['int'].append(mask)
-        dut.float_iq.wb_nack.method = lambda mask: calls['float'].append(mask)
-        dut.branch_iq.wb_nack.method = lambda mask: calls['branch'].append(mask)
-        dut.vector_iq.wb_nack.method = lambda mask: calls['vector'].append(mask)
-        dut.mem_iq.wb_nack.method = lambda mask: calls['mem'].append(mask)
+        dut.int_iq.wb_nack.method = lambda *args: calls['int'].append(args[-1])
+        dut.float_iq.wb_nack.method = lambda *args: calls['float'].append(args[-1])
+        dut.branch_iq.wb_nack.method = lambda *args: calls['branch'].append(args[-1])
+        dut.vector_iq.wb_nack.method = lambda *args: calls['vector'].append(args[-1])
+        dut.mem_iq.wb_nack.method = lambda *args: calls['mem'].append(args[-1])
         # Allocate producer in int_iq at local 0
         p_req = _make_req(seqnum=1, op_class='IntAluOp',
                           num_src=1, ready_src=[False])

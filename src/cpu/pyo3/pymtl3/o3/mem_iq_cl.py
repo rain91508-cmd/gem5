@@ -97,6 +97,10 @@ class MemIQCL(Component):
                 "issued": False,  # True once issued to ReadOperand
                 "acked_mask": 0,  # 64-bit: consumers already acked
                 "last_ack_mask": 0,  # 64-bit: snapshot of most recent ack
+                # Stale-consumer-mask fix (see int_iq_cl.py for details)
+                "producer_mask": 0,  # 64-bit: bit k = depends on producer gid k
+                # Stale-wakeup fix (seqnum-based, see int_iq_cl.py for details)
+                "producer_seqnums": {},  # {producer_gid: expected_seqnum}
                 # STA/STD pairing (ADR 0020 narrowed + ADR 0033 §4 fix):
                 # For STA entries, paired_idx = paired STD's local_idx.
                 # For STD entries, paired_idx = paired STA's local_idx.
@@ -108,17 +112,10 @@ class MemIQCL(Component):
                 # STD's pending_src_count stays 0 and all_srcs_ready stays
                 # False forever — store hangs (integration timeout).
                 "paired_idx": -1,
-                # Sticky per-entry squash flag (rv64ui-p-bge fix).
-                # Set at INSERT time if seqnum > effective squash boundary,
-                # OR at ic_squash time if existing entry has seqnum > boundary.
-                # Once set, stays True until entry is deallocated (recycled).
-                # This fixes the max_sn gap: late-arriving wrong-path entries
-                # (from rename/decode, not in IQ at squash time) have seqnum
-                # > max_sn and escape the dynamic boundary check. The per-entry
-                # flag catches them at insert time. Recovery-path entries are
-                # NOT marked because the boundary is cleared before they arrive
-                # (wrong-path entries drain first).
-                "squashed": False,
+                # ADR 0034: SRE ID assigned at dispatch time by the IQ parent.
+                # Identifies which speculation epoch this entry belongs to.
+                # -1 means SRE tracking inactive (old boundary mechanism used).
+                "sre_id": -1,
             }
 
         # cl_check: const_func
@@ -137,15 +134,19 @@ class MemIQCL(Component):
 
         s.state_entries = _make_state_entries()
         s.state_age_matrix = _make_age_matrix()
-        s.state_squash_boundary = [0] * s.cfg_max_threads
-        # Youngest seqnum in IQ at squash time. Entries with seqnum > boundary
-        # AND seqnum <= squash_max_seqnum are pre-squash (should be drained as
-        # NOPs). Entries with seqnum > squash_max_seqnum are post-squash (from
-        # the redirect path, should NOT be squashed). Without this, the lazy
-        # squash's static seqnum threshold incorrectly squashes new (post-squash)
-        # entries because their seqnums are also > boundary (fetch's seqnum
-        # counter is monotonic and not reset on squash).
-        s.state_squash_max_seqnum = [0] * s.cfg_max_threads
+
+        # -------------------------------------------------------------------
+        # ADR 0034: SRE shadow state (read-only copy of parent's SRE list).
+        # pending_sre_shadow[tid] is set by set_sre_shadow (Layer 1, called by
+        # parent's up_distribute_sre_shadow). state_sre_shadow[tid] is committed
+        # by @update_ff. up_process reads pending_sre_shadow (same-cycle) with
+        # state_sre_shadow fallback.
+        # -------------------------------------------------------------------
+        s.pending_sre_shadow = [None] * s.cfg_max_threads
+        s.state_sre_shadow = [None] * s.cfg_max_threads
+        # ADR 0034: pending SRE decrement requests — buffered by @update_ff
+        # (entry deallocation), fired by up_sre_decrement (@update_once).
+        s.pending_sre_decrement_reqs = []
 
         # -------------------------------------------------------------------
         # Layer 1 pending: dispatch insert, squash delta
@@ -156,7 +157,6 @@ class MemIQCL(Component):
         #   - For loads/other: primary=entry idx, secondary=-1 (1 slot)
         # -------------------------------------------------------------------
         s.pending_inserts = []
-        s.pending_squash = [0] * s.cfg_max_threads
         s.pending_non_spec_release = 0
         # ADR 0033 §3: pending add_consumer ops (producer_local_idx, consumer_global_id)
         s.pending_add_consumers = []
@@ -190,9 +190,12 @@ class MemIQCL(Component):
         # -------------------------------------------------------------------
         s.iq_issue = CallerIfcCL(Type=object)  # IQIssueReq
         # ADR 0033 §10: broadcast wakeup mask to IQ parent
-        s.broadcast_wakeup = CallerIfcCL(Type=int)  # 64-bit wakeup mask
+        s.broadcast_wakeup = CallerIfcCL(Type=object)  # (producer_gid, mask)
         # ADR 0033 §12: broadcast nack mask to IQ parent
-        s.broadcast_nack = CallerIfcCL(Type=int)  # 64-bit nack mask
+        s.broadcast_nack = CallerIfcCL(Type=object)  # (producer_gid, mask)
+        # ADR 0034: sre_decrement — notify IQ parent of entry deallocation so
+        # the SRE counter can be decremented. Wired to parent's sre_decrement.
+        s.sre_decrement = CallerIfcCL(Type=object)  # (sre_id, tid)
 
         # R32: Local helper wrapping external constructor.
         # cl_check: const_func
@@ -345,13 +348,16 @@ class MemIQCL(Component):
 
         # -------------------------------------------------------------------
         # Layer 1: increment_src_count CalleeIfcCL (ADR 0033 §4, §5)
-        # Signature: increment_src_count(consumer_local_idx: int) -> None
-        # Increments the consumer's pending_src_count by 1, applied in
-        # @update_ff. Called by IQ parent (which received iq_set_dependency
-        # from Dispatch) for each distinct producer of the consumer.
-        # Only meaningful for LDA entries (STA/STD have no consumers).
+        # Signature: increment_src_count(consumer_local_idx, producer_global_id, producer_seqnum) -> None
+        # Increments the consumer's pending_src_count by 1 AND sets bit
+        # producer_global_id in the consumer's producer_mask AND records
+        # the producer's seqnum, applied in @update_ff. Called by IQ parent
+        # (which received iq_set_dependency from Dispatch) for each distinct
+        # producer of the consumer. Only meaningful for LDA entries (STA/STD
+        # have no consumers). The producer_mask + producer_seqnums enable
+        # stale-wakeup filtering (see int_iq_cl.py _make_entry for details).
         # -------------------------------------------------------------------
-        def _increment_src_count_method(consumer_local_idx):
+        def _increment_src_count_method(consumer_local_idx, producer_global_id, producer_seqnum):
             if 0 <= consumer_local_idx < s.cfg_iq_size:
                 # ADR 0033 §4, §5: Don't check state_entries[idx]["valid"]
                 # here — the consumer entry was just inserted via iq_dispatch
@@ -360,7 +366,9 @@ class MemIQCL(Component):
                 # (section 1) BEFORE increments (section 3b'), so the entry
                 # will be valid by the time the increment is applied. The
                 # @update_ff block also re-checks validity defensively.
-                s.pending_increment_src_counts.append(consumer_local_idx)
+                s.pending_increment_src_counts.append(
+                    (consumer_local_idx, producer_global_id, producer_seqnum)
+                )
 
         def _increment_src_count_rdy():
             return True
@@ -377,6 +385,9 @@ class MemIQCL(Component):
         # captures the wakeup_mask, buffers (wakeup_mask, local_idx) for
         # @update_ff (dealloc LDA entry).
         # For STA/STD (already deallocated at issue), entry is invalid → no-op.
+        # BUGFIX: If entry is valid STA/STD, the slot was re-occupied by a new
+        # instruction after the previous STA/STD was deallocated. Skip to prevent
+        # premature deallocation of the new entry (store path deadlock).
         #
         # ADR 0033 §10: Fire broadcast_wakeup IMMEDIATELY here. The previous
         # design buffered the mask in pending_fu_real_completes and fired
@@ -391,6 +402,7 @@ class MemIQCL(Component):
             if 0 <= producer_local_idx < s.cfg_iq_size:
                 entry = s.state_entries[producer_local_idx]
                 if entry["valid"]:
+                    # Capture wakeup mask combinationally (ADR 0033 §10)
                     wakeup_mask = entry["consumer_mask"] & ~entry["acked_mask"]
                     # Same-cycle add_consumer race fix (see int_iq_cl.py)
                     for aci in range(len(s.pending_add_consumers)):
@@ -398,7 +410,9 @@ class MemIQCL(Component):
                         if p_idx == producer_local_idx:
                             wakeup_mask |= (1 << c_g_id) & ~entry["acked_mask"]
                     if wakeup_mask and s.broadcast_wakeup.rdy():
-                        s.broadcast_wakeup(wakeup_mask)
+                        producer_gid = s.cfg_cluster_base + producer_local_idx
+                        producer_seqnum = entry["seqnum"]
+                        s.broadcast_wakeup(producer_gid, producer_seqnum, wakeup_mask)
                     # Buffer (wakeup_mask, local_idx) for @update_ff section 3c
                     # to deallocate the LDA entry. Mask is redundant with the
                     # broadcast above but kept for the dealloc path.
@@ -416,12 +430,14 @@ class MemIQCL(Component):
 
         # -------------------------------------------------------------------
         # Layer 1: wb_wakeup CalleeIfcCL (ADR 0033 §10)
-        # Signature: wb_wakeup(wakeup_mask: int) -> None
-        # Receives wakeup broadcast from IQ parent. Buffers mask for
-        # @update_ff to decrement pending_src_count on matching entries.
+        # Signature: wb_wakeup(producer_gid: int, producer_seqnum: int, wakeup_mask: int) -> None
+        # Receives wakeup broadcast from IQ parent. Buffers (producer_gid,
+        # producer_seqnum, mask) for @update_ff to decrement pending_src_count
+        # on matching entries that have producer_gid in their producer_mask
+        # AND the producer_seqnum matches the expected seqnum.
         # -------------------------------------------------------------------
-        def _wb_wakeup_method(wakeup_mask):
-            s.pending_wakeups.append(wakeup_mask)
+        def _wb_wakeup_method(producer_gid, producer_seqnum, wakeup_mask):
+            s.pending_wakeups.append((producer_gid, producer_seqnum, wakeup_mask))
 
         def _wb_wakeup_rdy():
             return True
@@ -453,7 +469,9 @@ class MemIQCL(Component):
                         if p_idx == producer_local_idx:
                             wakeup_mask |= 1 << c_g_id
                     if wakeup_mask and s.broadcast_wakeup.rdy():
-                        s.broadcast_wakeup(wakeup_mask)
+                        producer_gid = s.cfg_cluster_base + producer_local_idx
+                        producer_seqnum = entry["seqnum"]
+                        s.broadcast_wakeup(producer_gid, producer_seqnum, wakeup_mask)
                     s.pending_fu_early_completes.append(
                         (wakeup_mask, producer_local_idx)
                     )
@@ -483,7 +501,9 @@ class MemIQCL(Component):
                 if entry["valid"]:
                     nack_mask = entry["last_ack_mask"]
                     if nack_mask and s.broadcast_nack.rdy():
-                        s.broadcast_nack(nack_mask)
+                        producer_gid = s.cfg_cluster_base + producer_local_idx
+                        producer_seqnum = entry["seqnum"]
+                        s.broadcast_nack(producer_gid, producer_seqnum, nack_mask)
                     s.pending_fu_nacks.append((nack_mask, producer_local_idx))
 
         def _fu_nack_rdy():
@@ -496,12 +516,13 @@ class MemIQCL(Component):
 
         # -------------------------------------------------------------------
         # Layer 1: wb_nack CalleeIfcCL (ADR 0033 §12)
-        # Signature: wb_nack(nack_mask: int) -> None
-        # Receives nack broadcast from IQ parent. Buffers mask for
-        # @update_ff to increment pending_src_count on matching entries.
+        # Signature: wb_nack(producer_gid: int, producer_seqnum: int, nack_mask: int) -> None
+        # Receives nack broadcast from IQ parent. Buffers (producer_gid,
+        # producer_seqnum, mask) for @update_ff to increment pending_src_count
+        # on matching entries that have producer_gid in their producer_mask.
         # -------------------------------------------------------------------
-        def _wb_nack_method(nack_mask):
-            s.pending_nacks.append(nack_mask)
+        def _wb_nack_method(producer_gid, producer_seqnum, nack_mask):
+            s.pending_nacks.append((producer_gid, producer_seqnum, nack_mask))
 
         def _wb_nack_rdy():
             return True
@@ -512,20 +533,39 @@ class MemIQCL(Component):
         )
 
         # -------------------------------------------------------------------
-        # Layer 1: ic_squash CalleeIfcCL
+        # Layer 1: ic_squash CalleeIfcCL (ADR 0034: no-op in cluster IQs)
+        # ADR 0034: Squash detection is now handled by the SRE state machine
+        # in the IQ parent. The parent distributes SRE shadow to clusters via
+        # set_sre_shadow. This CalleeIfcCL is kept as a no-op for backward
+        # compatibility with the parent's broadcast (which still calls it).
         # -------------------------------------------------------------------
         def _squash_method(seqnum, tid):
-            s.pending_squash[tid] = seqnum
+            pass
 
         def _squash_rdy():
-            for tid in range(s.cfg_max_threads):
-                if s.pending_squash[tid] > 0:
-                    return False
             return True
 
         s.ic_squash = CalleeIfcCL(
             method=_squash_method,
             rdy=_squash_rdy,
+        )
+
+        # -------------------------------------------------------------------
+        # Layer 1: set_sre_shadow CalleeIfcCL (ADR 0034)
+        # Called by IQ parent's up_distribute_sre_shadow each cycle with the
+        # read-only shadow [{state, boundary}, ...] for one thread. Stored in
+        # pending_sre_shadow[tid], read by up_process (same-cycle via M<U).
+        # -------------------------------------------------------------------
+        def _set_sre_shadow_method(sre_list, tid):
+            if 0 <= tid < s.cfg_max_threads:
+                s.pending_sre_shadow[tid] = sre_list
+
+        def _set_sre_shadow_rdy():
+            return True
+
+        s.set_sre_shadow = CalleeIfcCL(
+            method=_set_sre_shadow_method,
+            rdy=_set_sre_shadow_rdy,
         )
 
         # -------------------------------------------------------------------
@@ -563,21 +603,6 @@ class MemIQCL(Component):
             # the need for a cross-IQ stale consumer_mask cleanup bus: by
             # the time a consumer drains and frees its slot, its producer
             # has already deallocated and cleared its own consumer_mask.
-            #
-            # BUGFIX (rv64ui-p-bge): Compute EFFECTIVE squash boundary
-            # considering BOTH pending_squash (same-cycle, set by ic_squash)
-            # AND state_squash_boundary (committed by @update_ff). Without
-            # this, a 1-cycle race allows issuing squashed instructions.
-            # See int_iq_cl.py for detailed comment.
-            _eff_bnd = [0] * s.cfg_max_threads
-            _eff_max_sn = [0] * s.cfg_max_threads
-            for _tid in range(s.cfg_max_threads):
-                if s.pending_squash[_tid] > 0:
-                    _eff_bnd[_tid] = s.pending_squash[_tid]
-                    _eff_max_sn[_tid] = 0x7FFFFFFF
-                else:
-                    _eff_bnd[_tid] = s.state_squash_boundary[_tid]
-                    _eff_max_sn[_tid] = s.state_squash_max_seqnum[_tid]
             claimed = [False] * s.cfg_iq_size
             for _ in range(s.cfg_issue_width):
                 best_idx = -1
@@ -623,18 +648,31 @@ class MemIQCL(Component):
                     break
                 claimed[best_idx] = True
                 entry = s.state_entries[best_idx]
-                # Squash check at issue time.
-                # rv64ui-p-bge fix: check sticky per-entry "squashed" flag
-                # FIRST (catches late-arriving wrong-path entries). Fall back
-                # to dynamic boundary check for same-cycle ic_squash case
-                # (entries not yet marked by @update_ff).
+                # ADR 0034: SRE dynamic check at issue time. If entry has a
+                # valid sre_id and the SRE shadow shows SQUASHING with
+                # seqnum > boundary, the entry is squashed. Uses
+                # pending_sre_shadow (same-cycle from set_sre_shadow) with
+                # state_sre_shadow fallback.
                 tid = entry["tid"]
-                squashed = entry.get("squashed", False)
-                if not squashed and entry["inst"] and _eff_bnd[tid] > 0:
-                    bnd = _eff_bnd[tid]
-                    max_sn = _eff_max_sn[tid]
-                    if bnd < entry["inst"].seqnum <= max_sn:
-                        squashed = True
+                squashed = False
+                if entry.get("sre_id", -1) >= 0:
+                    _sre_shadow = (
+                        s.pending_sre_shadow[tid]
+                        if s.pending_sre_shadow[tid] is not None
+                        else s.state_sre_shadow[tid]
+                    )
+                    if (
+                        _sre_shadow is not None
+                        and entry["sre_id"] < len(_sre_shadow)
+                    ):
+                        _sre = _sre_shadow[entry["sre_id"]]
+                        if (
+                            _sre["state"] == 2
+                            and entry["inst"]
+                            and entry["inst"].seqnum
+                            > _sre["boundary"]
+                        ):
+                            squashed = True
                 # Map uop_type string to MemUopType enum
                 uop_str = entry.get("uop_type")
                 uop = MemUopType.NONE
@@ -724,6 +762,24 @@ class MemIQCL(Component):
         s.up_fu_nack = up_fu_nack
 
         # -------------------------------------------------------------------
+        # Layer 4: @update_once — fire sre_decrement for entry deallocations
+        # ADR 0034: @update_ff (sections 1 and 3c) buffers (sre_id, tid) into
+        # pending_sre_decrement_reqs when an entry is deallocated (STA/STD at
+        # issue, LDA at fu_real_complete). This @update_once block (same
+        # cycle, runs AFTER @update_ff) fires s.sre_decrement CallerIfcCL for
+        # each buffered request, notifying the IQ parent to decrement the SRE
+        # counter. Mirrors int_iq_cl.py.
+        # -------------------------------------------------------------------
+        @update_once
+        def up_sre_decrement():
+            for di in range(len(s.pending_sre_decrement_reqs)):
+                _sre_id, _sre_tid = s.pending_sre_decrement_reqs[di]
+                s.sre_decrement(_sre_id, _sre_tid)
+            s.pending_sre_decrement_reqs.clear()
+
+        s.up_sre_decrement = up_sre_decrement
+
+        # -------------------------------------------------------------------
         # Layer 5: @update_ff — apply all deferred state mutations
         #
         # Order:
@@ -737,18 +793,14 @@ class MemIQCL(Component):
         #   3f. Apply fu_nack (clear acked_mask)
         #   3g. Apply wb_nack increments (increment pending_src_count)
         #   4. Non-spec release (stub — MemIQ non-spec don't route here)
-        #   5. Set squash boundary ONLY (lazy squash — NO eager invalidation)
-        #   6. Auto-clear boundary when IQ empty for tid
+        #   7. ADR 0034: Commit SRE shadow
         # -------------------------------------------------------------------
         @update_ff
         def up_commit():
             if s.reset:
                 s.state_entries = _make_state_entries()
                 s.state_age_matrix = _make_age_matrix()
-                s.state_squash_boundary = [0] * s.cfg_max_threads
-                s.state_squash_max_seqnum = [0] * s.cfg_max_threads
                 s.pending_inserts = []
-                s.pending_squash = [0] * s.cfg_max_threads
                 s.pending_issues = []
                 s.pending_non_spec_release = 0
                 s.pending_add_consumers = []
@@ -758,6 +810,10 @@ class MemIQCL(Component):
                 s.pending_fu_early_completes = []
                 s.pending_fu_nacks = []
                 s.pending_nacks = []
+                # ADR 0034: SRE shadow + decrement buffer
+                s.pending_sre_shadow = [None] * s.cfg_max_threads
+                s.state_sre_shadow = [None] * s.cfg_max_threads
+                s.pending_sre_decrement_reqs = []
             else:
                 # --- 1. STA/STD dealloc-at-issue; LDA mark issued=True ---
                 # ADR 0020 narrowed: STA/STD deallocate at first-issue (no
@@ -773,12 +829,20 @@ class MemIQCL(Component):
                     uop_str = issue_op["uop_type"]
                     entry = s.state_entries[idx]
                     if uop_str == "STA" or uop_str == "STD":
+                        # ADR 0034: Buffer SRE decrement before clearing.
+                        _sre_id = entry.get("sre_id", -1)
+                        _sre_tid = entry["tid"]
+                        if _sre_id >= 0:
+                            s.pending_sre_decrement_reqs.append(
+                                (_sre_id, _sre_tid)
+                            )
                         # STA/STD: dealloc at issue
                         entry["valid"] = False
                         entry["inst"] = None
                         entry["uop_type"] = None
                         entry["issued"] = False
                         entry["consumer_mask"] = 0
+                        entry["producer_mask"] = 0  # stale-consumer-mask fix
                         entry["acked_mask"] = 0
                         entry["last_ack_mask"] = 0
                         # Clear age_matrix row and col
@@ -860,10 +924,12 @@ class MemIQCL(Component):
                 s.pending_add_consumers.clear()
 
                 # --- 3b'. Apply increment_src_count ops (ADR 0033 §4, §5) ---
-                # For each consumer_local_idx, increment pending_src_count.
-                # Dispatch calls increment_src_count once per distinct
-                # producer of the consumer (after dedup). If count > 0,
-                # clear all_srcs_ready (the entry is not yet eligible).
+                # For each (consumer_local_idx, producer_global_id, producer_seqnum),
+                # increment pending_src_count AND set bit producer_global_id in
+                # the consumer's producer_mask AND record producer_seqnum for
+                # stale-wakeup filtering. Dispatch calls increment_src_count
+                # once per distinct producer of the consumer (after dedup).
+                # If count > 0, clear all_srcs_ready (not yet eligible).
                 #
                 # STA/STD pairing fix: Dispatch only registers STA as the
                 # consumer (iq_dispatch returns only STA's local_idx for
@@ -872,11 +938,13 @@ class MemIQCL(Component):
                 # producer completes. Without this, STD's pending_src_count
                 # stays 0 and all_srcs_ready stays False forever.
                 for ici in range(len(s.pending_increment_src_counts)):
-                    c_idx = s.pending_increment_src_counts[ici]
+                    c_idx, p_gid, p_seq = s.pending_increment_src_counts[ici]
                     if 0 <= c_idx < s.cfg_iq_size:
                         entry = s.state_entries[c_idx]
                         if entry["valid"]:
                             entry["pending_src_count"] += 1
+                            entry["producer_mask"] |= 1 << p_gid
+                            entry["producer_seqnums"][p_gid] = p_seq
                             if entry["pending_src_count"] > 0:
                                 entry["all_srcs_ready"] = False
                             # STA→STD propagation: also increment paired STD
@@ -886,6 +954,8 @@ class MemIQCL(Component):
                                     p_entry = s.state_entries[p_idx]
                                     if p_entry["valid"]:
                                         p_entry["pending_src_count"] += 1
+                                        p_entry["producer_mask"] |= 1 << p_gid
+                                        p_entry["producer_seqnums"][p_gid] = p_seq
                                         if p_entry["pending_src_count"] > 0:
                                             p_entry["all_srcs_ready"] = False
                 s.pending_increment_src_counts.clear()
@@ -902,11 +972,20 @@ class MemIQCL(Component):
                     if 0 <= p_idx < s.cfg_iq_size:
                         entry = s.state_entries[p_idx]
                         if entry["valid"]:
+                            # ADR 0034: Buffer SRE decrement before clearing.
+                            _sre_id = entry.get("sre_id", -1)
+                            _sre_tid = entry["tid"]
+                            if _sre_id >= 0:
+                                s.pending_sre_decrement_reqs.append(
+                                    (_sre_id, _sre_tid)
+                                )
                             entry["valid"] = False
                             entry["inst"] = None
                             entry["uop_type"] = None
                             entry["issued"] = False
                             entry["consumer_mask"] = 0
+                            entry["producer_mask"] = 0  # stale-consumer-mask fix
+                            entry["producer_seqnums"] = {}  # seqnum-filtering
                             entry["acked_mask"] = 0
                             entry["last_ack_mask"] = 0
                             for j in range(s.cfg_iq_size):
@@ -915,20 +994,38 @@ class MemIQCL(Component):
                 s.pending_fu_real_completes.clear()
 
                 # --- 3d. Apply wb_wakeup decrements (ADR 0033 §4, §10) ---
-                # For each pending wakeup_mask, iterate valid entries; if
-                # entry's global ID bit is set in the mask, decrement
-                # pending_src_count. If count reaches 0, set all_srcs_ready.
+                # For each pending (producer_gid, producer_seqnum, wakeup_mask),
+                # iterate valid entries; if entry's global ID bit is set in the
+                # mask, apply the spec-based producer_mask filter, then use
+                # producer_seqnums as a checking mechanism (raise error on
+                # mismatch, same as int_iq_cl.py).
                 #
                 # STA/STD pairing fix: when STA's count is decremented, also
                 # decrement the paired STD's count (mirrors section 3b').
                 for wi in range(len(s.pending_wakeups)):
-                    wakeup_mask = s.pending_wakeups[wi]
+                    p_gid, p_seq, wakeup_mask = s.pending_wakeups[wi]
                     for i in range(s.cfg_iq_size):
                         entry = s.state_entries[i]
                         if not entry["valid"]:
                             continue
                         my_global_id = s.cfg_cluster_base + i
                         if wakeup_mask & (1 << my_global_id):
+                            # Spec-based filter: skip if not a legitimate dep.
+                            if not (entry["producer_mask"] & (1 << p_gid)):
+                                continue
+                            # Checking mechanism: raise on seqnum mismatch.
+                            expected_seq = entry["producer_seqnums"].get(p_gid, -1)
+                            if expected_seq != p_seq:
+                                raise AssertionError(
+                                    f"[MEMIQ_WB_WAKEUP_SEQNUM_MISMATCH] "
+                                    f"entry idx={i} gid={my_global_id} "
+                                    f"seq={entry['seqnum']} p_gid={p_gid} "
+                                    f"p_seq={p_seq} expected_seq={expected_seq} "
+                                    f"psc={entry['pending_src_count']} "
+                                    f"producer_mask=0x{entry['producer_mask']:x} "
+                                    f"— stale wakeup from recycled producer slot "
+                                    f"(spec gap: ADR 0033 §1)"
+                                )
                             if entry["pending_src_count"] > 0:
                                 entry["pending_src_count"] -= 1
                                 if entry["pending_src_count"] == 0:
@@ -978,19 +1075,37 @@ class MemIQCL(Component):
                 s.pending_fu_nacks.clear()
 
                 # --- 3g. Apply wb_nack increments (ADR 0033 §12) ---
-                # For each pending nack_mask, iterate valid entries; if entry's
-                # global ID bit is set in the mask, increment pending_src_count.
+                # For each pending (producer_gid, nack_mask), iterate valid
+                # entries; if entry's global ID bit is set in the mask AND
+                # the producer_gid is in the entry's producer_mask, increment
+                # pending_src_count. The producer_mask check ensures only
+                # consumers that were actually woken up are NACKed.
                 #
                 # STA/STD pairing fix: when STA's count is incremented, also
                 # increment the paired STD's count (mirrors sections 3b'/3d).
                 for ni in range(len(s.pending_nacks)):
-                    nack_mask = s.pending_nacks[ni]
+                    p_gid, p_seq, nack_mask = s.pending_nacks[ni]
                     for i in range(s.cfg_iq_size):
                         entry = s.state_entries[i]
                         if not entry["valid"]:
                             continue
                         my_global_id = s.cfg_cluster_base + i
                         if nack_mask & (1 << my_global_id):
+                            # Spec-based filter: skip if not a legitimate dep.
+                            if not (entry["producer_mask"] & (1 << p_gid)):
+                                continue
+                            # Checking mechanism: raise on seqnum mismatch.
+                            expected_seq = entry["producer_seqnums"].get(p_gid, -1)
+                            if expected_seq != p_seq:
+                                raise AssertionError(
+                                    f"[MEMIQ_WB_NACK_SEQNUM_MISMATCH] "
+                                    f"entry idx={i} gid={my_global_id} "
+                                    f"seq={entry['seqnum']} p_gid={p_gid} "
+                                    f"p_seq={p_seq} expected_seq={expected_seq} "
+                                    f"psc={entry['pending_src_count']} "
+                                    f"— stale nack from recycled producer slot "
+                                    f"(spec gap: ADR 0033 §1)"
+                                )
                             entry["pending_src_count"] += 1
                             if entry["all_srcs_ready"] and not entry["issued"]:
                                 entry["all_srcs_ready"] = False
@@ -1012,93 +1127,14 @@ class MemIQCL(Component):
                 if s.pending_non_spec_release > 0:
                     s.pending_non_spec_release = 0
 
-                # --- 5. Apply squash: set boundary ONLY (ADR 0033 lazy squash) ---
-                # ADR 0033 §15 + Dependencies: Eager invalidation is REMOVED.
-                # Squashed entries stay in the IQ (valid=True) and issue as
-                # NOPs with squashed=True at issue time. This is required for
-                # §14 NACKed-entry-pinning: a squashed producer's consumer_mask
-                # must be readable for wakeup broadcast when it eventually
-                # issues and fires fu_real_complete.
-                #
-                # BUGFIX: Also snapshot the youngest seqnum currently in the IQ
-                # (state_squash_max_seqnum). Post-squash entries (from the
-                # redirect path) have seqnum > max_seqnum and must NOT be
-                # squashed. Without this, the static seqnum threshold
-                # (seqnum > boundary) incorrectly squashes new entries because
-                # fetch's seqnum counter is monotonic and never resets.
-                _squash_this_cycle = [False] * s.cfg_max_threads
+                # --- 7. ADR 0034: Commit SRE shadow ---
+                # pending_sre_shadow (set by set_sre_shadow Layer 1) →
+                # state_sre_shadow (persistent fallback for up_process).
+                # Clear pending_sre_shadow after commit.
                 for tid in range(s.cfg_max_threads):
-                    if s.pending_squash[tid] > 0:
-                        s.state_squash_boundary[tid] = s.pending_squash[tid]
-                        # Snapshot youngest seqnum of pre-squash entries
-                        max_sn = 0
-                        for i in range(s.cfg_iq_size):
-                            e = s.state_entries[i]
-                            if (
-                                e["valid"]
-                                and e["tid"] == tid
-                                and e["seqnum"] > s.pending_squash[tid]
-                                and e["seqnum"] > max_sn
-                            ):
-                                max_sn = e["seqnum"]
-                        s.state_squash_max_seqnum[tid] = max_sn
-                        # rv64ui-p-bge fix: Set sticky per-entry squashed flag
-                        # for EXISTING entries at ic_squash time. Entries with
-                        # seqnum > boundary are all pre-squash at ic_squash time
-                        # (post-squash entries haven't been fetched/dispatched
-                        # yet), so no max_sn upper bound is needed here.
-                        #
-                        # Without this, an older wrong-path entry that survives
-                        # a boundary UPDATE (from a newer mispredict) escapes
-                        # the dynamic boundary check at issue time. The dynamic
-                        # check uses the CURRENT boundary, which may have been
-                        # updated to a NEWER (larger) seqnum. Since the older
-                        # wrong-path entry has seqnum < new_boundary, the check
-                        # `boundary < seqnum` fails, and the entry issues with
-                        # squashed=False — firing a stale mispredict that
-                        # redirects fetch to a wrong path.
-                        #
-                        # The per-entry flag is sticky: once set, it persists
-                        # until the entry is deallocated (recycled), surviving
-                        # any number of boundary updates.
-                        for i in range(s.cfg_iq_size):
-                            e = s.state_entries[i]
-                            if (
-                                e["valid"]
-                                and e["tid"] == tid
-                                and e["seqnum"] > s.pending_squash[tid]
-                            ):
-                                e["squashed"] = True
-                        s.pending_squash[tid] = 0
-                        _squash_this_cycle[tid] = True
-
-                # --- 6. Auto-clear squash boundary when all squashed entries drained ---
-                # Squash fix: clear boundary when no PRE-SQUASH entries remain
-                # (entries with boundary < seqnum <= squash_max_seqnum).
-                # Post-squash entries (seqnum > squash_max_seqnum) do NOT count —
-                # they're from the redirect path and should keep the boundary
-                # from clearing until all pre-squash entries are drained.
-                for tid in range(s.cfg_max_threads):
-                    if (
-                        s.state_squash_boundary[tid] > 0
-                        and not _squash_this_cycle[tid]
-                    ):
-                        has_squashed = False
-                        for i in range(s.cfg_iq_size):
-                            entry_i = s.state_entries[i]
-                            if (
-                                entry_i["valid"]
-                                and entry_i["tid"] == tid
-                                and entry_i["seqnum"]
-                                > s.state_squash_boundary[tid]
-                                and entry_i["seqnum"]
-                                <= s.state_squash_max_seqnum[tid]
-                            ):
-                                has_squashed = True
-                                break
-                        if not has_squashed:
-                            s.state_squash_boundary[tid] = 0
-                            s.state_squash_max_seqnum[tid] = 0
+                    if s.pending_sre_shadow[tid] is not None:
+                        s.state_sre_shadow[tid] = s.pending_sre_shadow[tid]
+                        s.pending_sre_shadow[tid] = None
 
         s.up_commit = up_commit
 
@@ -1128,10 +1164,13 @@ class MemIQCL(Component):
             M(s.wb_wakeup.rdy) < U(up_process),
             M(s.wb_nack) < U(up_process),
             M(s.wb_nack.rdy) < U(up_process),
-            M(s.ic_squash) < U(up_process),
-            M(s.ic_squash.rdy) < U(up_process),
             M(s.scheduleNonSpec) < U(up_process),
             M(s.scheduleNonSpec.rdy) < U(up_process),
+            # ADR 0034: set_sre_shadow writes pending_sre_shadow before
+            # up_process reads it (same-cycle visibility for issue-time
+            # SRE squash check).
+            M(s.set_sre_shadow) < U(up_process),
+            M(s.set_sre_shadow.rdy) < U(up_process),
         )
 
 
@@ -1189,42 +1228,17 @@ def _init_entry(s, idx, req, uop_type, seqnum, tid, _sb, nps):
     entry["all_srcs_ready"] = _all_ready if req.num_src_regs > 0 else True
     # ADR 0033 fields initialized at insert time (entry may have been recycled)
     entry["consumer_mask"] = 0
+    entry["producer_mask"] = 0  # stale-consumer-mask fix
     entry["pending_src_count"] = 0  # set by Dispatch via add_consumer
     entry["issued"] = False
     entry["acked_mask"] = 0
     entry["last_ack_mask"] = 0
+    # ADR 0034: Store SRE ID assigned by IQ parent at dispatch time.
+    # -1 means SRE tracking inactive.
+    entry["sre_id"] = getattr(req, "sre_id", -1)
     # STA/STD pairing: reset; set by @update_ff section 3 after both
     # STA and STD are initialized for the same store req.
     entry["paired_idx"] = -1
-    # rv64ui-p-bge fix: Set sticky per-entry squash flag at insert time.
-    # Pre-squash entries (boundary < seqnum <= max_sn) that arrive at
-    # the IQ AFTER the squash (from rename/decode, not in IQ at squash
-    # time) escape the dynamic boundary check at issue time because
-    # their seqnum > max_sn. The per-entry flag catches them here.
-    #
-    # IMPORTANT: Use max_sn upper bound for state_squash_boundary to
-    # avoid marking RECOVERY-path entries as squashed. Recovery-path
-    # entries (fetched after squash, from the redirect target) also
-    # have seqnum > boundary, but they are NOT wrong-path — they must
-    # execute. Without the max_sn bound, recovery-path entries arriving
-    # while the boundary is still active (wrong-path entries haven't
-    # drained yet) get incorrectly marked as squashed, causing a deadlock.
-    #
-    # For pending_squash (same-cycle as ic_squash): max_sn isn't computed
-    # yet (computed in @update_ff), so use 0x7FFFFFFF. This is safe
-    # because entries in pending_inserts at ic_squash time are pre-squash.
-    _ins_sn = seqnum
-    _ins_tid = tid
-    _ins_sq = False
-    if s.pending_squash[_ins_tid] > 0:
-        if _ins_sn > s.pending_squash[_ins_tid]:
-            _ins_sq = True
-    elif s.state_squash_boundary[_ins_tid] > 0:
-        _bnd = s.state_squash_boundary[_ins_tid]
-        _max_sn = s.state_squash_max_seqnum[_ins_tid]
-        if _bnd < _ins_sn <= _max_sn:
-            _ins_sq = True
-    entry["squashed"] = _ins_sq
 
 
 def _update_age_matrix(s, idx):

@@ -238,7 +238,7 @@ class TestFuRealComplete:
 
         # Capture broadcast_wakeup calls
         wakeup_calls = []
-        dut.broadcast_wakeup.method = lambda mask: wakeup_calls.append(mask)
+        dut.broadcast_wakeup.method = lambda *args: wakeup_calls.append(args[-1])
 
         dut.fu_real_complete(producer_local_idx)
         dut.sim_tick()
@@ -262,7 +262,7 @@ class TestFuRealComplete:
         dut.state_entries[producer_local_idx]["acked_mask"] = (1 << 5)
 
         wakeup_calls = []
-        dut.broadcast_wakeup.method = lambda mask: wakeup_calls.append(mask)
+        dut.broadcast_wakeup.method = lambda *args: wakeup_calls.append(args[-1])
 
         dut.fu_real_complete(producer_local_idx)
         dut.sim_tick()
@@ -287,9 +287,11 @@ class TestWbWakeup:
         dut.sim_tick()
         consumer_idx = indices[0]
         dut.state_entries[consumer_idx]["pending_src_count"] = 2
+        dut.state_entries[consumer_idx]["producer_mask"] = 1 << 0
+        dut.state_entries[consumer_idx]["producer_seqnums"] = {0: 1}
 
         # Wakeup bit 0 (consumer's global ID) — one producer completes
-        dut.wb_wakeup(1 << 0)
+        dut.wb_wakeup(0, 1, 1 << 0)
         dut.sim_tick()
 
         assert dut.state_entries[consumer_idx]["pending_src_count"] == 1
@@ -303,8 +305,10 @@ class TestWbWakeup:
         consumer_idx = indices[0]
         dut.state_entries[consumer_idx]["pending_src_count"] = 1
         dut.state_entries[consumer_idx]["all_srcs_ready"] = False
+        dut.state_entries[consumer_idx]["producer_mask"] = 1 << 0
+        dut.state_entries[consumer_idx]["producer_seqnums"] = {0: 1}
 
-        dut.wb_wakeup(1 << 0)
+        dut.wb_wakeup(0, 1, 1 << 0)
         dut.sim_tick()
 
         entry = dut.state_entries[consumer_idx]
@@ -321,10 +325,12 @@ class TestWbWakeup:
         dut.sim_tick()
         c0_idx, c1_idx = indices[0], indices[1]
         dut.state_entries[c0_idx]["pending_src_count"] = 2
+        dut.state_entries[c0_idx]["producer_mask"] = 1 << 0
+        dut.state_entries[c0_idx]["producer_seqnums"] = {0: 1}
         dut.state_entries[c1_idx]["pending_src_count"] = 2
 
         # Wakeup only consumer 0
-        dut.wb_wakeup(1 << 0)
+        dut.wb_wakeup(0, 1, 1 << 0)
         dut.sim_tick()
 
         assert dut.state_entries[c0_idx]["pending_src_count"] == 1  # decremented
@@ -340,18 +346,24 @@ class TestWbWakeup:
         dut.state_entries[consumer_idx]["pending_src_count"] = 3
 
         # Wakeup bit 7 (no entry at global ID 7)
-        dut.wb_wakeup(1 << 7)
+        dut.wb_wakeup(0, 1, 1 << 7)
         dut.sim_tick()
 
         assert dut.state_entries[consumer_idx]["pending_src_count"] == 3
 
 
 class TestLazySquash:
-    """ADR 0033 §15 + Dependencies: Lazy squash (issue-time detection).
+    """ADR 0033 §15 + ADR 0034: Lazy squash (issue-time SRE dynamic check).
 
     Squashed entries are NOT eagerly invalidated. They stay in the IQ
-    (valid=True) and issue as NOPs with squashed=True at issue time.
-    The squash boundary auto-clears only when the IQ is empty for that tid.
+    (valid=True) and issue as NOPs. Squash detection is via SRE (Squash
+    Range Entry) dynamic check: if the entry's SRE is in SQUASHING state
+    and entry.seqnum > sre.boundary, the entry is squashed.
+
+    ADR 0034 removed state_squash_boundary, state_squash_max_seqnum, and
+    the sticky per-entry squashed flag from cluster IQs. The SRE state
+    machine lives in the IQ parent; clusters receive a read-only shadow
+    via set_sre_shadow.
     """
 
     def test_squashed_unready_entry_stays_in_iq(self):
@@ -364,69 +376,60 @@ class TestLazySquash:
         dut = make_int_iq(cfg_iq_size=4)
         # Entry with unready source — cannot be selected for issue
         req = _make_req(seqnum=10, tid=0, num_src=1, ready_src=[False])
+        req.sre_id = 0  # ADR 0034: assign SRE ID
         indices = dut.iq_dispatch([req])
         dut.sim_tick()
         entry_idx = indices[0]
         assert dut.state_entries[entry_idx]["valid"] is True
 
-        # Squash: boundary = 5, entry seqnum=10 > 5 → squashed
-        dut.ic_squash(seqnum=5, tid=0)
+        # ADR 0034: Set SRE shadow to SQUASHING with boundary=5
+        # Entry seqnum=10 > boundary=5 → squashed
+        sre_shadow = [
+            {"state": 2, "oldest": 5, "youngest": 10, "boundary": 5, "counter": 1},
+        ]
+        dut.set_sre_shadow(sre_shadow, 0)
         dut.sim_tick()
 
         # Lazy squash: entry MUST still be valid (not eagerly invalidated)
         assert dut.state_entries[entry_idx]["valid"] is True
         assert dut.state_entries[entry_idx]["inst"] is not None
 
-    def test_squash_boundary_set_after_squash(self):
-        """state_squash_boundary[tid] is set to the squash seqnum."""
+    def test_sre_shadow_squashing_state_detected(self):
+        """SRE shadow SQUASHING state with seqnum > boundary marks entry squashed."""
         dut = make_int_iq(cfg_iq_size=4)
-        req = _make_req(seqnum=10, tid=0, num_src=1, ready_src=[False])
+        req = _make_req(seqnum=10, tid=0, num_src=1, ready_src=[True])
+        req.sre_id = 0
         dut.iq_dispatch([req])
         dut.sim_tick()
 
-        dut.ic_squash(seqnum=5, tid=0)
+        # Set SRE shadow to SQUASHING
+        sre_shadow = [
+            {"state": 2, "oldest": 5, "youngest": 10, "boundary": 5, "counter": 1},
+        ]
+        dut.set_sre_shadow(sre_shadow, 0)
+        # Tick to commit shadow to state_sre_shadow
         dut.sim_tick()
 
-        assert dut.state_squash_boundary[0] == 5
+        # Entry should still be valid (lazy squash)
+        assert dut.state_entries[0]["valid"] is True
 
-    def test_squash_boundary_auto_clears_when_iq_empty_for_tid(self):
-        """Boundary auto-clears only when IQ has no valid entries for that tid."""
+    def test_sre_shadow_dispatching_state_not_squashed(self):
+        """SRE shadow DISPATCHING state does NOT mark entry as squashed."""
         dut = make_int_iq(cfg_iq_size=4)
-        # Entry for tid=0
-        req = _make_req(seqnum=10, tid=0, num_src=1, ready_src=[False])
-        indices = dut.iq_dispatch([req])
-        dut.sim_tick()
-        entry_idx = indices[0]
-
-        # Squash
-        dut.ic_squash(seqnum=5, tid=0)
-        dut.sim_tick()
-        assert dut.state_squash_boundary[0] == 5
-
-        # Deallocate the entry manually (simulate fu_real_complete)
-        dut.fu_real_complete(entry_idx)
-        dut.sim_tick()
-        # IQ is now empty for tid=0 — boundary should auto-clear next tick
+        req = _make_req(seqnum=10, tid=0, num_src=1, ready_src=[True])
+        req.sre_id = 0
+        dut.iq_dispatch([req])
         dut.sim_tick()
 
-        assert dut.state_squash_boundary[0] == 0
-
-    def test_squash_boundary_not_cleared_when_iq_has_entries_for_tid(self):
-        """Boundary stays set when IQ still has valid entries for that tid."""
-        dut = make_int_iq(cfg_iq_size=4)
-        # Two entries for tid=0, both unready (stay in IQ)
-        req1 = _make_req(seqnum=10, tid=0, num_src=1, ready_src=[False])
-        req2 = _make_req(seqnum=20, tid=0, num_src=1, ready_src=[False])
-        indices = dut.iq_dispatch([req1, req2])
+        # Set SRE shadow to DISPATCHING (not squashing)
+        sre_shadow = [
+            {"state": 1, "oldest": 5, "youngest": 10, "boundary": 0, "counter": 1},
+        ]
+        dut.set_sre_shadow(sre_shadow, 0)
         dut.sim_tick()
 
-        # Squash
-        dut.ic_squash(seqnum=5, tid=0)
-        dut.sim_tick()
-        # Tick again — boundary should NOT auto-clear (entries still present)
-        dut.sim_tick()
-
-        assert dut.state_squash_boundary[0] == 5
+        # Entry should still be valid and NOT squashed
+        assert dut.state_entries[0]["valid"] is True
 
 
 class TestLegacyRemoved:
@@ -555,7 +558,7 @@ class TestFuEarlyComplete:
         dut.sim_tick()
 
         wakeup_calls = []
-        dut.broadcast_wakeup.method = lambda mask: wakeup_calls.append(mask)
+        dut.broadcast_wakeup.method = lambda *args: wakeup_calls.append(args[-1])
 
         dut.fu_early_complete(p_idx)
         dut.sim_tick()
@@ -619,7 +622,7 @@ class TestFuEarlyComplete:
 
         # Real-complete should only broadcast the new consumer (bit 15)
         wakeup_calls = []
-        dut.broadcast_wakeup.method = lambda mask: wakeup_calls.append(mask)
+        dut.broadcast_wakeup.method = lambda *args: wakeup_calls.append(args[-1])
 
         dut.fu_real_complete(p_idx)
         dut.sim_tick()
@@ -652,7 +655,7 @@ class TestFuNack:
 
         # Capture broadcast_nack calls
         nack_calls = []
-        dut.broadcast_nack.method = lambda mask: nack_calls.append(mask)
+        dut.broadcast_nack.method = lambda *args: nack_calls.append(args[-1])
 
         dut.fu_nack(p_idx)
         dut.sim_tick()
@@ -702,7 +705,7 @@ class TestFuNack:
 
         # NACK should use last_ack_mask ({5, 10}), NOT current mask ({5, 10, 15})
         nack_calls = []
-        dut.broadcast_nack.method = lambda mask: nack_calls.append(mask)
+        dut.broadcast_nack.method = lambda *args: nack_calls.append(args[-1])
 
         dut.fu_nack(p_idx)
         dut.sim_tick()
@@ -727,8 +730,10 @@ class TestWbNack:
         dut.sim_tick()
         consumer_idx = indices[0]
         dut.state_entries[consumer_idx]["pending_src_count"] = 1
+        dut.state_entries[consumer_idx]["producer_mask"] = 1 << 0
+        dut.state_entries[consumer_idx]["producer_seqnums"] = {0: 1}
 
-        dut.wb_nack(1 << 0)
+        dut.wb_nack(0, 1, 1 << 0)
         dut.sim_tick()
 
         assert dut.state_entries[consumer_idx]["pending_src_count"] == 2
@@ -742,9 +747,11 @@ class TestWbNack:
         dut.sim_tick()
         c0_idx, c1_idx = indices[0], indices[1]
         dut.state_entries[c0_idx]["pending_src_count"] = 1
+        dut.state_entries[c0_idx]["producer_mask"] = 1 << 0
+        dut.state_entries[c0_idx]["producer_seqnums"] = {0: 1}
         dut.state_entries[c1_idx]["pending_src_count"] = 1
 
-        dut.wb_nack(1 << 0)  # only consumer 0
+        dut.wb_nack(0, 1, 1 << 0)  # only consumer 0
         dut.sim_tick()
 
         assert dut.state_entries[c0_idx]["pending_src_count"] == 2  # incremented

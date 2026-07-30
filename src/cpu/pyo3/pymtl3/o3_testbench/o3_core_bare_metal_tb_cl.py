@@ -79,6 +79,7 @@ class O3CoreBareMetalTbCL(Component):
         s.halted = False
         s.exit_code = None
         s.elf_entry = 0
+        s._dbg_cycle = 0  # debug cycle counter (incremented in up_tb)
 
         # ------------------------------------------------------------------
         # Identity TLB agent (PA=VA, 1-cycle latency)
@@ -192,11 +193,53 @@ class O3CoreBareMetalTbCL(Component):
         s._dcache_store_pa_req_method = _dcache_store_pa_req_method
 
         @update_once
-        def up_dcache_load_resp():
-            from o3.interfaces.lsq_dcache_ifc import LoadDCacheResp
+        def up_dcache_process():
+            from o3.interfaces.lsq_dcache_ifc import LoadDCacheResp, StoreDCacheResp
+            # Process stores FIRST — write to memory before any load reads.
+            # This models a D-Cache store buffer: stores are committed to
+            # the cache before same-cycle loads read.
+            for req in s._dcache_store_pending:
+                pa = s._norm_addr(req.phys_addr)
+                _is_exit = (pa == (s._cfg_exit_addr & 0xFFFFFFFF))
+                if _is_exit:
+                    s.exit_code = req.data
+                    s.halted = True
+                else:
+                    s.mem_write(pa, size=req.size, data=req.data)
+                if os.environ.get("BGE_DEBUG"):
+                    print(
+                        f"[TB_STORE] cyc={s._dbg_cycle} pa=0x{pa:x} size={req.size} "
+                        f"data=0x{req.data:x} idx={req.idx}",
+                        flush=True,
+                    )
+                resp = StoreDCacheResp(
+                    idx=req.idx,
+                    is_frag1=req.is_frag1,
+                    fault=0,
+                )
+                if s._cfg_mem_latency == 0:
+                    s.core.lsq_dcache_store_resp(resp)
+                else:
+                    s._dcache_store_resp_fifo.append([resp, s._cfg_mem_latency])
+            s._dcache_store_pending.clear()
+            remaining = []
+            for entry in s._dcache_store_resp_fifo:
+                if entry[1] == 0:
+                    s.core.lsq_dcache_store_resp(entry[0])
+                else:
+                    remaining.append(entry)
+            s._dcache_store_resp_fifo = remaining
+
+            # Process loads AFTER stores — reads see same-cycle store writes.
             for req in s._dcache_load_pending:
                 pa = s._norm_addr(req.phys_addr)
                 data = s.mem_read(pa, size=req.size)
+                if os.environ.get("BGE_DEBUG"):
+                    print(
+                        f"[TB_LOAD] cyc={s._dbg_cycle} pa=0x{pa:x} size={req.size} "
+                        f"data=0x{data:x} idx={req.idx}",
+                        flush=True,
+                    )
                 resp = LoadDCacheResp(
                     idx=req.idx,
                     is_frag1=req.is_frag1,
@@ -216,38 +259,7 @@ class O3CoreBareMetalTbCL(Component):
                     remaining.append(entry)
             s._dcache_load_resp_fifo = remaining
 
-        s.up_dcache_load_resp = up_dcache_load_resp
-
-        @update_once
-        def up_dcache_store_resp():
-            from o3.interfaces.lsq_dcache_ifc import StoreDCacheResp
-            for req in s._dcache_store_pending:
-                pa = s._norm_addr(req.phys_addr)
-                _is_exit = (pa == (s._cfg_exit_addr & 0xFFFFFFFF))
-                if _is_exit:
-                    s.exit_code = req.data
-                    s.halted = True
-                else:
-                    s.mem_write(pa, size=req.size, data=req.data)
-                resp = StoreDCacheResp(
-                    idx=req.idx,
-                    is_frag1=req.is_frag1,
-                    fault=0,
-                )
-                if s._cfg_mem_latency == 0:
-                    s.core.lsq_dcache_store_resp(resp)
-                else:
-                    s._dcache_store_resp_fifo.append([resp, s._cfg_mem_latency])
-            s._dcache_store_pending.clear()
-            remaining = []
-            for entry in s._dcache_store_resp_fifo:
-                if entry[1] == 0:
-                    s.core.lsq_dcache_store_resp(entry[0])
-                else:
-                    remaining.append(entry)
-            s._dcache_store_resp_fifo = remaining
-
-        s.up_dcache_store_resp = up_dcache_store_resp
+        s.up_dcache_process = up_dcache_process
 
         # ------------------------------------------------------------------
         # VA probe coordinator (fixed 2-cycle pipeline)
@@ -299,6 +311,7 @@ class O3CoreBareMetalTbCL(Component):
             if s.reset:
                 s.halted = False
                 s.exit_code = None
+                s._dbg_cycle = 0
                 s._tlb_pending.clear()
                 s._icache_pending.clear()
                 s._dcache_load_pending.clear()
@@ -315,6 +328,7 @@ class O3CoreBareMetalTbCL(Component):
                 s._next_va_probe_pa = None
             else:
                 # Decrement countdowns in all response FIFOs
+                s._dbg_cycle += 1
                 for entry in s._tlb_resp_fifo:
                     entry[1] -= 1
                 for entry in s._icache_resp_fifo:

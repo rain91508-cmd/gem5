@@ -456,17 +456,40 @@ class SQStoreCL(Component):
                 lq_idx = tag  # tag is the caller's LQ index (passed as idx)
 
                 # Per-thread partition scan (Spec §2.1)
+                # Scan OLDER stores: from sq_head-1 (youngest store at load
+                # dispatch time = sqIt) DOWN to store_head (oldest store still
+                # in SQ).  Stores inserted AFTER the load was dispatched are
+                # NOT scanned here — violation_check handles them when their
+                # PA becomes known.
                 base = tid * s.cfg_sq_per_thread
-                local_tail = s.state_store_tail[tid]
+                local_store_head = s.state_store_head[tid]
                 local_sq_head = (
                     sq_head - base
                 )  # convert global sq_head to local
+                if os.environ.get("BGE_DEBUG"):
+                    print(
+                        f"[FWD_SCAN] tid={tid} sq_head={sq_head} "
+                        f"local_sq_head={local_sq_head} "
+                        f"store_head={local_store_head} "
+                        f"store_tail={s.state_store_tail[tid]} "
+                        f"req_pa=0x{phys_addr:x} req_size={size}",
+                        flush=True,
+                    )
                 for offset in range(s.cfg_sq_per_thread):
-                    local_idx = (local_tail - 1 - offset) % s.cfg_sq_per_thread
-                    if local_idx == (local_sq_head - 1) % s.cfg_sq_per_thread:
-                        break
+                    local_idx = (local_sq_head - 1 - offset) % s.cfg_sq_per_thread
+                    if local_idx == (local_store_head - 1) % s.cfg_sq_per_thread:
+                        break  # reached SQ head — stop
                     idx = base + local_idx
                     entry = s.state_sq[idx]
+                    if os.environ.get("BGE_DEBUG"):
+                        print(
+                            f"[FWD_SCAN]   idx={idx} local_idx={local_idx} "
+                            f"valid={entry['valid']} eff_addr_valid={entry['eff_addr_valid']} "
+                            f"fsm={entry['fsm']} seq={entry['seqnum']} "
+                            f"pa=0x{entry['phys_addr']:x} size={entry['size']} "
+                            f"data=0x{entry['store_data']:x}",
+                            flush=True,
+                        )
                     if not entry["valid"] or not entry["eff_addr_valid"]:
                         continue
                     # H4 (ADR 0024 D3): AMO LQ skips its OWN SQ entry — the AMO
@@ -870,12 +893,19 @@ class SQStoreCL(Component):
                 lq_idx = s.pending_forward_tag  # caller's LQ index
 
                 base = tid * s.cfg_sq_per_thread
-                local_tail = s.state_store_tail[tid]
+                local_store_head = s.state_store_head[tid]
                 local_sq_head = s.pending_forward_sq_head - base
+                # Scan OLDER stores: from sq_head-1 (youngest store at load
+                # dispatch time = sqIt) DOWN to store_head (oldest store still
+                # in SQ).  Stores inserted AFTER the load was dispatched
+                # (positions sq_head..tail-1) are NOT scanned here — they are
+                # handled by violation_check when their PA becomes known.
+                # Break when we've scanned past store_head (reached
+                # store_head-1).
                 for offset in range(s.cfg_sq_size // s.cfg_max_threads):
-                    local_idx = (local_tail - 1 - offset) % s.cfg_sq_per_thread
-                    if local_idx == (local_sq_head - 1) % s.cfg_sq_per_thread:
-                        break  # reached load's sqIt — stop
+                    local_idx = (local_sq_head - 1 - offset) % s.cfg_sq_per_thread
+                    if local_idx == (local_store_head - 1) % s.cfg_sq_per_thread:
+                        break  # reached SQ head — stop
                     idx = base + local_idx
                     entry = s.state_sq[idx]
                     if not entry["valid"] or not entry["eff_addr_valid"]:
@@ -946,15 +976,26 @@ class SQStoreCL(Component):
                             entry["split"]["frag0_paddr"],
                             entry["split"]["frag0_size"],
                             idx,
+                            entry["seqnum"],
+                            entry["pc"],
+                            entry["tid"],
                         )
                         s.violation_check(
                             entry["split"]["frag1_paddr"],
                             entry["split"]["frag1_size"],
                             idx,
+                            entry["seqnum"],
+                            entry["pc"],
+                            entry["tid"],
                         )
                     else:
                         s.violation_check(
-                            entry["phys_addr"], entry["size"], idx
+                            entry["phys_addr"],
+                            entry["size"],
+                            idx,
+                            entry["seqnum"],
+                            entry["pc"],
+                            entry["tid"],
                         )
                 # ADR 0027: data_valid gates the executed transition.
                 # If STD already delivered data (STD-before-STA), go directly

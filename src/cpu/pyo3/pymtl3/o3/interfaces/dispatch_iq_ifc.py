@@ -44,6 +44,11 @@ class IQDispatchReq:
     # iq_set_dependency call (via IQ parent's increment_src_count on the
     # consumer's entry). Entry becomes ready-eligible when count reaches 0.
     pending_src_count: int = 0
+    # ADR 0034: SRE (Squash Range Entry) ID assigned by the IQ parent at
+    # dispatch time. Identifies which speculation epoch this instruction
+    # belongs to. Stored in the IQ entry and used for the dynamic issue-time
+    # squash check against the SRE shadow.
+    sre_id: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {

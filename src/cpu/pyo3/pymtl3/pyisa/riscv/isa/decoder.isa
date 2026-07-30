@@ -1275,7 +1275,7 @@ decode QUADRANT default Unknown::unknown() {
                 }});
                 0x3: sltiu({{
                     Rd = 1 if Rs1 & 0xFFFFFFFFFFFFFFFF < imm else 0
-                }}, uint64_t, imm_code = {{ imm = sext(IMM12 & 0xFFFFFFFFFFFFFFFF, 12); }});
+                }}, uint64_t, imm_code = {{ imm = sext(IMM12, 12) & 0xFFFFFFFFFFFFFFFF; }});
                 0x4: xori({{
                     Rd = rvSext(Rs1 ^ imm)
                 }}, uint64_t);

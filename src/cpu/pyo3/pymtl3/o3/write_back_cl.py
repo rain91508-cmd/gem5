@@ -381,6 +381,14 @@ class WriteBackCL(Component):
                     continue
                 for d in range(bundle.dest_count):
                     if bundle.wbinfo.dest_phys_reg[d] == phys_reg_flat:
+                        if os.environ.get("BGE_DEBUG"):
+                            print(
+                                f"[BYPASS_HIT] pr={phys_reg_flat} src=state_buf "
+                                f"slot={slot} sn={bundle.seqnum} tid={bundle.tid} "
+                                f"data=0x{bundle.result_data[d].data:x} "
+                                f"processed={s.state_completion_processed[slot]}",
+                                flush=True,
+                            )
                         return (True, bundle.result_data[d].data)
             # Also scan pending_completion_inserts (current-cycle M-phase
             # inserts not yet committed to state_completion_buf by
@@ -397,6 +405,13 @@ class WriteBackCL(Component):
                     continue
                 for d in range(bundle.dest_count):
                     if bundle.wbinfo.dest_phys_reg[d] == phys_reg_flat:
+                        if os.environ.get("BGE_DEBUG"):
+                            print(
+                                f"[BYPASS_HIT] pr={phys_reg_flat} src=pending "
+                                f"sn={bundle.seqnum} tid={bundle.tid} "
+                                f"data=0x{bundle.result_data[d].data:x}",
+                                flush=True,
+                            )
                         return (True, bundle.result_data[d].data)
             return (False, 0)
 
@@ -539,8 +554,25 @@ class WriteBackCL(Component):
                     max_sn = s.state_squash_max_seqnum[bundle.tid]
                     if bnd < bundle.seqnum <= max_sn:
                         is_squashed = True
+                    if os.environ.get("BGE_DEBUG"):
+                        print(
+                            f"[WB_SQUASH_CHK] sn={bundle.seqnum} tid={bundle.tid} "
+                            f"bnd={bnd} max_sn={max_sn} is_squashed={is_squashed} "
+                            f"dest={bundle.wbinfo.dest_phys_reg[:bundle.dest_count]}",
+                            flush=True,
+                        )
 
                 if is_squashed:
+                    if os.environ.get("BGE_DEBUG"):
+                        print(
+                            f"[WB_SQUASHED] sn={bundle.seqnum} tid={bundle.tid} "
+                            f"dest_count={bundle.dest_count} "
+                            f"data0=0x{bundle.result_data[0].data:x}"
+                            if bundle.dest_count > 0
+                            else f"[WB_SQUASHED] sn={bundle.seqnum} tid={bundle.tid} "
+                            f"dest_count=0",
+                            flush=True,
+                        )
                     # ADR 0033 §10, §15: legacy wb_wake_destreg removed.
                     # Squashed completions do NOT fire wakeup — the IQ
                     # entry was already deallocated by fu_real_complete at
@@ -572,6 +604,13 @@ class WriteBackCL(Component):
                                 s.rf_write[cls][w](
                                     phys_reg, bundle.result_data[d].data
                                 )
+                                if os.environ.get("BGE_DEBUG"):
+                                    print(
+                                        f"[WB_RF_WRITE] sn={bundle.seqnum} "
+                                        f"pr={phys_reg} cls={cls} "
+                                        f"data=0x{bundle.result_data[d].data:x}",
+                                        flush=True,
+                                    )
                                 port_alloc[cls] += 1
                     if bundle.wbinfo.csr_write_valid:
                         # Use new_csr_val (NEW CSR value = rs1) from WBInfo,
@@ -707,6 +746,14 @@ class WriteBackCL(Component):
                 # pending_squash_boundary has been cleared (step 4),
                 # so they are NOT affected.
                 n_inserts = len(s.pending_completion_inserts)
+                if n_inserts > 0 and os.environ.get("BGE_DEBUG"):
+                    sns = [s.pending_completion_inserts[i].seqnum
+                           for i in range(min(n_inserts, s.cfg_max_width + 1))]
+                    print(
+                        f"[WB_UP_CLEAR] n_inserts={n_inserts} "
+                        f"max_width={s.cfg_max_width} sns={sns}",
+                        flush=True,
+                    )
                 for pi in range(s.cfg_max_width):
                     if pi >= n_inserts:
                         break
@@ -725,7 +772,20 @@ class WriteBackCL(Component):
                             s.state_next_slot = (idx + 1) % s.cfg_max_width
                             break
                     else:
-                        pass  # WB-NEW-6: drop silently (defensive)
+                        if os.environ.get("BGE_DEBUG"):
+                            print(
+                                f"[WB_DROP] sn={bundle.seqnum} tid={bundle.tid} "
+                                f"no free slot in completion_buf",
+                                flush=True,
+                            )
+                if n_inserts > s.cfg_max_width and os.environ.get("BGE_DEBUG"):
+                    dropped = [s.pending_completion_inserts[i].seqnum
+                               for i in range(s.cfg_max_width, n_inserts)]
+                    print(
+                        f"[WB_DROP_OVERFLOW] dropped_sns={dropped} "
+                        f"n_inserts={n_inserts} max_width={s.cfg_max_width}",
+                        flush=True,
+                    )
                 s.pending_completion_inserts.clear()
 
                 # ---- 2. Commit pending processed → state ----

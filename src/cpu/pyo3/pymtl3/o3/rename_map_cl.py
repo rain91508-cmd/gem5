@@ -1006,6 +1006,42 @@ class RenameMapCL(Component):
                 s._pending_ckpt_restore = None
                 s._pending_arch_restore = None
             else:
+                # 0. Apply pending commit setEntry (is_commit=True path ONLY).
+                #    MUST run BEFORE arch_map_restore (1a) and
+                #    checkpoint_restore (1b) so that:
+                #      (a) arch_map is updated before arch_map_restore reads it
+                #      (b) stale ckpt_map entries are fixed before
+                #          checkpoint_restore copies them into spec_map
+                #    The is_commit=False path (spec_map write) is deferred
+                #    to step 5 so it runs AFTER the restores (otherwise the
+                #    restore would clobber the spec_map write).  The
+                #    is_commit=False path is currently unused (commit_cl.py
+                #    always sets is_commit=True) but is kept for correctness.
+                if s._pending_commit is not None:
+                    c, a, commit_phys_reg, is_commit, commit_tid = (
+                        s._pending_commit
+                    )
+                    if is_commit:
+                        old_phys = s._state_arch_map[commit_tid][c][a]
+                        s._state_arch_map[commit_tid][c][a] = commit_phys_reg
+                        if os.environ.get("BGE_DEBUG") and (commit_phys_reg.flat_index in (206, 80, 63) or old_phys.flat_index in (206, 80, 63)):
+                            print(f"[ARCH_MAP] tid={commit_tid} rc{c}i{a}: P{old_phys.flat_index} -> P{commit_phys_reg.flat_index}", flush=True)
+                        # Fix stale ckpt_map entries: replace references
+                        # to the freed phys reg (old_phys) with the new
+                        # committed value.  Only scan valid slots for the
+                        # same thread (ckpt_valid + ckpt_tid match).
+                        old_flat = old_phys.flat_index
+                        for slot in range(s._cfg_num_checkpoints):
+                            if not s._state_ckpt_valid[slot]:
+                                continue
+                            if s._state_ckpt_tid[slot] != commit_tid:
+                                continue
+                            ckpt_entry = s._state_ckpt_map[slot][c][a]
+                            if ckpt_entry.flat_index == old_flat:
+                                s._state_ckpt_map[slot][c][a] = commit_phys_reg
+                        s._pending_commit = None
+                    # is_commit=False path is deferred to step 5 below
+
                 # 1a. Apply pending arch_map restore (trap squash recovery,
                 #     Spec Section 3.6 trapSquash).  Highest priority —
                 #     supersedes checkpoint restore and all bypass/setEntry.
@@ -1110,46 +1146,18 @@ class RenameMapCL(Component):
                             )
                     s._pending_set_apply = None
 
-                # 5. Apply pending commit setEntry (Spec Section 4.3).
-                #    is_commit=True: real commit.  Update arch_map only.
-                #    spec_map is owned by rename (path 2: bypass apply)
-                #    and is NOT written here.  The Spec §4.3 setEntry()
-                #    pseudo-code writes spec_map unconditionally, but that
-                #    models a shared-port RTL design where commit and
-                #    squash-recovery share a single SRAM write port and
-                #    rename's write is discarded on conflict.  In this CL
-                #    model, rename_bundle writes spec_map directly (no
-                #    discard mechanism), so a commit-time spec_map write
-                #    would clobber younger speculative writes.  Stale
-                #    ckpt_map entries referencing the freed phys reg are
-                #    updated to prevent use-after-free on squash restore.
-                #    is_commit=False: squash-recovery via commit path,
-                #    update spec_map only.
+                # 5. Apply pending commit setEntry (is_commit=False path only).
+                #    The is_commit=True path was already processed in step 0
+                #    (before the restores).  This deferred path handles
+                #    is_commit=False (squash-recovery via commit path):
+                #    updates spec_map only.  Runs AFTER the restores so the
+                #    restore doesn't clobber the spec_map write.
                 if s._pending_commit is not None:
                     c, a, commit_phys_reg, is_commit, commit_tid = (
                         s._pending_commit
                     )
-                    if is_commit:
-                        old_phys = s._state_arch_map[commit_tid][c][a]
-                        s._state_arch_map[commit_tid][c][a] = commit_phys_reg
-                        # Commit does NOT write spec_map.  spec_map is owned
-                        # by rename (the only legitimate writer of speculative
-                        # state).  Commit only advances arch_map and fixes
-                        # up stale ckpt_map entries (see below).
-                        # Fix stale ckpt_map entries: replace references
-                        # to the freed phys reg (old_phys) with the new
-                        # committed value.  Only scan valid slots for the
-                        # same thread (ckpt_valid + ckpt_tid match).
-                        old_flat = old_phys.flat_index
-                        for slot in range(s._cfg_num_checkpoints):
-                            if not s._state_ckpt_valid[slot]:
-                                continue
-                            if s._state_ckpt_tid[slot] != commit_tid:
-                                continue
-                            ckpt_entry = s._state_ckpt_map[slot][c][a]
-                            if ckpt_entry.flat_index == old_flat:
-                                s._state_ckpt_map[slot][c][a] = commit_phys_reg
-                    else:
+                    # is_commit=True was already handled in step 0
+                    if not is_commit:
                         s._state_spec_map[commit_tid][c][a] = commit_phys_reg
                     s._pending_commit = None
 

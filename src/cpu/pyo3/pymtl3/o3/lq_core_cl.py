@@ -43,13 +43,21 @@ def _sext_load_data(data, size, is_signed):
     For 8-byte loads (ld/lwu is not 8), no extension needed.
     """
     if size >= 8:
-        return data & 0xFFFFFFFFFFFFFFFF
-    if is_signed:
+        result = data & 0xFFFFFFFFFFFFFFFF
+    elif is_signed:
         bit_width = size * 8
         sign_bit = 1 << (bit_width - 1)
         result = (data & (sign_bit - 1)) - (data & sign_bit)
-        return result & 0xFFFFFFFFFFFFFFFF
-    return data & ((1 << (size * 8)) - 1)
+        result = result & 0xFFFFFFFFFFFFFFFF
+    else:
+        result = data & ((1 << (size * 8)) - 1)
+    if os.environ.get("BGE_DEBUG"):
+        print(
+            f"[SEXT] data=0x{data:x} size={size} is_signed={is_signed} "
+            f"-> result=0x{result:x}",
+            flush=True,
+        )
+    return result
 
 
 class LQCoreCL(Component):
@@ -1037,108 +1045,125 @@ class LQCoreCL(Component):
                                 )
                         s.pending_dcache_resp_processed = True
                     else:
-                        # Non-split load response (existing path).
-                        entry["data"] = s.pending_dcache_resp_data
-                        entry["completed"] = True
-                        entry["fsm"] = "complete"
-                        # C3: clear stale-translation flag on D-Cache response
-                        # (full re-execution complete: DTLB -> D-Cache -> clear,
-                        # Spec §3.11).  This is the ONLY site that clears
-                        # has_stale_translation.
-                        entry["has_stale_translation"] = False
-                        # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
-                        # C9: no try/except — direct factory call.
-                        s.lsq_execute_resp(
-                            LSQExecuteRespBundle.create_load(
-                                entry["seqnum"],
-                                entry["tid"],
-                                _sext_load_data(
-                                    s.pending_dcache_resp_data,
-                                    entry["size"],
-                                    entry["is_signed"],
-                                ),
-                                s.pending_dcache_resp_fault,
-                                entry["dest_phys_reg"],
+                        # Non-split load response.
+                        # fsm check: only process if the load is still
+                        # waiting for this D-Cache response. If the fsm
+                        # was reset to 'translated' by up_once_violation_process
+                        # (because an older store's PA became known and
+                        # overlaps), this response carries stale data and
+                        # must be ignored — forward_query will re-run and
+                        # either forward from the store or re-issue a
+                        # D-Cache request.
+                        if entry["fsm"] == "waiting_resp":
+                            if os.environ.get("BGE_DEBUG"):
+                                print(
+                                    f"[DCACHE_RESP] lq_idx={lq_idx} seq={entry['seqnum']} "
+                                    f"pc=0x{entry['pc']:x} data=0x{s.pending_dcache_resp_data:x} "
+                                    f"-> complete",
+                                    flush=True,
+                                )
+                            entry["data"] = s.pending_dcache_resp_data
+                            entry["completed"] = True
+                            entry["fsm"] = "complete"
+                            # C3: clear stale-translation flag on D-Cache response
+                            # (full re-execution complete: DTLB -> D-Cache -> clear,
+                            # Spec §3.11).  This is the ONLY site that clears
+                            # has_stale_translation.
+                            entry["has_stale_translation"] = False
+                            # Bug 5: fire LSQExecuteRespBundle (not 3 positional args).
+                            # C9: no try/except — direct factory call.
+                            s.lsq_execute_resp(
+                                LSQExecuteRespBundle.create_load(
+                                    entry["seqnum"],
+                                    entry["tid"],
+                                    _sext_load_data(
+                                        s.pending_dcache_resp_data,
+                                        entry["size"],
+                                        entry["is_signed"],
+                                    ),
+                                    s.pending_dcache_resp_fault,
+                                    entry["dest_phys_reg"],
+                                )
                             )
-                        )
-                        # ADR 0033 §9: LDA completion — fire fu_real_complete
-                        # so IQ deallocates the entry + wakes dependents.
-                        s.fu_real_complete(
-                            entry["cluster_id"], entry["iq_local_id"]
-                        )
-                        # ADR 0033 §10 Primary path: fire sb_setReg at N
-                        # (same cycle as fu_real_complete). See header comment.
-                        s.sb_setReg(entry["dest_phys_reg"])
-                        # GAP-4A: LR completion sets reservation
-                        if entry.get("is_lr"):
-                            s.set_reservation(entry["phys_addr"], entry["tid"])
-                        # Load-on-load violation scan (ADR 0016) — when a younger
-                        # load completes, scan OLDER LQ entries (same thread, from
-                        # lq_head to this tag exclusive) for possible_load_violation
-                        # flag + PA overlap.  If found, signal violation via the
-                        # existing sticky+ack path (ADR 0003); squash from older load.
-                        # Oldest-wins: drop if violation already valid for this thread.
-                        if not s.state_violation_valid[entry["tid"]]:
-                            ltid = entry["tid"]
-                            lbase = ltid * s.cfg_lq_per_thread
-                            local_tag = lq_idx - lbase
-                            local_head = s.state_lq_head[ltid]
-                            shift = s.cfg_LSQDepCheckShift  # GAP-R3-6
-                            cb_ss = entry["phys_addr"] >> shift
-                            cb_se2 = (
-                                entry["phys_addr"] + entry["size"] - 1
-                            ) >> shift
-                            for loli_offset in range(
-                                s.cfg_lq_size // s.cfg_max_threads
-                            ):
-                                loli_local = (
-                                    local_head + loli_offset
-                                ) % s.cfg_lq_per_thread
-                                if loli_local == local_tag:
-                                    break  # reached the completing load — stop
-                                loli_idx = lbase + loli_local
-                                older = s.state_lq[loli_idx]
-                                if (
-                                    not older["valid"]
-                                    or not older["eff_addr_valid"]
-                                ):
-                                    continue
-                                if not older["possible_load_violation"]:
-                                    continue
-                                os_ = older["phys_addr"] >> shift
-                                oe2 = (
-                                    older["phys_addr"] + older["size"] - 1
+                            # ADR 0033 §9: LDA completion — fire fu_real_complete
+                            # so IQ deallocates the entry + wakes dependents.
+                            s.fu_real_complete(
+                                entry["cluster_id"], entry["iq_local_id"]
+                            )
+                            # ADR 0033 §10 Primary path: fire sb_setReg at N
+                            # (same cycle as fu_real_complete). See header comment.
+                            s.sb_setReg(entry["dest_phys_reg"])
+                            # GAP-4A: LR completion sets reservation
+                            if entry.get("is_lr"):
+                                s.set_reservation(
+                                    entry["phys_addr"], entry["tid"]
+                                )
+                            # Load-on-load violation scan (ADR 0016) — when a
+                            # younger load completes, scan OLDER LQ entries
+                            # (same thread, from lq_head to this tag exclusive)
+                            # for possible_load_violation flag + PA overlap.
+                            # If found, signal violation via the existing
+                            # sticky+ack path (ADR 0003); squash from older load.
+                            # Oldest-wins: drop if violation already valid.
+                            if not s.state_violation_valid[entry["tid"]]:
+                                ltid = entry["tid"]
+                                lbase = ltid * s.cfg_lq_per_thread
+                                local_tag = lq_idx - lbase
+                                local_head = s.state_lq_head[ltid]
+                                shift = s.cfg_LSQDepCheckShift  # GAP-R3-6
+                                cb_ss = entry["phys_addr"] >> shift
+                                cb_se2 = (
+                                    entry["phys_addr"] + entry["size"] - 1
                                 ) >> shift
-                                if os_ <= cb_se2 and cb_ss <= oe2:
-                                    # Violation: stage sticky state for @update_ff.
-                                    # Payload semantics (reusing store-on-load state):
-                                    #   violator_store_* = trigger (younger completing load)
-                                    #   violator_load_*  = squash-from (older snoop-marked load)
-                                    trigger_seq = entry["seqnum"]
-                                    trigger_pc = entry["pc"]
-                                    older_seq = older["seqnum"]
-                                    older_pc = older["pc"]
-                                    s.pending_violation_commit = True
-                                    s.pending_violation_commit_tid = ltid
-                                    s.pending_violation_commit_store_seq = (
-                                        trigger_seq
-                                    )
-                                    s.pending_violation_commit_store_pc = (
-                                        trigger_pc
-                                    )
-                                    s.pending_violation_commit_load_seq = (
-                                        older_seq
-                                    )
-                                    s.pending_violation_commit_load_pc = (
-                                        older_pc
-                                    )
-                                    s.violation_signal(
-                                        trigger_seq,
-                                        trigger_pc,
-                                        older_seq,
-                                        older_pc,
-                                    )
-                                    break
+                                for loli_offset in range(
+                                    s.cfg_lq_size // s.cfg_max_threads
+                                ):
+                                    loli_local = (
+                                        local_head + loli_offset
+                                    ) % s.cfg_lq_per_thread
+                                    if loli_local == local_tag:
+                                        break
+                                    loli_idx = lbase + loli_local
+                                    older = s.state_lq[loli_idx]
+                                    if (
+                                        not older["valid"]
+                                        or not older["eff_addr_valid"]
+                                    ):
+                                        continue
+                                    if not older["possible_load_violation"]:
+                                        continue
+                                    os_ = older["phys_addr"] >> shift
+                                    oe2 = (
+                                        older["phys_addr"]
+                                        + older["size"]
+                                        - 1
+                                    ) >> shift
+                                    if os_ <= cb_se2 and cb_ss <= oe2:
+                                        trigger_seq = entry["seqnum"]
+                                        trigger_pc = entry["pc"]
+                                        older_seq = older["seqnum"]
+                                        older_pc = older["pc"]
+                                        s.pending_violation_commit = True
+                                        s.pending_violation_commit_tid = ltid
+                                        s.pending_violation_commit_store_seq = (
+                                            trigger_seq
+                                        )
+                                        s.pending_violation_commit_store_pc = (
+                                            trigger_pc
+                                        )
+                                        s.pending_violation_commit_load_seq = (
+                                            older_seq
+                                        )
+                                        s.pending_violation_commit_load_pc = (
+                                            older_pc
+                                        )
+                                        break
+                        elif os.environ.get("BGE_DEBUG"):
+                            print(
+                                f"[DCACHE_RESP] lq_idx={lq_idx} seq={entry['seqnum']} "
+                                f"fsm={entry['fsm']} -> DROPPED (stale)",
+                                flush=True,
+                            )
                         s.pending_dcache_resp_processed = True
                 else:
                     # GAP-R3-3: entry freed/reused → count discarded response
@@ -1289,7 +1314,12 @@ class LQCoreCL(Component):
 
                     base = vtid * s.cfg_lq_per_thread
                     local_tail = s.state_lq_tail[vtid]
-                    local_lq_head = s.pending_violation_lq_head - base
+                    # Use LQ's own per-thread head instead of the passed
+                    # lq_head (which is actually the SQ index from
+                    # sq_store_cl.py — a wiring bug). Scanning from the
+                    # current LQ head is correct: all loads in the LQ are
+                    # younger than any store still in the SQ.
+                    local_lq_head = s.state_lq_head[vtid]
                     for offset in range(s.cfg_lq_size // s.cfg_max_threads):
                         local_idx = (
                             local_lq_head + offset
@@ -1300,16 +1330,66 @@ class LQCoreCL(Component):
                         entry = s.state_lq[idx]
                         if not entry["valid"] or not entry["eff_addr_valid"]:
                             continue
-                        if entry["completed"]:
+                        # Only YOUNGER loads (seqnum > store_seqnum) can be
+                        # violators. Older or same-seqnum loads are either
+                        # committed (no recovery possible) or are the store
+                        # itself (AMO LQ+SQ pair shares seqnum).
+                        if entry["seqnum"] <= s.pending_violation_store_seq:
                             continue
                         ls = entry["phys_addr"] >> shift  # GAP-R3-6
                         le2 = (entry["phys_addr"] + entry["size"] - 1) >> shift
                         if ls <= se2 and ss <= le2:
-                            violation_found = True
-                            violator_seqnum = entry["seqnum"]
-                            violator_pc = entry["pc"]
-                            break
+                            # Address overlap with older store detected.
+                            if entry["completed"]:
+                                # Completed load with stale data — violation!
+                                # Spec §3.3: set violation_found, record
+                                # violator seqnum/pc. Oldest matching load
+                                # wins (we scan head→tail, so first match is
+                                # oldest). Recovery: IEW squashes from
+                                # violator_seqnum and re-fetches from
+                                # violator_pc (iew_cl.py up_mispredict).
+                                if not violation_found:
+                                    violation_found = True
+                                    violator_seqnum = entry["seqnum"]
+                                    violator_pc = entry["pc"]
+                                # No break — continue scanning is OK, but
+                                # first match (oldest) wins per Spec §3.3.
+                            elif entry["fsm"] == "waiting_resp":
+                                # Memory-ordering fix: load has issued a
+                                # D-Cache request but the response hasn't
+                                # been processed yet. The pending response
+                                # carries stale data (without this store's
+                                # value). Reset fsm to 'translated' so
+                                # forward_query re-runs with the store's PA
+                                # now known. The stale D-Cache response will
+                                # be dropped by the fsm check in up_process
+                                # (U(up_once_violation_process) <
+                                #  U(up_process) constraint ensures the reset
+                                # is visible before up_process runs).
+                                # No violation flag — load hasn't committed
+                                # with stale data, so no squash needed.
+                                entry["fsm"] = "translated"
+                                if os.environ.get("BGE_DEBUG"):
+                                    print(
+                                        f"[VIOLATION_RESET] lq_idx={idx} "
+                                        f"seq={entry['seqnum']} "
+                                        f"pc=0x{entry['pc']:x} "
+                                        f"fsm=waiting_resp -> translated",
+                                        flush=True,
+                                    )
+                            # Non-completed, non-waiting_resp loads
+                            # (idle/translated/stalled) haven't issued a
+                            # D-Cache request yet — forward_query will
+                            # handle them naturally with the store's PA
+                            # now known.
 
+                    if os.environ.get("BGE_DEBUG"):
+                        print(
+                            f"[VIOLATION] tid={vtid} store_seq={s.pending_violation_store_seq} "
+                            f"store_pa=0x{s.pending_violation_store_pa:x} found={violation_found} "
+                            f"violator_seq={violator_seqnum} violator_pc=0x{violator_pc:x}",
+                            flush=True,
+                        )
                     s.pending_violation_detected = violation_found
                     s.pending_violation_seqnum = violator_seqnum
                     if violation_found:
@@ -1324,12 +1404,9 @@ class LQCoreCL(Component):
                         )
                         s.pending_violation_commit_load_seq = violator_seqnum
                         s.pending_violation_commit_load_pc = violator_pc
-                        s.violation_signal(
-                            s.pending_violation_store_seq,
-                            s.pending_violation_store_pc,
-                            violator_seqnum,
-                            violator_pc,
-                        )
+                        # violation_signal CallerIfcCL is unwired (IEW
+                        # polls pending_violation_commit via up_violation
+                        # @update_once — ADR 0028).
                 else:
                     s.pending_violation_detected = False
                 s.pending_violation_processed = True
@@ -1600,6 +1677,15 @@ class LQCoreCL(Component):
                     fwd_data = result[2] if len(result) > 2 else 0
                     fwd_stalling_seq = result[3] if len(result) > 3 else 0
                     fwd_waiting_data = result[4] if len(result) > 4 else False
+                    if os.environ.get("BGE_DEBUG"):
+                        pa_str = f"0x{phys_addr:x}"
+                        print(
+                            f"[FWD_QUERY] lq_idx={idx} seq={entry['seqnum']} "
+                            f"pc=0x{entry['pc']:x} pa={pa_str} "
+                            f"hit={fwd_hit} partial={fwd_partial} "
+                            f"waiting={fwd_waiting_data} data=0x{fwd_data:x}",
+                            flush=True,
+                        )
 
                 # ADR 0027: waiting_data store matched — dynamic dependency.
                 # C10: Track the waiting_sq_idx on the LQ entry (instead of
@@ -1895,6 +1981,15 @@ class LQCoreCL(Component):
             # (SQ writes pending_violation*, LQ reads it).
             M(s.violation_check) < U(up_once_violation_process),
             M(s.violation_check.rdy) < U(up_once_violation_process),
+            # Memory-ordering fix: up_once_violation_process resets
+            # non-completed overlapping loads' fsm to 'translated' (so
+            # forward_query re-runs with the store's PA now known). Must
+            # run BEFORE up_process (D-Cache response handler) so the
+            # reset fsm is visible when the response handler checks
+            # fsm == 'waiting_resp'. Without this, a same-cycle D-Cache
+            # response could complete the load with stale data before
+            # the violation handler resets it.
+            U(up_once_violation_process) < U(up_process),
         )
 
         # Layer 5: @update_ff

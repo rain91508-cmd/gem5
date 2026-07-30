@@ -203,6 +203,8 @@ class DispatchCL(Component):
                     len(s.state_fifos[tid]) + pending + s.cfg_rename_width
                     > s.cfg_dispatch_fifo_capacity
                 ):
+                    if os.environ.get("BGE_DEBUG") and tid == 0:
+                        print("[DSP_RDY_FALSE] fifo=", len(s.state_fifos[tid]), "pending=", pending, "cap=", s.cfg_dispatch_fifo_capacity, flush=True)
                     return False
             return True
 
@@ -603,10 +605,14 @@ class DispatchCL(Component):
 
                 cur_fsm = s.state_fsm[tid]
                 if cur_fsm == FSM_IDLE or cur_fsm == FSM_SQUASHING:
+                    if os.environ.get("BGE_DEBUG") and tid == 0 and len(s.state_fifos[tid]) > 0:
+                        print("[DSP_SKIP_FSM] fsm=", cur_fsm, "fifo_len=", len(s.state_fifos[tid]), flush=True)
                     continue
 
                 view_count = s.next_dispatch_view_counts[tid]
                 if view_count == 0:
+                    if os.environ.get("BGE_DEBUG") and tid == 0 and len(s.state_fifos[tid]) > 0:
+                        print("[DSP_SKIP_VIEW0] fsm=", cur_fsm, "fifo_len=", len(s.state_fifos[tid]), "filter_bnd=", s.pending_fifo_filter[tid], flush=True)
                     continue
 
                 base = tid * s.cfg_rename_width
@@ -712,6 +718,8 @@ class DispatchCL(Component):
                         if _free < _slot_cost:
                             # Target cluster full — don't pop, don't LSQ
                             # insert. Block this thread's dispatch.
+                            if os.environ.get("BGE_DEBUG") and tid == 0:
+                                print("[DSP_IQ_FULL] cluster=", _cap_cluster_id, "free=", _free, "slot_cost=", _slot_cost, flush=True)
                             if cur_fsm == FSM_RUNNING:
                                 s.pending_fsm_next[tid] = FSM_BLOCKED
                             break
@@ -858,8 +866,21 @@ class DispatchCL(Component):
                             producer_gid = s.next_intra_batch_shadow[src_flat]
                             if producer_gid not in distinct_producers:
                                 distinct_producers.append(producer_gid)
+                            if os.environ.get("BGE_DEBUG") and src_flat == 214:
+                                print(
+                                    f"[DSP_SHADOW] src=P{src_flat} producer_gid={producer_gid} "
+                                    f"seq~{iq_req.inst.seqnum if hasattr(iq_req.inst, 'seqnum') else '?'}",
+                                    flush=True,
+                                )
                         else:
                             ready, producer_gid = s.sb_get_producer(src_flat)
+                            if os.environ.get("BGE_DEBUG") and src_flat == 214:
+                                print(
+                                    f"[DSP_GETPRD] src=P{src_flat} ready={ready} "
+                                    f"producer_gid={producer_gid} "
+                                    f"seq~{iq_req.inst.seqnum if hasattr(iq_req.inst, 'seqnum') else '?'}",
+                                    flush=True,
+                                )
                             if ready:
                                 # Src is ready — no producer to wait for.
                                 # The producer committed+completed before
@@ -898,6 +919,13 @@ class DispatchCL(Component):
                     # non-HW-friendly sort (CL_MODELING_CHECKLIST R24).
                     for producer_gid in distinct_producers:
                         s.iq_set_dependency(producer_gid, my_global_id)
+                        if os.environ.get("BGE_DEBUG") and iq_req.inst and hasattr(iq_req.inst, 'seqnum') and iq_req.inst.seqnum == 1113:
+                            print(
+                                f"[DSP_SETDEP] seq=1113 consumer_gid={my_global_id} "
+                                f"producer_gid={producer_gid} distinct={distinct_producers} "
+                                f"pending_src_count={iq_req.pending_src_count}",
+                                flush=True,
+                            )
 
                     # ADR 0033 §5 step 5: setProducer on Scoreboard for each
                     # dest reg + record in shadow for same-cycle consumers.

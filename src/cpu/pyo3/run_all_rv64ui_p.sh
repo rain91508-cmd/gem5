@@ -1,10 +1,11 @@
 #!/bin/bash
-# Run all rv64ui-p tests with per-test process isolation
-cd /home/cp/gem5/src/cpu/pyo3
-PYO3=/home/cp/gem5/src/cpu/pyo3
+# Run all rv64ui-p tests with per-test process isolation and deterministic scheduling.
+# Usage: ./run_all_rv64ui_p.sh [timeout_per_test]
+cd "$(dirname "$0")"
+PYO3="$(pwd)"
 ISA_DIR="$PYO3/riscv-tests/isa"
 WORKER="$PYO3/_run_one_test_worker.py"
-TIMEOUT=120
+TIMEOUT=${1:-120}
 
 TESTS=(
   rv64ui-p-add rv64ui-p-addi rv64ui-p-addiw rv64ui-p-addw
@@ -31,6 +32,15 @@ NFAIL=0
 NTIME=0
 NERR=0
 NMISS=0
+PASS_LIST=()
+FAIL_LIST=()
+TIME_LIST=()
+
+export PYMTL3_SEED=0
+export PYTHONHASHSEED=0
+
+echo "=== rv64ui-p regression (deterministic, PYMTL3_SEED=0 PYTHONHASHSEED=0) ==="
+echo ""
 
 for name in "${TESTS[@]}"; do
   elf="$ISA_DIR/$name"
@@ -40,27 +50,37 @@ for name in "${TESTS[@]}"; do
     continue
   fi
   t0=$(date +%s)
-  out=$(timeout "$TIMEOUT" python3 -u "$WORKER" "$name" 2>/dev/null)
+  out=$(timeout "$TIMEOUT" python3 "$WORKER" "$name" 2>&1 | tail -1)
   rc=$?
   t1=$(date +%s)
   el=$((t1-t0))
   if [ "$rc" -eq 124 ]; then
     printf "%-25s TIMEOUT (%ds)\n" "$name" "$el"
     NTIME=$((NTIME+1))
-  elif [ "$rc" -ne 0 ]; then
-    printf "%-25s ERROR rc=%d (%ds)\n" "$name" "$rc" "$el"
+    TIME_LIST+=("$name")
+  elif echo "$out" | grep -q " PASS$"; then
+    printf "%-25s PASS (%ds)\n" "$name" "$el"
+    NPASS=$((NPASS+1))
+    PASS_LIST+=("$name")
+  elif echo "$out" | grep -q " TIMEOUT"; then
+    printf "%-25s TIMEOUT (%ds)\n" "$name" "$el"
+    NTIME=$((NTIME+1))
+    TIME_LIST+=("$name")
+  elif echo "$out" | grep -q " ERROR"; then
+    printf "%-25s ERROR (%ds): %s\n" "$name" "$el" "$out"
     NERR=$((NERR+1))
+    FAIL_LIST+=("$name (error)")
   else
-    status=$(echo "$out" | tail -1 | sed 's/^[^ ]* //; s/ [0-9.]*s$//')
-    printf "%-25s %s (%ds)\n" "$name" "$status" "$el"
-    if [ "$status" = "PASS" ]; then
-      NPASS=$((NPASS+1))
-    else
-      NFAIL=$((NFAIL+1))
-    fi
+    printf "%-25s %s (%ds)\n" "$name" "$out" "$el"
+    NFAIL=$((NFAIL+1))
+    FAIL_LIST+=("$name")
   fi
 done
 
 echo ""
 echo "=== SUMMARY ==="
 echo "PASS: $NPASS  FAIL: $NFAIL  TIMEOUT: $NTIME  ERROR: $NERR  MISSING: $NMISS"
+echo ""
+echo "PASS: ${PASS_LIST[*]}"
+echo "FAIL: ${FAIL_LIST[*]}"
+echo "TIME: ${TIME_LIST[*]}"

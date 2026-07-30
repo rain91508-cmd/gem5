@@ -187,6 +187,16 @@ class ReadOperandBaseCL(Component):
                     operands[s_idx] = bq_data
                 else:
                     operands[s_idx] = s.rf_read(src_phys_reg)
+                if os.environ.get("BGE_DEBUG"):
+                    _seq = getattr(inst, "seqnum", -1)
+                    _pc = getattr(inst, "pc", 0)
+                    _val = operands[s_idx]
+                    if _seq in (540, 541, 536, 537, 1113, 733, 734, 533, 523):
+                        print(
+                            f"[READ_OP] seq={_seq} pc=0x{_pc:x} s_idx={s_idx} "
+                            f"P{src_flat} bq_hit={bq_hit} val=0x{_val & 0xFFFFFFFFFFFFFFFF:x}",
+                            flush=True,
+                        )
 
             # MRET/SRET/MNRET return-from-trap handling: read mepc/sepc
             # and priv_mode from CSRFile at Execute time so the FU pool

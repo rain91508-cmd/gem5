@@ -256,6 +256,7 @@ class ROBCL(Component):
         s._pending_insert_req = None
         s._pending_retire_req = None
         s._pending_squash_req = None
+        s._pending_squash_walk_tail = 0  # tail at squash time
         s._pending_clear_can_commit_req = None
         s._pending_wb_update = None
         # Each entry: [req, walk_ptr, in_progress, done, abort]
@@ -479,6 +480,14 @@ class ROBCL(Component):
             resp.ack = True
             if tid < s._cfg_max_threads and s._state_count[tid] == 0:
                 resp.done[tid] = True
+            # Capture tail at squash time for Phase 3 walk boundary.
+            # The walk may start cycles later, by which point new
+            # instructions (seqnum > SQ) have been inserted at the tail.
+            # Without this snapshot, the walk would process those new
+            # entries as if they were squashed, incorrectly freeing
+            # their phys regs (root cause of P208 premature free).
+            if tid < s._cfg_max_threads:
+                s._pending_squash_walk_tail = s._state_tail_ptr[tid]
             s._pending_squash_req = req
             return resp
 
@@ -611,6 +620,12 @@ class ROBCL(Component):
                 # continue walks read from _state_walk_sq (committed from
                 # the pending entry by up_rob_ff).
 
+                if os.environ.get("BGE_DEBUG"):
+                    print(f"[WALK_NEW] tid={tid} SQ={SQ} ckpt={ckpt_seqnum} "
+                          f"head={s._state_head_ptr[tid]} tail={s._state_tail_ptr[tid]} "
+                          f"count={s._state_count[tid]} walk_tail={s._state_walk_tail[tid]}",
+                          flush=True)
+
                 # New walk request
                 if (s._state_replay_walk_in_progress[tid]
                         or s._state_free_walk_in_progress[tid]):
@@ -686,6 +701,15 @@ class ROBCL(Component):
                     if entry.seqnum > SQ:
                         replay_done = True
                         break
+                    # Skip entries already squashed by a previous squash —
+                    # their mappings are already reverted and dest regs
+                    # already freed. Re-processing causes double-free.
+                    if entry.is_squashed:
+                        if max_e > 0:
+                            replay_ptr = (replay_ptr + 1) % max_e
+                        else:
+                            replay_ptr = 0
+                        continue
                     resp.rob_squash_walk_valid[beat_idx] = True
                     resp.rob_squash_walk_seqnum[beat_idx] = entry.seqnum
                     resp.rob_squash_walk_num_dests[beat_idx] = entry.num_dests
@@ -710,14 +734,27 @@ class ROBCL(Component):
                     if entry.seqnum <= SQ:
                         free_done = True
                         break
-                    resp.rob_squash_walk_valid[beat_idx] = True
-                    resp.rob_squash_walk_seqnum[beat_idx] = entry.seqnum
-                    resp.rob_squash_walk_num_dests[beat_idx] = entry.num_dests
-                    for d in range(s._cfg_max_dest_regs):
-                        resp.rob_squash_walk_arch_reg[beat_idx][d] = entry.flat_dest_reg[d]
-                        resp.rob_squash_walk_allocated_new[beat_idx][d] = entry.allocated_new[d]
-                        resp.rob_squash_walk_new_phys_reg[beat_idx][d] = entry.phys_dest_reg[d]
-                    beat_idx += 1
+                    # Stop if we've reached the ROB head (oldest entry).
+                    # The squashing instruction (seqnum=SQ) may have been
+                    # retired by a previous squash, so the seqnum<=SQ check
+                    # alone may never fire — the head check prevents an
+                    # infinite wrap-around loop.
+                    is_at_head = (free_ptr == s._state_head_ptr[tid])
+                    # Skip entries already squashed by a previous squash —
+                    # their dest regs are already freed; re-freeing causes
+                    # double-free (root cause of P208 premature re-alloc).
+                    if not entry.is_squashed:
+                        resp.rob_squash_walk_valid[beat_idx] = True
+                        resp.rob_squash_walk_seqnum[beat_idx] = entry.seqnum
+                        resp.rob_squash_walk_num_dests[beat_idx] = entry.num_dests
+                        for d in range(s._cfg_max_dest_regs):
+                            resp.rob_squash_walk_arch_reg[beat_idx][d] = entry.flat_dest_reg[d]
+                            resp.rob_squash_walk_allocated_new[beat_idx][d] = entry.allocated_new[d]
+                            resp.rob_squash_walk_new_phys_reg[beat_idx][d] = entry.phys_dest_reg[d]
+                        beat_idx += 1
+                    if is_at_head:
+                        free_done = True
+                        break
                     if max_e > 0:
                         free_ptr = (free_ptr - 1) % max_e
                     else:
@@ -725,6 +762,12 @@ class ROBCL(Component):
 
                 resp.rob_replay_walk_done = replay_done
                 resp.rob_free_walk_done = free_done
+
+                if os.environ.get("BGE_DEBUG"):
+                    print(f"[WALK_NEW_END] tid={tid} replay_done={replay_done} "
+                          f"free_done={free_done} beat_idx={beat_idx} "
+                          f"replay_ptr={replay_ptr} free_ptr={free_ptr}",
+                          flush=True)
 
                 s._pending_replay_walk = [req, replay_ptr, not replay_done, replay_done, abort, SQ, ckpt_seqnum, s._state_tail_ptr[tid]]
                 s._pending_free_walk = [req, free_ptr, not free_done, free_done, abort, SQ, ckpt_seqnum, s._state_tail_ptr[tid]]
@@ -742,6 +785,14 @@ class ROBCL(Component):
                 free_ptr = s._state_free_walk_ptr[tid]
                 replay_done = not s._state_replay_walk_in_progress[tid]
                 free_done = not s._state_free_walk_in_progress[tid]
+
+                if os.environ.get("BGE_DEBUG"):
+                    print(f"[WALK_CONT] tid={tid} SQ={SQ} ckpt={ckpt_seqnum} "
+                          f"head={s._state_head_ptr[tid]} tail={s._state_tail_ptr[tid]} "
+                          f"replay_ptr={replay_ptr} free_ptr={free_ptr} "
+                          f"replay_done={replay_done} free_done={free_done} "
+                          f"fip_stall={req.cmt_fip_full}",
+                          flush=True)
 
                 # cmt_fip_full stalls Phase 3 only (ADR 0002)
                 fip_stall = req.cmt_fip_full
@@ -763,6 +814,13 @@ class ROBCL(Component):
                     if entry.seqnum > SQ:
                         replay_done = True
                         break
+                    # Skip entries already squashed by a previous squash.
+                    if entry.is_squashed:
+                        if max_e > 0:
+                            replay_ptr = (replay_ptr + 1) % max_e
+                        else:
+                            replay_ptr = 0
+                        continue
                     resp.rob_squash_walk_valid[beat_idx] = True
                     resp.rob_squash_walk_seqnum[beat_idx] = entry.seqnum
                     resp.rob_squash_walk_num_dests[beat_idx] = entry.num_dests
@@ -788,14 +846,21 @@ class ROBCL(Component):
                         if entry.seqnum <= SQ:
                             free_done = True
                             break
-                        resp.rob_squash_walk_valid[beat_idx] = True
-                        resp.rob_squash_walk_seqnum[beat_idx] = entry.seqnum
-                        resp.rob_squash_walk_num_dests[beat_idx] = entry.num_dests
-                        for d in range(s._cfg_max_dest_regs):
-                            resp.rob_squash_walk_arch_reg[beat_idx][d] = entry.flat_dest_reg[d]
-                            resp.rob_squash_walk_allocated_new[beat_idx][d] = entry.allocated_new[d]
-                            resp.rob_squash_walk_new_phys_reg[beat_idx][d] = entry.phys_dest_reg[d]
-                        beat_idx += 1
+                        # Stop if we've reached the ROB head (oldest entry).
+                        is_at_head = (free_ptr == s._state_head_ptr[tid])
+                        # Skip entries already squashed by a previous squash.
+                        if not entry.is_squashed:
+                            resp.rob_squash_walk_valid[beat_idx] = True
+                            resp.rob_squash_walk_seqnum[beat_idx] = entry.seqnum
+                            resp.rob_squash_walk_num_dests[beat_idx] = entry.num_dests
+                            for d in range(s._cfg_max_dest_regs):
+                                resp.rob_squash_walk_arch_reg[beat_idx][d] = entry.flat_dest_reg[d]
+                                resp.rob_squash_walk_allocated_new[beat_idx][d] = entry.allocated_new[d]
+                                resp.rob_squash_walk_new_phys_reg[beat_idx][d] = entry.phys_dest_reg[d]
+                            beat_idx += 1
+                        if is_at_head:
+                            free_done = True
+                            break
                         if max_e > 0:
                             free_ptr = (free_ptr - 1) % max_e
                         else:
@@ -1037,6 +1102,12 @@ class ROBCL(Component):
                             s._state_squash_it[stid] = (tail - 1) % max_e
                         else:
                             s._state_squash_it[stid] = 0
+                        # Save tail at squash time for Phase 3 walk boundary.
+                        # Captured in _rob_squash_method (CalleeIfcCL) when
+                        # the squash request arrived. This prevents the walk
+                        # from processing new entries inserted after the
+                        # squash (which also have seqnum > SQ).
+                        s._state_walk_tail[stid] = s._pending_squash_walk_tail
 
             # 4. Process squash invalidation walk (spec Section 3.5)
             for tid in range(s._cfg_max_threads):
