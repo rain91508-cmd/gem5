@@ -173,6 +173,27 @@ class SQStoreCL(Component):
             return result
 
         s.state_sq = _make_sq_entries()
+        # Staged per-writer buffer chain (ADR: R14b single-writer next).
+        # Each entry-writer @update_once owns exactly ONE next_sq_* buffer and
+        # seeds it from the previous writer's buffer via a shallow list alias
+        # (list(prev)), so every next_sq_*[i] is the SAME dict object as
+        # state_sq[i].  This preserves external between-tick pokes to
+        # state_sq[i][field] (sub-block tests): the @update_ff commit rebinds
+        # state_sq to the previous tail, but it points back to the identical
+        # dict objects that were poked, and the seeder (next_sq_B = state_sq)
+        # carries them forward.  "split" is read-only within the chain, so
+        # sharing dict objects across writers is safe.  Chain order:
+        #   B(copy) -> A(process) -> T(translated) -> W(waiting) -> dep
+        #   -> E(executed) -> WB(writeback) -> tlbi(mark) -> G(scan) -> commit
+        s.next_sq_B = _make_sq_entries()
+        s.next_sq_A = _make_sq_entries()
+        s.next_sq_T = _make_sq_entries()
+        s.next_sq_W = _make_sq_entries()
+        s.next_sq_dep = _make_sq_entries()
+        s.next_sq_E = _make_sq_entries()
+        s.next_sq_WB = _make_sq_entries()
+        s.next_sq_tlbi = _make_sq_entries()
+        s.next_sq_G = _make_sq_entries()
         # Per-thread head/tail/count (Spec §2.1)
         s.state_store_head = [0] * s.cfg_max_threads  # local head index
         s.state_store_tail = [0] * s.cfg_max_threads  # local tail index
@@ -476,8 +497,13 @@ class SQStoreCL(Component):
                         flush=True,
                     )
                 for offset in range(s.cfg_sq_per_thread):
-                    local_idx = (local_sq_head - 1 - offset) % s.cfg_sq_per_thread
-                    if local_idx == (local_store_head - 1) % s.cfg_sq_per_thread:
+                    local_idx = (
+                        local_sq_head - 1 - offset
+                    ) % s.cfg_sq_per_thread
+                    if (
+                        local_idx
+                        == (local_store_head - 1) % s.cfg_sq_per_thread
+                    ):
                         break  # reached SQ head — stop
                     idx = base + local_idx
                     entry = s.state_sq[idx]
@@ -700,10 +726,7 @@ class SQStoreCL(Component):
             def method(producer_seq, lq_idx):
                 for sq_idx in range(s.cfg_sq_size):
                     entry = s.state_sq[sq_idx]
-                    if (
-                        entry["valid"]
-                        and entry["seqnum"] == producer_seq
-                    ):
+                    if entry["valid"] and entry["seqnum"] == producer_seq:
                         entry["dependents"][lq_idx] = True
                         break
 
@@ -789,8 +812,29 @@ class SQStoreCL(Component):
         # cl_check: allow=R15  Same-tick state_sq visibility required for
         # combined-call pattern (insert+execute_store same cycle) and fsm
         # state transitions read by subsequent @update_once blocks.
+        # 5-layer: mirror state into next_ so update_once writes land in next_
+        @update_once
+        def up_copy_sq_state_to_next():
+            # FIRST writer in the staged chain: alias state_sq (shallow — each
+            # next_sq_B[i] IS the same dict object as state_sq[i]).  We must NOT
+            # deepcopy / reconstruct here: sub-block tests poke state_sq[i][field]
+            # directly BETWEEN ticks, and the @update_ff commit (up_clear) runs
+            # BEFORE this block, rebinding state_sq to the previous tick's chain
+            # tail.  A shallow alias preserves those pokes: the committed list
+            # points back to the very same dict objects that were poked, so the
+            # chain carries them forward intact.  This mirrors the original
+            # up_copy semantics (next_sq = list(state_sq)).  "split" is read-only
+            # / whole-replaced within the chain (never mutated in place), so
+            # sharing dict objects across writers is safe.
+            # R14b: this is the ONLY @update_once that assigns next_sq_B; every
+            # sibling stepper owns its own next_sq_* buffer, so the multi-writer
+            # waiver is no longer needed.
+            s.next_sq_B = s.state_sq
+
         @update_once
         def up_process():
+            # Seed A from B (shallow alias: same dict objects, preserving pokes).
+            s.next_sq_A = list(s.next_sq_B)
             # Process insert — dispatch insert (phys_addr set later by set_phys_addr)
             # ADR 0024 D1: sq_idx is passed in from the parent (dispatch-time
             # allocation).  state_store_tail is kept as a mirror (advanced in
@@ -798,7 +842,7 @@ class SQStoreCL(Component):
             if s.pending_insert and not s.pending_insert_processed:
                 tid = s.pending_insert_tid
                 idx = s.pending_insert_sq_idx  # ADR 0024 D1: use passed-in idx
-                entry = s.state_sq[idx]
+                entry = s.next_sq_A[idx]
                 entry["valid"] = True
                 entry["seqnum"] = s.pending_insert_seqnum
                 entry["phys_addr"] = 0
@@ -866,8 +910,8 @@ class SQStoreCL(Component):
                 and not s.pending_set_phys_addr_processed
             ):
                 idx = s.pending_set_phys_addr_idx
-                if idx < s.cfg_sq_size and s.state_sq[idx]["valid"]:
-                    entry = s.state_sq[idx]
+                if idx < s.cfg_sq_size and s.next_sq_A[idx]["valid"]:
+                    entry = s.next_sq_A[idx]
                     entry["phys_addr"] = s.pending_set_phys_addr_paddr
                     entry["eff_addr_valid"] = True
                     if entry["fsm"] == "idle":
@@ -903,11 +947,16 @@ class SQStoreCL(Component):
                 # Break when we've scanned past store_head (reached
                 # store_head-1).
                 for offset in range(s.cfg_sq_size // s.cfg_max_threads):
-                    local_idx = (local_sq_head - 1 - offset) % s.cfg_sq_per_thread
-                    if local_idx == (local_store_head - 1) % s.cfg_sq_per_thread:
+                    local_idx = (
+                        local_sq_head - 1 - offset
+                    ) % s.cfg_sq_per_thread
+                    if (
+                        local_idx
+                        == (local_store_head - 1) % s.cfg_sq_per_thread
+                    ):
                         break  # reached SQ head — stop
                     idx = base + local_idx
-                    entry = s.state_sq[idx]
+                    entry = s.next_sq_A[idx]
                     if not entry["valid"] or not entry["eff_addr_valid"]:
                         continue
                     # G2: split stores are non-forwardable (ADR 0021 C10)
@@ -959,12 +1008,14 @@ class SQStoreCL(Component):
         # up_once_dependents_broadcast/store_executed observe fsm='executed'.
         @update_once
         def up_once_store_translated():
+            # Seed T from A (shallow alias).
+            s.next_sq_T = list(s.next_sq_A)
             for idx in range(s.cfg_sq_size):
-                if s.state_sq[idx]["fsm"] != "translated":
+                if s.next_sq_T[idx]["fsm"] != "translated":
                     continue
-                if not s.state_sq[idx]["valid"]:
+                if not s.next_sq_T[idx]["valid"]:
                     continue
-                entry = s.state_sq[idx]
+                entry = s.next_sq_T[idx]
                 if entry["non_spec"]:
                     continue
                 # Stage B: EA capture (eff_addr_valid already set by set_phys_addr)
@@ -1017,8 +1068,10 @@ class SQStoreCL(Component):
         # so broadcast/store_executed blocks observe fsm='executed'.
         @update_once
         def up_once_waiting_data_to_executed():
+            # Seed W from T (shallow alias).
+            s.next_sq_W = list(s.next_sq_T)
             for idx in range(s.cfg_sq_size):
-                entry = s.state_sq[idx]
+                entry = s.next_sq_W[idx]
                 # Valid guard: squash sets valid=False but does NOT reset fsm.
                 # If data_valid is later set to True by the parent's STD path
                 # (line ~1199 in lsq_parent_cl.py) on an already-squashed entry,
@@ -1066,6 +1119,8 @@ class SQStoreCL(Component):
         # one-shot flag) required to prevent duplicate broadcasts.
         @update_once
         def up_once_dependents_broadcast():
+            # Seed dep from W (shallow alias).
+            s.next_sq_dep = list(s.next_sq_W)
             # Refresh cursor from committed state (advanced in @update_ff
             # last cycle). next_* is the working copy this block advances.
             s.next_dependents_scan_cursor = s.state_dependents_scan_cursor
@@ -1078,7 +1133,7 @@ class SQStoreCL(Component):
                     # next cycle resumes from where we stopped.
                     s.next_dependents_scan_cursor = idx
                     break
-                entry = s.state_sq[idx]
+                entry = s.next_sq_dep[idx]
                 # Valid guard: defense-in-depth against squashed entries
                 # that may have fsm='executed' from a pre-squash transition.
                 # C10: no `any(entry["dependents"])` check — broadcast fires
@@ -1109,8 +1164,10 @@ class SQStoreCL(Component):
         # one-shot flag) required to prevent duplicate store_executed calls.
         @update_once
         def up_once_store_executed():
+            # Seed E from dep (shallow alias).
+            s.next_sq_E = list(s.next_sq_dep)
             for idx in range(s.cfg_sq_size):
-                entry = s.state_sq[idx]
+                entry = s.next_sq_E[idx]
                 # Valid guard: defense-in-depth — prevents firing store_executed
                 # on a squashed entry that may have fsm='executed'.
                 if (
@@ -1133,6 +1190,8 @@ class SQStoreCL(Component):
         # required for writeback pipeline progression within the same cycle.
         @update_once
         def up_once_writeback_stores():
+            # Seed WB from E (shallow alias).
+            s.next_sq_WB = list(s.next_sq_E)
             # Refresh next_* from state_* (state_* was committed in @update_ff
             # this cycle).  writeback_stores modifies next_* only when it
             # fires or advances WBIt; @update_ff commits next_* next cycle.
@@ -1151,7 +1210,7 @@ class SQStoreCL(Component):
                 if local_wb_it == local_tail:
                     continue  # no entries to write back
                 idx = base + local_wb_it
-                entry = s.state_sq[idx]
+                entry = s.next_sq_WB[idx]
                 # Skip invalid or already-committed entries (e.g., committed
                 # via direct store_writeback path).  Advance WBIt without
                 # firing a D-Cache write.  Only decrement storesToWB if the
@@ -1334,10 +1393,12 @@ class SQStoreCL(Component):
         # the stale PA.
         @update_once
         def up_once_tlbi_stale_mark():
+            # Seed tlbi from WB (shallow alias).
+            s.next_sq_tlbi = list(s.next_sq_WB)
             for tid in range(s.cfg_max_threads):
                 if s.pending_tlbi_inv[tid]:
                     for idx in range(s.cfg_sq_size):
-                        entry = s.state_sq[idx]
+                        entry = s.next_sq_tlbi[idx]
                         if (
                             entry["valid"]
                             and entry["tid"] == tid
@@ -1361,8 +1422,10 @@ class SQStoreCL(Component):
         # translate_req re-issue in the same cycle.
         @update_once
         def up_once_tlbi_stale_scan():
+            # Seed G (tail) from tlbi (shallow alias).
+            s.next_sq_G = list(s.next_sq_tlbi)
             for idx in range(s.cfg_sq_size):
-                entry = s.state_sq[idx]
+                entry = s.next_sq_G[idx]
                 if (
                     entry["valid"]
                     and entry["has_stale_translation"]
@@ -1375,34 +1438,38 @@ class SQStoreCL(Component):
         s.up_once_tlbi_stale_scan = up_once_tlbi_stale_scan
 
         s.add_constraints(
+            # ---- Staged per-writer buffer chain (R14b single-writer next) ----
+            # Each entry-writer @update_once owns exactly ONE next_sq_* buffer and
+            # seeds it from the previous writer's buffer (shallow list alias), so
+            # interface calls inlined in a writer read that writer's own in-progress
+            # edits.  Chain order (also satisfies all legacy < orderings below):
+            #   B(copy) -> A(process) -> T(translated) -> W(waiting)
+            #   -> dep(broadcast) -> E(executed) -> WB(writeback)
+            #   -> tlbi(mark) -> G(scan) -> commit(next_sq_G)
+            U(up_copy_sq_state_to_next) < U(up_process),
             U(up_process) < U(up_once_store_translated),
-            U(up_process) < U(up_once_writeback_stores),
+            U(up_once_store_translated) < U(up_once_waiting_data_to_executed),
+            U(up_once_waiting_data_to_executed)
+            < U(up_once_dependents_broadcast),
+            U(up_once_dependents_broadcast) < U(up_once_store_executed),
+            U(up_once_store_executed) < U(up_once_writeback_stores),
+            U(up_once_writeback_stores) < U(up_once_tlbi_stale_mark),
+            U(up_once_tlbi_stale_mark) < U(up_once_tlbi_stale_scan),
+            # --- Legacy data-dependency orderings (subsumed by the chain) ---
+            # ADR 0024 D3 (C3): store_translated sets fsm='executed' before
+            # dependents_broadcast checks it.
+            # ADR 0024 D5 (N1): store_translated sets fsm='executed' before
+            # store_executed checks it (same pattern as dependents_broadcast).
+            # N1: up_process also sets fsm='executed' (execute path) before
+            # store_executed checks it.
+            # ADR 0027: waiting_data_to_executed sets fsm='executed' before
+            # dependents_broadcast + store_executed check it (same cycle the
+            # STD data arrives via parent.up_process).
             M(s.store_complete) < U(up_once_store_complete_notify),
             # C3: tlbi_inv stores before stale_mark reads
             M(s.tlbi_inv) < U(up_once_tlbi_stale_mark),
             M(s.tlbi_inv.rdy) < U(up_once_tlbi_stale_mark),
-            # C3: U(mark)<U(scan) REMOVED - mark collects indices, @update_ff
-            # applies stale marking. scan reads committed state, breaking the
-            # cross-component cycle: LSQParent -> mark -> scan -> DTLB -> LSQParent.
-            # ADR 0024 D3 (C3): store_translated sets fsm='executed' before
-            # dependents_broadcast checks it.
-            U(up_once_store_translated) < U(up_once_dependents_broadcast),
-            # ADR 0024 D5 (N1): store_translated sets fsm='executed' before
-            # store_executed checks it (same pattern as dependents_broadcast).
-            U(up_once_store_translated) < U(up_once_store_executed),
-            # N1: up_process also sets fsm='executed' (execute path) before
-            # store_executed checks it.
-            U(up_process) < U(up_once_store_executed),
-            # ADR 0027: waiting_data_to_executed sets fsm='executed' before
-            # dependents_broadcast + store_executed check it (same cycle the
-            # STD data arrives via parent.up_process).
-            U(up_once_waiting_data_to_executed)
-            < U(up_once_dependents_broadcast),
-            U(up_once_waiting_data_to_executed) < U(up_once_store_executed),
-            # up_process (parent sets data_valid) before waiting_data_to_executed
-            U(up_process) < U(up_once_waiting_data_to_executed),
-            # PendingVarCheckPass: missing constraint
-            # rdy variant for the existing M<U constraint above.
+            # PendingVarCheckPass: rdy variant for the existing M<U above.
             M(s.store_complete.rdy) < U(up_once_store_complete_notify),
             # insert/set_phys_addr: called from LSQParentCL.up_process (via
             # //= wiring). The M<U would propagate to
@@ -1430,6 +1497,20 @@ class SQStoreCL(Component):
         def up_clear():
             if s.reset:
                 s.state_sq = _make_sq_entries()
+                # R17: reset the staged per-writer chain buffers to the empty
+                # entry shape.  On a non-reset tick these are immediately
+                # reseeded by the shallow alias (next_sq_B = state_sq), so this
+                # has no behavioral effect — it only satisfies the R17 reset
+                # requirement for every declared next_sq_* variable.
+                s.next_sq_B = _make_sq_entries()
+                s.next_sq_A = _make_sq_entries()
+                s.next_sq_T = _make_sq_entries()
+                s.next_sq_W = _make_sq_entries()
+                s.next_sq_dep = _make_sq_entries()
+                s.next_sq_E = _make_sq_entries()
+                s.next_sq_WB = _make_sq_entries()
+                s.next_sq_tlbi = _make_sq_entries()
+                s.next_sq_G = _make_sq_entries()
                 s.state_store_head = [0] * s.cfg_max_threads
                 s.state_store_tail = [0] * s.cfg_max_threads
                 s.state_store_count = [0] * s.cfg_max_threads
@@ -1516,6 +1597,7 @@ class SQStoreCL(Component):
                 s.state_dependents_scan_cursor = 0
                 s.next_dependents_scan_cursor = 0
             else:
+                s.state_sq = s.next_sq_G  # commit chain tail -> state_
                 # C3: Apply stale markings collected by up_once_tlbi_stale_mark.
                 # By committing here, scan reads committed state (no U(mark)<U(scan)).
                 if s.pending_stale_mark_indices:
@@ -1563,9 +1645,7 @@ class SQStoreCL(Component):
                     entry["executed_seen_1"] = new_seen_1
                 # C1: commit the round-robin cursor for
                 # up_once_dependents_broadcast (bounded scan).
-                s.state_dependents_scan_cursor = (
-                    s.next_dependents_scan_cursor
-                )
+                s.state_dependents_scan_cursor = s.next_dependents_scan_cursor
                 if s.pending_insert_processed:
                     tid = s.pending_insert_tid
                     s.state_store_tail[tid] = s.pending_insert_tail

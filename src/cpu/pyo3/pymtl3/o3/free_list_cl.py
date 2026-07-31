@@ -34,6 +34,7 @@ State Invariants:
 
 import os
 import sys
+
 if os.environ.get("SB_TRACE_P180"):
     print(f"[FL_LOAD] free_list_cl.py loaded from {__file__}", flush=True)
 
@@ -47,11 +48,16 @@ if _pymtl3_dir not in sys.path:
 
 from pymtl3 import *
 
-from .interfaces.rename_freelist_ifc import RenameFreeListReq, RenameFreeListResp
 from .interfaces.commit_freelist_ifc import CommitFreeListReq
-from .interfaces.types import PhysRegId, RegId
+from .interfaces.rename_freelist_ifc import (
+    RenameFreeListReq,
+    RenameFreeListResp,
+)
+from .interfaces.types import (
+    PhysRegId,
+    RegId,
+)
 from .params import O3Params as P
-
 
 # ---------------------------------------------------------------------------
 # FreeListCL
@@ -109,13 +115,13 @@ class FreeListCL(Component):
 
         if cfg_num_phys_regs_per_class is None:
             cfg_num_phys_regs_per_class = [
-                P.NumPhysIntRegs,      # 0: Int (256)
-                P.NumPhysFloatRegs,    # 1: Float (256)
-                P.NumPhysVecRegs,      # 2: Vec (256)
-                P.NumPhysVecRegs,      # 3: VecElem (256)
+                P.NumPhysIntRegs,  # 0: Int (256)
+                P.NumPhysFloatRegs,  # 1: Float (256)
+                P.NumPhysVecRegs,  # 2: Vec (256)
+                P.NumPhysVecRegs,  # 3: VecElem (256)
                 P.NumPhysVecPredRegs,  # 4: VecPred (32)
-                P.NumPhysMatRegs,      # 5: Mat (2)
-                P.NumPhysCCRegs,       # 6: CC (0)
+                P.NumPhysMatRegs,  # 5: Mat (2)
+                P.NumPhysCCRegs,  # 6: CC (0)
             ]
         s._cfg_num_phys_regs_per_class = list(cfg_num_phys_regs_per_class)
         s._cfg_max_threads = cfg_max_threads
@@ -159,7 +165,8 @@ class FreeListCL(Component):
                 for i in range(s._cfg_max_phys_regs):
                     if i < n:
                         class_list[i] = _make_phys_reg_id(
-                            reg_class=c, index=i,
+                            reg_class=c,
+                            index=i,
                             flat_index=flat_offset + i,
                         )
                 result[c] = class_list
@@ -208,7 +215,8 @@ class FreeListCL(Component):
             result = [None] * s._cfg_num_renameable_classes
             for c in range(s._cfg_num_renameable_classes):
                 result[c] = (
-                    s._cfg_num_phys_regs_per_class[c] - s._cfg_init_consumed_per_class[c]
+                    s._cfg_num_phys_regs_per_class[c]
+                    - s._cfg_init_consumed_per_class[c]
                 )
             return result
 
@@ -223,7 +231,9 @@ class FreeListCL(Component):
         # cl_check: const_func
         def _make_phys_reg_id(reg_class=0, index=0, flat_index=0):
             """Create a PhysRegId with optional fields."""
-            return PhysRegId(reg_class=reg_class, index=index, flat_index=flat_index)
+            return PhysRegId(
+                reg_class=reg_class, index=index, flat_index=flat_index
+            )
 
         s._make_free_list = _make_free_list
         s._make_head = _make_head
@@ -251,7 +261,7 @@ class FreeListCL(Component):
         s._pending_alloc_class = [0] * s._cfg_alloc_width
         s._pending_free_valid = [False] * s._cfg_alloc_width
         s._pending_free_reg = _make_pending_free_reg()
-        s._fl_trace_cnt = 0
+        s._pending_fl_trace_cnt = 0
 
         # ------------------------------------------------------------------
         # Pre-allocated response object (reused across alloc_req calls,
@@ -314,20 +324,42 @@ class FreeListCL(Component):
                     if c < s._cfg_num_renameable_classes and available[c] > 0:
                         depth = max(1, s._cfg_num_phys_regs_per_class[c])
                         resp.fl_alloc_resp_valid[i] = True
-                        resp.fl_alloc_resp_phys_reg[i] = (
-                            s._state_free_list[c][virtual_head[c]]
-                        )
-                        _alloc_pidx = s._state_free_list[c][virtual_head[c]].flat_index
-                        if os.environ.get("SB_TRACE_P180") and (_alloc_pidx == 180 or s._fl_trace_cnt < 3):
-                            s._fl_trace_cnt += 1
-                            print(f"[FL_ALLOC] P{_alloc_pidx} allocated class={c} head={virtual_head[c]} count={available[c]}", flush=True)
-                        if _alloc_pidx == 180 and os.environ.get("SB_TRACE_P180"):
+                        resp.fl_alloc_resp_phys_reg[i] = s._state_free_list[c][
+                            virtual_head[c]
+                        ]
+                        _alloc_pidx = s._state_free_list[c][
+                            virtual_head[c]
+                        ].flat_index
+                        if os.environ.get("SB_TRACE_P180") and (
+                            _alloc_pidx == 180 or s._pending_fl_trace_cnt < 3
+                        ):
+                            s._pending_fl_trace_cnt += 1
+                            print(
+                                f"[FL_ALLOC] P{_alloc_pidx} allocated class={c} head={virtual_head[c]} count={available[c]}",
+                                flush=True,
+                            )
+                        if _alloc_pidx == 180 and os.environ.get(
+                            "SB_TRACE_P180"
+                        ):
                             import traceback as _tb
-                            print(f"[FL_ALLOC] P180 allocated class={c} head={virtual_head[c]} count={available[c]}", flush=True)
+
+                            print(
+                                f"[FL_ALLOC] P180 allocated class={c} head={virtual_head[c]} count={available[c]}",
+                                flush=True,
+                            )
                             _tb.print_stack()
-                        if os.environ.get("BGE_DEBUG") and _alloc_pidx in (208, 206, 63, 80):
+                        if os.environ.get("BGE_DEBUG") and _alloc_pidx in (
+                            208,
+                            206,
+                            63,
+                            80,
+                        ):
                             import traceback as _tb
-                            print(f"[FL_ALLOC] P{_alloc_pidx} allocated class={c} head={virtual_head[c]} count={available[c]}", flush=True)
+
+                            print(
+                                f"[FL_ALLOC] P{_alloc_pidx} allocated class={c} head={virtual_head[c]} count={available[c]}",
+                                flush=True,
+                            )
                             _tb.print_stack()
                         virtual_head[c] = (virtual_head[c] + 1) % depth
                         available[c] -= 1
@@ -340,7 +372,7 @@ class FreeListCL(Component):
 
             # Set empty flags based on final available counts
             for c in range(s._cfg_num_renameable_classes):
-                resp.fl_alloc_empty[c] = (available[c] == 0)
+                resp.fl_alloc_empty[c] = available[c] == 0
 
             return resp
 
@@ -379,13 +411,28 @@ class FreeListCL(Component):
             for i in range(s._cfg_alloc_width):
                 if req.cmt_fl_free_req_valid[i]:
                     phys_reg = req.cmt_fl_free_phys_reg[i]
-                    if phys_reg.flat_index == 180 and os.environ.get("SB_TRACE_P180"):
-                        print(f"[FL_FREE] P180 freed class={phys_reg.reg_class}", flush=True)
+                    if phys_reg.flat_index == 180 and os.environ.get(
+                        "SB_TRACE_P180"
+                    ):
+                        print(
+                            f"[FL_FREE] P180 freed class={phys_reg.reg_class}",
+                            flush=True,
+                        )
                         import traceback as _tb
+
                         _tb.print_stack()
-                    if os.environ.get("BGE_DEBUG") and phys_reg.flat_index in (208, 206, 63, 80):
+                    if os.environ.get("BGE_DEBUG") and phys_reg.flat_index in (
+                        208,
+                        206,
+                        63,
+                        80,
+                    ):
                         import traceback as _tb
-                        print(f"[FL_FREE] P{phys_reg.flat_index} freed class={phys_reg.reg_class}", flush=True)
+
+                        print(
+                            f"[FL_FREE] P{phys_reg.flat_index} freed class={phys_reg.reg_class}",
+                            flush=True,
+                        )
                         _tb.print_stack()
                     s._pending_free_valid[i] = True
                     s._pending_free_reg[i] = phys_reg
@@ -464,12 +511,10 @@ class FreeListCL(Component):
                             and s._cfg_num_phys_regs_per_class[c] > 0
                         ):
                             depth = max(1, s._cfg_num_phys_regs_per_class[c])
-                            s._state_free_list[c][
-                                s._state_tail[c] % depth
-                            ] = s._pending_free_reg[i]
-                            s._state_tail[c] = (
-                                s._state_tail[c] + 1
-                            ) % depth
+                            s._state_free_list[c][s._state_tail[c] % depth] = (
+                                s._pending_free_reg[i]
+                            )
+                            s._state_tail[c] = (s._state_tail[c] + 1) % depth
                         s._pending_free_valid[i] = False
 
                 # Step C: apply allocations (pop from FIFO) and advance
@@ -483,9 +528,7 @@ class FreeListCL(Component):
                             and s._state_count[c] > 0
                         ):
                             depth = max(1, s._cfg_num_phys_regs_per_class[c])
-                            s._state_head[c] = (
-                                s._state_head[c] + 1
-                            ) % depth
+                            s._state_head[c] = (s._state_head[c] + 1) % depth
                         s._pending_alloc_valid[i] = False
 
                 # Step D: single atomic count update per class (Fix C1:
@@ -493,9 +536,7 @@ class FreeListCL(Component):
                 # single-writer).
                 for c in range(s._cfg_num_renameable_classes):
                     s._state_count[c] = (
-                        s._state_count[c]
-                        + num_pushes[c]
-                        - num_pops[c]
+                        s._state_count[c] + num_pushes[c] - num_pops[c]
                     )
 
         s.up_free_list = up_free_list

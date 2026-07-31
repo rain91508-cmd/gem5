@@ -133,7 +133,8 @@ class IntIQCL(Component):
         s.state_sre_shadow = [None] * s.cfg_max_threads
         # ADR 0034: pending SRE decrement requests — buffered by @update_ff
         # (entry deallocation), fired by up_sre_decrement (@update_once).
-        s.pending_sre_decrement_reqs = []
+        s._state_pending_sre_decrement_reqs = []
+        s._state_next_pending_sre_decrement_reqs = []
 
         # -------------------------------------------------------------------
         # Layer 1 pending: dispatch insert, squash delta
@@ -317,7 +318,9 @@ class IntIQCL(Component):
         # producer of the consumer. The producer_mask + producer_seqnums
         # enable stale-wakeup filtering (see _make_entry).
         # -------------------------------------------------------------------
-        def _increment_src_count_method(consumer_local_idx, producer_global_id, producer_seqnum):
+        def _increment_src_count_method(
+            consumer_local_idx, producer_global_id, producer_seqnum
+        ):
             if 0 <= consumer_local_idx < s.cfg_iq_size:
                 # ADR 0033 §4, §5: Don't check state_entries[idx]["valid"]
                 # here — the consumer entry was just inserted via iq_dispatch
@@ -350,7 +353,9 @@ class IntIQCL(Component):
         def _fu_real_complete_method(producer_local_idx):
             if 0 <= producer_local_idx < s.cfg_iq_size:
                 entry = s.state_entries[producer_local_idx]
-                if os.environ.get("BGE_DEBUG") and (entry["consumer_mask"] & (1 << 37)):
+                if os.environ.get("BGE_DEBUG") and (
+                    entry["consumer_mask"] & (1 << 37)
+                ):
                     print(
                         f"[INTIQ_RTC_BR37] idx={producer_local_idx} valid={entry['valid']} "
                         f"issued={entry['issued']} seq={entry['seqnum']} "
@@ -379,7 +384,9 @@ class IntIQCL(Component):
                     if wakeup_mask and s.broadcast_wakeup.rdy():
                         producer_gid = s.cfg_cluster_base + producer_local_idx
                         producer_seqnum = entry["seqnum"]
-                        s.broadcast_wakeup(producer_gid, producer_seqnum, wakeup_mask)
+                        s.broadcast_wakeup(
+                            producer_gid, producer_seqnum, wakeup_mask
+                        )
                     s.pending_fu_real_completes.append(
                         (wakeup_mask, producer_local_idx)
                     )
@@ -408,7 +415,9 @@ class IntIQCL(Component):
                     f"— wakeup reaches Int/Branch IQ",
                     flush=True,
                 )
-            s.pending_wakeups.append((producer_gid, producer_seqnum, wakeup_mask))
+            s.pending_wakeups.append(
+                (producer_gid, producer_seqnum, wakeup_mask)
+            )
 
         def _wb_wakeup_rdy():
             return True
@@ -442,7 +451,9 @@ class IntIQCL(Component):
                     if wakeup_mask and s.broadcast_wakeup.rdy():
                         producer_gid = s.cfg_cluster_base + producer_local_idx
                         producer_seqnum = entry["seqnum"]
-                        s.broadcast_wakeup(producer_gid, producer_seqnum, wakeup_mask)
+                        s.broadcast_wakeup(
+                            producer_gid, producer_seqnum, wakeup_mask
+                        )
                     s.pending_fu_early_completes.append(
                         (wakeup_mask, producer_local_idx)
                     )
@@ -476,7 +487,9 @@ class IntIQCL(Component):
                     if nack_mask and s.broadcast_nack.rdy():
                         producer_gid = s.cfg_cluster_base + producer_local_idx
                         producer_seqnum = entry["seqnum"]
-                        s.broadcast_nack(producer_gid, producer_seqnum, nack_mask)
+                        s.broadcast_nack(
+                            producer_gid, producer_seqnum, nack_mask
+                        )
                     s.pending_fu_nacks.append((nack_mask, producer_local_idx))
 
         def _fu_nack_rdy():
@@ -618,16 +631,14 @@ class IntIQCL(Component):
                             if s.pending_sre_shadow[_stid] is not None
                             else s.state_sre_shadow[_stid]
                         )
-                        if (
-                            _sre_shadow is not None
-                            and entry["sre_id"] < len(_sre_shadow)
+                        if _sre_shadow is not None and entry["sre_id"] < len(
+                            _sre_shadow
                         ):
                             _sre = _sre_shadow[entry["sre_id"]]
                             if (
                                 _sre["state"] == 2
                                 and entry["inst"]
-                                and entry["inst"].seqnum
-                                > _sre["boundary"]
+                                and entry["inst"].seqnum > _sre["boundary"]
                             ):
                                 entry_sq = True
                     # Skip non-spec entries ONLY if NOT squashed (they need
@@ -722,13 +733,13 @@ class IntIQCL(Component):
                                     _jtid = j_entry["tid"]
                                     _jshadow = (
                                         s.pending_sre_shadow[_jtid]
-                                        if s.pending_sre_shadow[_jtid] is not None
+                                        if s.pending_sre_shadow[_jtid]
+                                        is not None
                                         else s.state_sre_shadow[_jtid]
                                     )
-                                    if (
-                                        _jshadow is not None
-                                        and j_entry["sre_id"] < len(_jshadow)
-                                    ):
+                                    if _jshadow is not None and j_entry[
+                                        "sre_id"
+                                    ] < len(_jshadow):
                                         _jsre = _jshadow[j_entry["sre_id"]]
                                         if (
                                             _jsre["state"] == 2
@@ -764,16 +775,14 @@ class IntIQCL(Component):
                         if s.pending_sre_shadow[tid] is not None
                         else s.state_sre_shadow[tid]
                     )
-                    if (
-                        _sre_shadow is not None
-                        and entry["sre_id"] < len(_sre_shadow)
+                    if _sre_shadow is not None and entry["sre_id"] < len(
+                        _sre_shadow
                     ):
                         _sre = _sre_shadow[entry["sre_id"]]
                         if (
                             _sre["state"] == 2
                             and entry["inst"]
-                            and entry["inst"].seqnum
-                            > _sre["boundary"]
+                            and entry["inst"].seqnum > _sre["boundary"]
                         ):
                             squashed = True
                 # Issue via CallerIfcCL (combinational — same cycle).
@@ -858,7 +867,7 @@ class IntIQCL(Component):
         # -------------------------------------------------------------------
         # Layer 4: @update_once — fire sre_decrement for entry deallocations
         # ADR 0034: @update_ff (section 3c) buffers (sre_id, tid) into
-        # pending_sre_decrement_reqs when an entry is deallocated. This
+        # _state_pending_sre_decrement_reqs when an entry is deallocated. This
         # @update_once block (same cycle, runs AFTER @update_ff) fires
         # s.sre_decrement CallerIfcCL for each buffered request, notifying
         # the IQ parent to decrement the SRE counter. The parent's
@@ -867,10 +876,11 @@ class IntIQCL(Component):
         # -------------------------------------------------------------------
         @update_once
         def up_sre_decrement():
-            for di in range(len(s.pending_sre_decrement_reqs)):
-                _sre_id, _sre_tid = s.pending_sre_decrement_reqs[di]
+            # ADR 0034 (1-cycle): state_ holds the previous tick's buffer,
+            # committed by up_commit. No in-place clear here.
+            for di in range(len(s._state_pending_sre_decrement_reqs)):
+                _sre_id, _sre_tid = s._state_pending_sre_decrement_reqs[di]
                 s.sre_decrement(_sre_id, _sre_tid)
-            s.pending_sre_decrement_reqs.clear()
 
         s.up_sre_decrement = up_sre_decrement
 
@@ -900,8 +910,16 @@ class IntIQCL(Component):
                 # ADR 0034: SRE shadow + decrement buffer
                 s.pending_sre_shadow = [None] * s.cfg_max_threads
                 s.state_sre_shadow = [None] * s.cfg_max_threads
-                s.pending_sre_decrement_reqs = []
+                s._state_pending_sre_decrement_reqs = []
+                s._state_next_pending_sre_decrement_reqs = []
             else:
+                # ADR 0034 (1-cycle): commit previous tick's buffer to state_,
+                # then clear staging. up_sre_decrement (@update_once) reads the
+                # 1-cycle-delayed state_ (no in-place clear, no same-cycle buffer).
+                s._state_pending_sre_decrement_reqs = (
+                    s._state_next_pending_sre_decrement_reqs
+                )
+                s._state_next_pending_sre_decrement_reqs = []
                 # --- 1. Mark issued entries (ADR 0033 §9: don't dealloc at issue) ---
                 # Entry is marked issued=True (NOT deallocated). The entry
                 # survives to retain consumer_mask for wakeup broadcast at
@@ -1071,7 +1089,7 @@ class IntIQCL(Component):
                                 _sre_id = entry.get("sre_id", -1)
                                 _sre_tid = entry["tid"]
                                 if _sre_id >= 0:
-                                    s.pending_sre_decrement_reqs.append(
+                                    s._state_next_pending_sre_decrement_reqs.append(
                                         (_sre_id, _sre_tid)
                                     )
                                 entry["valid"] = False
@@ -1080,8 +1098,12 @@ class IntIQCL(Component):
                                     False  # ADR 0033 §9: clear issued on dealloc
                                 )
                                 entry["consumer_mask"] = 0
-                                entry["producer_mask"] = 0  # stale-consumer-mask fix
-                                entry["producer_seqnums"] = {}  # seqnum-filtering
+                                entry["producer_mask"] = (
+                                    0  # stale-consumer-mask fix
+                                )
+                                entry["producer_seqnums"] = (
+                                    {}
+                                )  # seqnum-filtering
                             entry["acked_mask"] = 0
                             entry["last_ack_mask"] = 0
                             # Clear age_matrix row and col
@@ -1123,7 +1145,9 @@ class IntIQCL(Component):
                             # with the same gid but different instruction is
                             # broadcasting a stale wakeup. Raise an error to
                             # surface the spec gap.
-                            expected_seq = entry["producer_seqnums"].get(p_gid, -1)
+                            expected_seq = entry["producer_seqnums"].get(
+                                p_gid, -1
+                            )
                             if expected_seq != p_seq:
                                 raise AssertionError(
                                     f"[INTIQ_WB_WAKEUP_SEQNUM_MISMATCH] "
@@ -1137,7 +1161,10 @@ class IntIQCL(Component):
                                 )
                             if entry["pending_src_count"] > 0:
                                 entry["pending_src_count"] -= 1
-                                if os.environ.get("BGE_DEBUG") and my_global_id == 37:
+                                if (
+                                    os.environ.get("BGE_DEBUG")
+                                    and my_global_id == 37
+                                ):
                                     print(
                                         f"[INTIQ_DEC37] seq={entry['seqnum']} gid=37 "
                                         f"p_gid={p_gid} p_seq={p_seq} "
@@ -1150,7 +1177,10 @@ class IntIQCL(Component):
                                     # (only if not already issued)
                                     if not entry["issued"]:
                                         entry["all_srcs_ready"] = True
-                                        if os.environ.get("BGE_DEBUG") and my_global_id == 37:
+                                        if (
+                                            os.environ.get("BGE_DEBUG")
+                                            and my_global_id == 37
+                                        ):
                                             print(
                                                 f"[INTIQ_READY37] seq={entry['seqnum']} gid=37 "
                                                 f"all_srcs_ready=True (p_gid={p_gid})",
@@ -1213,7 +1243,9 @@ class IntIQCL(Component):
                             if not (entry["producer_mask"] & (1 << p_gid)):
                                 continue
                             # Checking mechanism: raise on seqnum mismatch.
-                            expected_seq = entry["producer_seqnums"].get(p_gid, -1)
+                            expected_seq = entry["producer_seqnums"].get(
+                                p_gid, -1
+                            )
                             if expected_seq != p_seq:
                                 raise AssertionError(
                                     f"[INTIQ_WB_NACK_SEQNUM_MISMATCH] "

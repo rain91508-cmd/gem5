@@ -146,7 +146,8 @@ class MemIQCL(Component):
         s.state_sre_shadow = [None] * s.cfg_max_threads
         # ADR 0034: pending SRE decrement requests — buffered by @update_ff
         # (entry deallocation), fired by up_sre_decrement (@update_once).
-        s.pending_sre_decrement_reqs = []
+        s._state_pending_sre_decrement_reqs = []
+        s._state_next_pending_sre_decrement_reqs = []
 
         # -------------------------------------------------------------------
         # Layer 1 pending: dispatch insert, squash delta
@@ -357,7 +358,9 @@ class MemIQCL(Component):
         # have no consumers). The producer_mask + producer_seqnums enable
         # stale-wakeup filtering (see int_iq_cl.py _make_entry for details).
         # -------------------------------------------------------------------
-        def _increment_src_count_method(consumer_local_idx, producer_global_id, producer_seqnum):
+        def _increment_src_count_method(
+            consumer_local_idx, producer_global_id, producer_seqnum
+        ):
             if 0 <= consumer_local_idx < s.cfg_iq_size:
                 # ADR 0033 §4, §5: Don't check state_entries[idx]["valid"]
                 # here — the consumer entry was just inserted via iq_dispatch
@@ -412,7 +415,9 @@ class MemIQCL(Component):
                     if wakeup_mask and s.broadcast_wakeup.rdy():
                         producer_gid = s.cfg_cluster_base + producer_local_idx
                         producer_seqnum = entry["seqnum"]
-                        s.broadcast_wakeup(producer_gid, producer_seqnum, wakeup_mask)
+                        s.broadcast_wakeup(
+                            producer_gid, producer_seqnum, wakeup_mask
+                        )
                     # Buffer (wakeup_mask, local_idx) for @update_ff section 3c
                     # to deallocate the LDA entry. Mask is redundant with the
                     # broadcast above but kept for the dealloc path.
@@ -437,7 +442,9 @@ class MemIQCL(Component):
         # AND the producer_seqnum matches the expected seqnum.
         # -------------------------------------------------------------------
         def _wb_wakeup_method(producer_gid, producer_seqnum, wakeup_mask):
-            s.pending_wakeups.append((producer_gid, producer_seqnum, wakeup_mask))
+            s.pending_wakeups.append(
+                (producer_gid, producer_seqnum, wakeup_mask)
+            )
 
         def _wb_wakeup_rdy():
             return True
@@ -471,7 +478,9 @@ class MemIQCL(Component):
                     if wakeup_mask and s.broadcast_wakeup.rdy():
                         producer_gid = s.cfg_cluster_base + producer_local_idx
                         producer_seqnum = entry["seqnum"]
-                        s.broadcast_wakeup(producer_gid, producer_seqnum, wakeup_mask)
+                        s.broadcast_wakeup(
+                            producer_gid, producer_seqnum, wakeup_mask
+                        )
                     s.pending_fu_early_completes.append(
                         (wakeup_mask, producer_local_idx)
                     )
@@ -503,7 +512,9 @@ class MemIQCL(Component):
                     if nack_mask and s.broadcast_nack.rdy():
                         producer_gid = s.cfg_cluster_base + producer_local_idx
                         producer_seqnum = entry["seqnum"]
-                        s.broadcast_nack(producer_gid, producer_seqnum, nack_mask)
+                        s.broadcast_nack(
+                            producer_gid, producer_seqnum, nack_mask
+                        )
                     s.pending_fu_nacks.append((nack_mask, producer_local_idx))
 
         def _fu_nack_rdy():
@@ -661,16 +672,14 @@ class MemIQCL(Component):
                         if s.pending_sre_shadow[tid] is not None
                         else s.state_sre_shadow[tid]
                     )
-                    if (
-                        _sre_shadow is not None
-                        and entry["sre_id"] < len(_sre_shadow)
+                    if _sre_shadow is not None and entry["sre_id"] < len(
+                        _sre_shadow
                     ):
                         _sre = _sre_shadow[entry["sre_id"]]
                         if (
                             _sre["state"] == 2
                             and entry["inst"]
-                            and entry["inst"].seqnum
-                            > _sre["boundary"]
+                            and entry["inst"].seqnum > _sre["boundary"]
                         ):
                             squashed = True
                 # Map uop_type string to MemUopType enum
@@ -764,7 +773,7 @@ class MemIQCL(Component):
         # -------------------------------------------------------------------
         # Layer 4: @update_once — fire sre_decrement for entry deallocations
         # ADR 0034: @update_ff (sections 1 and 3c) buffers (sre_id, tid) into
-        # pending_sre_decrement_reqs when an entry is deallocated (STA/STD at
+        # _state_pending_sre_decrement_reqs when an entry is deallocated (STA/STD at
         # issue, LDA at fu_real_complete). This @update_once block (same
         # cycle, runs AFTER @update_ff) fires s.sre_decrement CallerIfcCL for
         # each buffered request, notifying the IQ parent to decrement the SRE
@@ -772,10 +781,11 @@ class MemIQCL(Component):
         # -------------------------------------------------------------------
         @update_once
         def up_sre_decrement():
-            for di in range(len(s.pending_sre_decrement_reqs)):
-                _sre_id, _sre_tid = s.pending_sre_decrement_reqs[di]
+            # ADR 0034 (1-cycle): state_ holds the previous tick's buffer,
+            # committed by up_commit. No in-place clear here.
+            for di in range(len(s._state_pending_sre_decrement_reqs)):
+                _sre_id, _sre_tid = s._state_pending_sre_decrement_reqs[di]
                 s.sre_decrement(_sre_id, _sre_tid)
-            s.pending_sre_decrement_reqs.clear()
 
         s.up_sre_decrement = up_sre_decrement
 
@@ -813,8 +823,16 @@ class MemIQCL(Component):
                 # ADR 0034: SRE shadow + decrement buffer
                 s.pending_sre_shadow = [None] * s.cfg_max_threads
                 s.state_sre_shadow = [None] * s.cfg_max_threads
-                s.pending_sre_decrement_reqs = []
+                s._state_pending_sre_decrement_reqs = []
+                s._state_next_pending_sre_decrement_reqs = []
             else:
+                # ADR 0034 (1-cycle): commit previous tick's buffer to state_,
+                # then clear staging. up_sre_decrement (@update_once) reads the
+                # 1-cycle-delayed state_ (no in-place clear, no same-cycle buffer).
+                s._state_pending_sre_decrement_reqs = (
+                    s._state_next_pending_sre_decrement_reqs
+                )
+                s._state_next_pending_sre_decrement_reqs = []
                 # --- 1. STA/STD dealloc-at-issue; LDA mark issued=True ---
                 # ADR 0020 narrowed: STA/STD deallocate at first-issue (no
                 # phys-reg dest, bypass WriteBack, no consumers — safe).
@@ -833,7 +851,7 @@ class MemIQCL(Component):
                         _sre_id = entry.get("sre_id", -1)
                         _sre_tid = entry["tid"]
                         if _sre_id >= 0:
-                            s.pending_sre_decrement_reqs.append(
+                            s._state_next_pending_sre_decrement_reqs.append(
                                 (_sre_id, _sre_tid)
                             )
                         # STA/STD: dealloc at issue
@@ -955,7 +973,9 @@ class MemIQCL(Component):
                                     if p_entry["valid"]:
                                         p_entry["pending_src_count"] += 1
                                         p_entry["producer_mask"] |= 1 << p_gid
-                                        p_entry["producer_seqnums"][p_gid] = p_seq
+                                        p_entry["producer_seqnums"][
+                                            p_gid
+                                        ] = p_seq
                                         if p_entry["pending_src_count"] > 0:
                                             p_entry["all_srcs_ready"] = False
                 s.pending_increment_src_counts.clear()
@@ -976,7 +996,7 @@ class MemIQCL(Component):
                             _sre_id = entry.get("sre_id", -1)
                             _sre_tid = entry["tid"]
                             if _sre_id >= 0:
-                                s.pending_sre_decrement_reqs.append(
+                                s._state_next_pending_sre_decrement_reqs.append(
                                     (_sre_id, _sre_tid)
                                 )
                             entry["valid"] = False
@@ -984,7 +1004,9 @@ class MemIQCL(Component):
                             entry["uop_type"] = None
                             entry["issued"] = False
                             entry["consumer_mask"] = 0
-                            entry["producer_mask"] = 0  # stale-consumer-mask fix
+                            entry["producer_mask"] = (
+                                0  # stale-consumer-mask fix
+                            )
                             entry["producer_seqnums"] = {}  # seqnum-filtering
                             entry["acked_mask"] = 0
                             entry["last_ack_mask"] = 0
@@ -1014,7 +1036,9 @@ class MemIQCL(Component):
                             if not (entry["producer_mask"] & (1 << p_gid)):
                                 continue
                             # Checking mechanism: raise on seqnum mismatch.
-                            expected_seq = entry["producer_seqnums"].get(p_gid, -1)
+                            expected_seq = entry["producer_seqnums"].get(
+                                p_gid, -1
+                            )
                             if expected_seq != p_seq:
                                 raise AssertionError(
                                     f"[MEMIQ_WB_WAKEUP_SEQNUM_MISMATCH] "
@@ -1095,7 +1119,9 @@ class MemIQCL(Component):
                             if not (entry["producer_mask"] & (1 << p_gid)):
                                 continue
                             # Checking mechanism: raise on seqnum mismatch.
-                            expected_seq = entry["producer_seqnums"].get(p_gid, -1)
+                            expected_seq = entry["producer_seqnums"].get(
+                                p_gid, -1
+                            )
                             if expected_seq != p_seq:
                                 raise AssertionError(
                                     f"[MEMIQ_WB_NACK_SEQNUM_MISMATCH] "

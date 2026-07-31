@@ -119,6 +119,7 @@ class WriteBackCL(Component):
             return buf
 
         s.state_completion_buf = _make_completion_buf()
+        s.next_completion_buf = _make_completion_buf()
         s.state_completion_processed = [False] * s.cfg_max_width
         s.pending_completion_processed = [False] * s.cfg_max_width
         s.state_next_slot = 0
@@ -140,7 +141,7 @@ class WriteBackCL(Component):
         # WB-NEW-1: Insert ops buffered here. Max 3 simultaneous callers
         # (fu_complete, lsq_execute_resp, direct_complete) per cycle.
         # -------------------------------------------------------------------
-        s.pending_completion_inserts = []  # list of FUCompleteBundle
+        s._state_pending_completion_inserts = []  # list of FUCompleteBundle
         s.pending_issued = [0] * s.cfg_max_threads  # ro_inst_issued delta
         s.pending_complete = [0] * s.cfg_max_threads  # completion delta
         s.pending_squash_boundary = [0] * s.cfg_max_threads  # ic_squash delta
@@ -179,7 +180,7 @@ class WriteBackCL(Component):
         # -------------------------------------------------------------------
         def _fu_complete_method():
             def method(bundle):
-                s.pending_completion_inserts.append(bundle)
+                s._state_pending_completion_inserts.append(bundle)
                 s.pending_complete[bundle.tid] += 1
 
             return method
@@ -237,12 +238,8 @@ class WriteBackCL(Component):
                 s.pending_squash_boundary[tid] = seqnum
                 s.pending_squash_max_seqnum[tid] = max_seqnum
                 for slot in range(s.cfg_max_width):
-                    b = s.state_completion_buf[slot]
-                    if (
-                        b.valid
-                        and b.tid == tid
-                        and b.seqnum > seqnum
-                    ):
+                    b = s.next_completion_buf[slot]
+                    if b.valid and b.tid == tid and b.seqnum > seqnum:
                         b.squashed = True
 
             return method
@@ -284,15 +281,15 @@ class WriteBackCL(Component):
                 return False
             # Check completion buffer (pending WB queue)
             for slot in range(s.cfg_max_width):
-                buf = s.state_completion_buf[slot]
+                buf = s.next_completion_buf[slot]
                 if buf.valid and buf.tid == tid:
                     return False
             # Check pending inserts (not yet applied to buffer)
-            n_inserts = len(s.pending_completion_inserts)
+            n_inserts = len(s._state_pending_completion_inserts)
             for pi in range(s.cfg_max_width):
                 if pi >= n_inserts:
                     break
-                if s.pending_completion_inserts[pi].tid == tid:
+                if s._state_pending_completion_inserts[pi].tid == tid:
                     return False
             return True
 
@@ -308,7 +305,7 @@ class WriteBackCL(Component):
         def _lsq_execute_resp_method():
             def method(bundle):
                 fu_bundle = bundle.to_fu_complete_bundle()
-                s.pending_completion_inserts.append(fu_bundle)
+                s._state_pending_completion_inserts.append(fu_bundle)
                 s.pending_complete[fu_bundle.tid] += 1
 
             return method
@@ -322,9 +319,9 @@ class WriteBackCL(Component):
             used = sum(
                 1
                 for i in range(s.cfg_max_width)
-                if s.state_completion_buf[i].valid
+                if s.next_completion_buf[i].valid
             )
-            pending = len(s.pending_completion_inserts)
+            pending = len(s._state_pending_completion_inserts)
             return (used + pending) < s.cfg_max_width
 
         s.lsq_execute_resp = CalleeIfcCL(
@@ -338,7 +335,7 @@ class WriteBackCL(Component):
         # -------------------------------------------------------------------
         def _direct_complete_method():
             def method(bundle):
-                s.pending_completion_inserts.append(bundle)
+                s._state_pending_completion_inserts.append(bundle)
                 s.pending_complete[bundle.tid] += 1
 
             return method
@@ -374,7 +371,7 @@ class WriteBackCL(Component):
         # -------------------------------------------------------------------
         def _bypass_query_method(phys_reg_flat):
             for slot in range(s.cfg_max_width):
-                bundle = s.state_completion_buf[slot]
+                bundle = s.next_completion_buf[slot]
                 if not bundle.valid:
                     continue
                 if bundle.squashed:
@@ -398,7 +395,7 @@ class WriteBackCL(Component):
             # so the consumer CAN read in the same cycle as the producer's
             # completion. Without this scan, the bypass misses and the
             # consumer reads stale PhysRegFile data.
-            for bundle in s.pending_completion_inserts:
+            for bundle in s._state_pending_completion_inserts:
                 if not bundle.valid:
                     continue
                 if bundle.squashed:
@@ -443,8 +440,19 @@ class WriteBackCL(Component):
         # -------------------------------------------------------------------
         # @update_once: read state_completion_buf, process completions
         # -------------------------------------------------------------------
+        # 5-layer: mirror state into next_ so update_once writes land in next_.
+        # The copy is the first statement of up_process (single @update_once
+        # writer of next_completion_buf) — merged here so R14b (single-writer)
+        # stays satisfied.
         @update_once
         def up_process():
+            # FRAGILITY (R_VAR shallow-copy mirror): list() is a SHALLOW copy —
+            # inner dict entries are shared with state_completion_buf. Same-cycle
+            # read-after-write visibility for @update_once writers depends on
+            # that aliasing. Do NOT switch to deepcopy / per-entry
+            # reconstruction: it would silently add a 1-cycle delay and break
+            # same-cycle semantics.
+            s.next_completion_buf = list(s.state_completion_buf)
             # WB-NEW-10: scan up to cfg_max_width slots per cycle, but
             # only process cfg_writeback_width completions. Invalid/processed
             # slots are skipped (continue) without consuming budget. O(N)
@@ -492,22 +500,27 @@ class WriteBackCL(Component):
             _oldest_mispredict_sn = [0] * s.cfg_max_threads
             _oldest_mispredict_tid = -1
             for slot in range(s.cfg_max_width):
-                b = s.state_completion_buf[slot]
+                b = s.next_completion_buf[slot]
                 if not b.valid:
                     continue
-                if (s.state_completion_processed[slot]
-                        or s.pending_completion_processed[slot]):
+                if (
+                    s.state_completion_processed[slot]
+                    or s.pending_completion_processed[slot]
+                ):
                     continue
                 if b.squashed:
                     continue
                 if not b.branch_mispredict:
                     continue
                 tid = b.tid
-                if (_oldest_mispredict_sn[tid] == 0
-                        or b.seqnum < _oldest_mispredict_sn[tid]):
+                if (
+                    _oldest_mispredict_sn[tid] == 0
+                    or b.seqnum < _oldest_mispredict_sn[tid]
+                ):
                     _oldest_mispredict_sn[tid] = b.seqnum
                     _oldest_mispredict_tid = tid
                     import os as _os
+
                     if _os.environ.get("BGE_DBG", ""):
                         print(
                             f"[WB_PRESCAN] oldest mispredict: sn={b.seqnum}"
@@ -523,15 +536,18 @@ class WriteBackCL(Component):
                     if _oldest_mispredict_sn[tid] == 0:
                         continue
                     for slot in range(s.cfg_max_width):
-                        b = s.state_completion_buf[slot]
-                        if (b.valid and b.tid == tid
-                                and b.seqnum > _oldest_mispredict_sn[tid]):
+                        b = s.next_completion_buf[slot]
+                        if (
+                            b.valid
+                            and b.tid == tid
+                            and b.seqnum > _oldest_mispredict_sn[tid]
+                        ):
                             b.squashed = True
 
             for slot in range(s.cfg_max_width):
                 if processed_count >= s.cfg_writeback_width:
                     break
-                bundle = s.state_completion_buf[slot]
+                bundle = s.next_completion_buf[slot]
                 if not bundle.valid:
                     continue
                 # R15: check both committed + pending processed flags
@@ -565,12 +581,14 @@ class WriteBackCL(Component):
                 if is_squashed:
                     if os.environ.get("BGE_DEBUG"):
                         print(
-                            f"[WB_SQUASHED] sn={bundle.seqnum} tid={bundle.tid} "
-                            f"dest_count={bundle.dest_count} "
-                            f"data0=0x{bundle.result_data[0].data:x}"
-                            if bundle.dest_count > 0
-                            else f"[WB_SQUASHED] sn={bundle.seqnum} tid={bundle.tid} "
-                            f"dest_count=0",
+                            (
+                                f"[WB_SQUASHED] sn={bundle.seqnum} tid={bundle.tid} "
+                                f"dest_count={bundle.dest_count} "
+                                f"data0=0x{bundle.result_data[0].data:x}"
+                                if bundle.dest_count > 0
+                                else f"[WB_SQUASHED] sn={bundle.seqnum} tid={bundle.tid} "
+                                f"dest_count=0"
+                            ),
                             flush=True,
                         )
                     # ADR 0033 §10, §15: legacy wb_wake_destreg removed.
@@ -631,6 +649,7 @@ class WriteBackCL(Component):
                         # removed — IEWCL (merged IEWControl) consumes via the
                         # G5 cfg_wb_mispredict_handler callable exclusively.
                         import os as _os
+
                         if _os.environ.get("BGE_DBG", ""):
                             print(
                                 f"[WB_MISPREDICT] sn={bundle.seqnum} tid={bundle.tid}"
@@ -721,7 +740,7 @@ class WriteBackCL(Component):
                 s.state_in_flight_count = [0] * s.cfg_max_threads
                 s.state_squash_boundary = [0] * s.cfg_max_threads
                 s.state_squash_max_seqnum = [0] * s.cfg_max_threads
-                s.pending_completion_inserts = []
+                s._state_pending_completion_inserts = []
                 s.pending_issued = [0] * s.cfg_max_threads
                 s.pending_complete = [0] * s.cfg_max_threads
                 s.pending_squash_boundary = [0] * s.cfg_max_threads
@@ -730,6 +749,9 @@ class WriteBackCL(Component):
                 s.pending_ic_drain_flag = [False] * s.cfg_max_threads
                 s.state_ic_drain = [False] * s.cfg_max_threads
             else:
+                s.state_completion_buf = (
+                    s.next_completion_buf
+                )  # commit next_ -> state_
                 # ---- 1. Apply pending inserts → state_completion_buf ----
                 # R_FV02: use cfg_max_width bound (compile-time constant), not len()
                 #
@@ -745,10 +767,12 @@ class WriteBackCL(Component):
                 # (redirect-path) bundles arrive in LATER cycles, when
                 # pending_squash_boundary has been cleared (step 4),
                 # so they are NOT affected.
-                n_inserts = len(s.pending_completion_inserts)
+                n_inserts = len(s._state_pending_completion_inserts)
                 if n_inserts > 0 and os.environ.get("BGE_DEBUG"):
-                    sns = [s.pending_completion_inserts[i].seqnum
-                           for i in range(min(n_inserts, s.cfg_max_width + 1))]
+                    sns = [
+                        s._state_pending_completion_inserts[i].seqnum
+                        for i in range(min(n_inserts, s.cfg_max_width + 1))
+                    ]
                     print(
                         f"[WB_UP_CLEAR] n_inserts={n_inserts} "
                         f"max_width={s.cfg_max_width} sns={sns}",
@@ -757,11 +781,12 @@ class WriteBackCL(Component):
                 for pi in range(s.cfg_max_width):
                     if pi >= n_inserts:
                         break
-                    bundle = s.pending_completion_inserts[pi]
+                    bundle = s._state_pending_completion_inserts[pi]
                     _btid = bundle.tid
-                    if (s.pending_squash_boundary[_btid] > 0
-                            and bundle.seqnum
-                            > s.pending_squash_boundary[_btid]):
+                    if (
+                        s.pending_squash_boundary[_btid] > 0
+                        and bundle.seqnum > s.pending_squash_boundary[_btid]
+                    ):
                         bundle.squashed = True
                     slot = s.state_next_slot
                     for offset in range(s.cfg_max_width):
@@ -779,14 +804,16 @@ class WriteBackCL(Component):
                                 flush=True,
                             )
                 if n_inserts > s.cfg_max_width and os.environ.get("BGE_DEBUG"):
-                    dropped = [s.pending_completion_inserts[i].seqnum
-                               for i in range(s.cfg_max_width, n_inserts)]
+                    dropped = [
+                        s._state_pending_completion_inserts[i].seqnum
+                        for i in range(s.cfg_max_width, n_inserts)
+                    ]
                     print(
                         f"[WB_DROP_OVERFLOW] dropped_sns={dropped} "
                         f"n_inserts={n_inserts} max_width={s.cfg_max_width}",
                         flush=True,
                     )
-                s.pending_completion_inserts.clear()
+                s._state_pending_completion_inserts.clear()
 
                 # ---- 2. Commit pending processed → state ----
                 # Track just-committed slots so step 3 clears the buf but

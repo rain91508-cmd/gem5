@@ -85,6 +85,7 @@ class DTLBProbeCL(Component):
             return result
 
         s.state_in_flight = _make_in_flight()
+        s.next_in_flight = _make_in_flight()
 
         # Pending request flags (Layer 1 → @update_once)
         # GAP-R3-5: list-based for multi-port support
@@ -201,12 +202,25 @@ class DTLBProbeCL(Component):
         # cl_check: allow=R15  Same-tick state_in_flight visibility required
         # for multi-stage @update_once pipeline (translate_req → dtlb_resp →
         # l1_resp) and combined-call pattern (translate_req + dtlb_resp same cycle).
+
+        # 5-layer staging: mirror state_in_flight into next_in_flight so up_process
+        # (@update_once) writes land in next_ (not state_), preserving same-cycle
+        # visibility via shared dict objects, without a R_VAR violation.
+        # WARNING (fragility): list() is a SHALLOW copy — inner dict entries are
+        # shared with state_in_flight. Same-cycle read-after-write visibility for
+        # these files (A-pattern) depends on that aliasing. Do NOT switch to a deep
+        # copy or per-entry reconstruction here; that would silently introduce a
+        # 1-cycle delay and break same-cycle semantics for callers.
         @update_once
         def up_process():
+            # 5-layer: mirror state into next_ as the first statement (single
+            # @update_once writer of next_in_flight — merged copy block keeps
+            # R14b single-writer satisfied).
+            s.next_in_flight = list(s.state_in_flight)
             # Process translate_req: send DTLB + L1 probe
             if s.pending_translate_req:
                 tag = s.pending_translate_tag
-                entry = s.state_in_flight[tag]
+                entry = s.next_in_flight[tag]
                 entry["active"] = True
                 entry["vaddr"] = s.pending_translate_vaddr
                 entry["tid"] = s.pending_translate_tid
@@ -252,7 +266,7 @@ class DTLBProbeCL(Component):
             # Process DTLB response
             if s.pending_dtlb_resp:
                 tag = s.pending_dtlb_tag
-                entry = s.state_in_flight[tag]
+                entry = s.next_in_flight[tag]
                 if not entry["active"]:
                     s.pending_dtlb_resp = False
                 else:
@@ -297,7 +311,7 @@ class DTLBProbeCL(Component):
             # Process L1 probe response
             if s.pending_l1_resp:
                 tag = s.pending_l1_tag
-                entry = s.state_in_flight[tag]
+                entry = s.next_in_flight[tag]
                 if not entry["active"]:
                     s.pending_l1_resp = False
                 elif entry["l1_cancelled"]:
@@ -351,6 +365,7 @@ class DTLBProbeCL(Component):
             M(s.dtlb_resp.rdy) < U(up_process),
             M(s.dcache_va_probe_resp) < U(up_process),
             M(s.dcache_va_probe_resp.rdy) < U(up_process),
+            # 5-layer: next_in_flight mirrored at top of up_process.
         )
 
         # Layer 5: @update_ff — clear completed entries
@@ -358,6 +373,7 @@ class DTLBProbeCL(Component):
         def up_clear():
             if s.reset:
                 s.state_in_flight = _make_in_flight()
+                s.next_in_flight = _make_in_flight()
                 s.pending_translate_req = False
                 s.pending_translate_tag = 0
                 s.pending_translate_vaddr = 0
@@ -380,6 +396,8 @@ class DTLBProbeCL(Component):
                 s.pending_result_valid = False
                 s.state_result_valid = False
             else:
+                # commit previous tick's next_in_flight (written by up_process)
+                s.state_in_flight = s.next_in_flight
                 for i in range(s.cfg_max_tags):
                     if s.state_in_flight[i]["result_sent"]:
                         s.state_in_flight[i]["active"] = False

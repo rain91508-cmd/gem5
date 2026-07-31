@@ -227,6 +227,25 @@ class LQCoreCL(Component):
             return result
 
         s.state_lq = _make_lq_entries()
+        # Staged per-writer buffer chain (ADR: R14b single-writer next).
+        # Each entry-writer @update_once owns exactly ONE next_lq_* buffer and
+        # seeds it from the previous writer's buffer, so interface calls inlined
+        # in a writer read that writer's own in-progress edits.  Chain order:
+        #   B(violation) -> A(process) -> D(unstall_pf) -> dep -> tlbi -> G
+        # Each seed is a SHALLOW list alias (list(prev)), so every next_lq_*[i]
+        # is the SAME dict object as state_lq[i].  This preserves external
+        # between-tick pokes to state_lq[i][field] (sub-block tests): the
+        # @update_ff commit rebinds state_lq to the previous tail, but it points
+        # back to the identical dict objects that were poked, so the chain
+        # carries them forward.  "split" is read-only / whole-replaced within the
+        # chain, so sharing dict objects across writers is safe.
+        # The commit @update_ff writes the tail (next_lq_G) back to state_lq.
+        s.next_lq_B = _make_lq_entries()
+        s.next_lq_A = _make_lq_entries()
+        s.next_lq_D = _make_lq_entries()
+        s.next_lq_dep = _make_lq_entries()
+        s.next_lq_tlbi = _make_lq_entries()
+        s.next_lq_G = _make_lq_entries()
         # Per-thread head/tail/count (Spec §2.1)
         s.state_lq_head = [0] * s.cfg_max_threads
         s.state_lq_tail = [0] * s.cfg_max_threads
@@ -746,6 +765,8 @@ class LQCoreCL(Component):
         # the natural pop is silent (no redundant re-fire).
         def _force_ack_squashed_speculation_method():
             def method(tid, squashed_num):
+                # Layer-1 callee: reads the committed snapshot (state_lq) for a
+                # deterministic view independent of the in-tick writer chain.
                 for lq_idx in range(s.cfg_lq_size):
                     e = s.state_lq[lq_idx]
                     if (
@@ -798,6 +819,7 @@ class LQCoreCL(Component):
         # has_stale_translation=1.  Exposed as CalleeIfcCL (R26) — parent
         # wires via //= and calls through a CallerIfcCL port.
         def _has_stale(tid=0):
+            # Layer-1 callee: reads the committed snapshot (state_lq).
             for idx in range(s.cfg_lq_size):
                 entry = s.state_lq[idx]
                 if entry["valid"] and entry["tid"] == tid:
@@ -817,12 +839,17 @@ class LQCoreCL(Component):
                 entry["fault"],
             )
 
-        # Layer 2-4: @update_once
-        # cl_check: allow=R15  Same-tick state_lq visibility required for
-        # combined-call pattern (insert+execute_load same cycle) and fsm
-        # state transitions read by subsequent @update_once blocks.
+        # Layer 2-4: @update_once entry-writer chain (R14b single-writer next).
+        # The former up_copy_lq_state_to_next staging block is removed: each
+        # writer now seeds its OWN next_lq_* buffer from the previous writer in
+        # the chain (see per-block seed lines below).  Same-cycle read-after-
+        # write visibility is preserved WITHIN each writer (it reads/writes its
+        # own buffer) and ACROSS writers by tick ordering + chained seeding.
         @update_once
         def up_process():
+            # Seed A's buffer from B (shallow alias: same dict objects, preserving
+            # any external pokes captured by B's state_lq alias).
+            s.next_lq_A = list(s.next_lq_B)
             # Process insert — dispatch insert (phys_addr set later by set_phys_addr)
             # ADR 0024 D1: lq_idx is passed in from the parent (dispatch-time
             # allocation).  state_lq_tail is kept as a mirror (advanced in
@@ -830,7 +857,7 @@ class LQCoreCL(Component):
             if s.pending_insert and not s.pending_insert_processed:
                 tid = s.pending_insert_tid
                 idx = s.pending_insert_lq_idx  # ADR 0024 D1: use passed-in idx
-                entry = s.state_lq[idx]
+                entry = s.next_lq_A[idx]
                 entry["valid"] = True
                 entry["seqnum"] = s.pending_insert_seqnum
                 entry["phys_addr"] = 0
@@ -890,8 +917,8 @@ class LQCoreCL(Component):
                 and not s.pending_force_complete_processed
             ):
                 idx = s.pending_force_complete_idx
-                if idx < s.cfg_lq_size and s.state_lq[idx]["valid"]:
-                    s.state_lq[idx]["completed"] = True
+                if idx < s.cfg_lq_size and s.next_lq_A[idx]["valid"]:
+                    s.next_lq_A[idx]["completed"] = True
                 s.pending_force_complete_processed = True
 
             # Process set_phys_addr — DTLB translation completed
@@ -900,8 +927,8 @@ class LQCoreCL(Component):
                 and not s.pending_set_phys_addr_processed
             ):
                 idx = s.pending_set_phys_addr_idx
-                if idx < s.cfg_lq_size and s.state_lq[idx]["valid"]:
-                    entry = s.state_lq[idx]
+                if idx < s.cfg_lq_size and s.next_lq_A[idx]["valid"]:
+                    entry = s.next_lq_A[idx]
                     entry["phys_addr"] = s.pending_set_phys_addr_paddr
                     entry["eff_addr_valid"] = True
                     if entry["fsm"] == "idle":
@@ -935,8 +962,8 @@ class LQCoreCL(Component):
                 is_frag1 = s.pending_dcache_resp_is_frag1
                 if is_frag1:
                     # Frag1 response for a split load.
-                    if lq_idx < s.cfg_lq_size and s.state_lq[lq_idx]["valid"]:
-                        entry = s.state_lq[lq_idx]
+                    if lq_idx < s.cfg_lq_size and s.next_lq_A[lq_idx]["valid"]:
+                        entry = s.next_lq_A[lq_idx]
                         entry["frag1_data"] = s.pending_dcache_resp_data
                         entry["frag1_fault"] = s.pending_dcache_resp_fault
                         entry["frag1_received"] = True
@@ -987,8 +1014,8 @@ class LQCoreCL(Component):
                                     entry["phys_addr"], entry["tid"]
                                 )
                     s.pending_dcache_resp_processed = True
-                elif lq_idx < s.cfg_lq_size and s.state_lq[lq_idx]["valid"]:
-                    entry = s.state_lq[lq_idx]
+                elif lq_idx < s.cfg_lq_size and s.next_lq_A[lq_idx]["valid"]:
+                    entry = s.next_lq_A[lq_idx]
                     # C10: If this is a split load in waiting_split_resp,
                     # route frag0 response to the merge path.
                     if (
@@ -1123,7 +1150,7 @@ class LQCoreCL(Component):
                                     if loli_local == local_tag:
                                         break
                                     loli_idx = lbase + loli_local
-                                    older = s.state_lq[loli_idx]
+                                    older = s.next_lq_A[loli_idx]
                                     if (
                                         not older["valid"]
                                         or not older["eff_addr_valid"]
@@ -1133,9 +1160,7 @@ class LQCoreCL(Component):
                                         continue
                                     os_ = older["phys_addr"] >> shift
                                     oe2 = (
-                                        older["phys_addr"]
-                                        + older["size"]
-                                        - 1
+                                        older["phys_addr"] + older["size"] - 1
                                     ) >> shift
                                     if os_ <= cb_se2 and cb_ss <= oe2:
                                         trigger_seq = entry["seqnum"]
@@ -1191,7 +1216,7 @@ class LQCoreCL(Component):
                 block_end = block_addr + s.cfg_cache_block_size - 1
                 force_squash_per_tid = [False] * s.cfg_max_threads
                 for sn_idx in range(s.cfg_lq_size):
-                    sn_entry = s.state_lq[sn_idx]
+                    sn_entry = s.next_lq_A[sn_idx]
                     if not sn_entry["valid"] or not sn_entry["eff_addr_valid"]:
                         continue
                     if sn_entry["completed"]:
@@ -1294,6 +1319,17 @@ class LQCoreCL(Component):
         # different @update_once blocks with no data flow between them.
         @update_once
         def up_once_violation_process():
+            # FIRST writer in the staged chain: alias state_lq (shallow: each
+            # next_lq_B[i] IS the same dict object as state_lq[i]).  We must NOT
+            # deepcopy here — sub-block tests poke state_lq[i][field] directly
+            # BETWEEN ticks, and the @update_ff commit (up_clear) runs BEFORE this
+            # block, rebinding state_lq to the previous tick's chain tail.  A
+            # shallow alias preserves those pokes: the committed list points back
+            # to the very same dict objects that were poked, so the chain carries
+            # them forward intact.  This mirrors the original up_copy semantics
+            # (next_lq = list(state_lq)).  "split" is read-only / whole-replaced
+            # within the chain (never mutated in place), so sharing is safe.
+            s.next_lq_B = s.state_lq
             # Process violation_check — scan LQ for address overlap (PA-based)
             # Sticky+ack: drop if violation already valid (oldest-store-wins, Spec §3.7)
             # Per-thread partition scan + per-thread sticky state (Spec §2.1, §3.7)
@@ -1326,7 +1362,7 @@ class LQCoreCL(Component):
                         if local_idx == local_tail:
                             break
                         idx = base + local_idx
-                        entry = s.state_lq[idx]
+                        entry = s.next_lq_B[idx]
                         if not entry["valid"] or not entry["eff_addr_valid"]:
                             continue
                         # Only YOUNGER loads (seqnum > store_seqnum) can be
@@ -1423,10 +1459,12 @@ class LQCoreCL(Component):
         # required so up_once_load_translated picks up un-stalled entries.
         @update_once
         def up_once_unstall_partial_forward():
+            # Chain seed: reconstruct from A's buffer.
+            s.next_lq_D = list(s.next_lq_A)
             if s.pending_store_complete_notify:
                 notify_seq = s.pending_store_complete_notify_seqnum
                 for idx in range(s.cfg_lq_size):
-                    entry = s.state_lq[idx]
+                    entry = s.next_lq_D[idx]
                     if not entry["valid"] or not entry.get("stalled", False):
                         continue
                     if entry["stalling_store_seq"] == notify_seq:
@@ -1460,6 +1498,8 @@ class LQCoreCL(Component):
         # pending_producers) required so un-stalled loads resume this cycle.
         @update_once
         def up_once_dependents_unstall():
+            # Chain seed: reconstruct from D's buffer.
+            s.next_lq_dep = list(s.next_lq_D)
             if s.pending_dependents_update:
                 bv = s.pending_dependents_update_dependents
                 sq_idx = s.pending_dependents_update_sq_idx
@@ -1469,7 +1509,7 @@ class LQCoreCL(Component):
                         # this LQ bit set OR the LQ entry's waiting_sq_idx
                         # matches the broadcast sq_idx (dynamic discovery).
                         static_match = lq_idx < len(bv) and bv[lq_idx]
-                        entry = s.state_lq[lq_idx]
+                        entry = s.next_lq_dep[lq_idx]
                         dynamic_match = entry.get(
                             "waiting_sq_idx", -1
                         ) == sq_idx and entry.get("stalled", False)
@@ -1523,11 +1563,13 @@ class LQCoreCL(Component):
         # up_once_tlbi_stale_scan (runs after mark) within the same tick.
         @update_once
         def up_once_tlbi_stale_mark():
+            # Chain seed: reconstruct from dep's buffer.
+            s.next_lq_tlbi = list(s.next_lq_dep)
             for tid in range(s.cfg_max_threads):
                 if not s.pending_tlbi_inv[tid]:
                     continue
                 for idx in range(s.cfg_lq_size):
-                    entry = s.state_lq[idx]
+                    entry = s.next_lq_tlbi[idx]
                     if not entry["valid"]:
                         continue
                     if entry["tid"] != tid:
@@ -1552,6 +1594,10 @@ class LQCoreCL(Component):
         # (full re-execution: DTLB -> D-Cache -> clear, §3.11).
         @update_once
         def up_once_tlbi_stale_scan():
+            # Outside the writer chain (read-only): reads the committed snapshot
+            # state_lq, which holds the OLD has_stale_translation (constraint
+            # U(scan) < U(mark) — see comment above); re-translation is deferred
+            # to the next tick by design.
             for idx in range(s.cfg_lq_size):
                 entry = s.state_lq[idx]
                 if not entry["valid"]:
@@ -1582,12 +1628,14 @@ class LQCoreCL(Component):
         # stalled) required for multi-stage @update_once pipeline (Stage B/C).
         @update_once
         def up_once_load_translated():
+            # LAST writer in the staged chain: reconstruct from tlbi's buffer.
+            s.next_lq_G = list(s.next_lq_tlbi)
             for idx in range(s.cfg_lq_size):
-                if s.state_lq[idx]["fsm"] != "translated":
+                if s.next_lq_G[idx]["fsm"] != "translated":
                     continue
-                if not s.state_lq[idx]["valid"]:
+                if not s.next_lq_G[idx]["valid"]:
                     continue
-                entry = s.state_lq[idx]
+                entry = s.next_lq_G[idx]
 
                 # ADR 0024 D3 (C3): dependent-loads gating.  If waiting on a
                 # predicted producer store, park in 'stalled' so the load
@@ -1993,6 +2041,19 @@ class LQCoreCL(Component):
             # response could complete the load with stale data before
             # the violation handler resets it.
             U(up_once_violation_process) < U(up_process),
+            # Staged per-writer buffer chain (R14b single-writer next):
+            #   B(violation) -> A(process) -> D(unstall_pf) -> dep -> tlbi -> G
+            # Each writer seeds its own next_lq_* from the previous writer, so
+            # the ordering below guarantees each seed reads a COMPLETED buffer.
+            # (B < A is already enforced by U(up_once_violation_process) <
+            #  U(up_process) above.)
+            U(up_process) < U(up_once_unstall_partial_forward),  # A < D
+            U(up_once_unstall_partial_forward)
+            < U(up_once_dependents_unstall),  # D < dep
+            U(up_once_dependents_unstall)
+            < U(up_once_tlbi_stale_mark),  # dep < tlbi
+            U(up_once_tlbi_stale_mark)
+            < U(up_once_load_translated),  # tlbi < G
         )
 
         # Layer 5: @update_ff
@@ -2000,6 +2061,17 @@ class LQCoreCL(Component):
         def up_clear():
             if s.reset:
                 s.state_lq = _make_lq_entries()
+                # R17: reset the staged per-writer chain buffers to the empty
+                # entry shape.  On a non-reset tick these are immediately
+                # reseeded by the shallow alias (next_lq_B = state_lq), so this
+                # has no behavioral effect — it only satisfies the R17 reset
+                # requirement for every declared next_lq_* variable.
+                s.next_lq_B = _make_lq_entries()
+                s.next_lq_A = _make_lq_entries()
+                s.next_lq_D = _make_lq_entries()
+                s.next_lq_dep = _make_lq_entries()
+                s.next_lq_tlbi = _make_lq_entries()
+                s.next_lq_G = _make_lq_entries()
                 s.state_lq_head = [0] * s.cfg_max_threads
                 s.state_lq_tail = [0] * s.cfg_max_threads
                 s.state_lq_count = [0] * s.cfg_max_threads
@@ -2101,6 +2173,17 @@ class LQCoreCL(Component):
                 )  # C3: reset stale mark indices
                 s.pending_producer_updates = []
             else:
+                # Commit the tail of the staged writer chain (next_lq_G) back
+                # to the committed snapshot (R14b: single writer per next_*).
+                # REBIND (state_lq becomes the same list object as next_lq_G):
+                # this is idempotent across the @update_ff edge, and because the
+                # chain is a SHALLOW alias (each next_lq_*[i] is the same dict as
+                # state_lq[i]), external pokes to state_lq[i][field] between ticks
+                # are preserved — the rebound list points back to the very same
+                # dict objects that were poked, and B's seed (next_lq_B = state_lq)
+                # carries them forward.  This restores the original up_copy
+                # semantics (next_lq = list(state_lq)).
+                s.state_lq = s.next_lq_G  # commit chain tail -> state_
                 # C3: stale markings now applied directly in
                 # up_once_tlbi_stale_mark (@update_once) — no @update_ff
                 # commit needed. pending_stale_mark_indices is no longer used.

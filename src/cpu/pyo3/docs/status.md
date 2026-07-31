@@ -1,6 +1,157 @@
 # PyO3 CL Model - Project Status
 
-Last updated: 2026-07-30 (session: IQ seqnum filtering + rename/commit regression fixes + D2 guard removal + D2 setRegSquash spec alignment + SRE implementation + block test fixes + PYMTL3_DETERMINISTIC_SCHED/PYMTL3_SCHED_PERM_SEED env vars + **bisection sweep isolating + fixing the rv64ui-p-add schedule-order deadlock** + status.md cleanup)
+Last updated: 2026-07-31 (session: **R14b single-writer-next remediation — staged per-writer buffer chain in `lq_core_cl.py` + `sq_store_cl.py` + R17 reset fix + review validation**)
+
+## R_VAR waiver elimination (2026-07-30)
+
+All `# cl_check: allow=R_VAR` waivers removed from `o3/` (was 6). The
+same-cycle in-place-mutation buffers were converted to the standard
+5-layer pattern:
+
+1. **`lq_core_cl.py` / `sq_store_cl.py` / `write_back_cl.py` /
+   `dtlb_probe_cl.py`** (same-cycle semantics preserved): new
+   `@update_once` copy blocks (`up_copy_lq_state_to_next`,
+   `up_copy_sq_state_to_next`, `up_copy_wb_state_to_next`,
+   `up_copy_dtlb_state_to_next`) do `next_X = list(state_X)` (shallow
+   copy — inner dicts shared, so same-cycle read-after-write through the
+   aliased entries still works); processing blocks write via `next_X`;
+   `@update_ff` commits `state_X = next_X`. Explicit
+   `U(up_copy_*) < U(reader/writer)` constraints added per component for
+   PendingVarCheckPass.
+2. **`int_iq_cl.py` / `mem_iq_cl.py`** (1-cycle delay accepted per
+   design decision): `sre_decrement` requests now staged via
+   `_state_next_pending_sre_decrement_reqs` (producer appends in
+   `@update_ff`, moved to `_state_pending_sre_decrement_reqs` on the next
+   tick, fired by `up_sre_decrement` `@update_once`).
+
+**Schedule-order regression found and root-caused during verification:**
+perm seed 1 hung after the refactor (schedule perturbation exposed a
+pre-existing missing constraint, not a refactor bug). Bisection sweep
+(dump_sched_hq → compute_candidates: 51 candidates → greedy_min: **1
+constraint**): `branch_iq::up_fu_nack < bpu::up_bpu_comb`. The BPU's
+`up_bpu_comb` consumes squash/update requests buffered by the
+branch-resolution nack path (anchored via `M(fu_nack) < U(up_fu_nack)`
+inside the IQs); running before the nack chain it misses a buffered
+squash and the update-walk FSM stalls the frontend forever. Fix applied
+in `o3_core_cl.py` generalized to all 5 IQs (5 `U<U` constraints).
+
+**Verification:**
+- `cl_checker --rule R_VAR --no-suppress`: 0 violations, 0 `allow=R_VAR`
+  waivers remain in `o3/`.
+- `rv64ui-p-add`: all 10 perm seeds (0-9) PASS (~1978-2015 cycles).
+- Full 47-test rv64ui-p A/B sweep (PYMTL3_SEED=0, PYTHONHASHSEED=0,
+  PYMTL3_DETERMINISTIC_SCHED=1, max_cycles=20000, per-test process,
+  `pyo3_run_one.py`): refactored tree vs pre-refactor HEAD —
+  **per-test results IDENTICAL** (31 PASS / 4 FAIL / 12 TIMEOUT). Zero
+  regression. (Note: this harness is not comparable to the 2026-07-29
+  38-PASS table below, which used the now-missing
+  `_run_one_test_worker.py`; the HEAD baseline reproduces the same
+  31/4/12 split under `pyo3_run_one.py`, confirming the difference is
+  harness environment, not model behavior.)
+
+## R14b single-writer-next remediation (2026-07-31)
+
+A review (`docs/r_var_r14b_review_report.md`) audited the R14b `next_*`
+single-writer checker result. Confirmed and remediated.
+
+**Problem:** `lq_core_cl.py` / `sq_store_cl.py` used a single multi-writer
+`next_lq` / `next_sq` buffer (written by `up_copy_*_state_to_next` AND every
+`@update_once` stepper block). Per R14b, each `next_*` must be written by
+exactly one block. The old code carried a `cl_check: allow R14b` waiver.
+
+**Fix — staged per-writer buffer chain (preserves poke semantics):**
+- Split `next_lq` → `next_lq_B / A / D / dep / tlbi / G` (6 buffers).
+- Split `next_sq` → `next_sq_B / A / T / W / dep / E / WB / tlbi / G` (9 buffers).
+- Each `@update_once` writer owns exactly ONE buffer and seeds it from the
+  previous writer via a **shallow list alias** (`next_X_Y = list(prev)`,
+  `next_X_B = s.state_X`). Shallow aliasing is essential: sub-block tests poke
+  `state_X[i][field]` directly **between ticks**, and the `@update_ff` commit
+  runs BEFORE the chain seed, rebinding `state_X` to the previous tick's tail.
+  A shallow alias means the committed list points back to the identical dict
+  objects that were poked, so the chain carries them forward intact (mirrors the
+  original `next_X = list(state_X)` semantics). `deepcopy` was tried first but
+  silently broke the pokes (new dict objects orphaned the pokes) — reverted to
+  shallow alias.
+- Callee helpers (`forward_query` scan, `_store_complete`, dependents,
+  `_has_stale`) now read `s.state_X` (same dict objects as the chain).
+- Constraints rewritten to chain form: `U(writer) < U(next_writer)`, which
+  subsumes all prior inter-writer `<` orderings (store_translated before
+  dependents_broadcast/store_executed, waiting_data before those, etc.). Method
+  `M<U` constraints (store_complete, tlbi_inv) preserved.
+
+**Review finding R17 (§5.1) — fixed:** the 15 new chain buffers were never
+assigned in the `@update_ff` `if s.reset:` branch → 15 R17 reset violations
+(transformed the original 2 `next_lq`/`next_sq` R17 hits into 15). Fix: added
+explicit `s.next_lq_* = _make_lq_entries()` / `s.next_sq_* = _make_sq_entries()`
+resets in the reset branch of each `up_clear`. On a non-reset tick these are
+immediately reseeded by the shallow alias, so no behavioral effect.
+
+**Verification (validated against the review's claims):**
+- `cl_checker --rule R14b` on `o3/`: **0 violations, 0 waivers** (was 1 error
+  + 6-block waiver). On the 2 changed files individually: 0 R14b violations.
+- `cl_checker --rule R17` on the 2 files: **0 violations** after the reset fix
+  (was 15: 6 in `lq_core_cl.py`, 9 in `sq_store_cl.py`; HEAD had only 2).
+- LQCore block tests: **116 passed / 0 failed** (unchanged from before the
+  refactor).
+- SQStore block tests: **111 passed / 5 failed** — the 5 `forward_query`
+  failures are **pre-existing** (verified identical on `HEAD` before this
+  change); the refactor introduced **zero** regressions.
+- Lint clean on both files.
+
+**Net:** R14b `next_*` waivers zeroed with no checker regressions (R14b=0 AND
+R17=0). The 5 pre-existing SQStore `forward_query` failures are unrelated to
+this work and remain open.
+
+## Sub-agent copy feasibility (2026-07-31)
+
+Tested the skill's sub-agent bug-fix flow (copy `pymtl3/` to a private
+`sa-{name}-pymtl3/` dir, edit/run there, merge back). Verified feasible:
+
+- **Helper `make_pymtl3_copy.sh`** reliably copies `pymtl3/` (excluding
+  `*.pyc`/`__pycache__`/`.pytest_cache`) into `sa-<NAME>-pymtl3/` via
+  `tar -C SRC | tar -C DST` — extracts DIRECTLY into the destination so the
+  original `pymtl3/` is only ever READ. `cp -r` fails with spurious "No space
+  left" reflink errors here; `tar` is reliable. A first broken version that
+  extracted into `pymtl3` then `mv`'d it would have moved the original — fixed
+  by extracting straight into DST.
+- **All tools honor `PYO3_PYMTL3_COPY`**: `tools/sched_bisect/pyo3_run_one.py`,
+  `dump_sched_hq.py`, `probe_resolve.py`, `tools/run_o3_trace.py`,
+  `tools/diag/commit_log.py`, and the new `_run_one_test_worker.py` all resolve
+  `pymtl3` via `os.environ.get("PYO3_PYMTL3_COPY") or <original pymtl3>`.
+  `run_all_rv64ui_p.sh` / `run_rv64ui_p_check.sh` forward the env var when set.
+  Unset => falls back to canonical `pymtl3/` (normal usage unchanged).
+- **`_run_one_test_worker.py` created** (was missing; `run_all_rv64ui_p.sh`
+  referenced it). Mirrors `pyo3_run_one.py` output, copy-aware.
+- Verified: with `PYO3_PYMTL3_COPY=.../sa-testhelper-pymtl3` the runner uses
+  the copy and PASSES; without it, it falls back to original and PASSES with
+  identical `SCHEDHASH c7228871d31b nblk=97`. `git status pymtl3_submodule`
+  stays clean -> original never modified.
+- Ran under `PYMTL3_SEED=0 PYTHONHASHSEED=0 PYMTL3_DETERMINISTIC_SCHED=1
+  max_cycles=20000`: results match baseline 31/4/12 split
+  (add/addi/jal PASS; ld/sd/fence_i TIMEOUT). Copy behaves identically to
+  original source.
+- **Isolation proof**: added a `[FEASIBILITY-MARKER]` print to the copy's
+  `o3/o3_core_cl.py` `construct()`. Running `run_one_copy.py` prints the marker
+  and still PASSes; the marker does NOT appear in the original
+  `tools/sched_bisect/pyo3_run_one.py` run. So edits to the copy do not leak
+  into the original.
+
+**IMPORTANT caveat discovered:** `src/cpu/pyo3/pymtl3/` is the
+`pymtl3_submodule` git submodule, and at this point the **working-tree
+`pymtl3/` directory is MISSING** (git reports it deleted/modified; `ls`
+confirms `NO pymtl3`). As a result the real
+`tools/sched_bisect/pyo3_run_one.py` currently fails with
+`ModuleNotFoundError: No module named 'o3_testbench'` because its
+`PYMTL3_DIR` points at the absent `pymtl3/`. The `sa-test-feasibility-pymtl3/`
+copy (made earlier via tar) is currently the ONLY intact copy of the `o3`
+model on disk. Before relying on sub-agent copies in future sessions, the
+submodule must be re-checked-out (`git submodule update --init
+src/cpu/pyo3/pymtl3_submodule` or equivalent) so the canonical source exists;
+sub-agents then copy from the restored `pymtl3/`.
+
+Conclusion: parallel sub-agents can safely edit+run isolated `sa-*` copies;
+the main agent merges diffs back into `pymtl3/o3/`. Keep ELF dirs shared
+(read-only) and only copy what the fix touches to save space.
 
 ## Current Focus
 
@@ -306,8 +457,8 @@ Block-level unit tests (verified 2026-07-30 against HEAD):
 | IQ | 132/132 PASS | incl. adr0033 + ADR 0034 SRE; 10 tests updated for producer_mask filter |
 | IEW | 111/111 PASS | 6 CSR-wiring failures FIXED 2026-07-23. |
 | RenameMap | 27/27 PASS | |
-| LQCore | 117/117 PASS | incl. ADR0033 L1/L2 shift reg tests |
-| SQStore | 116/116 PASS | (was 119 — 3 dead `store_execute` tests removed) |
+| LQCore | 116/116 PASS | incl. ADR0033 L1/L2 shift reg tests; R14b `next_lq` chain refactor (2026-07-31) |
+| SQStore | 111/116 PASS | 5 pre-existing `forward_query` failures (unrelated to R14b work); R14b `next_sq` chain refactor (2026-07-31) |
 | LSQParent | 265/265 PASS | +3 tests adjusted for 1-cycle @update_ff commit delay |
 
 Constraint checker:
@@ -315,6 +466,8 @@ Constraint checker:
 | Tool | Status | Notes |
 |------|--------|-------|
 | PendingVarCheckPass | 0 violations | Was 6; final fix in `LQCoreCL.set_pending_producers` + `lsq_parent_cl.py` + 3 LSQParent tests |
+| R14b (single-writer `next_*`) | 0 violations / 0 waivers | `next_lq`/`next_sq` split into staged per-writer chain buffers (2026-07-31) |
+| R17 (reset assignment) | 0 violations | 15 chain buffers reset in `@update_ff` reset branch (2026-07-31) |
 
 ## Recent Changes
 

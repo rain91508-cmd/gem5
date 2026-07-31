@@ -33,7 +33,10 @@ if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import (
-    CallerIfcCL, CalleeIfcCL, Component, U,
+    CalleeIfcCL,
+    CallerIfcCL,
+    Component,
+    U,
 )
 
 from .frontend_cl import FrontendCL
@@ -250,26 +253,69 @@ class O3CoreCL(Component):
         # Enforcing the IQ-completion-before-dispatch ordering removes it.
         # ------------------------------------------------------------------
         s.add_constraints(
-            U(s.iew.iq.int_iq.up_fu_complete)   < U(s.frontend.fetch.up_dispatch),
-            U(s.iew.iq.int_iq.up_fu_early_complete) < U(s.frontend.fetch.up_dispatch),
-            U(s.iew.iq.int_iq.up_fu_complete)   < U(s.iew.lsq.dtlb_probe.up_fire_result),
-            U(s.iew.iq.int_iq.up_fu_early_complete) < U(s.iew.lsq.dtlb_probe.up_fire_result),
-            U(s.iew.iq.mem_iq.up_fu_complete)   < U(s.frontend.fetch.up_dispatch),
-            U(s.iew.iq.mem_iq.up_fu_early_complete) < U(s.frontend.fetch.up_dispatch),
-            U(s.iew.iq.mem_iq.up_fu_complete)   < U(s.iew.lsq.dtlb_probe.up_fire_result),
-            U(s.iew.iq.mem_iq.up_fu_early_complete) < U(s.iew.lsq.dtlb_probe.up_fire_result),
-            U(s.iew.iq.float_iq.up_fu_complete) < U(s.frontend.fetch.up_dispatch),
-            U(s.iew.iq.float_iq.up_fu_early_complete) < U(s.frontend.fetch.up_dispatch),
-            U(s.iew.iq.float_iq.up_fu_complete) < U(s.iew.lsq.dtlb_probe.up_fire_result),
-            U(s.iew.iq.float_iq.up_fu_early_complete) < U(s.iew.lsq.dtlb_probe.up_fire_result),
-            U(s.iew.iq.branch_iq.up_fu_complete) < U(s.frontend.fetch.up_dispatch),
-            U(s.iew.iq.branch_iq.up_fu_early_complete) < U(s.frontend.fetch.up_dispatch),
-            U(s.iew.iq.branch_iq.up_fu_complete) < U(s.iew.lsq.dtlb_probe.up_fire_result),
-            U(s.iew.iq.branch_iq.up_fu_early_complete) < U(s.iew.lsq.dtlb_probe.up_fire_result),
-            U(s.iew.iq.vector_iq.up_fu_complete) < U(s.frontend.fetch.up_dispatch),
-            U(s.iew.iq.vector_iq.up_fu_early_complete) < U(s.frontend.fetch.up_dispatch),
-            U(s.iew.iq.vector_iq.up_fu_complete) < U(s.iew.lsq.dtlb_probe.up_fire_result),
-            U(s.iew.iq.vector_iq.up_fu_early_complete) < U(s.iew.lsq.dtlb_probe.up_fire_result),
+            U(s.iew.iq.int_iq.up_fu_complete)
+            < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.int_iq.up_fu_early_complete)
+            < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.int_iq.up_fu_complete)
+            < U(s.iew.lsq.dtlb_probe.up_fire_result),
+            U(s.iew.iq.int_iq.up_fu_early_complete)
+            < U(s.iew.lsq.dtlb_probe.up_fire_result),
+            U(s.iew.iq.mem_iq.up_fu_complete)
+            < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.mem_iq.up_fu_early_complete)
+            < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.mem_iq.up_fu_complete)
+            < U(s.iew.lsq.dtlb_probe.up_fire_result),
+            U(s.iew.iq.mem_iq.up_fu_early_complete)
+            < U(s.iew.lsq.dtlb_probe.up_fire_result),
+            U(s.iew.iq.float_iq.up_fu_complete)
+            < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.float_iq.up_fu_early_complete)
+            < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.float_iq.up_fu_complete)
+            < U(s.iew.lsq.dtlb_probe.up_fire_result),
+            U(s.iew.iq.float_iq.up_fu_early_complete)
+            < U(s.iew.lsq.dtlb_probe.up_fire_result),
+            U(s.iew.iq.branch_iq.up_fu_complete)
+            < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.branch_iq.up_fu_early_complete)
+            < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.branch_iq.up_fu_complete)
+            < U(s.iew.lsq.dtlb_probe.up_fire_result),
+            U(s.iew.iq.branch_iq.up_fu_early_complete)
+            < U(s.iew.lsq.dtlb_probe.up_fire_result),
+            U(s.iew.iq.vector_iq.up_fu_complete)
+            < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.vector_iq.up_fu_early_complete)
+            < U(s.frontend.fetch.up_dispatch),
+            U(s.iew.iq.vector_iq.up_fu_complete)
+            < U(s.iew.lsq.dtlb_probe.up_fire_result),
+            U(s.iew.iq.vector_iq.up_fu_early_complete)
+            < U(s.iew.lsq.dtlb_probe.up_fire_result),
+        )
+
+        # ------------------------------------------------------------------
+        # Scheduling constraints (root-cause fix, bisection sweep 2026-07-30,
+        # perm seed 1 hang after ADR 0034 R_VAR refactor)
+        #
+        # bpu::up_bpu_comb consumes squash/update requests buffered same-cycle
+        # by the branch-resolution path.  That path is anchored to the IQ
+        # up_fu_nack markers via M(fu_nack) < U(up_fu_nack) constraints inside
+        # the IQs.  If up_bpu_comb runs before the nack chain completes, it
+        # misses a buffered squash and the BPU update-walk FSM stalls the
+        # frontend forever (hang reproduced on perm seed 1).  Enforce
+        # nack-before-bpu-comb for all IQs (symmetric instances).
+        # ------------------------------------------------------------------
+        s.add_constraints(
+            U(s.iew.iq.int_iq.up_fu_nack) < U(s.frontend.bac.bpu.up_bpu_comb),
+            U(s.iew.iq.mem_iq.up_fu_nack) < U(s.frontend.bac.bpu.up_bpu_comb),
+            U(s.iew.iq.float_iq.up_fu_nack)
+            < U(s.frontend.bac.bpu.up_bpu_comb),
+            U(s.iew.iq.branch_iq.up_fu_nack)
+            < U(s.frontend.bac.bpu.up_bpu_comb),
+            U(s.iew.iq.vector_iq.up_fu_nack)
+            < U(s.frontend.bac.bpu.up_bpu_comb),
         )
 
     def line_trace(s):
@@ -277,6 +323,7 @@ class O3CoreCL(Component):
         # now an IEW sub-component, not an O3Core sub-component).
         def _lt(comp):
             return getattr(comp, "line_trace", lambda: "")()
+
         return (
             f"O3Core[FE:{_lt(s.frontend)} "
             f"CTL:{_lt(s.control)} "
