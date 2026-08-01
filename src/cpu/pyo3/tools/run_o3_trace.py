@@ -53,9 +53,16 @@ def _resolve_elf(test_arg):
 
 
 def _pymtl3_dir():
-    return os.path.abspath(
+    # PYO3_PYMTL3_COPY points tools at an isolated copy (see tools/make_pymtl3_copy.sh).
+    env = os.environ.get("PYO3_PYMTL3_COPY")
+    if env:
+        print(f"[pymtl3] using COPY : {os.path.abspath(env)}")
+        return os.path.abspath(env)
+    d = os.path.abspath(
         os.path.join(os.path.dirname(__file__), "..", "pymtl3")
     )
+    print(f"[pymtl3] using ORIGINAL: {d}")
+    return d
 
 
 # ---------------------------------------------------------------------------

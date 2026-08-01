@@ -724,7 +724,11 @@ class CommitCL(Component):
                 if os.environ.get("BGE_DEBUG"):
                     for tid in range(s._cfg_max_threads):
                         if iew.ic_squash[tid]:
-                            mispred = bool(iew.ic_mispredict_inst) if iew.ic_mispredict_inst else False
+                            mispred = (
+                                bool(iew.ic_mispredict_inst)
+                                if iew.ic_mispredict_inst
+                                else False
+                            )
                             print(
                                 f"[CMT_IEW_SQUASH] tid={tid} seq={iew.ic_squash_seqnum[tid]} "
                                 f"next_pc=0x{iew.ic_next_pc[tid]:x} mispred={mispred} "
@@ -1001,7 +1005,10 @@ class CommitCL(Component):
                             # instruction is released and executes,
                             # WriteBack sets can_commit=True; clearing it
                             # would prevent normal commit, causing deadlock.
-                            if os.environ.get("SB_DBG") and iew_has_stores[selected_tid]:
+                            if (
+                                os.environ.get("SB_DBG")
+                                and iew_has_stores[selected_tid]
+                            ):
                                 print(
                                     f"[SB_DBG] head_seq={head.robhi_seqnum} "
                                     f"head_pc=0x{head.robhi_pc:x} iew_has_stores=True "
@@ -1163,11 +1170,28 @@ class CommitCL(Component):
                                         old_phys.flat_index
                                         != new_reg.flat_index
                                     ):
-                                        if old_phys.flat_index == 180 and os.environ.get("SB_TRACE_P180"):
-                                            print(f"[CMT_FREE] P180 commit-freed old_phys={old_phys.flat_index} new_reg={new_reg.flat_index} seqnum={head.robhi_seqnum}", flush=True)
-                                        if os.environ.get("BGE_DEBUG") and old_phys.flat_index in (208, 209, 206, 63, 80):
+                                        if (
+                                            old_phys.flat_index == 180
+                                            and os.environ.get("SB_TRACE_P180")
+                                        ):
+                                            print(
+                                                f"[CMT_FREE] P180 commit-freed old_phys={old_phys.flat_index} new_reg={new_reg.flat_index} seqnum={head.robhi_seqnum}",
+                                                flush=True,
+                                            )
+                                        if os.environ.get(
+                                            "BGE_DEBUG"
+                                        ) and old_phys.flat_index in (
+                                            208,
+                                            209,
+                                            206,
+                                            63,
+                                            80,
+                                        ):
                                             _ar = head.robhi_flat_dest_reg[d]
-                                            print(f"[CMT_FREE] P{old_phys.flat_index} commit-freed new_reg=P{new_reg.flat_index} seqnum={head.robhi_seqnum} arch_reg=rc{_ar.reg_class}i{_ar.index}", flush=True)
+                                            print(
+                                                f"[CMT_FREE] P{old_phys.flat_index} commit-freed new_reg=P{new_reg.flat_index} seqnum={head.robhi_seqnum} arch_reg=rc{_ar.reg_class}i{_ar.index}",
+                                                flush=True,
+                                            )
                                         commit_free_list[commit_free_count] = (
                                             old_phys
                                         )
@@ -1200,7 +1224,9 @@ class CommitCL(Component):
                                 head.robhi_seqnum
                             )
                             # DEBUG: track committed PC for trace
-                            s._next_bc_committed_pc[selected_tid] = head.robhi_pc
+                            s._next_bc_committed_pc[selected_tid] = (
+                                head.robhi_pc
+                            )
 
                             # Store flag
                             commit_committed_stores_flag[selected_tid] = True
@@ -1353,8 +1379,15 @@ class CommitCL(Component):
                         for i in range(fl_free_idx):
                             _pf = fl_req.cmt_fl_free_phys_reg[i].flat_index
                             if _pf in (63, 80, 206, 208):
-                                _src = "commit" if i < commit_free_count else "FIP"
-                                print(f"[FL_SEND] P{_pf} freed via {_src}", flush=True)
+                                _src = (
+                                    "commit"
+                                    if i < commit_free_count
+                                    else "FIP"
+                                )
+                                print(
+                                    f"[FL_SEND] P{_pf} freed via {_src}",
+                                    flush=True,
+                                )
                     s.cmt_fl_req(fl_req)
 
             # Process FIP writes from Rename AFTER drain (Spec Section 1.5)
@@ -1499,6 +1532,9 @@ class CommitCL(Component):
                 s._next_trap_in_flight = [False] * s._cfg_max_threads
                 s._next_trap_pending = [False] * s._cfg_max_threads
                 s._next_trap_count = [0] * s._cfg_max_threads
+                # R17: reset trap_pc state/next to match construct init ([0]).
+                s._state_trap_pc = [0] * s._cfg_max_threads
+                s._next_trap_pc = [0] * s._cfg_max_threads
                 s._next_committed_stores = [False] * s._cfg_max_threads
                 s._next_check_empty_rob = [False] * s._cfg_max_threads
                 s._next_has_stores_to_wb_prev = [False] * s._cfg_max_threads
@@ -1528,6 +1564,8 @@ class CommitCL(Component):
                 s._next_bc_mispredict_inst = [None] * s._cfg_max_threads
                 s._next_bc_squash_inst = [None] * s._cfg_max_threads
                 s._next_bc_rename_squash = [False] * s._cfg_max_threads
+                # R17: reset bc_committed_pc to match construct init ([0]).
+                s._next_bc_committed_pc = [0] * s._cfg_max_threads
                 s._next_bc_trap_squash = [False] * s._cfg_max_threads
                 s._next_bc_rename_commit_seqnum = [0] * s._cfg_max_threads
                 s._next_bc_rename_squash_seqnum = [0] * s._cfg_max_threads

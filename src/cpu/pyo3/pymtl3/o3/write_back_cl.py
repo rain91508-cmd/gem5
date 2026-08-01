@@ -734,6 +734,7 @@ class WriteBackCL(Component):
         def up_clear():
             if s.reset:
                 s.state_completion_buf = _make_completion_buf()
+                s.next_completion_buf = _make_completion_buf()
                 s.state_completion_processed = [False] * s.cfg_max_width
                 s.pending_completion_processed = [False] * s.cfg_max_width
                 s.state_next_slot = 0

@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Per-test worker used by run_all_rv64ui_p.sh (process isolation).
+
+Runs a single rv64ui-p-* test to completion in its own process and prints one
+RESULT line, matching the format of tools/sched_bisect/pyo3_run_one.py:
+
+    RESULT <test> seed=<s> hashseed=<h> det=<d> exit=<code> cycles=<n> status=<...>
+
+It honours PYO3_PYMTL3_COPY so the whole regression suite can run against an
+isolated copy of the model (see tools/make_pymtl3_copy.sh).
+
+Usage:
+  python3 _run_one_test_worker.py rv64ui-p-add [--max-cycles 20000]
+"""
+import argparse
+import os
+import random
+import sys
+
+sys.setrecursionlimit(20000)
+
+# === path setup (mirror tools/sched_bisect/pyo3_run_one.py) =================
+# _HERE = src/cpu/pyo3  (this file lives directly under pyo3 root)
+_HERE = os.path.abspath(os.path.dirname(__file__))
+# PYO3_PYMTL3_COPY points tools at an isolated copy (see tools/make_pymtl3_copy.sh).
+PYMTL3_DIR = os.environ.get("PYO3_PYMTL3_COPY") or os.path.join(
+    _HERE, "pymtl3"
+)
+if os.environ.get("PYO3_PYMTL3_COPY"):
+    print(f"[pymtl3] using COPY : {PYMTL3_DIR}")
+else:
+    print(f"[pymtl3] using ORIGINAL: {PYMTL3_DIR}")
+sys.path.insert(0, PYMTL3_DIR)
+sys.path.insert(0, os.path.join(PYMTL3_DIR, "pyisa"))
+sys.path.insert(0, os.path.join(PYMTL3_DIR, "pyisa", "out"))
+
+# ISA test ELF directory (read-only shared inputs)
+ISA_DIR = os.path.join(_HERE, "riscv-tests", "isa")
+
+from o3_testbench.o3_core_bare_metal_tb_cl import (  # noqa: E402
+    O3CoreBareMetalTbCL,
+    read_elf_entry,
+)
+from pymtl3 import DefaultPassGroup  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("test")
+    ap.add_argument("--max-cycles", type=int, default=20000)
+    args = ap.parse_args()
+
+    seed = os.environ.get("PYMTL3_SEED", "42")
+    hashseed = os.environ.get("PYTHONHASHSEED", "<unset>")
+    det = os.environ.get("PYMTL3_DETERMINISTIC_SCHED", "")
+
+    elf = (
+        args.test
+        if os.path.isfile(args.test)
+        else os.path.join(ISA_DIR, args.test)
+    )
+    if not os.path.isfile(elf):
+        print(f"RESULT {os.path.basename(elf)} status=MISSING elf={elf}")
+        return
+
+    exit_code = None
+    cycles = -1
+    status = "ERROR"
+    try:
+        entry = read_elf_entry(elf)
+        dut = O3CoreBareMetalTbCL(
+            exit_addr=0x80001000,
+            max_threads=1,
+            mem_latency=0,
+            tlb_latency=0,
+            max_cycles=args.max_cycles,
+            cfg_initial_pc=entry,
+        )
+        dut.apply(DefaultPassGroup())
+        dut.sim_reset()
+        dut.wire_handlers()
+        dut.load_elf(elf)
+        for cycle in range(args.max_cycles):
+            if dut.halted:
+                exit_code = dut.exit_code
+                cycles = cycle
+                break
+            dut.sim_tick()
+        else:
+            status = "TIMEOUT"
+            cycles = args.max_cycles
+        if status != "TIMEOUT":
+            status = "PASS" if exit_code == 1 else "FAIL"
+    except Exception as e:  # noqa: BLE001
+        import traceback
+
+        status = "ERROR"
+        traceback.print_exc()
+        print(f"EXC {type(e).__name__}: {e}", file=sys.stderr)
+
+    print(
+        f"RESULT {os.path.basename(elf)} seed={seed} hashseed={hashseed} "
+        f"det={det or '0'} exit={exit_code} cycles={cycles} status={status}"
+    )
+
+
+if __name__ == "__main__":
+    main()

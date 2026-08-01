@@ -20,12 +20,24 @@ import sys
 import time
 
 from pymtl3.dsl.Component import Component
+
 if hasattr(Component, "reset_test_state"):
     Component.reset_test_state()
 
 # pyo3 root = tools/sched_bisect/../..
-_HERE = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir, os.pardir))
-PYMTL3_DIR = os.path.join(_HERE, "pymtl3")
+_HERE = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), os.pardir, os.pardir)
+)
+# PYO3_PYMTL3_COPY lets a sub-agent/experiment point every tool at an isolated
+# copy of the model (see tools/make_pymtl3_copy.sh). When unset, fall back to the
+# canonical pymtl3/ source. The original is never modified.
+PYMTL3_DIR = os.environ.get("PYO3_PYMTL3_COPY") or os.path.join(
+    _HERE, "pymtl3"
+)
+if os.environ.get("PYO3_PYMTL3_COPY"):
+    print(f"[pymtl3] using COPY : {PYMTL3_DIR}")
+else:
+    print(f"[pymtl3] using ORIGINAL: {PYMTL3_DIR}")
 sys.path.insert(0, PYMTL3_DIR)
 sys.path.insert(0, os.path.join(PYMTL3_DIR, "pyisa"))
 sys.path.insert(0, os.path.join(PYMTL3_DIR, "pyisa", "out"))
@@ -49,7 +61,11 @@ def main():
     hashseed = os.environ.get("PYTHONHASHSEED", "<unset>")
     det = os.environ.get("PYMTL3_DETERMINISTIC_SCHED", "")
 
-    elf = args.test if os.path.isfile(args.test) else os.path.join(ISA_DIR, args.test)
+    elf = (
+        args.test
+        if os.path.isfile(args.test)
+        else os.path.join(ISA_DIR, args.test)
+    )
 
     exit_code = None
     cycles = -1
@@ -69,6 +85,7 @@ def main():
 
         # Fingerprint the resulting update-block schedule order.
         import hashlib
+
         names = []
         for blk in getattr(dut._sched, "update_schedule", []) or []:
             nm = getattr(blk, "__name__", None) or repr(blk)

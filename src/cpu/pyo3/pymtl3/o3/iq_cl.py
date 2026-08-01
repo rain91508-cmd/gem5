@@ -81,11 +81,11 @@ class IQCL(Component):
         # -------------------------------------------------------------------
         def _make_sre():
             return {
-                "state": 0,     # 0=IDLE, 1=DISPATCHING, 2=SQUASHING
-                "oldest": 0,    # seqnum of first instruction dispatched
+                "state": 0,  # 0=IDLE, 1=DISPATCHING, 2=SQUASHING
+                "oldest": 0,  # seqnum of first instruction dispatched
                 "youngest": 0,  # seqnum of last instruction dispatched
                 "boundary": 0,  # squash boundary; 0 = INVALID (not squashing)
-                "counter": 0,   # entries from this SRE still in all clusters
+                "counter": 0,  # entries from this SRE still in all clusters
             }
 
         s._make_sre = _make_sre
@@ -104,10 +104,10 @@ class IQCL(Component):
         s.state_dispatching_sre_id = [-1] * s.cfg_max_threads
         # Pending buffers (Layer 1 writes, @update_ff applies, @update_once
         # reads pending_squash_updates for same-cycle shadow computation).
-        s.pending_squash_updates = []     # list of (tid, seqnum)
-        s.pending_sre_increments = []     # list of (tid, sre_id, seqnum)
-        s.pending_sre_decrements = []     # list of (tid, sre_id)
-        s.pending_sre_allocations = []    # list of (tid, sre_id, seqnum)
+        s.pending_squash_updates = []  # list of (tid, seqnum)
+        s.pending_sre_increments = []  # list of (tid, sre_id, seqnum)
+        s.pending_sre_decrements = []  # list of (tid, sre_id)
+        s.pending_sre_allocations = []  # list of (tid, sre_id, seqnum)
 
         # -------------------------------------------------------------------
         # 5 cluster IQ sub-components with cfg_cluster_base (ADR 0033 §1)
@@ -257,9 +257,7 @@ class IQCL(Component):
                     continue
                 req.sre_id = sre_id
                 # Buffer counter increment + youngest update (applied @update_ff)
-                s.pending_sre_increments.append(
-                    (tid, sre_id, req.inst.seqnum)
-                )
+                s.pending_sre_increments.append((tid, sre_id, req.inst.seqnum))
 
             # One batched iq_dispatch call per non-empty cluster, in
             # deterministic first-seen order.
@@ -481,7 +479,9 @@ class IQCL(Component):
             return True
 
         def _nack_agg_method(producer_gid, producer_seqnum, mask):
-            s.pending_nack_broadcasts.append((producer_gid, producer_seqnum, mask))
+            s.pending_nack_broadcasts.append(
+                (producer_gid, producer_seqnum, mask)
+            )
 
         def _nack_agg_rdy():
             return True
@@ -693,6 +693,10 @@ class IQCL(Component):
                 s.pending_ic_drain_valid = [False] * s.cfg_max_threads
                 s.pending_ic_drain_flag = [False] * s.cfg_max_threads
                 s.state_ic_drain = [False] * s.cfg_max_threads
+                # R17: reset wakeup-aggregator pending buffers to match
+                # construct init ([]).
+                s.pending_broadcasts = []
+                s.pending_nack_broadcasts = []
             else:
                 for tid in range(s.cfg_max_threads):
                     if s.pending_ic_drain_valid[tid]:
@@ -932,4 +936,3 @@ def _apply_squash_to_sres(sre_list, seqnum):
             sre = sre_list[sre_id]
             sre["state"] = 2
             sre["boundary"] = seqnum
-

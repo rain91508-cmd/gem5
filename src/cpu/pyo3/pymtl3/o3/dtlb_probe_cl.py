@@ -395,6 +395,18 @@ class DTLBProbeCL(Component):
                 s.pending_l1_data = 0
                 s.pending_result_valid = False
                 s.state_result_valid = False
+                # R17: reset result data fields to match construct init
+                # (tag=0, paddr=0, fault=0, l1_hit=False, l1_data=0).
+                s.pending_result_tag = 0
+                s.pending_result_paddr = 0
+                s.pending_result_fault = 0
+                s.pending_result_l1_hit = False
+                s.pending_result_l1_data = 0
+                s.state_result_tag = 0
+                s.state_result_paddr = 0
+                s.state_result_fault = 0
+                s.state_result_l1_hit = False
+                s.state_result_l1_data = 0
             else:
                 # commit previous tick's next_in_flight (written by up_process)
                 s.state_in_flight = s.next_in_flight

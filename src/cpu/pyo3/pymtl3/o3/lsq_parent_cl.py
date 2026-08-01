@@ -1105,9 +1105,11 @@ class LSQParentCL(Component):
             if s.pending_insert_load and not s.pending_insert_load_processed:
                 tid = s.pending_insert_load_tid
                 sq_head = tid * s.cfg_sq_per_thread + s.state_sq_alloc[tid]
-                if (s.pending_insert_store
-                        and s.pending_insert_store_tid == tid
-                        and not s.pending_insert_store_processed):
+                if (
+                    s.pending_insert_store
+                    and s.pending_insert_store_tid == tid
+                    and not s.pending_insert_store_processed
+                ):
                     sq_head += 1
                 s.parent_lq_insert(
                     s.pending_insert_load_lq_idx,
@@ -1923,6 +1925,8 @@ class LSQParentCL(Component):
                 s.pending_tlbi_sync = [False] * s.cfg_max_threads  # G7
                 # ADR 0024 D1: reset insert_load/insert_store pending state
                 s.pending_insert_load = False
+                # R17: reset translate_result_l1_hit to match construct init.
+                s.pending_translate_result_l1_hit = False
                 s.pending_insert_load_seqnum = 0
                 s.pending_insert_load_tid = 0
                 s.pending_insert_load_pc = 0

@@ -877,6 +877,8 @@ class ScoreboardCL(Component):
                 s.pending_set_producer = _make_pending_set_producer()
                 # SB-1: also clear the sb_reset pending flag on power-on reset.
                 s.pending_sb_reset = False
+                # R17: reset the trace counter to match construct init (0).
+                s._state_sb_trace_cyc = 0
             elif s.pending_sb_reset:
                 # Spec §1.3, §3.6: explicit reset pulse from CPU control.
                 # Same all-1 reset behavior as s.reset.

@@ -95,27 +95,39 @@ structured:
 
 To let a sub-agent edit and re-run the model without touching the real
 source, the main agent assigns each sub-agent a unique name (e.g. `rob-div`,
-`iq-cyclic`), and the sub-agent works only inside its own copy:
+`iq-cyclic`), creates an isolated copy for it with the helper, and the
+sub-agent works only inside that copy:
 
-1. **Copy, never edit in place.** Before changing any code, copy the
-   directories the fix needs from `src/cpu/pyo3/pymtl3/` into the same
-   parent, prefixed `sa-{agent-name}-`. For the core model that is
-   `src/cpu/pyo3/pymtl3/sa-{agent-name}-o3/`. Copy only what the fix
-   touches (e.g. `o3/`, plus supporting files like `pyo3_cpu_cl.py` if
-   needed).
-2. **Edit only inside the copy.** All changes stay under `sa-{agent-name}-*`.
-   The real `o3/` tree must stay untouched so parallel sub-agents never
-   collide.
-3. **Run tests against the copy.** Point the run commands at the copied
-   tree (adjust `PYTHONPATH` / import paths) so verification exercises the
-   patched code, not the original.
-4. **Report the isolated path.** The sub-agent gives the `sa-{agent-name}-*`
-   path(s) and a unified diff; the main agent merges from there into the
-   real `o3/` during the merge flow above.
+1. **Create the copy BEFORE spawning the sub-agent.** The main agent runs the
+   helper, which copies the canonical `pymtl3/` tree into `src/cpu/pyo3/sa-{agent-name}-pymtl3/`:
+   ```bash
+   cd src/cpu/pyo3
+   COPY=$(tools/make_pymtl3_copy.sh {agent-name})   # e.g. rob-div
+   # or, to overwrite an existing copy: tools/make_pymtl3_copy.sh --force {agent-name}
+   export PYO3_PYMTL3_COPY="$COPY"
+   ```
+   The helper never deletes or writes the original `pymtl3/`, and stops if the destination already
+   exists (unless `--force`). The main agent then passes `PYO3_PYMTL3_COPY`
+   into the sub-agent's environment so every pyo3 tool (`pyo3_run_one.py`,
+   `run_o3_trace.py`, `commit_log.py`, `dump_sched_hq.py`, `probe_resolve.py`,
+   and `_run_one_test_worker.py`) uses the copy and prints
+   `[pymtl3] using COPY : <path>` at startup. With the variable unset the
+   tools fall back to the original `pymtl3/` unchanged.
+2. **Edit only inside the copy.** All changes stay under
+   `sa-{agent-name}-pymtl3/`. The real `o3/` tree must stay untouched so
+   parallel sub-agents never collide. The sub-agent points its run commands at
+   the copy by relying on `PYO3_PYMTL3_COPY` (already set in its environment).
+3. **Run tests against the copy.** The run commands transparently exercise
+   the patched code via `PYO3_PYMTL3_COPY`; no manual `PYTHONPATH` edits
+   needed.
+4. **Report the isolated path.** The sub-agent gives the `sa-{agent-name}-pymtl3/`
+   path and a unified diff; the main agent merges from there into the real
+   `o3/` during the merge flow above.
 5. **Clean up (main agent only).** The sub-agent must never remove its
-   `sa-{agent-name}-*` copy — it may still hold the fixed solution the main
-   agent merges from. Only the main agent deletes the copy, after the merge
-   is confirmed via the verification sub-agent.
+   `sa-{agent-name}-pymtl3/` copy — it may still hold the fixed solution the
+   main agent merges from. Only the main agent deletes the copy (e.g.
+   `rm -rf src/cpu/pyo3/sa-{agent-name}-pymtl3`), after the merge is confirmed
+   via the verification sub-agent.
 
 ### Context-window discipline
 

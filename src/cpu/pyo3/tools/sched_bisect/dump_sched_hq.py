@@ -9,20 +9,31 @@ Usage:
   PYMTL3_SCHED_PERM_SEED=3 DUMP_HQ=/tmp/sched_hq/sched_3.txt \
       python3 dump_sched_hq.py rv64ui-p-add
 """
+import hashlib
 import os
 import sys
-import hashlib
 
 from pymtl3.dsl.Component import Component
+
 if hasattr(Component, "reset_test_state"):
     Component.reset_test_state()
 
 # pyo3 root = tools/sched_bisect/../..
-_HERE = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir, os.pardir))
+_HERE = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), os.pardir, os.pardir)
+)
+# PYO3_PYMTL3_COPY points tools at an isolated copy (see tools/make_pymtl3_copy.sh).
+PYMTL3_DIR = os.environ.get("PYO3_PYMTL3_COPY") or os.path.join(
+    _HERE, "pymtl3"
+)
+if os.environ.get("PYO3_PYMTL3_COPY"):
+    print(f"[pymtl3] using COPY : {PYMTL3_DIR}")
+else:
+    print(f"[pymtl3] using ORIGINAL: {PYMTL3_DIR}")
 for p in [
-    os.path.join(_HERE, "pymtl3"),
-    os.path.join(_HERE, "pymtl3", "pyisa"),
-    os.path.join(_HERE, "pymtl3", "pyisa", "out"),
+    PYMTL3_DIR,
+    os.path.join(PYMTL3_DIR, "pyisa"),
+    os.path.join(PYMTL3_DIR, "pyisa", "out"),
 ]:
     sys.path.insert(0, p)
 
@@ -35,7 +46,11 @@ from pymtl3 import DefaultPassGroup
 
 def main():
     test = sys.argv[1] if len(sys.argv) > 1 else "rv64ui-p-add"
-    elf = test if os.path.isfile(test) else os.path.join(_HERE, "riscv-tests", "isa", test)
+    elf = (
+        test
+        if os.path.isfile(test)
+        else os.path.join(_HERE, "riscv-tests", "isa", test)
+    )
     entry = read_elf_entry(elf)
 
     dut = O3CoreBareMetalTbCL(

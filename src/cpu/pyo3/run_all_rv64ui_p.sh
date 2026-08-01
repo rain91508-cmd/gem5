@@ -4,6 +4,9 @@
 cd "$(dirname "$0")"
 PYO3="$(pwd)"
 ISA_DIR="$PYO3/riscv-tests/isa"
+# Forward an isolated-model copy if the caller set one (see make_pymtl3_copy.sh).
+# When unset, the worker/runner fall back to the canonical pymtl3/ source.
+[ -n "${PYO3_PYMTL3_COPY:-}" ] && export PYO3_PYMTL3_COPY
 WORKER="$PYO3/_run_one_test_worker.py"
 TIMEOUT=${1:-120}
 

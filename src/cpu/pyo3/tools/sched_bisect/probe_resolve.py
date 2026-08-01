@@ -15,15 +15,26 @@ import os
 import sys
 
 from pymtl3.dsl.Component import Component
+
 if hasattr(Component, "reset_test_state"):
     Component.reset_test_state()
 
 # pyo3 root = tools/sched_bisect/../..
-_HERE = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir, os.pardir))
+_HERE = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), os.pardir, os.pardir)
+)
+# PYO3_PYMTL3_COPY points tools at an isolated copy (see tools/make_pymtl3_copy.sh).
+PYMTL3_DIR = os.environ.get("PYO3_PYMTL3_COPY") or os.path.join(
+    _HERE, "pymtl3"
+)
+if os.environ.get("PYO3_PYMTL3_COPY"):
+    print(f"[pymtl3] using COPY : {PYMTL3_DIR}")
+else:
+    print(f"[pymtl3] using ORIGINAL: {PYMTL3_DIR}")
 for p in [
-    os.path.join(_HERE, "pymtl3"),
-    os.path.join(_HERE, "pymtl3", "pyisa"),
-    os.path.join(_HERE, "pymtl3", "pyisa", "out"),
+    PYMTL3_DIR,
+    os.path.join(PYMTL3_DIR, "pyisa"),
+    os.path.join(PYMTL3_DIR, "pyisa", "out"),
 ]:
     sys.path.insert(0, p)
 
@@ -47,7 +58,9 @@ def resolve(top, qual):
 
 
 def main():
-    sched_file = sys.argv[1] if len(sys.argv) > 1 else "/tmp/sched_hq/sched_0.txt"
+    sched_file = (
+        sys.argv[1] if len(sys.argv) > 1 else "/tmp/sched_hq/sched_0.txt"
+    )
     elf = os.path.join(_HERE, "riscv-tests", "isa", "rv64ui-p-add")
     entry = read_elf_entry(elf)
     dut = O3CoreBareMetalTbCL(

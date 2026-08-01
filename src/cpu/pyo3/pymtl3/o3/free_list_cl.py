@@ -472,6 +472,8 @@ class FreeListCL(Component):
                 s._pending_alloc_class = [0] * s._cfg_alloc_width
                 s._pending_free_valid = [False] * s._cfg_alloc_width
                 s._pending_free_reg = _make_pending_free_reg()
+                # R17: reset trace counter to match construct init (0).
+                s._pending_fl_trace_cnt = 0
             else:
                 # Unified commit: frees + allocs (Fix C1).
                 #

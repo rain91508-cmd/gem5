@@ -102,6 +102,37 @@ immediately reseeded by the shallow alias, so no behavioral effect.
 R17=0). The 5 pre-existing SQStore `forward_query` failures are unrelated to
 this work and remain open.
 
+## Full R17 reset cleanup (2026-07-31)
+
+After the R14b remediation left R17 clean on `lq_core_cl.py`/`sq_store_cl.py`,
+a full `cl_checker --rule R17` sweep over all `o3/` model files revealed
+**24 outstanding R17 violations** in 8 other modules (every declared
+`next_*`/`pending_*`/`state_*` variable must be assigned in the `@update_ff`
+`if s.reset:` branch). All were fixed by adding reset assignments whose RHS
+matches each variable's construct initial value:
+
+| File | Var(s) fixed | Reset value |
+|------|--------------|-------------|
+| `commit_cl.py` | `_state_trap_pc`, `_next_trap_pc` | `[0] * cfg_max_threads` |
+| `commit_cl.py` | `_next_bc_committed_pc` | `[0] * cfg_max_threads` |
+| `dtlb_probe_cl.py` | `pending_result_tag/paddr/fault/l1_hit/l1_data` (5) | `0,0,0,False,0` |
+| `dtlb_probe_cl.py` | `state_result_tag/paddr/fault/l1_hit/l1_data` (5) | `0,0,0,False,0` |
+| `free_list_cl.py` | `_pending_fl_trace_cnt` | `0` |
+| `iq_cl.py` | `pending_broadcasts`, `pending_nack_broadcasts` | `[]` |
+| `lsq_parent_cl.py` | `pending_translate_result_l1_hit` | `False` |
+| `rob_cl.py` | `_pending_squash_walk_tail` | `0` |
+| `scoreboard_cl.py` | `_state_sb_trace_cyc` | `0` |
+| `write_back_cl.py` | `next_completion_buf` | `_make_completion_buf()` |
+
+**Verification:**
+- `cl_checker --rule R17 --no-suppress` on `o3/`: **0 violations, 0 waivers**.
+- `cl_checker --rule R14b,R_VAR,R17` on `o3/`: **all three rules clean** (`[]`).
+- All 8 edited files AST-parse clean. The 5 pre-existing SQStore
+  `forward_query` failures are untouched (unrelated to R17).
+
+**Net:** R14b, R_VAR, and R17 are all fully clean across the entire `o3/` model
+directory.
+
 ## Sub-agent copy feasibility (2026-07-31)
 
 Tested the skill's sub-agent bug-fix flow (copy `pymtl3/` to a private

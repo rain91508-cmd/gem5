@@ -19,6 +19,7 @@ import sys
 # Match pytest conftest's reset_pymtl3_test_state fixture: reset_test_state
 # (if available) + PYMTL3_SEED env var (default to seed=42 for determinism).
 from pymtl3.dsl.Component import Component
+
 if hasattr(Component, "reset_test_state"):
     Component.reset_test_state()
 _seed = os.environ.get("PYMTL3_SEED", "42")
@@ -27,7 +28,14 @@ random.seed(int(_seed))
 # --- Path setup: find the pymtl3 directory ---
 _HERE = os.path.dirname(os.path.abspath(__file__))
 # tools/diag/ -> ../../pymtl3/
-PYMTL3_DIR = os.path.abspath(os.path.join(_HERE, "..", "..", "pymtl3"))
+# PYO3_PYMTL3_COPY points tools at an isolated copy (see tools/make_pymtl3_copy.sh).
+PYMTL3_DIR = os.environ.get("PYO3_PYMTL3_COPY") or os.path.abspath(
+    os.path.join(_HERE, "..", "..", "pymtl3")
+)
+if os.environ.get("PYO3_PYMTL3_COPY"):
+    print(f"[pymtl3] using COPY : {PYMTL3_DIR}")
+else:
+    print(f"[pymtl3] using ORIGINAL: {PYMTL3_DIR}")
 sys.path.insert(0, PYMTL3_DIR)
 sys.path.insert(0, os.path.join(PYMTL3_DIR, "pyisa"))
 sys.path.insert(0, os.path.join(PYMTL3_DIR, "pyisa", "out"))
