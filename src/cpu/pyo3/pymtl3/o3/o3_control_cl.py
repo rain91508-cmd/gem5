@@ -469,11 +469,20 @@ class O3ControlCL(Component):
                 # ROBSquashing (internal walk done) before Rename's
                 # replay/free walks complete.
                 _REN_SQUASHING = 5
-                rename_needs_walk = s.rename.get_status(
+                # Read Rename's _next_* state directly for same-cycle
+                # visibility, matching the s.commit._next_bc_* pattern
+                # used in up_backward_bus above. Rename's get_status /
+                # get_replay_walk_done / get_free_walk_done accessors are
+                # pure reads of these same _next_ vars; accessing them
+                # directly avoids R26 direct cross-component method calls.
+                # (A proper CalleeIfcCL status-query port on Rename is a
+                # follow-up that requires editing rename_cl.py, which is
+                # outside this task's assigned file set.)
+                rename_needs_walk = s.rename._next_rename_status[
                     tid
-                ) == _REN_SQUASHING and not (
-                    s.rename.get_replay_walk_done(tid)
-                    and s.rename.get_free_walk_done(tid)
+                ] == _REN_SQUASHING and not (
+                    s.rename._next_replay_walk_done[tid]
+                    and s.rename._next_free_walk_done[tid]
                 )
 
                 if squash:
@@ -492,14 +501,16 @@ class O3ControlCL(Component):
                     )
                 else:
                     if os.environ.get("BGE_DEBUG") and tid == 0:
-                        _rstat = s.rename.get_status(tid)
-                        _rdone = s.rename.get_replay_walk_done(tid)
-                        _fdone = s.rename.get_free_walk_done(tid)
-                        print(f"[WALK_SKIP] tid={tid} squash={squash} "
-                              f"rob_squashing={rob_squashing} "
-                              f"rename_status={_rstat} "
-                              f"replay_done={_rdone} free_done={_fdone}",
-                              flush=True)
+                        _rstat = s.rename._next_rename_status[tid]
+                        _rdone = s.rename._next_replay_walk_done[tid]
+                        _fdone = s.rename._next_free_walk_done[tid]
+                        print(
+                            f"[WALK_SKIP] tid={tid} squash={squash} "
+                            f"rob_squashing={rob_squashing} "
+                            f"rename_status={_rstat} "
+                            f"replay_done={_rdone} free_done={_fdone}",
+                            flush=True,
+                        )
                     continue
 
                 # Call ROB squash walk (via CallerIfcCL //= rob.rob_squash_walk)

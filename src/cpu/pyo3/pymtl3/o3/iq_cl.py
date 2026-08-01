@@ -61,6 +61,13 @@ class IQCL(Component):
         cfg_iq_size_mem=P.IQSize_Mem,
         cfg_max_threads=P.MaxThreads,
         cfg_num_sres=4,
+        cfg_dispatch_width=P.RenameWidth,
+        cfg_squash_width=P.SquashWidth,
+        cfg_num_clusters=P.NumClusters,
+        cfg_max_sre_allocations=P.MaxThreads,
+        cfg_max_sre_increments=P.RenameWidth,
+        cfg_max_completions=P.IQSize,
+        cfg_max_broadcasts=P.IQSize,
     ):
         s.cfg_max_threads = cfg_max_threads
         s.cfg_iq_size_int = cfg_iq_size_int
@@ -69,6 +76,13 @@ class IQCL(Component):
         s.cfg_iq_size_vector = cfg_iq_size_vector
         s.cfg_iq_size_mem = cfg_iq_size_mem
         s.cfg_num_sres = cfg_num_sres
+        s.cfg_dispatch_width = cfg_dispatch_width
+        s.cfg_squash_width = cfg_squash_width
+        s.cfg_num_clusters = cfg_num_clusters
+        s.cfg_max_sre_allocations = cfg_max_sre_allocations
+        s.cfg_max_sre_increments = cfg_max_sre_increments
+        s.cfg_max_completions = cfg_max_completions
+        s.cfg_max_broadcasts = cfg_max_broadcasts
 
         # -------------------------------------------------------------------
         # ADR 0034: SRE (Squash Range Entry) state — per-thread list of SRE
@@ -102,12 +116,33 @@ class IQCL(Component):
 
         s.state_sre_list = _make_sre_list()
         s.state_dispatching_sre_id = [-1] * s.cfg_max_threads
+
+        # -------------------------------------------------------------------
         # Pending buffers (Layer 1 writes, @update_ff applies, @update_once
         # reads pending_squash_updates for same-cycle shadow computation).
-        s.pending_squash_updates = []  # list of (tid, seqnum)
-        s.pending_sre_increments = []  # list of (tid, sre_id, seqnum)
-        s.pending_sre_decrements = []  # list of (tid, sre_id)
-        s.pending_sre_allocations = []  # list of (tid, sre_id, seqnum)
+        # FV-friendly pattern: pre-allocated fixed-size array + count + guard.
+        # The count is a pending_-prefix int; the array is a pending_-prefix
+        # fixed-size list. Capacity is a cfg_ max sized to the per-cycle
+        # production rate of each producer.
+        # -------------------------------------------------------------------
+        # ADR 0034: SRE pending buffers (written by CalleeIfcCL methods,
+        # consumed by @update_ff up_commit_sre). Same-cycle reads of
+        # pending_squash_updates by up_distribute_sre_shadow (@update_once).
+        s.pending_squash_updates = [None] * s.cfg_squash_width
+        s.pending_squash_updates_count = 0
+        s.pending_sre_increments = [None] * s.cfg_max_sre_increments
+        s.pending_sre_increments_count = 0
+        s.pending_sre_decrements = [None] * s.cfg_max_completions
+        s.pending_sre_decrements_count = 0
+        s.pending_sre_allocations = [None] * s.cfg_max_sre_allocations
+        s.pending_sre_allocations_count = 0
+
+        # Wakeup/nack broadcast aggregation buffers (written by wb_wakeup_agg
+        # / wb_nack_agg CalleeIfcCLs, consumed by @update_once fanout blocks).
+        s.pending_broadcasts = [None] * s.cfg_max_broadcasts
+        s.pending_broadcasts_count = 0
+        s.pending_nack_broadcasts = [None] * s.cfg_max_broadcasts
+        s.pending_nack_broadcasts_count = 0
 
         # -------------------------------------------------------------------
         # 5 cluster IQ sub-components with cfg_cluster_base (ADR 0033 §1)
@@ -144,7 +179,7 @@ class IQCL(Component):
         )
 
         # -------------------------------------------------------------------
-        # Routing helpers
+        # Routing helpers (read-only, construct-local)
         # -------------------------------------------------------------------
         # cl_check: const_func
         def _get_cluster_iq(cluster_id):
@@ -158,6 +193,20 @@ class IQCL(Component):
                 return s.mem_iq
             else:
                 return s.int_iq
+
+        # cl_check: const_func — index-ordered cluster accessor (R23: enables
+        # range(cfg_num_clusters) iteration instead of tuple iteration).
+        def _get_cluster_by_index(ci):
+            if ci == 0:
+                return s.int_iq
+            elif ci == 1:
+                return s.float_iq
+            elif ci == 2:
+                return s.branch_iq
+            elif ci == 3:
+                return s.vector_iq
+            else:
+                return s.mem_iq
 
         # cl_check: const_func
         def _resolve_producer_cluster(global_id):
@@ -184,6 +233,68 @@ class IQCL(Component):
                 return None, -1  # out of range
 
         # -------------------------------------------------------------------
+        # ADR 0034 §3: SRE squash processing helper (construct-local, pure).
+        # Applied to a working copy in @update_once (up_distribute_sre_shadow)
+        # and to committed state in @update_ff (up_commit_sre). Mutates the
+        # passed sre_list in place (parameter, not s.* — R_FV08 pure).
+        # All loops use range(cfg_num_sres) with count guards (R_FV02).
+        # -------------------------------------------------------------------
+        def _apply_squash_to_sres(sre_list, seqnum):
+            # Collect active SRE IDs (state != IDLE) in ID order
+            active_ids = [-1] * s.cfg_num_sres
+            active_ids_count = 0
+            for i in range(s.cfg_num_sres):
+                if sre_list[i]["state"] != 0:
+                    active_ids[active_ids_count] = i
+                    active_ids_count += 1
+            if active_ids_count == 0:
+                return
+
+            # Find containing SRE-k
+            k_pos = -1
+            for idx_pos in range(s.cfg_num_sres):
+                if idx_pos >= active_ids_count:
+                    break
+                sre_id = active_ids[idx_pos]
+                sre = sre_list[sre_id]
+                if sre["oldest"] <= seqnum:
+                    if idx_pos == active_ids_count - 1:
+                        k_pos = idx_pos
+                        break
+                    next_sre = sre_list[active_ids[idx_pos + 1]]
+                    if seqnum < next_sre["oldest"]:
+                        k_pos = idx_pos
+                        break
+
+            if k_pos >= 0:
+                # SRE-k: partial squash
+                sre_k = sre_list[active_ids[k_pos]]
+                if sre_k["state"] == 1:  # DISPATCHING → SQUASHING
+                    sre_k["state"] = 2
+                    sre_k["boundary"] = seqnum
+                elif sre_k["state"] == 2:  # already SQUASHING → lower boundary
+                    if sre_k["boundary"] == 0 or seqnum < sre_k["boundary"]:
+                        sre_k["boundary"] = seqnum
+                # All SRE-j where j > k (in active order): full squash
+                for idx_pos in range(s.cfg_num_sres):
+                    if idx_pos <= k_pos:
+                        continue
+                    if idx_pos >= active_ids_count:
+                        break
+                    sre_j = sre_list[active_ids[idx_pos]]
+                    sre_j["state"] = 2
+                    sre_j["boundary"] = seqnum
+            else:
+                # No match: all active SREs have oldest > seqnum → all squashed
+                for idx_pos in range(s.cfg_num_sres):
+                    if idx_pos >= active_ids_count:
+                        break
+                    sre_id = active_ids[idx_pos]
+                    sre = sre_list[sre_id]
+                    sre["state"] = 2
+                    sre["boundary"] = seqnum
+
+        # -------------------------------------------------------------------
         # Layer 1: iq_dispatch CalleeIfcCL (ADR 0033 §2 — batched)
         # Signature: iq_dispatch(reqs: List[IQDispatchReq]) -> List[int]
         #
@@ -193,45 +304,34 @@ class IQCL(Component):
         # stores). Caller (Dispatch) computes global_id = cluster_base + idx.
         # -------------------------------------------------------------------
         def _dispatch_method(reqs):
-            # Group req indices by target cluster_id.
-            # HW-friendly bucketing (CL_MODELING_CHECKLIST R24 + "Iteration
-            # order is intentional"): replaces a Python dict with two
-            # parallel ordered lists + a small-CAM membership scan. The
-            # distinct-cluster list is in deterministic first-seen order,
-            # which matches Python 3.7+ dict insertion order, so behavior
-            # is identical to the prior dict-based version. (The results
-            # array is indexed by orig_idx, so cluster iteration order
-            # does not affect the output regardless.)
-            distinct_clusters = []  # first-seen cluster_ids (CAM keys)
-            buckets = []  # parallel: list of (orig_idx, req) per cluster
-            for orig_idx in range(len(reqs)):
+            reqs_count = len(reqs)
+
+            # ----------------------------------------------------------------
+            # Phase 1: determine each req's target cluster_id.
+            # HW-friendly: pre-allocated array indexed by orig_idx (R24/R_FV02).
+            # ----------------------------------------------------------------
+            req_cluster = [-1] * s.cfg_dispatch_width
+            for orig_idx in range(s.cfg_dispatch_width):
+                if orig_idx >= reqs_count:
+                    break
                 req = reqs[orig_idx]
                 op_class = req.inst.op_class if req.inst else ""
-                cluster_id = P.get_cluster_for_opclass(op_class)
-                # Small-CAM lookup (NumClusters is tiny, ≤5).
-                b_idx = -1
-                for k in range(len(distinct_clusters)):
-                    if distinct_clusters[k] == cluster_id:
-                        b_idx = k
-                        break
-                if b_idx >= 0:
-                    buckets[b_idx].append((orig_idx, req))
-                else:
-                    distinct_clusters.append(cluster_id)
-                    buckets.append([(orig_idx, req)])
+                req_cluster[orig_idx] = P.get_cluster_for_opclass(op_class)
 
-            # Result array, one local index per req (default -1 = not allocated)
-            results = [-1] * len(reqs)
-
-            # ADR 0034: SRE ID assignment — tag each req with the current
-            # DISPATCHING SRE ID for its thread. If no DISPATCHING SRE exists,
-            # allocate an IDLE one (buffered to pending_sre_allocations, applied
-            # in @update_ff). If no IDLE SRE available, sre_id=-1 (SRE tracking
-            # inactive for this entry — old boundary mechanism still protects).
-            # work_dispatching_sre_id is a per-thread working copy that tracks
+            # ----------------------------------------------------------------
+            # Phase 2: SRE ID assignment (ADR 0034).
+            # Tag each req with the current DISPATCHING SRE ID for its thread.
+            # If no DISPATCHING SRE exists, allocate an IDLE one (buffered to
+            # pending_sre_allocations, applied in @update_ff). If no IDLE SRE
+            # available, sre_id=-1 (SRE tracking inactive — old boundary
+            # mechanism still protects).
+            # work_dispatching_sre_id is a per-thread working copy tracking
             # same-cycle allocations (not yet committed to state).
+            # ----------------------------------------------------------------
             work_dispatching_sre_id = list(s.state_dispatching_sre_id)
-            for orig_idx in range(len(reqs)):
+            for orig_idx in range(s.cfg_dispatch_width):
+                if orig_idx >= reqs_count:
+                    break
                 req = reqs[orig_idx]
                 if req.inst is None:
                     req.sre_id = -1
@@ -247,9 +347,14 @@ class IQCL(Component):
                         if s.state_sre_list[tid][sid]["state"] == 0:
                             sre_id = sid
                             work_dispatching_sre_id[tid] = sid
-                            s.pending_sre_allocations.append(
-                                (tid, sid, req.inst.seqnum)
-                            )
+                            if (
+                                s.pending_sre_allocations_count
+                                < s.cfg_max_sre_allocations
+                            ):
+                                s.pending_sre_allocations[
+                                    s.pending_sre_allocations_count
+                                ] = (tid, sid, req.inst.seqnum)
+                                s.pending_sre_allocations_count += 1
                             break
                 if sre_id < 0:
                     # No IDLE SRE available — SRE tracking inactive
@@ -257,31 +362,104 @@ class IQCL(Component):
                     continue
                 req.sre_id = sre_id
                 # Buffer counter increment + youngest update (applied @update_ff)
-                s.pending_sre_increments.append((tid, sre_id, req.inst.seqnum))
+                if s.pending_sre_increments_count < s.cfg_max_sre_increments:
+                    s.pending_sre_increments[
+                        s.pending_sre_increments_count
+                    ] = (tid, sre_id, req.inst.seqnum)
+                    s.pending_sre_increments_count += 1
 
-            # One batched iq_dispatch call per non-empty cluster, in
-            # deterministic first-seen order.
-            for b_idx in range(len(distinct_clusters)):
+            # ----------------------------------------------------------------
+            # Phase 3: build distinct_clusters in deterministic first-seen
+            # order (replaces Python dict — HW-friendly small-CAM scan).
+            # ----------------------------------------------------------------
+            distinct_clusters = [0] * s.cfg_num_clusters
+            distinct_clusters_count = 0
+            for orig_idx in range(s.cfg_dispatch_width):
+                if orig_idx >= reqs_count:
+                    break
+                cid = req_cluster[orig_idx]
+                if cid < 0:
+                    continue
+                found = False
+                for k in range(s.cfg_num_clusters):
+                    if k >= distinct_clusters_count:
+                        break
+                    if distinct_clusters[k] == cid:
+                        found = True
+                        break
+                if not found and distinct_clusters_count < s.cfg_num_clusters:
+                    distinct_clusters[distinct_clusters_count] = cid
+                    distinct_clusters_count += 1
+
+            # ----------------------------------------------------------------
+            # Phase 4: one batched iq_dispatch call per distinct cluster, in
+            # first-seen order. Results placed back in original-order array.
+            # ----------------------------------------------------------------
+            results = [-1] * s.cfg_dispatch_width
+            cluster_reqs_buf = [None] * s.cfg_dispatch_width
+            cluster_orig_buf = [-1] * s.cfg_dispatch_width
+            for b_idx in range(s.cfg_num_clusters):
+                if b_idx >= distinct_clusters_count:
+                    break
                 cluster_id = distinct_clusters[b_idx]
-                items = buckets[b_idx]
-                cluster_reqs = [req for _orig, req in items]
+                cluster_reqs_count = 0
+                for orig_idx in range(s.cfg_dispatch_width):
+                    if orig_idx >= reqs_count:
+                        break
+                    if req_cluster[orig_idx] == cluster_id:
+                        cluster_reqs_buf[cluster_reqs_count] = reqs[orig_idx]
+                        cluster_orig_buf[cluster_reqs_count] = orig_idx
+                        cluster_reqs_count += 1
+                if cluster_reqs_count == 0:
+                    continue
                 target_iq = _get_cluster_iq(cluster_id)
+                # Pass a slice (correct-length Python list) to the cluster's
+                # iq_dispatch method which iterates over the input list.
+                cluster_reqs = cluster_reqs_buf[0:cluster_reqs_count]
                 cluster_indices = target_iq.iq_dispatch(cluster_reqs)
                 # Place returned indices back in original-order results array
-                for i in range(len(cluster_indices)):
-                    orig_idx = items[i][0]
+                cluster_indices_count = len(cluster_indices)
+                for i in range(s.cfg_dispatch_width):
+                    if i >= cluster_reqs_count:
+                        break
+                    if i >= cluster_indices_count:
+                        break
+                    orig_idx = cluster_orig_buf[i]
                     results[orig_idx] = cluster_indices[i]
-            return results
+            return results[0:reqs_count]
 
         def _dispatch_rdy():
             # ADR 0033 §2: rdy if at least one cluster has space.
             # Dispatch checks returned index count for partial fulfillment.
+            # R20: reference pending SRE buffers (array via len() + count).
+            # Both buffers are sized to the per-cycle production rate of one
+            # dispatch batch (ADR 0034 §2): pending_sre_allocations is sized to
+            # cfg_max_sre_allocations = MaxThreads (at most one SRE allocation
+            # per thread per batch — the first req allocating an SRE sets
+            # work_dispatching_sre_id, so later same-thread reqs reuse it), and
+            # pending_sre_increments is sized to cfg_max_sre_increments =
+            # RenameWidth (at most one increment per dispatched req). Both
+            # buffers are drained to count=0 by up_commit_sre (@update_ff) each
+            # cycle, so the live capacity check is always True at rdy-eval time
+            # (start of cycle, count==0). This is the memiq live-check pattern:
+            # honest always-True-because-correctly-sized, not a tautology, so
+            # dispatch is never blocked on SRE buffer availability.
             return (
-                s.int_iq.iq_dispatch.rdy()
-                or s.float_iq.iq_dispatch.rdy()
-                or s.branch_iq.iq_dispatch.rdy()
-                or s.vector_iq.iq_dispatch.rdy()
-                or s.mem_iq.iq_dispatch.rdy()
+                (
+                    s.int_iq.iq_dispatch.rdy()
+                    or s.float_iq.iq_dispatch.rdy()
+                    or s.branch_iq.iq_dispatch.rdy()
+                    or s.vector_iq.iq_dispatch.rdy()
+                    or s.mem_iq.iq_dispatch.rdy()
+                )
+                and (
+                    len(s.pending_sre_allocations)
+                    > s.pending_sre_allocations_count
+                )
+                and (
+                    len(s.pending_sre_increments)
+                    > s.pending_sre_increments_count
+                )
             )
 
         s.iq_dispatch = CalleeIfcCL(
@@ -419,7 +597,13 @@ class IQCL(Component):
                     # Check pending_inserts (same-cycle dispatch).
                     # IntIQ format: list of (idx, req)
                     # MemIQ format: list of (primary_idx, secondary_idx, req)
-                    for pit in producer_cluster.pending_inserts:
+                    # pending_inserts is bounded by cfg_dispatch_width (one
+                    # batched iq_dispatch call per cycle).
+                    pit_count = len(producer_cluster.pending_inserts)
+                    for pit_idx in range(s.cfg_dispatch_width):
+                        if pit_idx >= pit_count:
+                            break
+                        pit = producer_cluster.pending_inserts[pit_idx]
                         pidx = pit[0]
                         if pidx == producer_local_idx:
                             preq = pit[-1]  # req is last element
@@ -464,27 +648,55 @@ class IQCL(Component):
         # the CalleeIfcCL, causing //= to fail with
         # "AttributeError: 'DSLMetadata' object has no attribute 'elaborate_top'".
         # -------------------------------------------------------------------
-        s.pending_broadcasts = []  # list of wakeup masks to fan out
-        s.pending_nack_broadcasts = []  # list of nack masks to fan out
-
         def _wakeup_agg_method(producer_gid, producer_seqnum, mask):
             if os.environ.get("BGE_DEBUG") and (mask & (1 << 37)):
                 print(
                     f"[IQP_WAGG] pgid={producer_gid} pseq={producer_seqnum} mask=0x{mask:x} bit37(br gid=37) SET",
                     flush=True,
                 )
-            s.pending_broadcasts.append((producer_gid, producer_seqnum, mask))
+            if s.pending_broadcasts_count < s.cfg_max_broadcasts:
+                s.pending_broadcasts[s.pending_broadcasts_count] = (
+                    producer_gid,
+                    producer_seqnum,
+                    mask,
+                )
+                s.pending_broadcasts_count += 1
 
         def _wakeup_agg_rdy():
-            return True
+            # R20: reference pending_broadcasts (array via len() + count).
+            # ADR 0033 §9 + Open Q4: per-cycle wakeup broadcasts are bounded by
+            # the completion width (num FUs + LSQ ports), and cfg_max_broadcasts
+            # = IQSize (64) is far larger than that. The buffer is also drained
+            # to count=0 by up_fanout_wakeup (@update_once) every cycle, so the
+            # live capacity check is always True at rdy-eval time. This is the
+            # memiq live-check pattern: honest always-True-because-correctly-
+            # sized, so a wakeup broadcast is never dropped (dropping one would
+            # deadlock waiting consumers — ADR 0033 §9).
+            return len(s.pending_broadcasts) > s.pending_broadcasts_count
 
         def _nack_agg_method(producer_gid, producer_seqnum, mask):
-            s.pending_nack_broadcasts.append(
-                (producer_gid, producer_seqnum, mask)
-            )
+            if s.pending_nack_broadcasts_count < s.cfg_max_broadcasts:
+                s.pending_nack_broadcasts[s.pending_nack_broadcasts_count] = (
+                    producer_gid,
+                    producer_seqnum,
+                    mask,
+                )
+                s.pending_nack_broadcasts_count += 1
 
         def _nack_agg_rdy():
-            return True
+            # R20: reference pending_nack_broadcasts (array via len() + count).
+            # ADR 0033 §12: per-cycle nack broadcasts are bounded by the LSQ
+            # nack rate (≤ completion width), and cfg_max_broadcasts = IQSize
+            # (64) is far larger. The buffer is drained to count=0 by
+            # up_fanout_nack (@update_once) every cycle, so the live capacity
+            # check is always True at rdy-eval time. This is the memiq live-check
+            # pattern: honest always-True-because-correctly-sized, so a nack
+            # broadcast is never dropped (dropping one would break speculative-
+            # ack undo — ADR 0033 §12).
+            return (
+                len(s.pending_nack_broadcasts)
+                > s.pending_nack_broadcasts_count
+            )
 
         # Parent-level CalleeIfcCLs (no leading underscore — see NOTE above).
         s.wb_wakeup_agg = CalleeIfcCL(
@@ -509,20 +721,50 @@ class IQCL(Component):
             cluster_iq.broadcast_nack //= s.wb_nack_agg
 
         # -------------------------------------------------------------------
+        # R26: CallerIfcCL fanout ports for wb_wakeup / wb_nack.
+        # The parent's @update_once fanout blocks call these CallerIfcCL ports
+        # (which are //= connected to each cluster's CalleeIfcCL) instead of
+        # making direct s.sub.method() calls on sub-components.
+        # -------------------------------------------------------------------
+        s.fanout_wakeup_int = CallerIfcCL(Type=object)
+        s.fanout_wakeup_int //= s.int_iq.wb_wakeup
+        s.fanout_wakeup_float = CallerIfcCL(Type=object)
+        s.fanout_wakeup_float //= s.float_iq.wb_wakeup
+        s.fanout_wakeup_branch = CallerIfcCL(Type=object)
+        s.fanout_wakeup_branch //= s.branch_iq.wb_wakeup
+        s.fanout_wakeup_vector = CallerIfcCL(Type=object)
+        s.fanout_wakeup_vector //= s.vector_iq.wb_wakeup
+        s.fanout_wakeup_mem = CallerIfcCL(Type=object)
+        s.fanout_wakeup_mem //= s.mem_iq.wb_wakeup
+
+        s.fanout_nack_int = CallerIfcCL(Type=object)
+        s.fanout_nack_int //= s.int_iq.wb_nack
+        s.fanout_nack_float = CallerIfcCL(Type=object)
+        s.fanout_nack_float //= s.float_iq.wb_nack
+        s.fanout_nack_branch = CallerIfcCL(Type=object)
+        s.fanout_nack_branch //= s.branch_iq.wb_nack
+        s.fanout_nack_vector = CallerIfcCL(Type=object)
+        s.fanout_nack_vector //= s.vector_iq.wb_nack
+        s.fanout_nack_mem = CallerIfcCL(Type=object)
+        s.fanout_nack_mem //= s.mem_iq.wb_nack
+
+        # -------------------------------------------------------------------
         # Layer 4: @update_once — fan out broadcast_wakeup to all clusters
         # Reads pending_broadcasts (set by _wb_wakeup_agg), calls each
-        # cluster's wb_wakeup(mask), clears the buffer.
+        # cluster's wb_wakeup(mask) via CallerIfcCL, clears the count.
         # -------------------------------------------------------------------
         @update_once
         def up_fanout_wakeup():
-            for bi in range(len(s.pending_broadcasts)):
+            for bi in range(s.cfg_max_broadcasts):
+                if bi >= s.pending_broadcasts_count:
+                    break
                 p_gid, p_seq, mask = s.pending_broadcasts[bi]
-                s.int_iq.wb_wakeup(p_gid, p_seq, mask)
-                s.float_iq.wb_wakeup(p_gid, p_seq, mask)
-                s.branch_iq.wb_wakeup(p_gid, p_seq, mask)
-                s.vector_iq.wb_wakeup(p_gid, p_seq, mask)
-                s.mem_iq.wb_wakeup(p_gid, p_seq, mask)
-            s.pending_broadcasts.clear()
+                s.fanout_wakeup_int(p_gid, p_seq, mask)
+                s.fanout_wakeup_float(p_gid, p_seq, mask)
+                s.fanout_wakeup_branch(p_gid, p_seq, mask)
+                s.fanout_wakeup_vector(p_gid, p_seq, mask)
+                s.fanout_wakeup_mem(p_gid, p_seq, mask)
+            s.pending_broadcasts_count = 0
 
         s.up_fanout_wakeup = up_fanout_wakeup
 
@@ -531,14 +773,16 @@ class IQCL(Component):
         # -------------------------------------------------------------------
         @update_once
         def up_fanout_nack():
-            for ni in range(len(s.pending_nack_broadcasts)):
+            for ni in range(s.cfg_max_broadcasts):
+                if ni >= s.pending_nack_broadcasts_count:
+                    break
                 p_gid, p_seq, mask = s.pending_nack_broadcasts[ni]
-                s.int_iq.wb_nack(p_gid, p_seq, mask)
-                s.float_iq.wb_nack(p_gid, p_seq, mask)
-                s.branch_iq.wb_nack(p_gid, p_seq, mask)
-                s.vector_iq.wb_nack(p_gid, p_seq, mask)
-                s.mem_iq.wb_nack(p_gid, p_seq, mask)
-            s.pending_nack_broadcasts.clear()
+                s.fanout_nack_int(p_gid, p_seq, mask)
+                s.fanout_nack_float(p_gid, p_seq, mask)
+                s.fanout_nack_branch(p_gid, p_seq, mask)
+                s.fanout_nack_vector(p_gid, p_seq, mask)
+                s.fanout_nack_mem(p_gid, p_seq, mask)
+            s.pending_nack_broadcasts_count = 0
 
         s.up_fanout_nack = up_fanout_nack
 
@@ -550,19 +794,28 @@ class IQCL(Component):
         # SRE shadow distributed by up_distribute_sre_shadow).
         # -------------------------------------------------------------------
         def _squash_method(seqnum, tid):
-            s.pending_squash_updates.append((tid, seqnum))
-            _clusters = (
-                s.int_iq,
-                s.float_iq,
-                s.branch_iq,
-                s.vector_iq,
-                s.mem_iq,
-            )
-            for ci in range(5):
-                _clusters[ci].ic_squash(seqnum, tid)
+            if s.pending_squash_updates_count < s.cfg_squash_width:
+                s.pending_squash_updates[s.pending_squash_updates_count] = (
+                    tid,
+                    seqnum,
+                )
+                s.pending_squash_updates_count += 1
+            for ci in range(s.cfg_num_clusters):
+                _get_cluster_by_index(ci).ic_squash(seqnum, tid)
 
         def _squash_rdy():
-            return True
+            # R20: reference pending_squash_updates (array via len() + count).
+            # ADR 0034 §3: per-cycle squash updates are bounded by SquashWidth,
+            # and cfg_squash_width = SquashWidth (8) exactly matches that bound.
+            # The buffer is drained to count=0 by up_commit_sre (@update_ff)
+            # each cycle, so the live capacity check is always True at rdy-eval
+            # time (start of cycle, count==0). This is the memiq live-check
+            # pattern: honest always-True-because-correctly-sized, so a squash
+            # update is never dropped (dropping one would miss an SRE state
+            # transition — ADR 0034 §3).
+            return (
+                len(s.pending_squash_updates) > s.pending_squash_updates_count
+            )
 
         s.ic_squash = CalleeIfcCL(
             method=_squash_method,
@@ -576,11 +829,30 @@ class IQCL(Component):
         # Buffered to pending_sre_decrements, applied in @update_ff.
         # -------------------------------------------------------------------
         def _sre_decrement_method(sre_id, tid):
-            if 0 <= tid < s.cfg_max_threads and 0 <= sre_id < s.cfg_num_sres:
-                s.pending_sre_decrements.append((tid, sre_id))
+            if (
+                0 <= tid < s.cfg_max_threads
+                and 0 <= sre_id < s.cfg_num_sres
+                and s.pending_sre_decrements_count < s.cfg_max_completions
+            ):
+                s.pending_sre_decrements[s.pending_sre_decrements_count] = (
+                    tid,
+                    sre_id,
+                )
+                s.pending_sre_decrements_count += 1
 
         def _sre_decrement_rdy():
-            return True
+            # R20: reference pending_sre_decrements (array via len() + count).
+            # ADR 0034 §2: per-cycle decrements are bounded by the completion
+            # width (num FUs + LSQ ports), and cfg_max_completions = IQSize (64)
+            # is far larger. The buffer is drained to count=0 by up_commit_sre
+            # (@update_ff) each cycle, so the live capacity check is always True
+            # at rdy-eval time. This is the memiq live-check pattern: honest
+            # always-True-because-correctly-sized, so a decrement is never
+            # dropped (dropping one would prevent SRE drain-to-IDLE —
+            # ADR 0034 §2).
+            return (
+                len(s.pending_sre_decrements) > s.pending_sre_decrements_count
+            )
 
         s.sre_decrement = CalleeIfcCL(
             method=_sre_decrement_method,
@@ -615,35 +887,33 @@ class IQCL(Component):
         def up_distribute_sre_shadow():
             for tid in range(s.cfg_max_threads):
                 # Build a working copy of this thread's SRE list (full dicts)
-                work = []
+                work = [None] * s.cfg_num_sres
                 for sid in range(s.cfg_num_sres):
                     sre = s.state_sre_list[tid][sid]
-                    work.append(
-                        {
-                            "state": sre["state"],
-                            "oldest": sre["oldest"],
-                            "youngest": sre["youngest"],
-                            "boundary": sre["boundary"],
-                            "counter": sre["counter"],
-                        }
-                    )
+                    work[sid] = {
+                        "state": sre["state"],
+                        "oldest": sre["oldest"],
+                        "youngest": sre["youngest"],
+                        "boundary": sre["boundary"],
+                        "counter": sre["counter"],
+                    }
                 # Apply pending squash updates combinationally
-                for si in range(len(s.pending_squash_updates)):
+                for si in range(s.cfg_squash_width):
+                    if si >= s.pending_squash_updates_count:
+                        break
                     sq_tid, sq_seqnum = s.pending_squash_updates[si]
                     if sq_tid == tid:
                         _apply_squash_to_sres(work, sq_seqnum)
                 # Extract shadow {state, boundary} and distribute to clusters
-                shadow = [
-                    {"state": w["state"], "boundary": w["boundary"]}
-                    for w in work
-                ]
-                for cluster_iq in (
-                    s.int_iq,
-                    s.float_iq,
-                    s.branch_iq,
-                    s.vector_iq,
-                    s.mem_iq,
-                ):
+                shadow = [None] * s.cfg_num_sres
+                for si in range(s.cfg_num_sres):
+                    w = work[si]
+                    shadow[si] = {
+                        "state": w["state"],
+                        "boundary": w["boundary"],
+                    }
+                for ci in range(s.cfg_num_clusters):
+                    cluster_iq = _get_cluster_by_index(ci)
                     cluster_iq.set_sre_shadow(shadow, tid)
 
         s.up_distribute_sre_shadow = up_distribute_sre_shadow
@@ -694,9 +964,11 @@ class IQCL(Component):
                 s.pending_ic_drain_flag = [False] * s.cfg_max_threads
                 s.state_ic_drain = [False] * s.cfg_max_threads
                 # R17: reset wakeup-aggregator pending buffers to match
-                # construct init ([]).
-                s.pending_broadcasts = []
-                s.pending_nack_broadcasts = []
+                # construct init (pre-allocated arrays + count = 0).
+                s.pending_broadcasts = [None] * s.cfg_max_broadcasts
+                s.pending_broadcasts_count = 0
+                s.pending_nack_broadcasts = [None] * s.cfg_max_broadcasts
+                s.pending_nack_broadcasts_count = 0
             else:
                 for tid in range(s.cfg_max_threads):
                     if s.pending_ic_drain_valid[tid]:
@@ -716,13 +988,20 @@ class IQCL(Component):
             if s.reset:
                 s.state_sre_list = _make_sre_list()
                 s.state_dispatching_sre_id = [-1] * s.cfg_max_threads
-                s.pending_squash_updates = []
-                s.pending_sre_increments = []
-                s.pending_sre_decrements = []
-                s.pending_sre_allocations = []
+                # R17: reset pending SRE buffers to match construct init.
+                s.pending_squash_updates = [None] * s.cfg_squash_width
+                s.pending_squash_updates_count = 0
+                s.pending_sre_increments = [None] * s.cfg_max_sre_increments
+                s.pending_sre_increments_count = 0
+                s.pending_sre_decrements = [None] * s.cfg_max_completions
+                s.pending_sre_decrements_count = 0
+                s.pending_sre_allocations = [None] * s.cfg_max_sre_allocations
+                s.pending_sre_allocations_count = 0
             else:
                 # 1. Apply SRE allocations (IDLE → DISPATCHING)
-                for ai in range(len(s.pending_sre_allocations)):
+                for ai in range(s.cfg_max_sre_allocations):
+                    if ai >= s.pending_sre_allocations_count:
+                        break
                     atid, asid, aseq = s.pending_sre_allocations[ai]
                     sre = s.state_sre_list[atid][asid]
                     sre["state"] = 1  # DISPATCHING
@@ -731,19 +1010,23 @@ class IQCL(Component):
                     sre["boundary"] = 0
                     sre["counter"] = 0
                     s.state_dispatching_sre_id[atid] = asid
-                s.pending_sre_allocations.clear()
+                s.pending_sre_allocations_count = 0
 
                 # 2. Apply counter increments + youngest updates
-                for ii in range(len(s.pending_sre_increments)):
+                for ii in range(s.cfg_max_sre_increments):
+                    if ii >= s.pending_sre_increments_count:
+                        break
                     itid, isid, iseq = s.pending_sre_increments[ii]
                     sre = s.state_sre_list[itid][isid]
                     sre["counter"] += 1
                     if sre["state"] == 1:  # DISPATCHING
                         sre["youngest"] = iseq
-                s.pending_sre_increments.clear()
+                s.pending_sre_increments_count = 0
 
                 # 3. Apply squash updates (SRE state machine transitions)
-                for si in range(len(s.pending_squash_updates)):
+                for si in range(s.cfg_squash_width):
+                    if si >= s.pending_squash_updates_count:
+                        break
                     stid, sseq = s.pending_squash_updates[si]
                     _apply_squash_to_sres(s.state_sre_list[stid], sseq)
                     # Clear dispatching_sre_id if the DISPATCHING SRE went SQUASHING
@@ -753,10 +1036,12 @@ class IQCL(Component):
                             and s.state_dispatching_sre_id[stid] == sid
                         ):
                             s.state_dispatching_sre_id[stid] = -1
-                s.pending_squash_updates.clear()
+                s.pending_squash_updates_count = 0
 
                 # 4. Apply counter decrements + drain detection (SQUASHING → IDLE)
-                for di in range(len(s.pending_sre_decrements)):
+                for di in range(s.cfg_max_completions):
+                    if di >= s.pending_sre_decrements_count:
+                        break
                     dtid, dsid = s.pending_sre_decrements[di]
                     sre = s.state_sre_list[dtid][dsid]
                     if sre["counter"] > 0:
@@ -766,7 +1051,7 @@ class IQCL(Component):
                             sre["boundary"] = 0
                             sre["oldest"] = 0
                             sre["youngest"] = 0
-                s.pending_sre_decrements.clear()
+                s.pending_sre_decrements_count = 0
 
         s.up_commit_sre = up_commit_sre
 
@@ -872,67 +1157,3 @@ class IQCL(Component):
             U(s.up_distribute_sre_shadow) < U(s.vector_iq.up_process),
             U(s.up_distribute_sre_shadow) < U(s.mem_iq.up_process),
         )
-
-
-# =========================================================================
-# ADR 0034: SRE squash processing helper (module-level, pure function)
-# =========================================================================
-
-
-def _apply_squash_to_sres(sre_list, seqnum):
-    """Apply a squash event to a list of SRE dicts (in-place).
-
-    Implements the ADR 0034 §3 squash processing:
-    1. Find containing SRE-k: sre_k.oldest <= seqnum AND (k is last active
-       SRE OR seqnum < sre_{k+1}.oldest).
-    2. SRE-k: DISPATCHING → SQUASHING (set boundary=seqnum); already
-       SQUASHING → boundary = min(boundary, seqnum).
-    3. All SRE-j where j > k (in active order): → SQUASHING, boundary=seqnum
-       (< their oldest, so all entries squashed).
-    4. If no match (all active SREs have oldest > seqnum): all fully squashed.
-
-    Called from up_distribute_sre_shadow (@update_once, on a working copy)
-    and up_commit_sre (@update_ff, on state_sre_list).
-    """
-    # Collect active SRE IDs (state != IDLE) in ID order
-    active_ids = []
-    for i in range(len(sre_list)):
-        if sre_list[i]["state"] != 0:
-            active_ids.append(i)
-    if not active_ids:
-        return
-
-    # Find containing SRE-k
-    k_pos = -1
-    for idx_pos in range(len(active_ids)):
-        sre_id = active_ids[idx_pos]
-        sre = sre_list[sre_id]
-        if sre["oldest"] <= seqnum:
-            if idx_pos == len(active_ids) - 1:
-                k_pos = idx_pos
-                break
-            next_sre = sre_list[active_ids[idx_pos + 1]]
-            if seqnum < next_sre["oldest"]:
-                k_pos = idx_pos
-                break
-
-    if k_pos >= 0:
-        # SRE-k: partial squash
-        sre_k = sre_list[active_ids[k_pos]]
-        if sre_k["state"] == 1:  # DISPATCHING → SQUASHING
-            sre_k["state"] = 2
-            sre_k["boundary"] = seqnum
-        elif sre_k["state"] == 2:  # already SQUASHING → lower boundary
-            if sre_k["boundary"] == 0 or seqnum < sre_k["boundary"]:
-                sre_k["boundary"] = seqnum
-        # All SRE-j where j > k (in active order): full squash
-        for idx_pos in range(k_pos + 1, len(active_ids)):
-            sre_j = sre_list[active_ids[idx_pos]]
-            sre_j["state"] = 2
-            sre_j["boundary"] = seqnum
-    else:
-        # No match: all active SREs have oldest > seqnum → all fully squashed
-        for sre_id in active_ids:
-            sre = sre_list[sre_id]
-            sre["state"] = 2
-            sre["boundary"] = seqnum

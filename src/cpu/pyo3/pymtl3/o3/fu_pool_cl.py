@@ -174,6 +174,16 @@ class FUPoolCL(Component):
         s.cfg_max_op_latency = cfg_max_op_latency
         s.cfg_max_threads = cfg_max_threads
 
+        # ADR 0033 §9 Q12 + STA/STD dealloc-at-issue fast path buffer bound.
+        # Worst case per cycle: ic_squash iterates ALL in-flight bundles
+        # (5 clusters × cfg_max_num_fus × (cfg_max_op_latency + 2) entries
+        # across pending_compute + state_complete + state_pipeline) AND
+        # fu_operand appends up to IssueWidth=8 entries (squashed non-LDA
+        # or STA/STD). BinOp over cfg_ vars + literal — R_FV02 accepts.
+        s.cfg_max_fast_path_completes = (
+            5 * s.cfg_max_num_fus * (s.cfg_max_op_latency + 2) + 8
+        )
+
         # Per-FU opLatency lookup (flat arrays per cluster, indexed by fu_idx)
         # Built by expanding the FU config (each FU with count=N → N entries)
         def _build_latency_list(fu_config):
@@ -533,11 +543,21 @@ class FUPoolCL(Component):
                     # fu_real_complete at issue cycle.
                     # Squashed LDA is owned by LSQ (Q13).
                     if req.uop_type != MemUopType.LDA:
-                        s.pending_fast_path_completes.append(
-                            (req.wbinfo.cluster_id, req.wbinfo.iq_local_id)
-                        )
+                        # R24 fix: pre-allocated fixed-size buffer + count.
+                        s.pending_fast_path_completes[
+                            s.pending_fast_path_completes_count
+                        ] = (req.wbinfo.cluster_id, req.wbinfo.iq_local_id)
+                        s.pending_fast_path_completes_count += 1
                         if os.environ.get("BGE_DEBUG"):
-                            print("[FU_FP_COMPLETE] cluster=", req.wbinfo.cluster_id, "iq_local=", req.wbinfo.iq_local_id, "seq=", req.seqnum, flush=True)
+                            print(
+                                "[FU_FP_COMPLETE] cluster=",
+                                req.wbinfo.cluster_id,
+                                "iq_local=",
+                                req.wbinfo.iq_local_id,
+                                "seq=",
+                                req.seqnum,
+                                flush=True,
+                            )
                     return
 
                 # Normal path: call inst.compute(operands) + extract_results
@@ -563,7 +583,11 @@ class FUPoolCL(Component):
                         _pt = getattr(req.inst, "pred_target", 0)
                         _bt = extracted.branch_taken if extracted else None
                         _at = extracted.actual_target if extracted else None
-                        _od = req.operoperands_data if hasattr(req, "operoperands_data") else req.operands_data
+                        _od = (
+                            req.operoperands_data
+                            if hasattr(req, "operoperands_data")
+                            else req.operands_data
+                        )
                         _s0 = _od[0] if len(_od) > 0 else 0
                         _s1 = _od[1] if len(_od) > 1 else 0
                         print(
@@ -687,9 +711,11 @@ class FUPoolCL(Component):
                     req.uop_type == MemUopType.STA
                     or req.uop_type == MemUopType.STD
                 ):
-                    s.pending_fast_path_completes.append(
-                        (req.wbinfo.cluster_id, req.wbinfo.iq_local_id)
-                    )
+                    # R24 fix: pre-allocated fixed-size buffer + count.
+                    s.pending_fast_path_completes[
+                        s.pending_fast_path_completes_count
+                    ] = (req.wbinfo.cluster_id, req.wbinfo.iq_local_id)
+                    s.pending_fast_path_completes_count += 1
 
             return method
 
@@ -1035,18 +1061,31 @@ class FUPoolCL(Component):
                     f"[IC_SQUASH] tid={tid} seqnum={seqnum}",
                     flush=True,
                 )
-            for bundle_arr in (
-                s.pending_compute_int,
-                s.pending_compute_float,
-                s.pending_compute_branch,
-                s.pending_compute_vector,
-                s.pending_compute_mem,
-                s.state_complete_int,
-                s.state_complete_float,
-                s.state_complete_branch,
-                s.state_complete_vector,
-                s.state_complete_mem,
-            ):
+            for arr_idx in range(10):
+                # R23/R_FV02 fix: indexed iteration over the 10 in-flight
+                # bundle arrays (5 clusters × {pending_compute, state_complete}).
+                # Local tuple is built fresh each call so it tracks @update_ff
+                # reassignments of state_* arrays (reset branch replaces them).
+                if arr_idx == 0:
+                    bundle_arr = s.pending_compute_int
+                elif arr_idx == 1:
+                    bundle_arr = s.pending_compute_float
+                elif arr_idx == 2:
+                    bundle_arr = s.pending_compute_branch
+                elif arr_idx == 3:
+                    bundle_arr = s.pending_compute_vector
+                elif arr_idx == 4:
+                    bundle_arr = s.pending_compute_mem
+                elif arr_idx == 5:
+                    bundle_arr = s.state_complete_int
+                elif arr_idx == 6:
+                    bundle_arr = s.state_complete_float
+                elif arr_idx == 7:
+                    bundle_arr = s.state_complete_branch
+                elif arr_idx == 8:
+                    bundle_arr = s.state_complete_vector
+                else:
+                    bundle_arr = s.state_complete_mem
                 for fu in range(s.cfg_max_num_fus):
                     b = bundle_arr[fu]
                     if b.valid and b.tid == tid:
@@ -1054,13 +1093,8 @@ class FUPoolCL(Component):
                             # ADR 0033 §12 Q16: force-early-complete fires
                             # immediately, bypassing normal speculation timing.
                             if _dbg:
-                                _arr_name = (
-                                    bundle_arr.__name__
-                                    if hasattr(bundle_arr, "__name__")
-                                    else "?"
-                                )
                                 print(
-                                    f"  MATCH {_arr_name}[{fu}] "
+                                    f"  MATCH arr[{arr_idx}][{fu}] "
                                     f"seq={b.seqnum} -> fu_early_complete",
                                     flush=True,
                                 )
@@ -1080,21 +1114,19 @@ class FUPoolCL(Component):
                             # to fire fu_real_complete (fast-path dealloc).
                             # LDA is excluded (LSQ owns fu_real_complete).
                             if _dbg:
-                                _arr_name = (
-                                    bundle_arr.__name__
-                                    if hasattr(bundle_arr, "__name__")
-                                    else "?"
-                                )
                                 print(
-                                    f"  MARK  {_arr_name}[{fu}] "
+                                    f"  MARK  arr[{arr_idx}][{fu}] "
                                     f"seq={b.seqnum} -> squashed=True",
                                     flush=True,
                                 )
                             b.squashed = True
                             if b.uop_type != MemUopType.LDA:
-                                s.pending_fast_path_completes.append(
-                                    (b.wbinfo.cluster_id, b.wbinfo.iq_local_id)
-                                )
+                                # R24 fix: pre-allocated fixed-size buffer +
+                                # count instead of .append().
+                                s.pending_fast_path_completes[
+                                    s.pending_fast_path_completes_count
+                                ] = (b.wbinfo.cluster_id, b.wbinfo.iq_local_id)
+                                s.pending_fast_path_completes_count += 1
             # FUPool Block Spec §3.6: pipelined FU squash must also flush
             # shift-register pipeline entries younger than the squash seqnum.
             # state_pipeline_*[fu][stage] holds in-flight bundles for FUs with
@@ -1108,13 +1140,19 @@ class FUPoolCL(Component):
             # 0x800001a4). The shift-register tuple-swap moves object
             # references, so the squashed flag set here persists into
             # state_complete_* at the next tick.
-            for pipeline_arr in (
-                s.state_pipeline_int,
-                s.state_pipeline_float,
-                s.state_pipeline_branch,
-                s.state_pipeline_vector,
-                s.state_pipeline_mem,
-            ):
+            for arr_idx in range(5):
+                # R23/R_FV02 fix: indexed iteration over the 5 cluster
+                # state_pipeline_* arrays.
+                if arr_idx == 0:
+                    pipeline_arr = s.state_pipeline_int
+                elif arr_idx == 1:
+                    pipeline_arr = s.state_pipeline_float
+                elif arr_idx == 2:
+                    pipeline_arr = s.state_pipeline_branch
+                elif arr_idx == 3:
+                    pipeline_arr = s.state_pipeline_vector
+                else:
+                    pipeline_arr = s.state_pipeline_mem
                 for fu in range(s.cfg_max_num_fus):
                     for stage in range(s.cfg_max_op_latency):
                         b = pipeline_arr[fu][stage]
@@ -1145,15 +1183,29 @@ class FUPoolCL(Component):
                                     )
                                 b.squashed = True
                                 if b.uop_type != MemUopType.LDA:
-                                    s.pending_fast_path_completes.append(
-                                        (
-                                            b.wbinfo.cluster_id,
-                                            b.wbinfo.iq_local_id,
-                                        )
+                                    # R24 fix: pre-allocated fixed-size buffer +
+                                    # count instead of .append().
+                                    s.pending_fast_path_completes[
+                                        s.pending_fast_path_completes_count
+                                    ] = (
+                                        b.wbinfo.cluster_id,
+                                        b.wbinfo.iq_local_id,
                                     )
+                                    s.pending_fast_path_completes_count += 1
 
         def _ic_squash_rdy():
-            return True
+            # R20: references pending_fast_path_completes (the buffer written
+            # via subscript in _ic_squash_method) AND
+            # pending_fast_path_completes_count (occupancy tracker).
+            # len(s.pending_fast_path_completes) == cfg_max_fast_path_completes
+            # (the array is pre-allocated to that size), so the capacity check
+            # gates against buffer overflow. cfg_max_fast_path_completes is
+            # sized to worst-case per-cycle appends, so this is essentially
+            # always True in practice but satisfies the rdy-checks-pending
+            # invariant required by R20.
+            return s.pending_fast_path_completes_count < len(
+                s.pending_fast_path_completes
+            )
 
         s.ic_squash = CalleeIfcCL(
             method=_ic_squash_method,
@@ -1172,9 +1224,17 @@ class FUPoolCL(Component):
         # reads state_fast_path_completes. This breaks the same-cycle dependency
         # between fu_operand (called by RO.up_process) and up_fire_completions
         # (which fires fu_complete -> WB.bypass_query), enabling M(fu_complete)<M(bypass_query).
+        #
+        # R_FV07/R24/R_FV02 fix: pre-allocate fixed-size arrays + counts
+        # (no .append, no len() bound). fu_operand/ic_squash write at
+        # pending_fast_path_completes_count, @update_ff commits via
+        # reference swap + count transfer, up_fire_completions iterates
+        # range(cfg_max_fast_path_completes) with count guard.
         # -------------------------------------------------------------------
-        s.pending_fast_path_completes = []
-        s.state_fast_path_completes = []
+        s.pending_fast_path_completes = [None] * s.cfg_max_fast_path_completes
+        s.pending_fast_path_completes_count = 0
+        s.state_fast_path_completes = [None] * s.cfg_max_fast_path_completes
+        s.state_fast_path_completes_count = 0
 
         # -------------------------------------------------------------------
         # Layer 4: @update_once — fire fu_complete for all pending_complete
@@ -1220,7 +1280,11 @@ class FUPoolCL(Component):
                         # Speculative early-ack for fixed-latency FUs is owned
                         # by the Q16 ic_squash path; LDA early-ack is owned
                         # by LSQ's L1/L2 shift registers.
-                        for d in range(bundle.dest_count):
+                        # R_FV02 fix: range bound is cfg_max_dest_regs (constant);
+                        # guard with bundle.dest_count (runtime) via early break.
+                        for d in range(s.cfg_max_dest_regs):
+                            if d >= bundle.dest_count:
+                                break
                             s.sb_setReg(bundle.wbinfo.dest_phys_reg[d])
             # Float cluster
             for fu in range(s.cfg_num_fus_float):
@@ -1236,7 +1300,11 @@ class FUPoolCL(Component):
                             bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
                         )
                         # ADR 0033 §10 Primary path: sb_setReg per dest
-                        for d in range(bundle.dest_count):
+                        # R_FV02 fix: range bound is cfg_max_dest_regs (constant);
+                        # guard with bundle.dest_count (runtime) via early break.
+                        for d in range(s.cfg_max_dest_regs):
+                            if d >= bundle.dest_count:
+                                break
                             s.sb_setReg(bundle.wbinfo.dest_phys_reg[d])
             # Branch cluster
             for fu in range(s.cfg_num_fus_branch):
@@ -1252,7 +1320,11 @@ class FUPoolCL(Component):
                             bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
                         )
                         # ADR 0033 §10 Primary path: sb_setReg per dest
-                        for d in range(bundle.dest_count):
+                        # R_FV02 fix: range bound is cfg_max_dest_regs (constant);
+                        # guard with bundle.dest_count (runtime) via early break.
+                        for d in range(s.cfg_max_dest_regs):
+                            if d >= bundle.dest_count:
+                                break
                             s.sb_setReg(bundle.wbinfo.dest_phys_reg[d])
             # Vector cluster
             for fu in range(s.cfg_num_fus_vector):
@@ -1268,7 +1340,11 @@ class FUPoolCL(Component):
                             bundle.wbinfo.cluster_id, bundle.wbinfo.iq_local_id
                         )
                         # ADR 0033 §10 Primary path: sb_setReg per dest
-                        for d in range(bundle.dest_count):
+                        # R_FV02 fix: range bound is cfg_max_dest_regs (constant);
+                        # guard with bundle.dest_count (runtime) via early break.
+                        for d in range(s.cfg_max_dest_regs):
+                            if d >= bundle.dest_count:
+                                break
                             s.sb_setReg(bundle.wbinfo.dest_phys_reg[d])
             # Mem cluster
             for fu in range(s.cfg_num_fus_mem):
@@ -1324,7 +1400,11 @@ class FUPoolCL(Component):
                                 bundle.wbinfo.iq_local_id,
                             )
                             # ADR 0033 §10 Primary path: sb_setReg per dest
-                            for d in range(bundle.dest_count):
+                            # R_FV02 fix: range bound is cfg_max_dest_regs (constant);
+                            # guard with bundle.dest_count (runtime) via early break.
+                            for d in range(s.cfg_max_dest_regs):
+                                if d >= bundle.dest_count:
+                                    break
                                 s.sb_setReg(bundle.wbinfo.dest_phys_reg[d])
 
             # ADR 0033 §9 Q12 + STA/STD dealloc-at-issue fast path.
@@ -1332,7 +1412,11 @@ class FUPoolCL(Component):
             # (written by fu_operand/ic_squash -> @update_ff commit).
             # Reading committed state (not pending) breaks the same-cycle
             # dependency with fu_operand, enabling M(fu_operand)<U(up_fire).
-            for i in range(len(s.state_fast_path_completes)):
+            # R_FV02 fix: range bound is cfg_max_fast_path_completes (constant);
+            # guard with state_fast_path_completes_count (runtime) via early break.
+            for i in range(s.cfg_max_fast_path_completes):
+                if i >= s.state_fast_path_completes_count:
+                    break
                 entry = s.state_fast_path_completes[i]
                 s.fu_real_complete(entry[0], entry[1])
             # No clear here: state_fast_path_completes is overwritten by
@@ -1419,13 +1503,29 @@ class FUPoolCL(Component):
                 s.pending_ic_drain_valid = [False] * s.cfg_max_threads
                 s.pending_ic_drain_flag = [False] * s.cfg_max_threads
                 s.state_ic_drain = [False] * s.cfg_max_threads
-                s.pending_fast_path_completes = []
-                s.state_fast_path_completes = []
+                # R17/R_FV07: pre-allocated arrays + count match construct init.
+                s.pending_fast_path_completes = [
+                    None
+                ] * s.cfg_max_fast_path_completes
+                s.pending_fast_path_completes_count = 0
+                s.state_fast_path_completes = [
+                    None
+                ] * s.cfg_max_fast_path_completes
+                s.state_fast_path_completes_count = 0
             else:
                 # Commit pending_fast_path_completes -> state_fast_path_completes
-                # (registered: up_fire_completions reads state, not pending)
+                # (registered: up_fire_completions reads state, not pending).
+                # Transfer the list reference + count, then allocate a fresh
+                # pending buffer (avoids aliasing — fu_operand/ic_squash next
+                # cycle write to the new pending list, not the committed state).
                 s.state_fast_path_completes = s.pending_fast_path_completes
-                s.pending_fast_path_completes = []
+                s.state_fast_path_completes_count = (
+                    s.pending_fast_path_completes_count
+                )
+                s.pending_fast_path_completes = [
+                    None
+                ] * s.cfg_max_fast_path_completes
+                s.pending_fast_path_completes_count = 0
                 # R15: Recycle state_complete_* slots fired by @update_once.
                 # Clear BEFORE shifting so new completions can fill the slots.
                 for fu in range(s.cfg_num_fus_int):

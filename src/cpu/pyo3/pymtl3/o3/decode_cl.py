@@ -754,16 +754,19 @@ class DecodeCL(Component):
             effective_count = committed_count + pending_pushes
 
             import os as _os_pop
+
             if _os_pop.environ.get("BGE_DEBUG") and pending_pops == 0:
                 _head_pc = 0
                 if committed_count > 0 and s._state_pb_head[tid] != 0:
                     _h = s._state_pb_data[s._state_pb_head[tid]]
                     if _h is not None:
                         _head_pc = getattr(_h, "fd_inst_pc", 0)
-                print(f"[PB_POP_HEAD] tid={tid} committed={committed_count} "
-                      f"pending_pushes={pending_pushes} "
-                      f"head_pc=0x{_head_pc:x}",
-                      flush=True)
+                print(
+                    f"[PB_POP_HEAD] tid={tid} committed={committed_count} "
+                    f"pending_pushes={pending_pushes} "
+                    f"head_pc=0x{_head_pc:x}",
+                    flush=True,
+                )
 
             if effective_count <= pending_pops:
                 return None
@@ -799,16 +802,20 @@ class DecodeCL(Component):
             State mutation deferred to @update_ff (up_decode).
             """
             import os as _os_flush
+
             if _os_flush.environ.get("BGE_DEBUG"):
                 _committed = s._state_pb_count[tid]
                 _pending_p = sum(
-                    1 for i in range(cfg_decode_width)
+                    1
+                    for i in range(cfg_decode_width)
                     if s._pending_pb_push_buf_valid[i]
                     and s._pending_pb_push_buf_tid[i] == tid
                 )
-                print(f"[PB_FLUSH] tid={tid} committed={_committed} "
-                      f"pending_pushes={_pending_p}",
-                      flush=True)
+                print(
+                    f"[PB_FLUSH] tid={tid} committed={_committed} "
+                    f"pending_pushes={_pending_p}",
+                    flush=True,
+                )
             s._pending_pb_flush_tid[tid] = tid
             s._pending_pb_flush_valid[tid] = True
 
@@ -1530,12 +1537,15 @@ class DecodeCL(Component):
                             _pb_push_tail(tid, inst)
                             # BGE_DEBUG: trace every push to pb
                             import os as _os_pb
+
                             if _os_pb.environ.get("BGE_DEBUG"):
                                 _seq_p = getattr(inst, "fd_inst_seqnum", -1)
                                 _pc_p = getattr(inst, "fd_inst_pc", 0)
-                                print(f"[DEC_PB_PUSH] tid={tid} seq={_seq_p} "
-                                      f"pc=0x{_pc_p:x}",
-                                      flush=True)
+                                print(
+                                    f"[DEC_PB_PUSH] tid={tid} seq={_seq_p} "
+                                    f"pc=0x{_pc_p:x}",
+                                    flush=True,
+                                )
 
             # -----------------------------------------------------------------
             # Transition Squashing → Running (Spec Section 6.3)
@@ -1609,16 +1619,19 @@ class DecodeCL(Component):
 
                     # BGE_DEBUG: trace every instruction popped from pb
                     import os as _os_dec
+
                     if _os_dec.environ.get("BGE_DEBUG"):
                         _seq_d = getattr(inst, "fd_inst_seqnum", -1)
                         _pc_d = getattr(inst, "fd_inst_pc", 0)
                         _sq_d = getattr(inst, "fd_inst_squashed", False)
                         _ftq_br = getattr(inst, "fd_inst_ftq_is_branch", False)
                         _pred_t = getattr(inst, "fd_inst_pred_taken", False)
-                        print(f"[DEC_POP] tid={selected_tid} seq={_seq_d} "
-                              f"pc=0x{_pc_d:x} squash={_sq_d} "
-                              f"ftq_is_br={_ftq_br} pred_taken={_pred_t}",
-                              flush=True)
+                        print(
+                            f"[DEC_POP] tid={selected_tid} seq={_seq_d} "
+                            f"pc=0x{_pc_d:x} squash={_sq_d} "
+                            f"ftq_is_br={_ftq_br} pred_taken={_pred_t}",
+                            flush=True,
+                        )
 
                     # Skip squashed instructions (Spec Section 3.2)
                     if inst.fd_inst_squashed:
@@ -1662,14 +1675,18 @@ class DecodeCL(Component):
                             # from making progress.
                             if _os_dec.environ.get("BGE_DEBUG"):
                                 _btb = bool(_bpu_req.dec_bpu_btb_miss)
-                                _br_m = bool(_bpu_req.dec_bpu_branch_mispredict)
+                                _br_m = bool(
+                                    _bpu_req.dec_bpu_branch_mispredict
+                                )
                                 _npc = _bpu_req.dec_bpu_next_pc
-                                print(f"[DEC_MISPRED] tid={selected_tid} "
-                                      f"seq={inst.fd_inst_seqnum} "
-                                      f"pc=0x{inst.fd_inst_pc:x} "
-                                      f"btb_miss={_btb} br_mispred={_br_m} "
-                                      f"next_pc=0x{_npc:x}",
-                                      flush=True)
+                                print(
+                                    f"[DEC_MISPRED] tid={selected_tid} "
+                                    f"seq={inst.fd_inst_seqnum} "
+                                    f"pc=0x{inst.fd_inst_pc:x} "
+                                    f"btb_miss={_btb} br_mispred={_br_m} "
+                                    f"next_pc=0x{_npc:x}",
+                                    flush=True,
+                                )
                             dr_inst = _convert_to_decode_rename(inst)
                             _dr_push_tail(selected_tid, dr_inst)
                             decoded_insts[count] = dr_inst
@@ -2013,26 +2030,10 @@ class DecodeCL(Component):
                     s._state_reg_tid_sel_valid = s._next_tid_sel_valid
 
                 # --- Apply pending PB pushes ---
-                _dbg_push_count = 0
-                import os as _os_ff_pre
-                if _os_ff_pre.environ.get("BGE_DEBUG"):
-                    _pre_count = s._state_pb_count[0]
-                    _pre_pushes = sum(
-                        1 for i in range(s._cfg_decode_width)
-                        if s._pending_pb_push_buf_valid[i]
-                    )
-                    _pre_pop_v = s._pending_pb_pop_valid[0]
-                    _pre_pop_c = s._pending_pb_pop_count[0]
-                    _pre_flush = s._pending_pb_flush_valid[0]
-                    if _pre_pushes > 0 or _pre_pop_v or _pre_flush:
-                        print(f"[PB_FF_PRE] count={_pre_count} "
-                              f"pushes={_pre_pushes} pop_v={_pre_pop_v} "
-                              f"pop_c={_pre_pop_c} flush={_pre_flush} "
-                              f"free_head={s._state_pb_free_head} "
-                              f"free_tail={s._state_pb_free_tail}",
-                              flush=True)
-                _dbg_had_pop = bool(s._pending_pb_pop_valid[0])
-                _dbg_had_flush = bool(s._pending_pb_flush_valid[0])
+                # R_FV08: removed BGE_DEBUG print() calls + the
+                # _dbg_push_count / _dbg_had_pop / _dbg_had_flush tracking
+                # and the `import os as _os_ff(_pre)` statements (print is
+                # forbidden in @update_ff).
                 for i in range(s._cfg_decode_width):
                     if s._pending_pb_push_buf_valid[i]:
                         tid = s._pending_pb_push_buf_tid[i]
@@ -2061,19 +2062,9 @@ class DecodeCL(Component):
                                     s._state_pb_head[tid] = idx
                                 s._state_pb_tail[tid] = idx
                                 s._state_pb_count[tid] += 1
-                                _dbg_push_count += 1
                         s._pending_pb_push_buf_valid[i] = False
                         s._pending_pb_push_buf_tid[i] = 0
                         s._pending_pb_push_buf_inst[i] = None
-
-                import os as _os_ff
-                if _os_ff.environ.get("BGE_DEBUG") and _dbg_push_count > 0:
-                    _dbg_pop_cnt = s._pending_pb_pop_count[0] if s._pending_pb_pop_valid[0] else 0
-                    _dbg_flush = s._pending_pb_flush_valid[0]
-                    print(f"[PB_FF] after_push: count={s._state_pb_count[0]} "
-                          f"pushed={_dbg_push_count} "
-                          f"pop_req={_dbg_pop_cnt} flush={_dbg_flush}",
-                          flush=True)
 
                 # --- Process pending PB operations ---
                 for tid in range(s._cfg_max_threads):
@@ -2138,27 +2129,10 @@ class DecodeCL(Component):
                         s._pending_pb_pop_valid[tid] = False
                         s._pending_pb_pop_count[tid] = 0
 
-                if _os_ff.environ.get("BGE_DEBUG") and _dbg_push_count > 0:
-                    _h = s._state_pb_head[0]
-                    _hpc = 0
-                    if _h != 0 and s._state_pb_data[_h] is not None:
-                        _hpc = getattr(s._state_pb_data[_h], "fd_inst_pc", 0)
-                    print(f"[PB_FF] after_pop: count={s._state_pb_count[0]} "
-                          f"head_pc=0x{_hpc:x}",
-                          flush=True)
-
-                if _os_ff_pre.environ.get("BGE_DEBUG"):
-                    _post_count = s._state_pb_count[0]
-                    _h = s._state_pb_head[0]
-                    _hpc = 0
-                    if _h != 0 and s._state_pb_data[_h] is not None:
-                        _hpc = getattr(s._state_pb_data[_h], "fd_inst_pc", 0)
-                    if _dbg_push_count > 0 or _dbg_had_pop or _dbg_had_flush:
-                        print(f"[PB_FF_POST] count={_post_count} "
-                              f"head_pc=0x{_hpc:x} "
-                              f"pushed={_dbg_push_count} "
-                              f"popped={_dbg_had_pop} flushed={_dbg_had_flush}",
-                              flush=True)
+                # R_FV08: removed BGE_DEBUG after_pop + POST print() blocks
+                # (print is forbidden in @update_ff). The _os_ff / _os_ff_pre
+                # imports and _dbg_* trackers were also removed (only used by
+                # these prints).
 
                 # --- Apply pending DR pushes ---
                 for i in range(s._cfg_decode_width):

@@ -271,8 +271,8 @@ class RenameCL(Component):
         # PyMTL3's __setattr_for_elaborate__ skips attributes whose
         # names start with '_', so child components would never be
         # registered or elaborated.
-        # cl_check: allow R30
-        s.rename_map = RenameMapCL(  # cl_check: allow R30
+        # cl_check: allow=R30
+        s.rename_map = RenameMapCL(  # cl_check: allow=R30
             cfg_num_phys_regs_per_class=s._cfg_num_phys_regs_per_class,
             cfg_num_arch_regs_per_class=s._cfg_num_arch_regs_per_class,
             cfg_max_threads=cfg_max_threads,
@@ -861,10 +861,20 @@ class RenameCL(Component):
                         cmt_fip_req.cmt_fip_write_valid[i] = True
                         cmt_fip_req.cmt_fip_write_phys_reg[i] = new_phys
                         has_fip_write = True
-                        if new_phys.flat_index == 180 and os.environ.get("SB_TRACE_P180"):
-                            print(f"[FIP_PUSH] P180 pushed to FIP entry_seqnum={entry_seqnum} arch_reg={arch_reg} squash_sq={squash_seqnum} ckpt_sq={ckpt_seqnum}", flush=True)
-                        if os.environ.get("BGE_DEBUG") and new_phys.flat_index in (208, 209, 206, 63, 80):
-                            print(f"[FIP_PUSH] P{new_phys.flat_index} pushed to FIP entry_seqnum={entry_seqnum} arch_reg={arch_reg} squash_sq={squash_seqnum} ckpt_sq={ckpt_seqnum}", flush=True)
+                        if new_phys.flat_index == 180 and os.environ.get(
+                            "SB_TRACE_P180"
+                        ):
+                            print(
+                                f"[FIP_PUSH] P180 pushed to FIP entry_seqnum={entry_seqnum} arch_reg={arch_reg} squash_sq={squash_seqnum} ckpt_sq={ckpt_seqnum}",
+                                flush=True,
+                            )
+                        if os.environ.get(
+                            "BGE_DEBUG"
+                        ) and new_phys.flat_index in (208, 209, 206, 63, 80):
+                            print(
+                                f"[FIP_PUSH] P{new_phys.flat_index} pushed to FIP entry_seqnum={entry_seqnum} arch_reg={arch_reg} squash_sq={squash_seqnum} ckpt_sq={ckpt_seqnum}",
+                                flush=True,
+                            )
                         # Spec §1.1: setRegSquash ONLY for misc (non-renameable)
                         # regs. For renameable regs, sb_unset at reallocation
                         # handles readiness (spec: "setRegSquash is redundant
@@ -1382,8 +1392,15 @@ class RenameCL(Component):
                     s._next_bc_rename_block[tid] = True
                     if status in (RenameStatus.Running, RenameStatus.Idle):
                         s._next_rename_status[tid] = RenameStatus.Blocked
-                    if os.environ.get("BGE_DEBUG") and status == RenameStatus.Unblocking and tid == 0:
-                        print(f"[REN_UB_STALL] M0 rename_to_iew not rdy", flush=True)
+                    if (
+                        os.environ.get("BGE_DEBUG")
+                        and status == RenameStatus.Unblocking
+                        and tid == 0
+                    ):
+                        print(
+                            f"[REN_UB_STALL] M0 rename_to_iew not rdy",
+                            flush=True,
+                        )
                     continue
 
                 # M1: rmap_bypass_stall pre-loop check (Spec §3.2, §1.3).
@@ -1398,8 +1415,15 @@ class RenameCL(Component):
                     s._next_bc_rename_block[tid] = True
                     if status in (RenameStatus.Running, RenameStatus.Idle):
                         s._next_rename_status[tid] = RenameStatus.Blocked
-                    if os.environ.get("BGE_DEBUG") and status == RenameStatus.Unblocking and tid == 0:
-                        print(f"[REN_UB_STALL] M1 rename_map_bundle not rdy", flush=True)
+                    if (
+                        os.environ.get("BGE_DEBUG")
+                        and status == RenameStatus.Unblocking
+                        and tid == 0
+                    ):
+                        print(
+                            f"[REN_UB_STALL] M1 rename_map_bundle not rdy",
+                            flush=True,
+                        )
                     continue
 
                 # ADR 0005: Checkpoint save pending stall (Spec §3.9).
@@ -1417,8 +1441,15 @@ class RenameCL(Component):
                 if queue_count == 0:
                     if status == RenameStatus.Running:
                         s._next_rename_status[tid] = RenameStatus.Idle
-                    if os.environ.get("BGE_DEBUG") and status == RenameStatus.Unblocking and tid == 0:
-                        print(f"[REN_UB_STALL] queue_count=0 source={source} insts={_insts_count(tid)} skid={_skid_count(tid)}", flush=True)
+                    if (
+                        os.environ.get("BGE_DEBUG")
+                        and status == RenameStatus.Unblocking
+                        and tid == 0
+                    ):
+                        print(
+                            f"[REN_UB_STALL] queue_count=0 source={source} insts={_insts_count(tid)} skid={_skid_count(tid)}",
+                            flush=True,
+                        )
                     continue
 
                 # ROB / IQ capacity check (Spec Section 3.2)
@@ -1427,8 +1458,15 @@ class RenameCL(Component):
                     s._next_bc_rename_block[tid] = True
                     if status in (RenameStatus.Running, RenameStatus.Idle):
                         s._next_rename_status[tid] = RenameStatus.Blocked
-                    if os.environ.get("BGE_DEBUG") and status == RenameStatus.Unblocking and tid == 0:
-                        print(f"[REN_UB_STALL] min_free<=0 free_rob={free_rob[tid]} free_iq={free_iq[tid]} source={source}", flush=True)
+                    if (
+                        os.environ.get("BGE_DEBUG")
+                        and status == RenameStatus.Unblocking
+                        and tid == 0
+                    ):
+                        print(
+                            f"[REN_UB_STALL] min_free<=0 free_rob={free_rob[tid]} free_iq={free_iq[tid]} source={source}",
+                            flush=True,
+                        )
                     continue
 
                 # Collect instructions to rename (Spec Section 3.2)

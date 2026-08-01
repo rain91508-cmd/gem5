@@ -81,6 +81,7 @@ class ROBEntry:
         "tid",
         "pc",
         "is_squashed",
+        "squash_seq",
         "is_executed",
         "can_commit",
         "fault",
@@ -101,6 +102,13 @@ class ROBEntry:
         self.tid = 0
         self.pc = 0
         self.is_squashed = False
+        # squash_seq: seqnum of the squash that marked this entry is_squashed.
+        # Used by the Phase 3 free-collection walk to distinguish entries
+        # squashed by the CURRENT squash (squash_seq == SQ, MUST be processed
+        # to free their phys regs via FIP) from entries squashed by a DIFFERENT
+        # squash (squash_seq != SQ, already freed, must be skipped to avoid
+        # double-free). 0 = never squashed.
+        self.squash_seq = 0
         self.is_executed = False
         self.can_commit = False
         self.fault = FaultInfo()
@@ -812,10 +820,12 @@ class ROBCL(Component):
                     # alone may never fire — the head check prevents an
                     # infinite wrap-around loop.
                     is_at_head = free_ptr == s._state_head_ptr[tid]
-                    # Skip entries already squashed by a previous squash —
-                    # their dest regs are already freed; re-freeing causes
+                    # Skip entries squashed by a DIFFERENT squash — their
+                    # dest regs are already freed; re-freeing causes
                     # double-free (root cause of P208 premature re-alloc).
-                    if not entry.is_squashed:
+                    # Entries squashed by the CURRENT squash (squash_seq ==
+                    # SQ) MUST be processed to free their phys regs via FIP.
+                    if not entry.is_squashed or entry.squash_seq == SQ:
                         resp.rob_squash_walk_valid[beat_idx] = True
                         resp.rob_squash_walk_seqnum[beat_idx] = entry.seqnum
                         resp.rob_squash_walk_num_dests[beat_idx] = (
@@ -958,8 +968,12 @@ class ROBCL(Component):
                             break
                         # Stop if we've reached the ROB head (oldest entry).
                         is_at_head = free_ptr == s._state_head_ptr[tid]
-                        # Skip entries already squashed by a previous squash.
-                        if not entry.is_squashed:
+                        # Skip entries squashed by a DIFFERENT squash — their
+                        # dest regs are already freed; re-freeing causes
+                        # double-free. Entries squashed by the CURRENT squash
+                        # (squash_seq == SQ) MUST be processed to free their
+                        # phys regs via FIP.
+                        if not entry.is_squashed or entry.squash_seq == SQ:
                             resp.rob_squash_walk_valid[beat_idx] = True
                             resp.rob_squash_walk_seqnum[beat_idx] = (
                                 entry.seqnum
@@ -1303,6 +1317,12 @@ class ROBCL(Component):
                             s._state_done_squashing[tid] = True
                             break
                         entry.is_squashed = True
+                        # Stamp with the current squash's seqnum so the
+                        # Phase 3 free-collection walk can tell entries
+                        # squashed by THIS squash (squash_seq == SQ, free
+                        # them now) from entries squashed by an earlier
+                        # squash (squash_seq != SQ, already freed, skip).
+                        entry.squash_seq = s._state_squashed_seqnum[tid]
                         entry.can_commit = True
                         if sq_it == s._state_head_ptr[tid]:
                             s._state_done_squashing[tid] = True
@@ -1671,6 +1691,7 @@ class ROBCL(Component):
             for m in range(s._cfg_max_misc_regs):
                 entry.dest_misc_reg_idx[m] = idx[m]
         entry.is_squashed = False
+        entry.squash_seq = 0
         entry.is_executed = set_executed
         entry.can_commit = set_can_commit
         entry.fault = FaultInfo()

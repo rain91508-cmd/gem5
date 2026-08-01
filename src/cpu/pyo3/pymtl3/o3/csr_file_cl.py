@@ -54,7 +54,7 @@ class CSRFileCL(Component):
       - _state_csr[tid] is a dict of {csr_num: value}, written only by
         @update_ff (up_csr_write)
       - _pending_write is written by CalleeIfcCL write method, consumed/
-        cleared by @update_ff
+        cleared by @update_ff (single slot, per ADR 0011)
     """
 
     def construct(s, cfg_max_threads=P.MaxThreads):
@@ -75,12 +75,17 @@ class CSRFileCL(Component):
 
         s._state_csr = _make_csr_storage()
 
-        # Pending write FIFO (buffered by write() CalleeIfcCL, committed
-        # one-per-cycle by @update_ff). Using a FIFO instead of a single
-        # slot prevents CSR write loss when multiple CSR instructions
-        # complete in consecutive cycles (WriteBack calls wb_csr_write
-        # without checking rdy()).
-        s._pending_writes = []  # cl_check: allow=R17
+        # Pending write slot -- single-slot design per ADR 0011.
+        # ADR 0011 specifies a single _pending_write slot: write() buffers
+        # one CSR write, @update_ff commits it next cycle. CSR instructions
+        # are non-speculative (IsNonSpeculative=True) and serialize at ROB
+        # head, so at most one CSR write is ever in-flight -- the single slot
+        # cannot overflow. The previous FIFO-16 (_pending_writes = []) was
+        # an undocumented divergence from ADR 0011; reverted to the spec's
+        # single-slot design, which resolves R24 (.append) and R_FV03 (.pop)
+        # without waivers and without changing in-practice semantics.
+        # R_FV07/R_FV12: scalar None init -- not a state array, constant init.
+        s._pending_write = None
 
         # ------------------------------------------------------------------
         # CalleeIfcCL: read(tid, csr_num) -> int
@@ -95,7 +100,7 @@ class CSRFileCL(Component):
             # path also has a 1-cycle delay (pending_compute -> @update_ff ->
             # state_complete), so the same instruction's CSR write (via WB)
             # happens at cycle N+2, not cycle N. Write-forwarding from
-            # _pending_writes is therefore unnecessary and creates a same-cycle
+            # _pending_write is therefore unnecessary and creates a same-cycle
             # M(write)<M(read) dependency that cycles with M(ro_inst_issued)<U(WB).
             return s._state_csr[tid].get(csr_num, 0)
 
@@ -106,20 +111,21 @@ class CSRFileCL(Component):
 
         # ------------------------------------------------------------------
         # CalleeIfcCL: write(tid, csr_num, value)
-        # Registered — appends to _pending_writes FIFO, committed one
-        # per cycle by @update_ff.
+        # Registered — buffers into _pending_write slot, committed by
+        # @update_ff next cycle. rdy() references _pending_write so R20
+        # sees the buffer is guarded against silent overwrite.
         # ------------------------------------------------------------------
 
         def _write_method(tid=0, csr_num=0, value=0):
-            s._pending_writes.append((tid, csr_num, value))
+            s._pending_write = (tid, csr_num, value)
 
         s.write = CalleeIfcCL(
             method=_write_method,
-            rdy=lambda: len(s._pending_writes) < 16,
+            rdy=lambda: s._pending_write is None,
         )
 
         # ------------------------------------------------------------------
-        # @update_ff: commit one pending write per cycle, handle reset
+        # @update_ff: commit the pending write, handle reset
         # ------------------------------------------------------------------
 
         @update_ff
@@ -127,7 +133,7 @@ class CSRFileCL(Component):
             if s.reset:
                 # R17: whole-array reset matches construct init.
                 s._state_csr = _make_csr_storage()
-                s._pending_writes = []
+                s._pending_write = None
                 for tid in range(s._cfg_max_threads):
                     s._state_csr[tid] = {
                         0x301: MISA_DEFAULT,  # misa
@@ -146,12 +152,13 @@ class CSRFileCL(Component):
                         0x305: 0,  # mtvec
                     }
             else:
-                if s._pending_writes:
-                    tid, csr_num, value = s._pending_writes.pop(0)
+                if s._pending_write is not None:
+                    tid, csr_num, value = s._pending_write
                     s._state_csr[tid][csr_num] = value
+                    s._pending_write = None
 
         # read() returns only committed _state_csr (no write-forwarding from
-        # _pending_writes). CSR instructions are non-speculative and execute
+        # _pending_write). CSR instructions are non-speculative and execute
         # one at a time in program order, so two CSR instructions can never
         # be in-flight simultaneously. M(write)<M(read) is unnecessary -
         # there is no same-cycle data dependency between write() and read().

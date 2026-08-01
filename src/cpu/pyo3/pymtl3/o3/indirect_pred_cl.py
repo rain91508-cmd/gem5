@@ -56,6 +56,7 @@ from pymtl3 import *
 @dataclass
 class IPredTargetEntry:
     """Target cache entry for indirect predictor."""
+
     valid: bool = False
     tag: int = 0
     target: int = 0
@@ -64,6 +65,7 @@ class IPredTargetEntry:
 @dataclass
 class IPredChkptEntry:
     """Checkpoint entry for indirect predictor."""
+
     valid: bool = False
     tid: int = 0
     ghr: int = 0
@@ -165,6 +167,7 @@ class SimpleIndirectPredictorCL(Component):
         # cl_check: const_func
         def _make_lru_initial():
             return [list(range(s.cfg_assoc))] * s.cfg_num_sets
+
         s._state_lru = _make_lru_initial()
 
         # Per-thread GHR and path history
@@ -174,7 +177,7 @@ class SimpleIndirectPredictorCL(Component):
         s._next_path_hist = [0] * s.cfg_num_threads
 
         # Checkpoint SRAM
-        s.ckpt_sram = StorageManager(  # cl_check: allow R30
+        s.ckpt_sram = StorageManager(  # cl_check: allow=R30
             cfg_depth=s.cfg_hist_depth,
             cfg_num_threads=s.cfg_num_threads,
             cfg_entry_factory=_ckpt_entry,
@@ -216,7 +219,9 @@ class SimpleIndirectPredictorCL(Component):
 
         # Pending buffers for target cache installation and LRU touch
         # (R15: state mutations buffered for @update_ff)
-        s._pending_target_install = None  # (set_idx, way, tag, target, is_update) or None
+        s._pending_target_install = (
+            None  # (set_idx, way, tag, target, is_update) or None
+        )
         s._pending_lru_touch = None  # (set_idx, way_idx) or None
 
         # ------------------------------------------------------------------
@@ -235,7 +240,9 @@ class SimpleIndirectPredictorCL(Component):
             )
 
         def _make_chkpt_entry(tid, ghr, path_hist):
-            return IPredChkptEntry(valid=True, tid=tid, ghr=ghr, path_hist=path_hist)
+            return IPredChkptEntry(
+                valid=True, tid=tid, ghr=ghr, path_hist=path_hist
+            )
 
         # Use CallerIfcCL interface per R26 rule
 
@@ -263,7 +270,9 @@ class SimpleIndirectPredictorCL(Component):
             # Use CallerIfcCL interface per R26 rule
             chkpt_idx = s.ckpt_alloc(
                 tid,
-                _make_chkpt_entry(tid, s._state_ghr[tid], s._state_path_hist[tid]),
+                _make_chkpt_entry(
+                    tid, s._state_ghr[tid], s._state_path_hist[tid]
+                ),
             )
 
             return _make_lookup_resp(hit, target, chkpt_idx)
@@ -338,7 +347,9 @@ class SimpleIndirectPredictorCL(Component):
                 return  # reset is handled by dedicated @update_ff
             # Process each pending slot (one per request type)
             if s._pending_spec_update is not None:
-                tid, new_ghr, new_path_hist = s._do_spec_update(s._pending_spec_update)
+                tid, new_ghr, new_path_hist = s._do_spec_update(
+                    s._pending_spec_update
+                )
                 next_ghr = list(s._state_ghr)
                 next_ghr[tid] = new_ghr
                 s._next_ghr = next_ghr
@@ -431,7 +442,9 @@ class SimpleIndirectPredictorCL(Component):
                     s._state_path_hist[tid] = s._next_path_hist[tid]
                 # Apply buffered target installation (R15: state mutation in @update_ff)
                 if s._pending_target_install is not None:
-                    set_idx, way, tag, target, is_update = s._pending_target_install
+                    set_idx, way, tag, target, is_update = (
+                        s._pending_target_install
+                    )
                     if is_update:
                         s._state_target_cache[set_idx][way].target = target
                     else:
@@ -471,7 +484,9 @@ class SimpleIndirectPredictorCL(Component):
         """index = ((pc >> inst_shift) ^ ghr ^ (path_hist & index_mask)) & index_mask"""
         shifted_pc = pc >> s.cfg_inst_shift
         return (
-            shifted_pc ^ s._state_ghr[tid] ^ (s._state_path_hist[tid] & s._cfg_index_mask)
+            shifted_pc
+            ^ s._state_ghr[tid]
+            ^ (s._state_path_hist[tid] & s._cfg_index_mask)
         ) & s._cfg_index_mask
 
     def _compute_tag(s, pc):
@@ -494,9 +509,12 @@ class SimpleIndirectPredictorCL(Component):
         taken = req.iPred_spec_update_taken
         target = req.iPred_spec_update_target
 
-        new_ghr = ((s._state_ghr[tid] << 1) | (1 if taken else 0)) & s._cfg_ghr_mask
+        new_ghr = (
+            (s._state_ghr[tid] << 1) | (1 if taken else 0)
+        ) & s._cfg_ghr_mask
         new_path_hist = (
-            (s._state_path_hist[tid] << s.cfg_log2_num_sets) | (target & s._cfg_path_mask)
+            (s._state_path_hist[tid] << s.cfg_log2_num_sets)
+            | (target & s._cfg_path_mask)
         ) & s._cfg_path_hist_mask
         return tid, new_ghr, new_path_hist
 

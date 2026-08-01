@@ -268,6 +268,11 @@ class LQCoreCL(Component):
         def _make_l1_shift_slot():
             return {"valid": False, "cluster_id": 0, "iq_local_id": 0}
 
+        # Pure factory: reads only s.cfg_l1_shift_depth, writes only local
+        # `result`, calls _make_l1_shift_slot (also const_func), returns the
+        # built list. Marked const_func so R_FV12 accepts it as the initializer
+        # for state_l1_spec_shift_reg (shift register slot array).
+        # cl_check: const_func
         def _make_l1_shift_reg():
             result = [None] * s.cfg_l1_shift_depth
             for i in range(s.cfg_l1_shift_depth):
@@ -289,9 +294,15 @@ class LQCoreCL(Component):
         # -------------------------------------------------------------------
         s.cfg_l2_shift_depth = max(0, s.cfg_L2_HIT_LAT - s.cfg_ISS_LAT)
 
+        # cl_check: const_func
         def _make_l2_shift_slot():
             return {"valid": False, "cluster_id": 0, "iq_local_id": 0}
 
+        # Pure factory: reads only s.cfg_l2_shift_depth, writes only local
+        # `result`, calls _make_l2_shift_slot (also const_func), returns the
+        # built list. Marked const_func so R_FV12 accepts it as the initializer
+        # for state_l2_spec_shift_reg (shift register slot array).
+        # cl_check: const_func
         def _make_l2_shift_reg():
             result = [None] * s.cfg_l2_shift_depth
             for i in range(s.cfg_l2_shift_depth):
@@ -385,7 +396,11 @@ class LQCoreCL(Component):
         # keys of squashed LQ entries here; @update_once
         # up_once_force_ack_clear consumes the list and clears matching
         # L1/L2 shift register slots so the natural pop is silent.
-        s.pending_force_ack_keys = []
+        # R24/R23: pre-allocated fixed-size arrays + count replaces dynamic
+        # list. Bound is cfg_lq_size (at most one key per LQ entry per cycle).
+        s.pending_force_ack_keys_cluster = [0] * s.cfg_lq_size
+        s.pending_force_ack_keys_iq_id = [0] * s.cfg_lq_size
+        s.pending_force_ack_keys_count = 0  # number of valid entries
 
         # Pending snoop invalidation (Spec §1.7, ADR 0016) — D-Cache snoop
         # marks in-flight loads with possible_load_violation flag.
@@ -450,7 +465,11 @@ class LQCoreCL(Component):
         # calls (Layer 1 -> pending_*).  @update_ff commits to state_lq.
         # Safe to defer 1 cycle because a newly inserted load cannot reach
         # up_once_load_translated until DTLB translation completes (>= 1 cycle).
-        s.pending_producer_updates = []
+        # R24/R23: pre-allocated fixed-size arrays + count replaces dynamic
+        # list. Bound is cfg_lq_size (at most one update per LQ entry per cycle).
+        s.pending_producer_updates_idx = [0] * s.cfg_lq_size
+        s.pending_producer_updates_count_val = [0] * s.cfg_lq_size
+        s.pending_producer_updates_count = 0  # number of valid entries
 
         # CallerIfcCL outputs
         s.forward_query = (
@@ -717,7 +736,14 @@ class LQCoreCL(Component):
         def _set_pending_producers_method():
             def method(lq_idx, count):
                 if 0 <= lq_idx < s.cfg_lq_size:
-                    s.pending_producer_updates.append((lq_idx, count))
+                    # R24: pre-allocated array + count replaces dynamic .append.
+                    s.pending_producer_updates_idx[
+                        s.pending_producer_updates_count
+                    ] = lq_idx
+                    s.pending_producer_updates_count_val[
+                        s.pending_producer_updates_count
+                    ] = count
+                    s.pending_producer_updates_count += 1
 
             return method
 
@@ -779,10 +805,15 @@ class LQCoreCL(Component):
                         # Fire force-ack immediately (synchronous CallerIfcCL).
                         s.fu_early_complete(target_cluster, target_iq_id)
                         # Queue the key for shift reg clear (pending_*
-                        # write — R19 compliant).
-                        s.pending_force_ack_keys.append(
-                            (target_cluster, target_iq_id)
-                        )
+                        # write — R19 compliant). R24: pre-allocated array
+                        # + count replaces dynamic .append.
+                        s.pending_force_ack_keys_cluster[
+                            s.pending_force_ack_keys_count
+                        ] = target_cluster
+                        s.pending_force_ack_keys_iq_id[
+                            s.pending_force_ack_keys_count
+                        ] = target_iq_id
+                        s.pending_force_ack_keys_count += 1
 
             return method
 
@@ -1252,8 +1283,7 @@ class LQCoreCL(Component):
                     # reset frag_received flags (Spec §3.7, ADR 0021 C10).
                     if sn_entry["split"] is not None:
                         sp = sn_entry["split"]
-                        # cl_check: allow R32
-                        s.dcache_load_pa_req(
+                        s.dcache_load_pa_req(  # cl_check: allow=R32  LoadToDCacheReq is an external @dataclass msg constructor (Spec §1.5)
                             LoadToDCacheReq(
                                 phys_addr=sp["frag0_paddr"],
                                 size=sp["frag0_size"],
@@ -1261,8 +1291,7 @@ class LQCoreCL(Component):
                                 is_frag1=False,
                             )
                         )
-                        # cl_check: allow R32
-                        s.dcache_load_pa_req(
+                        s.dcache_load_pa_req(  # cl_check: allow=R32  LoadToDCacheReq is an external @dataclass msg constructor (Spec §1.5)
                             LoadToDCacheReq(
                                 phys_addr=sp["frag1_paddr"],
                                 size=sp["frag1_size"],
@@ -1274,8 +1303,7 @@ class LQCoreCL(Component):
                         sn_entry["frag1_received"] = False
                         sn_entry["fsm"] = "waiting_split_resp"
                     else:
-                        # cl_check: allow R32
-                        s.dcache_load_pa_req(
+                        s.dcache_load_pa_req(  # cl_check: allow=R32  LoadToDCacheReq is an external @dataclass msg constructor (Spec §1.5)
                             LoadToDCacheReq(
                                 phys_addr=sn_entry["phys_addr"],
                                 size=sn_entry["size"],
@@ -1674,8 +1702,7 @@ class LQCoreCL(Component):
                     frag0_sz = split_info["frag0_size"]
                     frag1_pa = split_info["frag1_paddr"]
                     frag1_sz = split_info["frag1_size"]
-                    # cl_check: allow R32
-                    s.dcache_load_pa_req(
+                    s.dcache_load_pa_req(  # cl_check: allow=R32  LoadToDCacheReq is an external @dataclass msg constructor (Spec §1.5)
                         LoadToDCacheReq(
                             phys_addr=frag0_pa,
                             size=frag0_sz,
@@ -1683,8 +1710,7 @@ class LQCoreCL(Component):
                             is_frag1=False,
                         )
                     )
-                    # cl_check: allow R32
-                    s.dcache_load_pa_req(
+                    s.dcache_load_pa_req(  # cl_check: allow=R32  LoadToDCacheReq is an external @dataclass msg constructor (Spec §1.5)
                         LoadToDCacheReq(
                             phys_addr=frag1_pa,
                             size=frag1_sz,
@@ -1797,8 +1823,7 @@ class LQCoreCL(Component):
                     entry["fsm"] = "stalled"
                 else:
                     # Stage C: no forward -> D-Cache load request
-                    # cl_check: allow R32
-                    s.dcache_load_pa_req(
+                    s.dcache_load_pa_req(  # cl_check: allow=R32  LoadToDCacheReq is an external @dataclass msg constructor (Spec §1.5)
                         LoadToDCacheReq(
                             phys_addr=phys_addr,
                             size=size,
@@ -1899,13 +1924,18 @@ class LQCoreCL(Component):
         # so l1/l2 shift blocks observe the cleared slot this cycle.
         @update_once
         def up_once_force_ack_clear():
-            if not s.pending_force_ack_keys:
+            if s.pending_force_ack_keys_count == 0:
                 return
-            for key in s.pending_force_ack_keys:
-                target_cluster, target_iq_id = key
+            # R23: iterate range(cfg_lq_size) + count guard instead of
+            # iterating the variable container directly.
+            for i in range(s.cfg_lq_size):
+                if i >= s.pending_force_ack_keys_count:
+                    break
+                target_cluster = s.pending_force_ack_keys_cluster[i]
+                target_iq_id = s.pending_force_ack_keys_iq_id[i]
                 # Scan L1 shift register for matching entry; clear if found.
-                for i in range(s.cfg_l1_shift_depth):
-                    slot = s.state_l1_spec_shift_reg[i]
+                for j in range(s.cfg_l1_shift_depth):
+                    slot = s.state_l1_spec_shift_reg[j]
                     if (
                         slot["valid"]
                         and slot["cluster_id"] == target_cluster
@@ -1915,8 +1945,8 @@ class LQCoreCL(Component):
                         slot["cluster_id"] = 0
                         slot["iq_local_id"] = 0
                 # Scan L2 shift register for matching entry; clear if found.
-                for i in range(s.cfg_l2_shift_depth):
-                    slot = s.state_l2_spec_shift_reg[i]
+                for j in range(s.cfg_l2_shift_depth):
+                    slot = s.state_l2_spec_shift_reg[j]
                     if (
                         slot["valid"]
                         and slot["cluster_id"] == target_cluster
@@ -1925,7 +1955,7 @@ class LQCoreCL(Component):
                         slot["valid"] = False
                         slot["cluster_id"] = 0
                         slot["iq_local_id"] = 0
-            s.pending_force_ack_keys = []
+            s.pending_force_ack_keys_count = 0
 
         s.up_once_force_ack_clear = up_once_force_ack_clear
 
@@ -2167,11 +2197,15 @@ class LQCoreCL(Component):
                 s.pending_violation_detected = False
                 s.pending_violation_seqnum = 0
                 # ADR 0033 §12 Q16: reset force-ack keys list.
-                s.pending_force_ack_keys = []
+                s.pending_force_ack_keys_cluster = [0] * s.cfg_lq_size
+                s.pending_force_ack_keys_iq_id = [0] * s.cfg_lq_size
+                s.pending_force_ack_keys_count = 0
                 s.pending_stale_mark_indices = (
                     []
                 )  # C3: reset stale mark indices
-                s.pending_producer_updates = []
+                s.pending_producer_updates_idx = [0] * s.cfg_lq_size
+                s.pending_producer_updates_count_val = [0] * s.cfg_lq_size
+                s.pending_producer_updates_count = 0
             else:
                 # Commit the tail of the staged writer chain (next_lq_G) back
                 # to the committed snapshot (R14b: single writer per next_*).
@@ -2321,11 +2355,17 @@ class LQCoreCL(Component):
                         s.pending_commit_load_seqnum[cl_tid] = 0
 
                 # CL discipline: commit pending_producer_updates -> state_lq
-                if s.pending_producer_updates:
-                    for pp_idx, pp_count in s.pending_producer_updates:
+                # R23: iterate range(cfg_lq_size) + count guard instead of
+                # iterating the variable container directly.
+                if s.pending_producer_updates_count > 0:
+                    for i in range(s.cfg_lq_size):
+                        if i >= s.pending_producer_updates_count:
+                            break
+                        pp_idx = s.pending_producer_updates_idx[i]
+                        pp_count = s.pending_producer_updates_count_val[i]
                         if 0 <= pp_idx < s.cfg_lq_size:
                             s.state_lq[pp_idx]["pending_producers"] = pp_count
-                    s.pending_producer_updates = []
+                    s.pending_producer_updates_count = 0
 
         s.up_clear = up_clear
 

@@ -1,392 +1,28 @@
 # PyO3 CL Model - Project Status
 
-Last updated: 2026-07-31 (session: **R14b single-writer-next remediation — staged per-writer buffer chain in `lq_core_cl.py` + `sq_store_cl.py` + R17 reset fix + review validation**)
+Last updated: 2026-08-01 (session: **moved all completed-task narratives to session_log.md; status.md is now a lean live board. `rv64ui-p-add` seed-31 deadlock RESOLVED (ROB Phase-3 phys-reg leak via `squash_seq`). Remaining open work: store path (sb/sh/sw/sd), jalr, subw, sltiu.**)
 
-## R_VAR waiver elimination (2026-07-30)
-
-All `# cl_check: allow=R_VAR` waivers removed from `o3/` (was 6). The
-same-cycle in-place-mutation buffers were converted to the standard
-5-layer pattern:
-
-1. **`lq_core_cl.py` / `sq_store_cl.py` / `write_back_cl.py` /
-   `dtlb_probe_cl.py`** (same-cycle semantics preserved): new
-   `@update_once` copy blocks (`up_copy_lq_state_to_next`,
-   `up_copy_sq_state_to_next`, `up_copy_wb_state_to_next`,
-   `up_copy_dtlb_state_to_next`) do `next_X = list(state_X)` (shallow
-   copy — inner dicts shared, so same-cycle read-after-write through the
-   aliased entries still works); processing blocks write via `next_X`;
-   `@update_ff` commits `state_X = next_X`. Explicit
-   `U(up_copy_*) < U(reader/writer)` constraints added per component for
-   PendingVarCheckPass.
-2. **`int_iq_cl.py` / `mem_iq_cl.py`** (1-cycle delay accepted per
-   design decision): `sre_decrement` requests now staged via
-   `_state_next_pending_sre_decrement_reqs` (producer appends in
-   `@update_ff`, moved to `_state_pending_sre_decrement_reqs` on the next
-   tick, fired by `up_sre_decrement` `@update_once`).
-
-**Schedule-order regression found and root-caused during verification:**
-perm seed 1 hung after the refactor (schedule perturbation exposed a
-pre-existing missing constraint, not a refactor bug). Bisection sweep
-(dump_sched_hq → compute_candidates: 51 candidates → greedy_min: **1
-constraint**): `branch_iq::up_fu_nack < bpu::up_bpu_comb`. The BPU's
-`up_bpu_comb` consumes squash/update requests buffered by the
-branch-resolution nack path (anchored via `M(fu_nack) < U(up_fu_nack)`
-inside the IQs); running before the nack chain it misses a buffered
-squash and the update-walk FSM stalls the frontend forever. Fix applied
-in `o3_core_cl.py` generalized to all 5 IQs (5 `U<U` constraints).
-
-**Verification:**
-- `cl_checker --rule R_VAR --no-suppress`: 0 violations, 0 `allow=R_VAR`
-  waivers remain in `o3/`.
-- `rv64ui-p-add`: all 10 perm seeds (0-9) PASS (~1978-2015 cycles).
-- Full 47-test rv64ui-p A/B sweep (PYMTL3_SEED=0, PYTHONHASHSEED=0,
-  PYMTL3_DETERMINISTIC_SCHED=1, max_cycles=20000, per-test process,
-  `pyo3_run_one.py`): refactored tree vs pre-refactor HEAD —
-  **per-test results IDENTICAL** (31 PASS / 4 FAIL / 12 TIMEOUT). Zero
-  regression. (Note: this harness is not comparable to the 2026-07-29
-  38-PASS table below, which used the now-missing
-  `_run_one_test_worker.py`; the HEAD baseline reproduces the same
-  31/4/12 split under `pyo3_run_one.py`, confirming the difference is
-  harness environment, not model behavior.)
-
-## R14b single-writer-next remediation (2026-07-31)
-
-A review (`docs/r_var_r14b_review_report.md`) audited the R14b `next_*`
-single-writer checker result. Confirmed and remediated.
-
-**Problem:** `lq_core_cl.py` / `sq_store_cl.py` used a single multi-writer
-`next_lq` / `next_sq` buffer (written by `up_copy_*_state_to_next` AND every
-`@update_once` stepper block). Per R14b, each `next_*` must be written by
-exactly one block. The old code carried a `cl_check: allow R14b` waiver.
-
-**Fix — staged per-writer buffer chain (preserves poke semantics):**
-- Split `next_lq` → `next_lq_B / A / D / dep / tlbi / G` (6 buffers).
-- Split `next_sq` → `next_sq_B / A / T / W / dep / E / WB / tlbi / G` (9 buffers).
-- Each `@update_once` writer owns exactly ONE buffer and seeds it from the
-  previous writer via a **shallow list alias** (`next_X_Y = list(prev)`,
-  `next_X_B = s.state_X`). Shallow aliasing is essential: sub-block tests poke
-  `state_X[i][field]` directly **between ticks**, and the `@update_ff` commit
-  runs BEFORE the chain seed, rebinding `state_X` to the previous tick's tail.
-  A shallow alias means the committed list points back to the identical dict
-  objects that were poked, so the chain carries them forward intact (mirrors the
-  original `next_X = list(state_X)` semantics). `deepcopy` was tried first but
-  silently broke the pokes (new dict objects orphaned the pokes) — reverted to
-  shallow alias.
-- Callee helpers (`forward_query` scan, `_store_complete`, dependents,
-  `_has_stale`) now read `s.state_X` (same dict objects as the chain).
-- Constraints rewritten to chain form: `U(writer) < U(next_writer)`, which
-  subsumes all prior inter-writer `<` orderings (store_translated before
-  dependents_broadcast/store_executed, waiting_data before those, etc.). Method
-  `M<U` constraints (store_complete, tlbi_inv) preserved.
-
-**Review finding R17 (§5.1) — fixed:** the 15 new chain buffers were never
-assigned in the `@update_ff` `if s.reset:` branch → 15 R17 reset violations
-(transformed the original 2 `next_lq`/`next_sq` R17 hits into 15). Fix: added
-explicit `s.next_lq_* = _make_lq_entries()` / `s.next_sq_* = _make_sq_entries()`
-resets in the reset branch of each `up_clear`. On a non-reset tick these are
-immediately reseeded by the shallow alias, so no behavioral effect.
-
-**Verification (validated against the review's claims):**
-- `cl_checker --rule R14b` on `o3/`: **0 violations, 0 waivers** (was 1 error
-  + 6-block waiver). On the 2 changed files individually: 0 R14b violations.
-- `cl_checker --rule R17` on the 2 files: **0 violations** after the reset fix
-  (was 15: 6 in `lq_core_cl.py`, 9 in `sq_store_cl.py`; HEAD had only 2).
-- LQCore block tests: **116 passed / 0 failed** (unchanged from before the
-  refactor).
-- SQStore block tests: **111 passed / 5 failed** — the 5 `forward_query`
-  failures are **pre-existing** (verified identical on `HEAD` before this
-  change); the refactor introduced **zero** regressions.
-- Lint clean on both files.
-
-**Net:** R14b `next_*` waivers zeroed with no checker regressions (R14b=0 AND
-R17=0). The 5 pre-existing SQStore `forward_query` failures are unrelated to
-this work and remain open.
-
-## Full R17 reset cleanup (2026-07-31)
-
-After the R14b remediation left R17 clean on `lq_core_cl.py`/`sq_store_cl.py`,
-a full `cl_checker --rule R17` sweep over all `o3/` model files revealed
-**24 outstanding R17 violations** in 8 other modules (every declared
-`next_*`/`pending_*`/`state_*` variable must be assigned in the `@update_ff`
-`if s.reset:` branch). All were fixed by adding reset assignments whose RHS
-matches each variable's construct initial value:
-
-| File | Var(s) fixed | Reset value |
-|------|--------------|-------------|
-| `commit_cl.py` | `_state_trap_pc`, `_next_trap_pc` | `[0] * cfg_max_threads` |
-| `commit_cl.py` | `_next_bc_committed_pc` | `[0] * cfg_max_threads` |
-| `dtlb_probe_cl.py` | `pending_result_tag/paddr/fault/l1_hit/l1_data` (5) | `0,0,0,False,0` |
-| `dtlb_probe_cl.py` | `state_result_tag/paddr/fault/l1_hit/l1_data` (5) | `0,0,0,False,0` |
-| `free_list_cl.py` | `_pending_fl_trace_cnt` | `0` |
-| `iq_cl.py` | `pending_broadcasts`, `pending_nack_broadcasts` | `[]` |
-| `lsq_parent_cl.py` | `pending_translate_result_l1_hit` | `False` |
-| `rob_cl.py` | `_pending_squash_walk_tail` | `0` |
-| `scoreboard_cl.py` | `_state_sb_trace_cyc` | `0` |
-| `write_back_cl.py` | `next_completion_buf` | `_make_completion_buf()` |
-
-**Verification:**
-- `cl_checker --rule R17 --no-suppress` on `o3/`: **0 violations, 0 waivers**.
-- `cl_checker --rule R14b,R_VAR,R17` on `o3/`: **all three rules clean** (`[]`).
-- All 8 edited files AST-parse clean. The 5 pre-existing SQStore
-  `forward_query` failures are untouched (unrelated to R17).
-
-**Net:** R14b, R_VAR, and R17 are all fully clean across the entire `o3/` model
-directory.
-
-## Sub-agent copy feasibility (2026-07-31)
-
-Tested the skill's sub-agent bug-fix flow (copy `pymtl3/` to a private
-`sa-{name}-pymtl3/` dir, edit/run there, merge back). Verified feasible:
-
-- **Helper `make_pymtl3_copy.sh`** reliably copies `pymtl3/` (excluding
-  `*.pyc`/`__pycache__`/`.pytest_cache`) into `sa-<NAME>-pymtl3/` via
-  `tar -C SRC | tar -C DST` — extracts DIRECTLY into the destination so the
-  original `pymtl3/` is only ever READ. `cp -r` fails with spurious "No space
-  left" reflink errors here; `tar` is reliable. A first broken version that
-  extracted into `pymtl3` then `mv`'d it would have moved the original — fixed
-  by extracting straight into DST.
-- **All tools honor `PYO3_PYMTL3_COPY`**: `tools/sched_bisect/pyo3_run_one.py`,
-  `dump_sched_hq.py`, `probe_resolve.py`, `tools/run_o3_trace.py`,
-  `tools/diag/commit_log.py`, and the new `_run_one_test_worker.py` all resolve
-  `pymtl3` via `os.environ.get("PYO3_PYMTL3_COPY") or <original pymtl3>`.
-  `run_all_rv64ui_p.sh` / `run_rv64ui_p_check.sh` forward the env var when set.
-  Unset => falls back to canonical `pymtl3/` (normal usage unchanged).
-- **`_run_one_test_worker.py` created** (was missing; `run_all_rv64ui_p.sh`
-  referenced it). Mirrors `pyo3_run_one.py` output, copy-aware.
-- Verified: with `PYO3_PYMTL3_COPY=.../sa-testhelper-pymtl3` the runner uses
-  the copy and PASSES; without it, it falls back to original and PASSES with
-  identical `SCHEDHASH c7228871d31b nblk=97`. `git status pymtl3_submodule`
-  stays clean -> original never modified.
-- Ran under `PYMTL3_SEED=0 PYTHONHASHSEED=0 PYMTL3_DETERMINISTIC_SCHED=1
-  max_cycles=20000`: results match baseline 31/4/12 split
-  (add/addi/jal PASS; ld/sd/fence_i TIMEOUT). Copy behaves identically to
-  original source.
-- **Isolation proof**: added a `[FEASIBILITY-MARKER]` print to the copy's
-  `o3/o3_core_cl.py` `construct()`. Running `run_one_copy.py` prints the marker
-  and still PASSes; the marker does NOT appear in the original
-  `tools/sched_bisect/pyo3_run_one.py` run. So edits to the copy do not leak
-  into the original.
-
-**IMPORTANT caveat discovered:** `src/cpu/pyo3/pymtl3/` is the
-`pymtl3_submodule` git submodule, and at this point the **working-tree
-`pymtl3/` directory is MISSING** (git reports it deleted/modified; `ls`
-confirms `NO pymtl3`). As a result the real
-`tools/sched_bisect/pyo3_run_one.py` currently fails with
-`ModuleNotFoundError: No module named 'o3_testbench'` because its
-`PYMTL3_DIR` points at the absent `pymtl3/`. The `sa-test-feasibility-pymtl3/`
-copy (made earlier via tar) is currently the ONLY intact copy of the `o3`
-model on disk. Before relying on sub-agent copies in future sessions, the
-submodule must be re-checked-out (`git submodule update --init
-src/cpu/pyo3/pymtl3_submodule` or equivalent) so the canonical source exists;
-sub-agents then copy from the restored `pymtl3/`.
-
-Conclusion: parallel sub-agents can safely edit+run isolated `sa-*` copies;
-the main agent merges diffs back into `pymtl3/o3/`. Keep ELF dirs shared
-(read-only) and only copy what the fix touches to save space.
+> **History moved to [session_log.md](session_log.md).** All completed-task
+> narratives (cl_checker fv-strict sweep, R_VAR/R14b/R17 cleanups, the
+> rv64ui-p-add nondeterminism + main-cluster constraint fix, sub-agent copy
+> feasibility, the 2026-07-29 IQ-seqnum/SRE work, and the seed-31
+> resolution) now live there in reverse-chronological order. This file is a
+> live status board: Current Focus + Test Status + Open Issues + active
+> Diverge-from-Spec entries only.
 
 ## Current Focus
 
-**Re-enabled IQ seqnum-based stale-wakeup filtering + fixed two regressions + removed dead D2 guard + aligned setRegSquash to spec + implemented SRE (ADR 0034) (2026-07-29).**
+**Ready for next task.** The `rv64ui-p-add` seed-31 deadlock (the last open
+item from the nondeterminism investigation) was resolved 2026-08-01 — root
+cause was a physical-register leak in the ROB Phase-3 squash-walk free
+collection, fixed by adding a `squash_seq` field to `ROBEntry`
+(`rob_cl.py`, 5 edits, no constraint changes). See the 2026-08-01
+session_log.md entry for full root cause + fix + verification.
 
-Six changes were applied this session:
-
-1. **IQ seqnum filtering re-enabled** (`int_iq_cl.py`, `mem_iq_cl.py`):
-   The `producer_mask` and `producer_seqnums` checks in the `wb_wakeup`
-   handler were re-enabled. These filter stale wakeups from recycled
-   consumer/producer IQ slots. No false filter events on any passing test.
-
-2. **Reverted `rename_cl.py` `_pending_walk` discard**:
-   Discarding `_pending_walk` on new squash cleared valid walk responses,
-   causing premature Squashing exit. Reverted.
-
-3. **Reverted `commit_cl.py` early `commit_new_status` apply**:
-   Applying `commit_new_status` to `_next_commit_status` before
-   `commitInsts()` (instead of after) changed squash-visibility timing
-   and caused `rv64ui-p-xor` deadlock. Reverted to original post-
-   `commitInsts` apply.
-
-4. **Removed dead D2 `fu_real_complete` guard** (`int_iq_cl.py`, `mem_iq_cl.py`):
-   The disabled stale-`fu_real_complete` guard (commented out with `pass`)
-   addressed a scenario ADR 0033 §9 says is impossible (slot deallocation
-   is owned by `fu_real_complete` itself — no spec path can free a slot
-   with `consumer_mask != 0` before its own `fu_real_complete` fires).
-   The guard's real failure mode was blocking legitimate same-cycle
-   fast-path completions of squashed entries (`issued` flag not yet
-   committed to `state_entries`). Dead code removed; D1's
-   `producer_mask` + `producer_seqnums` is the spec-aligned defense.
-
-5. **Aligned `setRegSquash` to Scoreboard spec §1.1** (`rename_cl.py`):
-   Previously called `sb_set` for ALL Phase 3 dests (renameable + misc)
-   as a workaround. The spec says `setRegSquash` is redundant for
-   renameable regs (`sb_unset` at reallocation handles readiness). The
-   "and deadlock" previously attributed to misc-only filtering was a
-   **misattribution** — it was actually caused by the `_pending_walk`
-   discard and early `commit_new_status` apply (both reverted in #2/#3).
-   With those fixes in place, spec-compliant misc-only filtering passes
-   all 39 ALU/branch/load tests with identical cycle counts. The
-   workaround has been removed; the code now matches the spec.
-
-6. **Implemented Squash Range Entry (SRE) for lazy IQ squash** (ADR 0034,
-   `iq_cl.py`, `int_iq_cl.py`, `mem_iq_cl.py`, `float_iq_cl.py`,
-   `branch_iq_cl.py`, `vector_iq_cl.py`):
-   Replaced per-cluster `state_squash_boundary` / `state_squash_max_seqnum`
-   (former D2) and sticky per-entry `squashed` flag (former D3) with a
-   centralized SRE state machine in the IQ parent. Each SRE tracks one
-   speculation epoch with `[oldest, youngest]` seqnum range, `boundary`
-   for squash, and `state` (IDLE/DISPATCHING/SQUASHING). SREs are allocated
-   at dispatch time (IDLE→DISPATCHING), transitioned to SQUASHING on squash
-   with `boundary = squash_seqnum`, and drained when all entries deallocate.
-   Cascading squashes handled by lowering boundary via `min()` and fully
-   squashing younger SREs. Dynamic O(1) issue-time check in cluster IQs
-   uses a read-only SRE shadow (distributed by parent's
-   `up_distribute_sre_shadow`): `if sre.state == SQUASHING and
-   entry.seqnum > sre.boundary → issue as NOP`. No per-entry walk at squash
-   time — hardware-friendly lazy squash. All 5 cluster IQs integrated via
-   inheritance (Float/Branch/Vector inherit from IntIQCL) or direct
-   implementation (MemIQCL). 10 block tests updated to set `producer_mask` /
-   `producer_seqnums` for the `producer_mask` active filter. **132/132 IQ
-   block tests PASS. 3/3 squash-path integration tests PASS individually
-   (taken_beq, jal_checkpoint, bne_not_taken). Store path unchanged.**
-
-**Verification:** Broad regression (44 tests, PYMTL3_SEED=0, PYTHONHASHSEED=0):
-- **38 PASS** — all ALU, all branches, all loads, jal, add, addw (identical cycle counts to pre-D2-align baseline)
-- **4 FAIL** — subw(67), sltiu(13), jalr(5), sh(19)
-- **4 TIMEOUT** — sb, sw, sd, fence_i
-- Store path shifted slightly with spec alignment (sb: FAIL→TIMEOUT, sh: tohost 5→19); store path was already broken and is under separate investigation.
-
-**Next:** Debug remaining store path issues: sh tohost=19 (functional
-bug), sb/sw/sd deadlock (store byte/word/double path).
-
-## Nondeterminism investigation: rv64ui-p-add (2026-07-30, data only)
-
-**Question:** why does `rv64ui-p-add` occasionally hang while normally
-passing, and does `PYMTL3_DETERMINISTIC_SCHED=1` remove the variance?
-
-**Measurement setup:** one fresh Python process per run
-(`/tmp/pyo3_run_one.py`, mirrors `run_elf` + prints an MD5 fingerprint of
-`top._sched.update_schedule` block-name order), `mem_latency=0`,
-`tlb_latency=0`.
-
-| Config | Runs | Result |
-|---|---|---|
-| det=0, SEED=0, HASHSEED=0, max_cycles=200k | 1 (first run of session) | **TIMEOUT** (no halt in 200 000 cycles, 363 s) |
-| det=0, SEED=0, HASHSEED=0, max_cycles=200k | 5 | PASS, exit=1, halt @ cycle 2015 |
-| det=0, SEED=HASHSEED ∈ {0,1,2,3,42}, max_cycles=20k | 5 | PASS, halt @ 2015 |
-| det=0, SEED=0, HASHSEED=0, max_cycles=20k | 8 + 15 + 40 | PASS, halt @ 2015 |
-| det=1, SEED=HASHSEED ∈ {0,1}, max_cycles=20k | 2 | PASS, halt @ 2015 |
-| det=1, SEED=0, HASHSEED=0, max_cycles=20k | 15 | PASS, halt @ 2015 |
-
-**Key finding — the schedule fingerprint, not the result, is what varies:**
-
-- det=0: **every one of 55 runs produced a different schedule hash**
-  (`3296e9a9…`, `1ffce83b…`, `1018d6bb…`, …), even with `PYMTL3_SEED=0`
-  *and* `PYTHONHASHSEED=0`. Block count constant (93).
-- det=1: **all 15 runs produced the identical hash `d7cc7aacc6b2`.**
-
-**Root cause of the nondeterminism (mechanism, confirmed by code read):**
-`DefaultPassGroup` uses `DynamicSchedulePass`, whose non-deterministic
-path builds `V = top._dag.final_upblks - top.get_all_update_ff()` — a
-**set of function objects**. Function objects hash by `id()`, so set
-iteration order depends on heap addresses (ASLR), which `PYTHONHASHSEED`
-(strings only) and `random.seed()` cannot control. The topological order,
-and hence `@update`/`@update_once` firing order, therefore differs in
-every process. `PYMTL3_DETERMINISTIC_SCHED=1` sorts by
-`(host_repr, func_name, src_loc)` and removes this entirely.
-
-**Status of the hang:** observed **1 time in 76 det=0 runs (~1.3 %)** and
-not reproduced since; det=1 has never hung (15 runs). The rare hang is
-therefore *schedule-order-dependent* → a missing `M<U` / `U<U` constraint
-(TRAPS.md #13), not a data-path bug. Cycle count is identical (2015) in
-every passing run regardless of schedule, so the sensitive window is
-narrow.
-
-**Blocker for root-causing (RESOLVED):** a failing schedule cannot be
-replayed with det=0 (ASLR) and det=1 gives only one fixed order. Fixed by
-adding **`PYMTL3_SCHED_PERM_SEED=N`** to `DynamicSchedulePass`: when set it
-forces the deterministic branch and applies a seeded tie-break in the
-topological sort (Kahn ready-set pick + SCC-internal BFS pick) using
-`random.Random(seed)`, so every seed yields a *different but reproducible*
-valid schedule. SCC-wrapped blocks are also named with their member order
-(`SCC{id}__a,b,c`) so dumps are diffable. (The deterministic base order is
-unchanged when the seed is unset, so det=1 behaviour is preserved.)
-
-**Reproducing the hang (10-seed sweep, 2026-07-30):** with
-`PYMTL3_SCHED_PERM_SEED=0..9`, `max_cycles=20000`:
-**seeds 3, 6, 7 → TIMEOUT (hang); seeds 0,1,2,4,5,8,9 → PASS** (halt
-1978–2015 cycles, schedule-dependent). So the hang is now 100% reproducible
-per seed and can be compared.
-
-**Comparison method:** for each run, dump `top._sched.update_schedule`
-block names (incl. SCC member order) via `DUMP_SCHED=<file>`, then diff a
-failing schedule against a passing one. Scripts developed:
-- `analyze_order.py` — pairs consistently inverted between all fails and all passes.
-- `analyze_boundary.py` — blocks on opposite sides of a reference block (`up_tick`).
-- `analyze_div.py` — majority-divergent functional pairs.
-
-**Finding — the flip is around `up_tick` / FU-completion / `up_ftq_sm`, but it
-is NOT a single missing `U<U` constraint:**
-- The naive pairwise inversion is `up_tick` vs **`up_fu_early_complete`**
-  (and `up_ftq_sm` vs `up_fu_early_complete`). But `up_fu_early_complete` is a
-  **no-op `@update_once`** placeholder (both int/mem IQ versions are `pass`),
-  so it is a *red herring*.
-- Forcing `U(up_fu_early_complete) < U(up_tick)` (the obvious fix) did **NOT**
-  resolve the hang for seeds 3/6/7 — confirming the no-op position is
-  irrelevant.
-- A strict pairwise scan over **all functional blocks** finds **zero** pairs
-  that are consistently inverted across all 3 fails vs all 7 passes. So the
-  three failing seeds do **not** share one cleanly-flipped ordering → the
-  cause is a *combination* of orderings, an intra-SCC internal-order
-  sensitivity, or several distinct order-sensitivity bugs, not one missing
-  constraint.
-
-**Next step — bisection sweep (DONE 2026-07-30):** systematic bisection
-isolated the exact responsible ordering(s).
-
-Method: dump **host-qualified** schedules (`host._dsl.full_name::blk.__name__`)
-for seeds 0–9 (scripts: `/tmp/dump_sched_hq.py`, `/tmp/compute_candidates.py`,
-`/tmp/bisect_run.py` — the last subclasses the testbench and injects `U<U`
-constraints inside `construct`). Compute candidate pairs = (A,B) where seed F
-has B before A but **all 7 passing seeds** agree A before B. Add them all, then
-greedily remove unnecessary ones to reach a minimal necessary set.
-
-**Result — the hang is a TOP-LEVEL schedule-ordering bug, fully explained and fixed:**
-
-1. Adding **all 85** seed-3-reversed passing-consensus constraints makes seed 3
-   **PASS** (1980 cycles) — so it is NOT an intra-SCC internal-order issue.
-2. **Minimal necessary set for seed 3 = 2 constraints**, both involving the IQ
-   `up_fu_early_complete` marker:
-   - `mem_iq::up_fu_early_complete < frontend.fetch::up_dispatch`
-   - `float_iq::up_fu_early_complete < iew.lsq.dtlb_probe::up_fire_result`
-3. **Minimal necessary set for seed 7 = 1 constraint:**
-   - `mem_iq::up_fu_complete < frontend.fetch::up_dispatch`
-4. Seed 3 **and 6** are fixed by the 2 seed-3 constraints; seed 7 needs the
-   `mem_iq::up_fu_complete` ordering (a different IQ marker flipped).
-
-**Root cause:** `frontend.fetch::up_dispatch` (and
-`iew.lsq.dtlb_probe::up_fire_result`) read IQ state that the IQ functional-unit
-completion blocks (`up_fu_complete` / `up_fu_early_complete`) update **within
-the same cycle**. Those markers are themselves ordered after the real
-`fu_complete` / `fu_early_complete` writes via the existing `M()<U()`
-constraints in the IQs. When dispatch / dtlb-fire run *before* the IQ
-completion blocks, they observe stale IQ state → model deadlocks. The original
-"no-op `up_fu_early_complete` red herring" was misleading: the marker's *position
-relative to dispatch* is what matters, because the real `fu_complete` write sits
-behind it via `M(fu_complete) < U(up_fu_early_complete)`.
-
-**Fix applied (`o3_core_cl.py` `construct`):** enforce, for **all 5 IQs**
-(int/mem/float/branch/vector), both completion markers before
-`frontend.fetch::up_dispatch` AND before `iew.lsq.dtlb_probe::up_fire_result`
-(20 `U<U` constraints). This is the standard PyMTL3 CL pattern for same-cycle
-dataflow-order dependencies.
-
-**Verification:** all 10 perm seeds (0–9) now **PASS** `rv64ui-p-add`
-(`max_cycles=20000`) with the production fix; seeds 3/6/7 previously TIMEOUT'd.
-Default (no perm seed, SEED=42) run also PASSes (`run_elf` exit=1, 2015 cycles).
-No cycle/over-constraint errors. Lint clean.
-
-(Note: `/tmp/minimal_3.txt` was overwritten by the seed-7 bisection — the
-seed-3 minimal set is the 2 constraints listed in point 2 above; the seed-7
-minimal set is the 1 constraint in point 3.)
+**Next candidate work** (pick one): the store-path issues (`sw`/`sd`
+deadlock, `sb`/`sh` tohost=5 functional bug, `fence_i` TIMEOUT) are the
+highest-impact open items — see Open Issues below. Other open FAILs:
+`jalr` (tohost=5), `subw` (tohost=67), `sltiu` (tohost=13).
 
 ## Test Status
 
@@ -491,6 +127,7 @@ Block-level unit tests (verified 2026-07-30 against HEAD):
 | LQCore | 116/116 PASS | incl. ADR0033 L1/L2 shift reg tests; R14b `next_lq` chain refactor (2026-07-31) |
 | SQStore | 111/116 PASS | 5 pre-existing `forward_query` failures (unrelated to R14b work); R14b `next_sq` chain refactor (2026-07-31) |
 | LSQParent | 265/265 PASS | +3 tests adjusted for 1-cycle @update_ff commit delay |
+| ROB | 59/59 PASS | +`squash_seq` Phase-3 walk fix (2026-08-01) |
 
 Constraint checker:
 
@@ -503,8 +140,12 @@ Constraint checker:
 ## Recent Changes
 
 Moved to [session_log.md](session_log.md). For the latest session entries,
-see the top of that file (reverse chronological order: dispatch-loss fix,
-RISC-V ISA semantics, LSQ constraint cycles, CL checker R15 fix, etc.).
+see the top of that file (reverse chronological order). Most recent:
+- 2026-08-01: `rv64ui-p-add` seed-31 deadlock resolved (ROB `squash_seq`).
+- 2026-08-01: main FAIL-cluster constraint `U(fu_pool.up_fire_completions) < U(dispatch.up_process)`.
+- 2026-07-31: cl_checker fv-strict sweep (0 errors, 21 files fixed), R14b/R17 cleanups, sub-agent copy feasibility.
+- 2026-07-30: R_VAR waiver elimination.
+- 2026-07-29: IQ seqnum filtering + SRE (ADR 0034) + rename/commit regression fixes.
 
 ## Diverge from Spec
 

@@ -193,7 +193,7 @@ class BPredUnitCL(Component):
             )
 
         # --- Sub-components ---
-        s.btb = BTBCL(  # cl_check: allow R30
+        s.btb = BTBCL(  # cl_check: allow=R30
             cfg_num_entries=cfg_btb_entries,
             cfg_assoc=cfg_btb_ways,
             cfg_tag_bits=cfg_btb_tag_bits,
@@ -245,7 +245,7 @@ class BPredUnitCL(Component):
 
         # --- PredictorHistory StorageManager (linked-list SRAM, per-thread head/tail) ---
         # Spec reference: Frontend Block Spec v2.0 Section 2.2
-        s.hist_buf = StorageManager(  # cl_check: allow R30
+        s.hist_buf = StorageManager(  # cl_check: allow=R30
             cfg_depth=cfg_max_hist_depth,
             cfg_num_threads=cfg_num_threads,
             cfg_entry_factory=_make_hist_entry,

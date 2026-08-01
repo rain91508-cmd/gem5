@@ -251,9 +251,10 @@ class SQStoreCL(Component):
         # pending_tlbi_inv[tid] is set by tlbi_inv CalleeIfcCL (Layer 1),
         # consumed by up_once_tlbi_stale_mark (Layer 2).
         s.pending_tlbi_inv = [False] * s.cfg_max_threads
-        s.pending_stale_mark_indices = (
-            []
-        )  # collected by mark, applied by @update_ff
+        # R24/R23: pre-allocated fixed-size array + count replaces dynamic list.
+        # Bound is cfg_sq_size (at most one entry per SQ slot per TLBI flush).
+        s.pending_stale_mark_indices = [0] * s.cfg_sq_size
+        s.pending_stale_mark_count = 0  # number of valid entries
         # C3: 2-stage shift register to delay scan enable by 2 ticks.
         # The mark (@update_once) sets pending_stale_scan, @update_ff shifts
         # it through stale_scan_stage1 → stale_scan_enable.  The scan
@@ -1294,8 +1295,7 @@ class SQStoreCL(Component):
                 if entry["split"] is not None:
                     sp = entry["split"]
                     if not entry["is_all_zeros"]:
-                        # cl_check: allow R32
-                        s.dcache_store_pa_req(
+                        s.dcache_store_pa_req(  # cl_check: allow=R32  StoreToDCacheReq is an external @dataclass msg constructor (Spec §1.5)
                             StoreToDCacheReq(
                                 phys_addr=sp["frag0_paddr"],
                                 size=sp["frag0_size"],
@@ -1305,8 +1305,7 @@ class SQStoreCL(Component):
                                 is_frag1=False,
                             )
                         )
-                        # cl_check: allow R32
-                        s.dcache_store_pa_req(
+                        s.dcache_store_pa_req(  # cl_check: allow=R32  StoreToDCacheReq is an external @dataclass msg constructor (Spec §1.5)
                             StoreToDCacheReq(
                                 phys_addr=sp["frag1_paddr"],
                                 size=sp["frag1_size"],
@@ -1342,8 +1341,7 @@ class SQStoreCL(Component):
                     pa_val = entry["phys_addr"]
                     sz_val = entry["size"]
                     sd_val = entry["store_data"]
-                    # cl_check: allow R32
-                    s.dcache_store_pa_req(
+                    s.dcache_store_pa_req(  # cl_check: allow=R32  StoreToDCacheReq is an external @dataclass msg constructor (Spec §1.5)
                         StoreToDCacheReq(
                             phys_addr=pa_val,
                             size=sz_val,
@@ -1406,7 +1404,11 @@ class SQStoreCL(Component):
                             and not entry["completed"]
                         ):
                             # Collect index; @update_ff applies the stale marking.
-                            s.pending_stale_mark_indices.append(idx)
+                            # R24: pre-allocated array + count replaces .append().
+                            s.pending_stale_mark_indices[
+                                s.pending_stale_mark_count
+                            ] = idx
+                            s.pending_stale_mark_count += 1
                     s.pending_tlbi_inv[tid] = False
                     # Trigger scan enable through 2-stage shift register
                     s.pending_stale_scan[tid] = True
@@ -1590,9 +1592,9 @@ class SQStoreCL(Component):
                 s.pending_forward_result_waiting_data = False  # ADR 0027
                 s.pending_forward_result_waiting_sq_idx = 0
                 s.pending_squash_entries = []  # R17: reset squash entries
-                s.pending_stale_mark_indices = (
-                    []
-                )  # C3: reset stale mark indices
+                # R24: reset count (array contents are garbage, ignored via count)
+                s.pending_stale_mark_count = 0
+                s.pending_stale_mark_indices = [0] * s.cfg_sq_size
                 # C1: reset dependents broadcast scan cursor
                 s.state_dependents_scan_cursor = 0
                 s.next_dependents_scan_cursor = 0
@@ -1600,13 +1602,16 @@ class SQStoreCL(Component):
                 s.state_sq = s.next_sq_G  # commit chain tail -> state_
                 # C3: Apply stale markings collected by up_once_tlbi_stale_mark.
                 # By committing here, scan reads committed state (no U(mark)<U(scan)).
-                if s.pending_stale_mark_indices:
-                    for idx in s.pending_stale_mark_indices:
-                        entry = s.state_sq[idx]
-                        entry["has_stale_translation"] = True
-                        entry["eff_addr_valid"] = False
-                        entry["completed"] = False
-                    s.pending_stale_mark_indices = []
+                # R23: bounded for-loop over count, not 'for idx in list'.
+                for _i in range(s.cfg_sq_size):
+                    if _i >= s.pending_stale_mark_count:
+                        break
+                    idx = s.pending_stale_mark_indices[_i]
+                    entry = s.state_sq[idx]
+                    entry["has_stale_translation"] = True
+                    entry["eff_addr_valid"] = False
+                    entry["completed"] = False
+                s.pending_stale_mark_count = 0
                 # R15: commit pending_isStoreBlocked -> state
                 for tid in range(s.cfg_max_threads):
                     if s.pending_isStoreBlocked[tid] is not None:
@@ -1756,12 +1761,19 @@ class SQStoreCL(Component):
                 # test hang.  Mirrors the writeback engine pattern at line 924.
                 for tid_h in range(s.cfg_max_threads):
                     base_h = tid_h * s.cfg_sq_per_thread
-                    while (
-                        s.state_store_count[tid_h] > 0
-                        and not s.state_sq[base_h + s.state_store_head[tid_h]][
-                            "valid"
-                        ]
-                    ):
+                    # R05/R21/R_FV01: bounded for-loop replaces while-loop.
+                    # Bound is cfg_sq_size // cfg_max_threads (the partition
+                    # size) — the head can advance at most partition-size
+                    # times before the entire partition is scanned. Break
+                    # exits when the head is valid or the partition is empty.
+                    for _ in range(s.cfg_sq_size // s.cfg_max_threads):
+                        if not (
+                            s.state_store_count[tid_h] > 0
+                            and not s.state_sq[
+                                base_h + s.state_store_head[tid_h]
+                            ]["valid"]
+                        ):
+                            break
                         head_idx_h = s.state_store_head[tid_h]
                         # Advance WBIt past the hole if it was pointing at it
                         if s.state_storeWBIt[tid_h] == head_idx_h:

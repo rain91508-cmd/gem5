@@ -17,7 +17,10 @@ Checkpoint scheme (Frontend Block Spec):
 """
 
 from dataclasses import dataclass
-from enum import Enum, auto
+from enum import (
+    Enum,
+    auto,
+)
 
 from pymtl3 import *
 
@@ -25,6 +28,7 @@ from pymtl3 import *
 @dataclass
 class GshareChkptEntry:
     """Checkpoint entry for gshare predictor (GHR snapshot)."""
+
     valid: bool = False
     tid: int = 0
     ghr: int = 0
@@ -32,6 +36,7 @@ class GshareChkptEntry:
 
 class PendingOpType(Enum):
     """Enum for pending operation types in the gshare predictor buffer."""
+
     UPDATE_HIST = auto()
     TRAIN = auto()
     SQUASH_TO = auto()
@@ -107,7 +112,7 @@ class GshareCL(Component):
         s._cfg_ghr_mask = (1 << cfg_ghr_width) - 1
 
         # Checkpoint SRAM: each entry stores GHR snapshot
-        s.chkpt = StorageManager( # cl_check: allow R30
+        s.chkpt = StorageManager(  # cl_check: allow=R30
             cfg_depth=cfg_hist_depth,
             cfg_num_threads=cfg_num_threads,
             cfg_entry_factory=lambda: GshareChkptEntry(),
@@ -273,8 +278,11 @@ class GshareCL(Component):
                         if entry.valid:
                             s._pending_squash_to_saved_entry[slot] = entry
                             s.chkpt_insert_after(
-                                tid, bb_idx,
-                                _local_chkpt_entry(valid=True, tid=tid, ghr=entry.ghr),
+                                tid,
+                                bb_idx,
+                                _local_chkpt_entry(
+                                    valid=True, tid=tid, ghr=entry.ghr
+                                ),
                             )
                         else:
                             s._pending_squash_to_saved_entry[slot] = None
@@ -283,7 +291,9 @@ class GshareCL(Component):
                         if entry.valid:
                             s._pending_squash_to_saved_ghr[slot] = entry.ghr
                         else:
-                            s._pending_squash_to_saved_ghr[slot] = s._state_ghr[tid]
+                            s._pending_squash_to_saved_ghr[slot] = (
+                                s._state_ghr[tid]
+                            )
                         s.chkpt_squash_to(tid, bb_idx)
 
                 s._pending_squash_to_valid[slot] = True
@@ -393,7 +403,9 @@ class GshareCL(Component):
             if s.reset:
                 s._state_counters = [0] * cfg_num_counters
                 s._state_ghr = [0] * cfg_num_threads
-                s._pending_update_hist_valid = [False] * cfg_max_pending_updates
+                s._pending_update_hist_valid = [
+                    False
+                ] * cfg_max_pending_updates
                 s._pending_update_hist_req = [None] * cfg_max_pending_updates
                 s._pending_update_hist_count = 0
                 s._pending_train_valid = [False] * cfg_max_pending_updates
@@ -403,7 +415,9 @@ class GshareCL(Component):
                 s._pending_squash_to_valid = [False] * cfg_max_pending_updates
                 s._pending_squash_to_req = [None] * cfg_max_pending_updates
                 s._pending_squash_to_saved_ghr = [0] * cfg_max_pending_updates
-                s._pending_squash_to_saved_entry = [None] * cfg_max_pending_updates
+                s._pending_squash_to_saved_entry = [
+                    None
+                ] * cfg_max_pending_updates
                 s._pending_squash_to_count = 0
                 s._next_counters = [0] * cfg_num_counters
                 s._next_ghr = [0] * cfg_num_threads
@@ -458,7 +472,9 @@ class GshareCL(Component):
         tid = req.cPred_update_hist_tid
         taken = req.cPred_update_hist_taken
         old = s._next_ghr[tid]
-        s._next_ghr[tid] = ((s._next_ghr[tid] << 1) | (1 if taken else 0)) & s._cfg_ghr_mask
+        s._next_ghr[tid] = (
+            (s._next_ghr[tid] << 1) | (1 if taken else 0)
+        ) & s._cfg_ghr_mask
 
     def _do_train(s, req, slot_idx=0):
         """Train counter table and consume checkpoint (writes to _next_*).
@@ -467,7 +483,11 @@ class GshareCL(Component):
         """
         tid = req.cPred_train_tid
         bb_idx = req.cPred_train_bb_idx
-        saved = s._pending_train_saved_ghr[slot_idx] if 0 <= slot_idx < len(s._pending_train_saved_ghr) else -1
+        saved = (
+            s._pending_train_saved_ghr[slot_idx]
+            if 0 <= slot_idx < len(s._pending_train_saved_ghr)
+            else -1
+        )
 
         if req.cPred_train_squashed:
             # Step 1: Restore GHR from saved checkpoint data

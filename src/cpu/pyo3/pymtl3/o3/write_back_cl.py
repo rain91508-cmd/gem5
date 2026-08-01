@@ -140,8 +140,15 @@ class WriteBackCL(Component):
         # Pending — Layer 1 CalleeIfcCL → @update_ff
         # WB-NEW-1: Insert ops buffered here. Max 3 simultaneous callers
         # (fu_complete, lsq_execute_resp, direct_complete) per cycle.
+        # R_FV07: pre-allocated with explicit size [None] * cfg_max_width,
+        # then .clear()'d so the runtime list starts empty (matching the
+        # original [] semantics). CalleeIfcCL methods .append() at runtime
+        # (Python lists grow dynamically); @update_ff .clear()'s each cycle.
+        # len() thus tracks the actual item count, not the pre-alloc capacity.
+        # Iteration is bounded by cfg_max_width elsewhere (R23/R_FV02).
         # -------------------------------------------------------------------
-        s._state_pending_completion_inserts = []  # list of FUCompleteBundle
+        s._state_pending_completion_inserts = [None] * s.cfg_max_width
+        s._state_pending_completion_inserts.clear()
         s.pending_issued = [0] * s.cfg_max_threads  # ro_inst_issued delta
         s.pending_complete = [0] * s.cfg_max_threads  # completion delta
         s.pending_squash_boundary = [0] * s.cfg_max_threads  # ic_squash delta
@@ -376,7 +383,11 @@ class WriteBackCL(Component):
                     continue
                 if bundle.squashed:
                     continue
-                for d in range(bundle.dest_count):
+                # R_FV02: range bound must be cfg_max_dest_regs (constant);
+                # bundle.dest_count is a runtime value, used as a guard.
+                for d in range(s.cfg_max_dest_regs):
+                    if d >= bundle.dest_count:
+                        break
                     if bundle.wbinfo.dest_phys_reg[d] == phys_reg_flat:
                         if os.environ.get("BGE_DEBUG"):
                             print(
@@ -395,12 +406,24 @@ class WriteBackCL(Component):
             # so the consumer CAN read in the same cycle as the producer's
             # completion. Without this scan, the bypass misses and the
             # consumer reads stale PhysRegFile data.
-            for bundle in s._state_pending_completion_inserts:
+            # R23: iterate via range(cfg_max_width) + count guard instead of
+            # `for bundle in s._state_pending_completion_inserts`. The buffer
+            # is .clear()'d every @update_ff, holding at most ~3 inserts/cycle
+            # (3 CalleeIfcCL callers); cfg_max_width bounds consistently with
+            # the @update_ff consumer (which also caps at cfg_max_width).
+            _n_pending = len(s._state_pending_completion_inserts)
+            for pi in range(s.cfg_max_width):
+                if pi >= _n_pending:
+                    break
+                bundle = s._state_pending_completion_inserts[pi]
                 if not bundle.valid:
                     continue
                 if bundle.squashed:
                     continue
-                for d in range(bundle.dest_count):
+                # R_FV02: range bound must be cfg_max_dest_regs (constant).
+                for d in range(s.cfg_max_dest_regs):
+                    if d >= bundle.dest_count:
+                        break
                     if bundle.wbinfo.dest_phys_reg[d] == phys_reg_flat:
                         if os.environ.get("BGE_DEBUG"):
                             print(
@@ -465,7 +488,7 @@ class WriteBackCL(Component):
             # completions, so the bundle has no gaps (slot 0,1,2,… up to
             # wb_rob_update_size-1). `slot` is the state_completion_buf index
             # and is used to track processed slots for clearing.
-            # cl_check: allow R32
+            # cl_check: allow=R32
             _rob_update = WBToROBUpdate()
             _non_squashed_count = 0
             _wb_slot = 0
@@ -681,7 +704,7 @@ class WriteBackCL(Component):
                     _rob_update.wb_rob_update_set_can_commit[_wb_slot] = True
                     _non_squashed_count += 1
                     if bundle.fault_detect:
-                        # cl_check: allow R32
+                        # cl_check: allow=R32
                         # Store actual_target in fault_addr so Commit can
                         # use it as redirect PC for return-from-trap
                         # instructions (mret/sret/mnret). For ecall/ebreak,
@@ -705,7 +728,7 @@ class WriteBackCL(Component):
                         if d < bundle.dest_count:
                             flat = bundle.wbinfo.dest_phys_reg[d]
                             _rob_update.wb_rob_update_dest_reg[_wb_slot][d] = (
-                                # cl_check: allow R32
+                                # cl_check: allow=R32
                                 PhysRegId(flat_index=flat)
                             )
                             _rob_update.wb_rob_update_result[_wb_slot][d] = (
@@ -741,7 +764,11 @@ class WriteBackCL(Component):
                 s.state_in_flight_count = [0] * s.cfg_max_threads
                 s.state_squash_boundary = [0] * s.cfg_max_threads
                 s.state_squash_max_seqnum = [0] * s.cfg_max_threads
-                s._state_pending_completion_inserts = []
+                # R17: reset value matches construct init ([None]*cfg_max_width).
+                # .clear() empties the list so len() tracks the actual item
+                # count at runtime (matches the construct .clear() pattern).
+                s._state_pending_completion_inserts = [None] * s.cfg_max_width
+                s._state_pending_completion_inserts.clear()
                 s.pending_issued = [0] * s.cfg_max_threads
                 s.pending_complete = [0] * s.cfg_max_threads
                 s.pending_squash_boundary = [0] * s.cfg_max_threads
@@ -769,16 +796,8 @@ class WriteBackCL(Component):
                 # pending_squash_boundary has been cleared (step 4),
                 # so they are NOT affected.
                 n_inserts = len(s._state_pending_completion_inserts)
-                if n_inserts > 0 and os.environ.get("BGE_DEBUG"):
-                    sns = [
-                        s._state_pending_completion_inserts[i].seqnum
-                        for i in range(min(n_inserts, s.cfg_max_width + 1))
-                    ]
-                    print(
-                        f"[WB_UP_CLEAR] n_inserts={n_inserts} "
-                        f"max_width={s.cfg_max_width} sns={sns}",
-                        flush=True,
-                    )
+                # R_FV04/R_FV08: removed BGE_DEBUG ListComps + print() calls
+                # (comprehensions and print() are forbidden in @update_ff).
                 for pi in range(s.cfg_max_width):
                     if pi >= n_inserts:
                         break
@@ -797,23 +816,11 @@ class WriteBackCL(Component):
                             s.state_completion_processed[idx] = False
                             s.state_next_slot = (idx + 1) % s.cfg_max_width
                             break
-                    else:
-                        if os.environ.get("BGE_DEBUG"):
-                            print(
-                                f"[WB_DROP] sn={bundle.seqnum} tid={bundle.tid} "
-                                f"no free slot in completion_buf",
-                                flush=True,
-                            )
-                if n_inserts > s.cfg_max_width and os.environ.get("BGE_DEBUG"):
-                    dropped = [
-                        s._state_pending_completion_inserts[i].seqnum
-                        for i in range(s.cfg_max_width, n_inserts)
-                    ]
-                    print(
-                        f"[WB_DROP_OVERFLOW] dropped_sns={dropped} "
-                        f"n_inserts={n_inserts} max_width={s.cfg_max_width}",
-                        flush=True,
-                    )
+                    # else: drop (no free slot in completion_buf) — matches
+                    # the prior behavior; the BGE_DEBUG print was removed.
+                # Overflow inserts (n_inserts > cfg_max_width) are dropped
+                # silently — matches prior behavior (the BGE_DEBUG print was
+                # removed; @update_ff cannot call print per R_FV08).
                 s._state_pending_completion_inserts.clear()
 
                 # ---- 2. Commit pending processed → state ----

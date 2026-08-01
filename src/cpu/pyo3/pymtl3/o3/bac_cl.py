@@ -240,7 +240,7 @@ class BACCL(Component):
         s.bpu = BPredUnitCL(cfg_num_threads=cfg_num_threads)
 
         # FTQ sub-component — all calls routed through CallerIfcCL interfaces (Checklist Item 4)
-        # cl_check: allow R30
+        # cl_check: allow=R30
         s.ftq = FTQCL(
             cfg_ftq_entries=cfg_ftq_entries, cfg_max_threads=cfg_num_threads
         )
@@ -719,6 +719,7 @@ class BACCL(Component):
 
                 # BGE_DEBUG: trace FTQ entries around the problematic range
                 import os as _os
+
                 if _os.environ.get("BGE_DEBUG") and (
                     0x80000200 <= start_addr <= 0x80000300
                 ):

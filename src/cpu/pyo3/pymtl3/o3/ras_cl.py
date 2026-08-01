@@ -120,7 +120,7 @@ class RASCL(Component):
         s._next_stack = [[0] * cfg_depth] * cfg_num_threads
 
         # Checkpoint SRAM (unified StorageManager)
-        s.ckpt_sram = StorageManager(  # cl_check: allow R30
+        s.ckpt_sram = StorageManager(  # cl_check: allow=R30
             cfg_depth=cfg_hist_depth,
             cfg_num_threads=cfg_num_threads,
             cfg_entry_factory=_ckpt_entry,

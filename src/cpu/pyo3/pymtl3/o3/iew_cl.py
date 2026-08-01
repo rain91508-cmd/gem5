@@ -65,8 +65,20 @@ class IEWCL(Component):
         s,
         cfg_max_threads=P.MaxThreads,
         cfg_dispatch_width=P.MaxWidth,
+        cfg_max_iq_size=max(
+            P.IQSize_Int,
+            P.IQSize_Float,
+            P.IQSize_Branch,
+            P.IQSize_Vector,
+            P.IQSize_Mem,
+        ),
     ):
         s.cfg_max_threads = cfg_max_threads
+        # R_FV02: max IQ cluster size across the 5 clusters (int/float/branch/
+        # vector/mem). Used as the compile-time constant range bound when
+        # scanning cluster entries in up_control; per-cluster cfg_iq_size is
+        # used as a guard so clusters smaller than the max skip excess slots.
+        s.cfg_max_iq_size = cfg_max_iq_size
         # --- Sub-components (LSQ first — Dispatch needs its reference) ---
 
         # R28+R29: pending_mispredict buffers mispredict info from WriteBack.
@@ -89,14 +101,16 @@ class IEWCL(Component):
         def _wb_mispredict_handler(seqnum, tid, actual_target, branch_taken):
             s.pending_mispredict = (seqnum, tid, actual_target, branch_taken)
 
-        s.lsq = LSQParentCL(
+        s.lsq = LSQParentCL(  # cl_check: allow=R30 -- LSQParent internal interfaces (commit_stores, commit_loads, violation_ack, tlbi_inv, dcache_*_resp, snoop_inv, etc.) wired //= inside IEW; intentionally not exposed at IEW parent boundary
             cfg_max_threads=cfg_max_threads
-        )  # cl_check: allow=R30
+        )
         s.dispatch = DispatchCL(  # cl_check: allow=R30
             cfg_max_threads=cfg_max_threads,
             cfg_dispatch_width=cfg_dispatch_width,
         )
-        s.iq = IQCL(cfg_max_threads=cfg_max_threads)
+        s.iq = IQCL(
+            cfg_max_threads=cfg_max_threads
+        )  # cl_check: allow=R30 -- IQCL internal cluster interfaces (wb_wakeup_agg, wb_nack_agg, sre_decrement) wired //= inside IEW; intentionally not exposed at IEW parent boundary
         # Scoreboard created here (sibling of IQ). Reference passed to IQ
         # via object.__setattr__ to bypass PyMTL3's Component child detection.
         s.scoreboard = ScoreboardCL()  # cl_check: allow=R30
@@ -535,14 +549,23 @@ class IEWCL(Component):
                     # max_seqnum gates the squash so recovery-path bundles
                     # (seqnum > max_seqnum, fetched after redirect) survive.
                     max_sn = 0
-                    for _ciq in (
+                    # R23: scan the 5 fixed IQ clusters via range(5) + index
+                    # instead of `for _ciq in (tuple,)`.
+                    _iq_clusters = (
                         s.iq.int_iq,
                         s.iq.float_iq,
                         s.iq.branch_iq,
                         s.iq.vector_iq,
                         s.iq.mem_iq,
-                    ):
-                        for _i in range(_ciq.cfg_iq_size):
+                    )
+                    for _c in range(5):
+                        _ciq = _iq_clusters[_c]
+                        # R_FV02: bound via s.cfg_max_iq_size (cfg_ var on s),
+                        # not the local alias _ciq.cfg_iq_size. Per-cluster
+                        # cfg_iq_size guards clusters smaller than the max.
+                        for _i in range(s.cfg_max_iq_size):
+                            if _i >= _ciq.cfg_iq_size:
+                                break  # cluster exhausted
                             _e = _ciq.state_entries[_i]
                             if (
                                 _e["valid"]
@@ -595,6 +618,17 @@ class IEWCL(Component):
             # runs before up_fire_completions, preventing sb_setReg from
             # firing for squashed instructions (scoreboard corruption).
             U(up_control) < U(s.fu_pool.up_fire_completions),
+            # Cross-component constraint (rv64ui-p-add nondeterminism fix):
+            # FUPool.up_fire_completions frees FU/scoreboard/completion-buf
+            # resources (it reads state_completion_buf and clears completion
+            # entries / scoreboard bits). dispatch.up_process must observe
+            # that freeing BEFORE it selects new instructions into the IQ/free
+            # list, otherwise a wakeup-dependent instruction can be dispatched
+            # while its freeing completion is still pending in the same cycle,
+            # leaving the pipeline stalled (TIMEOUT) under schedules that order
+            # dispatch before fire_completions. This U<U enforces the
+            # read-after-write ordering the data dependency requires.
+            U(s.fu_pool.up_fire_completions) < U(s.dispatch.up_process),
             # Cross-component constraint: up_control calls write_back.ic_squash
             # which marks bundles in state_completion_buf as squashed=True.
             # WB.up_process reads state_completion_buf to process completions

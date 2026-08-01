@@ -7,16 +7,28 @@ Subclasses (ReadOperandIntCL, etc.) instantiate with cluster-specific params.
 ReadOperandMemCL overrides handoff routing for STA/STD/LDA.
 """
 
-import os, sys
+import os
+import sys
+
 _pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
 if _pymtl3_dir not in sys.path:
     sys.path.insert(0, _pymtl3_dir)
 
 from pymtl3 import (
-    CalleeIfcCL, CallerIfcCL, Component, M, U, update_ff, update_once,
+    CalleeIfcCL,
+    CallerIfcCL,
+    Component,
+    M,
+    U,
+    update_ff,
+    update_once,
+)
+
+from .interfaces.fu_complete_ifc import (
+    FUCompleteBundle,
+    WBInfo,
 )
 from .interfaces.fu_operand_ifc import FUOperandReq
-from .interfaces.fu_complete_ifc import WBInfo, FUCompleteBundle
 from .params import O3Params as P
 
 
@@ -55,27 +67,31 @@ class ReadOperandBaseCL(Component):
         # pending_fromiq. The rdy check includes _pending_fromiq_clear so IQ
         # can issue a new request in the same cycle (preserving 1-tick
         # back-to-back latency).
-        s.state_fromiq = None        # committed IQIssueReq (read by @update_once)
-        s.pending_fromiq = None      # pending from this tick's fromIQ() calls
-        s._pending_fromiq_clear = False # set by @update_once after processing
+        s.state_fromiq = None  # committed IQIssueReq (read by @update_once)
+        s.pending_fromiq = None  # pending from this tick's fromIQ() calls
+        s._pending_fromiq_clear = False  # set by @update_once after processing
 
         # --- CallerIfcCL outputs (wired by parent) ---
-        s.rf_read = CallerIfcCL(Type=object)      # returns int value
-        s.fu_operand = CallerIfcCL(Type=object)    # FUOperandReq
-        # cl_check: allow R28
-        s.ro_inst_issued = CallerIfcCL(Type=tuple) # (seqnum, tid) → WriteBack
-        s.direct_complete = CallerIfcCL(Type=object)  # FUCompleteBundle → WriteBack
+        s.rf_read = CallerIfcCL(Type=object)  # returns int value
+        s.fu_operand = CallerIfcCL(Type=object)  # FUOperandReq
+        # cl_check: allow=R28
+        s.ro_inst_issued = CallerIfcCL(Type=tuple)  # (seqnum, tid) → WriteBack
+        s.direct_complete = CallerIfcCL(
+            Type=object
+        )  # FUCompleteBundle → WriteBack
         # ADR 0033 §10 Primary path: bypass_query — queries WriteBack's
         # state_completion_buf (pending-write buffer) for a phys_reg that
         # has completed at cycle N but whose rf_write won't be visible in
         # PhysRegFile until cycle N+2.  Returns (hit, data) tuple.
         # Called BEFORE rf_read for each source reg so a hit suppresses
         # the PhysRegFile port access entirely.
-        s.bypass_query = CallerIfcCL(Type=tuple)
+        s.bypass_query = CallerIfcCL(
+            Type=tuple
+        )  # cl_check: allow=R28 -- Type=tuple (hit, data) return; cross-component bypass, dataclass conversion invasive/low-value
         # ADR 0011 (2026-07-15): csr_read — CSR value combinational read at
         # Execute time for CSRRW/CSRRS/CSRRC and other CSR instructions.
         # //= wired to CSRFileCL.read inside IEWCL.
-        # cl_check: allow R29
+        # cl_check: allow=R29
         s.csr_read = CallerIfcCL(Type=int)
 
         # --- Layer 1: fromIQ CalleeIfcCL ---
@@ -111,10 +127,12 @@ class ReadOperandBaseCL(Component):
                 if 0 <= tid < s.cfg_max_threads:
                     s.pending_ic_drain_valid[tid] = True
                     s.pending_ic_drain_flag[tid] = bool(drain_flag)
+
             return method
 
         s.ic_drain = CalleeIfcCL(
-            method=_ic_drain_method(), rdy=lambda: True,
+            method=_ic_drain_method(),
+            rdy=lambda: True,
         )
 
         # --- Layer 1: ic_squash CalleeIfcCL (rv64ui-p-bge fix) ---
@@ -128,16 +146,23 @@ class ReadOperandBaseCL(Component):
         # boundary are pre-squash (post-squash entries haven't been
         # fetched/dispatched yet), so no max_seqnum upper bound is needed.
         def _ic_squash_method(tid, seqnum):
-            for buf in (s.state_fromiq, s.pending_fromiq):
+            # R23: scan the two fixed fromiq buffers (committed + pending) via
+            # range(2) + index instead of `for buf in (tuple,)`.
+            for i in range(2):
+                buf = s.state_fromiq if i == 0 else s.pending_fromiq
                 if buf is not None and buf.inst is not None:
                     inst = buf.inst
-                    if (hasattr(inst, 'tid') and inst.tid == tid
-                            and hasattr(inst, 'seqnum')
-                            and inst.seqnum > seqnum):
+                    if (
+                        hasattr(inst, "tid")
+                        and inst.tid == tid
+                        and hasattr(inst, "seqnum")
+                        and inst.seqnum > seqnum
+                    ):
                         buf.squashed = True
 
         s.ic_squash = CalleeIfcCL(
-            method=_ic_squash_method, rdy=lambda: True,
+            method=_ic_squash_method,
+            rdy=lambda: True,
         )
 
         # --- Routing hook (overridden by ReadOperandMemCL for STA/STD/LDA) ---
@@ -205,9 +230,12 @@ class ReadOperandBaseCL(Component):
             # which match what CSR instructions write via wb_csr_write.
             # MISCREG_PRV=1 is a gem5-internal misc reg with no standard
             # CSR number — stored at key 1 in CSRFileCL.
-            if inst is not None and getattr(inst, 'category', '') == 'SYSTEM_PRIV':
+            if (
+                inst is not None
+                and getattr(inst, "category", "") == "SYSTEM_PRIV"
+            ):
                 if s.csr_read.method is not None:
-                    _tid = getattr(inst, 'tid', 0)
+                    _tid = getattr(inst, "tid", 0)
                     # Standard CSR numbers for mepc/sepc
                     inst.mepc = s.csr_read(_tid, 0x341)
                     inst.sepc = s.csr_read(_tid, 0x140)
@@ -224,10 +252,14 @@ class ReadOperandBaseCL(Component):
             # trap_vector mcause check (mcause != 8 falls through to the
             # other_exception path which ORs TESTNUM with 1337).
             # The CSR number is encoded in machInst bits[31:20].
-            if inst is not None and getattr(inst, 'category', '') == 'CSR':
+            if inst is not None and getattr(inst, "category", "") == "CSR":
                 if s.csr_read.method is not None:
-                    _tid = getattr(inst, 'tid', 0)
-                    raw_mach = int(inst.machInst._value) if hasattr(inst.machInst, '_value') else int(inst.machInst)
+                    _tid = getattr(inst, "tid", 0)
+                    raw_mach = (
+                        int(inst.machInst._value)
+                        if hasattr(inst.machInst, "_value")
+                        else int(inst.machInst)
+                    )
                     _csr_num = (raw_mach >> 20) & 0xFFF
                     inst.csr_val = s.csr_read(_tid, _csr_num)
 
@@ -239,13 +271,15 @@ class ReadOperandBaseCL(Component):
                 if d >= num_dest:
                     break
                 _dest_phys_reg[d] = inst.phys_dest_reg[d].flat_index
-            # cl_check: allow R32
+            # cl_check: allow=R32
             wbinfo = WBInfo(dest_phys_reg=_dest_phys_reg)
             # Populate CSR/flags fields from instruction object
             if inst:
-                wbinfo.csr_num = getattr(inst, 'csr_num', 0)
-                wbinfo.csr_write_valid = getattr(inst, 'csr_write_valid', False)
-                wbinfo.flags = getattr(inst, 'flags', 0)
+                wbinfo.csr_num = getattr(inst, "csr_num", 0)
+                wbinfo.csr_write_valid = getattr(
+                    inst, "csr_write_valid", False
+                )
+                wbinfo.flags = getattr(inst, "flags", 0)
                 # CSR instructions: decode csr_num from machInst if not
                 # already set, and always set csr_write_valid=True.
                 # CSRRW/CSRRS/CSRRC/CSRRWI/CSRRSI/CSRRCI have category='CSR'.
@@ -253,16 +287,20 @@ class ReadOperandBaseCL(Component):
                 # csr_num was 0 (not yet decoded). If the decoder already
                 # set csr_num but not csr_write_valid, the CSR write was
                 # silently skipped.
-                if getattr(inst, 'category', '') == 'CSR':
+                if getattr(inst, "category", "") == "CSR":
                     if not wbinfo.csr_num:
-                        raw_mach = int(inst.machInst._value) if hasattr(inst.machInst, '_value') else int(inst.machInst)
+                        raw_mach = (
+                            int(inst.machInst._value)
+                            if hasattr(inst.machInst, "_value")
+                            else int(inst.machInst)
+                        )
                         wbinfo.csr_num = (raw_mach >> 20) & 0xFFF
                     wbinfo.csr_write_valid = True
                 # ADR 0033 §10: stamp cluster_id + iq_local_id from inst
                 # (set at Dispatch per ADR 0033 §1). Use getattr for default
                 # 0 when inst doesn't carry these fields (older test mocks).
-                wbinfo.cluster_id = getattr(inst, 'cluster_id', 0)
-                wbinfo.iq_local_id = getattr(inst, 'iq_local_id', 0)
+                wbinfo.cluster_id = getattr(inst, "cluster_id", 0)
+                wbinfo.iq_local_id = getattr(inst, "iq_local_id", 0)
 
             # Notify WriteBack
             s.ro_inst_issued(inst.seqnum, inst.tid)
@@ -272,16 +310,16 @@ class ReadOperandBaseCL(Component):
             # NOT for squashed instructions (those go through FUPool with
             # squashed=True per the lazy squash design).
             fu_idx = req.fu_idx
-            fault = getattr(inst, 'fault', None) if inst else None
+            fault = getattr(inst, "fault", None) if inst else None
             predicate = (
                 inst.readPredicate()
-                if inst and hasattr(inst, 'readPredicate')
+                if inst and hasattr(inst, "readPredicate")
                 else True
             )
 
             if fu_idx == P.NoNeedFU or (fault is not None) or (not predicate):
                 # Short-circuit: fire direct_complete instead of fu_operand
-                # cl_check: allow R32
+                # cl_check: allow=R32
                 bundle = FUCompleteBundle(
                     valid=True,
                     seqnum=inst.seqnum if inst else 0,
@@ -300,7 +338,7 @@ class ReadOperandBaseCL(Component):
             # ReadOperandMemCL overrides _route_handoff to intercept STD
             # and route to LSQ execute_store_data instead.
             if s._route_handoff(req, wbinfo, operands, num_src):
-                # cl_check: allow R32
+                # cl_check: allow=R32
                 fu_req = FUOperandReq(
                     valid=True,
                     inst=inst,
@@ -311,9 +349,9 @@ class ReadOperandBaseCL(Component):
                     fu_idx=req.fu_idx,
                     squashed=req.squashed,
                     inst_list_idx=0,  # ADR 0028: eliminated, placeholder
-                    uop_type=req.uop_type,      # ADR 0030
-                    lq_idx=req.lq_idx,           # ADR 0030
-                    sq_idx=req.sq_idx,           # ADR 0030
+                    uop_type=req.uop_type,  # ADR 0030
+                    lq_idx=req.lq_idx,  # ADR 0030
+                    sq_idx=req.sq_idx,  # ADR 0030
                     wbinfo=wbinfo,
                 )
                 s.fu_operand(fu_req)

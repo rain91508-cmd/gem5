@@ -31,6 +31,7 @@ from .storage_manager_cl import StorageManager
 @dataclass
 class BimodalChkptEntry:
     """Checkpoint entry for bimodal predictor (GHR=0, bimodal has no GHR)."""
+
     valid: bool = False
     tid: int = 0
     ghr: int = 0
@@ -116,7 +117,7 @@ class BimodalCL(Component):
         s._state_counters = [0] * cfg_num_entries
 
         # Checkpoint storage: each entry stores GHR=0 (bimodal has no GHR)
-        s.chkpt = StorageManager(  # cl_check: allow R30
+        s.chkpt = StorageManager(  # cl_check: allow=R30
             cfg_depth=cfg_hist_depth,
             cfg_num_threads=cfg_num_threads,
             cfg_entry_factory=lambda: BimodalChkptEntry(),
@@ -184,7 +185,9 @@ class BimodalCL(Component):
             # Allocate checkpoint saving GHR=0 (bimodal has no GHR)
             bb_idx = s.chkpt_alloc(
                 tid,
-                BimodalChkptEntry(valid=True, tid=tid, ghr=0),  # cl_check: allow=R32
+                BimodalChkptEntry(
+                    valid=True, tid=tid, ghr=0
+                ),  # cl_check: allow=R32
             )
 
             return CPredLookupResp(  # cl_check: allow=R32
@@ -229,7 +232,9 @@ class BimodalCL(Component):
                 bb_idx = req.cPred_squash_to_bb_idx
                 if 0 <= bb_idx < s.chkpt_depth():
                     s.chkpt_squash_to(req.cPred_squash_to_tid, bb_idx)
-                assert s._pending_squash_to_count < len(s._pending_squash_to_req), (
+                assert s._pending_squash_to_count < len(
+                    s._pending_squash_to_req
+                ), (
                     f"BimodalCL: pending squash_to buffer full "
                     f"(max={len(s._pending_squash_to_req)})"
                 )
@@ -254,12 +259,14 @@ class BimodalCL(Component):
         )
         s.train_req = CalleeIfcCL(
             method=_train_req_method,
-            rdy=lambda: s._pending_train_count < cfg_max_pending_updates and len(s._pending_train_req) > 0,
+            rdy=lambda: s._pending_train_count < cfg_max_pending_updates
+            and len(s._pending_train_req) > 0,
             Type=CPredTrainReq,
         )
         s.squash_to_req = CalleeIfcCL(
             method=_squash_to_req_method,
-            rdy=lambda: s._pending_squash_to_count < cfg_max_pending_updates and len(s._pending_squash_to_req) > 0,
+            rdy=lambda: s._pending_squash_to_count < cfg_max_pending_updates
+            and len(s._pending_squash_to_req) > 0,
             Type=CPredSquashToReq,
         )
 

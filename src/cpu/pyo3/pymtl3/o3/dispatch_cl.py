@@ -154,7 +154,9 @@ class DispatchCL(Component):
         # local indices). When resolving a not-ready source, the shadow is
         # consulted FIRST (same-cycle producer wins over stale Scoreboard
         # value). Cleared at the start of each up_process invocation.
-        s.next_intra_batch_shadow = None  # Created fresh as {} in up_process per batch
+        s.next_intra_batch_shadow = (
+            None  # Created fresh as {} in up_process per batch
+        )
 
         # Round-robin start tid (DISPATCH-1: renamed to state_rr_tid).
         s.state_rr_tid = 0
@@ -204,7 +206,15 @@ class DispatchCL(Component):
                     > s.cfg_dispatch_fifo_capacity
                 ):
                     if os.environ.get("BGE_DEBUG") and tid == 0:
-                        print("[DSP_RDY_FALSE] fifo=", len(s.state_fifos[tid]), "pending=", pending, "cap=", s.cfg_dispatch_fifo_capacity, flush=True)
+                        print(
+                            "[DSP_RDY_FALSE] fifo=",
+                            len(s.state_fifos[tid]),
+                            "pending=",
+                            pending,
+                            "cap=",
+                            s.cfg_dispatch_fifo_capacity,
+                            flush=True,
+                        )
                     return False
             return True
 
@@ -594,9 +604,12 @@ class DispatchCL(Component):
 
             dispatched_count = 0
             start_tid = s.state_rr_tid
-            # Phase A: collect dispatchable instructions into batch
+            # Phase A: collect dispatchable instructions into batch.
+            # R24/R_FV04 fix: pre-allocate batch to cfg_dispatch_width
+            # (constant max) + count, instead of dynamic .append / ListComp.
             # Each batch entry: (tid, inst_dict, iq_req, cluster_id)
-            batch = []
+            batch = [None] * s.cfg_dispatch_width
+            batch_count = 0
 
             for offset in range(s.cfg_max_threads):
                 if dispatched_count >= s.cfg_dispatch_width:
@@ -605,19 +618,46 @@ class DispatchCL(Component):
 
                 cur_fsm = s.state_fsm[tid]
                 if cur_fsm == FSM_IDLE or cur_fsm == FSM_SQUASHING:
-                    if os.environ.get("BGE_DEBUG") and tid == 0 and len(s.state_fifos[tid]) > 0:
-                        print("[DSP_SKIP_FSM] fsm=", cur_fsm, "fifo_len=", len(s.state_fifos[tid]), flush=True)
+                    if (
+                        os.environ.get("BGE_DEBUG")
+                        and tid == 0
+                        and len(s.state_fifos[tid]) > 0
+                    ):
+                        print(
+                            "[DSP_SKIP_FSM] fsm=",
+                            cur_fsm,
+                            "fifo_len=",
+                            len(s.state_fifos[tid]),
+                            flush=True,
+                        )
                     continue
 
                 view_count = s.next_dispatch_view_counts[tid]
                 if view_count == 0:
-                    if os.environ.get("BGE_DEBUG") and tid == 0 and len(s.state_fifos[tid]) > 0:
-                        print("[DSP_SKIP_VIEW0] fsm=", cur_fsm, "fifo_len=", len(s.state_fifos[tid]), "filter_bnd=", s.pending_fifo_filter[tid], flush=True)
+                    if (
+                        os.environ.get("BGE_DEBUG")
+                        and tid == 0
+                        and len(s.state_fifos[tid]) > 0
+                    ):
+                        print(
+                            "[DSP_SKIP_VIEW0] fsm=",
+                            cur_fsm,
+                            "fifo_len=",
+                            len(s.state_fifos[tid]),
+                            "filter_bnd=",
+                            s.pending_fifo_filter[tid],
+                            flush=True,
+                        )
                     continue
 
                 base = tid * s.cfg_rename_width
-                # Inner loop: dispatch multiple instructions from this thread
-                for view_idx in range(view_count):
+                # Inner loop: dispatch multiple instructions from this thread.
+                # R_FV02 fix: range bound is cfg_rename_width (constant, the
+                # per-thread dispatch view capacity); guard with view_count
+                # (runtime, ≤ cfg_rename_width) via early break.
+                for view_idx in range(s.cfg_rename_width):
+                    if view_idx >= view_count:
+                        break
                     if dispatched_count >= s.cfg_dispatch_width:
                         break
 
@@ -719,7 +759,15 @@ class DispatchCL(Component):
                             # Target cluster full — don't pop, don't LSQ
                             # insert. Block this thread's dispatch.
                             if os.environ.get("BGE_DEBUG") and tid == 0:
-                                print("[DSP_IQ_FULL] cluster=", _cap_cluster_id, "free=", _free, "slot_cost=", _slot_cost, flush=True)
+                                print(
+                                    "[DSP_IQ_FULL] cluster=",
+                                    _cap_cluster_id,
+                                    "free=",
+                                    _free,
+                                    "slot_cost=",
+                                    _slot_cost,
+                                    flush=True,
+                                )
                             if cur_fsm == FSM_RUNNING:
                                 s.pending_fsm_next[tid] = FSM_BLOCKED
                             break
@@ -740,7 +788,9 @@ class DispatchCL(Component):
                         if _mi != 0:
                             from .decode_cl import _extract_mem_size
 
-                            # cl_check: allow R32
+                            # R32 waiver: _extract_mem_size is a pure decoder
+                            # helper in decode_cl.py (machInst → mem_size).
+                            # cl_check: allow=R32
                             head_mem_size = _extract_mem_size(_mi)
                     if is_load and head_mem_size > 0:
                         _mi = head_inst.get(
@@ -750,6 +800,9 @@ class DispatchCL(Component):
                         if _mi != 0:
                             from .decode_cl import _extract_is_signed
 
+                            # R32 waiver: _extract_is_signed is a pure decoder
+                            # helper in decode_cl.py (machInst → is_signed).
+                            # cl_check: allow=R32
                             head_is_signed = _extract_is_signed(_mi)
                     if is_load:
                         # Bug 5: pass dest_phys_reg so LSQ can construct
@@ -782,15 +835,25 @@ class DispatchCL(Component):
                         )
                         iq_req.sq_idx = sq_idx
 
-                    batch.append((tid, head_inst, iq_req, cluster_id))
+                    # R24 fix: pre-allocated fixed-size batch + count.
+                    batch[batch_count] = (tid, head_inst, iq_req, cluster_id)
+                    batch_count += 1
 
                     s.pending_fifo_pops[tid] += 1
                     dispatched_count += 1
 
             # Phase B: batched iq_dispatch + ADR 0033 §5/§6/§7 post-processing
-            if len(batch) > 0:
-                reqs = [b[2] for b in batch]
-                local_indices = s.iq_dispatch(reqs)
+            if batch_count > 0:
+                # R_FV04 fix: pre-allocate reqs to cfg_dispatch_width (constant
+                # max) + fill via for-range loop. Slice to batch_count for the
+                # iq_dispatch call (IQ parent iterates len(reqs) and accesses
+                # req.inst — None padding would crash).
+                reqs = [None] * s.cfg_dispatch_width
+                for ri in range(s.cfg_dispatch_width):
+                    if ri >= batch_count:
+                        break
+                    reqs[ri] = batch[ri][2]
+                local_indices = s.iq_dispatch(reqs[:batch_count])
                 # ADR 0033 §2: local_indices is List[int], one per req.
                 # -1 (or missing) means the IQ couldn't allocate (cluster
                 # full). The per-cluster capacity check in Phase A should
@@ -800,7 +863,11 @@ class DispatchCL(Component):
                 # is popped from the FIFO + LSQ-inserted but never reaches
                 # IQ, causing a ROB deadlock (inst in ROB with done=False
                 # forever).
-                for bi in range(len(batch)):
+                # R_FV02 fix: range bound is cfg_dispatch_width (constant);
+                # guard with batch_count (runtime) via early break.
+                for bi in range(s.cfg_dispatch_width):
+                    if bi >= batch_count:
+                        break
                     tid, inst_dict, iq_req, cluster_id = batch[bi]
                     local_idx = (
                         local_indices[bi] if bi < len(local_indices) else -1
@@ -836,8 +903,16 @@ class DispatchCL(Component):
                     # first-seen order; no sort() (a sorter is not
                     # RTL-convertible). Bounded by num_src_regs (≤ MaxSrcRegs)
                     # so the CAM is tiny.
-                    distinct_producers = []
-                    for s_idx in range(iq_req.num_src_regs):
+                    # R24/R_FV02 fix: pre-allocate distinct_producers to
+                    # cfg_max_src_regs (constant max per ADR §14) + count,
+                    # instead of dynamic .append / range(num_src_regs).
+                    distinct_producers = [None] * s.cfg_max_src_regs
+                    distinct_producers_count = 0
+                    # R_FV02 fix: range bound is cfg_max_src_regs (constant);
+                    # guard with iq_req.num_src_regs (runtime) via early break.
+                    for s_idx in range(s.cfg_max_src_regs):
+                        if s_idx >= iq_req.num_src_regs:
+                            break
                         is_ready = (
                             bool(iq_req.ready_src_idx[s_idx])
                             if s_idx < len(iq_req.ready_src_idx)
@@ -864,8 +939,15 @@ class DispatchCL(Component):
                         # global_id=0 — Int cluster slot 0 is base+0=0).
                         if src_flat in s.next_intra_batch_shadow:
                             producer_gid = s.next_intra_batch_shadow[src_flat]
+                            # Dedup via membership scan over the valid prefix
+                            # (producer_gid is a non-None int, so the None
+                            # padding never falsely matches).
                             if producer_gid not in distinct_producers:
-                                distinct_producers.append(producer_gid)
+                                # R24 fix: pre-allocated fixed-size + count.
+                                distinct_producers[
+                                    distinct_producers_count
+                                ] = producer_gid
+                                distinct_producers_count += 1
                             if os.environ.get("BGE_DEBUG") and src_flat == 214:
                                 print(
                                     f"[DSP_SHADOW] src=P{src_flat} producer_gid={producer_gid} "
@@ -894,19 +976,23 @@ class DispatchCL(Component):
                                 iq_req.ready_src_idx[s_idx] = 1
                                 continue
                             if producer_gid not in distinct_producers:
-                                distinct_producers.append(producer_gid)
+                                # R24 fix: pre-allocated fixed-size + count.
+                                distinct_producers[
+                                    distinct_producers_count
+                                ] = producer_gid
+                                distinct_producers_count += 1
 
-                    # ADR 0033 §5 step 3: pending_src_count = len(distinct_producers).
-                    # NOTE: the IQ parent's iq_set_dependency also increments
-                    # the consumer's pending_src_count (chicken-and-egg: the
-                    # consumer's local_idx is only known after iq_dispatch).
+                    # ADR 0033 §5 step 3: pending_src_count = count of distinct
+                    # producers. NOTE: the IQ parent's iq_set_dependency also
+                    # increments the consumer's pending_src_count (chicken-egg:
+                    # the consumer's local_idx is only known after iq_dispatch).
                     # To avoid double-counting, we set pending_src_count=0 on
                     # the req here and let iq_set_dependency do the increment.
                     # The field on the req is for documentation/inspection
                     # only — it is NOT used by the IQ's @update_ff (which
                     # uses increment_src_count instead). The tests check this
-                    # field equals len(distinct_producers) for visibility.
-                    iq_req.pending_src_count = len(distinct_producers)
+                    # field equals distinct_producers_count for visibility.
+                    iq_req.pending_src_count = distinct_producers_count
 
                     # ADR 0033 §5 step 4 + §6: fire iq_set_dependency per
                     # distinct producer (deduped). The IQ parent sets the
@@ -917,19 +1003,33 @@ class DispatchCL(Component):
                     # bit + increments a counter), so first-seen order is
                     # functionally equivalent to sorted() but avoids a
                     # non-HW-friendly sort (CL_MODELING_CHECKLIST R24).
-                    for producer_gid in distinct_producers:
+                    # R23/R_FV02 fix: indexed iteration over the fixed-size
+                    # distinct_producers array with count guard.
+                    for dpi in range(s.cfg_max_src_regs):
+                        if dpi >= distinct_producers_count:
+                            break
+                        producer_gid = distinct_producers[dpi]
                         s.iq_set_dependency(producer_gid, my_global_id)
-                        if os.environ.get("BGE_DEBUG") and iq_req.inst and hasattr(iq_req.inst, 'seqnum') and iq_req.inst.seqnum == 1113:
+                        if (
+                            os.environ.get("BGE_DEBUG")
+                            and iq_req.inst
+                            and hasattr(iq_req.inst, "seqnum")
+                            and iq_req.inst.seqnum == 1113
+                        ):
                             print(
                                 f"[DSP_SETDEP] seq=1113 consumer_gid={my_global_id} "
-                                f"producer_gid={producer_gid} distinct={distinct_producers} "
+                                f"producer_gid={producer_gid} distinct={distinct_producers[:distinct_producers_count]} "
                                 f"pending_src_count={iq_req.pending_src_count}",
                                 flush=True,
                             )
 
                     # ADR 0033 §5 step 5: setProducer on Scoreboard for each
                     # dest reg + record in shadow for same-cycle consumers.
-                    for d_idx in range(iq_req.num_dest_regs):
+                    # R_FV02 fix: range bound is cfg_max_dest_regs (constant);
+                    # guard with iq_req.num_dest_regs (runtime) via early break.
+                    for d_idx in range(s.cfg_max_dest_regs):
+                        if d_idx >= iq_req.num_dest_regs:
+                            break
                         if d_idx >= len(iq_req.phys_dest_reg):
                             break
                         dest_flat = iq_req.phys_dest_reg[d_idx].flat_index

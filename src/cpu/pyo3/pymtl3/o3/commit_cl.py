@@ -388,7 +388,10 @@ class CommitCL(Component):
         # Layer 4: CallerIfcCL ports (drive side)
         # ==================================================================
 
-        s.rob_req = CallerIfcCL(
+        # Legacy granular rob_req port. //= connected by the Commit test
+        # harness (Commit/conftest.py); production wiring uses the split
+        # rob_read_head/rob_retire/rob_squash/rob_clear_can_commit ports below.
+        s.rob_req = CallerIfcCL(  # @export -- externally //= connected by test harness; legacy
             Type=ROBToCommitResp
         )  # legacy, being phased out
         s.rob_read_head = CallerIfcCL(Type=ROBReadHeadResp)
@@ -416,7 +419,7 @@ class CommitCL(Component):
         # fence_complete(seqnum): fire when a FENCE reaches commit. TODO:
         # needs a robhi_is_fence flag on ROBHeadInst — for now, this port is
         # declared but not fired (placeholder for future work).
-        # cl_check: allow R29
+        # cl_check: allow=R29
         s.fence_complete = CallerIfcCL(Type=None)
         # violation_ack(tid): fire after processing an IEW squash that was
         # triggered by a memory-ordering violation (ic_mispredict_inst empty).
@@ -546,7 +549,9 @@ class CommitCL(Component):
                 # combinationally every cycle using rob_read_head (separate
                 # read-only interface, always ready).
                 head_resp = s.rob_read_head(
-                    ROBReadHeadReq(tid=s._state_selected_thread)
+                    ROBReadHeadReq(
+                        tid=s._state_selected_thread
+                    )  # cl_check: allow=R32 -- message-dataclass constructor (ROB request)
                 )
                 # Build a legacy ROBToCommitResp from the split response
                 # for backward compatibility with the rest of up_commit.
@@ -1296,7 +1301,7 @@ class CommitCL(Component):
             if rob_req.rob_retire_req:
                 if s.rob_retire.rdy.method is not None and s.rob_retire.rdy():
                     s.rob_retire(
-                        ROBRetireReq(
+                        ROBRetireReq(  # cl_check: allow=R32 -- message-dataclass constructor (ROB request)
                             tid=rob_req.rob_retire_thread,
                             count=rob_req.rob_retire_count,
                         )
@@ -1306,7 +1311,7 @@ class CommitCL(Component):
             if rob_req.rob_squash_req:
                 if s.rob_squash.rdy.method is not None and s.rob_squash.rdy():
                     s.rob_squash(
-                        ROBSquashReq(
+                        ROBSquashReq(  # cl_check: allow=R32 -- message-dataclass constructor (ROB request)
                             tid=rob_req.rob_squash_thread,
                             seqnum=rob_req.rob_squash_seqnum,
                         )
@@ -1319,7 +1324,7 @@ class CommitCL(Component):
                     and s.rob_clear_can_commit.rdy()
                 ):
                     s.rob_clear_can_commit(
-                        ROBClearCanCommitReq(
+                        ROBClearCanCommitReq(  # cl_check: allow=R32 -- message-dataclass constructor (ROB request)
                             tid=rob_req.rob_clear_can_commit_thread,
                             seqnum=rob_req.rob_clear_can_commit_seqnum,
                         )
@@ -1376,7 +1381,12 @@ class CommitCL(Component):
             if fl_req_needed:
                 if s.cmt_fl_req.rdy.method is not None and s.cmt_fl_req.rdy():
                     if os.environ.get("BGE_DEBUG"):
-                        for i in range(fl_free_idx):
+                        # R_FV02: bound via s._cfg_n_free (cfg_ max); guard
+                        # against the runtime fl_free_idx count (which is
+                        # always <= s._cfg_n_free per the bounds checks above).
+                        for i in range(s._cfg_n_free):
+                            if i >= fl_free_idx:
+                                break
                             _pf = fl_req.cmt_fl_free_phys_reg[i].flat_index
                             if _pf in (63, 80, 206, 208):
                                 _src = (

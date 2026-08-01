@@ -98,14 +98,14 @@ class FrontendCL(Component):
         # ------------------------------------------------------------------
 
         # Sub-component interfaces are routed internally by FrontendCL and not exposed at the parent level by design.
-        # cl_check: allow R30
+        # cl_check: allow=R30
         s.bac = BACCL(
             cfg_num_threads=cfg_max_threads,
             cfg_ftq_entries=cfg_ftq_entries,
             cfg_initial_pc=cfg_initial_pc,
         )
         # Sub-component interfaces are routed internally by FrontendCL and not exposed at the parent level by design.
-        # cl_check: allow R30
+        # cl_check: allow=R30
         s.fetch = FetchCL(
             cfg_fetch_width=cfg_fetch_width,
             cfg_max_threads=cfg_max_threads,
@@ -116,7 +116,7 @@ class FrontendCL(Component):
             cfg_initial_pc=cfg_initial_pc,
         )
         # Sub-component interfaces are routed internally by FrontendCL and not exposed at the parent level by design.
-        # cl_check: allow R30
+        # cl_check: allow=R30
         s.decode = DecodeCL(
             cfg_decode_width=cfg_decode_width,
             cfg_max_threads=cfg_max_threads,
@@ -238,7 +238,7 @@ class FrontendCL(Component):
             return s.call_fetch_bc.rdy() and s.call_decode_bc.rdy()
 
         # The rdy() checks _backward_ctrl_rdy which indirectly guards pending buffer availability through the mutually-exclusive backward path logic. Single-slot pending buffer with mutual exclusion.
-        # cl_check: allow R20
+        # cl_check: allow=R20
         s.backward_ctrl = CalleeIfcCL(
             method=_backward_ctrl_method, rdy=_backward_ctrl_rdy
         )
@@ -332,9 +332,9 @@ class FrontendCL(Component):
             ):
                 corr = s._pending_decode_bpu_correction
                 # Both backward control paths (BAC backward and decode backward) are mutually exclusive. The pending variables are single-slot buffers cleared by whichever path fires. Safe because only one path fires per cycle.
-                # cl_check: allow R14a
+                # cl_check: allow=R14a
                 s._pending_decode_bpu_correction = None
-                # cl_check: allow R14a
+                # cl_check: allow=R14a
                 s._pending_decode_bpu_correction_valid = False
                 bac_bus.dec_bpu_squash = corr.dec_bpu_squash
                 bac_bus.dec_bpu_tid = corr.dec_bpu_tid

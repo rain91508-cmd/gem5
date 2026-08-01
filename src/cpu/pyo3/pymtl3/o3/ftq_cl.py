@@ -117,7 +117,7 @@ class FTQCL(Component):
         s._cfg_max_threads = cfg_max_threads
 
         # --- StorageManager (Section 9.6) — unified Component ---
-        s.sm = StorageManagerCL(  # cl_check: allow R30
+        s.sm = StorageManagerCL(  # cl_check: allow=R30
             cfg_depth=cfg_ftq_entries,
             cfg_num_threads=cfg_max_threads,
             cfg_entry_factory=lambda: FTQEntry(),
@@ -323,7 +323,7 @@ class FTQCL(Component):
                 and s._state_ftq_count[tid] > 0
             )
             entry_count = s._state_ftq_count[tid]
-            return ReadHeadResp(  # cl_check: allow R32
+            return ReadHeadResp(  # cl_check: allow=R32
                 head_valid=head_valid,
                 head_entry=s._state_head_reg[tid],
                 head_ready=head_ready,
@@ -436,7 +436,7 @@ class FTQCL(Component):
             if not s._state_head_valid[tid] or s._state_head_reg[tid] is None:
                 return PopHeadResp(
                     valid=True, success=False, fail_reason=0
-                )  # cl_check: allow R32
+                )  # cl_check: allow=R32
             # Failure Case 1: bpu_history_valid=1 -> set INVALID, entry NOT removed
             # Check _pending_clear_head_history: if clear_head_history was called
             # before pop_head in the same cycle, treat bpu_history_valid as cleared.
@@ -446,11 +446,11 @@ class FTQCL(Component):
             if hv and not ch:
                 return PopHeadResp(
                     valid=True, success=False, fail_reason=0
-                )  # cl_check: allow R32
+                )  # cl_check: allow=R32
             # Success
             return PopHeadResp(
                 valid=True, success=True, fail_reason=0
-            )  # cl_check: allow R32
+            )  # cl_check: allow=R32
 
         def pop_head_rdy():
             return s._pending_pop_tid is None

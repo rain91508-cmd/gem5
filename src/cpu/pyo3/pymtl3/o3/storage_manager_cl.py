@@ -932,14 +932,18 @@ class StorageManagerCL(Component):
             return free_idx
 
         def alloc_rdy():
+            # R20: _pending_pa_count is the write cursor into the fixed-size
+            # _pending_pa_tid / _pending_pa_data arrays (both sized
+            # _cfg_max_allocs). Checking count < len(array) guards all pending
+            # vars from overflow. _pending_pa_idx is referenced transitively
+            # via _find_free() -> _is_reserved().
             return (
                 s._find_free() != s.INVALID
-                and s._pending_pa_count < s._cfg_max_allocs
+                and s._pending_pa_count < len(s._pending_pa_tid)
+                and s._pending_pa_count < len(s._pending_pa_data)
             )
 
-        s.alloc = CalleeIfcCL(
-            method=alloc_method, rdy=alloc_rdy
-        )  # cl_check: allow R20
+        s.alloc = CalleeIfcCL(method=alloc_method, rdy=alloc_rdy)
 
         def insert_after_method(tid, anchor_idx, data=None):
             """Reserve a free entry and insert it after anchor_idx.
@@ -980,13 +984,20 @@ class StorageManagerCL(Component):
             return free_idx
 
         def insert_after_rdy():
+            # R20: _pending_pi_count is the write cursor into the fixed-size
+            # _pending_pi_tid / _pending_pi_anchor / _pending_pi_idx /
+            # _pending_pi_data arrays. Checking count < len(array) guards all
+            # pending vars from overflow.
             return (
                 s._cfg_support_squash_at_idx
                 and s._find_free() != s.INVALID
-                and s._pending_pi_count < s._cfg_max_inserts
+                and s._pending_pi_count < len(s._pending_pi_tid)
+                and s._pending_pi_count < len(s._pending_pi_anchor)
+                and s._pending_pi_count < len(s._pending_pi_idx)
+                and s._pending_pi_count < len(s._pending_pi_data)
             )
 
-        s.insert_after = CalleeIfcCL(  # cl_check: allow R20
+        s.insert_after = CalleeIfcCL(
             method=insert_after_method, rdy=insert_after_rdy
         )
 
@@ -1004,9 +1015,12 @@ class StorageManagerCL(Component):
             s._pending_pr_count += 1
 
         def release_head_rdy():
-            return s._pending_pr_count < s._cfg_max_releases
+            # R20: _pending_pr_count is the write cursor into the fixed-size
+            # _pending_pr_tid array. Checking count < len(array) guards both
+            # pending vars from overflow.
+            return s._pending_pr_count < len(s._pending_pr_tid)
 
-        s.release_head = CalleeIfcCL(  # cl_check: allow R20
+        s.release_head = CalleeIfcCL(
             method=release_head_method, rdy=release_head_rdy
         )
 
@@ -1030,14 +1044,16 @@ class StorageManagerCL(Component):
             s._pending_ps_count += 1
 
         def squash_to_rdy():
+            # R20: _pending_ps_count is the write cursor into the fixed-size
+            # _pending_ps_tid / _pending_ps_anchor arrays. Checking count <
+            # len(array) guards all pending vars from overflow.
             return (
                 s._cfg_support_squash_at_idx
-                and s._pending_ps_count < s._cfg_max_squashes
+                and s._pending_ps_count < len(s._pending_ps_tid)
+                and s._pending_ps_count < len(s._pending_ps_anchor)
             )
 
-        s.squash_to = CalleeIfcCL(  # cl_check: allow R20
-            method=squash_to_method, rdy=squash_to_rdy
-        )
+        s.squash_to = CalleeIfcCL(method=squash_to_method, rdy=squash_to_rdy)
 
         def reset_method(tid=None):
             """Buffer a reset request.
@@ -1054,11 +1070,12 @@ class StorageManagerCL(Component):
             s._pending_prst_count += 1
 
         def reset_rdy():
-            return s._pending_prst_count < s._cfg_max_resets
+            # R20: _pending_prst_count is the write cursor into the fixed-size
+            # _pending_prst_tid array. Checking count < len(array) guards both
+            # pending vars from overflow.
+            return s._pending_prst_count < len(s._pending_prst_tid)
 
-        s.reset_storage = CalleeIfcCL(  # cl_check: allow R20
-            method=reset_method, rdy=reset_rdy
-        )
+        s.reset_storage = CalleeIfcCL(method=reset_method, rdy=reset_rdy)
 
         def write_entry_method(idx, data):
             """Write entry data at index (post-allocation field update).
@@ -1074,8 +1091,15 @@ class StorageManagerCL(Component):
             s._pending_we_count += 1
 
         s.write_entry = CalleeIfcCL(
-            method=write_entry_method, rdy=lambda: True
-        )  # cl_check: allow R20
+            method=write_entry_method,
+            # R20: _pending_we_count is the write cursor into the fixed-size
+            # _pending_we_idx / _pending_we_data arrays. Checking count <
+            # len(array) guards all pending vars from overflow.
+            rdy=lambda: (
+                s._pending_we_count < len(s._pending_we_idx)
+                and s._pending_we_count < len(s._pending_we_data)
+            ),
+        )
 
         # ------------------------------------------------------------------
         # FTQ-specific CalleeIfcCL interfaces
@@ -1104,14 +1128,17 @@ class StorageManagerCL(Component):
             return free_idx
 
         def push_back_rdy():
+            # R20: _pending_pb_count is the write cursor into the fixed-size
+            # _pending_pb_tid / _pending_pb_idx / _pending_pb_data arrays.
+            # Checking count < len(array) guards all pending vars from overflow.
             return (
                 s._find_free() != s.INVALID
-                and s._pending_pb_count < s._cfg_max_allocs
+                and s._pending_pb_count < len(s._pending_pb_tid)
+                and s._pending_pb_count < len(s._pending_pb_idx)
+                and s._pending_pb_count < len(s._pending_pb_data)
             )
 
-        s.push_back = CalleeIfcCL(
-            method=push_back_method, rdy=push_back_rdy
-        )  # cl_check: allow R20
+        s.push_back = CalleeIfcCL(method=push_back_method, rdy=push_back_rdy)
 
         def pop_front_method(tid):
             """Buffer a pop_front request for thread tid.
@@ -1129,11 +1156,12 @@ class StorageManagerCL(Component):
             return None
 
         def pop_front_rdy():
-            return s._pending_pp_count < s._cfg_max_pops
+            # R20: _pending_pp_count is the write cursor into the fixed-size
+            # _pending_pp_tid array. Checking count < len(array) guards both
+            # pending vars from overflow.
+            return s._pending_pp_count < len(s._pending_pp_tid)
 
-        s.pop_front = CalleeIfcCL(  # cl_check: allow R20
-            method=pop_front_method, rdy=pop_front_rdy
-        )
+        s.pop_front = CalleeIfcCL(method=pop_front_method, rdy=pop_front_rdy)
 
         def peek_front_method(tid):
             """Return head entry for tid without removing. Returns None if empty."""
@@ -1159,11 +1187,12 @@ class StorageManagerCL(Component):
             s._pending_pc_count += 1
 
         def clear_rdy():
-            return s._pending_pc_count < s._cfg_max_clears
+            # R20: _pending_pc_count is the write cursor into the fixed-size
+            # _pending_pc_tid array. Checking count < len(array) guards both
+            # pending vars from overflow.
+            return s._pending_pc_count < len(s._pending_pc_tid)
 
-        s.clear = CalleeIfcCL(  # cl_check: allow R20
-            method=clear_method, rdy=clear_rdy
-        )
+        s.clear = CalleeIfcCL(method=clear_method, rdy=clear_rdy)
 
         def find_oldest_bpu_anchor_method(tid):
             """Return head entry's bb_idx (O(1) lookup).
