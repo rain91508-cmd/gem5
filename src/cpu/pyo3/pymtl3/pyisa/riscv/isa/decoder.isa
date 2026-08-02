@@ -9113,14 +9113,18 @@ decode QUADRANT default Unknown::unknown() {
                     csr_num = bits(self.machInst, 31, 20)
                     data = operands.csr_val
                     Rd = rvSext(data)
-                    csr_val = data | rvSext(CSRIMM(self.machInst))
+                    # Spike (csrrsi.h): old | insn.rs1(), where rs1() is the raw
+                    # zimm[4:0] field (bits 19:15, 0-31) with NO sign extension.
+                    csr_val = data | CSRIMM(self.machInst)
                 }}, 'true', 'uimm != 0'
                   , IsSerializeAfter, IsNonSpeculative, IprAccessOp);
                 0x7: csrrci({{
                     csr_num = bits(self.machInst, 31, 20)
                     data = operands.csr_val
                     Rd = rvSext(data)
-                    csr_val = data & ~rvSext(CSRIMM(self.machInst))
+                    # Spike (csrrci.h): old & ~(reg_t)insn.rs1(), raw zimm[4:0],
+                    # NO sign extension.
+                    csr_val = data & ~CSRIMM(self.machInst)
                 }}, 'true', 'uimm != 0'
                   , IsSerializeAfter, IsNonSpeculative, IprAccessOp);
             }

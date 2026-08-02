@@ -308,10 +308,14 @@ class RegValOperand(RegOperand):
 
         # For signed ctypes, mask the value back to unsigned before writing
         # to the register file, since registers store unsigned 64-bit values.
+        # RISC-V W-extension: a 32-bit word result MUST be sign-extended to
+        # 64 bits (signed_word), NOT zero-extended. The working generator
+        # wraps sw/int32_t writes in signed_word(); without it, W-instructions
+        # (addiw/subw/slliw/mulw/...) produce wrong zero-extended results.
         if self.ctype in ("sd", "int64_t"):
             return f"        xc.{method}({idx}, {self.base_name} & 0xFFFFFFFFFFFFFFFF)\n"
         elif self.ctype in ("sw", "int32_t"):
-            return f"        xc.{method}({idx}, {self.base_name} & 0xFFFFFFFF)\n"
+            return f"        xc.{method}({idx}, signed_word({self.base_name} & 0xFFFFFFFF))\n"
         elif self.ctype in ("sh", "int16_t"):
             return f"        xc.{method}({idx}, {self.base_name} & 0xFFFF)\n"
         elif self.ctype in ("sb", "int8_t"):

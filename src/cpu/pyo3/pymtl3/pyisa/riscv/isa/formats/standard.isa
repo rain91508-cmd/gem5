@@ -659,7 +659,12 @@ def format SystemOp(code, *opt_flags) {{
         # operands.mepc/sepc (pre-read by ReadOperandBaseCL at Execute
         # time). Do NOT set fault_detect — treated as unconditional branch
         # via _extract_system_priv (branch_taken=True, actual_target=new_npc).
+        # MUST set _result.new_npc = new_npc so phase_executor redirects the
+        # PC to mepc/sepc. phase_executor.py:566 only branches when
+        # result.new_npc != 0; without this line the return-from-trap does not
+        # redirect and the trap handler diverges (wrong mcause -> 1337).
         post = (
+            '        _result.new_npc = new_npc\n'
             '        _result.trap_detect = trap_detect\n'
             '        _result.trap_type = trap_type\n'
             '        _result.trap_cause = trap_cause\n'

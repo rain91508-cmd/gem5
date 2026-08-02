@@ -470,8 +470,11 @@ def _transform_vector_code(code, category):
     code = re.sub(r'xc\.get_vreg\(0\)', 'operands.v0.value', code)
     
     # 11. Replace xc.set_int_reg(vd, val) -> result_0 = val
+    # Capture val as a single word OR a signed_word() call (W-extension). A
+    # bare (\w+) misses `signed_word(Rd & 0xFFFFFFFF)` and would leave the
+    # write out of compute()'s result_0, breaking W-instructions.
     code = re.sub(
-        r'xc\.set_int_reg\(vd\s*,\s*(\w+)\)',
+        r'xc\.set_int_reg\(vd\s*,\s*(signed_word\([^)]*\)|\w+)\)',
         r'result_0 = \1',
         code
     )
