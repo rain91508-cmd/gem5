@@ -1374,77 +1374,87 @@ class LQCoreCL(Component):
                     violation_found = False
                     violator_seqnum = 0
                     violator_pc = 0
+                    violator_idx = -1
 
+                    # Spec §3.4 Stage C: walk the LQ index range
+                    # [state_lq_head[tid], state_lq_tail[tid]) with ring
+                    # wrap (& (LQSize-1)). This iterates the FULL set of
+                    # in-LQ loads, regardless of fsm/completion state — the
+                    # spec's predicate is only `valid and eff_addr_valid and
+                    # not strictly_ordered` (completion is NOT an exclusion).
+                    # Starting at the LQ head is a correct SUPERSET of the
+                    # spec's store.lqIt start (it also covers older loads,
+                    # which we drop below by the younger-than-store seqnum
+                    # test), so no younger load can fall out of view. The
+                    # previous head+offset walk with a fixed
+                    # cfg_lq_size//cfg_max_threads bound was replaced by an
+                    # explicit ring walk keyed on the live head/tail.
                     base = vtid * s.cfg_lq_per_thread
+                    local_head = s.state_lq_head[vtid]
                     local_tail = s.state_lq_tail[vtid]
-                    # Use LQ's own per-thread head instead of the passed
-                    # lq_head (which is actually the SQ index from
-                    # sq_store_cl.py — a wiring bug). Scanning from the
-                    # current LQ head is correct: all loads in the LQ are
-                    # younger than any store still in the SQ.
-                    local_lq_head = s.state_lq_head[vtid]
-                    for offset in range(s.cfg_lq_size // s.cfg_max_threads):
-                        local_idx = (
-                            local_lq_head + offset
-                        ) % s.cfg_lq_per_thread
-                        if local_idx == local_tail:
-                            break
+                    local_idx = local_head
+                    while local_idx != local_tail:
                         idx = base + local_idx
                         entry = s.next_lq_B[idx]
-                        if not entry["valid"] or not entry["eff_addr_valid"]:
-                            continue
-                        # Only YOUNGER loads (seqnum > store_seqnum) can be
-                        # violators. Older or same-seqnum loads are either
-                        # committed (no recovery possible) or are the store
-                        # itself (AMO LQ+SQ pair shares seqnum).
-                        if entry["seqnum"] <= s.pending_violation_store_seq:
-                            continue
-                        ls = entry["phys_addr"] >> shift  # GAP-R3-6
-                        le2 = (entry["phys_addr"] + entry["size"] - 1) >> shift
-                        if ls <= se2 and ss <= le2:
-                            # Address overlap with older store detected.
-                            if entry["completed"]:
-                                # Completed load with stale data — violation!
-                                # Spec §3.3: set violation_found, record
-                                # violator seqnum/pc. Oldest matching load
-                                # wins (we scan head→tail, so first match is
-                                # oldest). Recovery: IEW squashes from
-                                # violator_seqnum and re-fetches from
-                                # violator_pc (iew_cl.py up_mispredict).
-                                if not violation_found:
-                                    violation_found = True
-                                    violator_seqnum = entry["seqnum"]
-                                    violator_pc = entry["pc"]
-                                # No break — continue scanning is OK, but
-                                # first match (oldest) wins per Spec §3.3.
-                            elif entry["fsm"] == "waiting_resp":
-                                # Memory-ordering fix: load has issued a
-                                # D-Cache request but the response hasn't
-                                # been processed yet. The pending response
-                                # carries stale data (without this store's
-                                # value). Reset fsm to 'translated' so
-                                # forward_query re-runs with the store's PA
-                                # now known. The stale D-Cache response will
-                                # be dropped by the fsm check in up_process
-                                # (U(up_once_violation_process) <
-                                #  U(up_process) constraint ensures the reset
-                                # is visible before up_process runs).
-                                # No violation flag — load hasn't committed
-                                # with stale data, so no squash needed.
-                                entry["fsm"] = "translated"
-                                if os.environ.get("BGE_DEBUG"):
-                                    print(
-                                        f"[VIOLATION_RESET] lq_idx={idx} "
-                                        f"seq={entry['seqnum']} "
-                                        f"pc=0x{entry['pc']:x} "
-                                        f"fsm=waiting_resp -> translated",
-                                        flush=True,
-                                    )
-                            # Non-completed, non-waiting_resp loads
-                            # (idle/translated/stalled) haven't issued a
-                            # D-Cache request yet — forward_query will
-                            # handle them naturally with the store's PA
-                            # now known.
+                        if entry["valid"] and entry["eff_addr_valid"]:
+                            strictly_ordered = entry.get(
+                                "strictly_ordered", False
+                            )
+                            if not strictly_ordered:
+                                # Only YOUNGER loads (seqnum > store_seqnum)
+                                # can be violators. Older/same-seqnum loads
+                                # are committed (no recovery possible) or are
+                                # the store itself (AMO LQ+SQ pair).
+                                if (
+                                    entry["seqnum"]
+                                    > s.pending_violation_store_seq
+                                ):
+                                    ls = entry["phys_addr"] >> shift
+                                    le2 = (
+                                        entry["phys_addr"] + entry["size"] - 1
+                                    ) >> shift
+                                    if ls <= se2 and ss <= le2:
+                                        # Address overlap with an older store.
+                                        # Spec §3.4 Stage C: ANY such younger
+                                        # load is a violator — completion state
+                                        # is NOT an exclusion. Flag it for a
+                                        # full pipeline squash+refetch (IEW
+                                        # squashes from violator_seqnum and
+                                        # re-fetches from violator_pc,
+                                        # iew_cl.py up_mispredict). We do NOT
+                                        # silently reset fsm to 'translated'
+                                        # for in-flight loads: the spec models
+                                        # this as a hard violation, and the
+                                        # re-fetch re-executes the load after
+                                        # the store's value is visible
+                                        # (D-Cache writeback / forward). The
+                                        # reset trick dropped the squash and
+                                        # could leave a pending stale D-Cache
+                                        # response in flight.
+                                        # Oldest-wins: explicit seqnum minimum
+                                        # over the whole range (Spec §3.4,
+                                        # `le.seqnum < violator.seqnum`), not
+                                        # positional first-match.
+                                        if (
+                                            not violation_found
+                                            or entry["seqnum"]
+                                            < violator_seqnum
+                                        ):
+                                            violation_found = True
+                                            violator_seqnum = entry["seqnum"]
+                                            violator_pc = entry["pc"]
+                                            violator_idx = idx
+                                            if os.environ.get("BGE_DEBUG"):
+                                                print(
+                                                    f"[VIOLATION_HIT] lq_idx={idx} "
+                                                    f"seq={entry['seqnum']} "
+                                                    f"pc=0x{entry['pc']:x} "
+                                                    f"completed={entry['completed']} "
+                                                    f"fsm={entry['fsm']}",
+                                                    flush=True,
+                                                )
+
+                        local_idx = (local_idx + 1) % s.cfg_lq_per_thread
 
                     if os.environ.get("BGE_DEBUG"):
                         print(

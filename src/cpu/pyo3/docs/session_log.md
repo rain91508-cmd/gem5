@@ -9,6 +9,54 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-02: **Round-1 multi-test debug sweep (team pyo3-debug-round1) — resolved
+  status, three false-claims corrected.** Resolves status.md prior "HIGH — Store
+  path" / "MEDIUM — jalr/subw/sltiu" open items with corrected findings.
+
+  **MEASUREMENT CORRECTIONS (all caught by re-measurement, not trust):**
+  1. sw canonical baseline was claimed "12/12 TIMEOUT" (extrapolated from a 2-seed
+     run). Team-lead measured full sweep at max-cycles=20000:
+     **7/12 TIMEOUT + 5/12 FAIL (exit=7 @565cy)**. The sw rename fix
+     (ADR 0005 trap-squash checkpoint) therefore removes **6/12** hangs, not 11/12,
+     and changes behaviour on 5 seeds that never hung (exit=7@565cy → wrong
+     tohost @699cy).
+  2. DEFECT A (rv64ui-p-sh) root cause: sh-debug2 cited `mem_iq_cl.py:146` as
+     "STD all_srcs_ready True by design → no wakeup to miss." Full comment
+     (138-148) states the opposite — it is the *failure-mode* clause: "Without
+     this propagation, STD's pending_src_count stays 0 and all_srcs_ready stays
+     False forever — store hangs." STD is woken ONLY via STA→STD propagation
+     through `paired_idx` (linked 1182/1185, reset 351, propagated 1243/1342/1428).
+     So missed/mis-paired wakeup (lb-debug2 hypothesis b) is the LEADING
+     hypothesis, NOT excluded.
+  3. DEFECT B (rv64ui-p-sd, test-21 wrong store base) root cause RETRACTED by
+     lb-debug2: the only source-preg logger (`[READ_OP]`,
+     read_operand_base_cl.py:219) gates on a hardcoded seq allowlist excluding
+     the suspect store sn=1912 — the evidence was structurally unobtainable. The
+     free-list "double-alloc of P227" causal link is NOT established.
+
+  **CONCLUSIONS / CLEARANCES:**
+  - DEFECT A (sh): pre-existing. sh-debug2's ablation on `sa-shbase-pymtl3`
+    (rename-only, no iq sort) reproduces all 3 tests TIMEOUT → both merged
+    patches (iq sort, rename fix) cleared. Prime suspect = `mem_iq_cl.py`
+    `paired_idx` pairing/wakeup. Doc: `docs/reviews/defect_a_store_head_deadlock.md`.
+  - DEFECT B (sd): 2 observed facts (sn=1911 & sn=1915 both wrote dest labelled
+    227; store sn=1912 wrong base 0x2468ad vs 0x80002040) stand; causal link
+    retracted. Actionable instrumentation ticket filed:
+    `docs/reviews/sw-trap-semantics-residual.md` §8 (5 widening sites, text-only,
+    awaiting un-fenced owner; repro BGE_DEBUG=1 PYO3_SCHED_SEED=0 rv64ui-p-sd
+    seed 0 ~1405cy).
+  - sw rename fix (ADR 0005): PARTIAL, copy-only (`sa-sw-pymtl3/`), **HELD /
+    unmerged**. sw-trap-semantics-residual.md §1/§3/§7 carry the corrected
+    canonical baseline and the 6/12 figure.
+  - sraw: 12/12 PASS — ADR 0005 clean. iq_cl.py age-order sort: 2 independent
+    clearances (sh-debug2 ablation + canonical-baseline measurement); merge-ready.
+  - lb (rv64ui-p-lb TIMEOUT): partial livelock (FE stall ~1 instr/cy), HOLD.
+  - sh (rv64ui-p-sh FAIL): HOLD — wrong PC, no timing (DEFECT A covers it).
+
+  **FENCE / OWNERSHIP:** free_list_cl.py, rename_cl.py, sq_store_cl.py,
+  lsq_parent_cl.py were fenced for the round; DEFECT A root cause confirmed in
+  mem_iq_cl.py (not the fenced LSQ files). Team shut down 2026-08-02.
+
 - 2026-08-01: **Resolved `rv64ui-p-add` seed-31 deadlock.**
   Resolves: status.md "HIGH — `rv64ui-p-add` seed 31 deadlock (LSQ/load path, open)".
 

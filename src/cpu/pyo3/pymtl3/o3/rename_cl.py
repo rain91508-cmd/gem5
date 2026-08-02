@@ -330,6 +330,9 @@ class RenameCL(Component):
         s._state_ckpt_seqnum = [0] * s._cfg_max_threads
         s._state_restore_pending = [False] * s._cfg_max_threads
         s._state_ckpt_save_pending = [False] * s._cfg_max_threads
+        # ADR 0005 fix: latched from _pending_ckpt_forced; when True the next
+        # renamed instruction forces a checkpoint save (trap-squash recovery).
+        s._state_ckpt_forced = [False] * s._cfg_max_threads
         s._state_interval_counter = [0] * s._cfg_max_threads
         s._state_replay_walk_done = [False] * s._cfg_max_threads
         s._state_free_walk_done = [False] * s._cfg_max_threads
@@ -388,6 +391,10 @@ class RenameCL(Component):
         s._pending_ckpt_meta_save = None
         s._pending_ckpt_meta_inval = None
         s._pending_ckpt_meta_inval_all = None
+        # ADR 0005 fix: set on trap squash; forces a checkpoint save on the
+        # first instruction renamed after the trap so the re-execution window
+        # regains coverage (see _state_ckpt_forced consumer in up_rename).
+        s._pending_ckpt_forced = [False] * s._cfg_max_threads
 
         # ------------------------------------------------------------------
         # Next-state wires (s._next_* — written by @update_once,
@@ -425,6 +432,9 @@ class RenameCL(Component):
         s._next_restore_pending = [False] * s._cfg_max_threads
         s._next_ckpt_save_pending = [False] * s._cfg_max_threads
         s._next_interval_counter = [0] * s._cfg_max_threads
+        # ADR 0005 fix: one-shot clear for _state_ckpt_forced once the forced
+        # checkpoint save trigger has been selected (trap-squash recovery).
+        s._next_ckpt_forced_clear = [False] * s._cfg_max_threads
         s._next_replay_walk_done = [False] * s._cfg_max_threads
         s._next_free_walk_done = [False] * s._cfg_max_threads
 
@@ -1076,6 +1086,27 @@ class RenameCL(Component):
                             # the local mirror (matches rename_map_cl's
                             # arch_map_restore behavior).
                             s._pending_ckpt_meta_inval_all = tid
+                            # ADR 0005 / spec Rename_Block_Spec.md §3.9: the
+                            # interval-counter safety net guarantees a checkpoint
+                            # match within SquashCheckpointInterval (<= ROBSize)
+                            # instructions of any squash point.  The trap squash
+                            # above invalidates ALL checkpoint metadata, so the
+                            # re-execution window (trap handler + resume) has NO
+                            # covering checkpoint until the next interval save,
+                            # which would otherwise fire SquashCheckpointInterval
+                            # instructions later.  A squash inside that window
+                            # (observed: trap at seq 327, first post-trap save at
+                            # seq 412, squash at seq 410) CAM-misses -> no
+                            # rename-map restore -> stale mapping -> wrong-path
+                            # livelock (TIMEOUT).  Fix in two parts: (1) arm the
+                            # interval counter to its threshold so the NEXT renamed
+                            # instruction triggers an immediate checkpoint save,
+                            # re-establishing coverage right after the trap instead
+                            # of 16 instructions late; (2) force a checkpoint save
+                            # on the first post-trap instruction (see below).
+                            s._next_interval_counter[tid] = (
+                                s._cfg_squash_checkpoint_interval
+                            )
                             # Call arch_map_restore on RenameMap.
                             # Guarded so standalone Rename tests
                             # (unconnected CallerIfcCL) do not crash.
@@ -1087,6 +1118,14 @@ class RenameCL(Component):
                                 arch_req = s._pre_arch_restore_req
                                 arch_req.rmap_arch_restore_tid = tid
                                 s.call_rename_map_arch_restore(arch_req)
+                            # ADR 0005 fix (part 2): force a checkpoint save on the
+                            # FIRST instruction renamed after the trap so coverage
+                            # is re-established immediately rather than ~16
+                            # instructions late.  Deferred to the next up_rename
+                            # cycle (not this one) because `_pending_ckpt_meta_inval_all`
+                            # is applied in the same @update_ff pass and would
+                            # otherwise wipe a same-cycle save.
+                            s._pending_ckpt_forced[tid] = True
                             # ADR 0005: Notify ROB to update its
                             # ckpt_seqnum/ckpt_slot_index metadata
                             # (spec §1.5).  Use squash_sq as the restored
@@ -1519,6 +1558,7 @@ class RenameCL(Component):
                         or is_indirect_branch
                         or interval_reached
                         or is_serialization
+                        or s._state_ckpt_forced[tid]
                     )
                     if needs_ckpt and ckpt_trigger_offset < 0:
                         if s._state_ckpt_save_pending[tid]:
@@ -1543,6 +1583,11 @@ class RenameCL(Component):
                         # the checkpoint will have the updated mapping.
                         ckpt_trigger_offset = offset
                         ckpt_trigger_seqnum = inst.dr_inst_seqnum
+                        # ADR 0005 fix: consume the forced-checkpoint flag now
+                        # that a save trigger has been selected (this fires
+                        # exactly once after a trap squash).
+                        if s._state_ckpt_forced[tid]:
+                            s._next_ckpt_forced_clear[tid] = True
                         # Fall through: collect the trigger instruction
                         # for rename in the same cycle as checkpoint_save.
 
@@ -2023,6 +2068,10 @@ class RenameCL(Component):
                 s._state_ckpt_seqnum = [0] * s._cfg_max_threads
                 s._state_restore_pending = [False] * s._cfg_max_threads
                 s._state_ckpt_save_pending = [False] * s._cfg_max_threads
+                # ADR 0005 fix: latched from _pending_ckpt_forced; when True the
+                # next renamed instruction forces a checkpoint save
+                # (trap-squash recovery).
+                s._state_ckpt_forced = [False] * s._cfg_max_threads
                 s._state_interval_counter = [0] * s._cfg_max_threads
                 s._state_replay_walk_done = [False] * s._cfg_max_threads
                 s._state_free_walk_done = [False] * s._cfg_max_threads
@@ -2148,6 +2197,18 @@ class RenameCL(Component):
                     s._state_interval_counter[tid] = s._next_interval_counter[
                         tid
                     ]
+                    # ADR 0005 fix: latch the trap-squash forced-checkpoint flag
+                    # (set in up_backward_ctrl) into _state so up_rename can
+                    # trigger a save on the first post-trap instruction; then
+                    # clear it once up_rename has selected the trigger.
+                    if s._pending_ckpt_forced[tid]:
+                        s._state_ckpt_forced[tid] = True
+                        s._pending_ckpt_forced[tid] = False
+                    if (
+                        s._next_ckpt_forced_clear[tid]
+                        and not s._pending_ckpt_forced[tid]
+                    ):
+                        s._state_ckpt_forced[tid] = False
                     s._state_replay_walk_done[tid] = s._next_replay_walk_done[
                         tid
                     ]

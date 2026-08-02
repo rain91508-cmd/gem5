@@ -901,6 +901,15 @@ def _apply_squash_to_sres(sre_list, seqnum):
             active_ids.append(i)
     if not active_ids:
         return
+    # Insertion sort by "oldest" (stable, small N == cfg_num_sres).
+    for a in range(1, len(active_ids)):
+        key_id = active_ids[a]
+        key_oldest = sre_list[key_id]["oldest"]
+        b = a - 1
+        while b >= 0 and sre_list[active_ids[b]]["oldest"] > key_oldest:
+            active_ids[b + 1] = active_ids[b]
+            b -= 1
+        active_ids[b + 1] = key_id
 
     # Find containing SRE-k
     k_pos = -1
