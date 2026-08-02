@@ -574,12 +574,12 @@ class FUPoolCL(Component):
                     else:
                         extracted = None
 
-                    # DEBUG: trace ALL branch-category instructions
+                    # DEBUG: trace ALL instructions in the addi loop body range
                     import os as _os
 
-                    if _os.environ.get("BGE_DEBUG") and category == "BRANCH":
+                    _pc_val = getattr(req.inst, "pc", 0)
+                    if _os.environ.get("BGE_DEBUG"):
                         _npc_val = getattr(req.inst, "npc", "MISSING")
-                        _pc_val = getattr(req.inst, "pc", 0)
                         _pt = getattr(req.inst, "pred_target", 0)
                         _bt = extracted.branch_taken if extracted else None
                         _at = extracted.actual_target if extracted else None
@@ -590,9 +590,15 @@ class FUPoolCL(Component):
                         )
                         _s0 = _od[0] if len(_od) > 0 else 0
                         _s1 = _od[1] if len(_od) > 1 else 0
+                        _rd = (
+                            extracted.dest_vals[0]
+                            if (extracted and len(extracted.dest_vals) > 0)
+                            else None
+                        )
                         print(
-                            f"[BR_DBG] seq={req.seqnum} pc=0x{_pc_val:x} "
-                            f"npc_attr={_npc_val} "
+                            f"[EXE_DBG] seq={req.seqnum} pc=0x{_pc_val:x} "
+                            f"cls={type(req.inst).__name__} "
+                            f"rd={_rd} "
                             f"bt={_bt} at=0x{_at if _at else 0:x} "
                             f"pred=0x{_pt:x} "
                             f"squash={req.squashed} "
@@ -806,6 +812,7 @@ class FUPoolCL(Component):
             elif category == "JUMP_JALR":
                 return JumpJalrOperands(
                     src_val_0=od[0] if len(od) > 0 else 0,
+                    npc_val=getattr(inst, "npc", 0),
                     imm=getattr(inst, "imm", 0),
                 )
             elif category == "JUMP_CJ":

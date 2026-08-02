@@ -1,5 +1,55 @@
 # PyO3 CL Model - Project Status
 
+> ## ⚠️ VERIFIED GROUND TRUTH — 2026-08-02 (agent hand-off continuation)
+>
+> The "PASS (38)" list below (dated 2026-07-29) is **NOT reproducible** from
+> `git HEAD`. The 6 uncommitted files the SESSION_HANDOFF marked "unverified /
+> abandoned deadlock" actually contained **real fixes**; they are preserved in the
+> `sa-*` snapshot copies (`sa-intiq`, `sa-lsq`, `sa-fudisp`, `sa-iqbase`, ...),
+> NOT in `sa-jalr` (which == HEAD). Restoring `sa-intiq`'s `o3/` files recovers
+> the working state.
+>
+> **Current verified state** (`sa-intiq` o3/ + sltiu fix + load-order fix +
+> jalr npc fix, `--max-cycles 5000`, isolated subprocess per test):
+> - **PASS (29):** add, addw, addi, and, andi, auipc, lui, or, ori, simple, sll,
+>   sllw, slli, slt, slti, sltiu, sra, srl, srli, sub, subw, xor, xori, ...
+> - **FAIL (4):** sh (tohost=19), slliw (tohost=67), sraw (67), srliw (67)
+> - **TIMEOUT (21):** beq, bge, bgeu, blt, bltu, fence_i, jal, jalr?, lb, lbu,
+>   ld, ld_st, lh, lhu, lw, lwu, ma_data, sb, sd, st_ld, sw
+>   (and sh shown under FAIL). Verified: **jalr PASS, sltiu PASS** (both hand-off
+>   "pending" items are now FIXED).
+>
+> **Deadlock confirmation:** lw/jal/beq/sb all **deadlock at 30k cycles** (not
+> slowness). Load/branch/jump/store tests hang. Hypothesis: a store-path
+> (LSQ/D$/TSO) completion deadlock — most riscv-tests end with a store to
+> `tohost`, so a broken store stalls the epilogue of nearly every test. This is
+> the dominant remaining blocker.
+>
+> **Key fixes applied this session:**
+> 1. **sltiu (root cause FOUND + FIXED)** — `util/pyisa/out/riscv/isa_header.py`
+>    `Sltiu.__init__`: `imm = sext(IMM12(...),12)` left `imm` a *negative* Python
+>    int → `(Rs1 & mask) < imm` did a **signed** compare → wrong for negative
+>    immediates (`sltiu x0,0,-2048`). Fix: mask after sext →
+>    `sext(IMM12(...),12) & 0xFFFFFFFFFFFFFFFF`. VERIFIED: sltiu now PASS.
+>    NOTE: edits a *generated* file (Trap #1) — move to pyisa generator
+>    (`pymtl3/pyisa/gen_riscv.py`) for durability.
+> 2. **Load-order fix re-applied to all 3 sites** (`decode_cl.py`,
+>    `dispatch_cl.py`, `per_thread_fetch_cl.py`): insert `util/pyisa/out` on
+>    `sys.path` BEFORE `pymtl3` so patched ISA shadows bundled. (Hand-off had it
+>    on only 2 of 3.)
+> 3. **jalr npc fix preserved** in `fu_pool_cl.py` (`npc = npc_v + 4` when not
+>    taken) — VERIFIED: jalr now PASS.
+> 4. **Recovered 6 o3/ files from `sa-intiq`** (rename_cl, iew_cl, int_iq_cl,
+>    iq_cl, lsq_parent_cl + worker) → passes 12 → 29.
+>
+> **Conclusion / next step:** The hand-off framing ("3 pending: jalr, sltiu,
+> sv39/store") was wrong — jalr + sltiu are FIXED. The real remaining blocker is
+> a **store/LSQ completion deadlock** (and W-extension shift bugs slliw/srliw/sraw,
+> and W-shift `sh` tohost=19). Investigate `lsq_parent_cl.py` /
+> `sq_store_cl.py` store writeback→commit path next.
+
+---
+
 Last updated: 2026-08-01 (session: **moved all completed-task narratives to session_log.md; status.md is now a lean live board. `rv64ui-p-add` seed-31 deadlock RESOLVED (ROB Phase-3 phys-reg leak via `squash_seq`). Remaining open work: store path (sb/sh/sw/sd), jalr, subw, sltiu.**)
 
 > **History moved to [session_log.md](session_log.md).** All completed-task

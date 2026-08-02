@@ -271,8 +271,8 @@ class RenameCL(Component):
         # PyMTL3's __setattr_for_elaborate__ skips attributes whose
         # names start with '_', so child components would never be
         # registered or elaborated.
-        # cl_check: allow=R30
-        s.rename_map = RenameMapCL(  # cl_check: allow=R30
+        # cl_check: allow R30
+        s.rename_map = RenameMapCL(  # cl_check: allow R30
             cfg_num_phys_regs_per_class=s._cfg_num_phys_regs_per_class,
             cfg_num_arch_regs_per_class=s._cfg_num_arch_regs_per_class,
             cfg_max_threads=cfg_max_threads,

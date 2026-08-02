@@ -30,15 +30,18 @@ from enum import IntEnum
 # Path setup: pymtl3 and pyisa
 # ---------------------------------------------------------------------------
 
-_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
-if _pymtl3_dir not in sys.path:
-    sys.path.insert(0, _pymtl3_dir)
-
+# NOTE: Load pyisa BEFORE pymtl3 so the patched pyisa pyisa_dir shadows the
+# bundled one. Putting pymtl3 first (as dispatch/per_thread_fetch used to) caused
+# the wrong ISA to load and silently broke sltiu sign-extension.
 _pyisa_dir = os.path.join(
     os.path.dirname(__file__), "..", "..", "util", "pyisa", "out"
 )
 if _pyisa_dir not in sys.path:
     sys.path.insert(0, _pyisa_dir)
+
+_pymtl3_dir = os.path.join(os.path.dirname(__file__), "..")
+if _pymtl3_dir not in sys.path:
+    sys.path.insert(0, _pymtl3_dir)
 
 from pyisa.riscv.runtime import BranchFlags
 from pymtl3 import *

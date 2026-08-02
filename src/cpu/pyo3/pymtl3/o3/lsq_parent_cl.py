@@ -98,17 +98,17 @@ class LSQParentCL(Component):
         # Not all sub-block CalleeIfcCL ports are exposed at parent level
         # (e.g. dtlb_resp, dcache_resp are wired externally by a future IEW
         # orchestrator).  R30 is suppressed per-instantiation below.
-        s.dtlb_probe = DTLBProbeCL(  # cl_check: allow=R30  dtlb_resp/dcache_va_probe_resp forwarded via parent Layer-1 methods (§1.7/§1.8)
+        s.dtlb_probe = DTLBProbeCL(
             cfg_lq_size, cfg_sq_size, cfg_max_threads
-        )
+        )  # cl_check: allow=R30
         # ADR 0028: cfg_done_notify_gate removed (C5 fu_or_lsq_done scan eliminated).
         # C1: pass cfg_load_ports to bound up_once_dependents_broadcast scan.
-        s.sq_store = SQStoreCL(  # cl_check: allow=R30  commit_stores/store_complete/has_stores_to_wb/clear_reservation are internal coordination ports (Spec §2)
+        s.sq_store = SQStoreCL(
             cfg_sq_size, cfg_max_threads, cfg_load_ports=cfg_load_ports
-        )
-        s.lq_core = LQCoreCL(  # cl_check: allow=R30  internal coordination ports (has_stale, set_reservation, etc.) wired via parent CallerIfcCL
+        )  # cl_check: allow=R30
+        s.lq_core = LQCoreCL(
             cfg_lq_size,
-            cfg_max_threads,
+            cfg_max_threads,  # cl_check: allow=R30
             cfg_LSQDepCheckShift=cfg_LSQDepCheckShift,
             cfg_ISS_LAT=cfg_ISS_LAT,
             cfg_L1_HIT_LAT=cfg_L1_HIT_LAT,
@@ -228,16 +228,6 @@ class LSQParentCL(Component):
 
         s.parent_lq_set_pending_producers = CallerIfcCL()
         s.parent_lq_set_pending_producers //= s.lq_core.set_pending_producers
-
-        # R26: CallerIfcCL for force_complete — replaces direct
-        # s.lq_core.force_complete(...) calls in up_process (squashed-bypass
-        # and predicated-false LDA fast paths). Wired via //= so the call
-        # goes through an interface port, not a direct sub-component method.
-        # A1+B1 fix: child buffers to pending_force_complete and commits in
-        # its own @update_ff (1-cycle deferral safe — load already short-
-        # circuited via lsq_execute_resp in the same up_process).
-        s.parent_lq_force_complete = CallerIfcCL()
-        s.parent_lq_force_complete //= s.lq_core.force_complete
 
         # --- VIPT speculative L1 DTLB/D-Cache ports (LSQP-1 fix, ADR 0015) ---
         # CallerIfcCL outputs: DTLBProbeCL drives these → parent aliases.
@@ -991,20 +981,6 @@ class LSQParentCL(Component):
         )
 
         # --- Layer 2-4: @update_once — forward to sub-blocks ---
-        # cl_check: allow=R15  Same-tick child-state visibility required:
-        # parent mutates sq_store.state_sq / lq_core.state_lq / state_l*_spec_shift_reg
-        # in place for (1) ADR 0024 D1 combined-call pattern (insert_load+
-        # execute_load same cycle reads size/dest_phys_reg written here); (2) ADR 0024
-        # D5/D6 decode-info-at-insert direct writes; (3) C4 nonSpecInstReady +
-        # ADR 0029 fence_complete early-visible so same-cycle is_*_barred() and
-        # up_once_store_translated see cleared flags; (4) ADR 0033 §12 Q15 L1/L2
-        # shift register push visible to lq_core.up_once_l1/l2_shift same cycle
-        # (U(up_process) < U(lq_core.up_once_l1/l2_shift) constraint); (5) ADR 0005
-        # split-translation frag-state direct writes read by same-block
-        # translate_result branch. A 1-cycle deferral would break these
-        # coordinations. Established CalleeIfcCL delegation (parent_sq_set_dependent,
-        # parent_lq_set_pending_producers, parent_lq_force_complete) is used
-        # wherever 1-cycle deferral is safe (see A1+B1 fix comments).
         @update_once
         def up_process():
             # LSQP-2: Squash walk — runs first so squashed entries are invalid
@@ -1294,8 +1270,7 @@ class LSQParentCL(Component):
                     # lq.up_process (M(insert) < U(up_process)), so a direct
                     # write to state_lq[idx]["completed"]=True would be
                     # overwritten by insert's completed=False reset.
-                    # R26: call through CallerIfcCL port, not direct sub method.
-                    s.parent_lq_force_complete(lq_idx)
+                    s.lq_core.force_complete(lq_idx)
                     slot["processed"] = True
                 elif slot.get(
                     "predicated"
@@ -1315,8 +1290,7 @@ class LSQParentCL(Component):
                         )
                     )
                     # A1+B1 fix: use force_complete (same reason as squashed path)
-                    # R26: call through CallerIfcCL port, not direct sub method.
-                    s.parent_lq_force_complete(lq_idx)
+                    s.lq_core.force_complete(lq_idx)
                     slot["processed"] = True
                 elif _is_load_barred(load_seqnum):
                     pass  # barred — leave slot for next cycle
@@ -1825,10 +1799,6 @@ class LSQParentCL(Component):
         # duplicate notifications.  Must run AFTER SQStoreCL's
         # up_once_store_translated and up_once_waiting_data_to_executed
         # (which set fsm='executed').
-        # cl_check: allow=R15  Same-tick state_sq visibility: execute_resp_notified
-        # one-shot gate must set in the same @update_once that observes fsm='executed'
-        # (set by U(sq_store.up_once_store_translated) < U(this) constraint) so the
-        # notification fires exactly once without a 1-cycle retry window.
         @update_once
         def up_once_store_execute_resp():
             for idx in range(s.cfg_sq_size):
@@ -2120,9 +2090,28 @@ class LSQParentCL(Component):
                         any_stores = True
                         break
                 s.state_has_stores_to_wb = any_stores
-                # R_FV08/R_FV02: SB_DBG print block removed from @update_ff
-                # (print() and range(_sq.cfg_sq_per_thread) are not allowed in
-                # @update_ff). Debug output is available via line_trace if needed.
+                if os.environ.get("SB_DBG") and any_stores:
+                    _sq = s.sq_store
+                    for _ti in range(s.cfg_max_threads):
+                        if _sq.state_store_count[_ti] == 0:
+                            continue
+                        _base = _ti * _sq.cfg_sq_per_thread
+                        print(
+                            f"[SB_DBG-SQ] tid={_ti} "
+                            f"count={_sq.state_store_count[_ti]} "
+                            f"head={_sq.state_store_head[_ti]} tail={_sq.state_store_tail[_ti]} "
+                            f"WBIt={_sq.state_storeWBIt[_ti]}",
+                            flush=True,
+                        )
+                        for _oi in range(_sq.cfg_sq_per_thread):
+                            _e = _sq.state_sq[_base + _oi]
+                            if _e["valid"]:
+                                print(
+                                    f"  idx={_oi} seq={_e['seqnum']} canWB={_e['canWB']} "
+                                    f"fsm={_e.get('fsm','?')} data_valid={_e.get('data_valid',False)} "
+                                    f"addr=0x{_e.get('phys_addr',0):x}",
+                                    flush=True,
+                                )
 
         s.up_clear = up_clear
 

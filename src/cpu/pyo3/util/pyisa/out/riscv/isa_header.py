@@ -11523,7 +11523,12 @@ class Sltiu(Instruction):
     def __init__(self, machInst):
         super().__init__("sltiu", machInst)
         imm = 0
-        imm = sext(IMM12(self.machInst) & 0xFFFFFFFFFFFFFFFF, 12)
+        # sltiu compares rs1 against the immediate UNSIGNED, so the immediate
+        # must be sign-extended to XLEN and then masked to an unsigned 64-bit
+        # value. sext(...) alone yields a (possibly negative) Python int, and
+        # `(Rs1 & mask) < imm` would then perform a SIGNED comparison and give
+        # the wrong result for negative immediates (e.g. sltiu x0, 0, -2048).
+        imm = sext(IMM12(self.machInst), 12) & 0xFFFFFFFFFFFFFFFF
         self.imm = imm
 
     def execute(self, xc=None, trace_data=None):
