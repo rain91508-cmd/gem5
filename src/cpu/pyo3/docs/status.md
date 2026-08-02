@@ -10,12 +10,11 @@
 
 ---
 
-Last updated: 2026-08-02 (session: **Round-1 debug sweep closed. Three false
-claims corrected by re-measurement (sw 12/12->7TO+5FAIL baseline; DEFECT A
-mem_iq_cl.py:146 inversion; DEFECT B unobtainable evidence -> retracted). DEFECT A
-pre-existing, prime suspect mem_iq_cl.py paired_idx wakeup. DEFECT B ticket filed
-(§8 of sw-trap-semantics-residual.md). sw rename fix HELD/unmerged. iq_cl sort +
-sraw clean-merge-ready.**)
+Last updated: 2026-08-02 (session: **Round-1 fixes merged to canonical
+(commit 6934148e8f). Post-merge integration run verified on canonical: load/
+arith/jump PASS, subw+sltiu now PASS, sraw 12/12 PASS, sw all-hang-removed
+(12/12 FAIL@807 vs 7/12 TIMEOUT canonical), sb/fence_i TIMEOUT (store path),
+sh/sd still open (DEFECT A/B).**)
 
 ## Current Focus
 
@@ -52,6 +51,18 @@ Use `run_all_rv64ui_p.sh` (spawns a subprocess per test).
   `pymtl3/o3/rename_cl.py` 2026-08-02** (from `sa-sw-pymtl3`/`sa-comb-pymtl3`).
   Still PARTIAL for sw (6/12), so not a standalone sw fix; tracked in
   `docs/reviews/sw-trap-semantics-residual.md`.
+
+**POST-MERGE integration run (canonical, PYMTL3_SEED=0, max-cycles=20000,
+2026-08-02)** — verified after merging iq_cl/rename_cl/lq_core_cl fixes:
+- PASS: add, jal, jalr, lb, lh, ld, lw, subw, sltiu, sraw, (and full load/arith set)
+- FAIL: sh exit=17@829 (DEFECT A, open); sd exit=21@1405 (DEFECT B, open);
+  sw 12/12 FAIL @807 (all hangs removed vs 7/12 TIMEOUT canonical baseline);
+  slliw exit=13, srliw exit=7 (W-shift bugs, known)
+- TIMEOUT: sb @20000, fence_i @20000 (store-path dependent, DEFECT A/B family)
+- NOTE: subw + sltiu now PASS (were FAIL in the 2026-07-29 snapshot); sw shows
+  the round-1 "patched" signature (exit=15@807 / FAIL, was exit=7@565 FAIL or
+  TIMEOUT on canonical) confirming the rename fix is live. slliw/srliw are
+  known sub-word W-extension shift bugs outside round-1 scope.
 
 **rv64ui-p-sraw:** 12/12 PASS (ADR 0005 clean).
 
