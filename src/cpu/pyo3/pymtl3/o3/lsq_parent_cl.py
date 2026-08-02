@@ -2090,28 +2090,6 @@ class LSQParentCL(Component):
                         any_stores = True
                         break
                 s.state_has_stores_to_wb = any_stores
-                if os.environ.get("SB_DBG") and any_stores:
-                    _sq = s.sq_store
-                    for _ti in range(s.cfg_max_threads):
-                        if _sq.state_store_count[_ti] == 0:
-                            continue
-                        _base = _ti * _sq.cfg_sq_per_thread
-                        print(
-                            f"[SB_DBG-SQ] tid={_ti} "
-                            f"count={_sq.state_store_count[_ti]} "
-                            f"head={_sq.state_store_head[_ti]} tail={_sq.state_store_tail[_ti]} "
-                            f"WBIt={_sq.state_storeWBIt[_ti]}",
-                            flush=True,
-                        )
-                        for _oi in range(_sq.cfg_sq_per_thread):
-                            _e = _sq.state_sq[_base + _oi]
-                            if _e["valid"]:
-                                print(
-                                    f"  idx={_oi} seq={_e['seqnum']} canWB={_e['canWB']} "
-                                    f"fsm={_e.get('fsm','?')} data_valid={_e.get('data_valid',False)} "
-                                    f"addr=0x{_e.get('phys_addr',0):x}",
-                                    flush=True,
-                                )
 
         s.up_clear = up_clear
 

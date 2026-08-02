@@ -271,8 +271,8 @@ class RenameCL(Component):
         # PyMTL3's __setattr_for_elaborate__ skips attributes whose
         # names start with '_', so child components would never be
         # registered or elaborated.
-        # cl_check: allow R30
-        s.rename_map = RenameMapCL(  # cl_check: allow R30
+        # cl_check: allow=R30
+        s.rename_map = RenameMapCL(  # cl_check: allow=R30
             cfg_num_phys_regs_per_class=s._cfg_num_phys_regs_per_class,
             cfg_num_arch_regs_per_class=s._cfg_num_arch_regs_per_class,
             cfg_max_threads=cfg_max_threads,
@@ -2072,6 +2072,12 @@ class RenameCL(Component):
                 # next renamed instruction forces a checkpoint save
                 # (trap-squash recovery).
                 s._state_ckpt_forced = [False] * s._cfg_max_threads
+                # ADR 0005 fix (R17): reset the pending/next forced-checkpoint
+                # flags alongside _state_ckpt_forced. _pending_ckpt_forced is
+                # set in up_backward_ctrl, latched to _state here, then cleared;
+                # _next_ckpt_forced_clear is consumed as the one-shot clear.
+                s._pending_ckpt_forced = [False] * s._cfg_max_threads
+                s._next_ckpt_forced_clear = [False] * s._cfg_max_threads
                 s._state_interval_counter = [0] * s._cfg_max_threads
                 s._state_replay_walk_done = [False] * s._cfg_max_threads
                 s._state_free_walk_done = [False] * s._cfg_max_threads

@@ -1388,12 +1388,18 @@ class LQCoreCL(Component):
                     # test), so no younger load can fall out of view. The
                     # previous head+offset walk with a fixed
                     # cfg_lq_size//cfg_max_threads bound was replaced by an
-                    # explicit ring walk keyed on the live head/tail.
+                    # explicit ring walk keyed on the live head/tail.  R_FV01:
+                    # a `while` loop is not allowed, so use a compile-time
+                    # bounded `for` over cfg_lq_size (the head/tail ring from
+                    # head to tail always fits in at most LQSize steps) and
+                    # `break` on tail.  R_FV02: cfg_lq_size is a cfg_ variable.
                     base = vtid * s.cfg_lq_per_thread
                     local_head = s.state_lq_head[vtid]
                     local_tail = s.state_lq_tail[vtid]
                     local_idx = local_head
-                    while local_idx != local_tail:
+                    for _ring_step in range(s.cfg_lq_size):
+                        if local_idx == local_tail:
+                            break
                         idx = base + local_idx
                         entry = s.next_lq_B[idx]
                         if entry["valid"] and entry["eff_addr_valid"]:
