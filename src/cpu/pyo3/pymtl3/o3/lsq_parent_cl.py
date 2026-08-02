@@ -229,6 +229,17 @@ class LSQParentCL(Component):
         s.parent_lq_set_pending_producers = CallerIfcCL()
         s.parent_lq_set_pending_producers //= s.lq_core.set_pending_producers
 
+        # R26: CallerIfcCL for force_complete — routes through an interface
+        # port instead of a direct s.lq_core.force_complete(...) sub-component
+        # call (5-layer pattern). Used in the squashed-bypass and predicated-
+        # false LDA fast paths in up_process. Wired via //= so the call goes
+        # through the interface, not a direct child method. The child buffers
+        # to pending_force_complete and commits in its own @update_ff
+        # (1-cycle deferral safe — load already short-circuited via
+        # lsq_execute_resp in the same up_process).
+        s.parent_lq_force_complete = CallerIfcCL()
+        s.parent_lq_force_complete //= s.lq_core.force_complete
+
         # --- VIPT speculative L1 DTLB/D-Cache ports (LSQP-1 fix, ADR 0015) ---
         # CallerIfcCL outputs: DTLBProbeCL drives these → parent aliases.
         s.dtlb_req = (
@@ -1265,12 +1276,12 @@ class LSQParentCL(Component):
                     # squashed load does not occupy IQ capacity.  LSQ owns
                     # this fire (FUPool skips LDA in its Q12 fast path).
                     s.fu_real_complete(slot["cluster_id"], slot["iq_local_id"])
-                    # A1+B1 fix: use force_complete CalleeIfcCL instead of
-                    # direct state write. parent.up_process runs BEFORE
-                    # lq.up_process (M(insert) < U(up_process)), so a direct
-                    # write to state_lq[idx]["completed"]=True would be
+                    # A1+B1 fix: use force_complete via the CallerIfcCL port
+                    # instead of direct state write. parent.up_process runs
+                    # BEFORE lq.up_process (M(insert) < U(up_process)), so a
+                    # direct write to state_lq[idx]["completed"]=True would be
                     # overwritten by insert's completed=False reset.
-                    s.lq_core.force_complete(lq_idx)
+                    s.parent_lq_force_complete(lq_idx)
                     slot["processed"] = True
                 elif slot.get(
                     "predicated"
@@ -1290,7 +1301,7 @@ class LSQParentCL(Component):
                         )
                     )
                     # A1+B1 fix: use force_complete (same reason as squashed path)
-                    s.lq_core.force_complete(lq_idx)
+                    s.parent_lq_force_complete(lq_idx)
                     slot["processed"] = True
                 elif _is_load_barred(load_seqnum):
                     pass  # barred — leave slot for next cycle
