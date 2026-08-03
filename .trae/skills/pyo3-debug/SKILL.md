@@ -153,6 +153,8 @@ Before debugging or modifying anything, read
 [IMPORTANT.md](IMPORTANT.md). It contains the spec-first iron rule, ADR
 supersession rules, the STOP-on-spec-gap policy, and the reference links.
 Both main agents and sub-agents must read it at the start of every task.
+ADR/CONTEXT files live under `src/cpu/pyo3/docs/superpowers/<area>/adr/`
+(the old `docs/changes/` folder was renamed to `docs/superpowers/`).
 
 ## Known Project Traps
 

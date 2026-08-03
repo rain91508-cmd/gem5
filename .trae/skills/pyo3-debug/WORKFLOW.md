@@ -53,7 +53,7 @@ you find the root cause immediately.
 **Setup:** Spike is already built as a submodule at
 `src/cpu/pyo3/riscv-isa-sim/` with install at
 `src/cpu/pyo3/spike-install/bin/spike`. Full build instructions are in
-`src/cpu/pyo3/docs/changes/o3_testbench/spike-trace-generation.md`.
+`src/cpu/pyo3/docs/superpowers/o3_testbench/spike-trace-generation.md`.
 `dtc` must be on PATH (built at `src/cpu/pyo3/spike-deps/dtc-src/dtc`).
 
 **Windows environment note:** On Windows, Spike and the toolchain

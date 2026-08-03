@@ -26,7 +26,7 @@ Before proposing ANY fix to a pyo3 block, read in this order:
 1. **CL Block Spec** for the block you're touching
    (`src/cpu/pyo3/docs/block_spec_cl/<Block>_Block_Spec.md`)
 2. **Grilling ADRs and CONTEXT.md** for that block's review session
-   (`src/cpu/pyo3/docs/changes/<area>/adr/*.md` + `CONTEXT.md`).
+   (`src/cpu/pyo3/docs/superpowers/<area>/adr/*.md` + `CONTEXT.md`).
    **ADRs can be superseded or overturned** — always check the `## Status:`
    line at the top of each ADR before trusting it. Read ALL ADRs on a
    given topic (not just the first), prefer the highest-numbered, and
@@ -95,21 +95,21 @@ Instead:
 
 | Block | Spec | ADR/CONTEXT dir |
 |-------|------|-----------------|
-| Fetch, BAC, FTQ, Decode, Frontend | `block_spec_cl/` | `changes/o3_core/` |
-| Rename, Commit, ROB, RenameMap | `block_spec_cl/` | `changes/o3_control/` |
-| Dispatch, IQ, FUPool, LSQ, WriteBack, Scoreboard, PhysRegFile | `block_spec_cl/` | `changes/o3_execute/` |
-| O3CoreCL composition | `top_spec/` | `changes/o3_core/CONTEXT.md` |
-| Testbench | — | `changes/o3_testbench/` |
-| pyisa compute() adaptation | — | `changes/pyisa_Execute_Adaptation/` |
+| Fetch, BAC, FTQ, Decode, Frontend | `block_spec_cl/` | `superpowers/o3_core/` |
+| Rename, Commit, ROB, RenameMap | `block_spec_cl/` | `superpowers/o3_control/` |
+| Dispatch, IQ, FUPool, LSQ, WriteBack, Scoreboard, PhysRegFile | `block_spec_cl/` | `superpowers/o3_execute/` |
+| O3CoreCL composition | `top_spec/` | `superpowers/o3_core/CONTEXT.md` |
+| Testbench | — | `superpowers/o3_testbench/` |
+| pyisa compute() adaptation | — | `superpowers/pyisa_Execute_Adaptation/` |
 
 ## References
 
 - CL Block Specs: `src/cpu/pyo3/docs/block_spec_cl/`
-- ADRs: `src/cpu/pyo3/docs/changes/<area>/adr/`
-- CONTEXT glossaries: `src/cpu/pyo3/docs/changes/<area>/CONTEXT.md`
+- ADRs: `src/cpu/pyo3/docs/superpowers/<area>/adr/`
+- CONTEXT glossaries: `src/cpu/pyo3/docs/superpowers/<area>/CONTEXT.md`
 - Review reports: `src/cpu/pyo3/docs/reviews/`
 - Project status: `src/cpu/pyo3/docs/status.md` (update after every session)
-- Spike trace generation: `src/cpu/pyo3/docs/changes/o3_testbench/spike-trace-generation.md`
+- Spike trace generation: `src/cpu/pyo3/docs/superpowers/o3_testbench/spike-trace-generation.md`
 - Gold traces: `src/cpu/pyo3/spike-traces/<test-name>.trace`
 - Spike install: `src/cpu/pyo3/spike-install/bin/spike`
 - Project memory: `c:\Users\chenpeng\.trae-cn\memory\projects\-z-home-cp-gem5\project_memory.md`
