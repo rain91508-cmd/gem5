@@ -189,48 +189,18 @@ Investigate linkage (1182/1185), reset-to-(-1) on squash/realloc (351), and
 propagation firing (1243/1342/1428). NOT in fenced sq_store_cl.py /
 lsq_parent_cl.py.
 
-### HIGH - DEFECT C (rv64ui-p-jal / rv64ui-p-beq), zombie IQ entries + branch serialization deadlock
+### HIGH - DEFECT C (rv64ui-p-jal TIMEOUT), FENCE.i redirect loop
 
-Schedule-sensitive TIMEOUT (`PYMTL3_SCHED_PERM_SEED` 3, 6, 7, 9 for jal; 1,2,4-9
-for beq). Root cause identified 2026-08-03 (two layers):
+**rv64ui-p-beq: RESOLVED** (10/10 seeds PASS). Root cause was zombie IQ entries
++ branch serialization deadlock. Fix: squashed entry bypass + zombie flush
+(stall_cycles > 200 threshold). See commit 389dae2fef + this commit.
 
-**Layer 1 - Zombie IQ entries**: Entries that have already completed and
-committed remain in the IQ with `valid=True, issued=False, sq=False,
-all_srcs_ready=False`. The instruction's `fu_complete` was fired (WriteBack
-processed it, commit retired it), but `fu_real_complete` was NOT fired for
-the IQ entry (or was fired with wrong `iq_local_id`). The entry is never
-deallocated, consuming an IQ slot forever. Confirmed: seq=41 (csrr+bnez in
-reset vector) shows as committed in the commit log but still appears as a
-stuck entry in the IQ.
-
-**Layer 2 - Branch serialization deadlock**: The Branch IQ
-(`cfg_serialize_branches=True`) blocks ALL younger CondBranches when there's
-an older valid CondBranch in the IQ (regardless of readiness). Zombie
-CondBranches (not ready, not issued, not squashed) block all younger
-CondBranches. The 8-entry Branch IQ fills up, causing a permanent deadlock.
-
-**Partial fix applied (squashed entry bypass)**: Changed the IQ issue logic
-to bypass `all_srcs_ready` for squashed entries (`if not entry_sq and not
-entry["all_srcs_ready"]: continue`). Squashed entries are issued as NOPs
-without needing source values - the `producer_seqnums` filtering (cleared on
-dealloc) handles stale wakeups for recycled slots. This fix is correct but
-insufficient: zombie entries are NOT squashed (they're on the correct path),
-so the bypass doesn't help them.
-
-**Remaining fix needed**: Investigate why `fu_real_complete` is not fired
-for some entries. The FUPool's `up_fire_completions` should fire both
-`fu_complete` and `fu_real_complete` for each completion. The issue may be
-in the completion buffer's `iq_local_id` tracking - if the ID is lost or
-incorrect, the IQ can't find the entry to deallocate. Focus on
-`fu_pool_cl.py:up_fire_completions` (line 1251+) and the fast-path
-completion buffering in `pending_fast_path_completes`.
-
-**SRE counter trace**: 18 increments but 19 decrements for SRE-1 (one extra
-decrement) - the counter reaches 0 prematurely, allowing the SRE to be
-recycled while zombie entries are still in the IQ. The extra decrement comes
-from a zombie entry being deallocated via a different path (e.g., slot
-re-use after fu_real_complete for a different instruction at the same
-`iq_local_id`).
+**rv64ui-p-jal: still TIMEOUT** on seeds 3, 6, 7, 9 (4/10 fail). The jal test
+has a FENCE.i instruction at 0x800001e4 that causes a different stall pattern
+(redirect/commit loop at BEQ 0x800001e8). The zombie flush fix doesn't help
+because the jal stall is not caused by zombie entries but by a FENCE.i
+flush/refetch PC race with BEQ redirect. Next step: trace FENCE.i refetch PC
++ BEQ redirect target in frontend (fetch/BAC/FTQ).
 
 Doc: `docs/reviews/jal-sched-bisect-finding.md` (jal bisection).
 

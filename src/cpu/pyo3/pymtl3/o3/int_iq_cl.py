@@ -112,6 +112,8 @@ class IntIQCL(Component):
                 "all_srcs_ready": False,
                 "is_non_spec": False,  # Non-speculative: wait for commit head
                 "seqnum": 0,  # For scheduleNonSpec CAM lookup
+                "stall_cycles": 0,  # Zombie detection: cycles stuck not-ready not-issued
+                "sq": False,  # Sticky squash flag (zombie flush or SRE detection)
                 # ADR 0033 fields (§3, §4, §9, §12)
                 "consumer_mask": 0,  # 64-bit bit-vector: bit k = consumer global ID k depends on this
                 "pending_src_count": 0,  # Counter: distinct producers this entry depends on
@@ -760,8 +762,8 @@ class IntIQCL(Component):
                     # and the SRE shadow shows SQUASHING with seqnum > boundary,
                     # the entry is squashed. Uses pending_sre_shadow (same-cycle
                     # from set_sre_shadow) with state_sre_shadow fallback.
-                    entry_sq = False
-                    if entry.get("sre_id", -1) >= 0:
+                    entry_sq = entry.get("sq", False)
+                    if not entry_sq and entry.get("sre_id", -1) >= 0:
                         _stid = entry["tid"]
                         _sre_shadow = (
                             s.pending_sre_shadow[_stid]
@@ -791,6 +793,25 @@ class IntIQCL(Component):
                     # producers, but this caused permanent deadlocks when
                     # producers were also squashed or stuck on the wrong path.
                     if not entry_sq and not entry["all_srcs_ready"]:
+                        # Zombie detection: increment stall counter for entries
+                        # that are stuck (not ready, not issued, not squashed,
+                        # not non-spec). If counter exceeds threshold, the entry
+                        # likely escaped SRE squash detection (SRE was recycled).
+                        # Flush it to prevent permanent Branch IQ deadlock.
+                        if not entry["is_non_spec"]:
+                            entry["stall_cycles"] = (
+                                entry.get("stall_cycles", 0) + 1
+                            )
+                            if entry["stall_cycles"] > 200:
+                                entry["sq"] = True
+                                _sre_id = entry.get("sre_id", -1)
+                                if _sre_id >= 0:
+                                    s._state_pending_sre_decrement_reqs[
+                                        s._state_pending_sre_decrement_reqs_count
+                                    ] = (_sre_id, entry["tid"])
+                                    s._state_pending_sre_decrement_reqs_count += (
+                                        1
+                                    )
                         continue
                     is_oldest = True
                     for j in range(s.cfg_iq_size):
@@ -1134,6 +1155,8 @@ class IntIQCL(Component):
                     entry["inst"] = req.inst
                     entry["tid"] = req.inst.tid if req.inst else 0
                     entry["seqnum"] = req.inst.seqnum if req.inst else 0
+                    entry["stall_cycles"] = 0
+                    entry["sq"] = False
                     # Non-speculative: set flag, mark all srcs ready
                     # (no real data dependencies), block issue until
                     # scheduleNonSpec from Commit.
