@@ -191,16 +191,24 @@ lsq_parent_cl.py.
 
 ### HIGH - DEFECT C (rv64ui-p-jal TIMEOUT), FENCE.i redirect loop
 
-**rv64ui-p-beq: RESOLVED** (10/10 seeds PASS). Root cause was zombie IQ entries
-+ branch serialization deadlock. Fix: squashed entry bypass + zombie flush
-(stall_cycles > 200 threshold). See commit 389dae2fef + this commit.
+**rv64ui-p-beq: RESOLVED** (10/10 seeds PASS) via zombie flush + squashed bypass
+(commits 389dae2fef + fed2077938). These are WORKAROUNDS, not the proper ADR
+0034 fix. Trap #5 says the squashed bypass is wrong. The proper fix (ADR 0034
+§2: replace counter-based SRE drain with `committed_seqnum >= sre.youngest`)
+was attempted but could not be implemented - the `doneSeqNum` signal can't
+reach the IQ parent through the gated `backward_ctrl_in` (rdy returns False
+during squash pending). Cross-component writes from `backward_ctrl_in` to
+`s.iq.pending_done_seqnum` caused PyMTL3 constraint cycles that prevented
+`up_backward_bus` from running. Future work: add a dedicated, always-ready
+signal path for `doneSeqNum` that doesn't create constraint cycles, or move
+SRE drain detection into the ROB (per ADR 0034 §2 "SRE Lives in ROB").
 
 **rv64ui-p-jal: still TIMEOUT** on seeds 3, 6, 7, 9 (4/10 fail). The jal test
-has a FENCE.i instruction at 0x800001e4 that causes a different stall pattern
-(redirect/commit loop at BEQ 0x800001e8). The zombie flush fix doesn't help
-because the jal stall is not caused by zombie entries but by a FENCE.i
-flush/refetch PC race with BEQ redirect. Next step: trace FENCE.i refetch PC
-+ BEQ redirect target in frontend (fetch/BAC/FTQ).
+has a FENCE.i instruction that causes a different stall pattern (redirect/
+commit loop at BEQ 0x800001e8). The zombie flush fix doesn't help because the
+jal stall is not caused by zombie entries but by a FENCE.i flush/refetch PC
+race with BEQ redirect. Next step: trace FENCE.i refetch PC + BEQ redirect
+target in frontend (fetch/BAC/FTQ).
 
 Doc: `docs/reviews/jal-sched-bisect-finding.md` (jal bisection).
 
