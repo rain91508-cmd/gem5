@@ -12419,10 +12419,10 @@ class Addiw(Instruction):
 
         # Execute
 
-        Rd = Rs1 + imm
+        Rd = sext(Rs1 + imm, 32)
 
         # Write destination operands
-        xc.set_int_reg(RD(self.machInst), signed_word(Rd & 0xFFFFFFFF))
+        xc.set_int_reg(RD(self.machInst), Rd)
 
         return None
 
@@ -12433,10 +12433,10 @@ class Addiw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = Rs1 + imm
+        Rd = sext(Rs1 + imm, 32)
 
         # Construct and return result dataclass
-        _result = IntAluRIResult(result_0=Rd & 0xFFFFFFFF)
+        _result = IntAluRIResult(result_0=Rd)
 
         return _result
 
@@ -12468,7 +12468,7 @@ class Slliw(Instruction):
 
         # Execute
 
-        Rd = Rs1 << imm
+        Rd = sext(Rs1 << imm, 32)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -12482,7 +12482,7 @@ class Slliw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = Rs1 << imm
+        Rd = sext(Rs1 << imm, 32)
 
         # Construct and return result dataclass
         _result = IntAluRIResult(result_0=Rd)
@@ -12713,7 +12713,7 @@ class Srliw(Instruction):
 
         # Execute
 
-        Rd = Rs1 >> imm
+        Rd = sext((Rs1 & 0xFFFFFFFF) >> imm, 32)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -12727,7 +12727,7 @@ class Srliw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = Rs1 >> imm
+        Rd = sext((Rs1 & 0xFFFFFFFF) >> imm, 32)
 
         # Construct and return result dataclass
         _result = IntAluRIResult(result_0=Rd)
@@ -12762,7 +12762,7 @@ class Sraiw(Instruction):
 
         # Execute
 
-        Rd = Rs1 >> imm
+        Rd = sext(Rs1 >> imm, 32)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -12776,7 +12776,7 @@ class Sraiw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = Rs1 >> imm
+        Rd = sext(Rs1 >> imm, 32)
 
         # Construct and return result dataclass
         _result = IntAluRIResult(result_0=Rd)
@@ -12811,7 +12811,11 @@ class Roriw(Instruction):
 
         # Execute
 
-        Rd = (Rs1 >> imm) | (Rs1 << ((32 - imm) & (32 - 1)))
+        Rd = sext(
+            ((Rs1 & 0xFFFFFFFF) >> imm)
+            | ((Rs1 & 0xFFFFFFFF) << ((32 - imm) & (32 - 1))),
+            32,
+        )
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -12825,7 +12829,11 @@ class Roriw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = (Rs1 >> imm) | (Rs1 << ((32 - imm) & (32 - 1)))
+        Rd = sext(
+            ((Rs1 & 0xFFFFFFFF) >> imm)
+            | ((Rs1 & 0xFFFFFFFF) << ((32 - imm) & (32 - 1))),
+            32,
+        )
 
         # Construct and return result dataclass
         _result = IntAluRIResult(result_0=Rd)
@@ -20579,7 +20587,11 @@ class Rolw(Instruction):
         # Execute
 
         shamt = Rs2 & (32 - 1)
-        Rd = (Rs1 << shamt) | (Rs1 >> ((32 - shamt) & (32 - 1)))
+        Rd = sext(
+            ((Rs1 & 0xFFFFFFFF) << shamt)
+            | ((Rs1 & 0xFFFFFFFF) >> ((32 - shamt) & (32 - 1))),
+            32,
+        )
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -20594,7 +20606,11 @@ class Rolw(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         shamt = Rs2 & (32 - 1)
-        Rd = (Rs1 << shamt) | (Rs1 >> ((32 - shamt) & (32 - 1)))
+        Rd = sext(
+            ((Rs1 & 0xFFFFFFFF) << shamt)
+            | ((Rs1 & 0xFFFFFFFF) >> ((32 - shamt) & (32 - 1))),
+            32,
+        )
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)
@@ -20902,7 +20918,7 @@ class Sraw(Instruction):
 
         # Execute
 
-        Rd = Rs1 >> bits(Rs2, 4, 0)
+        Rd = sext(Rs1 >> bits(Rs2, 4, 0), 32)
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -20916,7 +20932,7 @@ class Sraw(Instruction):
 
         # Execute (using phased_code with xc refs replaced)
 
-        Rd = Rs1 >> bits(Rs2, 4, 0)
+        Rd = sext(Rs1 >> bits(Rs2, 4, 0), 32)
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)
@@ -20949,7 +20965,11 @@ class Rorw(Instruction):
         # Execute
 
         shamt = Rs2 & (32 - 1)
-        Rd = (Rs1 >> shamt) | (Rs1 << ((32 - shamt) & (32 - 1)))
+        Rd = sext(
+            ((Rs1 & 0xFFFFFFFF) >> shamt)
+            | ((Rs1 & 0xFFFFFFFF) << ((32 - shamt) & (32 - 1))),
+            32,
+        )
 
         # Write destination operands
         xc.set_int_reg(RD(self.machInst), Rd)
@@ -20964,7 +20984,11 @@ class Rorw(Instruction):
         # Execute (using phased_code with xc refs replaced)
 
         shamt = Rs2 & (32 - 1)
-        Rd = (Rs1 >> shamt) | (Rs1 << ((32 - shamt) & (32 - 1)))
+        Rd = sext(
+            ((Rs1 & 0xFFFFFFFF) >> shamt)
+            | ((Rs1 & 0xFFFFFFFF) << ((32 - shamt) & (32 - 1))),
+            32,
+        )
 
         # Construct and return result dataclass
         _result = IntAluRRResult(result_0=Rd)

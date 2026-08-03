@@ -9,6 +9,21 @@ Original status.md header (at time of split):
 
 ## Historical Session Entries
 
+- 2026-08-03: **DEFECT D (RR-op bypass race) RESOLVED - W-ext ISA compute()
+  sign-extension bug.** The "bypass race" was actually a W-ext ISA
+  `compute()` method missing `sext(..., 32)` sign-extension to 64 bits.
+  The .isa source for RI-format W-ext instructions used `Rd_sw` + `int32_t`
+  (addiw) or bare expressions (slliw/srliw/sraiw) without `sext()`. The
+  generator applied `signed_word()` in `execute()` but NOT in `compute()`.
+  Additionally srliw/roriw/rorw/rolw used `Rs1_uw` without masking to 32
+  bits. Fix: changed decoder.isa to use `Rd = sext(..., 32)` for all W-ext
+  instructions, added `& 0xFFFFFFFF` masking where needed. Regenerated
+  isa_header.py. All 10 previously-failing tests PASS (add/addi/addiw/sub/
+  subw/sllw/srlw/sraw/lw + slliw/srliw). Seed validation 40/40 PASS
+  (PYMTL3_SCHED_PERM_SEED 0-9). beq TIMEOUT remains (DEFECT C).
+  Files: `pymtl3/pyisa/riscv/isa/decoder.isa`,
+  `pymtl3/pyisa/out/riscv/isa_header.py` (regenerated).
+
 - 2026-08-02: **Round-1 multi-test debug sweep (team pyo3-debug-round1) — resolved
   status, three false-claims corrected.** Resolves status.md prior "HIGH — Store
   path" / "MEDIUM — jalr/subw/sltiu" open items with corrected findings.

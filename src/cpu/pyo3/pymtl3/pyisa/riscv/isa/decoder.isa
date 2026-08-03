@@ -522,10 +522,12 @@ decode QUADRANT default Unknown::unknown() {
             // =========================================================================
             // IMPORTANT: All vector instruction execute() implementations are defined
             // inline below (inside {{ }} blocks), NOT in the format files.
-            // 
-            // The format files (vector_stub.isa, vector_arith.isa) only provide templates.
-            // The actual Python execute() code is injected into those templates from here.
-            // 
+            //
+            // The format files (vector_stub.isa, vector_arith.isa) only
+            // provide templates.
+            // The actual Python execute() code is injected into those
+            // templates from here.
+            //
             // To find a specific vector instruction implementation:
             //   - Search for the mnemonic (e.g., "vadd.vv") in this file
             //   - The generated output is in out/riscv/isa_header.py
@@ -1392,11 +1394,11 @@ decode QUADRANT default Unknown::unknown() {
             0x1: decode FUNCT3 {
                 format IOp {
                     0x0: addiw({{
-                        Rd_sw = (Rs1_sw + imm)
-                    }}, int32_t);
+                        Rd = sext(Rs1_sw + imm, 32)
+                    }});
                     0x1: decode FS3 {
                         0x0: slliw({{
-                            Rd = Rs1_sw << imm
+                            Rd = sext(Rs1_sw << imm, 32)
                         }}, imm_type = uint64_t,
                         imm_code = {{ imm = SHAMT5; }});
                         0x1: slli_uw({{
@@ -1417,16 +1419,17 @@ decode QUADRANT default Unknown::unknown() {
                     }
                     0x5: decode FS3 {
                         0x0: srliw({{
-                            Rd = (Rs1_uw >> imm)
+                            Rd = sext((Rs1 & 0xFFFFFFFF) >> imm, 32)
                         }}, imm_type = uint64_t,
                         imm_code = {{ imm = SHAMT5; }});
                         0x8: sraiw({{
-                            Rd = Rs1_sw >> imm
+                            Rd = sext(Rs1_sw >> imm, 32)
                         }}, imm_type = uint64_t,
                         imm_code = {{ imm = SHAMT5; }});
                         0xc: roriw({{
-                            Rd = ((Rs1_uw >> imm)
-                                | (Rs1_uw << ((32 - imm) & (32 - 1))))
+                            Rd = sext(((Rs1 & 0xFFFFFFFF) >> imm)
+                                | ((Rs1 & 0xFFFFFFFF)
+                                    << ((32 - imm) & (32 - 1))), 32)
                         }}, imm_type = uint64_t,
                         imm_code = {{ imm = SHAMT5; }});
                     }
@@ -2235,8 +2238,9 @@ decode QUADRANT default Unknown::unknown() {
                         }});
                         0x30: rolw({{
                             shamt = Rs2 & (32 - 1)
-                            Rd = ((Rs1_uw << shamt)
-                                | (Rs1_uw >> ((32 - shamt) & (32 - 1))))
+                            Rd = sext(((Rs1 & 0xFFFFFFFF) << shamt)
+                                | ((Rs1 & 0xFFFFFFFF)
+                                    >> ((32 - shamt) & (32 - 1))), 32)
                         }});
                     }
                     0x2: decode FUNCT7 {
@@ -2263,12 +2267,13 @@ decode QUADRANT default Unknown::unknown() {
                             Rd = sext(divu(Rs1, Rs2, 32))
                         }}, IntDivOp);
                         0x20: sraw({{
-                            Rd = Rs1_sw >> bits(Rs2, 4, 0)
+                            Rd = sext(Rs1_sw >> bits(Rs2, 4, 0), 32)
                         }});
                         0x30: rorw({{
                             shamt = Rs2 & (32 - 1)
-                            Rd = ((Rs1_uw >> shamt)
-                                | (Rs1_uw << ((32 - shamt) & (32 - 1))))
+                            Rd = sext(((Rs1 & 0xFFFFFFFF) >> shamt)
+                                | ((Rs1 & 0xFFFFFFFF)
+                                    << ((32 - shamt) & (32 - 1))), 32)
                         }});
                     }
                     0x6:  decode FUNCT7 {
