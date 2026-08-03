@@ -782,11 +782,15 @@ class IntIQCL(Component):
                     # scheduleNonSpec from Commit to release them).
                     if not entry_sq and entry["is_non_spec"]:
                         continue
-                    # Honor source dependencies for ALL entries (including
-                    # squashed). Squashed entries still wait for producers
-                    # so that producers deallocate (clearing their
-                    # consumer_mask) before the consumer's slot is recycled.
-                    if not entry["all_srcs_ready"]:
+                    # Honor source dependencies for non-squashed entries.
+                    # Squashed entries are issued as NOPs and don't need their
+                    # sources - the producer_seqnums filtering (cleared on
+                    # dealloc at line 1296) handles stale wakeups for recycled
+                    # slots, so bypassing all_srcs_ready for squashed entries
+                    # is safe.  Previously squashed entries waited for
+                    # producers, but this caused permanent deadlocks when
+                    # producers were also squashed or stuck on the wrong path.
+                    if not entry_sq and not entry["all_srcs_ready"]:
                         continue
                     is_oldest = True
                     for j in range(s.cfg_iq_size):

@@ -189,38 +189,48 @@ Investigate linkage (1182/1185), reset-to-(-1) on squash/realloc (351), and
 propagation firing (1243/1342/1428). NOT in fenced sq_store_cl.py /
 lsq_parent_cl.py.
 
-### HIGH - DEFECT C (rv64ui-p-jal / rv64ui-p-beq), SRE recycling bug in Branch IQ
+### HIGH - DEFECT C (rv64ui-p-jal / rv64ui-p-beq), zombie IQ entries + branch serialization deadlock
 
 Schedule-sensitive TIMEOUT (`PYMTL3_SCHED_PERM_SEED` 3, 6, 7, 9 for jal; 1,2,4-9
-for beq). Root cause identified 2026-08-03:
+for beq). Root cause identified 2026-08-03 (two layers):
 
-**SRE counter recycling bug**: The SRE (Speculative Register Elimination, ADR
-0034) counter reaches 0 prematurely, allowing the SRE context to be recycled
-(IDLE -> DISPATCHING) while CondBranch entries are still in the Branch IQ.
-These orphaned entries have a stale `sre_id` pointing to the recycled SRE
-context (state=DISPATCHING), so the SRE squash detection
-(`_sre["state"] == 2 && seqnum > boundary`) never catches them.
+**Layer 1 - Zombie IQ entries**: Entries that have already completed and
+committed remain in the IQ with `valid=True, issued=False, sq=False,
+all_srcs_ready=False`. The instruction's `fu_complete` was fired (WriteBack
+processed it, commit retired it), but `fu_real_complete` was NOT fired for
+the IQ entry (or was fired with wrong `iq_local_id`). The entry is never
+deallocated, consuming an IQ slot forever. Confirmed: seq=41 (csrr+bnez in
+reset vector) shows as committed in the commit log but still appears as a
+stuck entry in the IQ.
 
-**Deadlock mechanism**: The orphaned entries are CondBranches that are not
-ready (producers squashed) and not issued. The branch serialization
-(`cfg_serialize_branches=True` in Branch IQ) blocks ALL younger CondBranches
-when there's an older valid CondBranch in the IQ. The Branch IQ fills up
-(8/8 entries) with blocked CondBranches, causing a permanent deadlock.
+**Layer 2 - Branch serialization deadlock**: The Branch IQ
+(`cfg_serialize_branches=True`) blocks ALL younger CondBranches when there's
+an older valid CondBranch in the IQ (regardless of readiness). Zombie
+CondBranches (not ready, not issued, not squashed) block all younger
+CondBranches. The 8-entry Branch IQ fills up, causing a permanent deadlock.
 
-**Failed fixes**:
-- Sticky `sq` flag: SRE never shows SQUASHING for orphaned entries (shows
-  DISPATCHING - recycled)
-- Orphaned SRE detection (state==IDLE): SRE shows DISPATCHING (not IDLE)
-- Deadlock recovery (flush stuck entries): too aggressive, flushed
-  legitimately waiting entries
-- Branch serialization relaxation: allowed wrong-path CondBranches to issue
+**Partial fix applied (squashed entry bypass)**: Changed the IQ issue logic
+to bypass `all_srcs_ready` for squashed entries (`if not entry_sq and not
+entry["all_srcs_ready"]: continue`). Squashed entries are issued as NOPs
+without needing source values - the `producer_seqnums` filtering (cleared on
+dealloc) handles stale wakeups for recycled slots. This fix is correct but
+insufficient: zombie entries are NOT squashed (they're on the correct path),
+so the bypass doesn't help them.
 
-**Next steps**: Investigate why the SRE counter reaches 0 while entries are
-still in the IQ. Focus on counter increment (at dispatch) vs decrement (at
-deallocation) - possible missed increment or double decrement. The SRE counter
-code is in `iq_cl.py:up_commit_sre` (line 758-769). Also check
-`_apply_squash_to_sres` (line 882+) - the squash may not correctly identify
-the containing SRE for all seqnum ranges.
+**Remaining fix needed**: Investigate why `fu_real_complete` is not fired
+for some entries. The FUPool's `up_fire_completions` should fire both
+`fu_complete` and `fu_real_complete` for each completion. The issue may be
+in the completion buffer's `iq_local_id` tracking - if the ID is lost or
+incorrect, the IQ can't find the entry to deallocate. Focus on
+`fu_pool_cl.py:up_fire_completions` (line 1251+) and the fast-path
+completion buffering in `pending_fast_path_completes`.
+
+**SRE counter trace**: 18 increments but 19 decrements for SRE-1 (one extra
+decrement) - the counter reaches 0 prematurely, allowing the SRE to be
+recycled while zombie entries are still in the IQ. The extra decrement comes
+from a zombie entry being deallocated via a different path (e.g., slot
+re-use after fu_real_complete for a different instruction at the same
+`iq_local_id`).
 
 Doc: `docs/reviews/jal-sched-bisect-finding.md` (jal bisection).
 
