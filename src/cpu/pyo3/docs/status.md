@@ -189,18 +189,40 @@ Investigate linkage (1182/1185), reset-to-(-1) on squash/realloc (351), and
 propagation firing (1243/1342/1428). NOT in fenced sq_store_cl.py /
 lsq_parent_cl.py.
 
-### HIGH - DEFECT C (rv64ui-p-jal / rv64ui-p-beq), functional BEQ/FENCE.i redirect loop
+### HIGH - DEFECT C (rv64ui-p-jal / rv64ui-p-beq), SRE recycling bug in Branch IQ
 
-Schedule-sensitive TIMEOUT (`PYMTL3_SCHED_PERM_SEED` 3, 6, 7, 9). Bisection
-(2026-08-03) proves FUNCTIONAL, not scheduling: each minimal `U<U` set fixes
-its target seed while breaking passing seeds; seed 6's full candidate set
-never passes. Stalls at PC 0x800001e8 (BEQ `0x00018063` = `beq x3,x0,+12`)
-re-committing in a loop (seq 315->338->360->382, ~22 squashed/iter) right after
-`fence.i` at 0x800001e4. Leading suspect: FENCE.i flush refetch PC races with
-the BEQ redirect same-cycle (same family as the known `rv64ui-p-fence_i`
-TIMEOUT). No constraint patch merged. Doc:
-`docs/reviews/jal-sched-bisect-finding.md`. Next step: trace FENCE.i refetch
-PC + BEQ redirect target in `frontend` (fetch/BAC/FTQ).
+Schedule-sensitive TIMEOUT (`PYMTL3_SCHED_PERM_SEED` 3, 6, 7, 9 for jal; 1,2,4-9
+for beq). Root cause identified 2026-08-03:
+
+**SRE counter recycling bug**: The SRE (Speculative Register Elimination, ADR
+0034) counter reaches 0 prematurely, allowing the SRE context to be recycled
+(IDLE -> DISPATCHING) while CondBranch entries are still in the Branch IQ.
+These orphaned entries have a stale `sre_id` pointing to the recycled SRE
+context (state=DISPATCHING), so the SRE squash detection
+(`_sre["state"] == 2 && seqnum > boundary`) never catches them.
+
+**Deadlock mechanism**: The orphaned entries are CondBranches that are not
+ready (producers squashed) and not issued. The branch serialization
+(`cfg_serialize_branches=True` in Branch IQ) blocks ALL younger CondBranches
+when there's an older valid CondBranch in the IQ. The Branch IQ fills up
+(8/8 entries) with blocked CondBranches, causing a permanent deadlock.
+
+**Failed fixes**:
+- Sticky `sq` flag: SRE never shows SQUASHING for orphaned entries (shows
+  DISPATCHING - recycled)
+- Orphaned SRE detection (state==IDLE): SRE shows DISPATCHING (not IDLE)
+- Deadlock recovery (flush stuck entries): too aggressive, flushed
+  legitimately waiting entries
+- Branch serialization relaxation: allowed wrong-path CondBranches to issue
+
+**Next steps**: Investigate why the SRE counter reaches 0 while entries are
+still in the IQ. Focus on counter increment (at dispatch) vs decrement (at
+deallocation) - possible missed increment or double decrement. The SRE counter
+code is in `iq_cl.py:up_commit_sre` (line 758-769). Also check
+`_apply_squash_to_sres` (line 882+) - the squash may not correctly identify
+the containing SRE for all seqnum ranges.
+
+Doc: `docs/reviews/jal-sched-bisect-finding.md` (jal bisection).
 
 ### LOW - PendingVarCheckPass host filtering bug
 
