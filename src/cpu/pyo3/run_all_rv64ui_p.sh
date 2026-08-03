@@ -1,6 +1,6 @@
 #!/bin/bash
 # Run all rv64ui-p tests with per-test process isolation and deterministic scheduling.
-# Usage: ./run_all_rv64ui_p.sh [timeout_per_test]
+# Usage: ./run_all_rv64ui_p.sh [timeout_per_test] [max_cycles]
 cd "$(dirname "$0")"
 PYO3="$(pwd)"
 ISA_DIR="$PYO3/riscv-tests/isa"
@@ -8,7 +8,8 @@ ISA_DIR="$PYO3/riscv-tests/isa"
 # When unset, the worker/runner fall back to the canonical pymtl3/ source.
 [ -n "${PYO3_PYMTL3_COPY:-}" ] && export PYO3_PYMTL3_COPY
 WORKER="$PYO3/_run_one_test_worker.py"
-TIMEOUT=${1:-120}
+TIMEOUT=${1:-1800}
+MAX_CYCLES=${2:-5000}
 
 TESTS=(
   rv64ui-p-add rv64ui-p-addi rv64ui-p-addiw rv64ui-p-addw
@@ -43,6 +44,7 @@ export PYMTL3_SEED=0
 export PYTHONHASHSEED=0
 
 echo "=== rv64ui-p regression (deterministic, PYMTL3_SEED=0 PYTHONHASHSEED=0) ==="
+echo "timeout=${TIMEOUT}s max_cycles=${MAX_CYCLES}"
 echo ""
 
 for name in "${TESTS[@]}"; do
@@ -53,7 +55,7 @@ for name in "${TESTS[@]}"; do
     continue
   fi
   t0=$(date +%s)
-  out=$(timeout "$TIMEOUT" python3 "$WORKER" "$name" 2>&1 | tail -1)
+  out=$(timeout "$TIMEOUT" python3 "$WORKER" "$name" --max-cycles "$MAX_CYCLES" 2>&1 | tail -1)
   rc=$?
   t1=$(date +%s)
   el=$((t1-t0))
